@@ -44,9 +44,9 @@ pub use keying::{
 pub use multiview::{
     ConfidenceMode, GridCell, GridLayout, GridPlan, MAX_MULTIVIEW_CELLS, MAX_MULTIVIEW_COLUMNS,
     MAX_MULTIVIEW_MIX_NUMBER, MAX_MULTIVIEW_NAME_BYTES, MAX_MULTIVIEW_ROWS, MultiviewCell,
-    MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan, MultiviewSource,
-    MultiviewSourceFrame, compile_grid_scene_fitted, compile_multiview_scene,
-    compile_multiview_scene_fitted, plan_grid, plan_multiview,
+    MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan, MultiviewRenderError,
+    MultiviewSource, MultiviewSourceFrame, compile_grid_scene_fitted, compile_multiview_scene,
+    compile_multiview_scene_fitted, plan_grid, plan_multiview, render_multiview_frame,
 };
 #[cfg(feature = "native-wgpu")]
 pub use native::{

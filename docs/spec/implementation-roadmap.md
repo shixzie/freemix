@@ -1642,10 +1642,16 @@ and strict codec validation; the daemon validates definitions against the
 project's inputs and `fm-compositor`'s bounds, persists them canonically in the
 bundle's `multiviews.v1` file, and restores them on restart; `freemix-cli
 remote-multiview` reads and edits both slots; and Studio's Outputs panel lists,
-refreshes, edits, applies, and clears them. Labels, tally, clocks, and meters
-remain non-rasterized intent, and daemon multiview output rendering,
-confidence-mode behavior, and click/touch dispatch to the engine remain
-absent, so item 7 and `SW-011` remain planned.
+refreshes, edits, applies, and clears them. `fm-compositor` now renders a
+definition to a premultiplied RGBA8 output frame through the plan/compile CPU
+path with fit policy, border, background, and confidence-mode behavior:
+`none` fills the grid, `inputs_only` draws only input cells in their original
+cells over the background, and `single_input` renders that validated input as
+one full-canvas confidence view; the daemon's persisted-slot helper renders
+either slot to an output frame the same way. Labels, tally, clocks, and meters
+remain non-rasterized intent, and daemon multiview output routing,
+confidence-view display/output options, and click/touch dispatch to the engine
+remain absent, so item 7 and `SW-011` remain planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio
 center cuts, and caller-positioned custom guides in basis points, all with

@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use fm_compositor::{
-    ConfidenceMode, GridLayout, MultiviewDefinition, MultiviewOverlays, MultiviewSource,
+    ConfidenceMode, FitPolicy, GridLayout, ImageFrame, MultiviewDefinition, MultiviewOverlays,
+    MultiviewSource, Rgba8,
 };
 use fm_protocol::{
     MultiviewOperation, MultiviewRequest, MultiviewResponse, WireInputId, WireMultiviewConfidence,
@@ -189,6 +190,40 @@ impl Multiviews {
                 self.response(protocol, request_id, None)
             }
         }
+    }
+
+    /// Renders one configured slot to a premultiplied RGBA8 frame through
+    /// `fm-compositor`'s plan/compile path, including confidence-mode behavior.
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)] // slot, canvas, background, border, fit, and resolver
+    pub(crate) fn render_slot<'a>(
+        &self,
+        slot: u8,
+        width: u32,
+        height: u32,
+        background: Rgba8,
+        border_width: u32,
+        policy: FitPolicy,
+        resolve: impl Fn(MultiviewSource) -> Option<&'a ImageFrame>,
+    ) -> Result<ImageFrame, String> {
+        if !(1..=2).contains(&slot) {
+            return Err("multiview slot must be 1 or 2".to_owned());
+        }
+        let definition = self
+            .slots
+            .get(usize::from(slot - 1))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("multiview slot {slot} is not configured"))?;
+        fm_compositor::render_multiview_frame(
+            definition,
+            width,
+            height,
+            background,
+            border_width,
+            policy,
+            resolve,
+        )
+        .map_err(|error| error.to_string())
     }
 }
 
@@ -595,6 +630,200 @@ mod tests {
         );
         assert!(response.error.is_some());
         assert!(response.slots.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn solid(color: [u8; 4]) -> ImageFrame {
+        ImageFrame::new(2, 2, 8, color.iter().copied().cycle().take(16).collect()).unwrap()
+    }
+
+    #[test]
+    fn persisted_slots_render_cells_and_confidence_modes() {
+        let root = std::env::temp_dir().join(format!(
+            "freemix-multiviews-render-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let known = [input(7), input(9)];
+        let program = solid([255, 0, 0, 255]);
+        let input7 = solid([0, 0, 255, 255]);
+        let input9 = solid([0, 255, 0, 255]);
+        let background = Rgba8::new(0, 0, 0, 255);
+        let resolve = |source: MultiviewSource| match source {
+            MultiviewSource::Program => Some(&program),
+            MultiviewSource::Input(id) if id == input(7) => Some(&input7),
+            MultiviewSource::Input(id) if id == input(9) => Some(&input9),
+            _ => None,
+        };
+        let mut state = Multiviews::default();
+        let grid = definition(
+            "grid",
+            2,
+            2,
+            vec![
+                WireMultiviewSource::Program,
+                WireMultiviewSource::Input(WireInputId::from_domain(input(7))),
+                WireMultiviewSource::Input(WireInputId::from_domain(input(9))),
+            ],
+            WireMultiviewConfidence::None,
+            WireMultiviewOverlays::NONE,
+        );
+        assert!(
+            state
+                .configure(
+                    request(MultiviewOperation::Set {
+                        slot: 1,
+                        definition: grid,
+                    }),
+                    &root,
+                    &known,
+                )
+                .error
+                .is_none()
+        );
+        let loaded = Multiviews::load(&root);
+        let frame = loaded
+            .render_slot(1, 4, 4, background, 0, FitPolicy::Fit, resolve)
+            .unwrap();
+        assert_eq!(frame.pixel(1, 1).unwrap().to_bytes(), [255, 0, 0, 255]);
+        assert_eq!(frame.pixel(3, 1).unwrap().to_bytes(), [0, 0, 255, 255]);
+        assert_eq!(frame.pixel(1, 3).unwrap().to_bytes(), [0, 255, 0, 255]);
+        assert_eq!(frame.pixel(3, 3).unwrap().to_bytes(), [0, 0, 0, 255]);
+        assert!(
+            loaded
+                .render_slot(2, 4, 4, background, 0, FitPolicy::Fit, resolve)
+                .unwrap_err()
+                .contains("not configured")
+        );
+        assert!(
+            loaded
+                .render_slot(1, 4, 4, background, 0, FitPolicy::Fit, |_| None)
+                .unwrap_err()
+                .contains("could not be resolved")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // both confidence modes and refusal cases
+    fn confidence_modes_filter_inputs_or_show_one_full_frame() {
+        let root = std::env::temp_dir().join(format!(
+            "freemix-multiviews-confidence-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let known = [input(7)];
+        let program = solid([255, 0, 0, 255]);
+        let input7 = solid([0, 0, 255, 255]);
+        let background = Rgba8::new(10, 20, 30, 255);
+        let resolve = |source: MultiviewSource| match source {
+            MultiviewSource::Program => Some(&program),
+            MultiviewSource::Input(id) if id == input(7) => Some(&input7),
+            _ => None,
+        };
+        let wire_input = WireInputId::from_domain(input(7));
+        let mut state = Multiviews {
+            slots: [
+                Some(
+                    from_wire(&definition(
+                        "inputs",
+                        2,
+                        1,
+                        vec![
+                            WireMultiviewSource::Program,
+                            WireMultiviewSource::Input(wire_input),
+                        ],
+                        WireMultiviewConfidence::InputsOnly,
+                        WireMultiviewOverlays::NONE,
+                    ))
+                    .unwrap(),
+                ),
+                Some(
+                    from_wire(&definition(
+                        "single",
+                        2,
+                        1,
+                        vec![
+                            WireMultiviewSource::Program,
+                            WireMultiviewSource::Input(wire_input),
+                        ],
+                        WireMultiviewConfidence::SingleInput(wire_input),
+                        WireMultiviewOverlays::NONE,
+                    ))
+                    .unwrap(),
+                ),
+            ],
+        };
+        let inputs_only = state
+            .render_slot(1, 4, 2, background, 0, FitPolicy::Fit, resolve)
+            .unwrap();
+        // The Program cell becomes background; the input cell still draws.
+        assert_eq!(
+            inputs_only.pixel(1, 1).unwrap().to_bytes(),
+            [10, 20, 30, 255]
+        );
+        assert_eq!(
+            inputs_only.pixel(3, 1).unwrap().to_bytes(),
+            [0, 0, 255, 255]
+        );
+        let single = state
+            .render_slot(2, 4, 2, background, 0, FitPolicy::Fit, resolve)
+            .unwrap();
+        // A 2x2 source fitted into the 4x2 confidence canvas keeps its
+        // aspect ratio: the center columns are blue and the sides background.
+        for x in 1..3 {
+            for y in 0..2 {
+                assert_eq!(single.pixel(x, y).unwrap().to_bytes(), [0, 0, 255, 255]);
+            }
+        }
+        assert_eq!(single.pixel(0, 0).unwrap().to_bytes(), [10, 20, 30, 255]);
+        assert_eq!(single.pixel(3, 1).unwrap().to_bytes(), [10, 20, 30, 255]);
+        // An inputs-only definition with no input sources refuses instead of
+        // silently showing an empty grid.
+        state.slots[0] = Some(
+            from_wire(&definition(
+                "no-inputs",
+                1,
+                1,
+                vec![WireMultiviewSource::Program],
+                WireMultiviewConfidence::InputsOnly,
+                WireMultiviewOverlays::NONE,
+            ))
+            .unwrap(),
+        );
+        assert!(
+            state
+                .render_slot(1, 2, 2, background, 0, FitPolicy::Fit, resolve)
+                .is_err()
+        );
+        assert!(
+            state
+                .configure(
+                    request(MultiviewOperation::Set {
+                        slot: 1,
+                        definition: definition(
+                            "unused",
+                            1,
+                            1,
+                            vec![WireMultiviewSource::Program],
+                            WireMultiviewConfidence::None,
+                            WireMultiviewOverlays::NONE,
+                        ),
+                    }),
+                    std::env::temp_dir().as_path(),
+                    &known
+                )
+                .error
+                .is_none()
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 }

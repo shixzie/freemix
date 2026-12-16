@@ -3,10 +3,10 @@ use core::num::NonZeroU128;
 use fm_compositor::{
     ConfidenceMode, CpuSourceFrame, FitPolicy, GridLayout, MAX_MULTIVIEW_CELLS,
     MAX_MULTIVIEW_COLUMNS, MAX_MULTIVIEW_NAME_BYTES, MAX_MULTIVIEW_ROWS, MultiviewCell,
-    MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan, MultiviewSource,
-    MultiviewSourceFrame, OutputTarget, Rgba8, Scene, SceneError, SourceId, SourceLayer,
-    compile_grid_scene_fitted, compile_multiview_scene, compile_scene, execute_cpu, plan_grid,
-    plan_multiview,
+    MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan, MultiviewRenderError,
+    MultiviewSource, MultiviewSourceFrame, OutputTarget, Rgba8, Scene, SceneError, SourceId,
+    SourceLayer, compile_grid_scene_fitted, compile_multiview_scene, compile_scene, execute_cpu,
+    plan_grid, plan_multiview, render_multiview_frame,
 };
 use fm_types::InputId;
 use fm_video::ImageFrame;
@@ -1041,5 +1041,109 @@ fn mix_cell_sources_validate_and_plan() {
             MultiviewOverlays::none(),
         ),
         Err(MultiviewError::InvalidMixNumber { mix: 0 })
+    );
+}
+
+fn solid_image(width: u32, height: u32, color: Rgba8) -> ImageFrame {
+    frame(
+        width,
+        height,
+        &vec![color; usize::try_from(width * height).unwrap()],
+    )
+}
+
+#[test]
+fn multiview_rendering_honors_cells_and_confidence_modes() {
+    let program = solid_image(2, 2, Rgba8::new(255, 0, 0, 255));
+    let preview = solid_image(2, 2, Rgba8::new(0, 255, 0, 255));
+    let input7 = solid_image(2, 2, Rgba8::new(0, 0, 255, 255));
+    let background = Rgba8::new(9, 8, 7, 255);
+    let resolve = |source: MultiviewSource| match source {
+        MultiviewSource::Program => Some(&program),
+        MultiviewSource::Preview => Some(&preview),
+        MultiviewSource::Input(id) if id == input(7) => Some(&input7),
+        _ => None,
+    };
+    let layout = GridLayout::two_by_two();
+    let overlays = MultiviewOverlays::none();
+    let definition = MultiviewDefinition::new(
+        "grid",
+        layout,
+        vec![
+            MultiviewSource::Program,
+            MultiviewSource::Preview,
+            MultiviewSource::Input(input(7)),
+        ],
+        ConfidenceMode::None,
+        overlays,
+    )
+    .unwrap();
+    let frame =
+        render_multiview_frame(&definition, 4, 4, background, 0, FitPolicy::Fit, resolve).unwrap();
+    assert_eq!(frame.pixel(1, 1).unwrap(), Rgba8::new(255, 0, 0, 255));
+    assert_eq!(frame.pixel(3, 1).unwrap(), Rgba8::new(0, 255, 0, 255));
+    assert_eq!(frame.pixel(1, 3).unwrap(), Rgba8::new(0, 0, 255, 255));
+    assert_eq!(frame.pixel(3, 3).unwrap(), background);
+
+    let inputs_only = MultiviewDefinition::new(
+        "inputs",
+        layout,
+        vec![
+            MultiviewSource::Program,
+            MultiviewSource::Preview,
+            MultiviewSource::Input(input(7)),
+        ],
+        ConfidenceMode::InputsOnly,
+        overlays,
+    )
+    .unwrap();
+    let frame =
+        render_multiview_frame(&inputs_only, 4, 4, background, 0, FitPolicy::Fit, resolve).unwrap();
+    assert_eq!(frame.pixel(1, 1).unwrap(), background);
+    assert_eq!(frame.pixel(3, 1).unwrap(), background);
+    assert_eq!(frame.pixel(1, 3).unwrap(), Rgba8::new(0, 0, 255, 255));
+    assert_eq!(frame.pixel(3, 3).unwrap(), background);
+
+    let single = MultiviewDefinition::new(
+        "single",
+        layout,
+        vec![
+            MultiviewSource::Program,
+            MultiviewSource::Preview,
+            MultiviewSource::Input(input(7)),
+        ],
+        ConfidenceMode::SingleInput(input(7)),
+        overlays,
+    )
+    .unwrap();
+    let frame =
+        render_multiview_frame(&single, 4, 4, background, 0, FitPolicy::Fit, resolve).unwrap();
+    for (x, y) in [(0, 0), (3, 0), (0, 3), (3, 3)] {
+        assert_eq!(
+            frame.pixel(x, y).unwrap(),
+            Rgba8::new(0, 0, 255, 255),
+            "({x}, {y})"
+        );
+    }
+
+    let no_inputs = MultiviewDefinition::new(
+        "no-inputs",
+        GridLayout::one_by_one(),
+        vec![MultiviewSource::Program],
+        ConfidenceMode::InputsOnly,
+        overlays,
+    )
+    .unwrap();
+    assert_eq!(
+        render_multiview_frame(&no_inputs, 2, 2, background, 0, FitPolicy::Fit, resolve),
+        Err(MultiviewRenderError::NoConfidenceInputs)
+    );
+    assert_eq!(
+        render_multiview_frame(&definition, 4, 4, background, 0, FitPolicy::Fit, |_| None),
+        Err(MultiviewRenderError::Multiview(
+            MultiviewError::UnresolvedSource {
+                source: MultiviewSource::Program,
+            }
+        ))
     );
 }

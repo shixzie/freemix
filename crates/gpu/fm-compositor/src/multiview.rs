@@ -13,10 +13,12 @@
 use core::fmt;
 
 use fm_types::InputId;
-use fm_video::{CropRect, Rgba8, Rotation, Transform};
+use fm_video::{CropRect, ImageFrame, Rgba8, Rotation, Transform};
 
+use crate::cpu::{CpuSourceFrame, execute_cpu};
 use crate::fit::{CanvasRect, FitError, FitPolicy, place_source};
-use crate::scene::{Scene, SceneError, SourceId, SourceLayer};
+use crate::plan::compile_scene;
+use crate::scene::{OutputTarget, Scene, SceneError, SourceId, SourceLayer};
 
 /// Maximum number of cells in one multiview grid.
 pub const MAX_MULTIVIEW_CELLS: usize = 16;
@@ -842,6 +844,136 @@ fn compile_cells(
         });
     }
     Ok(scene)
+}
+
+/// Why rendering one multiview frame failed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MultiviewRenderError {
+    Multiview(MultiviewError),
+    /// `ConfidenceMode::InputsOnly` was selected for a definition with no
+    /// input cell sources to show.
+    NoConfidenceInputs,
+    /// The compiled scene or CPU execution failed.
+    Execution(String),
+}
+
+impl fmt::Display for MultiviewRenderError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Multiview(error) => error.fmt(formatter),
+            Self::NoConfidenceInputs => {
+                formatter.write_str("inputs-only confidence mode needs an input source")
+            }
+            Self::Execution(error) => formatter.write_str(error),
+        }
+    }
+}
+
+impl std::error::Error for MultiviewRenderError {}
+
+impl From<MultiviewError> for MultiviewRenderError {
+    fn from(value: MultiviewError) -> Self {
+        Self::Multiview(value)
+    }
+}
+
+/// Renders one multiview definition to a premultiplied RGBA8 frame using the
+/// planning and CPU scene path.
+///
+/// `ConfidenceMode::None` fills every planned grid cell, fitting each source
+/// with `policy` inside its cell and drawing an optional inset border.
+/// `ConfidenceMode::InputsOnly` keeps every Program/Preview/Mix cell as the
+/// background and draws only input-source cells in their original cells.
+/// `ConfidenceMode::SingleInput(input)` renders that input as one full-canvas
+/// confidence view, still validated to be a cell source of the definition.
+///
+/// # Errors
+///
+/// Returns [`MultiviewRenderError`] for an invalid definition or canvas, a
+/// source the caller cannot resolve, an inputs-only view with no inputs, or a
+/// scene or CPU execution failure.
+pub fn render_multiview_frame<'a>(
+    definition: &MultiviewDefinition,
+    canvas_width: u32,
+    canvas_height: u32,
+    background: Rgba8,
+    border_width: u32,
+    policy: FitPolicy,
+    resolve: impl Fn(MultiviewSource) -> Option<&'a ImageFrame>,
+) -> Result<ImageFrame, MultiviewRenderError> {
+    definition.validate()?;
+    let (cells, sources) = match definition.confidence {
+        ConfidenceMode::SingleInput(input) => {
+            let plan = plan_grid(canvas_width, canvas_height, GridLayout::one_by_one(), 1)?;
+            let cell = *plan.cell(0).ok_or(MultiviewError::EmptyPlan)?;
+            (vec![cell], vec![MultiviewSource::Input(input)])
+        }
+        ConfidenceMode::None | ConfidenceMode::InputsOnly => {
+            let plan = plan_multiview(canvas_width, canvas_height, definition)?;
+            let mut cells = Vec::new();
+            let mut sources = Vec::new();
+            for cell in plan.cells() {
+                if matches!(definition.confidence, ConfidenceMode::InputsOnly)
+                    && !matches!(cell.source, MultiviewSource::Input(_))
+                {
+                    continue;
+                }
+                cells.push(GridCell {
+                    row: cell.row,
+                    column: cell.column,
+                    x: cell.x,
+                    y: cell.y,
+                    width: cell.width,
+                    height: cell.height,
+                });
+                sources.push(cell.source);
+            }
+            if cells.is_empty() {
+                return Err(MultiviewRenderError::NoConfidenceInputs);
+            }
+            (cells, sources)
+        }
+    };
+    let mut frames = Vec::with_capacity(sources.len());
+    for source in &sources {
+        let frame = resolve(*source).ok_or(MultiviewError::UnresolvedSource { source: *source })?;
+        frames.push(frame);
+    }
+    let scene = compile_cells(
+        &cells,
+        canvas_width,
+        canvas_height,
+        background,
+        border_width,
+        |index, cell| {
+            let frame = frames[index];
+            let placement = place_source(
+                frame.width(),
+                frame.height(),
+                None,
+                CanvasRect::new(cell.x, cell.y, cell.width, cell.height),
+                Rotation::Deg0,
+                policy,
+            )
+            .map_err(|error| MultiviewError::Placement { cell: index, error })?;
+            let id = u64::try_from(index).unwrap_or(u64::MAX).saturating_add(1);
+            Ok((SourceId::new(id), placement.crop(), placement.transform()))
+        },
+    )?;
+    let (plan, _) = compile_scene(&scene, OutputTarget::Program)
+        .map_err(|error| MultiviewRenderError::Execution(error.to_string()))?;
+    let bindings = frames
+        .iter()
+        .enumerate()
+        .filter_map(|(index, frame)| {
+            u64::try_from(index)
+                .ok()
+                .and_then(|value| value.checked_add(1))
+                .map(|id| CpuSourceFrame::new(SourceId::new(id), frame))
+        })
+        .collect::<Vec<_>>();
+    execute_cpu(&plan, &bindings)
+        .map_err(|error| MultiviewRenderError::Execution(error.to_string()))
 }
 
 /// Typed multiview validation, planning, and compilation errors.
