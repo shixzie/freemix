@@ -3306,7 +3306,29 @@ fn title_preview_commands_persist_restore_and_report_state() {
         staged.submission.output.result,
         CommandResult::Accepted { .. }
     ));
-    assert!(durable.project().preview_document(test_input_id(3)).is_none());
+    let staged_document = durable
+        .project()
+        .preview_document(test_input_id(3))
+        .expect("the staged preview document persisted");
+    assert!(
+        staged_document.contains("staged_base_revision 0\n"),
+        "{staged_document}"
+    );
+    assert!(
+        staged_document.contains("staged_next Name text Harbor\n"),
+        "{staged_document}"
+    );
+    let staged_restored = restore_engine_with_titles(&durable, &assets).unwrap();
+    let staged_title = staged_restored.show().title(test_input_id(3)).unwrap();
+    let restored_stage = staged_title
+        .preview
+        .staged()
+        .expect("the staged preview restored from project.json");
+    assert_eq!(restored_stage.base_revision, 0);
+    assert_eq!(
+        restored_stage.next.get("Name"),
+        Some(&fm_data::BoundValue::Text("Harbor".into()))
+    );
     let request = fm_protocol::TitlePreviewStateRequest {
         protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
         request_id: "status-1".into(),
@@ -3320,6 +3342,12 @@ fn title_preview_commands_persist_restore_and_report_state() {
     assert!(status.staged.is_some());
     assert!(status.live.is_empty());
     assert_eq!(status.policy, fm_protocol::TitlePreviewPolicy::RequireComplete);
+    let restored_status =
+        crate::sessions::title_preview_state_response(&request, staged_title, false);
+    assert_eq!(
+        restored_status.staged.unwrap().changes.len(),
+        status.staged.unwrap().changes.len()
+    );
 
     let committed = execute(
         &mut control,

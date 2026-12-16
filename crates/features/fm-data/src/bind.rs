@@ -480,6 +480,8 @@ pub enum BindingError {
     Format(FormatError),
     Visibility(VisibilityError),
     Image(ImageUriError),
+    /// An error diagnostic restored from a persisted preview document.
+    Restored(String),
 }
 
 impl fmt::Display for BindingError {
@@ -491,6 +493,7 @@ impl fmt::Display for BindingError {
             Self::Format(error) => error.fmt(formatter),
             Self::Visibility(error) => error.fmt(formatter),
             Self::Image(error) => error.fmt(formatter),
+            Self::Restored(message) => formatter.write_str(message),
         }
     }
 }

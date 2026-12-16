@@ -105,6 +105,7 @@ fn document() -> String {
             ("score".to_owned(), BoundValue::Number(3)),
             ("visible".to_owned(), BoundValue::Visible(true)),
         ]),
+        staged: None,
     }
     .to_document()
 }

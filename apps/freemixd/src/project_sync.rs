@@ -554,6 +554,7 @@ pub(crate) fn sync_project_titles(
         if title.preview.live().is_empty()
             && title.preview.revision() == 0
             && title.preview.policy() == fm_data::StagePolicy::RequireComplete
+            && title.preview.staged().is_none()
         {
             project.remove_preview_document(input);
         } else {

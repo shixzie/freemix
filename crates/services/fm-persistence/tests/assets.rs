@@ -399,6 +399,7 @@ fn preview_document(image: &str) -> String {
         policy: StagePolicy::RequireComplete,
         revision: 0,
         live: BTreeMap::from([("image".to_owned(), BoundValue::Image(image.into()))]),
+        staged: None,
     }
     .to_document()
 }

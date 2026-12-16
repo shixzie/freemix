@@ -5385,11 +5385,14 @@ live bound values, and staged per-field changes. `freemix-cli
 remote-title-preview <address> <input> status|stage|discard|commit` exposes
 those operations, and Studio's title data-row section stages the row draft,
 reads and shows the daemon's preview state, and commits or discards it beside
-the existing local row preview and atomic apply. Remaining gaps: there is no
-time-zone database or localization; image URIs are never fetched; a staged
-preview is runtime state (only committed live values, revision, and policy
-survive a daemon restart); and row-cursor binding exists in `fm-data` but not
-on the wire or in Studio. `GX-005` remains planned.
+the existing local row preview and atomic apply. The preview snapshot document
+also persists the staged preview (base revision, staged next values, and
+per-field report diagnostics), so a staged preview survives a daemon restart:
+the daemon syncs the staged document on stage, restores it on load, and reports
+the restored staged changes through `title_preview_state_request`. Remaining
+gaps: there is no time-zone database or localization; image URIs are never
+fetched; and row-cursor binding exists in `fm-data` but not on the wire or in
+Studio. `GX-005` remains planned.
 
 Current implementation boundary for item 5: `fm-playback` provides a
 fixture-backed `ListPlayer` that advances once per monotonic engine frame tick
