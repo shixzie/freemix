@@ -59,10 +59,12 @@ pub use native_grade::{
     DEFAULT_NATIVE_GRADE_LUT_EDGE, NativeGradeError, NativeGradeLut, NativeGradeRenderer,
 };
 pub use plan::{
-    CompilationReport, CompositionPlan, PlanError, PlanLayer, ReportEntry, compile_scene,
+    CompilationReport, CompositionPlan, GuideRouting, PlanError, PlanLayer, ReportEntry,
+    compile_scene, compile_scene_routed,
 };
 pub use safe_area::{
-    MAX_SAFE_AREA_GUIDES, SafeAreaError, SafeAreaPreset, preset_guides, push_preset_guides,
+    MAX_SAFE_AREA_GUIDES, ROUTED_GUIDE_COLOR, SafeAreaError, SafeAreaPreset, draw_guides,
+    preset_guides, push_preset_guides, route_guides, selection_guides,
 };
 pub use scene::{
     ChromaKey, Effect, InclusionError, Key, LumaKey, OutputInclusion, OutputTarget, RectMask,

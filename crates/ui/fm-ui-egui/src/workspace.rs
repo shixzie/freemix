@@ -1396,7 +1396,7 @@ impl StudioShell {
                     frame.pictures[bus.tap().index()],
                     frame.native_runtime,
                     state.view.as_ref().map_or(self.safe_area_guides(), |view| {
-                        crate::safe_areas::SafeAreaGuides::from_wire(view.safe_area_guides)
+                        crate::safe_areas::from_wire(view.safe_area_guides)
                     }),
                 );
                 if meters {

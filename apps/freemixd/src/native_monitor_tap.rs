@@ -171,7 +171,20 @@ impl NativeMonitorTap {
                     slot.in_flight = Some(NativeTapReadback { pending, ..started });
                     continue;
                 }
-                Ok(fm_gpu::NativeReadbackPoll::Ready(pixels)) => {
+                Ok(fm_gpu::NativeReadbackPoll::Ready(mut pixels)) => {
+                    if runtime
+                        .route_safe_area_guides(
+                            pixels.width,
+                            pixels.height,
+                            usize::try_from(pixels.stride).unwrap_or(usize::MAX),
+                            &mut pixels.bytes,
+                        )
+                        .is_err()
+                    {
+                        let tap_counters = &mut counters[tap.index()];
+                        tap_counters.failed = tap_counters.failed.saturating_add(1);
+                        continue;
+                    }
                     if pixels.width == u32::from(width)
                         && pixels.height == u32::from(height)
                         && let Ok(stride) = usize::try_from(pixels.stride)

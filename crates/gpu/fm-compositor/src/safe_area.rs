@@ -10,18 +10,21 @@
 //! dimension is derived with truncating integer division and never floating
 //! point.
 //!
-//! Output routing is unchanged. Guides reach a plan only when a scene is
-//! compiled for [`OutputTarget::Operator`](crate::OutputTarget);
+//! Output routing is operator-only by default. Guides reach a plan only when a
+//! scene is compiled for [`OutputTarget::Operator`](crate::OutputTarget);
 //! [`compile_scene`](crate::compile_scene) omits them from every other target.
-//! A caller that wants guides on another output must route them explicitly as
-//! overlay layers.
+//! A caller that wants guides on another output opts in explicitly with
+//! [`compile_scene_routed`](crate::compile_scene_routed) and
+//! [`GuideRouting::Explicit`](crate::GuideRouting), or burns a project's
+//! selection into a finished frame with [`route_guides`].
 
 use core::fmt;
 
-use fm_video::Rgba8;
+use fm_types::SafeAreaGuideSelection;
+use fm_video::{ImageFrame, Rgba8};
 
 use crate::plan::CompositionPlan;
-use crate::scene::{SafeAreaGuide, Scene};
+use crate::scene::{OutputTarget, SafeAreaGuide, Scene};
 
 /// Maximum number of safe-area guides one compiled plan retains.
 ///
@@ -30,6 +33,9 @@ use crate::scene::{SafeAreaGuide, Scene};
 /// does not bound [`Scene::push_safe_area`]; use [`push_preset_guides`] to add
 /// generated guides without exceeding the plan bound.
 pub const MAX_SAFE_AREA_GUIDES: usize = CompositionPlan::MAX_SAFE_AREAS;
+
+/// The opaque yellow every explicitly routed output guide is drawn in.
+pub const ROUTED_GUIDE_COLOR: Rgba8 = Rgba8::new(255, 255, 0, 255);
 
 /// Action-safe size as a percentage of each canvas dimension.
 const ACTION_SAFE_PERCENT: u32 = 93;
@@ -236,6 +242,107 @@ pub fn push_preset_guides(
     Ok(pushed)
 }
 
+/// The guide rectangles one project selection draws on a canvas, in operator
+/// order: action, title, the 4:3, 16:9, and 9:16 center cuts, then each custom
+/// rectangle. Every rectangle uses the same exact integer geometry as
+/// [`preset_guides`].
+///
+/// # Errors
+///
+/// The first geometry error of any selected guide, for example a custom
+/// rectangle that truncates to nothing on a tiny canvas.
+pub fn selection_guides(
+    selection: &SafeAreaGuideSelection,
+    canvas_width: u32,
+    canvas_height: u32,
+    color: Rgba8,
+) -> Result<Vec<SafeAreaGuide>, SafeAreaError> {
+    let mut presets = Vec::new();
+    if selection.action {
+        presets.push(SafeAreaPreset::Action);
+    }
+    if selection.title {
+        presets.push(SafeAreaPreset::Title);
+    }
+    for (enabled, aspect_width, aspect_height) in [
+        (selection.center_4_3, 4, 3),
+        (selection.center_16_9, 16, 9),
+        (selection.center_9_16, 9, 16),
+    ] {
+        if enabled {
+            presets.push(SafeAreaPreset::CenterCut {
+                aspect_width,
+                aspect_height,
+            });
+        }
+    }
+    presets.extend(
+        selection
+            .custom
+            .as_slice()
+            .iter()
+            .map(|guide| SafeAreaPreset::Custom {
+                x_basis_points: guide.x,
+                y_basis_points: guide.y,
+                width_basis_points: guide.width,
+                height_basis_points: guide.height,
+            }),
+    );
+    let mut guides = Vec::new();
+    for preset in presets {
+        guides.extend(preset_guides(canvas_width, canvas_height, preset, color)?);
+    }
+    Ok(guides)
+}
+
+/// Draws one-pixel guide outlines onto a copy of `frame`.
+///
+/// # Errors
+///
+/// [`SafeAreaError::OutsideFrame`] when a guide leaves the frame, or a frame
+/// construction error mapped to [`SafeAreaError::Frame`].
+pub fn draw_guides(
+    frame: &ImageFrame,
+    guides: &[SafeAreaGuide],
+) -> Result<ImageFrame, SafeAreaError> {
+    for guide in guides {
+        let fits = guide.width > 0
+            && guide.height > 0
+            && u64::from(guide.x) + u64::from(guide.width) <= u64::from(frame.width())
+            && u64::from(guide.y) + u64::from(guide.height) <= u64::from(frame.height());
+        if !fits {
+            return Err(SafeAreaError::OutsideFrame);
+        }
+    }
+    crate::cpu::draw_guide_outlines(frame.clone(), guides).map_err(|_| SafeAreaError::Frame)
+}
+
+/// Applies a project's explicit non-operator guide routing to one finished
+/// `frame` rendered for `target`.
+///
+/// Guides are operator-only by default: the frame is returned unchanged for
+/// [`OutputTarget::Operator`] (the console draws its own guides), when the
+/// selection does not route to outputs, or when no guide is selected. Only an
+/// explicit [`SafeAreaGuideSelection::outputs`] opt-in draws the selected
+/// guides onto Program, Preview, recording, and stream frames.
+///
+/// # Errors
+///
+/// The geometry or drawing error; a routed selection that cannot be drawn is
+/// refused, never skipped.
+pub fn route_guides(
+    frame: &ImageFrame,
+    selection: &SafeAreaGuideSelection,
+    target: OutputTarget,
+    color: Rgba8,
+) -> Result<ImageFrame, SafeAreaError> {
+    if target == OutputTarget::Operator || !selection.outputs || selection.is_empty() {
+        return Ok(frame.clone());
+    }
+    let guides = selection_guides(selection, frame.width(), frame.height(), color)?;
+    draw_guides(frame, &guides)
+}
+
 /// Typed safe-area guide generation errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SafeAreaError {
@@ -281,6 +388,10 @@ pub enum SafeAreaError {
         /// Canvas height the rectangle must fit inside.
         canvas_height: u32,
     },
+    /// A guide leaves the frame it is drawn onto.
+    OutsideFrame,
+    /// The guided frame could not be built.
+    Frame,
     /// Pushing the generated guides would exceed the plan capacity.
     TooManyGuides {
         /// Guides already present in the scene.
@@ -331,6 +442,10 @@ impl fmt::Display for SafeAreaError {
                  {width_basis_points}x{height_basis_points} basis points does not fit inside the \
                  {canvas_width}x{canvas_height} canvas"
             ),
+            Self::OutsideFrame => formatter.write_str("safe-area guide leaves the frame"),
+            Self::Frame => {
+                formatter.write_str("safe-area guides could not be drawn onto the frame")
+            }
             Self::TooManyGuides {
                 existing,
                 requested,

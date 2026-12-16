@@ -833,7 +833,7 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::ViewSafeAreasHover,
         t(
-            "Dibuja guías de acción, título y relación de aspecto solo para el operador sobre Programa y Previo; las salidas nunca las muestran",
+            "Dibuja guías de acción, título y relación de aspecto solo para el operador sobre Programa y Previo; las salidas nunca las muestran a menos que las enrutes allí",
         ),
     ),
     (Msg::ViewSafeAction, t("Acción segura (93%)")),
@@ -865,6 +865,59 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::ViewSafeOffHover,
         t("Apagar todas las guías de zonas seguras del operador"),
+    ),
+    (Msg::ViewSafeCustomHeading, t("Guías personalizadas")),
+    (
+        Msg::ViewSafeCustomHeadingHover,
+        t(
+            "Rectángulos de guía posicionados por el operador, en puntos básicos del lienzo (100 puntos básicos = 1%)",
+        ),
+    ),
+    (Msg::ViewSafeCustomAdd, t("Añadir guía personalizada")),
+    (
+        Msg::ViewSafeCustomAddHover,
+        t("Añade un rectángulo de guía personalizado centrado (hasta 8) que luego puedes colocar"),
+    ),
+    (Msg::ViewSafeCustomFull, t("Guías personalizadas completas")),
+    (
+        Msg::ViewSafeCustomFullHover,
+        t("Los 8 espacios de guías personalizadas están en uso; elimina uno para añadir otro"),
+    ),
+    (Msg::ViewSafeCustomX, t("X")),
+    (
+        Msg::ViewSafeCustomXHover,
+        t("Borde izquierdo en puntos básicos del ancho del lienzo (0 a 10000; 100 = 1%)"),
+    ),
+    (Msg::ViewSafeCustomY, t("Y")),
+    (
+        Msg::ViewSafeCustomYHover,
+        t("Borde superior en puntos básicos del alto del lienzo (0 a 10000; 100 = 1%)"),
+    ),
+    (Msg::ViewSafeCustomW, t("An")),
+    (
+        Msg::ViewSafeCustomWHover,
+        t(
+            "Ancho en puntos básicos del ancho del lienzo (1 a 10000); la guía debe quedar dentro del lienzo",
+        ),
+    ),
+    (Msg::ViewSafeCustomH, t("Al")),
+    (
+        Msg::ViewSafeCustomHHover,
+        t(
+            "Alto en puntos básicos del alto del lienzo (1 a 10000); la guía debe quedar dentro del lienzo",
+        ),
+    ),
+    (Msg::ViewSafeCustomRemove, t("Quitar guía")),
+    (
+        Msg::ViewSafeCustomRemoveHover,
+        t("Quitar esta guía personalizada"),
+    ),
+    (Msg::ViewSafeOutputs, t("Enviar guías a las salidas")),
+    (
+        Msg::ViewSafeOutputsHover,
+        t(
+            "Enruta explícitamente las guías seleccionadas a las salidas que no son del operador (Programa, grabaciones, transmisiones, salidas lógicas); desactivado por defecto para que la audiencia nunca las vea",
+        ),
     ),
     (Msg::LayoutBuiltInHover, t("Diseño incorporado: {what}")),
     (Msg::LayoutSavedHeading, t("Diseños guardados")),

@@ -20,6 +20,7 @@ pub mod paged;
 pub mod production_clock;
 pub mod reel;
 pub mod replay;
+mod safe_area;
 mod scaling;
 pub mod screen_capture;
 pub mod still;
@@ -47,6 +48,10 @@ pub use production_clock::{
     MAX_PROJECT_CLOCKS, ProjectClock, ProjectClockDirection, ProjectClockError, ProjectClockKind,
     ProjectClockOverrun, ProjectDurationFormat, ProjectSessionKind, ProjectTimeFormat,
     validate_project_clocks,
+};
+pub use safe_area::{
+    CustomGuide, CustomGuideError, CustomGuides, FULL_BASIS_POINTS, MAX_CUSTOM_GUIDES,
+    SafeAreaGuideSelection,
 };
 pub use scaling::{OutputScaling, ParseOutputScalingError, ScaledViewport};
 pub use target::{InputTarget, TargetBindings};

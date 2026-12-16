@@ -1083,7 +1083,7 @@ impl std::fmt::Display for RenameSceneError {
 
 impl std::error::Error for RenameSceneError {}
 
-pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(112);
+pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(113);
 
 /// Maximum stored scoreboard documents on one project (GX-003).
 pub const MAX_SCOREBOARDS: usize = 256;
@@ -1174,7 +1174,7 @@ pub struct Project {
     fade_to_black_output_durations: BTreeMap<OutputId, u32>,
     fade_to_black_curve: fm_types::FadeToBlackCurve,
     /// The operator safe-area guides this show's consoles draw (SW-014,
-    /// schema 112).
+    /// schema 113).
     safe_area_guides: crate::SafeAreaGuideSelection,
     display_outputs:
         BTreeMap<fm_types::display::DisplayOutputSlot, fm_types::display::DisplayOutputConfig>,
@@ -1800,7 +1800,7 @@ impl Project {
     }
 
     /// The operator safe-area guides this show's consoles draw (SW-014,
-    /// schema 112).
+    /// schema 113).
     #[must_use]
     pub const fn safe_area_guides(&self) -> crate::SafeAreaGuideSelection {
         self.safe_area_guides

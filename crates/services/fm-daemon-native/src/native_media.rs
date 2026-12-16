@@ -47,11 +47,11 @@ use fm_compositor::{
     GridLayout, MultiviewSourceFrame, NativeCompositionError, NativeCompositionRenderer,
     NativeFadeToBlackError, NativeFadeToBlackRenderer, NativeGradeError, NativeGradeLut,
     NativeGradeRenderer, NativeSourceFrame, NativeStingerError, NativeStingerRenderer,
-    NativeTransitionError, NativeTransitionRenderer, OutputTarget, PlanError,
+    NativeTransitionError, NativeTransitionRenderer, OutputTarget, PlanError, ROUTED_GUIDE_COLOR,
     RectMask as CompositorRectMask, Rgba8 as CompositorRgba8, Rotation as CompositorRotation,
     Scene as CompositorScene, SourceId, SourceLayer, StingerFramePlan, StingerPlanError, Transform,
     TransitionError, TransitionKind, TransitionPlan, compile_grid_scene_fitted, compile_scene,
-    plan_grid,
+    plan_grid, route_guides,
 };
 use fm_engine::{CompiledProjectGrades, FrameResult};
 use fm_frame::{
@@ -74,7 +74,8 @@ use fm_switcher::{
     TransitionKind as SwitcherTransitionKind,
 };
 use fm_types::{
-    AudioFormat, FrameRate, InputId, OutputId, SampleFormat, SceneId, TimeBase, VideoDimensions,
+    AudioFormat, FrameRate, InputId, OutputId, SafeAreaGuideSelection, SampleFormat, SceneId,
+    TimeBase, VideoDimensions,
 };
 
 use fm_overlay_layout::{overlay_border_width, overlay_transform};
@@ -2378,6 +2379,7 @@ pub enum NativeMediaError {
     Stinger(NativeStingerError),
     FadeToBlack(NativeFadeToBlackError),
     Grade(NativeGradeError),
+    SafeArea(fm_compositor::SafeAreaError),
 }
 
 impl fmt::Display for NativeMediaError {
@@ -2395,6 +2397,9 @@ impl fmt::Display for NativeMediaError {
                 write!(formatter, "native Fade-to-Black setup failed: {error}")
             }
             Self::Grade(error) => write!(formatter, "native colour grade setup failed: {error}"),
+            Self::SafeArea(error) => {
+                write!(formatter, "native safe-area guide routing failed: {error}")
+            }
         }
     }
 }
@@ -2410,6 +2415,7 @@ impl Error for NativeMediaError {
             Self::Stinger(error) => Some(error),
             Self::FadeToBlack(error) => Some(error),
             Self::Grade(error) => Some(error),
+            Self::SafeArea(error) => Some(error),
         }
     }
 }
@@ -2417,6 +2423,12 @@ impl Error for NativeMediaError {
 impl From<NativeGradeError> for NativeMediaError {
     fn from(value: NativeGradeError) -> Self {
         Self::Grade(value)
+    }
+}
+
+impl From<fm_compositor::SafeAreaError> for NativeMediaError {
+    fn from(value: fm_compositor::SafeAreaError) -> Self {
+        Self::SafeArea(value)
     }
 }
 
@@ -8461,6 +8473,7 @@ pub struct NativeMediaRuntime {
     grade_renderer: NativeGradeRenderer,
     project_rendering: AtomicBool,
     project_frames: Mutex<NativeProjectFrameState>,
+    safe_area_guides: Mutex<SafeAreaGuideSelection>,
 }
 
 /// Completion and slot accounting for bounded native project rendering.
@@ -8566,6 +8579,7 @@ impl NativeMediaRuntime {
             grade_renderer,
             project_rendering: AtomicBool::new(false),
             project_frames: Mutex::new(NativeProjectFrameState::default()),
+            safe_area_guides: Mutex::new(SafeAreaGuideSelection::default()),
         })
     }
 
@@ -8573,6 +8587,51 @@ impl NativeMediaRuntime {
     #[must_use]
     pub const fn context(&self) -> &NativeContext {
         &self.context
+    }
+
+    /// Replaces the project's operator safe-area guide selection used when
+    /// native output readbacks are routed to non-operator outputs (SW-014).
+    pub fn set_safe_area_guides(&self, guides: SafeAreaGuideSelection) {
+        *self
+            .safe_area_guides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = guides;
+    }
+
+    /// Burns the explicitly routed safe-area guides into one native RGB(A)
+    /// readback when the project routes guides to non-operator outputs.
+    /// A selection with `outputs` off leaves the pixels untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns the guide geometry, frame layout, or routing failure; a routed
+    /// selection that cannot be drawn is refused rather than skipped.
+    pub fn route_safe_area_guides(
+        &self,
+        width: u32,
+        height: u32,
+        stride: usize,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), NativeMediaError> {
+        let selection = *self
+            .safe_area_guides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !selection.outputs || selection.is_empty() {
+            return Ok(());
+        }
+        let frame = fm_video::ImageFrame::new(width, height, stride, std::mem::take(bytes))
+            .map_err(|_| fm_compositor::SafeAreaError::Frame)?;
+        match route_guides(&frame, &selection, OutputTarget::Record, ROUTED_GUIDE_COLOR) {
+            Ok(routed) => {
+                *bytes = routed.pixels().to_vec();
+                Ok(())
+            }
+            Err(error) => {
+                *bytes = frame.pixels().to_vec();
+                Err(error.into())
+            }
+        }
     }
 
     /// Bakes and uploads the non-identity grades of `grades`, the compiled

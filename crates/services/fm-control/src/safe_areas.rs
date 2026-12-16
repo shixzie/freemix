@@ -4,26 +4,14 @@ use fm_engine::{EngineCommand, EngineEvent};
 use fm_model::SafeAreaGuideSelection;
 use fm_protocol::{CommandPayload, EventPayload, WireSafeAreaGuides};
 
-/// The wire form of a model selection.
+/// The wire form of a model selection (the type is shared).
 pub(super) const fn wire(guides: SafeAreaGuideSelection) -> WireSafeAreaGuides {
-    WireSafeAreaGuides {
-        action: guides.action,
-        title: guides.title,
-        center_4_3: guides.center_4_3,
-        center_16_9: guides.center_16_9,
-        center_9_16: guides.center_9_16,
-    }
+    guides
 }
 
-/// The model form of a wire selection.
+/// The model form of a wire selection (the type is shared).
 pub(super) const fn model(guides: WireSafeAreaGuides) -> SafeAreaGuideSelection {
-    SafeAreaGuideSelection {
-        action: guides.action,
-        title: guides.title,
-        center_4_3: guides.center_4_3,
-        center_16_9: guides.center_16_9,
-        center_9_16: guides.center_9_16,
-    }
+    guides
 }
 
 /// The engine command of a safe-area payload.

@@ -241,7 +241,7 @@ pub enum StudioIntent {
     /// padlocked, undoable project edit.
     SetInputVideoDelay { input: InputId, frames: u32 },
     /// Replaces the project's operator safe-area guide selection (SW-014,
-    /// Protocol 2.172); a padlocked, undoable project edit.
+    /// Protocol 2.173); a padlocked, undoable project edit.
     SetSafeAreaGuides {
         guides: fm_protocol::WireSafeAreaGuides,
     },
@@ -2356,6 +2356,9 @@ pub struct StudioShell {
     /// This console's operator safe-area guides (SW-014); local to the
     /// console and never part of Program or any output.
     safe_area_guides: safe_areas::SafeAreaGuides,
+    /// Custom guides being dragged or typed in the safe-area menu, committed
+    /// as one edit when the control is released.
+    custom_guide_draft: Option<fm_types::CustomGuides>,
     show_shortcuts: bool,
     show_about: bool,
     toasts: toasts::ToastQueue,
@@ -3213,6 +3216,7 @@ impl Default for StudioShell {
             stinger_editor: stinger_config::StingerEditor::default(),
             layout: ConsoleLayout::default(),
             safe_area_guides: safe_areas::SafeAreaGuides::default(),
+            custom_guide_draft: None,
             show_shortcuts: false,
             show_about: false,
             toasts: toasts::ToastQueue::default(),

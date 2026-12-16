@@ -507,7 +507,7 @@ pub struct ProjectSnapshot {
     pub fade_to_black_output_durations: Vec<(OutputId, u32)>,
     /// How automatic Fade-to-Black moves ease (Protocol 2.48).
     pub fade_to_black_curve: fm_protocol::FadeToBlackCurve,
-    /// The operator safe-area guides (Protocol 2.172).
+    /// The operator safe-area guides (Protocol 2.173).
     pub safe_area_guides: fm_protocol::WireSafeAreaGuides,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
@@ -845,7 +845,7 @@ pub enum DurableChange {
     FadeToBlackCurveChanged {
         curve: fm_protocol::FadeToBlackCurve,
     },
-    /// The operator safe-area guides changed (Protocol 2.172).
+    /// The operator safe-area guides changed (Protocol 2.173).
     SafeAreaGuidesChanged {
         guides: fm_protocol::WireSafeAreaGuides,
     },
@@ -1421,7 +1421,7 @@ pub struct ProjectState {
     fade_to_black_output_durations: Vec<(OutputId, u32)>,
     /// How automatic Fade-to-Black moves ease (Protocol 2.48).
     fade_to_black_curve: fm_protocol::FadeToBlackCurve,
-    /// The operator safe-area guides (Protocol 2.172).
+    /// The operator safe-area guides (Protocol 2.173).
     safe_area_guides: fm_protocol::WireSafeAreaGuides,
     /// Every configured logical output (Protocol 2.157).
     logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
@@ -1667,7 +1667,7 @@ impl ProjectState {
         self.fade_to_black_curve
     }
 
-    /// Returns the operator safe-area guides (Protocol 2.172).
+    /// Returns the operator safe-area guides (Protocol 2.173).
     #[must_use]
     pub const fn safe_area_guides(&self) -> fm_protocol::WireSafeAreaGuides {
         self.safe_area_guides
@@ -2110,7 +2110,7 @@ pub struct ClientView {
     pub fade_to_black_output_durations: Vec<(OutputId, u32)>,
     /// How automatic Fade-to-Black moves ease (Protocol 2.48).
     pub fade_to_black_curve: fm_protocol::FadeToBlackCurve,
-    /// The operator safe-area guides (Protocol 2.172).
+    /// The operator safe-area guides (Protocol 2.173).
     pub safe_area_guides: fm_protocol::WireSafeAreaGuides,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,

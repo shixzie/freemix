@@ -720,6 +720,141 @@ impl StudioShell {
         }
     }
 
+    /// View -> Safe-area guides: the preset switches, the custom rectangles in
+    /// basis points, and the explicit output route. Each change sends one
+    /// project edit; a custom value being dragged or typed is held as a draft
+    /// and committed once, so one adjustment is one undo step.
+    #[allow(clippy::too_many_lines)] // one row per guide control, kept together
+    fn safe_area_menu(
+        &mut self,
+        ui: &mut Ui,
+        state: &StudioUiState,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        use fm_types::{CustomGuide, MAX_CUSTOM_GUIDES};
+        let l = self.locale;
+        let mut guides = state.view.as_ref().map_or(self.safe_area_guides, |view| {
+            crate::safe_areas::from_wire(view.safe_area_guides)
+        });
+        let before = guides;
+        let draft = &mut self.custom_guide_draft;
+        ui.menu_button(l.text(Msg::ViewSafeAreas), |ui| {
+            ui.checkbox(&mut guides.action, l.text(Msg::ViewSafeAction))
+                .on_hover_text(l.text(Msg::ViewSafeActionHover));
+            ui.checkbox(&mut guides.title, l.text(Msg::ViewSafeTitle))
+                .on_hover_text(l.text(Msg::ViewSafeTitleHover));
+            ui.separator();
+            ui.checkbox(&mut guides.center_4_3, l.text(Msg::ViewSafe43))
+                .on_hover_text(l.text(Msg::ViewSafe43Hover));
+            ui.checkbox(&mut guides.center_16_9, l.text(Msg::ViewSafe169))
+                .on_hover_text(l.text(Msg::ViewSafe169Hover));
+            ui.checkbox(&mut guides.center_9_16, l.text(Msg::ViewSafe916))
+                .on_hover_text(l.text(Msg::ViewSafe916Hover));
+            ui.separator();
+            ui.label(l.text(Msg::ViewSafeCustomHeading))
+                .on_hover_text(l.text(Msg::ViewSafeCustomHeadingHover));
+            let mut custom = draft.unwrap_or(guides.custom);
+            let mut editing = false;
+            let mut edited = false;
+            let mut removed = None;
+            for index in 0..custom.len() {
+                let stored = custom.as_slice()[index];
+                let mut values = [stored.x, stored.y, stored.width, stored.height];
+                ui.horizontal(|ui| {
+                    for (slot, (label, hover)) in [
+                        (Msg::ViewSafeCustomX, Msg::ViewSafeCustomXHover),
+                        (Msg::ViewSafeCustomY, Msg::ViewSafeCustomYHover),
+                        (Msg::ViewSafeCustomW, Msg::ViewSafeCustomWHover),
+                        (Msg::ViewSafeCustomH, Msg::ViewSafeCustomHHover),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        ui.label(l.text(label)).on_hover_text(l.text(hover));
+                        let response = ui
+                            .add(
+                                egui::DragValue::new(&mut values[slot])
+                                    .range(0..=fm_types::FULL_BASIS_POINTS)
+                                    .speed(10.0),
+                            )
+                            .on_hover_text(l.text(hover));
+                        editing |= response.dragged() || response.has_focus();
+                        edited |= response.changed();
+                    }
+                    if ui
+                        .button(l.text(Msg::ViewSafeCustomRemove))
+                        .on_hover_text(l.text(Msg::ViewSafeCustomRemoveHover))
+                        .clicked()
+                    {
+                        removed = Some(index);
+                    }
+                });
+                let fixed = CustomGuide::clamped(values[0], values[1], values[2], values[3]);
+                if fixed != stored {
+                    // A move onto another guide is refused and keeps the old one.
+                    let _ = custom.replace(index, fixed);
+                }
+            }
+            if let Some(index) = removed {
+                custom.remove(index);
+                guides.custom = custom;
+                *draft = None;
+            } else if edited || (draft.is_some() && editing) {
+                *draft = Some(custom);
+            }
+            if !editing && let Some(held) = draft.take() {
+                guides.custom = held;
+            }
+            let full = guides.custom.len() >= MAX_CUSTOM_GUIDES;
+            let (add_label, add_hover) = if full {
+                (Msg::ViewSafeCustomFull, Msg::ViewSafeCustomFullHover)
+            } else {
+                (Msg::ViewSafeCustomAdd, Msg::ViewSafeCustomAddHover)
+            };
+            if ui
+                .add_enabled(!full, Button::new(l.text(add_label)))
+                .on_hover_text(l.text(add_hover))
+                .clicked()
+            {
+                for step in 0..16_u16 {
+                    let candidate = CustomGuide::clamped(
+                        1_000 + 100 * step,
+                        1_000 + 100 * step,
+                        8_000_u16.saturating_sub(100 * step).max(100),
+                        8_000_u16.saturating_sub(100 * step).max(100),
+                    );
+                    if guides.custom.push(candidate).is_ok() {
+                        break;
+                    }
+                }
+                *draft = None;
+            }
+            ui.separator();
+            ui.checkbox(&mut guides.outputs, l.text(Msg::ViewSafeOutputs))
+                .on_hover_text(l.text(Msg::ViewSafeOutputsHover));
+            ui.separator();
+            if ui
+                .add_enabled(!guides.is_empty(), Button::new(l.text(Msg::ViewSafeOff)))
+                .on_hover_text(l.text(Msg::ViewSafeOffHover))
+                .clicked()
+            {
+                guides = crate::safe_areas::SafeAreaGuides {
+                    outputs: guides.outputs,
+                    ..crate::safe_areas::SafeAreaGuides::NONE
+                };
+                *draft = None;
+            }
+        })
+        .response
+        .on_hover_text(l.text(Msg::ViewSafeAreasHover));
+        if guides != before {
+            self.safe_area_guides = guides;
+            intents.push(StudioIntent::SetSafeAreaGuides {
+                guides: crate::safe_areas::to_wire(guides),
+            });
+        }
+    }
+
     #[allow(clippy::too_many_lines)] // one row per view action, kept together for scanning
     fn view_menu(&mut self, ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<StudioIntent>) {
         let l = self.locale;
@@ -778,45 +913,7 @@ impl StudioShell {
         ui.menu_button(l.text(Msg::ViewLayouts), |ui| self.layouts_menu(ui))
             .response
             .on_hover_text(l.text(Msg::ViewLayoutsHover));
-        let mut guides = state.view.as_ref().map_or(self.safe_area_guides, |view| {
-            crate::safe_areas::SafeAreaGuides::from_wire(view.safe_area_guides)
-        });
-        let before = guides;
-        ui.menu_button(l.text(Msg::ViewSafeAreas), |ui| {
-            ui.checkbox(&mut guides.action, l.text(Msg::ViewSafeAction))
-                .on_hover_text(l.text(Msg::ViewSafeActionHover));
-            ui.checkbox(&mut guides.title, l.text(Msg::ViewSafeTitle))
-                .on_hover_text(l.text(Msg::ViewSafeTitleHover));
-            ui.separator();
-            ui.checkbox(&mut guides.center_4_3, l.text(Msg::ViewSafe43))
-                .on_hover_text(l.text(Msg::ViewSafe43Hover));
-            ui.checkbox(&mut guides.center_16_9, l.text(Msg::ViewSafe169))
-                .on_hover_text(l.text(Msg::ViewSafe169Hover));
-            ui.checkbox(&mut guides.center_9_16, l.text(Msg::ViewSafe916))
-                .on_hover_text(l.text(Msg::ViewSafe916Hover));
-            ui.separator();
-            if ui
-                .add_enabled(!guides.is_empty(), Button::new(l.text(Msg::ViewSafeOff)))
-                .on_hover_text(l.text(Msg::ViewSafeOffHover))
-                .clicked()
-            {
-                guides = crate::safe_areas::SafeAreaGuides {
-                    action: false,
-                    title: false,
-                    center_4_3: false,
-                    center_16_9: false,
-                    center_9_16: false,
-                };
-            }
-        })
-        .response
-        .on_hover_text(l.text(Msg::ViewSafeAreasHover));
-        if guides != before {
-            self.safe_area_guides = guides;
-            intents.push(StudioIntent::SetSafeAreaGuides {
-                guides: guides.to_wire(),
-            });
-        }
+        self.safe_area_menu(ui, state, intents);
         ui.checkbox(&mut self.layout.show_status_bar, l.text(Msg::ViewStatusBar))
             .on_hover_text(l.text(Msg::ViewStatusBarHover));
         ui.separator();

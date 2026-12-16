@@ -1,12 +1,14 @@
-//! Operator safe-area guide selection in `project.json` (SW-014, schema 112).
+//! Operator safe-area guide selection in `project.json` (SW-014, schema 113).
 //!
 //! ```text
-//! "safe_area_guides": "action,title,9:16"
+//! "safe_area_guides": "action,title,9:16,rect:500:250:9000:7500,outputs"
 //! ```
 //!
 //! The value is the canonical token list: `-` for none, else comma-separated
-//! `action`, `title`, `4:3`, `16:9`, and `9:16` in that order. An absent key
-//! selects title safe, the console's historical default.
+//! `action`, `title`, `4:3`, `16:9`, and `9:16`, up to eight custom
+//! `rect:X:Y:W:H` rectangles in basis points, and `outputs` for explicit
+//! non-operator routing. An absent key selects title safe, the console's
+//! historical default.
 
 use fm_model::SafeAreaGuideSelection;
 
@@ -35,7 +37,7 @@ pub(crate) fn parse_safe_area_guides(
     };
     SafeAreaGuideSelection::from_tokens(&text).ok_or_else(|| {
         syntax(
-            "safe_area_guides must be \"-\" or a comma-separated subset of action, title, 4:3, 16:9, 9:16",
+            "safe_area_guides must be \"-\" or comma-separated action, title, 4:3, 16:9, 9:16, rect:X:Y:W:H, and outputs tokens",
         )
     })
 }

@@ -184,7 +184,7 @@ pub fn clock_control(
     }
 }
 
-/// Prints the daemon's operator safe-area guides (SW-014, Protocol 2.172).
+/// Prints the daemon's operator safe-area guides (SW-014, Protocol 2.173).
 pub fn safe_area_guides(address: SocketAddr) -> RemoteResult<()> {
     let remote = Remote::connect(address, Role::Viewer)?;
     let state = remote

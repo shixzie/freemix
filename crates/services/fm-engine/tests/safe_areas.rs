@@ -53,13 +53,18 @@ fn safe_area_guides_are_a_project_edit_with_undo_and_redo() {
         engine.show().safe_area_guides(),
         SafeAreaGuideSelection::default()
     );
-    let all = SafeAreaGuideSelection {
+    let mut all = SafeAreaGuideSelection {
         action: true,
         title: true,
         center_4_3: true,
         center_16_9: true,
         center_9_16: true,
+        ..SafeAreaGuideSelection::NONE
     };
+    all.custom
+        .push(fm_model::CustomGuide::new(500, 250, 9000, 7500).unwrap())
+        .unwrap();
+    all.outputs = true;
     let events = execute(
         &mut engine,
         "set",

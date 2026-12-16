@@ -1,4 +1,4 @@
-//! SW-014: operator safe-area guides round-trip at Protocol 2.172.
+//! SW-014: operator safe-area guides round-trip at Protocol 2.173.
 
 use fm_protocol::{
     CURRENT_PROTOCOL_VERSION, CommandMessage, CommandPayload, EditHistoryStatus, EngineIdentity,
@@ -19,16 +19,20 @@ fn round_trip(payload: CommandPayload) {
     assert_eq!(decode_line(&line).unwrap(), message);
 }
 
+fn rich_selection() -> WireSafeAreaGuides {
+    let mut guides = WireSafeAreaGuides::from_tokens(
+        "action,title,4:3,16:9,9:16,rect:500:250:9000:7500,rect:0:0:100:100,outputs",
+    )
+    .unwrap();
+    assert_eq!(guides.custom.len(), 2);
+    guides.outputs = true;
+    guides
+}
+
 #[test]
 fn set_safe_area_guides_round_trips_every_switch() {
     round_trip(CommandPayload::SetSafeAreaGuides {
-        guides: WireSafeAreaGuides {
-            action: true,
-            title: true,
-            center_4_3: false,
-            center_16_9: true,
-            center_9_16: true,
-        },
+        guides: rich_selection(),
     });
     round_trip(CommandPayload::SetSafeAreaGuides {
         guides: WireSafeAreaGuides::NONE,
@@ -37,13 +41,7 @@ fn set_safe_area_guides_round_trips_every_switch() {
 
 #[test]
 fn changed_event_round_trips_the_selection() {
-    let guides = WireSafeAreaGuides {
-        action: true,
-        title: false,
-        center_4_3: true,
-        center_16_9: false,
-        center_9_16: true,
-    };
+    let guides = rich_selection();
     let message = WireMessage::Event(EventMessage {
         cursor: EventCursor {
             engine: EngineIdentity {
@@ -62,18 +60,29 @@ fn changed_event_round_trips_the_selection() {
 
 #[test]
 fn the_wire_token_list_is_canonical_and_strict() {
-    let all = WireSafeAreaGuides {
-        action: true,
-        title: true,
-        center_4_3: true,
-        center_16_9: true,
-        center_9_16: true,
-    };
-    assert_eq!(all.tokens(), "action,title,4:3,16:9,9:16");
+    let all = rich_selection();
+    assert_eq!(
+        all.tokens(),
+        "action,title,4:3,16:9,9:16,rect:500:250:9000:7500,rect:0:0:100:100,outputs"
+    );
     assert_eq!(WireSafeAreaGuides::from_tokens(&all.tokens()), Some(all));
     assert_eq!(WireSafeAreaGuides::default().tokens(), "title");
     assert_eq!(WireSafeAreaGuides::NONE.tokens(), "-");
-    for invalid in ["", "title,title", "safe", "16:8"] {
+    let routed_only = WireSafeAreaGuides::from_tokens("outputs").unwrap();
+    assert!(routed_only.is_empty() && routed_only.outputs);
+    assert_eq!(routed_only.tokens(), "outputs");
+    for invalid in [
+        "",
+        "title,title",
+        "safe",
+        "16:8",
+        "outputs,outputs",
+        "rect:1:2:3",
+        "rect:0:0:0:1",
+        "rect:5000:0:5001:1",
+        "rect:1:1:1:1,rect:1:1:1:1",
+        "-,title",
+    ] {
         assert_eq!(WireSafeAreaGuides::from_tokens(invalid), None, "{invalid}");
     }
 }

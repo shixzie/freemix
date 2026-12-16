@@ -410,13 +410,22 @@ impl NativeLiveLan {
             return;
         };
         let sequence = audio.timing().sequence();
-        let frame = match runtime.readback_program_blocking(readback, texture) {
+        let mut frame = match runtime.readback_program_blocking(readback, texture) {
             Ok(frame) => frame,
             Err(error) => {
                 self.fail(&format!("readback:{error}"));
                 return;
             }
         };
+        if let Err(error) = runtime.route_safe_area_guides(
+            frame.width,
+            frame.height,
+            usize::try_from(frame.stride).unwrap_or(usize::MAX),
+            &mut frame.rgba,
+        ) {
+            self.fail(&format!("safe-area:{error}"));
+            return;
+        }
         if frame.width.checked_mul(4) != Some(frame.stride)
             || frame.width != readback.width()
             || frame.height != readback.height()

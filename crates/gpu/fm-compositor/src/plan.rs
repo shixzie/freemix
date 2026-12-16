@@ -236,6 +236,24 @@ pub enum ReportEntry {
         count: usize,
         target: OutputTarget,
     },
+    /// The scene's guides were explicitly routed onto a non-operator target
+    /// ([`GuideRouting::Explicit`]).
+    SafeAreasRouted {
+        count: usize,
+        target: OutputTarget,
+    },
+}
+
+/// Which targets a compiled plan draws a scene's safe-area guides on.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum GuideRouting {
+    /// Only [`OutputTarget::Operator`] draws guides; every other target omits
+    /// them. This is the default and what [`compile_scene`] uses.
+    #[default]
+    OperatorOnly,
+    /// Every target draws the guides: the explicit opt-in that burns the
+    /// selected guides into Program, recordings, streams, and outputs.
+    Explicit,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -411,6 +429,25 @@ pub fn compile_scene(
     scene: &Scene,
     target: OutputTarget,
 ) -> Result<(CompositionPlan, CompilationReport), PlanError> {
+    compile_scene_routed(scene, target, GuideRouting::OperatorOnly)
+}
+
+/// Compiles a scene like [`compile_scene`], with explicit control over which
+/// targets draw the scene's safe-area guides.
+///
+/// [`GuideRouting::OperatorOnly`] keeps guides on the operator plan alone.
+/// [`GuideRouting::Explicit`] additionally retains them for every other
+/// target and reports [`ReportEntry::SafeAreasRouted`]; the native GPU
+/// compositor still refuses such a plan with a typed error rather than
+/// dropping the guides.
+///
+/// # Errors
+/// Returns a typed error if any retained operation is malformed or exceeds a limit.
+pub fn compile_scene_routed(
+    scene: &Scene,
+    target: OutputTarget,
+    routing: GuideRouting,
+) -> Result<(CompositionPlan, CompilationReport), PlanError> {
     validate_safe_areas(scene)?;
 
     let mut retained = Vec::new();
@@ -474,6 +511,12 @@ pub fn compile_scene(
     let safe_areas = if target == OutputTarget::Operator {
         entries.push(ReportEntry::SafeAreasIncluded {
             count: scene.safe_areas().len(),
+        });
+        scene.safe_areas().to_vec()
+    } else if routing == GuideRouting::Explicit {
+        entries.push(ReportEntry::SafeAreasRouted {
+            count: scene.safe_areas().len(),
+            target,
         });
         scene.safe_areas().to_vec()
     } else {

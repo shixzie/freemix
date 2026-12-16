@@ -462,6 +462,28 @@ pub struct SimulatedMonitorTap {
     sequences: [u64; 2],
 }
 
+/// Burns an explicitly routed safe-area selection into one simulated
+/// Program or Preview picture; operator-only selections leave it untouched.
+fn routed_output_picture(
+    image: Option<Arc<ImageFrame>>,
+    project: &Project,
+    tap: MonitorTap,
+) -> Option<Arc<ImageFrame>> {
+    let guides = project.safe_area_guides();
+    if !guides.outputs || guides.is_empty() {
+        return image;
+    }
+    let picture = image?;
+    let target = if tap == MonitorTap::Program {
+        fm_compositor::OutputTarget::Program
+    } else {
+        fm_compositor::OutputTarget::Preview
+    };
+    fm_compositor::route_guides(&picture, &guides, target, fm_compositor::ROUTED_GUIDE_COLOR)
+        .ok()
+        .map(Arc::new)
+}
+
 impl SimulatedMonitorTap {
     /// A tap rendering title inputs from `titles`.
     pub fn with_titles(titles: Arc<TitleAssets>) -> Self {
@@ -582,6 +604,9 @@ impl SimulatedMonitorTap {
                     .and_then(|program| fm_compositor::apply_grade(&program, grade).ok())
                     .map(Arc::new);
             }
+            // An explicit output route burns the selected guides into the
+            // realized Program and Preview pictures (SW-014).
+            image = routed_output_picture(image, project, tap);
             let Some(image) = image else {
                 continue;
             };
@@ -1630,6 +1655,53 @@ mod tests {
         );
         assert_eq!(frames.len(), 2);
         assert_eq!(decode(&frames[0].1).sequence, 2);
+    }
+
+    #[test]
+    fn explicit_output_routing_burns_guides_into_the_simulated_monitor() {
+        let mut project = project(1_920, 1_080);
+        let baseline: BTreeMap<MonitorTap, ([u8; 4], [u8; 4])> = {
+            let mut plain = SimulatedMonitorTap::default();
+            let frames =
+                plain.poll_state(state(1, 1, 2), &project, &server(), Instant::now(), true);
+            let mut pixel_at_origin = BTreeMap::new();
+            for (tap, bytes) in &frames {
+                let image = decode(bytes);
+                pixel_at_origin.insert(*tap, (pixel(&image, 0, 0), pixel(&image, 1, 1)));
+            }
+            pixel_at_origin
+        };
+        for (tap_id, (origin, interior)) in &baseline {
+            assert_ne!(*origin, [255, 255, 0, 255], "{tap_id:?}");
+            assert_ne!(*interior, [255, 255, 0, 255], "{tap_id:?}");
+        }
+        project.set_safe_area_guides(
+            fm_model::SafeAreaGuideSelection::from_tokens("rect:0:0:10000:10000,outputs").unwrap(),
+        );
+        let mut tap = SimulatedMonitorTap::default();
+        let frames = tap.poll_state(state(1, 1, 2), &project, &server(), Instant::now(), true);
+        assert_eq!(frames.len(), 2);
+        for (tap_id, bytes) in frames {
+            let image = decode(&bytes);
+            assert_eq!(tap_id, image.tap);
+            let (_, interior) = baseline[&tap_id];
+            assert_eq!(pixel(&image, 0, 0), [255, 255, 0, 255], "{tap_id:?}");
+            assert_eq!(pixel(&image, 1, 1), interior, "{tap_id:?}");
+        }
+        // Operator-only selection keeps the simulated output clean.
+        project.set_safe_area_guides(
+            fm_model::SafeAreaGuideSelection::from_tokens("rect:0:0:10000:10000").unwrap(),
+        );
+        let mut tap = SimulatedMonitorTap::default();
+        let frames = tap.poll_state(state(1, 1, 2), &project, &server(), Instant::now(), true);
+        let program = frames
+            .iter()
+            .find(|(tap_id, _)| *tap_id == MonitorTap::Program)
+            .unwrap();
+        assert_eq!(
+            pixel(&decode(&program.1), 0, 0),
+            baseline[&MonitorTap::Program].0
+        );
     }
 
     #[test]

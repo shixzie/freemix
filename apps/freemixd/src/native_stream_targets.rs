@@ -1557,7 +1557,17 @@ impl<'frame> FrameReadbacks<'frame> {
         let index = if let Some(index) = self.position(program, owner) {
             index
         } else {
-            let readback = runtime.readback_program_blocking(owner, program)?;
+            let mut readback = runtime.readback_program_blocking(owner, program)?;
+            runtime.route_safe_area_guides(
+                readback.width,
+                readback.height,
+                usize::try_from(readback.stride).map_err(|_| {
+                    freemixd::native_media::NativeMediaError::SafeArea(
+                        fm_compositor::SafeAreaError::Frame,
+                    )
+                })?,
+                &mut readback.rgba,
+            )?;
             self.read
                 .push((program, owner.width(), owner.height(), readback));
             self.read.len() - 1
@@ -1574,10 +1584,21 @@ impl<'frame> FrameReadbacks<'frame> {
         owner: &mut NativeProgramReadback,
         program: &NativeTexture,
     ) -> Result<fm_gpu::DiagnosticReadback, freemixd::native_media::NativeMediaError> {
-        match self.position(program, owner) {
-            Some(index) => Ok(self.read.swap_remove(index).3),
-            None => runtime.readback_program_blocking(owner, program),
+        if let Some(index) = self.position(program, owner) {
+            return Ok(self.read.swap_remove(index).3);
         }
+        let mut readback = runtime.readback_program_blocking(owner, program)?;
+        runtime.route_safe_area_guides(
+            readback.width,
+            readback.height,
+            usize::try_from(readback.stride).map_err(|_| {
+                freemixd::native_media::NativeMediaError::SafeArea(
+                    fm_compositor::SafeAreaError::Frame,
+                )
+            })?,
+            &mut readback.rgba,
+        )?;
+        Ok(readback)
     }
 }
 

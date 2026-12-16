@@ -743,11 +743,20 @@ fn draw_safe_areas(
     output: ImageFrame,
     plan: &CompositionPlan,
 ) -> Result<ImageFrame, CpuExecutionError> {
-    if plan.safe_areas().is_empty() {
+    draw_guide_outlines(output, plan.safe_areas())
+}
+
+/// Draws one-pixel guide outlines onto a copy of `output`; an empty slice
+/// returns it unchanged.
+pub(crate) fn draw_guide_outlines(
+    output: ImageFrame,
+    guides: &[crate::SafeAreaGuide],
+) -> Result<ImageFrame, CpuExecutionError> {
+    if guides.is_empty() {
         return Ok(output);
     }
     let mut bytes = output.pixels().to_vec();
-    for guide in plan.safe_areas() {
+    for guide in guides {
         let right = guide.x + guide.width - 1;
         let bottom = guide.y + guide.height - 1;
         for x in guide.x..=right {

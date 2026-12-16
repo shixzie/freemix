@@ -143,7 +143,7 @@ impl SavedPreferences {
                 }
                 key if key.starts_with("safe_areas.") => {
                     let mut guides = saved.safe_area_guides.unwrap_or_default();
-                    if guides.apply_preference(key, value) {
+                    if fm_ui_egui::safe_areas::apply_preference(&mut guides, key, value) {
                         saved.safe_area_guides = Some(guides);
                     }
                 }
@@ -218,10 +218,10 @@ impl SavedPreferences {
             }
         }
         if let Some(guides) = self.safe_area_guides {
-            for (key, value) in guides.preference_entries() {
+            for (key, value) in fm_ui_egui::safe_areas::preference_entries(&guides) {
                 text.push_str(key);
                 text.push_str(" = ");
-                text.push_str(value);
+                text.push_str(&value);
                 text.push('\n');
             }
         }

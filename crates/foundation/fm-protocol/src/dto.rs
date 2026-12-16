@@ -2255,7 +2255,7 @@ pub enum CommandPayload {
         curve: crate::FadeToBlackCurve,
     },
     /// Replaces the operator safe-area guide selection (SW-014, Protocol
-    /// 2.172). A padlocked, undoable project edit.
+    /// 2.173). A padlocked, undoable project edit.
     SetSafeAreaGuides {
         guides: crate::WireSafeAreaGuides,
     },
@@ -2865,7 +2865,7 @@ pub struct SnapshotMessage {
     /// How automatic Fade-to-Black moves ease (Protocol 2.48).
     pub fade_to_black_curve: crate::FadeToBlackCurve,
     /// The operator safe-area guides every console draws (SW-014, Protocol
-    /// 2.172).
+    /// 2.173).
     pub safe_area_guides: crate::WireSafeAreaGuides,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<crate::WireLogicalOutputConfig>,
@@ -3122,7 +3122,7 @@ pub enum EventPayload {
         curve: crate::FadeToBlackCurve,
     },
     /// The operator safe-area guide selection changed, including through an
-    /// undo or redo (SW-014, Protocol 2.172).
+    /// undo or redo (SW-014, Protocol 2.173).
     SafeAreaGuidesChanged {
         guides: crate::WireSafeAreaGuides,
     },

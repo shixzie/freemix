@@ -5710,16 +5710,10 @@ fn model_secondary_mix_source_text(source: fm_model::SecondaryMixSource) -> Stri
     }
 }
 
-fn model_safe_area_guides(
+const fn model_safe_area_guides(
     guides: fm_protocol::WireSafeAreaGuides,
 ) -> fm_model::SafeAreaGuideSelection {
-    fm_model::SafeAreaGuideSelection {
-        action: guides.action,
-        title: guides.title,
-        center_4_3: guides.center_4_3,
-        center_16_9: guides.center_16_9,
-        center_9_16: guides.center_9_16,
-    }
+    guides
 }
 
 pub(crate) fn inspect_engine(path: &Path) -> AppResult<ProjectEngine> {
@@ -7499,6 +7493,17 @@ fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> 
         Some(grade) => fm_compositor::apply_grade(&mixed, grade)?,
         None => mixed,
     };
+    // Safe-area guides are operator-only unless the project explicitly routes
+    // them to outputs (SW-014); a routed guide that cannot be drawn fails the
+    // render instead of being skipped.
+    let guides = project.project.safe_area_guides();
+    let frame = fm_compositor::route_guides(
+        &frame,
+        &guides,
+        fm_compositor::OutputTarget::Program,
+        fm_compositor::ROUTED_GUIDE_COLOR,
+    )
+    .map_err(|error| AppFailure(format!("cannot draw the routed safe-area guides: {error}")))?;
     write_title_frame(output, &frame)?;
     println!(
         "rendered {}x{} Program input {} to {}",
@@ -8718,8 +8723,8 @@ Usage:
   freemix-cli remote-ftb-curve <127.0.0.1:port> <linear|ease> [--key <key>] [--expect <revision>]
   freemix-cli safe-area-guides <show.freemix>
   freemix-cli remote-safe-area-guides <127.0.0.1:port>
-  freemix-cli safe-area-guides-set <show.freemix> <-|action,title,4:3,16:9,9:16> [--key <key>] [--expect <revision>]
-  freemix-cli remote-safe-area-guides-set <127.0.0.1:port> <-|action,title,4:3,16:9,9:16> [--key <key>] [--expect <revision>]
+  freemix-cli safe-area-guides-set <show.freemix> <-|action,title,4:3,16:9,9:16,rect:X:Y:W:H,outputs> [--key <key>] [--expect <revision>]
+  freemix-cli remote-safe-area-guides-set <127.0.0.1:port> <-|action,title,4:3,16:9,9:16,rect:X:Y:W:H,outputs> [--key <key>] [--expect <revision>]
   freemix-cli secondary-mixes <show.freemix>
   freemix-cli secondary-mix-set <show.freemix> <mix:2..=16> <name> <preview_program|output_only> <program:input:ID|mix:N> [preview:input:ID|mix:N] [--key <key>] [--expect <revision>]
   freemix-cli secondary-mix-clear <show.freemix> <mix:2..=16> [--key <key>] [--expect <revision>]

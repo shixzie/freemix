@@ -1,8 +1,9 @@
 use fm_compositor::{
-    CompositionPlan, MAX_SAFE_AREA_GUIDES, OutputTarget, ReportEntry, Rgba8, SafeAreaError,
-    SafeAreaGuide, SafeAreaPreset, Scene, compile_scene, execute_cpu, preset_guides,
-    push_preset_guides,
+    CompositionPlan, GuideRouting, MAX_SAFE_AREA_GUIDES, OutputTarget, ReportEntry, Rgba8,
+    SafeAreaError, SafeAreaGuide, SafeAreaPreset, Scene, compile_scene, compile_scene_routed,
+    draw_guides, execute_cpu, preset_guides, push_preset_guides, route_guides, selection_guides,
 };
+use fm_types::{CustomGuide, SafeAreaGuideSelection};
 
 const BACKGROUND: Rgba8 = Rgba8::new(0, 0, 0, 255);
 const YELLOW: Rgba8 = Rgba8::new(255, 255, 0, 255);
@@ -399,4 +400,162 @@ fn preset_generation_is_deterministic_across_calls() {
         Ok(2)
     );
     assert_eq!(scene.safe_areas(), &first[..]);
+}
+
+fn selection(tokens: &str) -> SafeAreaGuideSelection {
+    SafeAreaGuideSelection::from_tokens(tokens).unwrap()
+}
+
+#[test]
+fn a_selection_generates_presets_then_custom_guides_in_operator_order() {
+    let all = selection("outputs,rect:500:250:9000:7500,9:16,action,title,16:9,4:3");
+    let guides = selection_guides(&all, 1920, 1080, YELLOW).unwrap();
+    assert_eq!(
+        guides,
+        [
+            guide(67, 38, 1785, 1004, YELLOW),
+            guide(96, 54, 1728, 972, YELLOW),
+            guide(240, 0, 1440, 1080, YELLOW),
+            guide(0, 0, 1920, 1080, YELLOW),
+            guide(656, 0, 608, 1080, YELLOW),
+            guide(96, 27, 1728, 810, YELLOW),
+        ]
+    );
+    assert!(guides.len() <= MAX_SAFE_AREA_GUIDES);
+    // The largest selection stays inside the plan bound.
+    let customs = (0..8)
+        .map(|index| format!("rect:{index}:0:100:100"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let full = selection(&format!("action,title,4:3,16:9,9:16,{customs}"));
+    assert_eq!(
+        selection_guides(&full, 1920, 1080, YELLOW).unwrap().len(),
+        13
+    );
+    assert!(
+        selection_guides(&SafeAreaGuideSelection::NONE, 1920, 1080, YELLOW)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_selection_refuses_a_custom_guide_that_truncates_to_nothing() {
+    let tiny = selection("rect:0:0:1:1");
+    assert_eq!(
+        selection_guides(&tiny, 10, 10, YELLOW),
+        Err(SafeAreaError::CustomGuideEmpty {
+            width: 0,
+            height: 0
+        })
+    );
+    // Shared pixel geometry agrees with the compositor for every canvas.
+    let guide = CustomGuide::new(333, 777, 4001, 1999).unwrap();
+    for (width, height) in [(1920, 1080), (1080, 1920), (7, 5), (641, 479), (4096, 2160)] {
+        let compositor = preset_guides(width, height, custom(333, 777, 4001, 1999), YELLOW);
+        match (guide.pixels(width, height), compositor) {
+            (Some([x, y, w, h]), Ok(guides)) => {
+                assert_eq!(guides, [SafeAreaGuide::new(x, y, w, h, YELLOW)]);
+            }
+            (None, Err(_)) => {}
+            (shared, compositor) => panic!("{width}x{height}: {shared:?} vs {compositor:?}"),
+        }
+    }
+}
+
+#[test]
+fn explicit_routing_draws_guides_on_every_target_and_the_default_does_not() {
+    let mut scene = Scene::new(64, 36, BACKGROUND).unwrap();
+    push_preset_guides(&mut scene, SafeAreaPreset::Title, YELLOW).unwrap();
+    // Title safe at 64x36 is 57x32 at (3, 2).
+    for target in [
+        OutputTarget::Program,
+        OutputTarget::Preview,
+        OutputTarget::Record,
+        OutputTarget::Stream,
+    ] {
+        let (default, _) =
+            compile_scene_routed(&scene, target, GuideRouting::OperatorOnly).unwrap();
+        assert!(default.safe_areas().is_empty(), "{target:?}");
+        assert_eq!(GuideRouting::default(), GuideRouting::OperatorOnly);
+        let (routed, report) =
+            compile_scene_routed(&scene, target, GuideRouting::Explicit).unwrap();
+        assert_eq!(routed.safe_areas().len(), 1, "{target:?}");
+        assert!(
+            report
+                .entries()
+                .contains(&ReportEntry::SafeAreasRouted { count: 1, target }),
+            "{target:?}"
+        );
+        assert_eq!(
+            execute_cpu(&routed, &[]).unwrap().pixel(3, 2),
+            Some(YELLOW),
+            "{target:?}"
+        );
+    }
+    // The operator target is unchanged by either routing.
+    for routing in [GuideRouting::OperatorOnly, GuideRouting::Explicit] {
+        let (operator, report) =
+            compile_scene_routed(&scene, OutputTarget::Operator, routing).unwrap();
+        assert_eq!(operator.safe_areas().len(), 1);
+        assert!(
+            report
+                .entries()
+                .contains(&ReportEntry::SafeAreasIncluded { count: 1 })
+        );
+    }
+}
+
+#[test]
+fn route_guides_burns_only_an_explicit_nonempty_selection_into_non_operator_frames() {
+    let blank = Scene::new(64, 36, BACKGROUND).unwrap();
+    let (plan, _) = compile_scene(&blank, OutputTarget::Program).unwrap();
+    let frame = execute_cpu(&plan, &[]).unwrap();
+    let routed = selection("title,outputs");
+    let operator_only = selection("title");
+    let outputs_without_guides = selection("outputs");
+    for target in [
+        OutputTarget::Program,
+        OutputTarget::Preview,
+        OutputTarget::Record,
+        OutputTarget::Stream,
+    ] {
+        assert_eq!(
+            route_guides(&frame, &operator_only, target, YELLOW).unwrap(),
+            frame,
+            "{target:?}"
+        );
+        assert_eq!(
+            route_guides(&frame, &outputs_without_guides, target, YELLOW).unwrap(),
+            frame,
+            "{target:?}"
+        );
+        let drawn = route_guides(&frame, &routed, target, YELLOW).unwrap();
+        assert_eq!(drawn.pixel(3, 2), Some(YELLOW), "{target:?}");
+        assert_eq!(drawn.pixel(59, 33), Some(YELLOW), "{target:?}");
+        assert_eq!(drawn.pixel(0, 0), Some(BACKGROUND), "{target:?}");
+        assert_eq!(drawn.pixel(30, 17), Some(BACKGROUND), "{target:?}");
+    }
+    // The console draws its own guides, so the operator frame is untouched.
+    assert_eq!(
+        route_guides(&frame, &routed, OutputTarget::Operator, YELLOW).unwrap(),
+        frame
+    );
+    // A routed guide that cannot be drawn is refused, never skipped.
+    assert_eq!(
+        route_guides(
+            &frame,
+            &selection("rect:0:0:1:1,outputs"),
+            OutputTarget::Program,
+            YELLOW
+        ),
+        Err(SafeAreaError::CustomGuideEmpty {
+            width: 0,
+            height: 0
+        })
+    );
+    assert_eq!(
+        draw_guides(&frame, &[guide(60, 30, 10, 10, YELLOW)]),
+        Err(SafeAreaError::OutsideFrame)
+    );
 }

@@ -4704,7 +4704,7 @@ fn parse_fade_to_black_output(
 }
 
 /// `safe-area-guides` and `safe-area-guides-set <tokens>`, with their
-/// `remote-` forms (SW-014, Protocol 2.172).
+/// `remote-` forms (SW-014, Protocol 2.173).
 fn parse_safe_area_guides(
     command: &str,
     mut arguments: impl Iterator<Item = String>,

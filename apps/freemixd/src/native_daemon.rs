@@ -395,6 +395,7 @@ impl NativeDaemon {
             Some(context) => NativeMediaRuntime::from_context_blocking(context)?,
             None => NativeMediaRuntime::new_blocking([platform_native_backend()])?,
         });
+        runtime.set_safe_area_guides(stored.project().safe_area_guides());
         let mut master = master;
         for input in file_inputs {
             master.attach_pushed_audio(input)?;
@@ -3017,6 +3018,8 @@ impl NativeDaemon {
         // Accepted StreamStart commands start on this frame boundary, before
         // the frame is produced, so the first fed pair is the next real frame.
         self.start_pending_streams();
+        self.runtime
+            .set_safe_area_guides(control.show().safe_area_guides());
         let (compiled_grades, grade_revision) = self.compiled_grades(control);
         let slideshow_job = self.slideshow_job(control);
         // A Preview feed needs a committed Preview picture even when no
