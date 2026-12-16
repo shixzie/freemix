@@ -6634,8 +6634,8 @@ repeated jog keys accelerate from one frame to thirty, and console actions
 now play at 25, 50, 75, or 100 percent, select any of the eight recorded
 angles on either player, and toggle live/recorded; a Replay input shows its
 angle's live picture from the native daemon's latest source frame while live,
-and any recorded transport returns it to the cued event (Protocol 2.156);
-live audio is not yet routed through the Replay input. The typed surface's
+plays that angle's live audio through its own strip too, and any recorded
+transport returns it to the cued event (Protocol 2.156). The typed surface's
 explicit channel-selection profile remains; the native daemon samples
 its replay root's free space and reports the predicted recording time at the
 observed write rate (Protocol 2.125, shown in Studio and the CLI), and a

@@ -2826,6 +2826,17 @@ impl NativeDaemon {
         for (input, frame) in self.documents.take_completed() {
             self.video.ingest_frame(input, frame).map_err(AppFailure)?;
         }
+        // A Replay input in live mode hears its angle's live audio through
+        // its own strip (OR-012). Keep each recorded source's block for this
+        // frame so a live Replay input can take a copy without consuming the
+        // source's own push.
+        let replay_sources: std::collections::BTreeSet<InputId> = if self.replay.is_some() {
+            control.replay_settings().sources.iter().copied().collect()
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let mut live_replay_audio: std::collections::BTreeMap<InputId, AudioBlock> =
+            std::collections::BTreeMap::new();
         for presented in self.files.take_completed() {
             if let Some(frame) = presented.video {
                 self.video
@@ -2833,6 +2844,9 @@ impl NativeDaemon {
                     .map_err(AppFailure)?;
             }
             if let Some(audio) = &presented.audio {
+                if replay_sources.contains(&presented.input) {
+                    live_replay_audio.insert(presented.input, audio.clone());
+                }
                 self.audio
                     .push_frame_audio(presented.input, presented.frame, audio)
                     .map_err(AppFailure)?;
@@ -2938,9 +2952,25 @@ impl NativeDaemon {
                     .map_err(AppFailure)?;
             }
             if let Some(audio) = &pulled.audio {
+                if replay_sources.contains(&pulled.input) {
+                    live_replay_audio.insert(pulled.input, audio.clone());
+                }
                 self.audio
                     .push_frame_audio(pulled.input, projected.frame.get(), audio)
                     .map_err(AppFailure)?;
+            }
+        }
+        for (input, block) in
+            crate::native_replay::live_replay_audio_routes(&projected.replay, &live_replay_audio)
+        {
+            if let Err(error) = self
+                .audio
+                .push_frame_audio(input, projected.frame.get(), block)
+            {
+                eprintln!(
+                    "FREEMIXD_REPLAY_FAILURE\tv=1\tinput={input}\tfailure={}",
+                    diagnostic_field(&format!("audio:{error}"))
+                );
             }
         }
         self.titles.observe_frame(projected);

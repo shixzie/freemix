@@ -610,6 +610,28 @@ fn native_daemon_records_replay_segments_and_plays_an_event_at_half_speed() {
     });
     level(&mut client, "a quiet Program back in slow motion", false);
 
+    // Live mode routes the angle's live audio through the Replay input's own
+    // strip too (OR-012): the camera's live tone is heard while live and goes
+    // quiet when the input returns to its paused recorded event.
+    client.replay(ReplayOperation::Live {
+        input: wire(PLAYER),
+        live: true,
+    });
+    level(
+        &mut client,
+        "the live camera tone through the Replay input",
+        true,
+    );
+    client.replay(ReplayOperation::Live {
+        input: wire(PLAYER),
+        live: false,
+    });
+    level(
+        &mut client,
+        "a quiet recorded Replay input after leaving live",
+        false,
+    );
+
     // Auto return (Protocol 2.116): played to its end on Program, the
     // Replay input hands Program back to the live camera, on the daemon's
     // cue clock.

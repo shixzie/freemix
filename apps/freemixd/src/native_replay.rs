@@ -49,8 +49,8 @@
 //! Limitations: the recorded picture is each source's newest decoded
 //! picture when the frame is realized (for a media file that can be a few
 //! frames ahead of what aired). A Replay input in live mode (Protocol 2.156)
-//! shows its angle's newest decoded picture; the source's live audio is not
-//! yet routed through the Replay input.
+//! shows its angle's newest decoded picture and plays that angle's live
+//! audio through its own strip.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -1320,6 +1320,23 @@ pub(crate) fn silence(
     .ok()
 }
 
+/// Pairs every live Replay input with its angle's live audio block for one
+/// frame, so the daemon can push a copy through the Replay input's own strip.
+pub(crate) fn live_replay_audio_routes<'a>(
+    replays: &[EngineReplayFrame],
+    live_audio: &'a BTreeMap<InputId, AudioBlock>,
+) -> Vec<(InputId, &'a AudioBlock)> {
+    replays
+        .iter()
+        .filter(|replay| replay.live)
+        .filter_map(|replay| {
+            let angle = replay.angle?;
+            let block = live_audio.get(&angle)?;
+            Some((replay.input, block))
+        })
+        .collect()
+}
+
 /// What a Replay input shows.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Shown {
@@ -1650,6 +1667,44 @@ mod tests {
 
     fn input(value: u128) -> InputId {
         InputId::new(NonZeroU128::new(value).unwrap())
+    }
+
+    #[test]
+    fn live_replay_audio_routes_the_angles_live_block_only_while_live() {
+        let rate = FrameRate::new(25, 1).unwrap();
+        let block = recorded_audio(
+            rate,
+            ClockDomainId::new(NonZeroU128::new(9).unwrap()),
+            0,
+            &[vec![0.25; 1_920], vec![0.25; 1_920]],
+        )
+        .unwrap();
+        let mut live_audio = BTreeMap::new();
+        live_audio.insert(input(1), block.clone());
+        let replay = |input_id, angle, live| EngineReplayFrame {
+            input: input_id,
+            event: Some(1),
+            angle,
+            source_frame: Some(10),
+            location: None,
+            speed: ReplaySpeed::Full,
+            rate_milli: 0,
+            shuttling: false,
+            playing: false,
+            live,
+        };
+        let routes = live_replay_audio_routes(
+            &[
+                replay(input(9), Some(input(1)), true),
+                replay(input(10), Some(input(1)), false),
+                replay(input(11), Some(input(2)), true),
+                replay(input(12), None, true),
+            ],
+            &live_audio,
+        );
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].0, input(9));
+        assert_eq!(*routes[0].1, block);
     }
 
     #[test]
