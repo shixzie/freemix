@@ -225,7 +225,15 @@ fn a_frame_resolves_configured_secondary_mixes_and_follow_video_audio() {
         panic!("a background plan");
     };
     assert_eq!(background.primary, FeedLayer::Input(input(3)));
-    assert_eq!(plan.audio, AudioSource::Input(input(3)));
+    assert_eq!(
+        plan.audio,
+        AudioSource::Mix(fm_switcher::MixAudio {
+            primary: fm_switcher::MixAudioSource::Input(input(3)),
+            secondary: None,
+            numerator: 0,
+            denominator: 1,
+        })
+    );
 }
 
 #[test]
