@@ -4577,8 +4577,10 @@ Protocol 2.179 forwards those expiries to subscribed clients as
 frame. Frame results also report which titles had scoreboard-bound fields
 refreshed, and a native daemon's frame loop requests a project fold when that
 happens so `project.json` checkpoints carry tick-derived fields and scoreboard
-documents promptly. Remaining gaps: the simulated daemon still persists
-tick-derived fields on its next command/checkpoint; crawls have no rasterized
+documents promptly, and the simulated daemon folds the same checkpoint from
+its idle snapshot when a tick dirties scoreboard-bound fields, so both daemons
+persist tick-derived fields and scoreboard documents into `project.json`
+without waiting for the next command. Remaining gaps: crawls have no rasterized
 engine output or config-editing
 protocol command beyond item texts. Studio's title editor now has a
 scoreboard section that reads the selected title's daemon state and offers

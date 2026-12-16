@@ -1495,10 +1495,14 @@ pub(super) fn run(
             shutdown_peers(&mut peers, control, &ShutdownQueue::Replace);
             return Err(error);
         }
-        if control.borrow_mut().take_scoreboard_dirty()
-            && let Some(progress) = progress.as_mut()
-        {
-            progress.request_fold();
+        if control.borrow_mut().take_scoreboard_dirty() {
+            if let Some(progress) = progress.as_mut() {
+                progress.request_fold();
+            } else if let Err(error) =
+                persist_simulated_scoreboard_checkpoint(control, store, durable)
+            {
+                eprintln!("FREEMIXD_JOURNAL\tv=1\tcheckpoint=scoreboard\terror={error}");
+            }
         }
         // Display outputs follow the project's slots after every command
         // and frame, and their presenter's state flows back as runtime
@@ -2562,6 +2566,23 @@ fn title_row_values(value: &fm_data::DataValue) -> Result<Vec<fm_protocol::Title
                 .ok_or_else(|| format!("field {field:?} is not a scalar value"))
         })
         .collect()
+}
+
+/// Folds tick-derived scoreboard fields and state into the simulated
+/// daemon's durable project and checkpoint (GX-003).
+pub(crate) fn persist_simulated_scoreboard_checkpoint(
+    control: &SharedControl,
+    store: &dyn DurableStore,
+    durable: &mut StoredProject,
+) -> AppResult<()> {
+    let snapshot = control
+        .borrow()
+        .idle_engine_snapshot()
+        .map_err(|error| crate::AppFailure(format!("scoreboard checkpoint snapshot: {error}")))?;
+    let updated = crate::command_window::stored_project_checkpoint(durable, &snapshot)?;
+    store.checkpoint(&updated)?;
+    *durable = updated;
+    Ok(())
 }
 
 pub(crate) fn scoreboard_wire_state(

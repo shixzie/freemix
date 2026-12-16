@@ -857,7 +857,6 @@ impl NativeProgress {
 
     /// Folds the durable project on the next pass that can, whatever the
     /// cadence says. Only a native daemon's screen capture grants ask.
-    #[cfg(feature = "native-media")]
     pub(crate) fn request_fold(&mut self) {
         self.fold_requested = true;
     }

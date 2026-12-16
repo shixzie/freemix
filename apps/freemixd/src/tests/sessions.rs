@@ -3402,7 +3402,12 @@ fn scoreboard_commands_persist_restore_and_report_state() {
         width: 64,
         height: 18,
         background: fm_titles::Color::TRANSPARENT,
-        fields: Vec::new(),
+        fields: vec![fm_titles::FieldDefinition {
+            id: fm_titles::FieldId::new(NonZeroU128::new(1).unwrap()),
+            name: "clock".into(),
+            default: fm_titles::FieldValue::Text(String::new()),
+            exposed: true,
+        }],
         elements: Vec::new(),
         animation: fm_titles::TitleAnimation::default(),
     };
@@ -3413,7 +3418,11 @@ fn scoreboard_commands_persist_restore_and_report_state() {
         kind: InputKind::Title(fm_model::TitleInput {
             template_uri: "asset://titles/scoreboard.fmtitle".into(),
             field_revision: 0,
-            fields: Vec::new(),
+            fields: vec![fm_model::TitleFieldEntry {
+                id: fm_model::TitleFieldId::new(NonZeroU128::new(1).unwrap()),
+                value: fm_model::TitleFieldValue::Text(String::new()),
+                revision: 0,
+            }],
         }),
         required_capabilities: Vec::new(),
     });
@@ -3591,6 +3600,24 @@ fn scoreboard_commands_persist_restore_and_report_state() {
             .score,
         3
     );
+    for _ in 0..32 {
+        control.tick(&server).unwrap();
+    }
+    assert!(control.take_scoreboard_dirty());
+    crate::sessions::persist_simulated_scoreboard_checkpoint(
+        &Rc::new(RefCell::new(control)),
+        &store,
+        &mut durable,
+    )
+    .unwrap();
+    let fresh = restore_engine_with_titles(&durable, &assets).unwrap();
+    let title = fresh.show().title(test_input_id(3)).unwrap();
+    assert!(title.fields.revision() > 1);
+    let clock = title
+        .fields
+        .value(fm_titles::FieldId::new(NonZeroU128::new(1).unwrap()))
+        .cloned();
+    assert!(matches!(clock, Some(fm_titles::FieldValue::Text(text)) if !text.is_empty()));
 }
 
 /// GX-003, Protocol 2.179: crawl documents restore into the engine, crawl
