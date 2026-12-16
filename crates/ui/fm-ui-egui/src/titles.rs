@@ -81,6 +81,7 @@ pub(crate) struct TitlesPanel {
     row_preview: Option<String>,
     row_keep_live: bool,
     crawl_draft: String,
+    crawl_document_draft: String,
     crawl_loaded: Option<(InputId, String)>,
     scoreboard_loaded: Option<(InputId, String, u64)>,
     home_name: String,
@@ -861,6 +862,7 @@ impl TitlesPanel {
             .is_none_or(|(input, request)| *input != title || request != &response.request_id)
         {
             self.crawl_draft = response.texts.join("\n");
+            self.crawl_document_draft = response.document.clone().unwrap_or_default();
             self.crawl_loaded = Some((title, response.request_id.clone()));
         }
         ui.add(
@@ -888,6 +890,24 @@ impl TitlesPanel {
                     texts,
                 });
             }
+        }
+        ui.add(
+            egui::TextEdit::multiline(&mut self.crawl_document_draft)
+                .desired_rows(4)
+                .hint_text(l.text(Msg::CrawlDocumentHint)),
+        );
+        if ui
+            .add_enabled(
+                presentation.can_edit,
+                egui::Button::new(l.text(Msg::CrawlDocumentApply)),
+            )
+            .clicked()
+            && !self.crawl_document_draft.trim().is_empty()
+        {
+            intents.push(StudioIntent::SetCrawlDocument {
+                input: title,
+                document: self.crawl_document_draft.clone(),
+            });
         }
     }
 
@@ -3559,13 +3579,14 @@ mod tests {
         let mut panel = TitlesPanel::default();
         let (texts, intents) = draw_panel(&context, &mut panel, &state, 1.0);
         assert!(intents.is_empty(), "{intents:?}");
-        for expected in ["Crawl ticker", "Apply crawl texts"] {
+        for expected in ["Crawl ticker", "Apply crawl texts", "Apply crawl document"] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "missing {expected:?} in {texts:?}"
             );
         }
         assert_eq!(panel.crawl_draft, "First\nSecond");
+        assert_eq!(panel.crawl_document_draft, "freemix-crawl 1\n");
     }
 
     /// Protocol 2.59: the shell turns the input thumbnail feed on once the    /// Protocol 2.59: the shell turns the input thumbnail feed on once the

@@ -1552,6 +1552,8 @@ messages! {
     CrawlNone => t("No crawl on this title"),
     CrawlHint => t("One crawl item per line"),
     CrawlApply => t("Apply crawl texts"),
+    CrawlDocumentHint => t("Canonical crawl document with configuration and items"),
+    CrawlDocumentApply => t("Apply crawl document"),
     CrawlError => t("Crawl state unavailable: {error}"),
     TitlePending => t("Waiting for the server…"),
     TitleOpSave => t("Save"),

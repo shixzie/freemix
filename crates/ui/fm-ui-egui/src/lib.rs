@@ -278,6 +278,9 @@ pub enum StudioIntent {
     RequestCrawlState { input: InputId },
     /// Replaces a title's crawl item texts (GX-003).
     SetCrawlTexts { input: InputId, texts: Vec<String> },
+    /// Replaces a title's whole crawl from its canonical document (GX-003,
+    /// Protocol 2.181).
+    SetCrawlDocument { input: InputId, document: String },
     /// Delays one input's video in frames (IN-022, Protocol 2.160); a
     /// padlocked, undoable project edit.
     SetInputVideoDelay { input: InputId, frames: u32 },

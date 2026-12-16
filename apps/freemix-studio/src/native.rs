@@ -2040,14 +2040,18 @@ fn handle_worker_intent(
         | StudioIntent::DiscardTitlePreview { input }
         | StudioIntent::InitScoreboard { input, .. }
         | StudioIntent::ScoreboardAction { input, .. }
-        | StudioIntent::SetCrawlTexts { input, .. } => Some(*input),
+        | StudioIntent::SetCrawlTexts { input, .. }
+        | StudioIntent::SetCrawlDocument { input, .. } => Some(*input),
         _ => None,
     };
     let refresh_scoreboard = matches!(
         &intent,
         StudioIntent::InitScoreboard { .. } | StudioIntent::ScoreboardAction { .. }
     );
-    let refresh_crawl = matches!(&intent, StudioIntent::SetCrawlTexts { .. });
+    let refresh_crawl = matches!(
+        &intent,
+        StudioIntent::SetCrawlTexts { .. } | StudioIntent::SetCrawlDocument { .. }
+    );
     let title_request = intent.title_request();
     if recovery.terminal_uncertainties.len() == TERMINAL_UNCERTAINTY_CAPACITY {
         recovery.visible_error = Some(format!(
@@ -3307,6 +3311,10 @@ fn intent_payload(
         StudioIntent::SetCrawlTexts { input, texts } => CommandPayload::Crawl {
             input: WireInputId::from_domain(input),
             operation: fm_protocol::CrawlOperation::SetTexts { texts },
+        },
+        StudioIntent::SetCrawlDocument { input, document } => CommandPayload::Crawl {
+            input: WireInputId::from_domain(input),
+            operation: fm_protocol::CrawlOperation::SetDocument { document },
         },
         StudioIntent::RequestCrawlState { .. } => {
             return Err("A crawl state read is not a command".to_owned());

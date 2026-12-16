@@ -3693,6 +3693,11 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (Msg::CrawlHint, t("Un elemento de arrastre por línea")),
     (Msg::CrawlApply, t("Aplicar textos de arrastre")),
     (
+        Msg::CrawlDocumentHint,
+        t("Documento canónico de arrastre con configuración y elementos"),
+    ),
+    (Msg::CrawlDocumentApply, t("Aplicar documento de arrastre")),
+    (
         Msg::CrawlError,
         t("Estado de arrastre no disponible: {error}"),
     ),
