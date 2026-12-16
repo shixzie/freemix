@@ -152,8 +152,9 @@ there come before any new breadth below.
     edits recording in a dockable Replay panel, and the CLI has local and
     remote `replay` and `replay-set` plus `remote-replay-do`, with argument
     validation for sources, retention, and the storage root. Segments now
-    record each source's own audio, which a Replay input plays at 100%
-    (slow motion stays silent). Each Replay input now carries a playlist
+    record each source's own audio, which a Replay input plays at 25, 50,
+    75, or 100 percent while playing forward (paused, cued, and shuttling
+    stay silent). Each Replay input now carries a playlist
     of up to sixteen events with their own angle and speed (Protocol 2.119),
     played back to back into the same player, in Studio, the CLI, and on the
     wire. Two Replay inputs can now be linked for A/B playback (Protocol
@@ -6724,11 +6725,13 @@ has local and remote `replay` and `replay-set` plus `remote-replay-do`, with
 typed argument validation for sources, retention, and the storage root.
 Each recorded frame now carries the source's own audio of that frame
 (before its strip, fader, and the mix, as stereo; a source without audio
-records silence), and a Replay input playing forward at 100% plays each
-shown frame's recorded audio through its own strip, while slow motion and a
-paused or cued player stay silent (the unit test reads a recorded tone back
-from a segment; the native test hears the camera's tone on Program at 100%
-and silence in slow motion). Every segment's audio is read from its first
+records silence), and a Replay input playing forward at 25, 50, 75, or 100
+percent plays its recorded audio through its own strip, time-stretching slow
+motion continuously at the playback speed, while a paused, cued, or
+shuttling player stays silent (the unit tests read a recorded tone back from
+a segment and check the slow-motion stretch; the native test hears the
+camera's tone on Program at slow motion and at 100%). Every segment's audio
+is read from its first
 video frame, which the B-frame delay starts 80 ms after its sound, so
 replays and reel exports keep lip sync, and a run's first segment, whose
 AAC priming packet ffmpeg's fragmented MP4 muxer leaves ahead of that shift,
@@ -6739,7 +6742,7 @@ engine-frame and stream-frame origins, frame count, byte count, and file;
 on startup the daemon restores the newest compatible session's segments
 (observing every frame so they resolve exactly), continues each source's
 stream frames after them, marks its manifest restored, and removes the
-other stale sessions. Remaining gaps: slow motion has no audio; the recorder captures
+other stale sessions. Remaining gaps: the recorder captures
 what the source last decoded rather than a genlocked frame, so a stalled
 source repeats its picture; a cued player jogs any number of frames up to 600
 either way, paused (Protocol 2.114, Studio's ◀ and ▶ keys and `remote-replay-do

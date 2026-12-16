@@ -568,9 +568,9 @@ fn native_daemon_records_replay_segments_and_plays_an_event_at_half_speed() {
     });
     assert_eq!(answered.events.len(), 1);
 
-    // On Program, the Replay input is silent in slow motion and plays the
-    // camera's recorded tone at 100%; audio follows video, so the live
-    // camera is not heard.
+    // On Program, the Replay input plays the camera's recorded tone in slow
+    // motion and at 100%; audio follows video, so the live camera is not
+    // heard.
     client.command(CommandPayload::SelectPreview {
         input: wire(PLAYER),
     });
@@ -593,7 +593,7 @@ fn native_daemon_records_replay_segments_and_plays_an_event_at_half_speed() {
             _ => None,
         });
     };
-    level(&mut client, "a quiet Program in slow motion", false);
+    level(&mut client, "the replayed tone in slow motion", true);
     client.replay(ReplayOperation::Cue {
         input: wire(PLAYER),
         event: event.id,
@@ -608,7 +608,7 @@ fn native_daemon_records_replay_segments_and_plays_an_event_at_half_speed() {
         input: wire(PLAYER),
         speed: ReplaySpeed::Half,
     });
-    level(&mut client, "a quiet Program back in slow motion", false);
+    level(&mut client, "the replayed tone back in slow motion", true);
 
     // Live mode routes the angle's live audio through the Replay input's own
     // strip too (OR-012): the camera's live tone is heard while live and goes

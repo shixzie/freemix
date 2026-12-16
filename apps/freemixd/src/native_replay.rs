@@ -37,8 +37,9 @@
 //! Each frame's segment audio is the source's own audio of that frame,
 //! before its strip, fader, and the mix, as stereo (a mono source on both
 //! channels); a source without audio records silence. A Replay input
-//! playing forward at 100% plays each shown frame's recorded audio through
-//! its own strip; slow motion and a paused or cued player are silent.
+//! playing forward at 25, 50, 75, or 100 percent plays its recorded audio
+//! through its own strip (slow motion is time-stretched continuously); a
+//! paused, cued, or shuttling player is silent.
 //! Every segment's pictures start 80 ms after its sound (the encoder's
 //! B-frame delay), so a frame's audio is read from the segment's first
 //! video frame on, not from its first sample. A run's first segment opens
@@ -48,9 +49,12 @@
 //!
 //! Limitations: the recorded picture is each source's newest decoded
 //! picture when the frame is realized (for a media file that can be a few
-//! frames ahead of what aired). A Replay input in live mode (Protocol 2.156)
-//! shows its angle's newest decoded picture and plays that angle's live
-//! audio through its own strip.
+//! frames ahead of what aired). A Replay input playing forward at 25, 50, 75,
+//! or 100 percent plays its recorded audio at that speed (slow motion is
+//! time-stretched and pitch-shifted continuously), while a paused, cued, or
+//! shuttling player stays silent. A Replay input in live mode (Protocol
+//! 2.156) shows its angle's newest decoded picture and plays that angle's
+//! live audio through its own strip.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -84,7 +88,7 @@ use fm_frame::{
     TransferFunction, VideoFrameMetadata,
 };
 use fm_replay::{ReplaySegmentWriter, SegmentFileEvent, SegmentWriterConfig};
-use fm_types::{ChannelLayout, FrameRate, InputId, SampleRate};
+use fm_types::{ChannelLayout, FrameRate, InputId, SampleRate, replay::ReplaySpeed};
 use freemixd::native_media::{NativeMediaRuntime, NativeSourcePlayback};
 
 use crate::source_wait::SourceWait;
@@ -346,6 +350,7 @@ impl ReplayPlayers {
         }
     }
 
+    #[allow(clippy::too_many_lines)] // one pass over the projected replay inputs
     pub(crate) fn present(
         &mut self,
         projected: &FrameResult,
@@ -372,9 +377,47 @@ impl ReplayPlayers {
             if let Some(decoded) = player.take_decoded() {
                 player.decoded = Some(decoded);
             }
-            if !playback.registry().contains(replay.input)
-                || (!replay.live && player.shown == wanted)
-            {
+            if !playback.registry().contains(replay.input) {
+                player.slow_audio.clear();
+                continue;
+            }
+            // Forward play below 100% resamples the recorded frames
+            // continuously at the playback speed (OR-012), including on the
+            // ticks a held frame is not re-ingested as a picture.
+            let slow_speed = matches!(wanted, Shown::Frame(..))
+                .then(|| slow_playback_speed(replay))
+                .flatten();
+            if let Some(speed) = slow_speed {
+                if player.slow_audio.event != replay.event {
+                    player.slow_audio.clear();
+                    player.slow_audio.event = replay.event;
+                }
+                if let Shown::Frame(path, index) = &wanted
+                    && let Some((key, _, audio, next_audio)) = &player.decoded
+                    && key.0 == *path
+                    && key.1 <= *index
+                {
+                    if let Some(planes) = audio {
+                        player
+                            .slow_audio
+                            .append(self.format, frame, key.clone(), planes);
+                    }
+                    if let Some(planes) = next_audio {
+                        player.slow_audio.append(
+                            self.format,
+                            frame,
+                            (key.0.clone(), key.1.saturating_add(1)),
+                            planes,
+                        );
+                    }
+                }
+                if let Some(block) = player.slow_audio.next_block(self.format, frame, speed) {
+                    push_audio(replay.input, &block);
+                }
+            } else {
+                player.slow_audio.clear();
+            }
+            if !replay.live && player.shown == wanted {
                 continue;
             }
             let picture = match &wanted {
@@ -391,12 +434,12 @@ impl ReplayPlayers {
                     )
                 }),
                 Shown::Frame(path, index) => match &player.decoded {
-                    Some((key, picture, audio)) if key.0 == *path && key.1 == *index => {
+                    Some((key, picture, audio, _)) if key.0 == *path && key.1 == *index => {
                         // Forward play at 100% plays the frame's recorded
-                        // audio; slow motion stays silent.
+                        // audio; slower forward speeds use slow_audio above.
                         if replay.playing
                             && !replay.shuttling
-                            && replay.speed == fm_types::replay::ReplaySpeed::Full
+                            && replay.speed == ReplaySpeed::Full
                             && let Some(block) = audio.as_deref().and_then(|planes| {
                                 recorded_audio(
                                     self.format.rate,
@@ -1364,12 +1407,117 @@ impl Shown {
     }
 }
 
-/// A decoded request: its picture and the frame's recorded audio planes.
+/// A decoded request: its picture, the frame's recorded audio planes, and the
+/// following frame's audio in the same segment for slow-motion prefetch.
 type Decoded = (
     (PathBuf, u64),
     Option<Arc<CpuVideoFrame>>,
     Option<Vec<Vec<f32>>>,
+    Option<Vec<Vec<f32>>>,
 );
+
+/// Forward playback speed below 100% that time-stretches recorded audio.
+fn slow_playback_speed(replay: &EngineReplayFrame) -> Option<ReplaySpeed> {
+    (replay.playing && !replay.shuttling && !replay.live && replay.speed != ReplaySpeed::Full)
+        .then_some(replay.speed)
+}
+
+/// Most frame keys tracked to keep repeated held frames from appending their
+/// audio twice.
+const SLOW_AUDIO_KEYS: usize = 32;
+
+/// Continuous time-stretched replay audio for forward slow motion: recorded
+/// frame planes are queued at normal speed and sampled at the playback speed
+/// (25/50/75%) into one output frame of audio per realizer tick.
+#[derive(Default)]
+struct SlowAudio {
+    /// The event the queued audio belongs to.
+    event: Option<u32>,
+    left: VecDeque<f32>,
+    right: VecDeque<f32>,
+    /// Source-sample cursor in quarter-samples (0..4) after the consumed
+    /// whole samples were drained from the queues.
+    cursor_quarters: u64,
+    appended: VecDeque<(PathBuf, u64)>,
+}
+
+impl SlowAudio {
+    fn clear(&mut self) {
+        self.event = None;
+        self.left.clear();
+        self.right.clear();
+        self.cursor_quarters = 0;
+        self.appended.clear();
+    }
+
+    /// Appends one recorded frame's stereo planes once, keyed by segment path
+    /// and frame so a held frame repeating across ticks is not duplicated.
+    fn append(
+        &mut self,
+        format: ReplayFormat,
+        sequence: u64,
+        key: (PathBuf, u64),
+        planes: &[Vec<f32>],
+    ) {
+        if self.appended.contains(&key) {
+            return;
+        }
+        if let Some(block) = recorded_audio(format.rate, format.clock_domain, sequence, planes) {
+            let block_planes = block.planes();
+            if let (Some(left), Some(right)) = (block_planes.first(), block_planes.get(1)) {
+                self.left.extend(left.iter().copied());
+                self.right.extend(right.iter().copied());
+            }
+        }
+        if self.appended.len() == SLOW_AUDIO_KEYS {
+            self.appended.pop_front();
+        }
+        self.appended.push_back(key);
+    }
+
+    /// Time-stretches queued source audio by `speed` into one output frame.
+    fn next_block(
+        &mut self,
+        format: ReplayFormat,
+        sequence: u64,
+        speed: ReplaySpeed,
+    ) -> Option<AudioBlock> {
+        if self.left.is_empty() && self.right.is_empty() {
+            return None;
+        }
+        let (timing, samples) = frame_audio_span(format.rate, format.clock_domain, sequence)?;
+        let step = speed.quarter_frames();
+        let mut left = Vec::with_capacity(samples);
+        let mut right = Vec::with_capacity(samples);
+        let mut cursor = self.cursor_quarters;
+        for _ in 0..samples {
+            let index = usize::try_from(cursor / 4).ok()?;
+            let fraction = f32::from(u8::try_from(cursor % 4).ok()?) * 0.25;
+            let sample =
+                |plane: &VecDeque<f32>, index: usize| plane.get(index).copied().unwrap_or(0.0);
+            let interpolate = |plane: &VecDeque<f32>| {
+                let current = sample(plane, index);
+                let next = sample(plane, index.saturating_add(1));
+                current + (next - current) * fraction
+            };
+            left.push(interpolate(&self.left));
+            right.push(interpolate(&self.right));
+            cursor += step;
+        }
+        let consumed = usize::try_from(cursor / 4).ok()?;
+        let drop = consumed.min(self.left.len());
+        self.left.drain(..drop);
+        self.right.drain(..drop);
+        self.cursor_quarters = cursor % 4;
+        AudioBlock::new(
+            timing,
+            SampleRate::new(AUDIO_RATE)?,
+            ChannelLayout::stereo(),
+            vec![left, right],
+        )
+        .ok()
+    }
+}
 
 #[derive(Default)]
 struct DecodeSlot {
@@ -1395,6 +1543,7 @@ struct Player {
     requested: Option<(PathBuf, u64)>,
     decoded: Option<Decoded>,
     shown: Shown,
+    slow_audio: SlowAudio,
 }
 
 impl Player {
@@ -1412,6 +1561,7 @@ impl Player {
             requested: None,
             decoded: None,
             shown: Shown::Nothing,
+            slow_audio: SlowAudio::default(),
         }
     }
 
@@ -1453,7 +1603,11 @@ fn decode_worker(shared: &DecodeShared, format: ReplayFormat) {
         };
         let picture = decoder.decode(&request.0, request.1);
         let audio = decoder.audio(&request.0, request.1);
-        shared.lock().done = Some((request, picture, audio));
+        let next_audio = request
+            .1
+            .checked_add(1)
+            .and_then(|next| decoder.audio(&request.0, next));
+        shared.lock().done = Some((request, picture, audio, next_audio));
     }
 }
 
@@ -2199,5 +2353,55 @@ mod tests {
         replay.sync(&mut engine);
         assert!(replay.low_space);
         assert!(matches!(replay.sources[&input(1)].state, SourceState::Idle));
+    }
+
+    #[test]
+    fn slow_audio_time_stretches_and_does_not_duplicate_held_frames() {
+        let rate = FrameRate::new(25, 1).unwrap();
+        let format = ReplayFormat {
+            width: WIDTH,
+            height: HEIGHT,
+            rate,
+            clock_domain: clock_domain(),
+        };
+        let key = |frame| (PathBuf::from("segment-1.mp4"), frame);
+        // 25 fps at 48 kHz is 1920 samples per frame; use a constant tone so
+        // the resampled output is exact and any gap shows as a zero.
+        let tone = vec![vec![0.5_f32; 1_920], vec![0.25_f32; 1_920]];
+        let mut slow = SlowAudio::default();
+        slow.append(format, 0, key(0), &tone);
+        slow.append(format, 0, key(0), &tone);
+        assert_eq!(slow.appended.len(), 1, "a held frame appends once");
+        slow.append(format, 0, key(1), &tone);
+        assert_eq!(slow.left.len(), 3_840);
+        for (sequence, speed, ticks) in [
+            (0_u64, ReplaySpeed::Half, 2_u64),
+            (2, ReplaySpeed::Quarter, 4),
+            (6, ReplaySpeed::ThreeQuarters, 2),
+        ] {
+            slow.clear();
+            for frame in 0..=4 {
+                slow.append(format, sequence, key(frame), &tone);
+            }
+            for tick in 0..ticks {
+                let block = slow
+                    .next_block(format, sequence + tick, speed)
+                    .expect("one output frame of slow audio");
+                assert_eq!(block.sample_count(), 1_920);
+                assert_eq!(block.channel_layout(), &ChannelLayout::stereo());
+                assert!(
+                    block.planes()[0]
+                        .iter()
+                        .all(|sample| (*sample - 0.5).abs() < 1e-5),
+                    "left channel stays continuous at {speed:?}"
+                );
+                assert!(
+                    block.planes()[1]
+                        .iter()
+                        .all(|sample| (*sample - 0.25).abs() < 1e-5),
+                    "right channel stays continuous at {speed:?}"
+                );
+            }
+        }
     }
 }
