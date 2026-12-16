@@ -72,7 +72,7 @@ fn resolve_quad(cell: MultiviewSource) -> Option<SourceId> {
         MultiviewSource::Preview => Some(source(2)),
         MultiviewSource::Input(id) if id == input(7) => Some(source(3)),
         MultiviewSource::Input(id) if id == input(9) => Some(source(4)),
-        MultiviewSource::Input(_) => None,
+        MultiviewSource::Input(_) | MultiviewSource::Mix(_) => None,
     }
 }
 
@@ -1018,4 +1018,28 @@ fn overlay_flags_are_independent_placement_intent() {
         }
     );
     assert_eq!(MultiviewOverlays::NONE, MultiviewOverlays::none());
+}
+
+#[test]
+fn mix_cell_sources_validate_and_plan() {
+    let definition = MultiviewDefinition::new(
+        "mix",
+        GridLayout::two_by_two(),
+        vec![MultiviewSource::Mix(1), MultiviewSource::Mix(16)],
+        ConfidenceMode::None,
+        MultiviewOverlays::none(),
+    )
+    .unwrap();
+    let plan = plan_multiview(10, 10, &definition).unwrap();
+    assert_eq!(plan.hit_test(1, 1), Some(MultiviewSource::Mix(1)));
+    assert_eq!(
+        MultiviewDefinition::new(
+            "bad",
+            GridLayout::one_by_one(),
+            vec![MultiviewSource::Mix(0)],
+            ConfidenceMode::None,
+            MultiviewOverlays::none(),
+        ),
+        Err(MultiviewError::InvalidMixNumber { mix: 0 })
+    );
 }

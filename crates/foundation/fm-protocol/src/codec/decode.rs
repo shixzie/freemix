@@ -194,6 +194,77 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 effects: super::scene_layout::decode_effect_list(&fields.required("effects")?)?,
             })
         }
+        "multiview_request" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let action = fields.required("action")?;
+            let operation = match action.as_str() {
+                "status" => crate::MultiviewOperation::Status,
+                "clear" => crate::MultiviewOperation::Clear {
+                    slot: super::multiview::parse_slot(&fields.required("slot")?)?,
+                },
+                "set" => {
+                    let slot = super::multiview::parse_slot(&fields.required("slot")?)?;
+                    let name = fields.required("name")?;
+                    let columns = fields.parse_required("columns")?;
+                    let rows = fields.parse_required("rows")?;
+                    let sources = super::multiview::decode_sources(&fields.required("sources")?)?;
+                    let confidence =
+                        super::multiview::parse_confidence(&fields.required("confidence")?)?;
+                    let overlays_value = fields.required("overlays")?;
+                    let overlays = overlays_value
+                        .parse::<u8>()
+                        .ok()
+                        .and_then(crate::WireMultiviewOverlays::from_bits)
+                        .ok_or(CodecError::InvalidField {
+                            field: "overlays",
+                            value: overlays_value,
+                        })?;
+                    let definition = crate::WireMultiviewDefinition {
+                        name,
+                        columns,
+                        rows,
+                        sources,
+                        confidence,
+                        overlays,
+                    };
+                    super::multiview::validate_definition(&definition)?;
+                    crate::MultiviewOperation::Set { slot, definition }
+                }
+                _ => {
+                    return Err(CodecError::InvalidField {
+                        field: "action",
+                        value: action,
+                    });
+                }
+            };
+            WireMessage::MultiviewRequest(crate::MultiviewRequest {
+                protocol,
+                request_id,
+                operation,
+            })
+        }
+        "multiview_response" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let slots = super::multiview::decode_slots(&fields.required("multiviews")?)?;
+            WireMessage::MultiviewResponse(crate::MultiviewResponse {
+                protocol,
+                request_id,
+                slots,
+                error: fields.optional("error"),
+            })
+        }
         "title_row_source_request" => {
             let protocol = fields.required("protocol")?;
             let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {

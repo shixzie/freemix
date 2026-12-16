@@ -4140,6 +4140,11 @@ pub enum WireMessage {
     ReplayStatus(Box<crate::ReplayStatusMessage>),
     /// Asks for a [`crate::ReplayStatusMessage`] (OR-012).
     ReplayStatusRequest(crate::ReplayStatusRequest),
+    /// Reads or edits the daemon's two independent multiview definitions
+    /// (SW-011, Protocol 2.182).
+    MultiviewRequest(crate::MultiviewRequest),
+    /// Answers a [`crate::MultiviewRequest`] (SW-011, Protocol 2.182).
+    MultiviewResponse(crate::MultiviewResponse),
     /// Lossy highlight reel status (Protocol 2.107, OR-013).
     ReelStatus(Box<crate::ReelStatusMessage>),
     /// Asks for a [`crate::ReelStatusMessage`] (Protocol 2.107, OR-013).

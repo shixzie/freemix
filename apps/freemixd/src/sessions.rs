@@ -867,6 +867,7 @@ pub(super) fn run(
         as_run: std::cell::RefCell::new(crate::as_run::AsRunLog::new(as_run_root)),
         bundle_root: as_run_root,
         title_row_sources: std::cell::RefCell::new(TitleRowSources::load(as_run_root)),
+        multiviews: std::cell::RefCell::new(crate::multiviews::Multiviews::load(as_run_root)),
     };
     let mut native = native;
     // Only the native pacer realizes idle frames between commands, so only
@@ -2763,6 +2764,8 @@ struct Runtime<'a> {
     bundle_root: &'a std::path::Path,
     /// Scheduled title data sources (GX-005), runtime state.
     title_row_sources: std::cell::RefCell<TitleRowSources>,
+    /// Two independent multiview definitions (SW-011), persisted in the bundle.
+    multiviews: std::cell::RefCell<crate::multiviews::Multiviews>,
 }
 
 impl Runtime<'_> {
@@ -3461,6 +3464,20 @@ impl Runtime<'_> {
                     .borrow_mut()
                     .configure(request, self.bundle_root);
                 peer.reply(WireMessage::TitleRowSourceResponse(response))?;
+                Ok(())
+            }
+            WireMessage::MultiviewRequest(request) => {
+                let known: Vec<fm_types::InputId> = durable
+                    .project()
+                    .inputs()
+                    .iter()
+                    .map(|input| input.id)
+                    .collect();
+                let response =
+                    self.multiviews
+                        .borrow_mut()
+                        .configure(request, self.bundle_root, &known);
+                peer.reply(WireMessage::MultiviewResponse(response))?;
                 Ok(())
             }
             WireMessage::CrawlStateRequest(request) => {

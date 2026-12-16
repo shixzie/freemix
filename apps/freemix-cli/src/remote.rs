@@ -1274,6 +1274,91 @@ pub fn script(
     Ok(())
 }
 
+/// Reads or edits the daemon's two independent multiview definitions (SW-011).
+pub fn multiview(
+    address: SocketAddr,
+    operation: fm_protocol::MultiviewOperation,
+) -> RemoteResult<()> {
+    let mut remote = Remote::connect(address, Role::Viewer)?;
+    let request_id = format!("cli-multiview-{}", unique_client_id()?);
+    remote.write(&WireMessage::MultiviewRequest(
+        fm_protocol::MultiviewRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            operation,
+        },
+    ))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match remote.read_until(deadline)? {
+            WireMessage::MultiviewResponse(response) => {
+                if response.request_id != request_id
+                    || response.protocol != CURRENT_PROTOCOL_VERSION
+                {
+                    return Err(RemoteFailure(
+                        "multiview response does not match the request".into(),
+                    )
+                    .into());
+                }
+                if let Some(error) = &response.error {
+                    return Err(RemoteFailure(format!("multiview refused: {error}")).into());
+                }
+                for slot in &response.slots {
+                    let definition = &slot.definition;
+                    let sources = definition
+                        .sources
+                        .iter()
+                        .map(|source| match source {
+                            fm_protocol::WireMultiviewSource::Program => "program".to_owned(),
+                            fm_protocol::WireMultiviewSource::Preview => "preview".to_owned(),
+                            fm_protocol::WireMultiviewSource::Input(input) => {
+                                format!("input:{input}")
+                            }
+                            fm_protocol::WireMultiviewSource::Mix(mix) => format!("mix:{mix}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let confidence = match definition.confidence {
+                        fm_protocol::WireMultiviewConfidence::None => "none".to_owned(),
+                        fm_protocol::WireMultiviewConfidence::InputsOnly => {
+                            "inputs_only".to_owned()
+                        }
+                        fm_protocol::WireMultiviewConfidence::SingleInput(input) => {
+                            format!("single_input:{input}")
+                        }
+                    };
+                    let overlays = definition.overlays.bits();
+                    println!(
+                        "multiview: slot={} name={:?} grid={}x{} sources={} confidence={} overlays={}",
+                        slot.slot,
+                        definition.name,
+                        definition.columns,
+                        definition.rows,
+                        sources,
+                        confidence,
+                        overlays
+                    );
+                }
+                println!("multiview: configured={}", response.slots.len());
+                return Ok(());
+            }
+            WireMessage::Event(event) => {
+                remote.client.intake(WireMessage::Event(event))?;
+            }
+            WireMessage::RuntimeEvent(event) => {
+                remote.client.intake(WireMessage::RuntimeEvent(event))?;
+            }
+            WireMessage::Error(error) => return Err(protocol_error(&error.error).into()),
+            _ => {
+                return Err(RemoteFailure(
+                    "unexpected message while waiting for multiview response".into(),
+                )
+                .into());
+            }
+        }
+    }
+}
+
 /// Authorizes or inspects one scheduled title data source (GX-005).
 pub fn title_source(
     address: SocketAddr,

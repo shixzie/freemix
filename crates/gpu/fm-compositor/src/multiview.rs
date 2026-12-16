@@ -26,6 +26,8 @@ pub const MAX_MULTIVIEW_COLUMNS: u8 = 4;
 pub const MAX_MULTIVIEW_ROWS: u8 = 4;
 /// Maximum multiview name length in bytes.
 pub const MAX_MULTIVIEW_NAME_BYTES: usize = 128;
+/// Highest valid mix number (Main is 1).
+pub const MAX_MULTIVIEW_MIX_NUMBER: u8 = 16;
 
 /// One selectable multiview cell source.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -36,6 +38,8 @@ pub enum MultiviewSource {
     Preview,
     /// One exact input identifier.
     Input(InputId),
+    /// One mix bus by number: 1 is Main, 2 through 16 are secondary mixes.
+    Mix(u8),
 }
 
 /// A validated multiview grid shape.
@@ -322,6 +326,11 @@ impl MultiviewDefinition {
         for (index, source) in self.sources.iter().enumerate() {
             if self.sources[..index].contains(source) {
                 return Err(MultiviewError::DuplicateSource { source: *source });
+            }
+            if let MultiviewSource::Mix(mix) = source
+                && !(1..=MAX_MULTIVIEW_MIX_NUMBER).contains(mix)
+            {
+                return Err(MultiviewError::InvalidMixNumber { mix: *mix });
             }
         }
         if let ConfidenceMode::SingleInput(input) = self.confidence
@@ -872,6 +881,9 @@ pub enum MultiviewError {
     DuplicateSource {
         source: MultiviewSource,
     },
+    InvalidMixNumber {
+        mix: u8,
+    },
     SingleInputNotPresent {
         input: InputId,
     },
@@ -947,6 +959,10 @@ impl fmt::Display for MultiviewError {
             Self::DuplicateSource { source } => write!(
                 formatter,
                 "multiview cell source {source:?} appears more than once"
+            ),
+            Self::InvalidMixNumber { mix } => write!(
+                formatter,
+                "multiview mix {mix} is outside 1..={MAX_MULTIVIEW_MIX_NUMBER}"
             ),
             Self::SingleInputNotPresent { input } => write!(
                 formatter,

@@ -1511,6 +1511,9 @@ fn run_worker(
                 | StudioIntent::RequestTitlePreviewState { .. }
                 | StudioIntent::RequestScoreboardState { .. }
                 | StudioIntent::RequestCrawlState { .. }
+                | StudioIntent::RequestMultiviewState
+                | StudioIntent::SetMultiview { .. }
+                | StudioIntent::ClearMultiview { .. }
                 | StudioIntent::RefreshRecorderTracks
                 | StudioIntent::SaveRecorderTrackMap { .. }
                 | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -1600,6 +1603,10 @@ fn run_worker(
                     runtime.apply_crawl_state_response(&response);
                     true
                 }
+                Ok(Some(SessionEvent::MultiviewResponse { response })) => {
+                    runtime.apply_multiview_response(&response);
+                    true
+                }
                 Ok(Some(SessionEvent::ServerError(error)))
                     if error
                         .request_id
@@ -1655,6 +1662,18 @@ fn run_worker(
                         .is_some_and(|id| id.starts_with("studio-crawl-")) =>
                 {
                     runtime.apply_crawl_state_error(
+                        error.request_id.as_deref().unwrap_or_default(),
+                        error.error.message.clone(),
+                    );
+                    true
+                }
+                Ok(Some(SessionEvent::ServerError(error)))
+                    if error
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("studio-multiview-")) =>
+                {
+                    runtime.apply_multiview_error(
                         error.request_id.as_deref().unwrap_or_default(),
                         error.error.message.clone(),
                     );
@@ -1719,6 +1738,9 @@ fn run_worker(
                 | StudioIntent::RequestTitlePreviewState { .. }
                 | StudioIntent::RequestScoreboardState { .. }
                 | StudioIntent::RequestCrawlState { .. }
+                | StudioIntent::RequestMultiviewState
+                | StudioIntent::SetMultiview { .. }
+                | StudioIntent::ClearMultiview { .. }
                 | StudioIntent::RefreshRecorderTracks
                 | StudioIntent::SaveRecorderTrackMap { .. }
                 | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -1866,6 +1888,27 @@ fn handle_preview_request(
             runtime.request_crawl_state(input);
         }
         return true;
+    }
+    if matches!(request, StudioIntent::RequestMultiviewState) {
+        if !recovery.active() {
+            runtime.request_multiview(fm_protocol::MultiviewOperation::Status);
+        }
+        return publish_recovery_runtime(runtime, publisher, recovery);
+    }
+    if let StudioIntent::SetMultiview { slot, definition } = &request {
+        if !recovery.active() {
+            runtime.request_multiview(fm_protocol::MultiviewOperation::Set {
+                slot: *slot,
+                definition: definition.clone(),
+            });
+        }
+        return publish_recovery_runtime(runtime, publisher, recovery);
+    }
+    if let StudioIntent::ClearMultiview { slot } = &request {
+        if !recovery.active() {
+            runtime.request_multiview(fm_protocol::MultiviewOperation::Clear { slot: *slot });
+        }
+        return publish_recovery_runtime(runtime, publisher, recovery);
     }
     // An alias's current effects (IN-024, Protocol 2.168) are read only
     // while connected; the answer updates the editor's list.
@@ -2026,6 +2069,9 @@ fn handle_worker_intent(
         | StudioIntent::RequestTitlePreviewState { .. }
         | StudioIntent::RequestScoreboardState { .. }
         | StudioIntent::RequestCrawlState { .. }
+        | StudioIntent::RequestMultiviewState
+        | StudioIntent::SetMultiview { .. }
+        | StudioIntent::ClearMultiview { .. }
         | StudioIntent::InputThumbnails { .. }) => {
             return handle_preview_request(runtime, request, publisher, recovery);
         }
@@ -2397,6 +2443,10 @@ fn handle_heartbeat_timeout(
                             runtime.apply_crawl_state_response(response);
                             Some(true)
                         }
+                        SessionEvent::MultiviewResponse { response } => {
+                            runtime.apply_multiview_response(response);
+                            Some(true)
+                        }
                         SessionEvent::ServerError(error)
                             if error
                                 .request_id
@@ -2451,6 +2501,18 @@ fn handle_heartbeat_timeout(
                                 .is_some_and(|id| id.starts_with("studio-crawl-")) =>
                         {
                             runtime.apply_crawl_state_error(
+                                error.request_id.as_deref().unwrap_or_default(),
+                                error.error.message.clone(),
+                            );
+                            Some(true)
+                        }
+                        SessionEvent::ServerError(error)
+                            if error
+                                .request_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("studio-multiview-")) =>
+                        {
+                            runtime.apply_multiview_error(
                                 error.request_id.as_deref().unwrap_or_default(),
                                 error.error.message.clone(),
                             );
@@ -3319,6 +3381,11 @@ fn intent_payload(
         StudioIntent::RequestCrawlState { .. } => {
             return Err("A crawl state read is not a command".to_owned());
         }
+        StudioIntent::RequestMultiviewState
+        | StudioIntent::SetMultiview { .. }
+        | StudioIntent::ClearMultiview { .. } => {
+            return Err("A multiview request is not a command".to_owned());
+        }
         StudioIntent::SetAliasEffects { input, effects } => CommandPayload::SetAliasEffects {
             input: WireInputId::from_domain(input),
             effects,
@@ -4101,6 +4168,9 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
             state.crawl_state_error = runtime
                 .crawl_state_error()
                 .map(|(input, message)| (input, message.to_owned()));
+            state.multiviews = runtime.multiviews().to_vec();
+            state.multiview_error = runtime.multiview_error().map(str::to_owned);
+            state.multiview_pending = runtime.multiview_pending();
             state.recording_desired = recording_desired_slots(view);
         }
         state.view = view;

@@ -4936,6 +4936,18 @@ Protocol 2.181 adds `command payload=crawl` `action=set_document` with a
 canonical `document` field, replacing a crawl's configuration and items after
 strict validation.
 
+Protocol 2.182 adds the two independent multiview definitions (SW-011):
+`multiview_request` carries `action=status`, `action=clear` with `slot`, or
+`action=set` with `slot`, `name`, `columns`, `rows`, `sources` (comma-separated
+`program`, `preview`, `input:<id>`, or `mix:<1..=16>`), `confidence` (`none`,
+`inputs_only`, or `single_input:<id>`), and `overlays` (a four-bit mask for
+labels, tally, clocks, and meters). `multiview_response` carries the configured
+`multiviews` entries in ascending slot order, each as
+`<slot>~<escaped name>~<columns>~<rows>~<sources>~<confidence>~<overlays>`,
+or an `error` while leaving the stored slots unchanged. The daemon persists
+the definitions in the bundle's `multiviews.v1` file and Studio's Outputs
+panel plus `freemix-cli remote-multiview` read and edit them.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

@@ -1,0 +1,128 @@
+//! Independent multiview definitions on the wire (SW-011, Protocol 2.182).
+//!
+//! Two slots hold independent multiview definitions. Each definition carries
+//! a name, a 1x1 through 4x4 grid, one Program/Preview/Input/Mix source per
+//! populated cell in row-major order, an optional confidence mode, and label,
+//! tally, clock, and audio-meter overlay intent flags.
+
+use crate::WireInputId;
+
+/// Number of independent multiview slots.
+pub const MAX_WIRE_MULTIVIEWS: usize = 2;
+/// Maximum cells in one multiview definition.
+pub const MAX_WIRE_MULTIVIEW_CELLS: usize = 16;
+/// Maximum columns in one multiview grid.
+pub const MAX_WIRE_MULTIVIEW_COLUMNS: u8 = 4;
+/// Maximum rows in one multiview grid.
+pub const MAX_WIRE_MULTIVIEW_ROWS: u8 = 4;
+/// Longest multiview name in bytes.
+pub const MAX_WIRE_MULTIVIEW_NAME_BYTES: usize = 128;
+/// Highest valid mix number (Main is 1).
+pub const MAX_WIRE_MULTIVIEW_MIX: u8 = 16;
+
+/// One selectable multiview cell source.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WireMultiviewSource {
+    Program,
+    Preview,
+    Input(WireInputId),
+    Mix(u8),
+}
+
+/// Optional confidence view mode of one multiview.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireMultiviewConfidence {
+    None,
+    InputsOnly,
+    SingleInput(WireInputId),
+}
+
+/// Overlay intent flags of one multiview.
+#[allow(clippy::struct_excessive_bools)] // one independent operator flag per overlay
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct WireMultiviewOverlays {
+    pub labels: bool,
+    pub tally: bool,
+    pub clocks: bool,
+    pub meters: bool,
+}
+
+impl WireMultiviewOverlays {
+    pub const NONE: Self = Self {
+        labels: false,
+        tally: false,
+        clocks: false,
+        meters: false,
+    };
+
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        (self.labels as u8)
+            | ((self.tally as u8) << 1)
+            | ((self.clocks as u8) << 2)
+            | ((self.meters as u8) << 3)
+    }
+
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Option<Self> {
+        if bits > 15 {
+            return None;
+        }
+        Some(Self {
+            labels: bits & 1 != 0,
+            tally: bits & 2 != 0,
+            clocks: bits & 4 != 0,
+            meters: bits & 8 != 0,
+        })
+    }
+}
+
+/// One independent multiview definition.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WireMultiviewDefinition {
+    pub name: String,
+    pub columns: u8,
+    pub rows: u8,
+    pub sources: Vec<WireMultiviewSource>,
+    pub confidence: WireMultiviewConfidence,
+    pub overlays: WireMultiviewOverlays,
+}
+
+/// One configured multiview slot (1 or 2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WireMultiviewSlot {
+    pub slot: u8,
+    pub definition: WireMultiviewDefinition,
+}
+
+/// One multiview state operation (SW-011, Protocol 2.182).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MultiviewOperation {
+    Status,
+    Set {
+        slot: u8,
+        definition: WireMultiviewDefinition,
+    },
+    Clear {
+        slot: u8,
+    },
+}
+
+/// A request to read or edit the daemon's two multiview definitions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiviewRequest {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub operation: MultiviewOperation,
+}
+
+/// The daemon's answer to a [`MultiviewRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiviewResponse {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    /// Configured slots, strictly ascending by slot.
+    pub slots: Vec<WireMultiviewSlot>,
+    /// Why the operation was refused, without changing the stored slots.
+    pub error: Option<String>,
+}

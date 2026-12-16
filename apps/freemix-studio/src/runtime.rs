@@ -192,6 +192,12 @@ pub struct StudioRuntime {
     crawl_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
     /// The latest crawl state read refusal, with its input.
     crawl_state_error: Option<(fm_types::InputId, String)>,
+    /// The daemon's two independent multiview definitions (SW-011, Protocol 2.182).
+    multiviews: Vec<fm_protocol::WireMultiviewSlot>,
+    /// The multiview request awaiting an answer.
+    multiview_request: Option<(String, std::time::Instant)>,
+    /// The latest multiview refusal, if any.
+    multiview_error: Option<String>,
     /// The supervised project bundle, when Studio owns the daemon.
     project_bundle: Option<PathBuf>,
     /// Each recorder slot's authored track map, read from the bundle.
@@ -303,6 +309,9 @@ impl StudioRuntime {
             crawl_states: std::collections::BTreeMap::new(),
             crawl_state_request: None,
             crawl_state_error: None,
+            multiviews: Vec::new(),
+            multiview_request: None,
+            multiview_error: None,
             project_bundle,
             record_track_maps,
             record_track_documents,
@@ -1202,6 +1211,85 @@ impl StudioRuntime {
         {
             self.crawl_state_error = Some((*input, message));
             self.crawl_state_request = None;
+        }
+    }
+
+    /// The daemon's latest multiview definitions (SW-011, Protocol 2.182).
+    #[must_use]
+    pub(crate) fn multiviews(&self) -> &[fm_protocol::WireMultiviewSlot] {
+        &self.multiviews
+    }
+
+    /// The latest multiview refusal, if any.
+    #[must_use]
+    pub(crate) fn multiview_error(&self) -> Option<&str> {
+        self.multiview_error.as_deref()
+    }
+
+    /// Whether a multiview request is awaiting its answer.
+    #[must_use]
+    pub(crate) fn multiview_pending(&self) -> bool {
+        self.multiview_request.is_some()
+    }
+
+    /// Sends one multiview read or edit request (SW-011, Protocol 2.182)
+    /// without blocking.
+    pub(crate) fn request_multiview(&mut self, operation: fm_protocol::MultiviewOperation) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !self.session.is_connected() {
+            self.multiview_error = Some("the control connection is not ready".to_owned());
+            return false;
+        }
+        if let Some((_, sent_at)) = &self.multiview_request {
+            if sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            self.multiview_request = None;
+        }
+        let request_id = format!(
+            "studio-multiview-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent = self.transport == ControlTransport::Tcp
+            && self
+                .session
+                .send_multiview_request(fm_protocol::MultiviewRequest {
+                    protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                    request_id: request_id.clone(),
+                    operation,
+                })
+                .is_ok();
+        if sent {
+            self.multiview_request = Some((request_id, std::time::Instant::now()));
+            self.multiview_error = None;
+        } else {
+            self.multiview_error = Some("the multiviews request could not be sent".to_owned());
+        }
+        sent
+    }
+
+    /// Applies the daemon's multiview state answer.
+    pub(crate) fn apply_multiview_response(&mut self, response: &fm_protocol::MultiviewResponse) {
+        if self
+            .multiview_request
+            .as_ref()
+            .is_some_and(|(request_id, _)| request_id == &response.request_id)
+        {
+            self.multiview_request = None;
+        }
+        self.multiviews.clone_from(&response.slots);
+        self.multiview_error.clone_from(&response.error);
+    }
+
+    /// Records a multiview request refusal naming `request_id`.
+    pub(crate) fn apply_multiview_error(&mut self, request_id: &str, message: String) {
+        if self
+            .multiview_request
+            .as_ref()
+            .is_some_and(|(id, _)| id == request_id)
+        {
+            self.multiview_error = Some(message);
+            self.multiview_request = None;
         }
     }
 

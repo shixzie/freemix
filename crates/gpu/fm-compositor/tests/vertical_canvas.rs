@@ -619,7 +619,7 @@ fn landscape_multiview_keeps_a_portrait_program_aspect() {
     let resolve = |source| match source {
         MultiviewSource::Program => Some(MultiviewSourceFrame::new(program, 54, 96)),
         MultiviewSource::Input(_) => Some(MultiviewSourceFrame::new(camera, 192, 108)),
-        MultiviewSource::Preview => None,
+        MultiviewSource::Preview | MultiviewSource::Mix(_) => None,
     };
     let scene =
         compile_multiview_scene_fitted(&plan, 192, 108, BACKGROUND, 0, FitPolicy::Fit, resolve)

@@ -1190,6 +1190,12 @@ pub enum Command {
         input: u128,
         operation: fm_protocol::TitleRowSourceOperation,
     },
+    /// `remote-multiview <address> status|set|clear`: read or edit the
+    /// daemon's two independent multiview definitions (SW-011).
+    RemoteMultiview {
+        address: SocketAddr,
+        operation: fm_protocol::MultiviewOperation,
+    },
     /// `remote-title-row <address> <input> <row>`: send one raw data row for
     /// the daemon to map onto its own title template (GX-005).
     RemoteTitleRow {
@@ -3232,6 +3238,165 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 input,
                 operation,
             })
+        }
+        "remote-multiview" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let action = required(&mut arguments, "multiview action")?;
+            let parse_slot = |value: String| -> Result<u8, ArgsError> {
+                match value.as_str() {
+                    "1" => Ok(1),
+                    "2" => Ok(2),
+                    other => Err(ArgsError::InvalidChoice {
+                        field: "multiview slot",
+                        value: other.to_owned(),
+                    }),
+                }
+            };
+            let parse_source =
+                |value: &str| -> Result<fm_protocol::WireMultiviewSource, ArgsError> {
+                    match value {
+                        "program" => Ok(fm_protocol::WireMultiviewSource::Program),
+                        "preview" => Ok(fm_protocol::WireMultiviewSource::Preview),
+                        value => {
+                            if let Some(input) = value.strip_prefix("input:") {
+                                let input =
+                                    input.parse::<core::num::NonZeroU128>().map_err(|_| {
+                                        ArgsError::InvalidChoice {
+                                            field: "multiview source",
+                                            value: value.to_owned(),
+                                        }
+                                    })?;
+                                return Ok(fm_protocol::WireMultiviewSource::Input(
+                                    fm_protocol::WireInputId::new(input),
+                                ));
+                            }
+                            if let Some(mix) = value.strip_prefix("mix:") {
+                                let mix =
+                                    mix.parse::<u8>().ok().filter(|mix| (1..=16).contains(mix));
+                                return mix.map(fm_protocol::WireMultiviewSource::Mix).ok_or_else(
+                                    || ArgsError::InvalidChoice {
+                                        field: "multiview source",
+                                        value: value.to_owned(),
+                                    },
+                                );
+                            }
+                            Err(ArgsError::InvalidChoice {
+                                field: "multiview source",
+                                value: value.to_owned(),
+                            })
+                        }
+                    }
+                };
+            let parse_confidence =
+                |value: &str| -> Result<fm_protocol::WireMultiviewConfidence, ArgsError> {
+                    match value {
+                        "none" => Ok(fm_protocol::WireMultiviewConfidence::None),
+                        "inputs_only" => Ok(fm_protocol::WireMultiviewConfidence::InputsOnly),
+                        value => {
+                            let input = value
+                                .strip_prefix("single_input:")
+                                .and_then(|input| input.parse::<core::num::NonZeroU128>().ok())
+                                .map(fm_protocol::WireInputId::new)
+                                .ok_or_else(|| ArgsError::InvalidChoice {
+                                    field: "multiview confidence",
+                                    value: value.to_owned(),
+                                })?;
+                            Ok(fm_protocol::WireMultiviewConfidence::SingleInput(input))
+                        }
+                    }
+                };
+            let parse_overlays =
+                |value: &str| -> Result<fm_protocol::WireMultiviewOverlays, ArgsError> {
+                    if value == "none" {
+                        return Ok(fm_protocol::WireMultiviewOverlays::NONE);
+                    }
+                    let mut overlays = fm_protocol::WireMultiviewOverlays::NONE;
+                    for token in value.split(',').filter(|token| !token.is_empty()) {
+                        match token {
+                            "labels" => overlays.labels = true,
+                            "tally" => overlays.tally = true,
+                            "clocks" => overlays.clocks = true,
+                            "meters" => overlays.meters = true,
+                            other => {
+                                return Err(ArgsError::InvalidChoice {
+                                    field: "multiview overlays",
+                                    value: other.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                    Ok(overlays)
+                };
+            let operation = match action.as_str() {
+                "status" => fm_protocol::MultiviewOperation::Status,
+                "clear" => {
+                    let slot = parse_slot(required(&mut arguments, "multiview slot")?)?;
+                    fm_protocol::MultiviewOperation::Clear { slot }
+                }
+                "set" => {
+                    let slot = parse_slot(required(&mut arguments, "multiview slot")?)?;
+                    let mut name = None;
+                    let mut columns = 2_u8;
+                    let mut rows = 2_u8;
+                    let mut sources = None;
+                    let mut confidence = fm_protocol::WireMultiviewConfidence::None;
+                    let mut overlays = fm_protocol::WireMultiviewOverlays::NONE;
+                    while let Some(option) = arguments.next() {
+                        match option.as_str() {
+                            "--name" => name = Some(nonblank(&mut arguments, "multiview name")?),
+                            "--grid" => {
+                                let value = required(&mut arguments, "grid")?;
+                                let Some((cols, rows_value)) = value.split_once('x') else {
+                                    return Err(ArgsError::InvalidChoice {
+                                        field: "multiview grid",
+                                        value,
+                                    });
+                                };
+                                columns = number(cols, "multiview columns")?;
+                                rows = number(rows_value, "multiview rows")?;
+                            }
+                            "--sources" => {
+                                let value = required(&mut arguments, "sources")?;
+                                let list = value
+                                    .split(',')
+                                    .filter(|token| !token.is_empty())
+                                    .map(parse_source)
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                sources = Some(list);
+                            }
+                            "--confidence" => {
+                                confidence =
+                                    parse_confidence(&required(&mut arguments, "confidence")?)?;
+                            }
+                            "--overlays" => {
+                                overlays = parse_overlays(&required(&mut arguments, "overlays")?)?;
+                            }
+                            _ => return Err(ArgsError::UnknownOption(option)),
+                        }
+                    }
+                    let name = name.ok_or(ArgsError::MissingValue("--name"))?;
+                    let sources = sources.ok_or(ArgsError::MissingValue("--sources"))?;
+                    fm_protocol::MultiviewOperation::Set {
+                        slot,
+                        definition: fm_protocol::WireMultiviewDefinition {
+                            name,
+                            columns,
+                            rows,
+                            sources,
+                            confidence,
+                            overlays,
+                        },
+                    }
+                }
+                other => {
+                    return Err(ArgsError::InvalidChoice {
+                        field: "multiview action",
+                        value: other.to_owned(),
+                    });
+                }
+            };
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteMultiview { address, operation })
         }
         "remote-title-row" => {
             let address = socket_address(&required(&mut arguments, "address")?)?;
@@ -15163,5 +15328,74 @@ mod tests {
                 value: "0".into(),
             })
         );
+    }
+
+    #[test]
+    fn parses_remote_multiview_status_clear_and_set() {
+        assert_eq!(
+            parse(strings(&["remote-multiview", "127.0.0.1:9123", "status"])),
+            Ok(Command::RemoteMultiview {
+                address: "127.0.0.1:9123".parse().unwrap(),
+                operation: fm_protocol::MultiviewOperation::Status,
+            })
+        );
+        assert_eq!(
+            parse(strings(&[
+                "remote-multiview",
+                "127.0.0.1:9123",
+                "clear",
+                "2"
+            ])),
+            Ok(Command::RemoteMultiview {
+                address: "127.0.0.1:9123".parse().unwrap(),
+                operation: fm_protocol::MultiviewOperation::Clear { slot: 2 },
+            })
+        );
+        let input = core::num::NonZeroU128::new(7)
+            .map(fm_protocol::WireInputId::new)
+            .unwrap();
+        assert_eq!(
+            parse(strings(&[
+                "remote-multiview",
+                "127.0.0.1:9123",
+                "set",
+                "1",
+                "--name",
+                "Studio A",
+                "--grid",
+                "2x2",
+                "--sources",
+                "program,preview,input:7,mix:2",
+                "--confidence",
+                "single_input:7",
+                "--overlays",
+                "labels,tally,meters",
+            ])),
+            Ok(Command::RemoteMultiview {
+                address: "127.0.0.1:9123".parse().unwrap(),
+                operation: fm_protocol::MultiviewOperation::Set {
+                    slot: 1,
+                    definition: fm_protocol::WireMultiviewDefinition {
+                        name: "Studio A".into(),
+                        columns: 2,
+                        rows: 2,
+                        sources: vec![
+                            fm_protocol::WireMultiviewSource::Program,
+                            fm_protocol::WireMultiviewSource::Preview,
+                            fm_protocol::WireMultiviewSource::Input(input),
+                            fm_protocol::WireMultiviewSource::Mix(2),
+                        ],
+                        confidence: fm_protocol::WireMultiviewConfidence::SingleInput(input),
+                        overlays: fm_protocol::WireMultiviewOverlays {
+                            labels: true,
+                            tally: true,
+                            clocks: false,
+                            meters: true,
+                        },
+                    },
+                },
+            })
+        );
+        assert!(parse(strings(&["remote-multiview", "127.0.0.1:9123", "set", "1"])).is_err());
     }
 }

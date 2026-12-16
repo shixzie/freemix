@@ -16,6 +16,7 @@ mod live_lan;
 mod logical_output;
 mod media;
 mod media_list;
+mod multiview;
 mod network_stream;
 mod paged;
 mod playlist;

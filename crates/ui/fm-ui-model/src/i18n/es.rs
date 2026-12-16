@@ -3726,6 +3726,38 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::CrawlError,
         t("Estado de arrastre no disponible: {error}"),
     ),
+    (Msg::MultiviewSection, t("Multivistas")),
+    (Msg::MultiviewRefresh, t("Actualizar multivistas")),
+    (Msg::MultiviewPending, t("Multivistas pendientes")),
+    (Msg::MultiviewSlot, t("Ranura de multivista {slot}")),
+    (Msg::MultiviewNone, t("Ningún multivista configurado")),
+    (Msg::MultiviewClear, t("Borrar multivista")),
+    (Msg::MultiviewSet, t("Aplicar multivista")),
+    (Msg::MultiviewNameHint, t("Nombre del multivista")),
+    (
+        Msg::MultiviewSourcesHint,
+        t("Fuentes: program, preview, input:N, mix:N"),
+    ),
+    (
+        Msg::MultiviewConfidenceHint,
+        t("none, inputs_only o single_input:N"),
+    ),
+    (Msg::MultiviewColumns, t("Columnas")),
+    (Msg::MultiviewRows, t("Filas")),
+    (Msg::MultiviewLabels, t("Etiquetas")),
+    (Msg::MultiviewTally, t("Tally")),
+    (Msg::MultiviewClocks, t("Relojes")),
+    (Msg::MultiviewMeters, t("Medidores de audio")),
+    (
+        Msg::MultiviewConfigured,
+        t(
+            "Multivista {slot}: {name} ({columns}x{rows}) {sources} · {confidence} · superposiciones {overlays}",
+        ),
+    ),
+    (
+        Msg::MultiviewError,
+        t("Multivistas no disponibles: {error}"),
+    ),
     (
         Msg::TitleConflictBanner,
         t(

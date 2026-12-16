@@ -241,6 +241,7 @@ mod pacing_trace;
 mod display_outputs;
 #[cfg_attr(not(feature = "native-media"), allow(dead_code))]
 mod http_fetch;
+mod multiviews;
 mod playlist_clock;
 mod sessions;
 mod sim_audio;

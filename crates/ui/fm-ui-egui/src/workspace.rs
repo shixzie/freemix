@@ -1528,6 +1528,13 @@ impl StudioShell {
                 }
                 ui.add_space(6.0);
                 crate::outputs::draw_streams(ui, state, &mut self.stream_targets, intents);
+                crate::multiview_ui::draw_multiviews(
+                    ui,
+                    self.locale,
+                    state,
+                    &mut self.multiview_editor,
+                    intents,
+                );
             }
             PanelId::Overlays => {
                 overlays::draw_overlays(ui, state, self.transition_duration_frames, intents);

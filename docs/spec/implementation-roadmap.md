@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.181 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.182 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1634,11 +1634,18 @@ pixel back to its cell for click-to-preview. The compiler resolves every cell to
 a compositor source and builds an ordinary operator scene with one
 inset-bordered layer per cell, so the existing CPU and native scene paths
 rasterize the tiles; unresolved cells are rejected instead of silently skipped.
-This is a definition and planning model, not the product: labels, tally, clocks,
-and meters are non-rasterized intent, and the Mix selector, a second independent
-multiview, selection persistence, protocol or wire state, daemon multiview
-outputs, confidence-mode behavior, and click/touch dispatch to the engine all
-remain absent, so item 7 and `SW-011` remain planned.
+This is a definition and planning model, not the product. Two independent
+multiview slots now exist end to end: `fm-compositor` also models a Mix cell
+source (`mix:1..=16`) beside Program, Preview, and inputs; Protocol 2.182 adds
+`multiview_request`/`multiview_response` with status, set, and clear actions
+and strict codec validation; the daemon validates definitions against the
+project's inputs and `fm-compositor`'s bounds, persists them canonically in the
+bundle's `multiviews.v1` file, and restores them on restart; `freemix-cli
+remote-multiview` reads and edits both slots; and Studio's Outputs panel lists,
+refreshes, edits, applies, and clears them. Labels, tally, clocks, and meters
+remain non-rasterized intent, and daemon multiview output rendering,
+confidence-mode behavior, and click/touch dispatch to the engine remain
+absent, so item 7 and `SW-011` remain planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio
 center cuts, and caller-positioned custom guides in basis points, all with

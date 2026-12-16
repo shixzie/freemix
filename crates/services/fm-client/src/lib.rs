@@ -756,6 +756,8 @@ impl Client {
             | WireMessage::ScoreboardStateResponse(_)
             | WireMessage::CrawlStateRequest(_)
             | WireMessage::CrawlStateResponse(_)
+            | WireMessage::MultiviewRequest(_)
+            | WireMessage::MultiviewResponse(_)
             | WireMessage::FrozenStillRequest(_)
             | WireMessage::FrozenStillResponse(_)
             | WireMessage::InputThumbnailSubscription(_)

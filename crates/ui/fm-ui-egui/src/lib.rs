@@ -70,6 +70,7 @@ mod meter_ballistics;
 mod midi_bindings;
 mod mixer;
 mod monitors;
+mod multiview_ui;
 mod network_stream_ui;
 #[cfg(test)]
 mod offscreen;
@@ -281,6 +282,16 @@ pub enum StudioIntent {
     /// Replaces a title's whole crawl from its canonical document (GX-003,
     /// Protocol 2.181).
     SetCrawlDocument { input: InputId, document: String },
+    /// Reads the daemon's two independent multiview definitions (SW-011,
+    /// Protocol 2.182); the reply updates [`StudioUiState::multiviews`].
+    RequestMultiviewState,
+    /// Creates or replaces one multiview slot (SW-011, Protocol 2.182).
+    SetMultiview {
+        slot: u8,
+        definition: fm_protocol::WireMultiviewDefinition,
+    },
+    /// Clears one multiview slot (SW-011, Protocol 2.182).
+    ClearMultiview { slot: u8 },
     /// Delays one input's video in frames (IN-022, Protocol 2.160); a
     /// padlocked, undoable project edit.
     SetInputVideoDelay { input: InputId, frames: u32 },
@@ -975,6 +986,13 @@ pub struct StudioUiState {
     pub crawl_states: std::collections::BTreeMap<InputId, fm_protocol::CrawlStateResponse>,
     /// The latest crawl state read refusal, with its input.
     pub crawl_state_error: Option<(InputId, String)>,
+    /// The daemon's two independent multiview definitions (SW-011,
+    /// Protocol 2.182), ascending by slot.
+    pub multiviews: Vec<fm_protocol::WireMultiviewSlot>,
+    /// The latest multiview read or edit refusal, if any.
+    pub multiview_error: Option<String>,
+    /// Whether a multiview request is awaiting its answer.
+    pub multiview_pending: bool,
     /// The latest title animation phases (`title_phases`, Protocol 2.90):
     /// what the TITLES timeline strip's playhead follows. `None` until the
     /// daemon sends one.
@@ -1111,6 +1129,9 @@ impl StudioUiState {
             scoreboard_state_error: None,
             crawl_states: std::collections::BTreeMap::new(),
             crawl_state_error: None,
+            multiviews: Vec::new(),
+            multiview_error: None,
+            multiview_pending: false,
             title_phases: None,
             replay: None,
             reels: Vec::new(),
@@ -2478,6 +2499,8 @@ pub struct StudioShell {
     designer: scene_designer::DesignerWindow,
     /// The Fullscreen outputs dialog and its slot drafts (OR-011).
     display_outputs: display_outputs::DisplayOutputsDialog,
+    /// The Outputs panel's two multiview editors (SW-011).
+    multiview_editor: multiview_ui::MultiviewEditor,
     /// The Secondary mixes dialog and its unsaved form (IN-023).
     secondary_mixes: secondary_mixes::SecondaryMixesDialog,
     /// The `LiveLAN` viewers window and the PIN being typed (OR-017).
@@ -3310,6 +3333,7 @@ impl Default for StudioShell {
             animation: studio_animation::AnimationWindow::default(),
             designer: scene_designer::DesignerWindow::default(),
             display_outputs: display_outputs::DisplayOutputsDialog::default(),
+            multiview_editor: multiview_ui::MultiviewEditor::default(),
             secondary_mixes: secondary_mixes::SecondaryMixesDialog::default(),
             live_lan: live_lan::LiveLanWindow::default(),
             web_access: web_access::WebAccessWindow::default(),

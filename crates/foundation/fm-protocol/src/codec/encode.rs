@@ -212,6 +212,51 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                 record.field_str("error", error)?;
             }
         }
+        WireMessage::MultiviewRequest(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("multiview_request");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            match &message.operation {
+                crate::MultiviewOperation::Status => record.field("action", "status")?,
+                crate::MultiviewOperation::Clear { slot } => {
+                    let slot = super::multiview::parse_slot(&slot.to_string())?;
+                    record.field("action", "clear")?;
+                    record.field("slot", slot)?;
+                }
+                crate::MultiviewOperation::Set { slot, definition } => {
+                    super::multiview::validate_definition(definition)?;
+                    let slot = super::multiview::parse_slot(&slot.to_string())?;
+                    record.field("action", "set")?;
+                    record.field("slot", slot)?;
+                    record.field_str("name", &definition.name)?;
+                    record.field("columns", definition.columns)?;
+                    record.field("rows", definition.rows)?;
+                    record.field_string(
+                        "sources",
+                        super::multiview::encode_sources(&definition.sources)?,
+                    )?;
+                    record.field_str(
+                        "confidence",
+                        &super::multiview::confidence_token(definition.confidence),
+                    )?;
+                    record.field("overlays", definition.overlays.bits())?;
+                }
+            }
+        }
+        WireMessage::MultiviewResponse(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("multiview_response");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field_string(
+                "multiviews",
+                super::multiview::encode_slots(&message.slots)?,
+            )?;
+            if let Some(error) = &message.error {
+                record.field_str("error", error)?;
+            }
+        }
         WireMessage::TitlePreviewStateRequest(message) => {
             validate_request_id(&message.request_id)?;
             record.kind("title_preview_state_request");
