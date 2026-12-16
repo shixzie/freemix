@@ -1667,10 +1667,11 @@ unless the selection's `outputs` flag is set. With that explicit route,
 `fm-compositor`'s `compile_scene_routed` / `route_guides` draws them into
 non-operator frames, the CLI offline Program render burns them in, the
 simulated monitor tap and the native Program/recorder/stream/LiveLAN monitor
-readbacks route them, and a routed guide that cannot be drawn is a typed
-refusal rather than a silent skip. Remaining gaps: full-screen display GPU
-presentation does not burn routed guides into its surface yet, and no
-capability profile is certified; `SW-014` remains planned.
+readbacks route them, full-screen display GPU presentation composites a
+cached premultiplied guide overlay over Program, Preview, and output textures
+before presenting them, and a routed guide that cannot be drawn is a typed
+refusal rather than a silent skip. Remaining gaps: no capability profile is
+certified; `SW-014` remains planned.
 
 Current implementation boundary for item 6: the switcher and engine now own
 eight independently addressed overlay channels with a retained source, exact

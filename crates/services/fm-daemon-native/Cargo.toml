@@ -23,12 +23,12 @@ fm-scheduler = { path = "../../media/fm-scheduler" }
 fm-sim = { path = "../../media/fm-sim" }
 fm-switcher = { path = "../../features/fm-switcher" }
 fm-types = { path = "../../foundation/fm-types" }
+half = "2.7.1"
 
 [dev-dependencies]
 fm-command = { path = "../../foundation/fm-command" }
 fm-grade = { path = "../../foundation/fm-grade" }
 fm-persistence = { path = "../fm-persistence" }
-half = "2.7.1"
 tempfile = "3.20"
 
 [lints]

@@ -895,6 +895,15 @@ impl NativeDaemon {
             ) else {
                 continue;
             };
+            let routed = self
+                .runtime
+                .route_safe_area_guides_texture_blocking(texture)
+                .map_err(|error| -> Box<dyn Error> {
+                    Box::new(AppFailure(format!(
+                        "full-screen display safe-area guides: {error}"
+                    )))
+                })?;
+            let texture = routed.as_ref().unwrap_or(texture);
             display
                 .present_latest(self.runtime.context(), texture)
                 .map_err(|error| -> Box<dyn Error> { Box::new(AppFailure(error)) })?;

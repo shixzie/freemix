@@ -2380,6 +2380,7 @@ pub enum NativeMediaError {
     FadeToBlack(NativeFadeToBlackError),
     Grade(NativeGradeError),
     SafeArea(fm_compositor::SafeAreaError),
+    Plan(PlanError),
 }
 
 impl fmt::Display for NativeMediaError {
@@ -2400,6 +2401,7 @@ impl fmt::Display for NativeMediaError {
             Self::SafeArea(error) => {
                 write!(formatter, "native safe-area guide routing failed: {error}")
             }
+            Self::Plan(error) => write!(formatter, "native composition plan failed: {error}"),
         }
     }
 }
@@ -2416,6 +2418,7 @@ impl Error for NativeMediaError {
             Self::FadeToBlack(error) => Some(error),
             Self::Grade(error) => Some(error),
             Self::SafeArea(error) => Some(error),
+            Self::Plan(error) => Some(error),
         }
     }
 }
@@ -8462,6 +8465,45 @@ fn slide_crop(fractions: [f64; 4], width: u32, height: u32) -> fm_compositor::Cr
     fm_compositor::CropRect::new(left, top, crop_width, crop_height)
 }
 
+/// One routed-guide overlay in premultiplied linear RGBA16-float: clear
+/// everywhere except the one-pixel outlines of `selection`'s guides, drawn
+/// in [`ROUTED_GUIDE_COLOR`] (opaque yellow, linear `(1, 1, 0, 1)`).
+fn guide_overlay_rgba16f(
+    selection: &SafeAreaGuideSelection,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, fm_compositor::SafeAreaError> {
+    const YELLOW: [u16; 4] = [0x3c00, 0x3c00, 0x0000, 0x3c00];
+    const CLEAR: [u16; 4] = [0; 4];
+    let stride = usize::try_from(width)
+        .ok()
+        .and_then(|width| width.checked_mul(4))
+        .ok_or(fm_compositor::SafeAreaError::Frame)?;
+    let len = stride
+        .checked_mul(usize::try_from(height).map_err(|_| fm_compositor::SafeAreaError::Frame)?)
+        .ok_or(fm_compositor::SafeAreaError::Frame)?;
+    let clear = fm_video::ImageFrame::new(width, height, stride, vec![0; len])
+        .map_err(|_| fm_compositor::SafeAreaError::Frame)?;
+    let drawn = route_guides(&clear, selection, OutputTarget::Program, ROUTED_GUIDE_COLOR)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(
+            drawn
+                .pixels()
+                .len()
+                .checked_mul(2)
+                .ok_or(fm_compositor::SafeAreaError::Frame)?,
+        )
+        .map_err(|_| fm_compositor::SafeAreaError::Frame)?;
+    for pixel in drawn.pixels().chunks_exact(4) {
+        let bits = if pixel[3] == 0 { CLEAR } else { YELLOW };
+        for value in bits {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    Ok(bytes)
+}
+
 /// One native context shared by import, scene, transition, and FTB executors.
 pub struct NativeMediaRuntime {
     context: NativeContext,
@@ -8474,6 +8516,15 @@ pub struct NativeMediaRuntime {
     project_rendering: AtomicBool,
     project_frames: Mutex<NativeProjectFrameState>,
     safe_area_guides: Mutex<SafeAreaGuideSelection>,
+    guide_overlay: Mutex<Option<GuideOverlayCache>>,
+}
+
+/// The last routed guide overlay texture uploaded for GPU display routing.
+struct GuideOverlayCache {
+    selection: SafeAreaGuideSelection,
+    width: u32,
+    height: u32,
+    texture: Arc<NativeTexture>,
 }
 
 /// Completion and slot accounting for bounded native project rendering.
@@ -8580,6 +8631,7 @@ impl NativeMediaRuntime {
             project_rendering: AtomicBool::new(false),
             project_frames: Mutex::new(NativeProjectFrameState::default()),
             safe_area_guides: Mutex::new(SafeAreaGuideSelection::default()),
+            guide_overlay: Mutex::new(None),
         })
     }
 
@@ -8596,6 +8648,10 @@ impl NativeMediaRuntime {
             .safe_area_guides
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = guides;
+        *self
+            .guide_overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Burns the explicitly routed safe-area guides into one native RGB(A)
@@ -8632,6 +8688,100 @@ impl NativeMediaRuntime {
                 Err(error.into())
             }
         }
+    }
+
+    /// Burns the explicitly routed safe-area guides into a GPU-resident
+    /// compositor texture for full-screen display presentation (SW-014).
+    /// Returns `None` when the selection is not routed to outputs or is
+    /// empty, leaving the caller to present `texture` unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the guide geometry, GPU upload, or composition failure; a
+    /// routed selection that cannot be drawn is refused rather than skipped.
+    pub async fn route_safe_area_guides_texture(
+        &self,
+        texture: &NativeTexture,
+    ) -> Result<Option<NativeTexture>, NativeMediaError> {
+        let selection = *self
+            .safe_area_guides
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !selection.outputs || selection.is_empty() {
+            return Ok(None);
+        }
+        let width = texture.width();
+        let height = texture.height();
+        let overlay = self
+            .guide_overlay_texture(&selection, width, height)
+            .await?;
+        let mut scene = CompositorScene::new(width, height, CompositorRgba8::new(0, 0, 0, 0))
+            .map_err(|_| fm_compositor::SafeAreaError::Frame)?;
+        let full_frame = Transform::new(0, 0, width, height, CompositorRotation::Deg0);
+        scene.push_layer(SourceLayer::new(SourceId::new(0), 0, full_frame));
+        scene.push_layer(SourceLayer::new(SourceId::new(1), 1, full_frame));
+        let (plan, _) =
+            compile_scene(&scene, OutputTarget::Program).map_err(NativeMediaError::Plan)?;
+        let sources = [
+            NativeSourceFrame::new(SourceId::new(0), texture),
+            NativeSourceFrame::new(SourceId::new(1), overlay.as_ref()),
+        ];
+        self.composition_renderer
+            .render(&self.context, &plan, &sources)
+            .await
+            .map(Some)
+            .map_err(Into::into)
+    }
+
+    /// Synchronous wrapper for [`Self::route_safe_area_guides_texture`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same guide, GPU, or composition failure as the async form.
+    pub fn route_safe_area_guides_texture_blocking(
+        &self,
+        texture: &NativeTexture,
+    ) -> Result<Option<NativeTexture>, NativeMediaError> {
+        block_on(self.route_safe_area_guides_texture(texture))
+    }
+
+    async fn guide_overlay_texture(
+        &self,
+        selection: &SafeAreaGuideSelection,
+        width: u32,
+        height: u32,
+    ) -> Result<Arc<NativeTexture>, NativeMediaError> {
+        if let Some(cache) = self
+            .guide_overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            && cache.selection == *selection
+            && cache.width == width
+            && cache.height == height
+        {
+            return Ok(Arc::clone(&cache.texture));
+        }
+        let stride = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(8))
+            .ok_or(fm_compositor::SafeAreaError::Frame)?;
+        let bytes = guide_overlay_rgba16f(selection, width, height)?;
+        let texture = Arc::new(
+            self.context
+                .upload_rgba16_float(width, height, stride, &bytes)
+                .await?,
+        );
+        *self
+            .guide_overlay
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(GuideOverlayCache {
+            selection: *selection,
+            width,
+            height,
+            texture: Arc::clone(&texture),
+        });
+        Ok(texture)
     }
 
     /// Bakes and uploads the non-identity grades of `grades`, the compiled
@@ -19506,6 +19656,109 @@ mod tests {
         for sample in outputs[0].1.plane(0).unwrap() {
             assert_sample_exact(*sample, 0.4);
         }
+    }
+
+    #[test]
+    fn guide_overlay_has_opaque_yellow_outlines_and_clear_pixels() {
+        let selection =
+            SafeAreaGuideSelection::from_tokens("title,rect:2500:2500:5000:5000,outputs").unwrap();
+        let bytes = guide_overlay_rgba16f(&selection, 64, 36).unwrap();
+        assert_eq!(bytes.len(), 64 * 36 * 8);
+        // Title safe on 64x36 is x=3, y=2, width=57, height=32.
+        assert_eq!(
+            rgba16f_pixel(&bytes, 64, 3, 2).map(f32::to_bits),
+            [1.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits),
+            "title-safe outline is opaque yellow"
+        );
+        assert_eq!(
+            rgba16f_pixel(&bytes, 64, 32, 18).map(f32::to_bits),
+            [0.0_f32; 4].map(f32::to_bits),
+            "interior stays clear"
+        );
+        // The custom rectangle is x=16, y=9, width=32, height=18.
+        assert_eq!(
+            rgba16f_pixel(&bytes, 64, 16, 9).map(f32::to_bits),
+            [1.0_f32, 1.0, 0.0, 1.0].map(f32::to_bits)
+        );
+        assert_eq!(
+            rgba16f_pixel(&bytes, 64, 0, 0).map(f32::to_bits),
+            [0.0_f32; 4].map(f32::to_bits)
+        );
+    }
+
+    #[test]
+    fn routed_guides_composite_onto_full_screen_display_textures() {
+        let Some(runtime) = native_test_runtime() else {
+            return;
+        };
+        let width = 64_u32;
+        let height = 36_u32;
+        let mut blue = Vec::with_capacity(usize::try_from(width * height).unwrap() * 8);
+        for _ in 0..width * height {
+            for component in [0.0_f32, 0.0, 1.0, 1.0] {
+                blue.extend_from_slice(&f16::from_f32(component).to_le_bytes());
+            }
+        }
+        let base = block_on(runtime.context.upload_rgba16_float(
+            width,
+            height,
+            usize::try_from(width).unwrap() * 8,
+            &blue,
+        ))
+        .unwrap();
+
+        runtime.set_safe_area_guides(SafeAreaGuideSelection {
+            title: true,
+            outputs: false,
+            ..SafeAreaGuideSelection::NONE
+        });
+        assert!(
+            runtime
+                .route_safe_area_guides_texture_blocking(&base)
+                .unwrap()
+                .is_none(),
+            "operator-only guides leave display textures unchanged"
+        );
+        runtime.set_safe_area_guides(SafeAreaGuideSelection::from_tokens("title,outputs").unwrap());
+        let routed = runtime
+            .route_safe_area_guides_texture_blocking(&base)
+            .unwrap()
+            .expect("routed guides produce a display texture");
+        let mut owner = runtime
+            .create_program_readback_blocking(
+                NonZeroU32::new(width).unwrap(),
+                NonZeroU32::new(height).unwrap(),
+            )
+            .unwrap();
+        let readback = runtime
+            .readback_program_blocking(&mut owner, &routed)
+            .unwrap();
+        let pixel = |x: u32, y: u32| -> [u8; 4] {
+            let offset = usize::try_from((y * width + x) * 4).unwrap();
+            readback.rgba[offset..offset + 4].try_into().unwrap()
+        };
+        assert_eq!(
+            pixel(3, 2),
+            [255, 255, 0, 255],
+            "the title-safe outline burns yellow"
+        );
+        assert_eq!(
+            pixel(32, 18),
+            [0, 0, 255, 255],
+            "the picture inside keeps its colour"
+        );
+        assert_eq!(pixel(0, 0), [0, 0, 255, 255]);
+
+        // A routed selection that cannot be drawn is refused, never skipped.
+        runtime.set_safe_area_guides(
+            SafeAreaGuideSelection::from_tokens("rect:9999:0:1:10000,outputs").unwrap(),
+        );
+        assert!(matches!(
+            runtime.route_safe_area_guides_texture_blocking(&base),
+            Err(NativeMediaError::SafeArea(
+                fm_compositor::SafeAreaError::CustomGuideEmpty { .. }
+            ))
+        ));
     }
 }
 
