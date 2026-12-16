@@ -172,7 +172,7 @@ pub struct StudioRuntime {
     /// The latest alias-effect read refusal, with its input.
     alias_effects_error: Option<(fm_types::InputId, String)>,
     /// The latest title data-binding preview state per title (GX-005,
-    /// Protocol 2.180), from reads and post-operation refreshes.
+    /// Protocol 2.181), from reads and post-operation refreshes.
     title_preview_states:
         std::collections::BTreeMap<fm_types::InputId, fm_protocol::TitlePreviewStateResponse>,
     /// The preview-state read awaiting an answer, with its input and send time.
@@ -186,7 +186,7 @@ pub struct StudioRuntime {
     scoreboard_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
     /// The latest scoreboard state read refusal, with its input.
     scoreboard_state_error: Option<(fm_types::InputId, String)>,
-    /// The latest crawl state per title (GX-003, Protocol 2.180).
+    /// The latest crawl state per title (GX-003, Protocol 2.181).
     crawl_states: std::collections::BTreeMap<fm_types::InputId, fm_protocol::CrawlStateResponse>,
     /// The crawl state read awaiting an answer, with its input.
     crawl_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
@@ -943,7 +943,7 @@ impl StudioRuntime {
     }
 
     /// Every title's latest data-binding preview state learned by this
-    /// session (GX-005, Protocol 2.180).
+    /// session (GX-005, Protocol 2.181).
     #[must_use]
     pub(crate) fn title_preview_states(
         &self,
@@ -961,7 +961,7 @@ impl StudioRuntime {
     }
 
     /// Asks the daemon for `input`'s current data-binding preview state
-    /// (GX-005, Protocol 2.180) without blocking; the answer arrives as
+    /// (GX-005, Protocol 2.181) without blocking; the answer arrives as
     /// [`SessionEvent::TitlePreviewStateResponse`].
     pub(crate) fn request_title_preview_state(&mut self, input: fm_types::InputId) -> bool {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1136,7 +1136,7 @@ impl StudioRuntime {
     }
 
     /// Asks the daemon for `input`'s current crawl state (GX-003, Protocol
-    /// 2.180) without blocking.
+    /// 2.181) without blocking.
     pub(crate) fn request_crawl_state(&mut self, input: fm_types::InputId) -> bool {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if !self.session.is_connected() {

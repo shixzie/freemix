@@ -140,3 +140,28 @@ fn print_status(input: fm_types::InputId, response: &fm_protocol::CrawlStateResp
         ),
     }
 }
+
+/// Replaces a daemon crawl from a canonical crawl document file.
+pub(crate) fn remote_set_document(
+    address: std::net::SocketAddr,
+    input: u128,
+    document: &Path,
+    key: Option<String>,
+    expected_revision: Option<u64>,
+) -> AppResult<()> {
+    let input = input_id(input)?;
+    let text = std::fs::read_to_string(document)
+        .map_err(|error| AppFailure(format!("crawl document {}: {error}", document.display())))?;
+    fm_titles::CrawlSnapshot::from_document(&text)
+        .map_err(|error| AppFailure(format!("crawl document: {error}")))?;
+    crate::remote::crawl_command(
+        address,
+        input,
+        fm_protocol::CrawlOperation::SetDocument { document: text },
+        key,
+        expected_revision,
+    )?;
+    let response = crate::remote::crawl_state(address, input)?;
+    print_status(input, &response);
+    Ok(())
+}

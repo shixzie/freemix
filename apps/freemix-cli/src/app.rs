@@ -1306,6 +1306,19 @@ pub fn run(command: Command) -> AppResult<()> {
         Command::RemoteCrawl { address, input } => {
             crate::crawl_table::remote_status(address, input)?;
         }
+        Command::RemoteCrawlDocument {
+            address,
+            input,
+            document,
+            key,
+            expected_revision,
+        } => crate::crawl_table::remote_set_document(
+            address,
+            input,
+            &document,
+            key,
+            expected_revision,
+        )?,
         Command::RemoteCrawlApplyTable {
             address,
             input,
@@ -8559,6 +8572,7 @@ Usage:
   freemix-cli remote-title-source <address> <input-id> start <bundle-relative.json|csv|xlsx|ods|html|rss|atom> [--every <ms>] [--keep-live] | stop | status
   freemix-cli remote-title-row <address> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-crawl <address> <input-id> status
+  freemix-cli remote-crawl-document <address> <input-id> <crawl-document> [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-crawl-apply-table <address> <input-id> <table> --field <column> [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-scoreboard <address> <input-id> status
   freemix-cli remote-scoreboard-init <address> <input-id> <basketball|football|hockey|soccer> <home-name> <home-abbr> <away-name> <away-abbr> [--key <idempotency-key>] [--expect <revision>]

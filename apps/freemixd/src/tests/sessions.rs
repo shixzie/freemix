@@ -3211,7 +3211,7 @@ fn an_end_trigger_retry_is_dropped_once_its_clip_is_sought_back() {
 }
 
 
-/// GX-005, Protocol 2.180: title preview stage/commit commands persist the
+/// GX-005, Protocol 2.181: title preview stage/commit commands persist the
 /// canonical preview document with the live title fields, restore both into
 /// a fresh engine, and build the wire status answer.
 #[test]
@@ -3389,7 +3389,7 @@ fn title_preview_commands_persist_restore_and_report_state() {
         .is_none());
 }
 
-/// GX-003, Protocol 2.180: scoreboard init/action commands persist the
+/// GX-003, Protocol 2.181: scoreboard init/action commands persist the
 /// canonical scoreboard document, restore into a fresh engine, and map into
 /// the wire status state.
 #[test]
@@ -3620,7 +3620,7 @@ fn scoreboard_commands_persist_restore_and_report_state() {
     assert!(matches!(clock, Some(fm_titles::FieldValue::Text(text)) if !text.is_empty()));
 }
 
-/// GX-003, Protocol 2.180: crawl documents restore into the engine, crawl
+/// GX-003, Protocol 2.181: crawl documents restore into the engine, crawl
 /// item text updates sync back to project.json, and a fresh engine restores
 /// the updated crawl.
 #[test]

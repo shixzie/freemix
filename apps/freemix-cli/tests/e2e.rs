@@ -8938,7 +8938,7 @@ fn local_secondary_mix_configuration_and_live_controls() {
     );
 }
 
-/// SW-014, Protocol 2.180: the local CLI authors and prints the operator
+/// SW-014, Protocol 2.181: the local CLI authors and prints the operator
 /// safe-area guide selection.
 #[test]
 fn local_safe_area_guides_round_trip_through_the_project() {
@@ -9003,7 +9003,7 @@ fn local_safe_area_guides_round_trip_through_the_project() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
-/// SW-014, Protocol 2.180: an explicit output route burns the selected guides
+/// SW-014, Protocol 2.181: an explicit output route burns the selected guides
 /// into the rendered Program frame; the default stays operator-only.
 #[test]
 fn local_safe_area_output_route_renders_guides_only_when_enabled() {
@@ -9049,7 +9049,7 @@ fn local_safe_area_output_route_renders_guides_only_when_enabled() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
-/// SW-014, Protocol 2.180: the remote set sends the exact selection with a
+/// SW-014, Protocol 2.181: the remote set sends the exact selection with a
 /// custom rectangle and explicit output routing.
 #[test]
 fn remote_safe_area_guides_set_sends_the_exact_selection() {
@@ -14445,7 +14445,7 @@ fn local_scene_layer_cropped_alias_matches_the_uncropped_picture() {
     let full = render(20, "full.ppm");
     let cropped = render(21, "cropped.ppm");
     let translated = render(22, "translated.ppm");
-    for y in [0_u32, 180, 359] {
+    for y in [0_u32, 181, 359] {
         for x in (0_u32..640).step_by(2) {
             assert_eq!(
                 ppm_pixel(&cropped, 640, 360, x, y),

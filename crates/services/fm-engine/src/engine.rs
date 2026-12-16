@@ -242,6 +242,8 @@ impl EngineScoreboardPreset {
 pub enum EngineCrawlOperation {
     /// Replaces every crawl item's text, preserving style at each position.
     SetTexts { texts: Vec<String> },
+    /// Replaces the whole crawl snapshot from a canonical document.
+    SetDocument { document: String },
 }
 
 /// Which scoreboard clock expired on a frame (GX-003).
@@ -7134,14 +7136,19 @@ fn apply_crawl_mutation(
             "the title has no crawl",
         ))
     })?;
-    let mut updated = snapshot.clone();
-    match operation {
+    let updated = match operation {
         EngineCrawlOperation::SetTexts { texts } => {
+            let mut updated = snapshot.clone();
             updated
                 .set_item_texts(texts.clone())
                 .map_err(|error| crawl_rejection(&error))?;
+            updated
         }
-    }
+        EngineCrawlOperation::SetDocument { document } => {
+            fm_titles::CrawlSnapshot::from_document(document)
+                .map_err(|error| crawl_rejection(&error))?
+        }
+    };
     title.crawl = Some(updated);
     events.push(EngineEvent::CrawlChanged { input });
     Ok(EngineAcceptance { target_frame })

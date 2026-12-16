@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.180 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.181 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4590,7 +4590,9 @@ abbreviation, and featured player and sets game and shot clock milliseconds
 ; the same section adds, features, and removes roster players and sets the
 shot-clock duration, sets game and shot clock display formats, and selects
 roster players by jersey number. Protocol 2.180 adds each clock's format to
-`scoreboard_state_response`. Protocol 2.178 also carries ordered item texts in
+`scoreboard_state_response`. Protocol 2.181 adds `crawl` `action=set_document`
+and `remote-crawl-document`, replacing a crawl's full canonical configuration
+and items after validation. Protocol 2.178 also carries ordered item texts in
 `crawl_state_response`, and Studio's title editor crawl section refreshes the
 selected title's crawl and edits its newline-separated item texts through
 `crawl` `set_texts`; crawl configuration, fills, and logos are not edited

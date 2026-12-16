@@ -1,4 +1,4 @@
-//! GX-003: protocol crawl commands and state round-trip at Protocol 2.180.
+//! GX-003: protocol crawl commands and state round-trip at Protocol 2.181.
 
 use core::num::NonZeroU128;
 
@@ -34,6 +34,13 @@ fn crawl_text_and_state_round_trip() {
     assert!(line.contains("payload=crawl"), "{line}");
     assert!(line.contains("action=set_texts"), "{line}");
     assert_eq!(decode_line(&line).unwrap(), command);
+
+    let document_command = message(CrawlOperation::SetDocument {
+        document: "freemix-crawl 1\nmode roll\n".into(),
+    });
+    let line = encode_line(&document_command).unwrap();
+    assert!(line.contains("action=set_document"), "{line}");
+    assert_eq!(decode_line(&line).unwrap(), document_command);
 
     let request = WireMessage::CrawlStateRequest(CrawlStateRequest {
         protocol: CURRENT_PROTOCOL_VERSION,
@@ -76,10 +83,10 @@ fn crawl_text_and_state_round_trip() {
 #[test]
 fn malformed_crawl_records_are_refused() {
     for line in [
-        "command\tprotocol=2.180\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=set_texts\ttexts=!!!\n",
-        "command\tprotocol=2.180\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=unknown\n",
-        "crawl_state_response\tprotocol=2.180\trequest_id=r\tinput=9\tframe=01\tdistance_px=0\tcrawl_texts=\n",
-        "crawl_state_response\tprotocol=2.180\trequest_id=r\tinput=9\tframe=0\tdistance_px=0\tcrawl_texts=\textra=1\n",
+        "command\tprotocol=2.181\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=set_texts\ttexts=!!!\n",
+        "command\tprotocol=2.181\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=unknown\n",
+        "crawl_state_response\tprotocol=2.181\trequest_id=r\tinput=9\tframe=01\tdistance_px=0\tcrawl_texts=\n",
+        "crawl_state_response\tprotocol=2.181\trequest_id=r\tinput=9\tframe=0\tdistance_px=0\tcrawl_texts=\textra=1\n",
     ] {
         assert!(decode_line(line).is_err(), "{line:?}");
     }

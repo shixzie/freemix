@@ -1215,6 +1215,15 @@ pub enum Command {
         key: Option<String>,
         expected_revision: Option<u64>,
     },
+    /// `remote-crawl-document <address> <input> <document>`: replace a
+    /// daemon crawl from a canonical crawl document (GX-003).
+    RemoteCrawlDocument {
+        address: SocketAddr,
+        input: u128,
+        document: PathBuf,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
     /// `remote-crawl <address> <input> status`: read a title's crawl state
     /// (GX-003).
     RemoteCrawl {
@@ -3279,6 +3288,19 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
             }
             reject_extra(&mut arguments)?;
             Ok(Command::RemoteCrawl { address, input })
+        }
+        "remote-crawl-document" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let input = number(&required(&mut arguments, "input")?, "input")?;
+            let document = required_path(&mut arguments, "crawl document")?;
+            let (key, expected_revision) = scoreboard_tail(&mut arguments)?;
+            Ok(Command::RemoteCrawlDocument {
+                address,
+                input,
+                document,
+                key,
+                expected_revision,
+            })
         }
         "remote-crawl-apply-table" => {
             let address = socket_address(&required(&mut arguments, "address")?)?;

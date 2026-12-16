@@ -1609,6 +1609,8 @@ pub struct TitleRowSourceResponse {
 pub enum CrawlOperation {
     /// Replaces every crawl item's text, preserving per-position style.
     SetTexts { texts: Vec<String> },
+    /// Replaces the whole crawl from its canonical document (Protocol 2.181).
+    SetDocument { document: String },
 }
 
 /// A client's read-only request for one title's crawl state (GX-003,
@@ -3645,7 +3647,7 @@ pub enum RuntimeLifecycleEvent {
 }
 
 /// Which scoreboard clock expired in a runtime event (GX-003, Protocol
-/// 2.180). Wire encoding: `game|shot`.
+/// 2.179). Wire encoding: `game|shot`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScoreboardExpiredClock {
     Game,

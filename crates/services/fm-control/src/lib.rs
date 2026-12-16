@@ -4209,6 +4209,11 @@ fn title_engine_command(payload: &CommandPayload) -> EngineCommand {
                 fm_protocol::CrawlOperation::SetTexts { texts } => EngineCrawlOperation::SetTexts {
                     texts: texts.clone(),
                 },
+                fm_protocol::CrawlOperation::SetDocument { document } => {
+                    EngineCrawlOperation::SetDocument {
+                        document: document.clone(),
+                    }
+                }
             },
         },
         CommandPayload::Scoreboard { input, operation } => EngineCommand::Scoreboard {

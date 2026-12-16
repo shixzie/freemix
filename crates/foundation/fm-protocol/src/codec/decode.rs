@@ -1546,6 +1546,9 @@ fn decode_title_command(fields: &mut Fields, name: &str) -> Result<CommandPayloa
                 "set_texts" => crate::CrawlOperation::SetTexts {
                     texts: super::scoreboard::decode_strings(&fields.required("texts")?, "texts")?,
                 },
+                "set_document" => crate::CrawlOperation::SetDocument {
+                    document: fields.required("document")?,
+                },
                 _ => {
                     return Err(CodecError::InvalidField {
                         field: "action",

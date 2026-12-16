@@ -4932,6 +4932,10 @@ Protocol 2.180 adds each scoreboard clock's display `format` to
 `minutes_seconds`, `minutes_seconds_tenths`, `hours_minutes_seconds`, or
 `hours_minutes_seconds_tenths`).
 
+Protocol 2.181 adds `command payload=crawl` `action=set_document` with a
+canonical `document` field, replacing a crawl's configuration and items after
+strict validation.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

@@ -1480,6 +1480,10 @@ fn encode_title_command(record: &mut Record, payload: &CommandPayload) -> Result
                     record.field("action", "set_texts")?;
                     record.field_string("texts", super::scoreboard::encode_strings(texts, "texts")?)
                 }
+                crate::CrawlOperation::SetDocument { document } => {
+                    record.field("action", "set_document")?;
+                    record.field_str("document", document)
+                }
             }
         }
         _ => unreachable!("only title commands are delegated"),

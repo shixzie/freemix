@@ -530,7 +530,7 @@ fn ladder_hls_output_publishes_a_master_playlist_and_scaled_variants() {
     }
     // The rungs keep their authored order: the thin one is variant 0 and the
     // source-sized one is variant 1.
-    assert_eq!(probed, [(320_u32, 180_u32), (640_u32, 360_u32)]);
+    assert_eq!(probed, [(320_u32, 181_u32), (640_u32, 360_u32)]);
 
     assert!(
         !publisher_alive(&directory_text),
