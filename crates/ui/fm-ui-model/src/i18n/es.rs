@@ -3655,6 +3655,15 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::ScoreboardError,
         t("Estado del marcador no disponible: {error}"),
     ),
+    (Msg::CrawlSection, t("Ticker de arrastre")),
+    (Msg::CrawlRefresh, t("Actualizar arrastre")),
+    (Msg::CrawlNone, t("Este título no tiene arrastre")),
+    (Msg::CrawlHint, t("Un elemento de arrastre por línea")),
+    (Msg::CrawlApply, t("Aplicar textos de arrastre")),
+    (
+        Msg::CrawlError,
+        t("Estado de arrastre no disponible: {error}"),
+    ),
     (
         Msg::TitleConflictBanner,
         t(

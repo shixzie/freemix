@@ -1510,6 +1510,7 @@ fn run_worker(
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
                 | StudioIntent::RequestScoreboardState { .. }
+                | StudioIntent::RequestCrawlState { .. }
                 | StudioIntent::RefreshRecorderTracks
                 | StudioIntent::SaveRecorderTrackMap { .. }
                 | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -1595,6 +1596,10 @@ fn run_worker(
                     runtime.apply_scoreboard_state_response(&response);
                     true
                 }
+                Ok(Some(SessionEvent::CrawlStateResponse { response })) => {
+                    runtime.apply_crawl_state_response(&response);
+                    true
+                }
                 Ok(Some(SessionEvent::ServerError(error)))
                     if error
                         .request_id
@@ -1638,6 +1643,18 @@ fn run_worker(
                         .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
                 {
                     runtime.apply_scoreboard_state_error(
+                        error.request_id.as_deref().unwrap_or_default(),
+                        error.error.message.clone(),
+                    );
+                    true
+                }
+                Ok(Some(SessionEvent::ServerError(error)))
+                    if error
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("studio-crawl-")) =>
+                {
+                    runtime.apply_crawl_state_error(
                         error.request_id.as_deref().unwrap_or_default(),
                         error.error.message.clone(),
                     );
@@ -1701,6 +1718,7 @@ fn run_worker(
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
                 | StudioIntent::RequestScoreboardState { .. }
+                | StudioIntent::RequestCrawlState { .. }
                 | StudioIntent::RefreshRecorderTracks
                 | StudioIntent::SaveRecorderTrackMap { .. }
                 | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -1829,7 +1847,7 @@ fn handle_preview_request(
         }
         return true;
     }
-    // A title's data-binding preview state (GX-005, Protocol 2.177) is read
+    // A title's data-binding preview state (GX-005, Protocol 2.178) is read
     // only while connected; the answer updates the editor.
     if let StudioIntent::RequestTitlePreviewState { input } = request {
         if !recovery.active() {
@@ -1840,6 +1858,12 @@ fn handle_preview_request(
     if let StudioIntent::RequestScoreboardState { input } = request {
         if !recovery.active() {
             runtime.request_scoreboard_state(input);
+        }
+        return true;
+    }
+    if let StudioIntent::RequestCrawlState { input } = request {
+        if !recovery.active() {
+            runtime.request_crawl_state(input);
         }
         return true;
     }
@@ -2001,6 +2025,7 @@ fn handle_worker_intent(
         | StudioIntent::PickScreenCapture { .. }
         | StudioIntent::RequestTitlePreviewState { .. }
         | StudioIntent::RequestScoreboardState { .. }
+        | StudioIntent::RequestCrawlState { .. }
         | StudioIntent::InputThumbnails { .. }) => {
             return handle_preview_request(runtime, request, publisher, recovery);
         }
@@ -2014,13 +2039,15 @@ fn handle_worker_intent(
         | StudioIntent::CommitTitlePreview { input, .. }
         | StudioIntent::DiscardTitlePreview { input }
         | StudioIntent::InitScoreboard { input, .. }
-        | StudioIntent::ScoreboardAction { input, .. } => Some(*input),
+        | StudioIntent::ScoreboardAction { input, .. }
+        | StudioIntent::SetCrawlTexts { input, .. } => Some(*input),
         _ => None,
     };
     let refresh_scoreboard = matches!(
         &intent,
         StudioIntent::InitScoreboard { .. } | StudioIntent::ScoreboardAction { .. }
     );
+    let refresh_crawl = matches!(&intent, StudioIntent::SetCrawlTexts { .. });
     let title_request = intent.title_request();
     if recovery.terminal_uncertainties.len() == TERMINAL_UNCERTAINTY_CAPACITY {
         recovery.visible_error = Some(format!(
@@ -2099,6 +2126,8 @@ fn handle_worker_intent(
     {
         if refresh_scoreboard {
             runtime.request_scoreboard_state(input);
+        } else if refresh_crawl {
+            runtime.request_crawl_state(input);
         } else {
             runtime.request_title_preview_state(input);
         }
@@ -2360,6 +2389,10 @@ fn handle_heartbeat_timeout(
                             runtime.apply_scoreboard_state_response(response);
                             Some(true)
                         }
+                        SessionEvent::CrawlStateResponse { response } => {
+                            runtime.apply_crawl_state_response(response);
+                            Some(true)
+                        }
                         SessionEvent::ServerError(error)
                             if error
                                 .request_id
@@ -2402,6 +2435,18 @@ fn handle_heartbeat_timeout(
                                 .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
                         {
                             runtime.apply_scoreboard_state_error(
+                                error.request_id.as_deref().unwrap_or_default(),
+                                error.error.message.clone(),
+                            );
+                            Some(true)
+                        }
+                        SessionEvent::ServerError(error)
+                            if error
+                                .request_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("studio-crawl-")) =>
+                        {
+                            runtime.apply_crawl_state_error(
                                 error.request_id.as_deref().unwrap_or_default(),
                                 error.error.message.clone(),
                             );
@@ -3259,6 +3304,13 @@ fn intent_payload(
         StudioIntent::RequestScoreboardState { .. } => {
             return Err("A scoreboard state read is not a command".to_owned());
         }
+        StudioIntent::SetCrawlTexts { input, texts } => CommandPayload::Crawl {
+            input: WireInputId::from_domain(input),
+            operation: fm_protocol::CrawlOperation::SetTexts { texts },
+        },
+        StudioIntent::RequestCrawlState { .. } => {
+            return Err("A crawl state read is not a command".to_owned());
+        }
         StudioIntent::SetAliasEffects { input, effects } => CommandPayload::SetAliasEffects {
             input: WireInputId::from_domain(input),
             effects,
@@ -4036,6 +4088,10 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
             state.scoreboard_states = runtime.scoreboard_states().clone();
             state.scoreboard_state_error = runtime
                 .scoreboard_state_error()
+                .map(|(input, message)| (input, message.to_owned()));
+            state.crawl_states = runtime.crawl_states().clone();
+            state.crawl_state_error = runtime
+                .crawl_state_error()
                 .map(|(input, message)| (input, message.to_owned()));
             state.recording_desired = recording_desired_slots(view);
         }

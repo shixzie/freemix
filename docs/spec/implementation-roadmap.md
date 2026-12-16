@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.177 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.178 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4571,13 +4571,16 @@ CLI adds `remote-crawl` and `remote-crawl-apply-table`. Remaining gaps: the
 scoreboard clock settles expiry on commands and reports frame-derived
 readings in status, but no engine tick refreshes countdown fields or emits
 expiry events yet; crawls have no rasterized engine output or config-editing
-protocol command beyond item texts; Studio's title editor now has a
+protocol command beyond item texts. Studio's title editor now has a
 scoreboard section that reads the selected title's daemon state and offers
 preset start, home/away score and period increments, clock start/stop, shot
-clock start, and score reset (team names, players, clock values/durations,
-and crawl controls are not edited there yet); there are no feed transports,
-shortcut or control-surface wiring, or engine output for either. `GX-003`
-remains planned.
+clock start, and score reset (team names, players, and clock values/durations
+are not edited there yet). Protocol 2.178 also carries ordered item texts in
+`crawl_state_response`, and Studio's title editor crawl section refreshes the
+selected title's crawl and edits its newline-separated item texts through
+`crawl` `set_texts`; crawl configuration, fills, and logos are not edited
+there yet. There are no feed transports, shortcut or control-surface wiring,
+or engine output for either. `GX-003` remains planned.
 
 Current implementation boundary for item 2: `fm-titles` provides a designer
 document model with a bounded tree of elements and nested groups whose offsets

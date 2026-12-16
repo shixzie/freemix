@@ -274,6 +274,10 @@ pub enum StudioIntent {
         expected_revision: u64,
         entries: Vec<fm_protocol::ScoreboardEntry>,
     },
+    /// Reads one title's crawl state (GX-003, Protocol 2.178).
+    RequestCrawlState { input: InputId },
+    /// Replaces a title's crawl item texts (GX-003).
+    SetCrawlTexts { input: InputId, texts: Vec<String> },
     /// Delays one input's video in frames (IN-022, Protocol 2.160); a
     /// padlocked, undoable project edit.
     SetInputVideoDelay { input: InputId, frames: u32 },
@@ -964,6 +968,10 @@ pub struct StudioUiState {
         std::collections::BTreeMap<InputId, fm_protocol::ScoreboardStateResponse>,
     /// The latest scoreboard state read refusal, with its input.
     pub scoreboard_state_error: Option<(InputId, String)>,
+    /// The latest crawl state per title (GX-003, Protocol 2.178).
+    pub crawl_states: std::collections::BTreeMap<InputId, fm_protocol::CrawlStateResponse>,
+    /// The latest crawl state read refusal, with its input.
+    pub crawl_state_error: Option<(InputId, String)>,
     /// The latest title animation phases (`title_phases`, Protocol 2.90):
     /// what the TITLES timeline strip's playhead follows. `None` until the
     /// daemon sends one.
@@ -1098,6 +1106,8 @@ impl StudioUiState {
             title_preview_state_error: None,
             scoreboard_states: std::collections::BTreeMap::new(),
             scoreboard_state_error: None,
+            crawl_states: std::collections::BTreeMap::new(),
+            crawl_state_error: None,
             title_phases: None,
             replay: None,
             reels: Vec::new(),

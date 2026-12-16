@@ -80,6 +80,8 @@ pub(crate) struct TitlesPanel {
     row_draft: String,
     row_preview: Option<String>,
     row_keep_live: bool,
+    crawl_draft: String,
+    crawl_loaded: Option<(InputId, String)>,
 }
 
 /// An egui time in seconds, compared bit for bit (the panel is `Eq`).
@@ -371,6 +373,7 @@ impl TitlesPanel {
                 }
                 self.draw_row_section(ui, l, state, presentation, intents);
                 Self::draw_scoreboard_section(ui, l, state, presentation, intents);
+                self.draw_crawl_section(ui, l, state, presentation, intents);
                 if presentation.previewed
                     && let Some(preview) = self.preview.as_ref().filter(|p| p.title == title)
                 {
@@ -465,6 +468,83 @@ impl TitlesPanel {
             ui.label(RichText::new(preview).small().color(muted_color()));
         }
         self.draw_preview_state_section(ui, l, state, presentation, intents);
+    }
+
+    /// GX-003 crawl controls (Protocol 2.178): reads the selected title's
+    /// crawl and edits its ordered item texts.
+    fn draw_crawl_section(
+        &mut self,
+        ui: &mut Ui,
+        l: Locale,
+        state: &StudioUiState,
+        presentation: &TitleEditorPresentation,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        let title = presentation.title;
+        ui.add_space(4.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(l.text(Msg::CrawlSection)).strong());
+            if ui.button(l.text(Msg::CrawlRefresh)).clicked() {
+                intents.push(StudioIntent::RequestCrawlState { input: title });
+            }
+        });
+        if let Some((_, message)) = state
+            .crawl_state_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == title)
+        {
+            ui.label(
+                RichText::new(l.format(Msg::CrawlError, &[("error", Arg::Str(message))]))
+                    .small()
+                    .color(AMBER),
+            );
+        }
+        let Some(response) = state.crawl_states.get(&title) else {
+            return;
+        };
+        if response.document.is_none() {
+            ui.label(
+                RichText::new(l.text(Msg::CrawlNone))
+                    .small()
+                    .color(muted_color()),
+            );
+            return;
+        }
+        if self
+            .crawl_loaded
+            .as_ref()
+            .is_none_or(|(input, request)| *input != title || request != &response.request_id)
+        {
+            self.crawl_draft = response.texts.join("\n");
+            self.crawl_loaded = Some((title, response.request_id.clone()));
+        }
+        ui.add(
+            egui::TextEdit::multiline(&mut self.crawl_draft)
+                .desired_rows(3)
+                .hint_text(l.text(Msg::CrawlHint)),
+        );
+        if ui
+            .add_enabled(
+                presentation.can_edit,
+                egui::Button::new(l.text(Msg::CrawlApply)),
+            )
+            .clicked()
+        {
+            let texts = self
+                .crawl_draft
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if !texts.is_empty() {
+                intents.push(StudioIntent::SetCrawlTexts {
+                    input: title,
+                    texts,
+                });
+            }
+        }
     }
 
     /// GX-003 scoreboard controls (Protocol 2.176): shows the daemon board
@@ -684,7 +764,7 @@ impl TitlesPanel {
         }
     }
 
-    /// GX-005 daemon preview state (Protocol 2.177): stage the row draft,
+    /// GX-005 daemon preview state (Protocol 2.178): stage the row draft,
     /// inspect the staged changes, then commit or discard them.
     #[allow(clippy::too_many_lines)] // one preview-state block
     fn draw_preview_state_section(
@@ -2979,7 +3059,7 @@ mod tests {
         assert!(later.iter().any(|text| text == "On air 2.0 s"), "{later:?}");
     }
 
-    /// GX-005, Protocol 2.177: a title's daemon preview state draws its
+    /// GX-005, Protocol 2.178: a title's daemon preview state draws its
     /// policy, live values, and staged changes, and Commit/Discard keys.
     #[test]
     fn title_preview_state_draws_live_values_and_staged_changes() {
@@ -3100,6 +3180,37 @@ mod tests {
                 "missing {expected:?} in {texts:?}"
             );
         }
+    }
+
+    /// GX-003, Protocol 2.178: the titles panel shows and applies crawl item
+    /// texts.
+    #[test]
+    fn title_crawl_state_draws_items_and_apply_control() {
+        let model = model(overlays(), overlays());
+        let mut state = ready_state(&model, true, false);
+        state.crawl_states.insert(
+            input(TITLE),
+            fm_protocol::CrawlStateResponse {
+                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                request_id: "crawl-1".into(),
+                input: WireInputId::from_domain(input(TITLE)),
+                frame: 30,
+                distance_px: 72,
+                document: Some("freemix-crawl 1\n".into()),
+                texts: vec!["First".into(), "Second".into()],
+            },
+        );
+        let context = egui::Context::default();
+        let mut panel = TitlesPanel::default();
+        let (texts, intents) = draw_panel(&context, &mut panel, &state, 1.0);
+        assert!(intents.is_empty(), "{intents:?}");
+        for expected in ["Crawl ticker", "Apply crawl texts"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+        assert_eq!(panel.crawl_draft, "First\nSecond");
     }
 
     /// Protocol 2.59: the shell turns the input thumbnail feed on once the    /// Protocol 2.59: the shell turns the input thumbnail feed on once the

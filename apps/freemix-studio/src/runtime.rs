@@ -172,7 +172,7 @@ pub struct StudioRuntime {
     /// The latest alias-effect read refusal, with its input.
     alias_effects_error: Option<(fm_types::InputId, String)>,
     /// The latest title data-binding preview state per title (GX-005,
-    /// Protocol 2.177), from reads and post-operation refreshes.
+    /// Protocol 2.178), from reads and post-operation refreshes.
     title_preview_states:
         std::collections::BTreeMap<fm_types::InputId, fm_protocol::TitlePreviewStateResponse>,
     /// The preview-state read awaiting an answer, with its input and send time.
@@ -186,6 +186,12 @@ pub struct StudioRuntime {
     scoreboard_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
     /// The latest scoreboard state read refusal, with its input.
     scoreboard_state_error: Option<(fm_types::InputId, String)>,
+    /// The latest crawl state per title (GX-003, Protocol 2.178).
+    crawl_states: std::collections::BTreeMap<fm_types::InputId, fm_protocol::CrawlStateResponse>,
+    /// The crawl state read awaiting an answer, with its input.
+    crawl_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
+    /// The latest crawl state read refusal, with its input.
+    crawl_state_error: Option<(fm_types::InputId, String)>,
     /// The supervised project bundle, when Studio owns the daemon.
     project_bundle: Option<PathBuf>,
     /// Each recorder slot's authored track map, read from the bundle.
@@ -294,6 +300,9 @@ impl StudioRuntime {
             scoreboard_states: std::collections::BTreeMap::new(),
             scoreboard_state_request: None,
             scoreboard_state_error: None,
+            crawl_states: std::collections::BTreeMap::new(),
+            crawl_state_request: None,
+            crawl_state_error: None,
             project_bundle,
             record_track_maps,
             record_track_documents,
@@ -934,7 +943,7 @@ impl StudioRuntime {
     }
 
     /// Every title's latest data-binding preview state learned by this
-    /// session (GX-005, Protocol 2.177).
+    /// session (GX-005, Protocol 2.178).
     #[must_use]
     pub(crate) fn title_preview_states(
         &self,
@@ -952,7 +961,7 @@ impl StudioRuntime {
     }
 
     /// Asks the daemon for `input`'s current data-binding preview state
-    /// (GX-005, Protocol 2.177) without blocking; the answer arrives as
+    /// (GX-005, Protocol 2.178) without blocking; the answer arrives as
     /// [`SessionEvent::TitlePreviewStateResponse`].
     pub(crate) fn request_title_preview_state(&mut self, input: fm_types::InputId) -> bool {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1107,6 +1116,92 @@ impl StudioRuntime {
         {
             self.scoreboard_state_error = Some((*input, message));
             self.scoreboard_state_request = None;
+        }
+    }
+
+    /// Every title's latest crawl state learned by this session.
+    #[must_use]
+    pub(crate) fn crawl_states(
+        &self,
+    ) -> &std::collections::BTreeMap<fm_types::InputId, fm_protocol::CrawlStateResponse> {
+        &self.crawl_states
+    }
+
+    /// The latest crawl state read refusal, with its input.
+    #[must_use]
+    pub(crate) fn crawl_state_error(&self) -> Option<(fm_types::InputId, &str)> {
+        self.crawl_state_error
+            .as_ref()
+            .map(|(input, message)| (*input, message.as_str()))
+    }
+
+    /// Asks the daemon for `input`'s current crawl state (GX-003, Protocol
+    /// 2.178) without blocking.
+    pub(crate) fn request_crawl_state(&mut self, input: fm_types::InputId) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !self.session.is_connected() {
+            self.crawl_state_error =
+                Some((input, "the control connection is not ready".to_owned()));
+            return false;
+        }
+        if let Some((_, pending, sent_at)) = &self.crawl_state_request {
+            if *pending == input && sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            if sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            self.crawl_state_request = None;
+        }
+        let request_id = format!(
+            "studio-crawl-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent = self.transport == ControlTransport::Tcp
+            && self
+                .session
+                .send_crawl_state_request(fm_protocol::CrawlStateRequest {
+                    protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                    request_id: request_id.clone(),
+                    input: fm_protocol::WireInputId::from_domain(input),
+                })
+                .is_ok();
+        if sent {
+            self.crawl_state_request = Some((request_id, input, std::time::Instant::now()));
+            self.crawl_state_error = None;
+        } else {
+            self.crawl_state_error = Some((
+                input,
+                "the crawl state request could not be sent".to_owned(),
+            ));
+        }
+        sent
+    }
+
+    /// Applies the daemon's crawl state answer.
+    pub(crate) fn apply_crawl_state_response(
+        &mut self,
+        response: &fm_protocol::CrawlStateResponse,
+    ) {
+        if self
+            .crawl_state_request
+            .as_ref()
+            .is_some_and(|(request_id, _, _)| request_id == &response.request_id)
+        {
+            self.crawl_state_request = None;
+        }
+        self.crawl_states
+            .insert(response.input.to_domain(), response.clone());
+        self.crawl_state_error = None;
+    }
+
+    /// Records a crawl state refusal naming `request_id`.
+    pub(crate) fn apply_crawl_state_error(&mut self, request_id: &str, message: String) {
+        if let Some((id, input, _)) = &self.crawl_state_request
+            && id == request_id
+        {
+            self.crawl_state_error = Some((*input, message));
+            self.crawl_state_request = None;
         }
     }
 

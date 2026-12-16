@@ -1630,6 +1630,9 @@ pub struct CrawlStateResponse {
     pub frame: u64,
     pub distance_px: u64,
     pub document: Option<String>,
+    /// Item texts in order, for clients that edit them without parsing the
+    /// canonical document.
+    pub texts: Vec<String>,
 }
 
 /// One sport preset for a protocol scoreboard (GX-003, Protocol 2.176).
@@ -3980,7 +3983,8 @@ pub enum WireMessage {
     ScoreboardStateRequest(ScoreboardStateRequest),
     /// The daemon's answer to a [`ScoreboardStateRequest`].
     ScoreboardStateResponse(ScoreboardStateResponse),
-    /// A client's read-only crawl state request (GX-003, Protocol 2.177).
+    /// A client's read-only crawl state request (GX-003, Protocol
+    /// 2.177; item texts added in 2.178).
     CrawlStateRequest(CrawlStateRequest),
     /// The daemon's answer to a [`CrawlStateRequest`].
     CrawlStateResponse(CrawlStateResponse),

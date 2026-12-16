@@ -1,4 +1,4 @@
-//! GX-003: protocol crawl commands and state round-trip at Protocol 2.177.
+//! GX-003: protocol crawl commands and state round-trip at Protocol 2.178.
 
 use core::num::NonZeroU128;
 
@@ -51,6 +51,7 @@ fn crawl_text_and_state_round_trip() {
         frame: 30,
         distance_px: 72,
         document: Some(document.into()),
+        texts: vec!["one".into()],
     });
     let line = encode_line(&response).unwrap();
     assert!(
@@ -66,6 +67,7 @@ fn crawl_text_and_state_round_trip() {
         frame: 0,
         distance_px: 0,
         document: None,
+        texts: Vec::new(),
     });
     let line = encode_line(&absent).unwrap();
     assert_eq!(decode_line(&line).unwrap(), absent);
@@ -74,10 +76,10 @@ fn crawl_text_and_state_round_trip() {
 #[test]
 fn malformed_crawl_records_are_refused() {
     for line in [
-        "command\tprotocol=2.177\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=set_texts\ttexts=!!!\n",
-        "command\tprotocol=2.177\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=unknown\n",
-        "crawl_state_response\tprotocol=2.177\trequest_id=r\tinput=9\tframe=01\tdistance_px=0\n",
-        "crawl_state_response\tprotocol=2.177\trequest_id=r\tinput=9\tframe=0\tdistance_px=0\textra=1\n",
+        "command\tprotocol=2.178\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=set_texts\ttexts=!!!\n",
+        "command\tprotocol=2.178\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=unknown\n",
+        "crawl_state_response\tprotocol=2.178\trequest_id=r\tinput=9\tframe=01\tdistance_px=0\tcrawl_texts=\n",
+        "crawl_state_response\tprotocol=2.178\trequest_id=r\tinput=9\tframe=0\tdistance_px=0\tcrawl_texts=\textra=1\n",
     ] {
         assert!(decode_line(line).is_err(), "{line:?}");
     }

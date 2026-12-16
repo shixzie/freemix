@@ -437,6 +437,10 @@ pub enum SessionEvent {
     ScoreboardStateResponse {
         response: fm_protocol::ScoreboardStateResponse,
     },
+    /// The daemon answered one crawl state read (GX-003, Protocol 2.178).
+    CrawlStateResponse {
+        response: fm_protocol::CrawlStateResponse,
+    },
     /// The daemon answered a display inventory request (Protocol 2.42).
     /// The inventory is also in the replicated model.
     DisplayInventory {
@@ -600,6 +604,8 @@ pub struct TcpSession {
     pending_title_previews: VecDeque<String>,
     /// The scoreboard state request IDs awaiting an answer.
     pending_scoreboards: VecDeque<String>,
+    /// The crawl state request IDs awaiting an answer.
+    pending_crawls: VecDeque<String>,
     last_audio_meter_sequence: Option<u64>,
     latest_audio_meters: Option<AudioMetersMessage>,
     last_stream_status_sequence: Option<u64>,
@@ -763,6 +769,7 @@ impl TcpSession {
             pending_alias_effects: VecDeque::new(),
             pending_title_previews: VecDeque::new(),
             pending_scoreboards: VecDeque::new(),
+            pending_crawls: VecDeque::new(),
             last_audio_meter_sequence: None,
             latest_audio_meters: None,
             last_stream_status_sequence: None,
@@ -1896,6 +1903,51 @@ impl TcpSession {
         result
     }
 
+    /// Sends one crawl state read (GX-003, Protocol 2.178) and returns at
+    /// once; the answer arrives as [`SessionEvent::CrawlStateResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when not connected, the request ID is invalid or
+    /// already pending, or writing the request fails.
+    pub fn send_crawl_state_request(
+        &mut self,
+        request: fm_protocol::CrawlStateRequest,
+    ) -> Result<(), TcpSessionError> {
+        if self.connection.is_none() {
+            return Err(TcpSessionError::NotConnected);
+        }
+        let request_id = request.request_id.clone();
+        if request_id.is_empty()
+            || request_id.len() > 128
+            || !request_id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "crawl state request ID must be 1-128 ASCII graphic bytes",
+            )));
+        }
+        if self
+            .pending_crawls
+            .iter()
+            .any(|pending| pending == &request_id)
+        {
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        if self.pending_crawls.len() >= 64 {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "too many pending crawl state requests",
+            )));
+        }
+        self.pending_crawls.push_back(request_id.clone());
+        let result = self
+            .send_wire_wait(&WireMessage::CrawlStateRequest(request), None)
+            .and_then(|()| self.flush_wire_wait(None));
+        if result.is_err() {
+            self.pending_crawls.retain(|pending| pending != &request_id);
+        }
+        result
+    }
+
     /// Sends one frozen-still export request (SW-016, Protocol 2.164) and
     /// returns at once; the answer arrives as
     /// [`SessionEvent::FrozenStillResponse`] from [`Self::receive`], or as a
@@ -2313,6 +2365,20 @@ impl TcpSession {
                     .retain(|pending| pending != &response.request_id);
                 Ok(SessionEvent::ScoreboardStateResponse { response })
             }
+            WireMessage::CrawlStateResponse(response) => {
+                if response.protocol != CURRENT_PROTOCOL_VERSION
+                    || !self
+                        .pending_crawls
+                        .iter()
+                        .any(|pending| pending == &response.request_id)
+                {
+                    self.transition_disconnect();
+                    return Err(TcpSessionError::UnexpectedMessage);
+                }
+                self.pending_crawls
+                    .retain(|pending| pending != &response.request_id);
+                Ok(SessionEvent::CrawlStateResponse { response })
+            }
             WireMessage::MonitorFrame(frame) => {
                 let complete = self.validate_monitor_frame(&frame)?;
                 Ok(SessionEvent::MonitorFrame {
@@ -2429,7 +2495,6 @@ impl TcpSession {
             | WireMessage::TitlePreviewStateRequest(_)
             | WireMessage::ScoreboardStateRequest(_)
             | WireMessage::CrawlStateRequest(_)
-            | WireMessage::CrawlStateResponse(_)
             | WireMessage::FrozenStillRequest(_)
             | WireMessage::AudioPluginStatusRequest(_)
             | WireMessage::ReelStatusRequest(_)
@@ -2652,6 +2717,7 @@ impl TcpSession {
         self.pending_clock_requests.clear();
         self.pending_title_previews.clear();
         self.pending_scoreboards.clear();
+        self.pending_crawls.clear();
         self.last_audio_meter_sequence = None;
         self.latest_audio_meters = None;
         self.last_stream_status_sequence = None;

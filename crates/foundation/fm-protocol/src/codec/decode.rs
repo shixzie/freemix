@@ -481,6 +481,10 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 input: fields.canonical_input("input")?,
                 frame: fields.canonical_required("frame")?,
                 distance_px: fields.canonical_required("distance_px")?,
+                texts: super::scoreboard::decode_strings(
+                    &fields.required("crawl_texts")?,
+                    "crawl_texts",
+                )?,
                 document: fields.optional("document"),
             })
         }

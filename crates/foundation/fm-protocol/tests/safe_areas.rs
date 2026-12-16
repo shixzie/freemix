@@ -1,4 +1,4 @@
-//! SW-014: operator safe-area guides round-trip at Protocol 2.177.
+//! SW-014: operator safe-area guides round-trip at Protocol 2.178.
 
 use fm_protocol::{
     CURRENT_PROTOCOL_VERSION, CommandMessage, CommandPayload, EditHistoryStatus, EngineIdentity,

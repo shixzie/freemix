@@ -2727,7 +2727,7 @@ struct Runtime<'a> {
 
 impl Runtime<'_> {
     /// One title's data-binding preview state for a read-only status request
-    /// (GX-005, Protocol 2.177).
+    /// (GX-005, Protocol 2.178).
     fn title_preview_state(
         &self,
         request: &fm_protocol::TitlePreviewStateRequest,
@@ -2743,7 +2743,7 @@ impl Runtime<'_> {
     }
 
     /// One title's crawl state for a read-only status request (GX-003,
-    /// Protocol 2.177).
+    /// Protocol 2.178).
     fn crawl_state(
         &self,
         request: &fm_protocol::CrawlStateRequest,
@@ -2752,9 +2752,13 @@ impl Runtime<'_> {
         let input = request.input.to_domain();
         let title = control.show().title(input)?;
         let frame = control.frame_cursor();
-        let (distance_px, document) = match &title.crawl {
-            Some(crawl) => (crawl.config.distance_at(frame), Some(crawl.to_document())),
-            None => (0, None),
+        let (distance_px, document, texts) = match &title.crawl {
+            Some(crawl) => (
+                crawl.config.distance_at(frame),
+                Some(crawl.to_document()),
+                crawl.items.iter().map(|item| item.text.clone()).collect(),
+            ),
+            None => (0, None, Vec::new()),
         };
         Some(fm_protocol::CrawlStateResponse {
             protocol: request.protocol,
@@ -2763,11 +2767,12 @@ impl Runtime<'_> {
             frame,
             distance_px,
             document,
+            texts,
         })
     }
 
     /// One title's scoreboard state for a read-only status request (GX-003,
-    /// Protocol 2.177).
+    /// Protocol 2.178).
     fn scoreboard_state(
         &self,
         request: &fm_protocol::ScoreboardStateRequest,

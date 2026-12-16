@@ -304,6 +304,10 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
             record.field("input", message.input)?;
             record.field("frame", message.frame)?;
             record.field("distance_px", message.distance_px)?;
+            record.field_string(
+                "crawl_texts",
+                super::scoreboard::encode_strings(&message.texts, "crawl_texts")?,
+            )?;
             if let Some(document) = &message.document {
                 record.field_str("document", document)?;
             }

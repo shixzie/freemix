@@ -4918,6 +4918,11 @@ replacing every crawl item text while preserving styles; `crawl_state_request`
 engine `frame`, the crawl's computed `distance_px`, and its canonical
 document when present.
 
+Protocol 2.178 adds ordered item `texts` to `crawl_state_response` and
+Studio's title editor crawl section: a refresh reads the selected title's
+crawl state and item texts, and editing the newline-separated draft sends one
+`crawl` `set_texts` command and refreshes the state.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 
