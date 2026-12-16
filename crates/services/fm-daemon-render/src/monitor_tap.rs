@@ -818,9 +818,17 @@ impl SimulatedMonitorTap {
         project: &Project,
     ) -> Option<&RenderedTitle> {
         let title = title_render::title_of_input(project, input)?;
+        let crawl = title_render::crawl_of_project(project, input);
         let (frame, pose) = (state.frame, state.pose(input));
         let taken_frame = state.taken_frame(input);
-        let key = title_render::title_key(&self.titles, title, frame, taken_frame, pose)?;
+        let key = title_render::title_key_with_crawl(
+            &self.titles,
+            title,
+            crawl.as_ref(),
+            frame,
+            taken_frame,
+            pose,
+        )?;
         let cached = self
             .rendered_titles
             .get(&input)
@@ -831,7 +839,7 @@ impl SimulatedMonitorTap {
                 self.title_renders += 1;
             }
             let pipeline = self.pipeline.as_ref()?;
-            let keyed = title_render::render_title_at_with_clocks(
+            let keyed = title_render::render_title_at_with_clocks_and_crawl(
                 &self.titles,
                 input,
                 title,
@@ -842,6 +850,7 @@ impl SimulatedMonitorTap {
                     pose,
                 ),
                 Some(&state.clocks),
+                crawl.as_ref(),
                 pipeline.width(),
                 pipeline.height(),
             );
@@ -906,9 +915,11 @@ impl SimulatedMonitorTap {
                 .chain(state.overlays.iter().map(|overlay| overlay.source))
                 .map(|input| {
                     title_render::title_of_input(project, input).and_then(|title| {
-                        title_render::title_key(
+                        let crawl = title_render::crawl_of_project(project, input);
+                        title_render::title_key_with_crawl(
                             &self.titles,
                             title,
+                            crawl.as_ref(),
                             state.frame,
                             state.taken_frame(input),
                             state.pose(input),
@@ -2054,6 +2065,79 @@ mod tests {
         assert_rectangle(&program, TITLE_BAR, [9, 99, 199, 255], [0, 0, 0, 255]);
         // Only the changed title rendered again.
         assert_eq!(tap.title_renders, 3);
+    }
+
+    #[test]
+    fn crawl_documents_render_over_title_inputs_and_rerender_per_frame() {
+        use fm_titles::{
+            Alignment, Bounds, Color, CrawlConfig, CrawlItemSnapshot, CrawlMode, CrawlSnapshot,
+            CrawlSpeed, FontStyle,
+        };
+
+        let mut project = project(1_920, 1_080);
+        add_title(&mut project, 20, TITLE_URI, (200, 40, 10));
+        let snapshot = CrawlSnapshot {
+            config: CrawlConfig {
+                mode: CrawlMode::Crawl,
+                bounds: Bounds {
+                    x: 900,
+                    y: 900,
+                    width: 300,
+                    height: 100,
+                },
+                speed: CrawlSpeed::new(60, 1).unwrap(),
+                frame_rate: fm_types::FrameRate::new(25, 1).unwrap(),
+                start_frame: 0,
+                separator: String::new(),
+                gap_px: 16,
+                font: FontStyle {
+                    family: "Missing".into(),
+                    size_px: 20,
+                },
+                fill: Color::new(255, 255, 255, 255),
+                background: Some(Color::new(0, 255, 0, 255)),
+                opacity: 255,
+                alignment: Alignment::default(),
+            },
+            items: vec![CrawlItemSnapshot {
+                text: "Item".into(),
+                fill: None,
+                logo: None,
+            }],
+        };
+        project
+            .set_crawl_document(input_id(20), snapshot.to_document())
+            .unwrap();
+        let server = server();
+        let start = Instant::now();
+        let mut tap = SimulatedMonitorTap::with_titles(title_assets());
+        let frames = tap.poll_state(state(1, 20, 20), &project, &server, start, true);
+        assert_eq!(frames.len(), 2);
+        let program = decode(&frames[1].1);
+        assert_eq!(pixel(&program, 200, 100), [200, 40, 10, 255]);
+        assert_eq!(
+            pixel(&program, 350, 315),
+            [0, 255, 0, 255],
+            "the crawl background draws in its viewport"
+        );
+        assert_eq!(
+            pixel(&program, 500, 315),
+            [0, 0, 0, 255],
+            "outside the crawl viewport"
+        );
+        assert_eq!(tap.title_renders, 1);
+
+        let mut realized = state(2, 20, 20);
+        realized.frame = 5;
+        let frames = tap.poll_state(
+            realized,
+            &project,
+            &server,
+            start + Duration::from_millis(200),
+            true,
+        );
+        assert_eq!(frames.len(), 2);
+        assert_eq!(tap.title_renders, 2, "a crawl makes the title frame-timed");
     }
 
     #[test]

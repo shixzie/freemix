@@ -5802,6 +5802,93 @@ fn title_render_frame_draws_decoded_images() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
+/// GX-003: `title-render-frame` draws a title's persisted crawl document
+/// over the template at the requested frame.
+#[test]
+fn title_render_frame_draws_a_persisted_crawl_over_the_title() {
+    use fm_titles::{
+        Alignment, Bounds, Color, CrawlConfig, CrawlItemSnapshot, CrawlMode, CrawlSnapshot,
+        CrawlSpeed, FontStyle,
+    };
+
+    let context = ContractContext::new();
+    assert_success(&invoke(&["new", context.project_path()]));
+    let source = context.root.join("slide.fmtitle");
+    fs::write(&source, SLIDE_TITLE_SOURCE).unwrap();
+    assert_success(&invoke(&[
+        "title-input-add",
+        context.project_path(),
+        "--id",
+        "9",
+        "--name",
+        "Slide",
+        "--template",
+        source.to_str().unwrap(),
+    ]));
+    let document = CrawlSnapshot {
+        config: CrawlConfig {
+            mode: CrawlMode::Crawl,
+            bounds: Bounds {
+                x: 0,
+                y: 6,
+                width: 8,
+                height: 2,
+            },
+            speed: CrawlSpeed::new(30, 1).unwrap(),
+            frame_rate: fm_types::FrameRate::new(30, 1).unwrap(),
+            start_frame: 0,
+            separator: String::new(),
+            gap_px: 4,
+            font: FontStyle {
+                family: "Inter".into(),
+                size_px: 8,
+            },
+            fill: Color::new(255, 255, 255, 255),
+            background: Some(Color::new(0, 0, 255, 255)),
+            opacity: 255,
+            alignment: Alignment::default(),
+        },
+        items: vec![CrawlItemSnapshot {
+            text: "Hi".into(),
+            fill: None,
+            logo: None,
+        }],
+    }
+    .to_document();
+    let path = context.root.join("crawl.txt");
+    fs::write(&path, document).unwrap();
+    assert_success(&invoke(&[
+        "crawl-import",
+        context.project_path(),
+        "9",
+        path.to_str().unwrap(),
+    ]));
+    let output = context.root.join("crawl.ppm");
+    assert_success(&invoke(&[
+        "title-render-frame",
+        context.project_path(),
+        "9",
+        "--phase",
+        "in",
+        "--frame",
+        "0",
+        output.to_str().unwrap(),
+    ]));
+    for y in 0..8 {
+        for x in 0..16 {
+            let expected = if (6..8).contains(&y) && x < 8 {
+                [0, 0, 255]
+            } else if (2..6).contains(&y) && (4..12).contains(&x) {
+                [255, 0, 0]
+            } else {
+                [0, 0, 0]
+            };
+            assert_eq!(ppm_pixel(&output, 16, 8, x, y), expected, "(x={x}, y={y})");
+        }
+    }
+    fs::remove_dir_all(context.root).unwrap();
+}
+
 /// The binary PPM golden of the logo title: red over columns 4..8 and blue
 /// over 8..12 of rows 2..6, black elsewhere.
 fn image_golden() -> Vec<u8> {

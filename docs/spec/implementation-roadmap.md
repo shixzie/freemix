@@ -4580,9 +4580,18 @@ happens so `project.json` checkpoints carry tick-derived fields and scoreboard
 documents promptly, and the simulated daemon folds the same checkpoint from
 its idle snapshot when a tick dirties scoreboard-bound fields, so both daemons
 persist tick-derived fields and scoreboard documents into `project.json`
-without waiting for the next command. Remaining gaps: crawls have no rasterized
-engine output or config-editing
-protocol command beyond item texts. Studio's title editor now has a
+without waiting for the next command. Title inputs now rasterize their
+persisted crawl over the template through the shared `fm-title-render` path:
+`render_title_at_with_clocks_and_crawl`,
+`render_title_output_with_clocks_and_crawl`, and
+`render_title_preview_with_crawl` draw the crawl at the engine frame cursor
+above scene elements, loading crawl logo images into the template asset
+catalog, and the native title worker, simulated monitor tap, input
+thumbnails, exact previews, and CLI `title-render-frame` all pass the
+project's crawl document. A title with a crawl is time-dependent and its
+cache key includes the crawl document and frame; a crawl whose font is
+missing still draws its background and reports the missing font. Studio's
+title editor now has a
 scoreboard section that reads the selected title's daemon state and offers
 preset start, home/away score and period increments, clock start/stop, shot
 clock start, and score reset; the same section edits each team's name,
@@ -4597,9 +4606,8 @@ and items after validation. Protocol 2.178 also carries ordered item texts in
 selected title's crawl and edits its newline-separated item texts through
 `crawl` `set_texts`, and edits the full canonical crawl document (configuration,
 items, fills, and logos) through `set_document`; there is no structured form
-for crawl configuration yet. There are no feed transports, shortcut or
-control-surface wiring,
-or engine output for either. `GX-003` remains planned.
+for crawl configuration yet. There are no feed transports or shortcut or
+control-surface wiring for crawls or scoreboards. `GX-003` remains planned.
 
 Current implementation boundary for item 2: `fm-titles` provides a designer
 document model with a bounded tree of elements and nested groups whose offsets

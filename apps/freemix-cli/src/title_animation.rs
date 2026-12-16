@@ -18,7 +18,9 @@ use std::{fs, path::Path};
 
 use fm_clock::production::UtcInstant;
 use fm_persistence::{ProjectStore, StoredTitleTemplate};
-use fm_title_render::{TitleAssets, TitleTime, render_title_output};
+use fm_title_render::{
+    TitleAssets, TitleTime, crawl_of_project, render_title_output_with_clocks_and_crawl,
+};
 use fm_titles::{
     AnimSample, ElementId, FontFace, MAX_FONT_BYTES,
     fm_animation::{AnimationPreset, ClipPosition, Phase},
@@ -250,8 +252,10 @@ pub fn render_frame(
         taken_frame: Some(0),
         pose: sample,
     };
-    let rendered = render_title_output(&assets, id, &title, time)
-        .map_err(|error| AppFailure(error.to_string()))?;
+    let crawl = crawl_of_project(project.project(), id);
+    let rendered =
+        render_title_output_with_clocks_and_crawl(&assets, id, &title, time, None, crawl.as_ref())
+            .map_err(|error| AppFailure(error.to_string()))?;
     write_title_frame(output, &rendered.frame)?;
     println!(
         "title-render-frame: input {input} phase={} frame={frame} {}x{} to {}",

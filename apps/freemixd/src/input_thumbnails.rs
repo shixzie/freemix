@@ -727,7 +727,8 @@ impl LeafContext<'_> {
             InputKind::Title(title) => {
                 // As the monitor tap draws a title: its pose on air (or
                 // Hold), keyed.
-                let keyed = title_render::render_title_at_with_clocks(
+                let crawl = title_render::crawl_of_project(&work.project, id);
+                let keyed = title_render::render_title_at_with_clocks_and_crawl(
                     self.titles,
                     id,
                     title,
@@ -738,6 +739,7 @@ impl LeafContext<'_> {
                         title_pose_of(&work.titles, id),
                     ),
                     Some(&work.clocks),
+                    crawl.as_ref(),
                     width,
                     height,
                 )?;

@@ -384,6 +384,54 @@ impl ReferenceRenderer {
         )
     }
 
+    /// [`Self::render_sampled`] with every crawl layer drawn on top of the
+    /// sampled scene, as [`Self::render_with_crawls`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::render_with_crawls`].
+    pub fn render_sampled_with_crawls(
+        self,
+        scene: &TitleScene,
+        scene_time_ms: u64,
+        assets: &AssetCatalog,
+        sample: AnimSample,
+        crawls: &[CrawlLayer<'_>],
+    ) -> Result<RenderOutput, RenderError> {
+        render_frame(
+            scene,
+            assets,
+            crawls,
+            None,
+            FrameContext::new(scene_time_ms, sample, None),
+        )
+    }
+
+    /// [`Self::render_sampled`] with production clocks and crawl layers, as
+    /// [`Self::render_sampled_with_clocks`] and
+    /// [`Self::render_with_crawls`] do.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Self::render_with_crawls`].
+    pub fn render_sampled_with_clocks_and_crawls(
+        self,
+        scene: &TitleScene,
+        scene_time_ms: u64,
+        assets: &AssetCatalog,
+        sample: AnimSample,
+        clocks: ClockSource<'_>,
+        crawls: &[CrawlLayer<'_>],
+    ) -> Result<RenderOutput, RenderError> {
+        render_frame(
+            scene,
+            assets,
+            crawls,
+            None,
+            FrameContext::new(scene_time_ms, sample, Some(clocks)),
+        )
+    }
+
     /// Renders like [`Self::render`], then draws each crawl layer on top of
     /// every scene element, in slice order.
     ///

@@ -12,6 +12,8 @@ pub use fm_title_render::LoadedTitleTemplate;
 #[cfg(feature = "native-media")]
 pub use fm_title_render::unpremultiply;
 pub use fm_title_render::{
-    TitleAssets, TitleKey, TitleTime, field_value, flatten_over_black, model_field_value,
-    render_title_at, render_title_at_with_clocks, render_title_preview, title_key, title_of_input,
+    TitleAssets, TitleKey, TitleTime, crawl_of_project, field_value, flatten_over_black,
+    model_field_value, render_title_at, render_title_at_with_clocks,
+    render_title_at_with_clocks_and_crawl, render_title_preview, render_title_preview_with_crawl,
+    title_key, title_key_with_crawl, title_of_input,
 };

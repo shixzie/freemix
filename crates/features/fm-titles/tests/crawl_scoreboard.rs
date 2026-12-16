@@ -159,6 +159,49 @@ fn snapshot_item_texts_replace_and_keep_positional_styles() {
 }
 
 #[test]
+fn snapshot_builds_a_live_crawl_with_measured_item_extents() {
+    let config = crawl_config(
+        CrawlMode::Crawl,
+        Bounds {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 20,
+        },
+        120,
+        (30, 1),
+    );
+    let snapshot = CrawlSnapshot {
+        config: config.clone(),
+        items: vec![CrawlItemSnapshot {
+            text: "AAAA".into(),
+            fill: Some(Color::new(255, 0, 0, 255)),
+            logo: Some(CrawlLogoSnapshot {
+                asset: "asset://logos/news.png".into(),
+                width_px: 32,
+            }),
+        }],
+    };
+    let crawl = snapshot
+        .crawl(ElementId::new(nz(7)), &FixedMeasure(10))
+        .unwrap();
+    assert_eq!(crawl.config(), &config);
+    let view = crawl.view(11).unwrap();
+    let segment = view.segments.first().expect("the first item is entering");
+    assert_eq!(segment.text, "AAAA");
+    assert_eq!(segment.extent, 80);
+    assert_eq!(segment.fill, Some(Color::new(255, 0, 0, 255)));
+    assert_eq!(segment.logo_asset, Some("asset://logos/news.png"));
+    assert_eq!(segment.logo_width_px, 32);
+    assert!(
+        snapshot
+            .to_crawl(ElementId::new(nz(7)), &AssetCatalog::new())
+            .is_err(),
+        "a snapshot whose font is absent reports it"
+    );
+}
+
+#[test]
 fn distance_is_an_exact_rational_function_of_the_frame_index() {
     let crawl = sample_crawl();
     let config = crawl.config();
@@ -865,6 +908,29 @@ fn roll_text_lands_on_the_exact_pixel_position() {
     let expected = ReferenceRenderer.render(&reference, 0, &assets).unwrap();
     assert!(pixels.iter().any(|channel| *channel != 0));
     assert_eq!(pixels, expected.frame.pixels());
+}
+
+#[test]
+fn snapshot_to_crawl_renders_with_the_configured_font_measure() {
+    let Some(assets) = catalog() else { return };
+    let mut config = render_crawl_config(&assets);
+    config.start_frame = 0;
+    config.separator = String::new();
+    config.gap_px = 400;
+    let snapshot = CrawlSnapshot {
+        config: config.clone(),
+        items: vec![CrawlItemSnapshot {
+            text: "HELLO".into(),
+            fill: None,
+            logo: None,
+        }],
+    };
+    let crawl = snapshot.to_crawl(ElementId::new(nz(9)), &assets).unwrap();
+    let pixels = render_crawl(&crawl, 40, &assets, 320, 56);
+    assert!(pixels.iter().any(|channel| *channel != 0));
+    let measure = FontCrawlMeasure::new(&config, &assets).unwrap();
+    let explicit = Crawl::new(ElementId::new(nz(9)), config, &["HELLO"], &measure).unwrap();
+    assert_eq!(crawl.cycle_length(), explicit.cycle_length());
 }
 
 #[test]

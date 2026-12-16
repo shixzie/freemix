@@ -95,6 +95,7 @@ pub(crate) struct PreviewJob {
     input: InputId,
     title: TitleInput,
     template: Arc<TitleTemplate>,
+    crawl: Option<fm_titles::CrawlSnapshot>,
     time: title_render::TitleTime,
     animation_revision: u64,
     draft: bool,
@@ -114,12 +115,13 @@ impl PreviewJob {
         assets: &TitleAssets,
     ) -> Result<Vec<TitlePreviewFrameMessage>, StructuredError> {
         let input = self.input;
-        let pixels = title_render::render_title_preview(
+        let pixels = title_render::render_title_preview_with_crawl(
             assets,
             &self.template,
             input,
             &self.title,
             self.time,
+            self.crawl.as_ref(),
             u32::from(self.width),
             u32::from(self.height),
         )
@@ -201,6 +203,7 @@ pub(crate) fn prepare_preview(
         None,
         pose,
     );
+    let crawl = title_render::crawl_of_project(project, input);
     Ok(PreviewJob {
         server: server.clone(),
         request_id: request.request_id.clone(),
@@ -208,6 +211,7 @@ pub(crate) fn prepare_preview(
         input,
         title,
         template,
+        crawl,
         time,
         animation_revision,
         draft: request.clip.is_some() || !request.fields.is_empty(),

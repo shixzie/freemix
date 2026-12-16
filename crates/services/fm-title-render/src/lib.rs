@@ -1,7 +1,7 @@
 //! Title input rendering shared by `freemixd` (simulated monitor tap, exact
 //! title previews, native live title sources) and `freemix-cli`
-//! (`title-render-frame`), so both draw images and production clocks the
-//! same way.
+//! (`title-render-frame`), so both draw images, crawls, and production clocks
+//! the same way.
 //!
 //! Title templates and their fonts are loaded once ([`TitleAssets::load`]):
 //! one shared template and asset catalog per stored template URI any title
@@ -58,6 +58,15 @@
 //! [`TitleTime::utc`] (the daemon samples the system wall clock at the
 //! render, the CLI takes an explicit instant), resolved through the clock's
 //! POSIX zone rules.
+//!
+//! A title's persisted crawl document (GX-003) renders above the template
+//! at the render's engine frame ([`TitleTime::frame`]) through
+//! [`render_title_at_with_clocks_and_crawl`],
+//! [`render_title_output_with_clocks_and_crawl`], and
+//! [`render_title_preview_with_crawl`]; crawl logo images load into the
+//! template's asset catalog on demand like template and field images. A
+//! title with a crawl is time-dependent: the frame and the crawl document
+//! are part of [`TitleKey`] via [`title_key_with_crawl`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
@@ -69,9 +78,9 @@ use fm_clock::production::{TimeReading, UtcInstant};
 use fm_model::{InputKind, Project, TitleFieldEntry, TitleFieldValue, TitleInput};
 use fm_persistence::ProjectStore;
 use fm_titles::{
-    AnimSample, AssetCatalog, ClockSource, Color, ElementKind, FieldId, FieldValue, ImageSource,
-    MAX_FONT_BYTES, ReferenceRenderer, TitleClock, TitleClockKind, TitleClockTime, TitleId,
-    TitleTemplate, title_clock_registry_with,
+    AnimSample, AssetCatalog, ClockSource, Color, CrawlLayer, CrawlMeasure, CrawlSnapshot,
+    ElementKind, FieldId, FieldValue, ImageSource, MAX_FONT_BYTES, ReferenceRenderer, TitleClock,
+    TitleClockKind, TitleClockTime, TitleId, TitleTemplate, title_clock_registry_with,
 };
 use fm_types::{FrameRate, InputId};
 use fm_video::ImageFrame;
@@ -171,7 +180,12 @@ impl LoadedTitleTemplate {
 
     /// The catalog to render `title` with, after loading every image it
     /// needs that was not tried yet. Cloning shares fonts and pixels.
-    fn catalog_for(&self, store: Option<&ProjectStore>, title: &TitleInput) -> AssetCatalog {
+    fn catalog_for(
+        &self,
+        store: Option<&ProjectStore>,
+        title: &TitleInput,
+        crawl: Option<&CrawlSnapshot>,
+    ) -> AssetCatalog {
         let template = self.current();
         let mut images = self.images.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(store) = store {
@@ -186,7 +200,11 @@ impl LoadedTitleTemplate {
                 TitleFieldValue::Image { asset_uri } => Some(asset_uri.as_str()),
                 _ => None,
             });
-            let needed: BTreeSet<&str> = defaults.chain(values).collect();
+            let logos = crawl
+                .into_iter()
+                .flat_map(|snapshot| snapshot.items.iter())
+                .filter_map(|item| item.logo.as_ref().map(|logo| logo.asset.as_str()));
+            let needed: BTreeSet<&str> = defaults.chain(values).chain(logos).collect();
             images.tick += 1;
             let tick = images.tick;
             for uri in &needed {
@@ -510,9 +528,9 @@ pub fn title_of_input(project: &Project, input: InputId) -> Option<&TitleInput> 
 }
 
 /// Everything one rendered title picture depends on. The frame is present
-/// only for a time-dependent template, the take frame only for a template
-/// with a since-take clock, a scene clock, or a ticker; the animation pose
-/// always.
+/// only for a time-dependent template or a live crawl, the take frame only
+/// for a template with a since-take clock, a scene clock, or a ticker; the
+/// animation pose always.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TitleKey {
     template_uri: String,
@@ -523,6 +541,8 @@ pub struct TitleKey {
     pose: AnimSample,
     /// The template's animation revision: an accepted edit renders anew.
     animation_revision: u64,
+    /// The title's live crawl document, when it has one.
+    crawl: Option<CrawlSnapshot>,
 }
 
 /// The cache key of `title` rendered in `pose` at `frame` after going on
@@ -535,16 +555,40 @@ pub fn title_key(
     taken_frame: Option<u64>,
     pose: AnimSample,
 ) -> Option<TitleKey> {
+    title_key_with_crawl(assets, title, None, frame, taken_frame, pose)
+}
+
+/// [`title_key`] for a title rendering `crawl` at `frame`. The crawl
+/// document is part of the key, and a title with one is time-dependent.
+#[must_use]
+pub fn title_key_with_crawl(
+    assets: &TitleAssets,
+    title: &TitleInput,
+    crawl: Option<&CrawlSnapshot>,
+    frame: u64,
+    taken_frame: Option<u64>,
+    pose: AnimSample,
+) -> Option<TitleKey> {
     let loaded = assets.template(&title.template_uri)?;
     Some(TitleKey {
         template_uri: title.template_uri.clone(),
         field_revision: title.field_revision,
         fields: title.fields.clone(),
-        frame: loaded.time_dependent().then_some(frame),
+        frame: (loaded.time_dependent() || crawl.is_some()).then_some(frame),
         taken_frame: taken_frame.filter(|_| loaded.uses_take || loaded.scene_timed),
         pose,
         animation_revision: loaded.current().animation.revision,
+        crawl: crawl.cloned(),
     })
+}
+
+/// The stored crawl of title input `input` in `project`, when one is stored
+/// and valid.
+#[must_use]
+pub fn crawl_of_project(project: &Project, input: InputId) -> Option<CrawlSnapshot> {
+    project
+        .crawl_document(input)
+        .and_then(|document| CrawlSnapshot::from_document(document).ok())
 }
 
 /// When a title is rendered, in the daemon's clock domain.
@@ -651,6 +695,32 @@ pub fn render_title_at_with_clocks(
     width: u32,
     height: u32,
 ) -> Option<ImageFrame> {
+    render_title_at_with_clocks_and_crawl(
+        assets,
+        input,
+        title,
+        time,
+        shared_clocks,
+        None,
+        width,
+        height,
+    )
+}
+
+/// [`render_title_at_with_clocks`] drawing `crawl` above the template at
+/// `time.frame`, the engine frame index its configuration is timed in.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn render_title_at_with_clocks_and_crawl(
+    assets: &TitleAssets,
+    input: InputId,
+    title: &TitleInput,
+    time: TitleTime,
+    shared_clocks: Option<&fm_clock::production::ProductionClocks>,
+    crawl: Option<&CrawlSnapshot>,
+    width: u32,
+    height: u32,
+) -> Option<ImageFrame> {
     let loaded = assets.template(&title.template_uri)?;
     render_template_at(
         assets,
@@ -660,6 +730,7 @@ pub fn render_title_at_with_clocks(
         title,
         time,
         shared_clocks,
+        crawl,
         width,
         height,
     )
@@ -677,11 +748,21 @@ fn render_template_at(
     title: &TitleInput,
     time: TitleTime,
     shared_clocks: Option<&fm_clock::production::ProductionClocks>,
+    crawl: Option<&CrawlSnapshot>,
     width: u32,
     height: u32,
 ) -> Option<ImageFrame> {
-    let output =
-        render_template_output(assets, loaded, template, input, title, time, shared_clocks).ok()?;
+    let output = render_template_output(
+        assets,
+        loaded,
+        template,
+        input,
+        title,
+        time,
+        shared_clocks,
+        crawl,
+    )
+    .ok()?;
     if output.frame.width() == width && output.frame.height() == height {
         return Some(output.frame);
     }
@@ -699,6 +780,8 @@ pub enum TitleRenderError {
     Fields(fm_titles::UpdateError),
     /// The template's production clocks do not form a registry.
     Clocks(fm_clock::production::ProductionClockError),
+    /// The title's crawl configuration could not be built.
+    Crawl(fm_titles::CrawlError),
     /// The reference renderer failed.
     Render(fm_titles::RenderError),
 }
@@ -714,6 +797,7 @@ impl std::fmt::Display for TitleRenderError {
                 write!(formatter, "title fields do not match the template: {error}")
             }
             Self::Clocks(error) => write!(formatter, "title production clocks: {error}"),
+            Self::Crawl(error) => write!(formatter, "title crawl: {error}"),
             Self::Render(error) => write!(formatter, "title render failed: {error}"),
         }
     }
@@ -752,6 +836,23 @@ pub fn render_title_output_with_clocks(
     time: TitleTime,
     shared_clocks: Option<&fm_clock::production::ProductionClocks>,
 ) -> Result<fm_titles::RenderOutput, TitleRenderError> {
+    render_title_output_with_clocks_and_crawl(assets, input, title, time, shared_clocks, None)
+}
+
+/// [`render_title_output_with_clocks`] drawing `crawl` above the template at
+/// `time.frame`.
+///
+/// # Errors
+///
+/// Same as [`render_title_output`], and a crawl that cannot be built.
+pub fn render_title_output_with_clocks_and_crawl(
+    assets: &TitleAssets,
+    input: InputId,
+    title: &TitleInput,
+    time: TitleTime,
+    shared_clocks: Option<&fm_clock::production::ProductionClocks>,
+    crawl: Option<&CrawlSnapshot>,
+) -> Result<fm_titles::RenderOutput, TitleRenderError> {
     let loaded = assets
         .template(&title.template_uri)
         .ok_or_else(|| TitleRenderError::TemplateNotLoaded(title.template_uri.clone()))?;
@@ -763,11 +864,23 @@ pub fn render_title_output_with_clocks(
         title,
         time,
         shared_clocks,
+        crawl,
     )
 }
 
 /// [`render_title_output`] with `template` (the loaded template's, or a
 /// copy with another animation).
+/// Measures crawl items without a font (their background still draws and the
+/// reference renderer reports the missing font).
+struct OnePixelCrawlMeasure;
+
+impl CrawlMeasure for OnePixelCrawlMeasure {
+    fn measure(&self, _text: &str) -> u32 {
+        1
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // title, clocks, and crawl render context
 fn render_template_output(
     assets: &TitleAssets,
     loaded: &LoadedTitleTemplate,
@@ -776,8 +889,9 @@ fn render_template_output(
     title: &TitleInput,
     time: TitleTime,
     shared_clocks: Option<&fm_clock::production::ProductionClocks>,
+    crawl: Option<&CrawlSnapshot>,
 ) -> Result<fm_titles::RenderOutput, TitleRenderError> {
-    let catalog = loaded.catalog_for(assets.store.as_ref(), title);
+    let catalog = loaded.catalog_for(assets.store.as_ref(), title, crawl);
     let mut scene = template
         .instantiate(TitleId::new(input.get()))
         .map_err(TitleRenderError::Instantiate)?;
@@ -789,6 +903,27 @@ fn render_template_output(
     scene
         .update_fields(scene.revision(), &updates)
         .map_err(TitleRenderError::Fields)?;
+    let built_crawl = match crawl {
+        Some(snapshot) => {
+            let id = fm_titles::ElementId::new(input.get());
+            let built = match snapshot.to_crawl(id, &catalog) {
+                Ok(crawl) => Ok(crawl),
+                Err(fm_titles::CrawlError::MissingFont(_)) => {
+                    snapshot.crawl(id, &OnePixelCrawlMeasure)
+                }
+                Err(error) => Err(error),
+            };
+            Some(built.map_err(TitleRenderError::Crawl)?)
+        }
+        None => None,
+    };
+    let layers: Vec<CrawlLayer<'_>> = built_crawl
+        .iter()
+        .map(|crawl| CrawlLayer {
+            crawl,
+            frame: time.frame,
+        })
+        .collect();
     let uses_clocks = !loaded.clocks.is_empty()
         || template
             .elements
@@ -799,15 +934,22 @@ fn render_template_output(
         let registry =
             title_clock_registry_with(template, &loaded.clocks, clock_time, shared_clocks)
                 .map_err(TitleRenderError::Clocks)?;
-        ReferenceRenderer.render_sampled_with_clocks(
+        ReferenceRenderer.render_sampled_with_clocks_and_crawls(
             &scene,
             time.scene_time_ms(),
             &catalog,
             time.pose,
             ClockSource::new(&registry, clock_time.at),
+            &layers,
         )
     } else {
-        ReferenceRenderer.render_sampled(&scene, time.scene_time_ms(), &catalog, time.pose)
+        ReferenceRenderer.render_sampled_with_crawls(
+            &scene,
+            time.scene_time_ms(),
+            &catalog,
+            time.pose,
+            &layers,
+        )
     }
     .map_err(TitleRenderError::Render)
 }
@@ -829,9 +971,26 @@ pub fn render_title_preview(
     width: u32,
     height: u32,
 ) -> Option<Vec<u8>> {
+    render_title_preview_with_crawl(assets, template, input, title, time, None, width, height)
+}
+
+/// [`render_title_preview`] drawing `crawl` above the template at
+/// `time.frame`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn render_title_preview_with_crawl(
+    assets: &TitleAssets,
+    template: &TitleTemplate,
+    input: InputId,
+    title: &TitleInput,
+    time: TitleTime,
+    crawl: Option<&CrawlSnapshot>,
+    width: u32,
+    height: u32,
+) -> Option<Vec<u8>> {
     let loaded = assets.template(&title.template_uri)?;
     let frame = render_template_at(
-        assets, &loaded, template, input, title, time, None, width, height,
+        assets, &loaded, template, input, title, time, None, crawl, width, height,
     )?;
     let row_bytes = usize::try_from(frame.width()).ok()?.checked_mul(4)?;
     let mut pixels =
@@ -1683,5 +1842,185 @@ mod clock_tests {
                     .filter(|path| path.is_dir())
                     .find_map(|path| scan_for_font(path, depth + 1))
             })
+    }
+}
+
+#[cfg(test)]
+mod crawl_render_tests {
+    use std::num::NonZeroU128;
+
+    use fm_clock::production::UtcInstant;
+    use fm_model::TitleInput;
+    use fm_titles::{
+        Alignment, Bounds, Color, CrawlConfig, CrawlItemSnapshot, CrawlMode, CrawlSnapshot,
+        CrawlSpeed, FontStyle, TemplateId, TitleTemplate,
+    };
+    use fm_types::{FrameRate, InputId};
+    use fm_video::ImageFrame;
+
+    use super::{
+        AnimSample, AssetCatalog, LoadedTitleTemplate, TitleAssets, TitleTime,
+        render_title_at_with_clocks_and_crawl, render_title_output_with_clocks,
+        render_title_output_with_clocks_and_crawl, render_title_preview_with_crawl, title_key,
+        title_key_with_crawl,
+    };
+
+    const URI: &str = "asset://titles/crawl.fmtitle";
+
+    fn template() -> TitleTemplate {
+        TitleTemplate {
+            id: TemplateId::new(NonZeroU128::MIN),
+            name: "Crawl".into(),
+            width: 64,
+            height: 36,
+            background: Color::TRANSPARENT,
+            fields: Vec::new(),
+            elements: Vec::new(),
+            animation: fm_titles::TitleAnimation::default(),
+        }
+    }
+
+    fn title() -> TitleInput {
+        TitleInput {
+            template_uri: URI.into(),
+            field_revision: 0,
+            fields: Vec::new(),
+        }
+    }
+
+    fn frame_at(frame: u64) -> TitleTime {
+        TitleTime {
+            frame,
+            rate: FrameRate::new(25, 1).unwrap(),
+            utc: UtcInstant::UNIX_EPOCH,
+            taken_frame: None,
+            pose: AnimSample::Hold,
+        }
+    }
+
+    fn crawl() -> CrawlSnapshot {
+        CrawlSnapshot {
+            config: CrawlConfig {
+                mode: CrawlMode::Crawl,
+                bounds: Bounds {
+                    x: 4,
+                    y: 6,
+                    width: 24,
+                    height: 12,
+                },
+                speed: CrawlSpeed::new(25, 1).unwrap(),
+                frame_rate: FrameRate::new(25, 1).unwrap(),
+                start_frame: 0,
+                separator: String::new(),
+                gap_px: 4,
+                font: FontStyle {
+                    family: "Missing".into(),
+                    size_px: 8,
+                },
+                fill: Color::new(255, 255, 255, 255),
+                background: Some(Color::new(0, 0, 255, 255)),
+                opacity: 255,
+                alignment: Alignment::default(),
+            },
+            items: vec![CrawlItemSnapshot {
+                text: "HELLO".into(),
+                fill: None,
+                logo: None,
+            }],
+        }
+    }
+
+    fn pixel(frame: &ImageFrame, x: u32, y: u32) -> [u8; 4] {
+        let pixel = frame.pixel(x, y).unwrap();
+        [pixel.r, pixel.g, pixel.b, pixel.a]
+    }
+
+    #[test]
+    fn crawl_documents_rasterize_over_the_title_and_key_per_frame() {
+        let mut assets = TitleAssets::default();
+        assets.insert(
+            URI,
+            LoadedTitleTemplate::new(template(), AssetCatalog::new()),
+        );
+        let input = InputId::new(NonZeroU128::MIN);
+        let title = title();
+        let crawl = crawl();
+
+        let output = render_title_output_with_clocks_and_crawl(
+            &assets,
+            input,
+            &title,
+            frame_at(0),
+            None,
+            Some(&crawl),
+        )
+        .unwrap();
+        assert_eq!(pixel(&output.frame, 4, 6), [0, 0, 255, 255]);
+        assert_eq!(pixel(&output.frame, 27, 17), [0, 0, 255, 255]);
+        assert_eq!(pixel(&output.frame, 3, 6), [0, 0, 0, 0]);
+        assert_eq!(pixel(&output.frame, 28, 6), [0, 0, 0, 0]);
+        assert_eq!(pixel(&output.frame, 0, 0), [0, 0, 0, 0]);
+        assert_eq!(output.report.missing_fonts.len(), 1);
+        assert_eq!(output.report.missing_fonts[0].family, "Missing");
+        assert_eq!(
+            output.report.missing_fonts[0].element,
+            fm_titles::ElementId::new(input.get())
+        );
+
+        let plain =
+            render_title_output_with_clocks(&assets, input, &title, frame_at(0), None).unwrap();
+        assert_eq!(pixel(&plain.frame, 4, 6), [0, 0, 0, 0]);
+
+        let scaled = render_title_at_with_clocks_and_crawl(
+            &assets,
+            input,
+            &title,
+            frame_at(0),
+            None,
+            Some(&crawl),
+            128,
+            72,
+        )
+        .unwrap();
+        assert_eq!(pixel(&scaled, 8, 12), [0, 0, 255, 255]);
+        assert_eq!(pixel(&scaled, 6, 12), [0, 0, 0, 0]);
+
+        let preview = render_title_preview_with_crawl(
+            &assets,
+            &template(),
+            input,
+            &title,
+            frame_at(0),
+            Some(&crawl),
+            64,
+            36,
+        )
+        .unwrap();
+        let offset = (6 * 64 + 4) * 4;
+        assert_eq!(&preview[offset..offset + 4], [0, 0, 255, 255]);
+
+        let without = title_key(&assets, &title, 0, None, AnimSample::Hold).unwrap();
+        let with =
+            title_key_with_crawl(&assets, &title, Some(&crawl), 0, None, AnimSample::Hold).unwrap();
+        assert_ne!(without, with, "a crawl changes the cache key");
+        assert_ne!(
+            with,
+            title_key_with_crawl(&assets, &title, Some(&crawl), 1, None, AnimSample::Hold).unwrap(),
+            "a title with a crawl is time-dependent"
+        );
+        let changed = CrawlSnapshot {
+            items: vec![CrawlItemSnapshot {
+                text: "BYE".into(),
+                fill: None,
+                logo: None,
+            }],
+            ..crawl
+        };
+        assert_ne!(
+            with,
+            title_key_with_crawl(&assets, &title, Some(&changed), 0, None, AnimSample::Hold)
+                .unwrap(),
+            "the crawl document is part of the key"
+        );
     }
 }

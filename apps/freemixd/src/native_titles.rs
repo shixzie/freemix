@@ -75,7 +75,7 @@ use fm_frame::{
     SignalRange, TimeBase, TransferFunction, VideoDimensions, VideoFrameMetadata,
 };
 use fm_model::{InputKind, Project, TitleInput};
-use fm_titles::AnimSample;
+use fm_titles::{AnimSample, CrawlSnapshot};
 use fm_types::{FrameRate, InputId};
 use fm_video::ImageFrame;
 
@@ -103,6 +103,14 @@ pub(crate) const MIN_ANIMATED_TITLE_REFRESH: Duration = Duration::from_millis(40
 /// Longest a projected frame waits for an animating title's pose to be
 /// rendered and ingested before it is realized with the previous pose.
 pub(crate) const MAX_TITLE_POSE_WAIT: Duration = Duration::from_millis(100);
+
+/// The persisted state one title render draws: its fields and template,
+/// plus its live crawl when the title has one.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct TitleRenderState {
+    title: TitleInput,
+    crawl: Option<CrawlSnapshot>,
+}
 
 /// How a native title frame is sized and timed.
 #[derive(Clone, Copy)]
@@ -144,17 +152,18 @@ impl TitleFrameFormat {
         self,
         assets: &TitleAssets,
         input: InputId,
-        title: &TitleInput,
+        state: &TitleRenderState,
         (frame, taken_frame, pose): (u64, Option<u64>, AnimSample),
         clocks: &fm_clock::production::ProductionClocks,
         sequence: u64,
     ) -> Option<CpuVideoFrame> {
-        let image = title_render::render_title_at_with_clocks(
+        let image = title_render::render_title_at_with_clocks_and_crawl(
             assets,
             input,
-            title,
+            &state.title,
             title_render::TitleTime::now(frame, self.frame_rate, taken_frame, pose),
             Some(clocks),
+            state.crawl.as_ref(),
             self.width,
             self.height,
         )?;
@@ -208,7 +217,7 @@ struct Shared {
 #[derive(Default)]
 struct WorkerState {
     /// The latest persisted state of every title input.
-    desired: BTreeMap<InputId, TitleInput>,
+    desired: BTreeMap<InputId, TitleRenderState>,
     /// Titles whose state changed since the worker last rendered them.
     dirty: BTreeSet<InputId>,
     /// Finished frames not yet ingested, latest-wins per input, with the
@@ -240,7 +249,7 @@ pub(crate) struct NativeTitleSources {
     assets: Arc<TitleAssets>,
     worker: Option<JoinHandle<()>>,
     /// The state last handed to the worker, compared on the loop.
-    submitted: BTreeMap<InputId, TitleInput>,
+    submitted: BTreeMap<InputId, TitleRenderState>,
     /// How long the projected frame has waited for its poses.
     wait: SourceWait,
 }
@@ -278,21 +287,25 @@ impl NativeTitleSources {
                     input.id, title.template_uri
                 )
             })?;
-            if loaded.time_dependent() {
+            let state = TitleRenderState {
+                title: title.clone(),
+                crawl: title_render::crawl_of_project(project, input.id),
+            };
+            if loaded.time_dependent() || state.crawl.is_some() {
                 animated.insert(input.id);
             }
             let frame = format
                 .render(
                     &assets,
                     input.id,
-                    title,
+                    &state,
                     (0, None, AnimSample::Hold),
                     &fm_clock::production::ProductionClocks::default(),
                     0,
                 )
                 .ok_or_else(|| format!("native title input {} did not render", input.id))?;
             seeds.push((input.id, frame));
-            submitted.insert(input.id, title.clone());
+            submitted.insert(input.id, state);
         }
         let shared = Arc::new(Shared {
             state: Mutex::new(WorkerState {
@@ -347,19 +360,23 @@ impl NativeTitleSources {
             let InputKind::Title(title) = &input.kind else {
                 continue;
             };
+            let desired = TitleRenderState {
+                title: title.clone(),
+                crawl: title_render::crawl_of_project(project, input.id),
+            };
             if let Some(submitted) = self.submitted.get_mut(&input.id)
-                && submitted != title
+                && submitted != &desired
             {
-                submitted.clone_from(title);
-                changed.push((input.id, title.clone()));
+                submitted.clone_from(&desired);
+                changed.push((input.id, desired));
             }
         }
         if changed.is_empty() {
             return;
         }
         let mut state = self.shared.lock();
-        for (input, title) in changed {
-            state.desired.insert(input, title);
+        for (input, desired) in changed {
+            state.desired.insert(input, desired);
             state.dirty.insert(input);
         }
         drop(state);
@@ -375,8 +392,8 @@ impl NativeTitleSources {
             return;
         }
         let mut state = self.shared.lock();
-        for (input, title) in &self.submitted {
-            if changed.contains(&title.template_uri) {
+        for (input, submitted) in &self.submitted {
+            if changed.contains(&submitted.title.template_uri) {
                 state.dirty.insert(*input);
             }
         }
@@ -597,7 +614,7 @@ fn run_worker(
             inputs
                 .into_iter()
                 .filter_map(|input| {
-                    let title = state.desired.get(&input)?.clone();
+                    let render_state = state.desired.get(&input)?.clone();
                     // A pose mid-phase renders at the frame it is for; a
                     // holding title at the published frame.
                     let (pose, frame) = match state.poses.get(&input) {
@@ -606,7 +623,7 @@ fn run_worker(
                     };
                     Some((
                         input,
-                        title,
+                        render_state,
                         (frame, state.taken.get(&input).copied(), pose),
                     ))
                 })
@@ -617,12 +634,12 @@ fn run_worker(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        for (input, title, at) in work {
+        for (input, render_state, at) in work {
             let Some(sequence) = sequences.get_mut(&input) else {
                 continue;
             };
             *sequence = sequence.saturating_add(1);
-            let rendered = format.render(assets, input, &title, at, &clocks, *sequence);
+            let rendered = format.render(assets, input, &render_state, at, &clocks, *sequence);
             let mut state = shared.lock();
             state.renders = state.renders.saturating_add(1);
             if let Some(rendered) = rendered {
@@ -1269,6 +1286,106 @@ mod daemon_tests {
                 assert_eq!(plane.bytes()[offset..offset + 4], expected, "({x}, {y})");
             }
         }
+    }
+
+    fn crawl_snapshot(background: [u8; 4]) -> CrawlSnapshot {
+        use fm_titles::{
+            Alignment, CrawlConfig, CrawlItemSnapshot, CrawlMode, CrawlSpeed, FontStyle,
+        };
+        CrawlSnapshot {
+            config: CrawlConfig {
+                mode: CrawlMode::Crawl,
+                bounds: Bounds {
+                    x: 0,
+                    y: 60,
+                    width: 80,
+                    height: 20,
+                },
+                speed: CrawlSpeed::new(60, 1).unwrap(),
+                frame_rate: FrameRate::new(25, 1).unwrap(),
+                start_frame: 0,
+                separator: String::new(),
+                gap_px: 16,
+                font: FontStyle {
+                    family: "Missing".into(),
+                    size_px: 8,
+                },
+                fill: Color::new(255, 255, 255, 255),
+                background: Some(Color::new(
+                    background[0],
+                    background[1],
+                    background[2],
+                    background[3],
+                )),
+                opacity: 255,
+                alignment: Alignment::default(),
+            },
+            items: vec![CrawlItemSnapshot {
+                text: "Item".into(),
+                fill: None,
+                logo: None,
+            }],
+        }
+    }
+
+    fn project_with_crawl(crawl: &CrawlSnapshot) -> StoredProject {
+        let base = stored_project([200, 40, 10, 255]);
+        let mut project = base.project().clone();
+        project
+            .set_crawl_document(id(2), crawl.to_document())
+            .unwrap();
+        StoredProject::from_project(
+            project,
+            RuntimeRouting {
+                desired_program_id: Some(id(1)),
+                realized_program_id: Some(id(1)),
+                desired_preview_id: Some(id(2)),
+                realized_preview_id: Some(id(2)),
+            },
+            ProjectPosition::default(),
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn native_title_seed_and_worker_draw_and_update_persisted_crawls() {
+        let (_directory, store) = store();
+        let stored = project_with_crawl(&crawl_snapshot([0, 255, 0, 255]));
+        let (sources, mut titles) = resolve(&store, &stored);
+        let NativeResolvedSource::LiveFrame { input, frame } = &sources[1] else {
+            panic!("a title must enter the live frame lane");
+        };
+        assert_eq!(*input, id(2));
+        let frame_pixel = |frame: &CpuVideoFrame, x: usize, y: usize| -> [u8; 4] {
+            let plane = frame.payload().plane(0).unwrap();
+            let offset = y * plane.stride() + x * 4;
+            plane.bytes()[offset..offset + 4].try_into().unwrap()
+        };
+        // The template scales 2x: the bar is at (32..96, 16..48) and the
+        // crawl viewport at (0..160, 120..160).
+        assert_eq!(frame_pixel(frame, 10, 130), [0, 255, 0, 255]);
+        assert_eq!(frame_pixel(frame, 40, 20), [200, 40, 10, 255]);
+        assert_eq!(frame_pixel(frame, 170, 130), [0, 0, 0, 0]);
+
+        let mut changed = stored.project().clone();
+        changed
+            .set_crawl_document(id(2), crawl_snapshot([0, 0, 255, 255]).to_document())
+            .unwrap();
+        titles.observe(&changed);
+        let deadline = Instant::now() + WAIT;
+        let completed = loop {
+            let completed = titles.take_completed();
+            if !completed.is_empty() {
+                break completed;
+            }
+            assert!(Instant::now() < deadline, "the crawl did not re-render");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(completed.len(), 1);
+        let (input, frame) = &completed[0];
+        assert_eq!(*input, id(2));
+        assert_eq!(frame_pixel(frame, 10, 130), [0, 0, 255, 255]);
     }
 
     /// Reads one RGBA8 pixel of the Program readback.

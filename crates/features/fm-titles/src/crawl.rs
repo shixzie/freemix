@@ -1325,6 +1325,40 @@ impl CrawlSnapshot {
         snapshot.validate()?;
         Ok(snapshot)
     }
+
+    /// Builds a live crawl from this snapshot, measuring item extents with
+    /// `measure`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`CrawlError`] the configuration or items break.
+    pub fn crawl(&self, id: ElementId, measure: &dyn CrawlMeasure) -> Result<Crawl, CrawlError> {
+        let items: Vec<CrawlItem<'_>> = self
+            .items
+            .iter()
+            .map(|item| CrawlItem {
+                text: &item.text,
+                fill: item.fill,
+                logo: item.logo.as_ref().map(|logo| CrawlLogo {
+                    asset: &logo.asset,
+                    width_px: logo.width_px,
+                }),
+            })
+            .collect();
+        Crawl::new_styled(id, self.config.clone(), &items, measure)
+    }
+
+    /// Builds a live crawl from this snapshot, measuring item text with the
+    /// crawl's configured font in `assets`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrawlError`] for a missing font, oversized font, or any
+    /// configuration or item bound the snapshot breaks.
+    pub fn to_crawl(&self, id: ElementId, assets: &AssetCatalog) -> Result<Crawl, CrawlError> {
+        let measure = FontCrawlMeasure::new(&self.config, assets)?;
+        self.crawl(id, &measure)
+    }
 }
 
 struct UnitMeasure;
