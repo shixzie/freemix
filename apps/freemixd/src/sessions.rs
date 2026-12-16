@@ -2215,6 +2215,8 @@ fn source_format(extension: Option<&str>) -> Option<fm_data::FileFormat> {
         "csv" => fm_data::FileFormat::Csv(fm_data::CsvOptions::default()),
         "xlsx" => fm_data::FileFormat::Xlsx { sheet: None },
         "ods" => fm_data::FileFormat::Ods { sheet: None },
+        "html" | "htm" => fm_data::FileFormat::HtmlTable(fm_data::ParseLimits::default()),
+        "rss" | "atom" => fm_data::FileFormat::Feed(fm_data::ParseLimits::default()),
         _ => return None,
     })
 }
@@ -2418,7 +2420,7 @@ impl TitleRowSources {
                             Some(interval_ms),
                             keep_live,
                             0,
-                            Some("URL source must end in .json, .csv, .xlsx, or .ods".to_owned()),
+                            Some("URL source must end in .json, .csv, .xlsx, .ods, .html, .htm, .rss, or .atom".to_owned()),
                         );
                     };
                     let cache = std::env::temp_dir().join(format!(
@@ -2455,7 +2457,7 @@ impl TitleRowSources {
                             Some(interval_ms),
                             keep_live,
                             0,
-                            Some("source must be .json, .csv, .xlsx, or .ods".to_owned()),
+                            Some("source must be .json, .csv, .xlsx, .ods, .html, .htm, .rss, or .atom".to_owned()),
                         );
                     };
                     (bundle_root.join(relative), format, None)

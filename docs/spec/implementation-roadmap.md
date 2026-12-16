@@ -5229,7 +5229,11 @@ Spreadsheet with the same header and row shape: text paragraphs (including
 spans, explicit spaces, tabs, and line breaks) become text, float, currency,
 percentage, date, and time cells keep the stored value, and boolean cells
 render `TRUE`/`FALSE`; repeated rows and columns expand under the same
-bounds. Remaining gaps:
+bounds. RSS/Atom feeds and the first HTML table also parse through
+`fm-data` and are now usable as title/crawl table rows, file-polling sources,
+and `remote-title-source` HTTP or bundle sources (by `.html`/`.htm` or
+`.rss`/`.atom` extension), so mapped title and crawl data can come from
+feeds, web tables, JSON, CSV/TSV, `.xlsx`, or `.ods`. Remaining gaps:
 no `.xls` workbook, no full style or formula-display conversion (`.xlsx`
 number cells whose style is a date or time format now convert to ISO-8601
 text in both the 1900 and 1904 systems; other styles keep stored values), no

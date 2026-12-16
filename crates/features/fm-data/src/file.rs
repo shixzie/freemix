@@ -1,7 +1,8 @@
 //! A bounded polling source that reads one file from disk (GX-004).
 //!
-//! The CSV, JSON, and XLSX parsers never perform I/O; this adapter supplies
-//! the bytes. It reads at most [`MAX_FILE_SOURCE_BYTES`], skips a poll while
+//! The CSV, JSON, spreadsheet, HTML-table, and RSS/Atom feed parsers never
+//! perform I/O; this adapter supplies the bytes. It reads at most
+//! [`MAX_FILE_SOURCE_BYTES`], skips a poll while
 //! the file's length and modification time are unchanged, and reports read
 //! and parse failures as [`SourceError::Adapter`]. A vanished file is not an
 //! error: the source stays running and emits nothing until it reappears.
@@ -10,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::adapters::DataAdapter;
+use crate::feed::parse_feed;
+use crate::html::parse_html_table;
 use crate::ods::{parse_ods, parse_ods_sheet};
 use crate::parse::{CsvOptions, ParseLimits, parse_csv, parse_json};
 use crate::source::{DataSource, PollingSource, SourceError, SourceEvent, SourceState};
@@ -30,6 +33,10 @@ pub enum FileFormat {
     Xlsx { sheet: Option<String> },
     /// The first table, or the named table, of an `.ods` spreadsheet.
     Ods { sheet: Option<String> },
+    /// The first table of an HTML document as named cells.
+    HtmlTable(ParseLimits),
+    /// The items of an RSS 2.0 or Atom feed as scalar field objects.
+    Feed(ParseLimits),
 }
 
 /// A polling source backed by one file on disk.
@@ -109,6 +116,12 @@ impl FilePollingSource {
                     .representation()
                     .map_err(|error| SourceError::Adapter(error.to_string()))
             }
+            FileFormat::HtmlTable(limits) => parse_html_table(bytes, limits)
+                .map(DataValue::List)
+                .map_err(|error| SourceError::Adapter(error.to_string())),
+            FileFormat::Feed(limits) => parse_feed(bytes, limits)
+                .map(DataValue::List)
+                .map_err(|error| SourceError::Adapter(error.to_string())),
         }
     }
 }
@@ -399,6 +412,62 @@ mod tests {
             )])
         );
         assert_eq!(source.poll().unwrap(), None);
+    }
+
+    #[test]
+    fn html_table_and_feed_files_poll_as_rows() {
+        let html_path = temp_path("html-table");
+        std::fs::write(
+            &html_path,
+            "<table><tr><th>Name</th><th>Score</th></tr><tr><td>Ada</td><td>7</td></tr></table>",
+        )
+        .unwrap();
+        let mut html = FilePollingSource::new(
+            "html",
+            &html_path,
+            FileFormat::HtmlTable(ParseLimits::default()),
+            Duration::from_secs(1),
+        );
+        html.start().unwrap();
+        let event = html.poll().unwrap().unwrap();
+        assert_eq!(
+            event.value,
+            DataValue::List(vec![DataValue::Object(
+                [
+                    ("Name".to_owned(), DataValue::from("Ada")),
+                    ("Score".to_owned(), DataValue::from("7")),
+                ]
+                .into_iter()
+                .collect()
+            )])
+        );
+        assert_eq!(html.poll().unwrap(), None);
+        std::fs::remove_dir_all(html_path.parent().unwrap()).unwrap();
+
+        let feed_path = temp_path("feed");
+        std::fs::write(
+            &feed_path,
+            "<rss version=\"2.0\"><channel><item><title>First</title><link>https://example.test/1</link></item><item><title>Second</title></item></channel></rss>",
+        )
+        .unwrap();
+        let mut feed = FilePollingSource::new(
+            "feed",
+            &feed_path,
+            FileFormat::Feed(ParseLimits::default()),
+            Duration::from_secs(1),
+        );
+        feed.start().unwrap();
+        let DataValue::List(rows) = feed.poll().unwrap().unwrap().value else {
+            panic!("a feed source emits rows");
+        };
+        assert_eq!(rows.len(), 2);
+        let DataValue::Object(first) = &rows[0] else {
+            panic!("a feed row is an object");
+        };
+        assert_eq!(first["title"], DataValue::from("First"));
+        assert_eq!(first["link"], DataValue::from("https://example.test/1"));
+        assert_eq!(first["id"], DataValue::Null);
+        std::fs::remove_dir_all(feed_path.parent().unwrap()).unwrap();
     }
 
     #[test]

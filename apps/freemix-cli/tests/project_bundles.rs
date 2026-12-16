@@ -1003,6 +1003,75 @@ fn crawl_apply_table_replaces_item_texts_from_one_column() {
 }
 
 #[test]
+fn title_apply_row_and_crawl_table_read_html_and_feeds() {
+    let root = TempRoot::new();
+    let show = root.path("web-table-row.freemix");
+    new_project(&show, "Web table row");
+    let template = root.path("score-bar.fmtitle");
+    fs::write(&template, ROW_TITLE_SOURCE).unwrap();
+    assert_success(&run(&[
+        "title-input-add",
+        text(&show),
+        "--id",
+        "9",
+        "--name",
+        "Score bar",
+        "--template",
+        text(&template),
+    ]));
+
+    let html = root.path("rows.html");
+    fs::write(
+        &html,
+        "<table><tr><th>Score</th><th>Bar color</th></tr><tr><td>21</td><td>#102030</td></tr></table>",
+    )
+    .unwrap();
+    let out = assert_success(&run(&["title-apply-row", text(&show), "9", text(&html)]));
+    assert_eq!(
+        out.lines().last(),
+        Some("title-apply-row: input=9 fields=2 revision=1")
+    );
+    let (_, fields) = title_fields(&load(&show), 9);
+    assert_eq!(fields[0].value, fm_model::TitleFieldValue::Number(21));
+    assert_eq!(
+        fields[1].value,
+        fm_model::TitleFieldValue::Color(fm_model::Rgba8::new(0x10, 0x20, 0x30, 0xff))
+    );
+
+    let document = root.path("crawl.txt");
+    fs::write(&document, crawl_document()).unwrap();
+    assert_success(&run(&["crawl-import", text(&show), "9", text(&document)]));
+    let feed = root.path("headlines.rss");
+    fs::write(
+        &feed,
+        "<rss version=\"2.0\"><channel><item><title>First headline</title></item><item><title>Second headline</title></item></channel></rss>",
+    )
+    .unwrap();
+    let out = assert_success(&run(&[
+        "crawl-apply-table",
+        text(&show),
+        "9",
+        text(&feed),
+        "--field",
+        "title",
+    ]));
+    assert_eq!(
+        out.lines().last(),
+        Some("crawl-apply-table: input=9 items=2")
+    );
+    let exported = assert_success(&run(&["crawl-export", text(&show), "9"]));
+    let snapshot = fm_titles::CrawlSnapshot::from_document(&exported).unwrap();
+    assert_eq!(
+        snapshot
+            .items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["First headline", "Second headline"]
+    );
+}
+
+#[test]
 fn input_media_list_import_appends_playlist_files() {
     let root = TempRoot::new();
     let show = root.path("list.freemix");

@@ -1,13 +1,15 @@
 //! Shared table-row reading for `title-apply-row` and `crawl-apply-table`.
 //!
-//! A row source is a flat JSON object, a CSV/TSV table, or the first or named
-//! worksheet/table of an `.xlsx` or `.ods` workbook. Table rows become
-//! `DataValue::Object`s keyed by their header names.
+//! A row source is a flat JSON object, a CSV/TSV table, the first or named
+//! worksheet/table of an `.xlsx` or `.ods` workbook, the first table of an
+//! HTML document, or an RSS/Atom feed. Table rows become `DataValue::Object`s
+//! keyed by their header names; feed items use their fixed scalar fields.
 
 use std::{collections::BTreeMap, ffi::OsStr, fs, path::Path};
 
 use fm_data::{
-    CsvOptions, DataAdapter, DataValue, ParseLimits, parse_csv, parse_json, parse_ods, parse_xlsx,
+    CsvOptions, DataAdapter, DataValue, ParseLimits, parse_csv, parse_feed, parse_html_table,
+    parse_json, parse_ods, parse_xlsx,
 };
 
 use crate::app::{AppFailure, AppResult};
@@ -63,8 +65,22 @@ pub(crate) fn read_rows(path: &Path) -> AppResult<Vec<BTreeMap<String, DataValue
                 .map_err(|error| AppFailure(format!("row {}: {error}", path.display())))?,
             path,
         ),
+        "html" | "htm" => table_objects(
+            DataValue::List(
+                parse_html_table(&bytes, &ParseLimits::default())
+                    .map_err(|error| AppFailure(format!("row {}: {error}", path.display())))?,
+            ),
+            path,
+        ),
+        "rss" | "atom" => table_objects(
+            DataValue::List(
+                parse_feed(&bytes, &ParseLimits::default())
+                    .map_err(|error| AppFailure(format!("row {}: {error}", path.display())))?,
+            ),
+            path,
+        ),
         _ => Err(AppFailure(format!(
-            "row {} must be .json, .csv, .tsv, .xlsx, or .ods",
+            "row {} must be .json, .csv, .tsv, .xlsx, .ods, .html, .htm, .rss, or .atom",
             path.display()
         ))
         .into()),

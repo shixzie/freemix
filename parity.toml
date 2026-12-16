@@ -252,8 +252,8 @@ commands = ["cargo test -p fm-titles --test crawl_scoreboard"]
 [[tests]]
 id = "accept-gx-004"
 state = "present"
-paths = ["crates/features/fm-data/src/xlsx.rs", "crates/features/fm-data/tests/typed_ingest.rs"]
-commands = ["cargo test -p fm-data --test typed_ingest"]
+paths = ["crates/features/fm-data/src/xlsx.rs", "crates/features/fm-data/src/file.rs", "crates/features/fm-data/tests/typed_ingest.rs", "apps/freemix-cli/src/table_row.rs", "apps/freemix-cli/tests/project_bundles.rs", "apps/freemixd/src/sessions.rs"]
+commands = ["cargo test -p fm-data --test typed_ingest", "cargo test -p freemix-cli --test project_bundles"]
 [[tests]]
 id = "accept-gx-005"
 state = "present"
