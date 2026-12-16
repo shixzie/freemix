@@ -92,9 +92,10 @@ use fm_engine::{
     EngineAudioMixerUpdate, EngineCommand, EngineCommandOutcome, EngineCrawlOperation, EngineError,
     EngineEvent, EngineFadeToBlackState, EngineInputAudioStripState, EngineInputSource,
     EngineManualTransitionKind, EngineManualTransitionPosition, EngineManualTransitionState,
-    EnginePrepareOutcome, EngineScoreboardOperation, EngineScoreboardPreset, EngineSnapshot,
-    EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy, FrameResult,
-    PreparedEngineExecution, SnapshotError, TitleAirRequirement as EngineTitleAirRequirement,
+    EnginePrepareOutcome, EngineScoreboardClock, EngineScoreboardOperation, EngineScoreboardPreset,
+    EngineSnapshot, EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy,
+    FrameResult, PreparedEngineExecution, SnapshotError,
+    TitleAirRequirement as EngineTitleAirRequirement,
 };
 use fm_protocol::{
     CommandMessage, CommandPayload, CommandResult, EditHistoryStatus, EditLockScope,
@@ -3230,6 +3231,7 @@ impl<A: AuthorizationHook> ControlService<A> {
         revisions
     }
 
+    #[allow(clippy::too_many_lines)] // one tick step per runtime concern
     fn tick_with_realizer_inner<E>(
         &mut self,
         server: &ServerIdentity,
@@ -3323,6 +3325,24 @@ impl<A: AuthorizationHook> ControlService<A> {
             )
             .map_err(TickWithRealizerError::Tick)?,
         );
+        if publish_runtime_realization {
+            let revision_now = self.engine.revision().get();
+            for expiry in &frame.scoreboard_expiries {
+                let clock = match expiry.clock {
+                    EngineScoreboardClock::Game => fm_protocol::ScoreboardExpiredClock::Game,
+                    EngineScoreboardClock::Shot => fm_protocol::ScoreboardExpiredClock::Shot,
+                };
+                let event = RuntimeLifecycleEvent::ScoreboardExpired {
+                    input: WireInputId::from_domain(expiry.input),
+                    clock,
+                    frame: expiry.frame,
+                };
+                runtime_events.push(
+                    self.runtime_event(server, revision_now, current_generation, event)
+                        .map_err(TickWithRealizerError::Tick)?,
+                );
+            }
+        }
 
         self.refresh_snapshot();
         let live_events = runtime_events

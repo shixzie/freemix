@@ -1330,7 +1330,7 @@ pub fn title_source(
     }
 }
 
-/// Reads one title's data-binding preview state (GX-005, Protocol 2.178).
+/// Reads one title's data-binding preview state (GX-005, Protocol 2.179).
 pub(crate) fn title_preview_state(
     address: SocketAddr,
     input: InputId,
@@ -1376,7 +1376,7 @@ pub(crate) fn title_preview_state(
     }
 }
 
-/// Reads one title's crawl state (GX-003, Protocol 2.178).
+/// Reads one title's crawl state (GX-003, Protocol 2.179).
 pub(crate) fn crawl_state(
     address: SocketAddr,
     input: InputId,
@@ -1421,7 +1421,7 @@ pub(crate) fn crawl_state(
 }
 
 /// Sends one crawl operation and waits for its command result (GX-003,
-/// Protocol 2.178).
+/// Protocol 2.179).
 pub(crate) fn crawl_command(
     address: SocketAddr,
     input: InputId,
@@ -1442,7 +1442,7 @@ pub(crate) fn crawl_command(
     Ok(())
 }
 
-/// Reads one title's scoreboard state (GX-003, Protocol 2.178).
+/// Reads one title's scoreboard state (GX-003, Protocol 2.179).
 pub(crate) fn scoreboard_state(
     address: SocketAddr,
     input: InputId,
@@ -1488,7 +1488,7 @@ pub(crate) fn scoreboard_state(
 }
 
 /// Sends one scoreboard operation and waits for its command result (GX-003,
-/// Protocol 2.178).
+/// Protocol 2.179).
 pub(crate) fn scoreboard_command(
     address: SocketAddr,
     input: InputId,
@@ -1510,7 +1510,7 @@ pub(crate) fn scoreboard_command(
 }
 
 /// Sends one title data-binding preview operation and waits for its command
-/// result (GX-005, Protocol 2.178).
+/// result (GX-005, Protocol 2.179).
 pub(crate) fn title_preview_command(
     address: SocketAddr,
     input: InputId,

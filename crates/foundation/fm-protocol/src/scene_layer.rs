@@ -51,7 +51,7 @@ pub const SCENE_LAYER_EFFECT_KINDS: [(&str, &[(i32, i32)]); 7] = [
     ("flip", &[(0, 1), (0, 1)]),
     // Protocol 2.117: 0 blends each line pair, 1 the top field, 2 bottom.
     ("deinterlace", &[(0, 2)]),
-    // Protocol 2.178: separable box blur radius 0..=16 pixels.
+    // Protocol 2.179: separable box blur radius 0..=16 pixels.
     ("blur", &[(0, 16)]),
 ];
 

@@ -4923,6 +4923,10 @@ Studio's title editor crawl section: a refresh reads the selected title's
 crawl state and item texts, and editing the newline-separated draft sends one
 `crawl` `set_texts` command and refreshes the state.
 
+Protocol 2.179 forwards scoreboard clock expiry as a `scoreboard_expired`
+runtime event with `input`, `clock=game|shot`, and `frame` when the engine
+tick settles a running clock's expiry.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

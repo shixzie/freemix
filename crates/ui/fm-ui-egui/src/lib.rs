@@ -274,7 +274,7 @@ pub enum StudioIntent {
         expected_revision: u64,
         entries: Vec<fm_protocol::ScoreboardEntry>,
     },
-    /// Reads one title's crawl state (GX-003, Protocol 2.178).
+    /// Reads one title's crawl state (GX-003, Protocol 2.175).
     RequestCrawlState { input: InputId },
     /// Replaces a title's crawl item texts (GX-003).
     SetCrawlTexts { input: InputId, texts: Vec<String> },
@@ -968,7 +968,7 @@ pub struct StudioUiState {
         std::collections::BTreeMap<InputId, fm_protocol::ScoreboardStateResponse>,
     /// The latest scoreboard state read refusal, with its input.
     pub scoreboard_state_error: Option<(InputId, String)>,
-    /// The latest crawl state per title (GX-003, Protocol 2.178).
+    /// The latest crawl state per title (GX-003, Protocol 2.175).
     pub crawl_states: std::collections::BTreeMap<InputId, fm_protocol::CrawlStateResponse>,
     /// The latest crawl state read refusal, with its input.
     pub crawl_state_error: Option<(InputId, String)>,

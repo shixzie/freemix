@@ -31,7 +31,7 @@ fn command(payload: CommandPayload) -> WireMessage {
     })
 }
 
-const PREFIX: &str = "command\tprotocol=2.178\tid=a\tidempotency_key=k";
+const PREFIX: &str = "command\tprotocol=2.179\tid=a\tidempotency_key=k";
 
 fn cursor() -> EventCursor {
     EventCursor {
@@ -95,7 +95,7 @@ fn base64url(bytes: &[u8]) -> String {
 
 #[test]
 fn protocol_version_is_2_39() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 178));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 179));
 }
 
 #[test]

@@ -4024,6 +4024,24 @@ fn decode_runtime_event(fields: &mut Fields) -> Result<RuntimeEventMessage, Code
         "live_lan_status" => {
             RuntimeLifecycleEvent::LiveLanStatus(super::live_lan::decode_status(fields)?)
         }
+        "scoreboard_expired" => {
+            let clock = fields.required("clock")?;
+            let clock = match clock.as_str() {
+                "game" => crate::ScoreboardExpiredClock::Game,
+                "shot" => crate::ScoreboardExpiredClock::Shot,
+                _ => {
+                    return Err(CodecError::InvalidField {
+                        field: "clock",
+                        value: clock,
+                    });
+                }
+            };
+            RuntimeLifecycleEvent::ScoreboardExpired {
+                input: fields.canonical_input("input")?,
+                clock,
+                frame: fields.canonical_required("frame")?,
+            }
+        }
         "slideshow_page" => RuntimeLifecycleEvent::SlideshowPage {
             input: fields.canonical_input("input")?,
             status: Box::new(super::still::decode_page_status(fields)?),

@@ -2727,7 +2727,7 @@ struct Runtime<'a> {
 
 impl Runtime<'_> {
     /// One title's data-binding preview state for a read-only status request
-    /// (GX-005, Protocol 2.178).
+    /// (GX-005, Protocol 2.179).
     fn title_preview_state(
         &self,
         request: &fm_protocol::TitlePreviewStateRequest,
@@ -2743,7 +2743,7 @@ impl Runtime<'_> {
     }
 
     /// One title's crawl state for a read-only status request (GX-003,
-    /// Protocol 2.178).
+    /// Protocol 2.179).
     fn crawl_state(
         &self,
         request: &fm_protocol::CrawlStateRequest,
@@ -2772,7 +2772,7 @@ impl Runtime<'_> {
     }
 
     /// One title's scoreboard state for a read-only status request (GX-003,
-    /// Protocol 2.178).
+    /// Protocol 2.179).
     fn scoreboard_state(
         &self,
         request: &fm_protocol::ScoreboardStateRequest,

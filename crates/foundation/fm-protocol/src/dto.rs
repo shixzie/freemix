@@ -3601,6 +3601,20 @@ pub enum RuntimeLifecycleEvent {
     CaptureDevices(crate::CaptureInventory),
     /// The `LiveLAN` stream's runtime status changed (Protocol 2.57).
     LiveLanStatus(crate::LiveLanStatus),
+    /// A title scoreboard clock expired on `frame` (GX-003, Protocol 2.177).
+    ScoreboardExpired {
+        input: WireInputId,
+        clock: ScoreboardExpiredClock,
+        frame: u64,
+    },
+}
+
+/// Which scoreboard clock expired in a runtime event (GX-003, Protocol
+/// 2.179). Wire encoding: `game|shot`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScoreboardExpiredClock {
+    Game,
+    Shot,
 }
 
 /// Runtime progress references durable state but has an independent sequence.

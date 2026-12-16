@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.178 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.179 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4572,9 +4572,10 @@ advance every title scoreboard to the frame, settle clock expiry, refresh
 changed countdown and expiry-bound values into its bound title fields in one
 field revision, and report game and shot clock expiry events on
 `FrameResult::scoreboard_expiries` exactly once per running clock. Remaining
-gaps: daemons do not yet forward those expiry events as protocol events;
-tick-derived field changes reach `project.json` on the next
-command/checkpoint; crawls have no rasterized engine output or config-editing
+Protocol 2.179 forwards those expiries to subscribed clients as
+`scoreboard_expired` runtime events carrying input, game/shot clock, and
+frame. Remaining gaps: tick-derived field changes reach `project.json` on the
+next command/checkpoint; crawls have no rasterized engine output or config-editing
 protocol command beyond item texts. Studio's title editor now has a
 scoreboard section that reads the selected title's daemon state and offers
 preset start, home/away score and period increments, clock start/stop, shot

@@ -470,7 +470,7 @@ impl TitlesPanel {
         self.draw_preview_state_section(ui, l, state, presentation, intents);
     }
 
-    /// GX-003 crawl controls (Protocol 2.178): reads the selected title's
+    /// GX-003 crawl controls (Protocol 2.179): reads the selected title's
     /// crawl and edits its ordered item texts.
     fn draw_crawl_section(
         &mut self,
@@ -764,7 +764,7 @@ impl TitlesPanel {
         }
     }
 
-    /// GX-005 daemon preview state (Protocol 2.178): stage the row draft,
+    /// GX-005 daemon preview state (Protocol 2.179): stage the row draft,
     /// inspect the staged changes, then commit or discard them.
     #[allow(clippy::too_many_lines)] // one preview-state block
     fn draw_preview_state_section(
@@ -3059,7 +3059,7 @@ mod tests {
         assert!(later.iter().any(|text| text == "On air 2.0 s"), "{later:?}");
     }
 
-    /// GX-005, Protocol 2.178: a title's daemon preview state draws its
+    /// GX-005, Protocol 2.179: a title's daemon preview state draws its
     /// policy, live values, and staged changes, and Commit/Discard keys.
     #[test]
     fn title_preview_state_draws_live_values_and_staged_changes() {
@@ -3182,7 +3182,7 @@ mod tests {
         }
     }
 
-    /// GX-003, Protocol 2.178: the titles panel shows and applies crawl item
+    /// GX-003, Protocol 2.179: the titles panel shows and applies crawl item
     /// texts.
     #[test]
     fn title_crawl_state_draws_items_and_apply_control() {

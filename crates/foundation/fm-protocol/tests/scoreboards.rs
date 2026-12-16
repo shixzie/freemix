@@ -1,13 +1,14 @@
 //! GX-003: protocol scoreboard commands and state round-trip at Protocol
-//! 2.178.
+//! 2.179.
 
 use core::num::NonZeroU128;
 
 use fm_protocol::{
-    CURRENT_PROTOCOL_VERSION, CommandMessage, CommandPayload, ScoreboardClockStatus,
-    ScoreboardEntry, ScoreboardOperation, ScoreboardPreset, ScoreboardState,
-    ScoreboardStateRequest, ScoreboardStateResponse, ScoreboardTeamStatus, WireInputId,
-    WireMessage, decode_line, encode_line,
+    CURRENT_PROTOCOL_VERSION, CommandMessage, CommandPayload, RuntimeEventMessage,
+    RuntimeLifecycleEvent, ScoreboardClockStatus, ScoreboardEntry, ScoreboardExpiredClock,
+    ScoreboardOperation, ScoreboardPreset, ScoreboardState, ScoreboardStateRequest,
+    ScoreboardStateResponse, ScoreboardTeamStatus, ServerIdentity, WireInputId, WireMessage,
+    decode_line, encode_line,
 };
 
 fn input(value: u128) -> WireInputId {
@@ -64,7 +65,7 @@ fn scoreboard_operations_round_trip() {
 
 #[test]
 fn malformed_scoreboard_commands_are_refused() {
-    let prefix = "command\tprotocol=2.178\tid=a\tidempotency_key=k\tpayload=scoreboard\tinput=9\t";
+    let prefix = "command\tprotocol=2.179\tid=a\tidempotency_key=k\tpayload=scoreboard\tinput=9\t";
     for suffix in [
         "action=init\tpreset=tennis\thome_name=A\thome_abbreviation=A\taway_name=B\taway_abbreviation=B\n",
         "action=action\tscoreboard_revision=1\tentries=!!!\n",
@@ -142,7 +143,7 @@ fn scoreboard_state_requests_and_responses_round_trip() {
 
 #[test]
 fn malformed_scoreboard_state_responses_are_refused() {
-    let base = "scoreboard_state_response\tprotocol=2.178\trequest_id=r\tinput=9\tframe=0\tpresent=1\trevision=1\thome_name=A\thome_abbreviation=A\thome_score=0\thome_roster=\taway_name=B\taway_abbreviation=B\taway_score=0\taway_roster=\tperiod=1\tclock_value_ms=1000\tclock_display=00:01\tclock_running=0";
+    let base = "scoreboard_state_response\tprotocol=2.179\trequest_id=r\tinput=9\tframe=0\tpresent=1\trevision=1\thome_name=A\thome_abbreviation=A\thome_score=0\thome_roster=\taway_name=B\taway_abbreviation=B\taway_score=0\taway_roster=\tperiod=1\tclock_value_ms=1000\tclock_display=00:01\tclock_running=0";
     for suffix in [
         "\tshot_clock_value_ms=1000\n",
         "\tshot_clock_value_ms=1000\tshot_clock_running=1\n",
@@ -154,4 +155,35 @@ fn malformed_scoreboard_state_responses_are_refused() {
     }
     let bad_roster = base.replace("home_roster=", "home_roster=!!!");
     assert!(decode_line(&format!("{bad_roster}\n")).is_err());
+}
+
+#[test]
+fn scoreboard_expiry_runtime_events_round_trip() {
+    for (clock, token, frame) in [
+        (ScoreboardExpiredClock::Game, "game", 51),
+        (ScoreboardExpiredClock::Shot, "shot", 26),
+    ] {
+        let message = WireMessage::RuntimeEvent(RuntimeEventMessage {
+            server: ServerIdentity {
+                engine_id: "engine".into(),
+                project_id: "project".into(),
+                state_epoch: 1,
+                log_id: "log".into(),
+            },
+            revision: 4,
+            generation: 2,
+            sequence: 3,
+            event: RuntimeLifecycleEvent::ScoreboardExpired {
+                input: input(9),
+                clock,
+                frame,
+            },
+        });
+        let line = encode_line(&message).unwrap();
+        assert!(line.contains("event=scoreboard_expired"), "{line}");
+        assert!(line.contains(&format!("clock={token}")), "{line}");
+        assert_eq!(decode_line(&line).unwrap(), message);
+    }
+    let malformed = "runtime_event\tserver=engine/project/1/log\trevision=4\tgeneration=2\tsequence=3\tevent=scoreboard_expired\tinput=9\tclock=period\tframe=1\n";
+    assert!(decode_line(malformed).is_err());
 }

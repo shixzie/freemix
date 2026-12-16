@@ -1,4 +1,4 @@
-//! Remote scoreboard authoring and control (GX-003, Protocol 2.178).
+//! Remote scoreboard authoring and control (GX-003, Protocol 2.179).
 
 use std::net::SocketAddr;
 

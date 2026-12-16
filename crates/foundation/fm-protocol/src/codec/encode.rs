@@ -3704,6 +3704,22 @@ fn encode_runtime_event(
                 record.field_string(name, value)
             })?;
         }
+        RuntimeLifecycleEvent::ScoreboardExpired {
+            input,
+            clock,
+            frame,
+        } => {
+            record.field("event", "scoreboard_expired")?;
+            record.field("input", input)?;
+            record.field(
+                "clock",
+                match clock {
+                    crate::ScoreboardExpiredClock::Game => "game",
+                    crate::ScoreboardExpiredClock::Shot => "shot",
+                },
+            )?;
+            record.field("frame", frame)?;
+        }
         RuntimeLifecycleEvent::LiveLanStatus(status) => {
             record.field("event", "live_lan_status")?;
             super::live_lan::encode_status(status, &mut |name, value| {

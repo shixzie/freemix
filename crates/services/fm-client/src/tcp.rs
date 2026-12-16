@@ -437,7 +437,7 @@ pub enum SessionEvent {
     ScoreboardStateResponse {
         response: fm_protocol::ScoreboardStateResponse,
     },
-    /// The daemon answered one crawl state read (GX-003, Protocol 2.178).
+    /// The daemon answered one crawl state read (GX-003, Protocol 2.175).
     CrawlStateResponse {
         response: fm_protocol::CrawlStateResponse,
     },
@@ -1903,7 +1903,7 @@ impl TcpSession {
         result
     }
 
-    /// Sends one crawl state read (GX-003, Protocol 2.178) and returns at
+    /// Sends one crawl state read (GX-003, Protocol 2.175) and returns at
     /// once; the answer arrives as [`SessionEvent::CrawlStateResponse`].
     ///
     /// # Errors

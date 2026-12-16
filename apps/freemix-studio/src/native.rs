@@ -1847,7 +1847,7 @@ fn handle_preview_request(
         }
         return true;
     }
-    // A title's data-binding preview state (GX-005, Protocol 2.178) is read
+    // A title's data-binding preview state (GX-005, Protocol 2.179) is read
     // only while connected; the answer updates the editor.
     if let StudioIntent::RequestTitlePreviewState { input } = request {
         if !recovery.active() {

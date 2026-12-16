@@ -247,7 +247,7 @@ commands = ["cargo test -p fm-titles --test title_designer"]
 [[tests]]
 id = "accept-gx-003"
 state = "present"
-paths = ["crates/features/fm-titles/tests/crawl_scoreboard.rs", "crates/foundation/fm-protocol/tests/scoreboards.rs", "crates/foundation/fm-protocol/tests/crawls.rs", "crates/services/fm-engine/tests/titles.rs", "crates/foundation/fm-command/src/machine.rs", "apps/freemixd/src/sessions.rs", "apps/freemix-cli/src/scoreboard.rs", "apps/freemix-cli/src/crawl_table.rs", "crates/ui/fm-ui-egui/src/titles.rs", "apps/freemix-studio/src/native.rs", "apps/freemix-studio/src/runtime.rs", "apps/freemix-studio/tests/studio.rs", "crates/services/fm-client/src/tcp.rs"]
+paths = ["crates/features/fm-titles/tests/crawl_scoreboard.rs", "crates/foundation/fm-protocol/tests/scoreboards.rs", "crates/services/fm-control/src/lib.rs", "crates/foundation/fm-protocol/tests/crawls.rs", "crates/services/fm-engine/tests/titles.rs", "crates/foundation/fm-command/src/machine.rs", "apps/freemixd/src/sessions.rs", "apps/freemix-cli/src/scoreboard.rs", "apps/freemix-cli/src/crawl_table.rs", "crates/ui/fm-ui-egui/src/titles.rs", "apps/freemix-studio/src/native.rs", "apps/freemix-studio/src/runtime.rs", "apps/freemix-studio/tests/studio.rs", "crates/services/fm-client/src/tcp.rs"]
 commands = ["cargo test -p fm-titles --test crawl_scoreboard", "cargo test -p fm-protocol --test scoreboards", "cargo test -p fm-protocol --test crawls", "cargo test -p fm-engine --test titles", "cargo test -p freemix-studio --test studio"]
 [[tests]]
 id = "accept-gx-004"
