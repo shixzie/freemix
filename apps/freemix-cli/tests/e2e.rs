@@ -5889,6 +5889,106 @@ fn title_render_frame_draws_a_persisted_crawl_over_the_title() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
+/// SW-011: `multiview-render` renders a persisted multiview slot from the
+/// bundle's `multiviews.v1` through the multiview plan/compile path,
+/// including its confidence mode.
+#[test]
+fn multiview_render_draws_persisted_slots_and_confidence_modes() {
+    let context = ContractContext::new();
+    assert_success(&invoke(&["new", context.project_path()]));
+    let multiviews = context.project.join("multiviews.v1");
+    std::fs::write(
+        &multiviews,
+        "version=1\n1\tx47726964\t2\t2\tprogram,preview,input:1,input:2\tnone\t0\n",
+    )
+    .unwrap();
+    let output = context.root.join("grid.ppm");
+    let rendered = invoke(&[
+        "multiview-render",
+        context.project_path(),
+        "1",
+        "--width",
+        "4",
+        "--height",
+        "4",
+        output.to_str().unwrap(),
+    ]);
+    assert_success(&rendered);
+    assert!(
+        stdout(&rendered).starts_with("multiview-render: slot 1 name=\"Grid\" 4x4 to "),
+        "{}",
+        stdout(&rendered)
+    );
+    for (x, y, expected) in [
+        (0, 0, [73, 151, 199]),
+        (3, 0, [146, 46, 142]),
+        (0, 3, [73, 151, 199]),
+        (3, 3, [146, 46, 142]),
+    ] {
+        assert_eq!(ppm_pixel(&output, 4, 4, x, y), expected, "({x}, {y})");
+    }
+
+    std::fs::write(
+        &multiviews,
+        "version=1\n1\tx47726964\t2\t2\tprogram,input:2\tinputs_only\t0\n",
+    )
+    .unwrap();
+    let inputs = context.root.join("inputs.ppm");
+    assert_success(&invoke(&[
+        "multiview-render",
+        context.project_path(),
+        "1",
+        "--width",
+        "4",
+        "--height",
+        "4",
+        inputs.to_str().unwrap(),
+    ]));
+    assert_eq!(ppm_pixel(&inputs, 4, 4, 0, 0), [0, 0, 0]);
+    assert_eq!(ppm_pixel(&inputs, 4, 4, 3, 1), [146, 46, 142]);
+    assert_eq!(ppm_pixel(&inputs, 4, 4, 3, 3), [0, 0, 0]);
+
+    std::fs::write(
+        &multiviews,
+        "version=1\n1\tx47726964\t2\t2\tprogram,input:2\tsingle_input:2\t0\n",
+    )
+    .unwrap();
+    let single = context.root.join("single.ppm");
+    assert_success(&invoke(&[
+        "multiview-render",
+        context.project_path(),
+        "1",
+        "--width",
+        "4",
+        "--height",
+        "4",
+        single.to_str().unwrap(),
+    ]));
+    for (x, y) in [(0, 0), (3, 0), (0, 3), (3, 3)] {
+        assert_eq!(ppm_pixel(&single, 4, 4, x, y), [146, 46, 142], "({x}, {y})");
+    }
+
+    assert_failure_contains(
+        &invoke(&[
+            "multiview-render",
+            context.project_path(),
+            "2",
+            context.root.join("never.ppm").to_str().unwrap(),
+        ]),
+        "multiview slot 2 is not configured",
+    );
+    assert_failure_contains(
+        &invoke(&[
+            "multiview-render",
+            context.project_path(),
+            "3",
+            context.root.join("never.ppm").to_str().unwrap(),
+        ]),
+        "multiview slot must be 1 or 2, got 3",
+    );
+    fs::remove_dir_all(context.root).unwrap();
+}
+
 /// The binary PPM golden of the logo title: red over columns 4..8 and blue
 /// over 8..12 of rows 2..6, black elsewhere.
 fn image_golden() -> Vec<u8> {

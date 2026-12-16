@@ -3638,6 +3638,13 @@ pub fn run(command: Command) -> AppResult<()> {
             width,
             height,
         } => scene_animation::render_frame(&path, scene, phase, frame, &output, width, height)?,
+        Command::MultiviewRender {
+            path,
+            slot,
+            output,
+            width,
+            height,
+        } => crate::multiview::render(&path, slot, &output, width, height)?,
         Command::GradeSet {
             path,
             target,
@@ -8403,6 +8410,10 @@ Usage:
       Renders the scene posed at frame f of the In or Out phase (or held
       at the In end, which takes no --frame) from the simulated sources,
       composed at the project canvas and scaled like render.
+  freemix-cli multiview-render <show.freemix> <slot 1|2> [--width <px>] [--height <px>] <out.ppm|out.png>
+      Renders a persisted multiview slot from the bundle's multiviews.v1
+      through fm-compositor's plan/compile CPU path using the project's
+      simulated sources, including its confidence mode and fit policy.
   freemix-cli grade-set <show.freemix> <input-id|layer <scene-id> <layer-id>|program> [--preset <id>] [--exposure <millistops>] [--temperature <t>] [--tint <t>] [--contrast <amount>] [--saturation <permille>] [--lut <lut-id> [--lut-strength <permille>]] [--save-as <name>]
   freemix-cli grade-set <show.freemix> <input-id|layer <scene-id> <layer-id>|program> --grade <grade-id>
       Grades an input (before its scene-layer transform) or the program

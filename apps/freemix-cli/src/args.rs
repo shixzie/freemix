@@ -452,6 +452,15 @@ pub enum Command {
         width: u32,
         height: u32,
     },
+    /// Renders one persisted multiview slot to an offline preview frame
+    /// (SW-011).
+    MultiviewRender {
+        path: PathBuf,
+        slot: u8,
+        output: PathBuf,
+        width: u32,
+        height: u32,
+    },
     /// Renders one title input at one frame of one animation phase.
     TitleRenderFrame {
         path: PathBuf,
@@ -2756,6 +2765,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "scene-animation-preset" => parse_scene_animation_preset(arguments),
         "scene-animation-stretch" => parse_scene_animation_stretch(arguments),
         "scene-render-frame" => parse_scene_render_frame(arguments),
+        "multiview-render" => parse_multiview_render(arguments),
         "grade-set" => parse_grade_set(arguments),
         "grade-clear" => parse_grade_clear(arguments),
         "grade-import-lut" => parse_grade_import_lut(arguments),
@@ -6479,6 +6489,37 @@ fn parse_scene_animation_stretch(
         scene,
         phase: phase.ok_or(ArgsError::MissingValue("--phase"))?,
         frames: frames.ok_or(ArgsError::MissingValue("--frames"))?,
+    })
+}
+
+fn parse_multiview_render(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Command, ArgsError> {
+    let path = required_path(&mut arguments, "project path")?;
+    let slot = number(
+        &required(&mut arguments, "multiview slot")?,
+        "multiview slot",
+    )?;
+    let mut output = None;
+    let mut width = 640;
+    let mut height = 360;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--width" => width = number(&required(&mut arguments, "width")?, "width")?,
+            "--height" => height = number(&required(&mut arguments, "height")?, "height")?,
+            option if option.starts_with("--") => {
+                return Err(ArgsError::UnknownOption(argument));
+            }
+            _ if output.is_none() => output = Some(PathBuf::from(argument)),
+            _ => return Err(ArgsError::UnexpectedArgument(argument)),
+        }
+    }
+    Ok(Command::MultiviewRender {
+        path,
+        slot,
+        output: output.ok_or(ArgsError::MissingValue("output path"))?,
+        width,
+        height,
     })
 }
 

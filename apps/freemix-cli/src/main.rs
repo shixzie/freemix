@@ -4,6 +4,7 @@ mod auto_key;
 mod crawl_table;
 mod grading;
 mod media_list_import;
+mod multiview;
 mod presets;
 mod project_bundle;
 mod remote;

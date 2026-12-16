@@ -1641,8 +1641,11 @@ source (`mix:1..=16`) beside Program, Preview, and inputs; Protocol 2.182 adds
 and strict codec validation; the daemon validates definitions against the
 project's inputs and `fm-compositor`'s bounds, persists them canonically in the
 bundle's `multiviews.v1` file, and restores them on restart; `freemix-cli
-remote-multiview` reads and edits both slots; and Studio's Outputs panel lists,
-refreshes, edits, applies, and clears them. `fm-compositor` now renders a
+remote-multiview` reads and edits both slots; `freemix-cli multiview-render`
+loads a bundle's persisted slot, renders it from the project's simulated
+sources (Program/Preview, Input, and Mix resolution) through the same
+plan/compile path, and writes a PPM or PNG preview; and Studio's Outputs panel
+lists, refreshes, edits, applies, and clears them. `fm-compositor` now renders a
 definition to a premultiplied RGBA8 output frame through the plan/compile CPU
 path with fit policy, border, background, and confidence-mode behavior:
 `none` fills the grid, `inputs_only` draws only input cells in their original
