@@ -3632,6 +3632,29 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::TitlePreviewError,
         t("Estado de vista previa no disponible: {error}"),
     ),
+    (Msg::ScoreboardSection, t("Marcador")),
+    (Msg::ScoreboardRefresh, t("Actualizar marcador")),
+    (Msg::ScoreboardNone, t("Este título no tiene marcador")),
+    (Msg::ScoreboardStart, t("Iniciar marcador")),
+    (
+        Msg::ScoreboardScore,
+        t("{home} {home_score} — {away} {away_score} · Periodo {period}"),
+    ),
+    (Msg::ScoreboardClock, t("Reloj {clock} · {running}")),
+    (
+        Msg::ScoreboardShotClock,
+        t("Reloj de tiro {clock} · {running}"),
+    ),
+    (Msg::ScoreboardRunning, t("en curso")),
+    (Msg::ScoreboardStopped, t("detenido")),
+    (Msg::ScoreboardResetScores, t("Reiniciar puntos")),
+    (Msg::ScoreboardStartClock, t("Iniciar reloj")),
+    (Msg::ScoreboardStopClock, t("Detener reloj")),
+    (Msg::ScoreboardStartShot, t("Iniciar reloj de tiro")),
+    (
+        Msg::ScoreboardError,
+        t("Estado del marcador no disponible: {error}"),
+    ),
     (
         Msg::TitleConflictBanner,
         t(

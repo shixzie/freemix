@@ -432,6 +432,11 @@ pub enum SessionEvent {
     TitlePreviewStateResponse {
         response: fm_protocol::TitlePreviewStateResponse,
     },
+    /// The daemon answered one scoreboard state read (GX-003, Protocol
+    /// 2.176).
+    ScoreboardStateResponse {
+        response: fm_protocol::ScoreboardStateResponse,
+    },
     /// The daemon answered a display inventory request (Protocol 2.42).
     /// The inventory is also in the replicated model.
     DisplayInventory {
@@ -593,6 +598,8 @@ pub struct TcpSession {
     pending_alias_effects: VecDeque<String>,
     /// The title data-binding preview state request IDs awaiting an answer.
     pending_title_previews: VecDeque<String>,
+    /// The scoreboard state request IDs awaiting an answer.
+    pending_scoreboards: VecDeque<String>,
     last_audio_meter_sequence: Option<u64>,
     latest_audio_meters: Option<AudioMetersMessage>,
     last_stream_status_sequence: Option<u64>,
@@ -755,6 +762,7 @@ impl TcpSession {
             pending_frozen_stills: VecDeque::new(),
             pending_alias_effects: VecDeque::new(),
             pending_title_previews: VecDeque::new(),
+            pending_scoreboards: VecDeque::new(),
             last_audio_meter_sequence: None,
             latest_audio_meters: None,
             last_stream_status_sequence: None,
@@ -1841,6 +1849,53 @@ impl TcpSession {
         result
     }
 
+    /// Sends one scoreboard state read (GX-003, Protocol 2.176) and returns
+    /// at once; the answer arrives as
+    /// [`SessionEvent::ScoreboardStateResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when not connected, the request ID is invalid or
+    /// already pending, or writing the request fails.
+    pub fn send_scoreboard_state_request(
+        &mut self,
+        request: fm_protocol::ScoreboardStateRequest,
+    ) -> Result<(), TcpSessionError> {
+        if self.connection.is_none() {
+            return Err(TcpSessionError::NotConnected);
+        }
+        let request_id = request.request_id.clone();
+        if request_id.is_empty()
+            || request_id.len() > 128
+            || !request_id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "scoreboard state request ID must be 1-128 ASCII graphic bytes",
+            )));
+        }
+        if self
+            .pending_scoreboards
+            .iter()
+            .any(|pending| pending == &request_id)
+        {
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        if self.pending_scoreboards.len() >= 64 {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "too many pending scoreboard state requests",
+            )));
+        }
+        self.pending_scoreboards.push_back(request_id.clone());
+        let result = self
+            .send_wire_wait(&WireMessage::ScoreboardStateRequest(request), None)
+            .and_then(|()| self.flush_wire_wait(None));
+        if result.is_err() {
+            self.pending_scoreboards
+                .retain(|pending| pending != &request_id);
+        }
+        result
+    }
+
     /// Sends one frozen-still export request (SW-016, Protocol 2.164) and
     /// returns at once; the answer arrives as
     /// [`SessionEvent::FrozenStillResponse`] from [`Self::receive`], or as a
@@ -2244,6 +2299,20 @@ impl TcpSession {
                     .retain(|pending| pending != &response.request_id);
                 Ok(SessionEvent::TitlePreviewStateResponse { response })
             }
+            WireMessage::ScoreboardStateResponse(response) => {
+                if response.protocol != CURRENT_PROTOCOL_VERSION
+                    || !self
+                        .pending_scoreboards
+                        .iter()
+                        .any(|pending| pending == &response.request_id)
+                {
+                    self.transition_disconnect();
+                    return Err(TcpSessionError::UnexpectedMessage);
+                }
+                self.pending_scoreboards
+                    .retain(|pending| pending != &response.request_id);
+                Ok(SessionEvent::ScoreboardStateResponse { response })
+            }
             WireMessage::MonitorFrame(frame) => {
                 let complete = self.validate_monitor_frame(&frame)?;
                 Ok(SessionEvent::MonitorFrame {
@@ -2359,7 +2428,6 @@ impl TcpSession {
             | WireMessage::TitleRowSourceResponse(_)
             | WireMessage::TitlePreviewStateRequest(_)
             | WireMessage::ScoreboardStateRequest(_)
-            | WireMessage::ScoreboardStateResponse(_)
             | WireMessage::CrawlStateRequest(_)
             | WireMessage::CrawlStateResponse(_)
             | WireMessage::FrozenStillRequest(_)
@@ -2583,6 +2651,7 @@ impl TcpSession {
         self.pending_diagnostics = None;
         self.pending_clock_requests.clear();
         self.pending_title_previews.clear();
+        self.pending_scoreboards.clear();
         self.last_audio_meter_sequence = None;
         self.latest_audio_meters = None;
         self.last_stream_status_sequence = None;

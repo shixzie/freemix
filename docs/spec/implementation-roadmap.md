@@ -4571,9 +4571,13 @@ CLI adds `remote-crawl` and `remote-crawl-apply-table`. Remaining gaps: the
 scoreboard clock settles expiry on commands and reports frame-derived
 readings in status, but no engine tick refreshes countdown fields or emits
 expiry events yet; crawls have no rasterized engine output or config-editing
-protocol command beyond item texts; there is no Studio scoreboard or crawl
-UI, and there are no feed transports, shortcut or control-surface wiring, or
-engine output for either. `GX-003` remains planned.
+protocol command beyond item texts; Studio's title editor now has a
+scoreboard section that reads the selected title's daemon state and offers
+preset start, home/away score and period increments, clock start/stop, shot
+clock start, and score reset (team names, players, clock values/durations,
+and crawl controls are not edited there yet); there are no feed transports,
+shortcut or control-surface wiring, or engine output for either. `GX-003`
+remains planned.
 
 Current implementation boundary for item 2: `fm-titles` provides a designer
 document model with a bounded tree of elements and nested groups whose offsets

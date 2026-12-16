@@ -179,6 +179,13 @@ pub struct StudioRuntime {
     title_preview_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
     /// The latest preview-state read refusal, with its input.
     title_preview_state_error: Option<(fm_types::InputId, String)>,
+    /// The latest scoreboard state per title (GX-003, Protocol 2.176).
+    scoreboard_states:
+        std::collections::BTreeMap<fm_types::InputId, fm_protocol::ScoreboardStateResponse>,
+    /// The scoreboard state read awaiting an answer, with its input.
+    scoreboard_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
+    /// The latest scoreboard state read refusal, with its input.
+    scoreboard_state_error: Option<(fm_types::InputId, String)>,
     /// The supervised project bundle, when Studio owns the daemon.
     project_bundle: Option<PathBuf>,
     /// Each recorder slot's authored track map, read from the bundle.
@@ -284,6 +291,9 @@ impl StudioRuntime {
             title_preview_states: std::collections::BTreeMap::new(),
             title_preview_state_request: None,
             title_preview_state_error: None,
+            scoreboard_states: std::collections::BTreeMap::new(),
+            scoreboard_state_request: None,
+            scoreboard_state_error: None,
             project_bundle,
             record_track_maps,
             record_track_documents,
@@ -1010,6 +1020,93 @@ impl StudioRuntime {
         {
             self.title_preview_state_error = Some((*input, message));
             self.title_preview_state_request = None;
+        }
+    }
+
+    /// Every title's latest scoreboard state learned by this session.
+    #[must_use]
+    pub(crate) fn scoreboard_states(
+        &self,
+    ) -> &std::collections::BTreeMap<fm_types::InputId, fm_protocol::ScoreboardStateResponse> {
+        &self.scoreboard_states
+    }
+
+    /// The latest scoreboard state read refusal, with its input.
+    #[must_use]
+    pub(crate) fn scoreboard_state_error(&self) -> Option<(fm_types::InputId, &str)> {
+        self.scoreboard_state_error
+            .as_ref()
+            .map(|(input, message)| (*input, message.as_str()))
+    }
+
+    /// Asks the daemon for `input`'s current scoreboard state (GX-003,
+    /// Protocol 2.176) without blocking; the answer arrives as
+    /// [`SessionEvent::ScoreboardStateResponse`].
+    pub(crate) fn request_scoreboard_state(&mut self, input: fm_types::InputId) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !self.session.is_connected() {
+            self.scoreboard_state_error =
+                Some((input, "the control connection is not ready".to_owned()));
+            return false;
+        }
+        if let Some((_, pending, sent_at)) = &self.scoreboard_state_request {
+            if *pending == input && sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            if sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            self.scoreboard_state_request = None;
+        }
+        let request_id = format!(
+            "studio-scoreboard-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent = self.transport == ControlTransport::Tcp
+            && self
+                .session
+                .send_scoreboard_state_request(fm_protocol::ScoreboardStateRequest {
+                    protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                    request_id: request_id.clone(),
+                    input: fm_protocol::WireInputId::from_domain(input),
+                })
+                .is_ok();
+        if sent {
+            self.scoreboard_state_request = Some((request_id, input, std::time::Instant::now()));
+            self.scoreboard_state_error = None;
+        } else {
+            self.scoreboard_state_error = Some((
+                input,
+                "the scoreboard state request could not be sent".to_owned(),
+            ));
+        }
+        sent
+    }
+
+    /// Applies the daemon's scoreboard state answer.
+    pub(crate) fn apply_scoreboard_state_response(
+        &mut self,
+        response: &fm_protocol::ScoreboardStateResponse,
+    ) {
+        if self
+            .scoreboard_state_request
+            .as_ref()
+            .is_some_and(|(request_id, _, _)| request_id == &response.request_id)
+        {
+            self.scoreboard_state_request = None;
+        }
+        self.scoreboard_states
+            .insert(response.input.to_domain(), response.clone());
+        self.scoreboard_state_error = None;
+    }
+
+    /// Records a scoreboard state refusal naming `request_id`.
+    pub(crate) fn apply_scoreboard_state_error(&mut self, request_id: &str, message: String) {
+        if let Some((id, input, _)) = &self.scoreboard_state_request
+            && id == request_id
+        {
+            self.scoreboard_state_error = Some((*input, message));
+            self.scoreboard_state_request = None;
         }
     }
 

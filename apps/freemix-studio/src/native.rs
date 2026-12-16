@@ -1509,6 +1509,7 @@ fn run_worker(
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
+                | StudioIntent::RequestScoreboardState { .. }
                 | StudioIntent::RefreshRecorderTracks
                 | StudioIntent::SaveRecorderTrackMap { .. }
                 | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -1590,6 +1591,10 @@ fn run_worker(
                     runtime.apply_title_preview_state_response(&response);
                     true
                 }
+                Ok(Some(SessionEvent::ScoreboardStateResponse { response })) => {
+                    runtime.apply_scoreboard_state_response(&response);
+                    true
+                }
                 Ok(Some(SessionEvent::ServerError(error)))
                     if error
                         .request_id
@@ -1621,6 +1626,18 @@ fn run_worker(
                         .is_some_and(|id| id.starts_with("studio-title-preview-state-")) =>
                 {
                     runtime.apply_title_preview_state_error(
+                        error.request_id.as_deref().unwrap_or_default(),
+                        error.error.message.clone(),
+                    );
+                    true
+                }
+                Ok(Some(SessionEvent::ServerError(error)))
+                    if error
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
+                {
+                    runtime.apply_scoreboard_state_error(
                         error.request_id.as_deref().unwrap_or_default(),
                         error.error.message.clone(),
                     );
@@ -1683,6 +1700,7 @@ fn run_worker(
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
+                | StudioIntent::RequestScoreboardState { .. }
                 | StudioIntent::RefreshRecorderTracks
                 | StudioIntent::SaveRecorderTrackMap { .. }
                 | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -1816,6 +1834,12 @@ fn handle_preview_request(
     if let StudioIntent::RequestTitlePreviewState { input } = request {
         if !recovery.active() {
             runtime.request_title_preview_state(input);
+        }
+        return true;
+    }
+    if let StudioIntent::RequestScoreboardState { input } = request {
+        if !recovery.active() {
+            runtime.request_scoreboard_state(input);
         }
         return true;
     }
@@ -1976,6 +2000,7 @@ fn handle_worker_intent(
         | StudioIntent::RequestScreenCaptureTargets
         | StudioIntent::PickScreenCapture { .. }
         | StudioIntent::RequestTitlePreviewState { .. }
+        | StudioIntent::RequestScoreboardState { .. }
         | StudioIntent::InputThumbnails { .. }) => {
             return handle_preview_request(runtime, request, publisher, recovery);
         }
@@ -1987,9 +2012,15 @@ fn handle_worker_intent(
     let title_preview_input = match &intent {
         StudioIntent::StageTitlePreview { input, .. }
         | StudioIntent::CommitTitlePreview { input, .. }
-        | StudioIntent::DiscardTitlePreview { input } => Some(*input),
+        | StudioIntent::DiscardTitlePreview { input }
+        | StudioIntent::InitScoreboard { input, .. }
+        | StudioIntent::ScoreboardAction { input, .. } => Some(*input),
         _ => None,
     };
+    let refresh_scoreboard = matches!(
+        &intent,
+        StudioIntent::InitScoreboard { .. } | StudioIntent::ScoreboardAction { .. }
+    );
     let title_request = intent.title_request();
     if recovery.terminal_uncertainties.len() == TERMINAL_UNCERTAINTY_CAPACITY {
         recovery.visible_error = Some(format!(
@@ -2066,7 +2097,11 @@ fn handle_worker_intent(
     if let Some(input) = title_preview_input
         && recovery.pending_command.is_none()
     {
-        runtime.request_title_preview_state(input);
+        if refresh_scoreboard {
+            runtime.request_scoreboard_state(input);
+        } else {
+            runtime.request_title_preview_state(input);
+        }
     }
     (recovery.error().is_none() && recovery.deferred_intents.is_empty())
         || publish_recovery_runtime(runtime, publisher, recovery)
@@ -2321,6 +2356,10 @@ fn handle_heartbeat_timeout(
                             runtime.apply_title_preview_state_response(response);
                             Some(true)
                         }
+                        SessionEvent::ScoreboardStateResponse { response } => {
+                            runtime.apply_scoreboard_state_response(response);
+                            Some(true)
+                        }
                         SessionEvent::ServerError(error)
                             if error
                                 .request_id
@@ -2351,6 +2390,18 @@ fn handle_heartbeat_timeout(
                             }) =>
                         {
                             runtime.apply_title_preview_state_error(
+                                error.request_id.as_deref().unwrap_or_default(),
+                                error.error.message.clone(),
+                            );
+                            Some(true)
+                        }
+                        SessionEvent::ServerError(error)
+                            if error
+                                .request_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
+                        {
+                            runtime.apply_scoreboard_state_error(
                                 error.request_id.as_deref().unwrap_or_default(),
                                 error.error.message.clone(),
                             );
@@ -3177,6 +3228,37 @@ fn intent_payload(
         StudioIntent::RequestTitlePreviewState { .. } => {
             return Err("A title preview state read is not a command".to_owned());
         }
+        StudioIntent::InitScoreboard {
+            input,
+            preset,
+            home_name,
+            home_abbreviation,
+            away_name,
+            away_abbreviation,
+        } => CommandPayload::Scoreboard {
+            input: WireInputId::from_domain(input),
+            operation: fm_protocol::ScoreboardOperation::Init {
+                preset,
+                home_name,
+                home_abbreviation,
+                away_name,
+                away_abbreviation,
+            },
+        },
+        StudioIntent::ScoreboardAction {
+            input,
+            expected_revision,
+            entries,
+        } => CommandPayload::Scoreboard {
+            input: WireInputId::from_domain(input),
+            operation: fm_protocol::ScoreboardOperation::Action {
+                expected_revision,
+                entries,
+            },
+        },
+        StudioIntent::RequestScoreboardState { .. } => {
+            return Err("A scoreboard state read is not a command".to_owned());
+        }
         StudioIntent::SetAliasEffects { input, effects } => CommandPayload::SetAliasEffects {
             input: WireInputId::from_domain(input),
             effects,
@@ -3950,6 +4032,10 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
             state.title_preview_states = runtime.title_preview_states().clone();
             state.title_preview_state_error = runtime
                 .title_preview_state_error()
+                .map(|(input, message)| (input, message.to_owned()));
+            state.scoreboard_states = runtime.scoreboard_states().clone();
+            state.scoreboard_state_error = runtime
+                .scoreboard_state_error()
                 .map(|(input, message)| (input, message.to_owned()));
             state.recording_desired = recording_desired_slots(view);
         }

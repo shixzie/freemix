@@ -370,6 +370,7 @@ impl TitlesPanel {
                     self.draw_field(ui, l, presentation, field, web, intents);
                 }
                 self.draw_row_section(ui, l, state, presentation, intents);
+                Self::draw_scoreboard_section(ui, l, state, presentation, intents);
                 if presentation.previewed
                     && let Some(preview) = self.preview.as_ref().filter(|p| p.title == title)
                 {
@@ -464,6 +465,223 @@ impl TitlesPanel {
             ui.label(RichText::new(preview).small().color(muted_color()));
         }
         self.draw_preview_state_section(ui, l, state, presentation, intents);
+    }
+
+    /// GX-003 scoreboard controls (Protocol 2.176): shows the daemon board
+    /// state for the selected title and sends one action batch per click.
+    #[allow(clippy::too_many_lines)] // one scoreboard control block
+    fn draw_scoreboard_section(
+        ui: &mut Ui,
+        l: Locale,
+        state: &StudioUiState,
+        presentation: &TitleEditorPresentation,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        let title = presentation.title;
+        ui.add_space(4.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(l.text(Msg::ScoreboardSection)).strong());
+            if ui.button(l.text(Msg::ScoreboardRefresh)).clicked() {
+                intents.push(StudioIntent::RequestScoreboardState { input: title });
+            }
+        });
+        if let Some((_, message)) = state
+            .scoreboard_state_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == title)
+        {
+            ui.label(
+                RichText::new(l.format(Msg::ScoreboardError, &[("error", Arg::Str(message))]))
+                    .small()
+                    .color(AMBER),
+            );
+        }
+        let Some(response) = state.scoreboard_states.get(&title) else {
+            return;
+        };
+        let Some(board) = &response.state else {
+            ui.label(
+                RichText::new(l.text(Msg::ScoreboardNone))
+                    .small()
+                    .color(muted_color()),
+            );
+            let presets = [
+                fm_protocol::ScoreboardPreset::Basketball,
+                fm_protocol::ScoreboardPreset::AmericanFootball,
+                fm_protocol::ScoreboardPreset::IceHockey,
+                fm_protocol::ScoreboardPreset::Soccer,
+            ];
+            ui.horizontal_wrapped(|ui| {
+                for preset in presets {
+                    let label = match preset {
+                        fm_protocol::ScoreboardPreset::Basketball => "Basketball",
+                        fm_protocol::ScoreboardPreset::AmericanFootball => "Football",
+                        fm_protocol::ScoreboardPreset::IceHockey => "Hockey",
+                        fm_protocol::ScoreboardPreset::Soccer => "Soccer",
+                    };
+                    if ui
+                        .add_enabled(
+                            presentation.can_edit,
+                            egui::Button::new(format!("{} {label}", l.text(Msg::ScoreboardStart))),
+                        )
+                        .clicked()
+                    {
+                        intents.push(StudioIntent::InitScoreboard {
+                            input: title,
+                            preset,
+                            home_name: "Home".into(),
+                            home_abbreviation: "HOME".into(),
+                            away_name: "Away".into(),
+                            away_abbreviation: "AWAY".into(),
+                        });
+                    }
+                }
+            });
+            return;
+        };
+        ui.label(
+            RichText::new(l.format(
+                Msg::ScoreboardScore,
+                &[
+                    ("home", Arg::Str(&board.home.name)),
+                    ("home_score", Arg::Plain(u64::from(board.home.score))),
+                    ("away", Arg::Str(&board.away.name)),
+                    ("away_score", Arg::Plain(u64::from(board.away.score))),
+                    ("period", Arg::Plain(u64::from(board.period))),
+                ],
+            ))
+            .small()
+            .color(text_color()),
+        );
+        let clock_state = if board.clock.running {
+            l.text(Msg::ScoreboardRunning)
+        } else {
+            l.text(Msg::ScoreboardStopped)
+        };
+        ui.label(
+            RichText::new(l.format(
+                Msg::ScoreboardClock,
+                &[
+                    ("clock", Arg::Str(&board.clock.display)),
+                    ("running", Arg::Str(clock_state)),
+                ],
+            ))
+            .small()
+            .color(muted_color()),
+        );
+        if let Some(shot) = &board.shot_clock {
+            let shot_state = if shot.running {
+                l.text(Msg::ScoreboardRunning)
+            } else {
+                l.text(Msg::ScoreboardStopped)
+            };
+            ui.label(
+                RichText::new(l.format(
+                    Msg::ScoreboardShotClock,
+                    &[
+                        ("clock", Arg::Str(&shot.display)),
+                        ("running", Arg::Str(shot_state)),
+                    ],
+                ))
+                .small()
+                .color(muted_color()),
+            );
+        }
+        let mut entries: Option<Vec<fm_protocol::ScoreboardEntry>> = None;
+        let entry = |key: &str, value: &str| fm_protocol::ScoreboardEntry {
+            key: key.to_owned(),
+            value: value.to_owned(),
+        };
+        ui.horizontal_wrapped(|ui| {
+            for (side, score) in [("home", board.home.score), ("away", board.away.score)] {
+                if ui
+                    .add_enabled(presentation.can_edit, egui::Button::new("−"))
+                    .clicked()
+                {
+                    entries = Some(vec![entry(side, &score.saturating_sub(1).to_string())]);
+                }
+                ui.label(mono(format!("{side} {score}")));
+                if ui
+                    .add_enabled(presentation.can_edit, egui::Button::new("+"))
+                    .clicked()
+                {
+                    entries = Some(vec![entry(side, &score.saturating_add(1).to_string())]);
+                }
+            }
+        });
+        // Score buttons use the `<side>.score` key; period and clocks follow.
+        if let Some(mut batch) = entries.take() {
+            for item in &mut batch {
+                if item.key == "home" {
+                    item.key = "home.score".into();
+                } else if item.key == "away" {
+                    item.key = "away.score".into();
+                }
+            }
+            entries = Some(batch);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(presentation.can_edit, egui::Button::new("−"))
+                .clicked()
+            {
+                entries = Some(vec![entry(
+                    "period",
+                    &board.period.saturating_sub(1).max(1).to_string(),
+                )]);
+            }
+            ui.label(mono(format!("period {}", board.period)));
+            if ui
+                .add_enabled(presentation.can_edit, egui::Button::new("+"))
+                .clicked()
+            {
+                entries = Some(vec![entry(
+                    "period",
+                    &board.period.saturating_add(1).to_string(),
+                )]);
+            }
+            let clock_label = if board.clock.running {
+                l.text(Msg::ScoreboardStopClock)
+            } else {
+                l.text(Msg::ScoreboardStartClock)
+            };
+            if ui
+                .add_enabled(presentation.can_edit, egui::Button::new(clock_label))
+                .clicked()
+            {
+                entries = Some(vec![entry(
+                    "clock.running",
+                    if board.clock.running { "false" } else { "true" },
+                )]);
+            }
+            if board.shot_clock.is_some()
+                && ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::ScoreboardStartShot)),
+                    )
+                    .clicked()
+            {
+                entries = Some(vec![entry("shot_clock.running", "true")]);
+            }
+            if ui
+                .add_enabled(
+                    presentation.can_edit,
+                    egui::Button::new(l.text(Msg::ScoreboardResetScores)),
+                )
+                .clicked()
+            {
+                entries = Some(vec![entry("home.score", "0"), entry("away.score", "0")]);
+            }
+        });
+        if let Some(entries) = entries {
+            intents.push(StudioIntent::ScoreboardAction {
+                input: title,
+                expected_revision: board.revision,
+                entries,
+            });
+        }
     }
 
     /// GX-005 daemon preview state (Protocol 2.177): stage the row draft,
@@ -2814,6 +3032,68 @@ mod tests {
             "− Score = 4",
             "Commit preview",
             "Discard preview",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+    }
+
+    /// GX-003, Protocol 2.176: the titles panel shows and operates a title's
+    /// scoreboard state.
+    #[test]
+    fn title_scoreboard_state_draws_scores_clocks_and_controls() {
+        let model = model(overlays(), overlays());
+        let mut state = ready_state(&model, true, false);
+        state.scoreboard_states.insert(
+            input(TITLE),
+            fm_protocol::ScoreboardStateResponse {
+                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                request_id: "score-1".into(),
+                input: WireInputId::from_domain(input(TITLE)),
+                frame: 30,
+                state: Some(fm_protocol::ScoreboardState {
+                    revision: 2,
+                    home: fm_protocol::ScoreboardTeamStatus {
+                        name: "Harbor City".into(),
+                        abbreviation: "HAR".into(),
+                        score: 3,
+                        player: None,
+                        roster: Vec::new(),
+                    },
+                    away: fm_protocol::ScoreboardTeamStatus {
+                        name: "Valley United".into(),
+                        abbreviation: "VAL".into(),
+                        score: 12,
+                        player: None,
+                        roster: Vec::new(),
+                    },
+                    period: 2,
+                    clock: fm_protocol::ScoreboardClockStatus {
+                        value_ms: 89_000,
+                        display: "01:29".into(),
+                        running: true,
+                    },
+                    shot_clock: Some(fm_protocol::ScoreboardClockStatus {
+                        value_ms: 14_000,
+                        display: "14".into(),
+                        running: false,
+                    }),
+                }),
+            },
+        );
+        let context = egui::Context::default();
+        let mut panel = TitlesPanel::default();
+        let (texts, intents) = draw_panel(&context, &mut panel, &state, 1.0);
+        assert!(intents.is_empty(), "{intents:?}");
+        for expected in [
+            "Scoreboard",
+            "Harbor City 3 — Valley United 12 · Period 2",
+            "Clock 01:29 · in progress",
+            "Shot 14 · stopped",
+            "Start shot",
+            "Reset scores",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),

@@ -262,6 +262,65 @@ fn title_preview_intents_map_to_the_wire_commands() {
 }
 
 #[test]
+fn scoreboard_intents_map_to_the_wire_commands() {
+    assert_eq!(
+        studio_intent_payload(
+            StudioIntent::InitScoreboard {
+                input: model_input(9),
+                preset: fm_protocol::ScoreboardPreset::Basketball,
+                home_name: "Harbor City".into(),
+                home_abbreviation: "HAR".into(),
+                away_name: "Valley United".into(),
+                away_abbreviation: "VAL".into(),
+            },
+            None,
+        )
+        .unwrap(),
+        CommandPayload::Scoreboard {
+            input: input(9),
+            operation: fm_protocol::ScoreboardOperation::Init {
+                preset: fm_protocol::ScoreboardPreset::Basketball,
+                home_name: "Harbor City".into(),
+                home_abbreviation: "HAR".into(),
+                away_name: "Valley United".into(),
+                away_abbreviation: "VAL".into(),
+            },
+        }
+    );
+    let entries = vec![fm_protocol::ScoreboardEntry {
+        key: "home.score".into(),
+        value: "4".into(),
+    }];
+    assert_eq!(
+        studio_intent_payload(
+            StudioIntent::ScoreboardAction {
+                input: model_input(9),
+                expected_revision: 2,
+                entries: entries.clone(),
+            },
+            None,
+        )
+        .unwrap(),
+        CommandPayload::Scoreboard {
+            input: input(9),
+            operation: fm_protocol::ScoreboardOperation::Action {
+                expected_revision: 2,
+                entries,
+            },
+        }
+    );
+    assert!(
+        studio_intent_payload(
+            StudioIntent::RequestScoreboardState {
+                input: model_input(9)
+            },
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn safe_area_guides_intent_maps_to_the_wire_command() {
     let guides = fm_protocol::WireSafeAreaGuides::from_tokens(
         "action,4:3,9:16,rect:500:250:9000:7500,outputs",

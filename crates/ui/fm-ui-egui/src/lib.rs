@@ -256,6 +256,24 @@ pub enum StudioIntent {
     },
     /// Discards a staged title data-binding preview (GX-005).
     DiscardTitlePreview { input: InputId },
+    /// Reads one title's scoreboard state (GX-003, Protocol 2.176); the
+    /// reply updates [`StudioUiState::scoreboard_states`].
+    RequestScoreboardState { input: InputId },
+    /// Initializes a title's scoreboard from a sport preset (GX-003).
+    InitScoreboard {
+        input: InputId,
+        preset: fm_protocol::ScoreboardPreset,
+        home_name: String,
+        home_abbreviation: String,
+        away_name: String,
+        away_abbreviation: String,
+    },
+    /// Applies external scoreboard actions at the current revision (GX-003).
+    ScoreboardAction {
+        input: InputId,
+        expected_revision: u64,
+        entries: Vec<fm_protocol::ScoreboardEntry>,
+    },
     /// Delays one input's video in frames (IN-022, Protocol 2.160); a
     /// padlocked, undoable project edit.
     SetInputVideoDelay { input: InputId, frames: u32 },
@@ -941,6 +959,11 @@ pub struct StudioUiState {
         std::collections::BTreeMap<InputId, fm_protocol::TitlePreviewStateResponse>,
     /// The latest title preview state read refusal, with its input.
     pub title_preview_state_error: Option<(InputId, String)>,
+    /// The latest scoreboard state per title (GX-003, Protocol 2.176).
+    pub scoreboard_states:
+        std::collections::BTreeMap<InputId, fm_protocol::ScoreboardStateResponse>,
+    /// The latest scoreboard state read refusal, with its input.
+    pub scoreboard_state_error: Option<(InputId, String)>,
     /// The latest title animation phases (`title_phases`, Protocol 2.90):
     /// what the TITLES timeline strip's playhead follows. `None` until the
     /// daemon sends one.
@@ -1073,6 +1096,8 @@ impl StudioUiState {
             alias_effects_error: None,
             title_preview_states: std::collections::BTreeMap::new(),
             title_preview_state_error: None,
+            scoreboard_states: std::collections::BTreeMap::new(),
+            scoreboard_state_error: None,
             title_phases: None,
             replay: None,
             reels: Vec::new(),
