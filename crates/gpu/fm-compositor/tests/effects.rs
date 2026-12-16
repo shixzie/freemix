@@ -523,6 +523,8 @@ fn from_descriptor_accepts_every_documented_schema() {
             },
             vec![1, 0],
         ),
+        (ReferenceEffect::Deinterlace { mode: 3 }, vec![3]),
+        (ReferenceEffect::Blur { radius: 16 }, vec![16]),
     ];
     for (effect, parameters) in cases {
         let descriptor = Effect::new(effect.name(), parameters);
@@ -538,6 +540,8 @@ fn from_descriptor_rejects_empty_parameter_vectors_for_every_known_name() {
         ("saturation", 1),
         ("sharpen", 1),
         ("flip", 2),
+        ("deinterlace", 1),
+        ("blur", 1),
     ];
     for (name, expected) in cases {
         let descriptor = Effect::new(name, Vec::new());
@@ -550,6 +554,63 @@ fn from_descriptor_rejects_empty_parameter_vectors_for_every_known_name() {
             })
         );
     }
+}
+
+#[test]
+fn blur_is_a_separable_edge_clamped_box_average_rounded_half_up() {
+    let horizontal = frame(
+        5,
+        1,
+        &[
+            Rgba8::new(0, 0, 0, 255),
+            Rgba8::new(0, 0, 0, 255),
+            Rgba8::new(100, 100, 100, 255),
+            Rgba8::new(0, 0, 0, 255),
+            Rgba8::new(0, 0, 0, 255),
+        ],
+    );
+    let output = apply(&horizontal, ReferenceEffect::Blur { radius: 1 });
+    let grey = |value| Rgba8::new(value, value, value, 255);
+    assert_eq!(
+        pixels(&output),
+        [grey(0), grey(33), grey(33), grey(33), grey(0)]
+    );
+
+    let vertical = frame(
+        1,
+        5,
+        &[
+            Rgba8::new(0, 0, 0, 255),
+            Rgba8::new(0, 0, 0, 255),
+            Rgba8::new(100, 100, 100, 255),
+            Rgba8::new(0, 0, 0, 255),
+            Rgba8::new(0, 0, 0, 255),
+        ],
+    );
+    let output = apply(&vertical, ReferenceEffect::Blur { radius: 1 });
+    assert_eq!(
+        pixels(&output),
+        [grey(0), grey(33), grey(33), grey(33), grey(0)]
+    );
+
+    // Radius zero is the exact identity.
+    let identity = apply(&horizontal, ReferenceEffect::Blur { radius: 0 });
+    assert_eq!(pixels(&identity), pixels(&horizontal));
+
+    assert_eq!(
+        ReferenceEffect::from_descriptor(&Effect::new("blur", vec![16])),
+        Ok(ReferenceEffect::Blur { radius: 16 })
+    );
+    assert_eq!(
+        ReferenceEffect::from_descriptor(&Effect::new("blur", vec![17])),
+        Err(ReferenceEffectError::ParameterOutOfRange {
+            name: "blur".to_owned(),
+            parameter: 0,
+            value: 17,
+            minimum: 0,
+            maximum: 16,
+        })
+    );
 }
 
 #[test]

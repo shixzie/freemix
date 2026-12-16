@@ -1066,7 +1066,8 @@ fn garbage_matte_edits_refuse_a_flat_matte() {
 fn effect_edits_send_set_effects_and_respect_the_limits() {
     assert_eq!(MAX_SCENE_LAYER_EFFECTS, 8);
     assert_eq!(default_effect("levels").unwrap().parameters, vec![0, 255]);
-    assert!(default_effect("blur").is_none());
+    assert!(default_effect("glow").is_none());
+    assert_eq!(default_effect("blur").unwrap().parameters, vec![0]);
     for (name, ranges) in SCENE_LAYER_EFFECT_KINDS {
         let neutral = default_effect(name).unwrap();
         assert!(neutral.is_valid(), "{name}");
@@ -1075,7 +1076,7 @@ fn effect_edits_send_set_effects_and_respect_the_limits() {
 
     let mut document = SceneLayoutDocument::new(scene(), &layout());
     document.select(layer_id(2), false);
-    assert!(!document.add_effect("blur"));
+    assert!(!document.add_effect("glow"));
     assert!(document.add_effect("levels"));
     assert_eq!(document.undo_label(), Some(EditLabel::Effects));
     let sent = document.take_live_edits();

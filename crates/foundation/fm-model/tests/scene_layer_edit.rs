@@ -333,7 +333,7 @@ fn a_refused_change_leaves_the_scene_untouched() {
         ),
         (
             2,
-            SceneLayerChange::Effects(vec![LayerEffect::new("blur", vec![3])]),
+            SceneLayerChange::Effects(vec![LayerEffect::new("glow", vec![3])]),
             SceneLayerEditError::InvalidEffect {
                 effect_index: 0,
                 reason: LayerEffectError::UnknownEffect,

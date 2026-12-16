@@ -511,6 +511,9 @@ fn every_reference_effect_matches_the_cpu_reference() {
         ("deinterlace", vec![1]),
         ("deinterlace", vec![2]),
         ("deinterlace", vec![3]),
+        ("blur", vec![0]),
+        ("blur", vec![1]),
+        ("blur", vec![4]),
     ] {
         let case = format!("{name} {parameters:?}");
         let layer = full_layer().with_effect(Effect::new(name, parameters));
@@ -522,6 +525,7 @@ fn every_reference_effect_matches_the_cpu_reference() {
         .with_effect(Effect::passthrough())
         .with_effect(Effect::new("sharpen", vec![600]))
         .with_effect(Effect::new("saturation", vec![35]))
+        .with_effect(Effect::new("blur", vec![1]))
         .with_effect(Effect::new("brightness_contrast", vec![10, 20]));
     worst.add(harness.check("effect chain", WIDTH, HEIGHT, chain, EFFECTS));
     worst.report("effects");

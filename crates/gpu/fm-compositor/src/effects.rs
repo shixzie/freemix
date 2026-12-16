@@ -25,6 +25,8 @@ const SHARPEN_NAME: &str = "sharpen";
 const FLIP_NAME: &str = "flip";
 /// Descriptor name of [`ReferenceEffect::Deinterlace`].
 const DEINTERLACE_NAME: &str = "deinterlace";
+/// Descriptor name of [`ReferenceEffect::Blur`].
+const BLUR_NAME: &str = "blur";
 
 /// Longest descriptor name echoed in a [`ReferenceEffectError`] message.
 ///
@@ -93,6 +95,15 @@ pub enum ReferenceEffect {
     /// intra-field average, otherwise it takes the inter-field mean used by
     /// mode `0`.
     Deinterlace { mode: u8 },
+    /// Separable box blur. Descriptor name `"blur"`, parameter `[radius]`,
+    /// `0..=16` pixels.
+    ///
+    /// Every pixel averages its `2 * radius + 1` edge-clamped neighbours on
+    /// each channel (alpha included) in two passes: horizontal, then vertical.
+    /// Each pass rounds half up with `(sum + count / 2) / count` in exact
+    /// integer arithmetic, where `count = 2 * radius + 1`. `radius == 0` is
+    /// the exact identity.
+    Blur { radius: u16 },
 }
 
 impl ReferenceEffect {
@@ -110,6 +121,7 @@ impl ReferenceEffect {
             Self::Sharpen { .. } => SHARPEN_NAME,
             Self::Flip { .. } => FLIP_NAME,
             Self::Deinterlace { .. } => DEINTERLACE_NAME,
+            Self::Blur { .. } => BLUR_NAME,
         }
     }
 
@@ -141,6 +153,7 @@ impl ReferenceEffect {
                     mode: u8_parameter(name, 0, parameters[0], 0, 3)?,
                 })
             }
+            BLUR_NAME => parse_blur(name, parameters),
             _ => Err(ReferenceEffectError::UnknownEffect {
                 name: name.to_owned(),
             }),
@@ -264,6 +277,10 @@ pub fn apply_reference_effect(
                 .pixel(source_x, source_y)
                 .ok_or(FrameError::LayoutOverflow)
         }),
+        ReferenceEffect::Blur { radius } => {
+            let horizontal = box_blur_axis(frame, radius, false)?;
+            box_blur_axis(&horizontal, radius, true)
+        }
         ReferenceEffect::Deinterlace { mode } => map_pixels(frame, |x, y, pixel| {
             let last = frame.height() - 1;
             let at = |row: u32| frame.pixel(x, row).ok_or(FrameError::LayoutOverflow);
@@ -353,6 +370,12 @@ fn parse_sharpen(name: &str, parameters: &[i32]) -> Result<ReferenceEffect, Refe
     expect_parameter_count(name, parameters, 1)?;
     let amount = u16_parameter(name, 0, parameters[0], 0, 1000)?;
     Ok(ReferenceEffect::Sharpen { amount })
+}
+
+fn parse_blur(name: &str, parameters: &[i32]) -> Result<ReferenceEffect, ReferenceEffectError> {
+    expect_parameter_count(name, parameters, 1)?;
+    let radius = u16_parameter(name, 0, parameters[0], 0, 16)?;
+    Ok(ReferenceEffect::Blur { radius })
 }
 
 fn parse_flip(name: &str, parameters: &[i32]) -> Result<ReferenceEffect, ReferenceEffectError> {
@@ -502,6 +525,50 @@ const fn round_1000(value: i32) -> i32 {
     } else {
         quotient
     }
+}
+
+/// One horizontal or vertical edge-clamped box-blur pass over every RGBA
+/// channel, exact integer rounding as documented on [`ReferenceEffect::Blur`].
+fn box_blur_axis(
+    frame: &ImageFrame,
+    radius: u16,
+    vertical: bool,
+) -> Result<ImageFrame, FrameError> {
+    if radius == 0 {
+        return map_pixels(frame, |_, _, pixel| Ok(pixel));
+    }
+    let radius_signed = i64::from(radius);
+    let divisor = 2 * u32::from(radius) + 1;
+    let half = divisor / 2;
+    let maximum = i64::from(if vertical {
+        frame.height()
+    } else {
+        frame.width()
+    }) - 1;
+    map_pixels(frame, |x, y, _| {
+        let center = i64::from(if vertical { y } else { x });
+        let mut sums = [0_u32; 4];
+        for offset in -radius_signed..=radius_signed {
+            let coordinate = (center + offset).clamp(0, maximum);
+            let coordinate = u32::try_from(coordinate).map_err(|_| FrameError::LayoutOverflow)?;
+            let pixel = if vertical {
+                frame.pixel(x, coordinate)
+            } else {
+                frame.pixel(coordinate, y)
+            }
+            .ok_or(FrameError::LayoutOverflow)?;
+            for (sum, channel) in sums.iter_mut().zip([pixel.r, pixel.g, pixel.b, pixel.a]) {
+                *sum += u32::from(channel);
+            }
+        }
+        let average = |sum: u32| u8::try_from((sum + half) / divisor).unwrap_or(u8::MAX);
+        Ok(Rgba8::new(
+            average(sums[0]),
+            average(sums[1]),
+            average(sums[2]),
+            average(sums[3]),
+        ))
+    })
 }
 
 /// Builds a tightly packed output frame by transforming every source pixel.

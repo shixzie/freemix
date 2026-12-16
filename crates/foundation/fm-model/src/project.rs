@@ -1083,7 +1083,7 @@ impl std::fmt::Display for RenameSceneError {
 
 impl std::error::Error for RenameSceneError {}
 
-pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(113);
+pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(114);
 
 /// Maximum stored scoreboard documents on one project (GX-003).
 pub const MAX_SCOREBOARDS: usize = 256;
@@ -5969,6 +5969,7 @@ pub struct Layer {
 /// | `sharpen` | `[amount]` | `0..=1000` (per mille) |
 /// | `flip` | `[horizontal, vertical]` | each `0` or `1` |
 /// | `deinterlace` | `[mode]` | `0..=3`: blend, top, bottom, or motion-adaptive |
+/// | `blur` | `[radius]` | `0..=16` pixels: separable edge-clamped box blur |
 ///
 /// A layer carries at most [`LayerEffect::MAX_EFFECTS_PER_LAYER`] effects,
 /// applied in list order after its key and mask and before its grade.
@@ -5982,13 +5983,14 @@ impl LayerEffect {
     /// Maximum effects one layer may carry.
     pub const MAX_EFFECTS_PER_LAYER: usize = 8;
     /// Every effect name a layer may carry, in their stable wire order.
-    pub const KINDS: [&'static str; 6] = [
+    pub const KINDS: [&'static str; 7] = [
         "levels",
         "brightness_contrast",
         "saturation",
         "sharpen",
         "flip",
         "deinterlace",
+        "blur",
     ];
 
     /// Creates one effect descriptor without checking it.
@@ -6013,7 +6015,7 @@ impl LayerEffect {
         let parameters = match name {
             "levels" => vec![0, 255],
             "brightness_contrast" | "flip" => vec![0, 0],
-            "saturation" | "sharpen" | "deinterlace" => vec![0],
+            "saturation" | "sharpen" | "deinterlace" | "blur" => vec![0],
             _ => return None,
         };
         Some(Self::new(name, parameters))
@@ -6030,6 +6032,7 @@ impl LayerEffect {
             "sharpen" => &[(0, 1000)],
             "flip" => &[(0, 1), (0, 1)],
             "deinterlace" => &[(0, 3)],
+            "blur" => &[(0, 16)],
             _ => return None,
         })
     }

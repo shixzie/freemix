@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.173 / schema 113 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.174 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1381,9 +1381,9 @@ crop, a transform (position, size, quarter turns, tilt, anchor), a mask, an
 optional key, and an ordered effect list. A key is a chroma key (key colour,
 similarity, smoothness, spill) or a luma key (`low < high` band, softness,
 invert); a layer holds at most eight effects, each one of the reference
-`levels`, `brightness_contrast`, `saturation`, `sharpen`, or `flip` with
-exactly its bounded parameters (schema 41: each layer's `key` and strict
-`effects`). The simulated CPU compositor and the native GPU compositor (a
+`levels`, `brightness_contrast`, `saturation`, `sharpen`, `flip`,
+`deinterlace`, or `blur` with exactly its bounded parameters (schema 41:
+each layer's `key` and strict `effects`). The simulated CPU compositor and the native GPU compositor (a
 per-layer prep pass: crop, key times mask, effects on straight colour, before
 the grade passes) apply them identically per layer before the input and layer
 grades and the transform, within the 64-enabled-layer limit; the native path
@@ -1401,7 +1401,7 @@ transform, chroma or luma key, and effect, renders them through the compositor,
 and checks every pixel outside the boundary columns against an analytic
 reference. Remaining gaps: key-fill (external matte) and key refinement remain
 CPU-only and are not authorable on scene layers; effects are limited to the
-five reference kinds (no blur, LUT-per-effect, or third-party effects); the
+seven reference kinds (no LUT-per-effect or third-party effects); the
 chroma key colour is chosen with a colour button, presets, and RGB fields (no
 eyedropper, since the designer shows only the server's already-keyed preview);
 and no live-camera or Profile A performance evidence with ten keyed layers has been
@@ -1611,13 +1611,14 @@ the persisted stack into compositor descriptors in order. Live protocol
 mutation (`scene_layer_effects_set`, Protocol 2.43), Studio's EFFECTS
 inspector, native GPU effect execution, and the native grade pass (`SW-019`)
 have since landed, and a deinterlace layer effect (blend fields, keep the
-top or bottom field, or motion-adaptive; Protocol 2.117) runs on both paths.
-The motion-adaptive mode predicts each pixel from its same-field vertical
-neighbours and falls back to the inter-field blend when any channel differs
-from that prediction by less than 32, so still areas stay smooth and moving
-detail keeps one field's vertical resolution without combing; the CPU
-reference and the native shader implement the same integer arithmetic.
-Remaining gap: no Web effect surface. The
+top or bottom field, or motion-adaptive; Protocol 2.117) and a separable
+edge-clamped box blur (radius 0–16 pixels, exact half-up integer averages;
+Protocol 2.174, schema 114) run on both paths. The motion-adaptive mode
+predicts each pixel from its same-field vertical neighbours and falls back to
+the inter-field blend when any channel differs from that prediction by less
+than 32, so still areas stay smooth and moving detail keeps one field's
+vertical resolution without combing; the CPU reference and the native shader
+implement the same integer arithmetic. Remaining gap: no Web effect surface. The
 scope session is still unsurfaced: no scope renderer, monitoring-point frame
 tap, overlay, telemetry, or scope persistence exists. Item 8 therefore remains
 incomplete, and `SW-007`/`SW-010` remain planned.

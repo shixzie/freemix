@@ -1941,7 +1941,7 @@ mod tests {
         assert_eq!(validate_supported_work(&fill), Ok(()));
 
         for (name, parameters) in [
-            ("blur", vec![1]),
+            ("gpu-only", vec![1]),
             ("levels", vec![10, 10]),
             ("passthrough", vec![1]),
         ] {

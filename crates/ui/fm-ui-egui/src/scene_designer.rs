@@ -3308,6 +3308,7 @@ fn effect_text(name: &str) -> (Msg, Msg) {
             Msg::DesignEffectDeinterlace,
             Msg::DesignEffectDeinterlaceHover,
         ),
+        "blur" => (Msg::DesignEffectBlur, Msg::DesignEffectBlurHover),
         _ => (Msg::DesignEffectFlip, Msg::DesignEffectFlipHover),
     }
 }
@@ -3343,6 +3344,12 @@ fn parameter_text(name: &str, parameter: usize) -> (Msg, Msg, f64, &'static str)
             Msg::DesignEffectSharpenAmountHover,
             0.1,
             " %",
+        ),
+        ("blur", _) => (
+            Msg::DesignEffectBlurRadius,
+            Msg::DesignEffectBlurRadiusHover,
+            1.0,
+            " px",
         ),
         (_, 0) => (
             Msg::DesignEffectHorizontal,

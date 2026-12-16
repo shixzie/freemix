@@ -427,7 +427,7 @@ fn key_and_effect_scrubs_fold_into_one_step_each() {
             "invalid_key",
         ),
         (
-            SceneLayerChange::Effects(vec![LayerEffect::new("blur", vec![3])]),
+            SceneLayerChange::Effects(vec![LayerEffect::new("glow", vec![3])]),
             "effects",
             "invalid_effect",
         ),

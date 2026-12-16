@@ -44,7 +44,7 @@ fn message(samples: Vec<RecorderStatusSample>) -> WireMessage {
 
 #[test]
 fn recorder_status_is_exact() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 173));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 174));
     for (samples, recorders) in [
         (
             vec![

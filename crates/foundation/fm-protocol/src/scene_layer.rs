@@ -43,7 +43,7 @@ pub const MAX_SCENE_LAYER_EFFECTS: usize = 8;
 /// Every effect kind a layer carries (Protocol 2.43), in wire order (the
 /// layout encoding's kind byte is the index), with the inclusive range of
 /// each of its parameters. A `levels` effect also needs `black < white`.
-pub const SCENE_LAYER_EFFECT_KINDS: [(&str, &[(i32, i32)]); 6] = [
+pub const SCENE_LAYER_EFFECT_KINDS: [(&str, &[(i32, i32)]); 7] = [
     ("levels", &[(0, 255), (0, 255)]),
     ("brightness_contrast", &[(-100, 100), (-100, 100)]),
     ("saturation", &[(-100, 100)]),
@@ -51,6 +51,8 @@ pub const SCENE_LAYER_EFFECT_KINDS: [(&str, &[(i32, i32)]); 6] = [
     ("flip", &[(0, 1), (0, 1)]),
     // Protocol 2.117: 0 blends each line pair, 1 the top field, 2 bottom.
     ("deinterlace", &[(0, 2)]),
+    // Protocol 2.174: separable box blur radius 0..=16 pixels.
+    ("blur", &[(0, 16)]),
 ];
 
 /// The largest source frame an alias crop may address, in pixels on either

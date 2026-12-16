@@ -2195,7 +2195,7 @@ fn layer_effects_are_bounded_reference_effects() {
             LayerEffectError::UnknownEffect,
         ),
         (
-            LayerEffect::new("blur", vec![3]),
+            LayerEffect::new("glow", vec![3]),
             LayerEffectError::UnknownEffect,
         ),
         (
@@ -2243,7 +2243,7 @@ fn layer_effects_are_bounded_reference_effects() {
         let ranges = LayerEffect::parameter_ranges(name).unwrap();
         assert_eq!(ranges.len(), neutral.parameters.len());
     }
-    assert_eq!(LayerEffect::default_of("blur"), None);
+    assert_eq!(LayerEffect::default_of("glow"), None);
     let boundary = vec![
         LayerEffect::new("levels", vec![254, 255]),
         LayerEffect::new("brightness_contrast", vec![-100, 100]),
@@ -2256,6 +2256,20 @@ fn layer_effects_are_bounded_reference_effects() {
     ];
     assert_eq!(boundary.len(), LayerEffect::MAX_EFFECTS_PER_LAYER);
     assert_eq!(project_with_effects(boundary).validate(), Ok(()));
+}
+
+#[test]
+fn layer_blur_effect_radius_is_bounded() {
+    assert_eq!(LayerEffect::new("blur", vec![0]).validate(), Ok(()));
+    assert_eq!(LayerEffect::new("blur", vec![16]).validate(), Ok(()));
+    assert_eq!(
+        LayerEffect::new("blur", vec![17]).validate(),
+        Err(LayerEffectError::ParameterOutOfRange { parameter: 0 })
+    );
+    assert_eq!(
+        LayerEffect::new("blur", Vec::new()).validate(),
+        Err(LayerEffectError::WrongParameterCount { expected: 1 })
+    );
 }
 
 #[test]

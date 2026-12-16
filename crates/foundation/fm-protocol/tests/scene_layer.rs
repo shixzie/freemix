@@ -18,7 +18,7 @@ use fm_protocol::{
     encode_line,
 };
 
-const PREFIX: &str = "command\tprotocol=2.173\tid=a\tidempotency_key=k";
+const PREFIX: &str = "command\tprotocol=2.174\tid=a\tidempotency_key=k";
 
 fn scene(value: u128) -> WireSceneId {
     WireSceneId::new(NonZeroU128::new(value).unwrap())
@@ -211,8 +211,21 @@ fn operations() -> Vec<SceneLayerOperation> {
 }
 
 #[test]
+fn blur_is_the_seventh_effect_kind_and_round_trips() {
+    let blur = WireLayerEffect {
+        name: "blur".into(),
+        parameters: vec![4],
+    };
+    assert_eq!(blur.kind_index(), Some(6));
+    assert!(blur.is_valid());
+    let line = round_trip(&command(edit(SceneLayerOperation::SetEffects(vec![blur]))));
+    assert!(line.contains("payload=scene_layer_effects_set"), "{line}");
+    assert!(decode_line(&line).is_ok());
+}
+
+#[test]
 fn protocol_is_2_43() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 173));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 174));
 }
 
 #[test]
@@ -435,7 +448,7 @@ fn scene_layer_commands_are_strict() {
     spec.id = layer(9);
     assert!(encode_line(&command(edit(SceneLayerOperation::Add { index, spec }))).is_err());
     let bad_effect = WireLayerEffect {
-        name: "blur".into(),
+        name: "glow".into(),
         parameters: vec![3],
     };
     assert!(!bad_effect.is_valid());

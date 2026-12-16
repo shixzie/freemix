@@ -6608,6 +6608,18 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
             "Convierte los dos campos de una imagen entrelazada en cuadros completos, para que el movimiento no se vea en peine",
         ),
     ),
+    (Msg::DesignEffectBlur, t("Desenfoque")),
+    (
+        Msg::DesignEffectBlurHover,
+        t(
+            "Desenfoque: suaviza la imagen con un desenfoque de caja, promediando los vecinos de cada píxel",
+        ),
+    ),
+    (Msg::DesignEffectBlurRadius, t("Radio")),
+    (
+        Msg::DesignEffectBlurRadiusHover,
+        t("Radio del desenfoque en píxeles, de 0 (ninguno) a 16"),
+    ),
     (Msg::DesignDeinterlaceMode, t("Campos")),
     (
         Msg::DesignDeinterlaceModeHover,

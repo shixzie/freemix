@@ -66,6 +66,8 @@ const OPERATION_MATTE: u32 = 6;
 const OPERATION_CHOKE: u32 = 7;
 const OPERATION_SOFTEN: u32 = 8;
 const OPERATION_DEINTERLACE: u32 = 9;
+const OPERATION_BLUR_HORIZONTAL: u32 = 10;
+const OPERATION_BLUR_VERTICAL: u32 = 11;
 
 /// The pass reads the canonical working texture (otherwise straight codes).
 const FLAG_DECODE_INPUT: u32 = 1;
@@ -167,7 +169,7 @@ fn multiply_u8(left: i32, right: i32) -> i32 {
 const LAYER_FRAGMENT_SHADER: &str = r"
 // Operations: 0 key stage, 1 levels, 2 brightness_contrast, 3 saturation,
 // 4 sharpen, 5 flip, 6 matte, 7 choke/spread, 8 edge softness,
-// 9 deinterlace. Flags:
+// 9 deinterlace, 10 blur horizontal, 11 blur vertical. Flags:
 // 1 decode working input, 2 encode working output, 4 key alpha from matte.
 struct LayerOperation {
     operation: u32,
@@ -565,6 +567,32 @@ fn deinterlace(pixel: vec2<u32>) -> vec4<i32> {
     return (load_codes(pixel) + other + vec4<i32>(1)) / 2;
 }
 
+// Separable box blur (fm_compositor::ReferenceEffect::Blur): one axis of an
+// edge-clamped window average over straight RGBA codes, rounding half up.
+fn blur_axis(pixel: vec2<u32>, radius: u32, vertical: bool) -> vec4<i32> {
+    let extent = i32(radius);
+    let span = extent * 2 + 1;
+    let half = span / 2;
+    var sum = vec4<i32>(0);
+    var offset = -extent;
+    loop {
+        if offset > extent {
+            break;
+        }
+        var sample = pixel;
+        if vertical {
+            let coordinate = clamp(i32(pixel.y) + offset, 0, i32(op.height) - 1);
+            sample.y = u32(coordinate);
+        } else {
+            let coordinate = clamp(i32(pixel.x) + offset, 0, i32(op.width) - 1);
+            sample.x = u32(coordinate);
+        }
+        sum += load_codes(sample);
+        offset += 1;
+    }
+    return (sum + vec4<i32>(half)) / vec4<i32>(span);
+}
+
 @fragment
 fn layer_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let pixel = vec2<u32>(position.xy);
@@ -596,6 +624,12 @@ fn layer_fragment(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
         }
         case 9u: {
             codes = deinterlace(pixel);
+        }
+        case 10u: {
+            codes = blur_axis(pixel, op.parameter_0, false);
+        }
+        case 11u: {
+            codes = blur_axis(pixel, op.parameter_0, true);
         }
         default: {
             codes = flip(pixel);
@@ -716,7 +750,23 @@ impl LayerPreparation {
         if keyed || layer.mask().is_some() {
             operations.push(Operation::Key(key));
         }
-        operations.extend(effects.into_iter().map(Operation::Effect));
+        for effect in effects {
+            match effect {
+                ReferenceEffect::Blur { radius } => {
+                    operations.push(Operation::Blur {
+                        radius,
+                        vertical: false,
+                    });
+                    if radius > 0 {
+                        operations.push(Operation::Blur {
+                            radius,
+                            vertical: true,
+                        });
+                    }
+                }
+                effect => operations.push(Operation::Effect(effect)),
+            }
+        }
         let last = operations.len() - 1;
         for (index, operation) in operations.into_iter().enumerate() {
             let first = index == 0;
@@ -838,6 +888,11 @@ enum Operation {
     /// The key stage: key alpha, spill, despill, mask.
     Key(KeyStage),
     Effect(ReferenceEffect),
+    /// One axis of a separable box blur.
+    Blur {
+        radius: u16,
+        vertical: bool,
+    },
 }
 
 fn encode_key_words(words: &mut [u32; LAYER_UNIFORM_SIZE / 4], stage: KeyStage) {
@@ -939,6 +994,14 @@ fn encode_layer_uniform(
             words[0] = OPERATION_KEY;
             encode_key_words(&mut words, stage);
         }
+        Operation::Blur { radius, vertical } => {
+            words[0] = if vertical {
+                OPERATION_BLUR_VERTICAL
+            } else {
+                OPERATION_BLUR_HORIZONTAL
+            };
+            words[6] = u32::from(radius);
+        }
         Operation::Effect(effect) => match effect {
             ReferenceEffect::Levels { black, white } => {
                 words[0] = OPERATION_LEVELS;
@@ -972,6 +1035,10 @@ fn encode_layer_uniform(
             ReferenceEffect::Deinterlace { mode } => {
                 words[0] = OPERATION_DEINTERLACE;
                 words[6] = u32::from(mode);
+            }
+            ReferenceEffect::Blur { radius } => {
+                words[0] = OPERATION_BLUR_HORIZONTAL;
+                words[6] = u32::from(radius);
             }
         },
     }
