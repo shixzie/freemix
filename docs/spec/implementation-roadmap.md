@@ -4567,10 +4567,14 @@ optional crawl is restored from its persisted canonical document, `crawl`
 per-position fill and logo styles and syncs the canonical snapshot back into
 `project.json`, and read-only `crawl_state_request/response` returns the
 canonical document and the crawl's integer distance at the engine frame. The
-CLI adds `remote-crawl` and `remote-crawl-apply-table`. Remaining gaps: the
-scoreboard clock settles expiry on commands and reports frame-derived
-readings in status, but no engine tick refreshes countdown fields or emits
-expiry events yet; crawls have no rasterized engine output or config-editing
+CLI adds `remote-crawl` and `remote-crawl-apply-table`. Engine ticks now
+advance every title scoreboard to the frame, settle clock expiry, refresh
+changed countdown and expiry-bound values into its bound title fields in one
+field revision, and report game and shot clock expiry events on
+`FrameResult::scoreboard_expiries` exactly once per running clock. Remaining
+gaps: daemons do not yet forward those expiry events as protocol events;
+tick-derived field changes reach `project.json` on the next
+command/checkpoint; crawls have no rasterized engine output or config-editing
 protocol command beyond item texts. Studio's title editor now has a
 scoreboard section that reads the selected title's daemon state and offers
 preset start, home/away score and period increments, clock start/stop, shot

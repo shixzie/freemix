@@ -559,6 +559,15 @@ impl<S: Clone, R: Clone> CommandState<S, R> {
     }
 }
 
+impl<S, R> CommandState<S, R> {
+    /// Mutable access to the state for deterministic frame-derived updates
+    /// that do not advance the command revision or event sequence (for
+    /// example scoreboard clocks refreshed each engine tick).
+    pub fn runtime_state_mut(&mut self) -> &mut S {
+        &mut self.state
+    }
+}
+
 impl<S: Clone, R: Clone> CommandState<S, Vec<R>> {
     /// Prepares a transaction by applying each command to the same isolated draft.
     ///

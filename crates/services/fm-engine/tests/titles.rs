@@ -6,9 +6,9 @@ use fm_clock::ClockDomainId;
 use fm_command::{CommandEnvelope, IdempotencyKey, Rejection, RejectionCode};
 use fm_engine::{
     EditLockScope, Engine, EngineCommand, EngineCommandKind, EngineCommandOutcome,
-    EngineCrawlOperation, EngineEvent, EngineScoreboardOperation, EngineScoreboardPreset,
-    EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy, ShowError, ShowState,
-    TitleAirRequirement, TitleRejectionKind,
+    EngineCrawlOperation, EngineEvent, EngineScoreboardClock, EngineScoreboardExpiry,
+    EngineScoreboardOperation, EngineScoreboardPreset, EngineTitle, EngineTitlePreviewOperation,
+    EngineTitlePreviewPolicy, ShowError, ShowState, TitleAirRequirement, TitleRejectionKind,
 };
 use fm_switcher::{OverlayChannelId, OverlayTransitionKind};
 use fm_titles::{
@@ -1404,6 +1404,127 @@ fn a_title_crawl_restores_and_replaces_item_texts_preserving_style() {
         },
     );
     assert_eq!(rejection(&missing).code, RejectionCode::NotFound);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one tick-driven countdown and expiry lifecycle
+fn scoreboard_ticks_refresh_countdown_fields_and_report_expiry() {
+    let definition = |id: u128, name: &str, default: FieldValue| FieldDefinition {
+        id: field(id),
+        name: name.into(),
+        default,
+        exposed: true,
+    };
+    let template = TitleTemplate {
+        id: TemplateId::new(NonZeroU128::new(12).unwrap()),
+        name: "Scoreboard ticks".into(),
+        width: 64,
+        height: 16,
+        background: Color::TRANSPARENT,
+        fields: vec![
+            definition(1, "home_score", FieldValue::Number(0)),
+            definition(2, "clock", FieldValue::Text(String::new())),
+            definition(3, "shot_clock", FieldValue::Text(String::new())),
+            definition(4, "period", FieldValue::Number(1)),
+        ],
+        elements: Vec::new(),
+        animation: fm_titles::TitleAnimation::default(),
+    };
+    let mut show = show();
+    show.set_title(
+        input(TITLE),
+        EngineTitle::new(
+            "Scoreboard ticks",
+            TitleFieldSet::from_template(&template).unwrap(),
+        ),
+    )
+    .unwrap();
+    let mut engine = engine_with(show);
+    assert_accepted(&run(
+        &mut engine,
+        "tick-init",
+        EngineCommand::Scoreboard {
+            input: input(TITLE),
+            operation: EngineScoreboardOperation::Init {
+                preset: EngineScoreboardPreset::Basketball,
+                home_name: "Harbor".into(),
+                home_abbreviation: "HAR".into(),
+                away_name: "Valley".into(),
+                away_abbreviation: "VAL".into(),
+            },
+        },
+    ));
+    assert_accepted(&run(
+        &mut engine,
+        "tick-start",
+        EngineCommand::Scoreboard {
+            input: input(TITLE),
+            operation: EngineScoreboardOperation::Action {
+                expected_revision: 0,
+                entries: [
+                    ("clock.ms", "2000"),
+                    ("clock.running", "true"),
+                    ("shot_clock.ms", "1000"),
+                    ("shot_clock.running", "true"),
+                ]
+                .into_iter()
+                .map(|(key, value)| (key.to_owned(), value.to_owned()))
+                .collect(),
+            },
+        },
+    ));
+    let published = fields(&engine, TITLE);
+    assert_eq!(
+        published.value(field(2)),
+        Some(&FieldValue::Text("00:02".into()))
+    );
+    assert_eq!(
+        published.value(field(3)),
+        Some(&FieldValue::Text("00:01".into()))
+    );
+    let initial_revision = published.revision();
+
+    let mut expiries: Vec<EngineScoreboardExpiry> = Vec::new();
+    for _ in 0..60 {
+        let frame = engine.tick().unwrap();
+        expiries.extend(frame.scoreboard_expiries);
+    }
+    assert_eq!(
+        expiries,
+        vec![
+            EngineScoreboardExpiry {
+                input: input(TITLE),
+                clock: EngineScoreboardClock::Shot,
+                frame: 26,
+            },
+            EngineScoreboardExpiry {
+                input: input(TITLE),
+                clock: EngineScoreboardClock::Game,
+                frame: 51,
+            },
+        ]
+    );
+    let published = fields(&engine, TITLE);
+    assert_eq!(
+        published.value(field(2)),
+        Some(&FieldValue::Text("00:00".into()))
+    );
+    assert_eq!(
+        published.value(field(3)),
+        Some(&FieldValue::Text("00:00".into()))
+    );
+    assert!(published.revision() > initial_revision);
+    let board = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .scoreboard
+        .as_ref()
+        .unwrap();
+    assert!(!board.clock().is_running());
+    assert!(!board.shot_clock().unwrap().is_running());
+    assert_eq!(board.clock().expired_at(), Some(51));
+    assert_eq!(board.shot_clock().unwrap().expired_at(), Some(26));
 }
 
 #[test]

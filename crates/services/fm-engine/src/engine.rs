@@ -244,6 +244,21 @@ pub enum EngineCrawlOperation {
     SetTexts { texts: Vec<String> },
 }
 
+/// Which scoreboard clock expired on a frame (GX-003).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EngineScoreboardClock {
+    Game,
+    Shot,
+}
+
+/// One scoreboard clock expiry realized on an engine frame (GX-003).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EngineScoreboardExpiry {
+    pub input: InputId,
+    pub clock: EngineScoreboardClock,
+    pub frame: u64,
+}
+
 /// One operator scoreboard operation (GX-003).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EngineScoreboardOperation {
@@ -1351,6 +1366,8 @@ pub struct FrameResult {
     pub logical_outputs: fm_switcher::OutputRoutingFrame,
     /// The project's secondary-mix routing for this frame (IN-023).
     pub secondary_mixes: fm_switcher::MixBankFrame,
+    /// Scoreboard clocks that expired on this frame (GX-003).
+    pub scoreboard_expiries: Vec<EngineScoreboardExpiry>,
     pub revision: Revision,
     pub runtime_generation: RuntimeGeneration,
 }
@@ -3851,6 +3868,7 @@ impl Engine {
         self.last_mix_frame = secondary_mixes;
         let logical_outputs =
             crate::logical_output::frame(self.commands.state(), &self.last_mix_frame);
+        let scoreboard_expiries = self.advance_scoreboards(frame);
         Ok(FrameResult {
             frame: tick.deadline.frame,
             deadline: ClockTime::from_nanos(tick.deadline.at_ns),
@@ -3871,9 +3889,49 @@ impl Engine {
             replay: self.replay.step(self.commands.state(), frame),
             logical_outputs,
             secondary_mixes: self.last_mix_frame.clone(),
+            scoreboard_expiries,
             revision: self.commands.revision(),
             runtime_generation: self.runtime_generation,
         })
+    }
+
+    /// Advances every title scoreboard to `frame`, publishes changed bound
+    /// fields into its live title fields, and returns clock expiries.
+    fn advance_scoreboards(&mut self, frame: u64) -> Vec<EngineScoreboardExpiry> {
+        let state = self.commands.runtime_state_mut();
+        let inputs: Vec<InputId> = state.titles().keys().copied().collect();
+        let mut expiries = Vec::new();
+        for input in inputs {
+            let events = match state
+                .title_mut(input)
+                .and_then(|title| title.scoreboard.as_mut())
+            {
+                Some(board) if frame >= board.last_frame() => {
+                    board.advance(frame).unwrap_or_default()
+                }
+                _ => continue,
+            };
+            for event in events {
+                match event {
+                    fm_titles::ScoreboardEvent::ClockExpired { frame } => {
+                        expiries.push(EngineScoreboardExpiry {
+                            input,
+                            clock: EngineScoreboardClock::Game,
+                            frame,
+                        });
+                    }
+                    fm_titles::ScoreboardEvent::ShotClockExpired { frame } => {
+                        expiries.push(EngineScoreboardExpiry {
+                            input,
+                            clock: EngineScoreboardClock::Shot,
+                            frame,
+                        });
+                    }
+                }
+            }
+            let _ = publish_scoreboard_fields(state, input, frame);
+        }
+        expiries
     }
 
     /// Realizes one scheduled runtime action on the realized switcher at
