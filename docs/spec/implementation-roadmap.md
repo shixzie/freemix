@@ -4605,9 +4605,13 @@ and items after validation. Protocol 2.178 also carries ordered item texts in
 `crawl_state_response`, and Studio's title editor crawl section refreshes the
 selected title's crawl and edits its newline-separated item texts through
 `crawl` `set_texts`, and edits the full canonical crawl document (configuration,
-items, fills, and logos) through `set_document`; there is no structured form
-for crawl configuration yet. There are no feed transports or shortcut or
-control-surface wiring for crawls or scoreboards. `GX-003` remains planned.
+items, fills, and logos) through `set_document`. Studio's structured crawl
+configuration form edits mode, bounds, speed, frame rate, start frame,
+separator, gap, font family and size, fill and background colours, opacity,
+and alignment, serializing a canonical document that preserves the item
+section's per-item fills and logos. There are no feed transports or shortcut
+or control-surface wiring for crawls or scoreboards. `GX-003` remains
+planned.
 
 Current implementation boundary for item 2: `fm-titles` provides a designer
 document model with a bounded tree of elements and nested groups whose offsets

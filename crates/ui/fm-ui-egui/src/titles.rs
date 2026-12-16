@@ -82,6 +82,7 @@ pub(crate) struct TitlesPanel {
     row_keep_live: bool,
     crawl_draft: String,
     crawl_document_draft: String,
+    crawl_config: Option<CrawlConfigDraft>,
     crawl_loaded: Option<(InputId, String)>,
     scoreboard_loaded: Option<(InputId, String, u64)>,
     home_name: String,
@@ -106,6 +107,244 @@ pub(crate) struct TitlesPanel {
 struct OrderedTime(f64);
 
 impl Eq for OrderedTime {}
+
+/// One crawl mode token the structured crawl editor writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CrawlModeDraft {
+    Crawl,
+    CrawlRight,
+    Roll,
+    RollDown,
+}
+
+impl CrawlModeDraft {
+    const ALL: [Self; 4] = [Self::Crawl, Self::CrawlRight, Self::Roll, Self::RollDown];
+
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Crawl => "crawl",
+            Self::CrawlRight => "crawl_right",
+            Self::Roll => "roll",
+            Self::RollDown => "roll_down",
+        }
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.token() == token)
+    }
+}
+
+/// One alignment token the structured crawl editor writes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CrawlAlignmentDraft {
+    Start,
+    Center,
+    End,
+}
+
+impl CrawlAlignmentDraft {
+    const ALL: [Self; 3] = [Self::Start, Self::Center, Self::End];
+
+    const fn token(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Center => "center",
+            Self::End => "end",
+        }
+    }
+
+    fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|value| value.token() == token)
+    }
+}
+
+/// The configuration lines of a canonical crawl document, with the document's
+/// item section kept verbatim so structured edits preserve item text, fill,
+/// and logo styles.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CrawlConfigDraft {
+    mode: CrawlModeDraft,
+    bounds_x: i32,
+    bounds_y: i32,
+    bounds_width: u32,
+    bounds_height: u32,
+    speed_pixels: u32,
+    speed_seconds: u32,
+    frame_rate_numerator: u32,
+    frame_rate_denominator: u32,
+    start_frame: u64,
+    separator: String,
+    gap_px: u32,
+    font_family: String,
+    font_size_px: u32,
+    fill: String,
+    background: String,
+    opacity: u8,
+    horizontal: CrawlAlignmentDraft,
+    vertical: CrawlAlignmentDraft,
+    items_section: String,
+}
+
+fn encode_crawl_text(text: &str) -> String {
+    let mut output = String::from("x");
+    for byte in text.bytes() {
+        let _ = write!(&mut output, "{byte:02x}");
+    }
+    output
+}
+
+fn decode_crawl_text(token: &str) -> Option<String> {
+    let hex = token.strip_prefix('x')?;
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for chunk in hex.as_bytes().chunks(2) {
+        let pair = core::str::from_utf8(chunk).ok()?;
+        bytes.push(u8::from_str_radix(pair, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+fn is_crawl_color(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() == 9 && bytes[0] == b'#' && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+}
+
+fn is_crawl_background(token: &str) -> bool {
+    token == "none" || is_crawl_color(token)
+}
+
+fn single_crawl_field<'a>(values: &[&'a str]) -> Option<&'a str> {
+    (values.len() == 1).then_some(values[0])
+}
+
+impl CrawlConfigDraft {
+    fn parse(document: &str) -> Option<Self> {
+        let lines: Vec<&str> = document.lines().collect();
+        if lines.len() < 14 || lines[0] != "freemix-crawl 1" {
+            return None;
+        }
+        let fields = |index: usize, key: &str| {
+            lines
+                .get(index)?
+                .strip_prefix(key)
+                .map(|rest| rest.split(' ').collect::<Vec<_>>())
+        };
+        let mode = CrawlModeDraft::from_token(single_crawl_field(&fields(1, "mode ")?)?)?;
+        let bounds = fields(2, "bounds ")?;
+        if bounds.len() != 4 {
+            return None;
+        }
+        let speed = fields(3, "speed ")?;
+        if speed.len() != 2 {
+            return None;
+        }
+        let frame_rate = fields(4, "frame_rate ")?;
+        if frame_rate.len() != 2 {
+            return None;
+        }
+        let start_frame = single_crawl_field(&fields(5, "start_frame ")?)?
+            .parse()
+            .ok()?;
+        let separator = decode_crawl_text(single_crawl_field(&fields(6, "separator ")?)?)?;
+        let gap_px = single_crawl_field(&fields(7, "gap ")?)?.parse().ok()?;
+        let font = fields(8, "font ")?;
+        if font.len() != 2 {
+            return None;
+        }
+        let fill = single_crawl_field(&fields(9, "fill ")?)?;
+        if !is_crawl_color(fill) {
+            return None;
+        }
+        let background = single_crawl_field(&fields(10, "background ")?)?;
+        if !is_crawl_background(background) {
+            return None;
+        }
+        let opacity = single_crawl_field(&fields(11, "opacity ")?)?.parse().ok()?;
+        let alignment = fields(12, "alignment ")?;
+        if alignment.len() != 2 {
+            return None;
+        }
+        if !lines[13].starts_with("items ") {
+            return None;
+        }
+        Some(Self {
+            mode,
+            bounds_x: bounds[0].parse().ok()?,
+            bounds_y: bounds[1].parse().ok()?,
+            bounds_width: bounds[2].parse().ok()?,
+            bounds_height: bounds[3].parse().ok()?,
+            speed_pixels: speed[0].parse().ok()?,
+            speed_seconds: speed[1].parse().ok()?,
+            frame_rate_numerator: frame_rate[0].parse().ok()?,
+            frame_rate_denominator: frame_rate[1].parse().ok()?,
+            start_frame,
+            separator,
+            gap_px,
+            font_family: decode_crawl_text(font[0])?,
+            font_size_px: font[1].parse().ok()?,
+            fill: fill.to_owned(),
+            background: background.to_owned(),
+            opacity,
+            horizontal: CrawlAlignmentDraft::from_token(alignment[0])?,
+            vertical: CrawlAlignmentDraft::from_token(alignment[1])?,
+            items_section: lines[13..].join("\n"),
+        })
+    }
+
+    fn to_document(&self) -> Option<String> {
+        if self.speed_pixels == 0
+            || self.speed_seconds == 0
+            || self.frame_rate_numerator == 0
+            || self.frame_rate_denominator == 0
+            || !is_crawl_color(&self.fill)
+            || !is_crawl_background(&self.background)
+            || !self.items_section.starts_with("items ")
+        {
+            return None;
+        }
+        let mut document = String::new();
+        let _ = writeln!(document, "freemix-crawl 1");
+        let _ = writeln!(document, "mode {}", self.mode.token());
+        let _ = writeln!(
+            document,
+            "bounds {} {} {} {}",
+            self.bounds_x, self.bounds_y, self.bounds_width, self.bounds_height
+        );
+        let _ = writeln!(
+            document,
+            "speed {} {}",
+            self.speed_pixels, self.speed_seconds
+        );
+        let _ = writeln!(
+            document,
+            "frame_rate {} {}",
+            self.frame_rate_numerator, self.frame_rate_denominator
+        );
+        let _ = writeln!(document, "start_frame {}", self.start_frame);
+        let _ = writeln!(document, "separator {}", encode_crawl_text(&self.separator));
+        let _ = writeln!(document, "gap {}", self.gap_px);
+        let _ = writeln!(
+            document,
+            "font {} {}",
+            encode_crawl_text(&self.font_family),
+            self.font_size_px
+        );
+        let _ = writeln!(document, "fill {}", self.fill);
+        let _ = writeln!(document, "background {}", self.background);
+        let _ = writeln!(document, "opacity {}", self.opacity);
+        let _ = writeln!(
+            document,
+            "alignment {} {}",
+            self.horizontal.token(),
+            self.vertical.token()
+        );
+        document.push_str(&self.items_section);
+        document.push('\n');
+        Some(document)
+    }
+}
 
 /// Parses a `Name=value` per-line title data row.
 fn parse_title_row_draft(draft: &str) -> Result<Vec<fm_protocol::TitleRowValue>, ()> {
@@ -863,6 +1102,7 @@ impl TitlesPanel {
         {
             self.crawl_draft = response.texts.join("\n");
             self.crawl_document_draft = response.document.clone().unwrap_or_default();
+            self.crawl_config = CrawlConfigDraft::parse(&self.crawl_document_draft);
             self.crawl_loaded = Some((title, response.request_id.clone()));
         }
         ui.add(
@@ -891,6 +1131,7 @@ impl TitlesPanel {
                 });
             }
         }
+        self.draw_crawl_config(ui, l, presentation, intents);
         ui.add(
             egui::TextEdit::multiline(&mut self.crawl_document_draft)
                 .desired_rows(4)
@@ -907,6 +1148,181 @@ impl TitlesPanel {
             intents.push(StudioIntent::SetCrawlDocument {
                 input: title,
                 document: self.crawl_document_draft.clone(),
+            });
+        }
+    }
+
+    /// Structured crawl configuration (GX-003): edits the canonical
+    /// configuration fields while preserving the document's item section.
+    #[allow(clippy::too_many_lines)] // one field per crawl configuration line
+    fn draw_crawl_config(
+        &mut self,
+        ui: &mut Ui,
+        l: Locale,
+        presentation: &TitleEditorPresentation,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        let title = presentation.title;
+        let Some(config) = self.crawl_config.as_mut() else {
+            return;
+        };
+        ui.label(RichText::new(l.text(Msg::CrawlConfigSection)).strong());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(l.text(Msg::CrawlMode))
+                    .small()
+                    .color(muted_color()),
+            );
+            egui::ComboBox::from_id_salt(("crawl-mode", title))
+                .selected_text(config.mode.token())
+                .show_ui(ui, |ui| {
+                    for mode in CrawlModeDraft::ALL {
+                        ui.selectable_value(&mut config.mode, mode, mode.token());
+                    }
+                });
+            ui.label(
+                RichText::new(l.text(Msg::CrawlSpeed))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(
+                egui::DragValue::new(&mut config.speed_pixels)
+                    .range(1..=u32::MAX)
+                    .prefix("px "),
+            );
+            ui.add(
+                egui::DragValue::new(&mut config.speed_seconds)
+                    .range(1..=u32::MAX)
+                    .prefix("/ "),
+            );
+            ui.label(
+                RichText::new(l.text(Msg::CrawlStartFrame))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(egui::DragValue::new(&mut config.start_frame));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(l.text(Msg::CrawlBounds))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.label(RichText::new(l.text(Msg::CrawlBoundsX)).small());
+            ui.add(egui::DragValue::new(&mut config.bounds_x));
+            ui.label(RichText::new(l.text(Msg::CrawlBoundsY)).small());
+            ui.add(egui::DragValue::new(&mut config.bounds_y));
+            ui.label(RichText::new(l.text(Msg::CrawlBoundsWidth)).small());
+            ui.add(egui::DragValue::new(&mut config.bounds_width).range(1..=u32::MAX));
+            ui.label(RichText::new(l.text(Msg::CrawlBoundsHeight)).small());
+            ui.add(egui::DragValue::new(&mut config.bounds_height).range(1..=u32::MAX));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(l.text(Msg::CrawlFrameRate))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.label(RichText::new(l.text(Msg::CrawlFrameRateNumerator)).small());
+            ui.add(egui::DragValue::new(&mut config.frame_rate_numerator).range(1..=u32::MAX));
+            ui.label(RichText::new(l.text(Msg::CrawlFrameRateDenominator)).small());
+            ui.add(egui::DragValue::new(&mut config.frame_rate_denominator).range(1..=u32::MAX));
+            ui.label(
+                RichText::new(l.text(Msg::CrawlGap))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(egui::DragValue::new(&mut config.gap_px));
+            ui.label(
+                RichText::new(l.text(Msg::CrawlOpacity))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(egui::DragValue::new(&mut config.opacity).range(0..=255));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(l.text(Msg::CrawlSeparator))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut config.separator)
+                    .desired_width(80.0)
+                    .hint_text(" | "),
+            );
+            ui.label(
+                RichText::new(l.text(Msg::CrawlFontFamily))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut config.font_family)
+                    .desired_width(90.0)
+                    .hint_text(l.text(Msg::CrawlFontFamily)),
+            );
+            ui.label(RichText::new(l.text(Msg::CrawlFontSize)).small());
+            ui.add(egui::DragValue::new(&mut config.font_size_px).range(1..=512));
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(l.text(Msg::CrawlFill))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut config.fill)
+                    .desired_width(90.0)
+                    .hint_text("#ffffffff"),
+            );
+            ui.label(
+                RichText::new(l.text(Msg::CrawlBackground))
+                    .small()
+                    .color(muted_color()),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut config.background)
+                    .desired_width(90.0)
+                    .hint_text("none"),
+            );
+            ui.label(
+                RichText::new(l.text(Msg::CrawlAlignmentHorizontal))
+                    .small()
+                    .color(muted_color()),
+            );
+            egui::ComboBox::from_id_salt(("crawl-align-h", title))
+                .selected_text(config.horizontal.token())
+                .show_ui(ui, |ui| {
+                    for value in CrawlAlignmentDraft::ALL {
+                        ui.selectable_value(&mut config.horizontal, value, value.token());
+                    }
+                });
+            ui.label(
+                RichText::new(l.text(Msg::CrawlAlignmentVertical))
+                    .small()
+                    .color(muted_color()),
+            );
+            egui::ComboBox::from_id_salt(("crawl-align-v", title))
+                .selected_text(config.vertical.token())
+                .show_ui(ui, |ui| {
+                    for value in CrawlAlignmentDraft::ALL {
+                        ui.selectable_value(&mut config.vertical, value, value.token());
+                    }
+                });
+        });
+        let document = ui
+            .add_enabled(
+                presentation.can_edit,
+                egui::Button::new(l.text(Msg::CrawlConfigApply)),
+            )
+            .clicked()
+            .then(|| config.to_document())
+            .flatten();
+        if let Some(document) = document {
+            self.crawl_document_draft.clone_from(&document);
+            intents.push(StudioIntent::SetCrawlDocument {
+                input: title,
+                document,
             });
         }
     }
@@ -3557,8 +3973,10 @@ mod tests {
         }
     }
 
+    const FULL_CRAWL_DOCUMENT: &str = "freemix-crawl 1\nmode crawl\nbounds 10 8 300 40\nspeed 120 1\nframe_rate 30 1\nstart_frame 0\nseparator x7c\ngap 5\nfont x637261776c2d66616365 20\nfill #ffffffff\nbackground none\nopacity 255\nalignment start center\nitems 2\nitem x4669727374 none none 0\nitem x5365636f6e64 #ff0000ff none 0\n";
+
     /// GX-003, Protocol 2.181: the titles panel shows and applies crawl item
-    /// texts.
+    /// texts and structured configuration fields.
     #[test]
     fn title_crawl_state_draws_items_and_apply_control() {
         let model = model(overlays(), overlays());
@@ -3571,7 +3989,7 @@ mod tests {
                 input: WireInputId::from_domain(input(TITLE)),
                 frame: 30,
                 distance_px: 72,
-                document: Some("freemix-crawl 1\n".into()),
+                document: Some(FULL_CRAWL_DOCUMENT.into()),
                 texts: vec!["First".into(), "Second".into()],
             },
         );
@@ -3579,14 +3997,64 @@ mod tests {
         let mut panel = TitlesPanel::default();
         let (texts, intents) = draw_panel(&context, &mut panel, &state, 1.0);
         assert!(intents.is_empty(), "{intents:?}");
-        for expected in ["Crawl ticker", "Apply crawl texts", "Apply crawl document"] {
+        for expected in [
+            "Crawl ticker",
+            "Apply crawl texts",
+            "Apply crawl document",
+            "Crawl configuration",
+            "Apply crawl config",
+            "Start frame",
+            "Separator",
+            "Horizontal alignment",
+            "Vertical alignment",
+        ] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "missing {expected:?} in {texts:?}"
             );
         }
         assert_eq!(panel.crawl_draft, "First\nSecond");
-        assert_eq!(panel.crawl_document_draft, "freemix-crawl 1\n");
+        assert_eq!(panel.crawl_document_draft, FULL_CRAWL_DOCUMENT);
+        let config = panel
+            .crawl_config
+            .as_ref()
+            .expect("structured config parses");
+        assert_eq!(config.to_document().as_deref(), Some(FULL_CRAWL_DOCUMENT));
+    }
+
+    #[test]
+    fn crawl_config_draft_edits_configuration_and_preserves_items() {
+        let mut config = CrawlConfigDraft::parse(FULL_CRAWL_DOCUMENT).unwrap();
+        config.mode = CrawlModeDraft::Roll;
+        config.start_frame = 42;
+        config.separator = "Queued".into();
+        config.font_family = "Sans".into();
+        config.font_size_px = 32;
+        config.horizontal = CrawlAlignmentDraft::Center;
+        config.background = "#112233ff".into();
+        let document = config.to_document().unwrap();
+        assert!(document.contains("mode roll\n"), "{document}");
+        assert!(document.contains("start_frame 42\n"), "{document}");
+        assert!(document.contains("separator x517565756564\n"), "{document}");
+        assert!(document.contains("font x53616e73 32\n"), "{document}");
+        assert!(document.contains("background #112233ff\n"), "{document}");
+        assert!(document.contains("alignment center center\n"), "{document}");
+        assert!(
+            document.ends_with(
+                "items 2\nitem x4669727374 none none 0\nitem x5365636f6e64 #ff0000ff none 0\n"
+            ),
+            "{document}"
+        );
+        assert_eq!(
+            CrawlConfigDraft::parse(&document)
+                .unwrap()
+                .to_document()
+                .as_deref(),
+            Some(document.as_str())
+        );
+        assert!(CrawlConfigDraft::parse("freemix-crawl 1\n").is_none());
+        config.fill = "blue".into();
+        assert!(config.to_document().is_none());
     }
 
     /// Protocol 2.59: the shell turns the input thumbnail feed on once the    /// Protocol 2.59: the shell turns the input thumbnail feed on once the
