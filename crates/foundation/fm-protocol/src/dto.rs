@@ -1678,12 +1678,47 @@ pub struct ScoreboardTeamStatus {
     pub roster: Vec<String>,
 }
 
+/// One scoreboard clock's display format (GX-003, Protocol 2.180).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ScoreboardClockFormat {
+    #[default]
+    MinutesSeconds,
+    MinutesSecondsTenths,
+    HoursMinutesSeconds,
+    HoursMinutesSecondsTenths,
+}
+
+impl ScoreboardClockFormat {
+    pub const ALL: [Self; 4] = [
+        Self::MinutesSeconds,
+        Self::MinutesSecondsTenths,
+        Self::HoursMinutesSeconds,
+        Self::HoursMinutesSecondsTenths,
+    ];
+
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::MinutesSeconds => "minutes_seconds",
+            Self::MinutesSecondsTenths => "minutes_seconds_tenths",
+            Self::HoursMinutesSeconds => "hours_minutes_seconds",
+            Self::HoursMinutesSecondsTenths => "hours_minutes_seconds_tenths",
+        }
+    }
+
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|format| format.token() == token)
+    }
+}
+
 /// One scoreboard clock's current reading in a status answer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ScoreboardClockStatus {
     pub value_ms: u64,
     pub display: String,
     pub running: bool,
+    pub format: ScoreboardClockFormat,
 }
 
 /// One title's current scoreboard state in a status answer.
@@ -3610,7 +3645,7 @@ pub enum RuntimeLifecycleEvent {
 }
 
 /// Which scoreboard clock expired in a runtime event (GX-003, Protocol
-/// 2.179). Wire encoding: `game|shot`.
+/// 2.180). Wire encoding: `game|shot`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScoreboardExpiredClock {
     Game,

@@ -94,6 +94,10 @@ pub(crate) struct TitlesPanel {
     home_roster_add: String,
     away_roster_add: String,
     shot_clock_duration_draft: String,
+    clock_format: fm_protocol::ScoreboardClockFormat,
+    shot_clock_format: fm_protocol::ScoreboardClockFormat,
+    home_roster_number: String,
+    away_roster_number: String,
 }
 
 /// An egui time in seconds, compared bit for bit (the panel is `Eq`).
@@ -513,6 +517,13 @@ impl TitlesPanel {
             self.shot_clock_duration_draft = self.shot_clock_ms_draft.clone();
             self.home_roster_add.clear();
             self.away_roster_add.clear();
+            self.home_roster_number.clear();
+            self.away_roster_number.clear();
+            self.clock_format = board.clock.format;
+            self.shot_clock_format = board.shot_clock.as_ref().map_or(
+                fm_protocol::ScoreboardClockFormat::MinutesSeconds,
+                |clock| clock.format,
+            );
             self.scoreboard_loaded = Some(loaded);
         }
         for (side, label, name, abbreviation, player) in [
@@ -644,9 +655,74 @@ impl TitlesPanel {
                 }
             }
         });
-        for (side, roster, add_draft) in [
-            ("home", &board.home.roster, &mut self.home_roster_add),
-            ("away", &board.away.roster, &mut self.away_roster_add),
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(l.text(Msg::ScoreboardClockFormat))
+                    .small()
+                    .color(muted_color()),
+            );
+            egui::ComboBox::from_id_salt(("scoreboard-clock-format", title))
+                .selected_text(self.clock_format.token())
+                .show_ui(ui, |ui| {
+                    for format in fm_protocol::ScoreboardClockFormat::ALL {
+                        ui.selectable_value(&mut self.clock_format, format, format.token());
+                    }
+                });
+            if board.shot_clock.is_some() {
+                ui.label(
+                    RichText::new(l.text(Msg::ScoreboardShotFormat))
+                        .small()
+                        .color(muted_color()),
+                );
+                egui::ComboBox::from_id_salt(("scoreboard-shot-format", title))
+                    .selected_text(self.shot_clock_format.token())
+                    .show_ui(ui, |ui| {
+                        for format in fm_protocol::ScoreboardClockFormat::ALL {
+                            ui.selectable_value(
+                                &mut self.shot_clock_format,
+                                format,
+                                format.token(),
+                            );
+                        }
+                    });
+            }
+            if ui
+                .add_enabled(
+                    presentation.can_edit,
+                    egui::Button::new(l.text(Msg::ScoreboardSetFormats)),
+                )
+                .clicked()
+            {
+                let mut entries = vec![fm_protocol::ScoreboardEntry {
+                    key: "clock.format".into(),
+                    value: self.clock_format.token().into(),
+                }];
+                if board.shot_clock.is_some() {
+                    entries.push(fm_protocol::ScoreboardEntry {
+                        key: "shot_clock.format".into(),
+                        value: self.shot_clock_format.token().into(),
+                    });
+                }
+                intents.push(StudioIntent::ScoreboardAction {
+                    input: title,
+                    expected_revision: board.revision,
+                    entries,
+                });
+            }
+        });
+        for (side, roster, add_draft, number_draft) in [
+            (
+                "home",
+                &board.home.roster,
+                &mut self.home_roster_add,
+                &mut self.home_roster_number,
+            ),
+            (
+                "away",
+                &board.away.roster,
+                &mut self.away_roster_add,
+                &mut self.away_roster_number,
+            ),
         ] {
             if !roster.is_empty() {
                 ui.horizontal_wrapped(|ui| {
@@ -711,10 +787,34 @@ impl TitlesPanel {
                     });
                 }
             });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(number_draft)
+                        .desired_width(60.0)
+                        .hint_text(l.text(Msg::ScoreboardJerseyNumber)),
+                );
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::ScoreboardSelectByNumber)),
+                    )
+                    .clicked()
+                    && let Ok(number) = number_draft.trim().parse::<u16>()
+                {
+                    intents.push(StudioIntent::ScoreboardAction {
+                        input: title,
+                        expected_revision: board.revision,
+                        entries: vec![fm_protocol::ScoreboardEntry {
+                            key: format!("{side}.roster.number"),
+                            value: number.to_string(),
+                        }],
+                    });
+                }
+            });
         }
     }
 
-    /// GX-003 crawl controls (Protocol 2.179): reads the selected title's
+    /// GX-003 crawl controls (Protocol 2.180): reads the selected title's
     /// crawl and edits its ordered item texts.
     fn draw_crawl_section(
         &mut self,
@@ -1010,7 +1110,7 @@ impl TitlesPanel {
         }
     }
 
-    /// GX-005 daemon preview state (Protocol 2.179): stage the row draft,
+    /// GX-005 daemon preview state (Protocol 2.180): stage the row draft,
     /// inspect the staged changes, then commit or discard them.
     #[allow(clippy::too_many_lines)] // one preview-state block
     fn draw_preview_state_section(
@@ -3305,7 +3405,7 @@ mod tests {
         assert!(later.iter().any(|text| text == "On air 2.0 s"), "{later:?}");
     }
 
-    /// GX-005, Protocol 2.179: a title's daemon preview state draws its
+    /// GX-005, Protocol 2.180: a title's daemon preview state draws its
     /// policy, live values, and staged changes, and Commit/Discard keys.
     #[test]
     fn title_preview_state_draws_live_values_and_staged_changes() {
@@ -3400,11 +3500,13 @@ mod tests {
                         value_ms: 89_000,
                         display: "01:29".into(),
                         running: true,
+                        format: fm_protocol::ScoreboardClockFormat::MinutesSeconds,
                     },
                     shot_clock: Some(fm_protocol::ScoreboardClockStatus {
                         value_ms: 14_000,
                         display: "14".into(),
                         running: false,
+                        format: fm_protocol::ScoreboardClockFormat::MinutesSeconds,
                     }),
                 }),
             },
@@ -3425,6 +3527,8 @@ mod tests {
             "Remove roster player",
             "Add roster player",
             "Set shot duration",
+            "Set scoreboard formats",
+            "Select roster by number",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -3433,7 +3537,7 @@ mod tests {
         }
     }
 
-    /// GX-003, Protocol 2.179: the titles panel shows and applies crawl item
+    /// GX-003, Protocol 2.180: the titles panel shows and applies crawl item
     /// texts.
     #[test]
     fn title_crawl_state_draws_items_and_apply_control() {

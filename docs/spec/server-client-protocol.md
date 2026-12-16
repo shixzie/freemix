@@ -4927,6 +4927,11 @@ Protocol 2.179 forwards scoreboard clock expiry as a `scoreboard_expired`
 runtime event with `input`, `clock=game|shot`, and `frame` when the engine
 tick settles a running clock's expiry.
 
+Protocol 2.180 adds each scoreboard clock's display `format` to
+`scoreboard_state_response` (`clock_format` and `shot_clock_format`, tokens
+`minutes_seconds`, `minutes_seconds_tenths`, `hours_minutes_seconds`, or
+`hours_minutes_seconds_tenths`).
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

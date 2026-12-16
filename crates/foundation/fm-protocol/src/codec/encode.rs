@@ -282,10 +282,12 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                 record.field("clock_value_ms", state.clock.value_ms)?;
                 record.field_str("clock_display", &state.clock.display)?;
                 record.field("clock_running", u8::from(state.clock.running))?;
+                record.field("clock_format", state.clock.format.token())?;
                 if let Some(clock) = &state.shot_clock {
                     record.field("shot_clock_value_ms", clock.value_ms)?;
                     record.field_str("shot_clock_display", &clock.display)?;
                     record.field("shot_clock_running", u8::from(clock.running))?;
+                    record.field("shot_clock_format", clock.format.token())?;
                 }
             }
         }

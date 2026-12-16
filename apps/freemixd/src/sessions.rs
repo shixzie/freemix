@@ -2607,6 +2607,20 @@ pub(crate) fn scoreboard_wire_state(
         value_ms: clock.value_ms(frame),
         display: clock.display(frame),
         running: clock.is_running(),
+        format: match clock.config().format {
+            fm_titles::ClockFormat::MinutesSeconds => {
+                fm_protocol::ScoreboardClockFormat::MinutesSeconds
+            }
+            fm_titles::ClockFormat::MinutesSecondsTenths => {
+                fm_protocol::ScoreboardClockFormat::MinutesSecondsTenths
+            }
+            fm_titles::ClockFormat::HoursMinutesSeconds => {
+                fm_protocol::ScoreboardClockFormat::HoursMinutesSeconds
+            }
+            fm_titles::ClockFormat::HoursMinutesSecondsTenths => {
+                fm_protocol::ScoreboardClockFormat::HoursMinutesSecondsTenths
+            }
+        },
     };
     fm_protocol::ScoreboardState {
         revision: board.revision(),
@@ -2753,7 +2767,7 @@ struct Runtime<'a> {
 
 impl Runtime<'_> {
     /// One title's data-binding preview state for a read-only status request
-    /// (GX-005, Protocol 2.179).
+    /// (GX-005, Protocol 2.180).
     fn title_preview_state(
         &self,
         request: &fm_protocol::TitlePreviewStateRequest,
@@ -2769,7 +2783,7 @@ impl Runtime<'_> {
     }
 
     /// One title's crawl state for a read-only status request (GX-003,
-    /// Protocol 2.179).
+    /// Protocol 2.180).
     fn crawl_state(
         &self,
         request: &fm_protocol::CrawlStateRequest,
@@ -2798,7 +2812,7 @@ impl Runtime<'_> {
     }
 
     /// One title's scoreboard state for a read-only status request (GX-003,
-    /// Protocol 2.179).
+    /// Protocol 2.180).
     fn scoreboard_state(
         &self,
         request: &fm_protocol::ScoreboardStateRequest,

@@ -395,16 +395,22 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                         value: "out of range".to_owned(),
                     }
                 })?;
+                let format = |value: String, field: &'static str| {
+                    crate::ScoreboardClockFormat::from_token(&value)
+                        .ok_or(CodecError::InvalidField { field, value })
+                };
                 let clock = crate::ScoreboardClockStatus {
                     value_ms: number(&mut fields, "clock_value_ms")?,
                     display: fields.required("clock_display")?,
                     running: fields.boolean("clock_running")?,
+                    format: format(fields.required("clock_format")?, "clock_format")?,
                 };
                 let shot_value = fields.optional("shot_clock_value_ms");
                 let shot_display = fields.optional("shot_clock_display");
                 let shot_running = fields.optional("shot_clock_running");
-                let shot_clock = match (shot_value, shot_display, shot_running) {
-                    (Some(value), Some(display), Some(running)) => {
+                let shot_format = fields.optional("shot_clock_format");
+                let shot_clock = match (shot_value, shot_display, shot_running, shot_format) {
+                    (Some(value), Some(display), Some(running), Some(format_value)) => {
                         let value =
                             parse_canonical_u64(&value).ok_or(CodecError::InvalidField {
                                 field: "shot_clock_value_ms",
@@ -424,9 +430,10 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                             value_ms: value,
                             display,
                             running,
+                            format: format(format_value, "shot_clock_format")?,
                         })
                     }
-                    (None, None, None) => None,
+                    (None, None, None, None) => None,
                     _ => {
                         return Err(CodecError::InvalidField {
                             field: "shot_clock_value_ms",

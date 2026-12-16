@@ -3678,6 +3678,11 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         t("Duración del reloj de tiro ms"),
     ),
     (Msg::ScoreboardShotDuration, t("Fijar duración de tiro")),
+    (Msg::ScoreboardClockFormat, t("Formato del reloj de juego")),
+    (Msg::ScoreboardShotFormat, t("Formato del reloj de tiro")),
+    (Msg::ScoreboardSetFormats, t("Fijar formatos del marcador")),
+    (Msg::ScoreboardJerseyNumber, t("Número de camiseta")),
+    (Msg::ScoreboardSelectByNumber, t("Seleccionar por número")),
     (
         Msg::ScoreboardError,
         t("Estado del marcador no disponible: {error}"),
