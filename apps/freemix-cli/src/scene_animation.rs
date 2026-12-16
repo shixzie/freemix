@@ -157,6 +157,10 @@ pub fn render_frame(
     let rendered = crate::scene_render::render_scene(
         project, id, state, &pipeline, &grades, None, 0, width, height,
     )?;
+    let rendered = match grades.program() {
+        Some(grade) => fm_compositor::apply_grade(&rendered, grade)?,
+        None => rendered,
+    };
     write_title_frame(output, &rendered)?;
     println!(
         "scene-render-frame: scene {id} phase={name} frame={frame} {width}x{height} to {}",
