@@ -5227,8 +5227,9 @@ spans, explicit spaces, tabs, and line breaks) become text, float, currency,
 percentage, date, and time cells keep the stored value, and boolean cells
 render `TRUE`/`FALSE`; repeated rows and columns expand under the same
 bounds. Remaining gaps:
-no `.xls` workbook, no date, style, or formula-display conversion (a date
-keeps its stored value), no
+no `.xls` workbook, no full style or formula-display conversion (`.xlsx`
+number cells whose style is a date or time format now convert to ISO-8601
+text in both the 1900 and 1904 systems; other styles keep stored values), no
 Google Sheets, chat, or database adapters, no real network polling, and
 `fm-title-render`'s `apply_title_mapping` now writes a mapped report onto a
 `TitleScene` atomically by template field name, so title text, number, color,
@@ -5933,9 +5934,8 @@ crawls take no clock source; an IANA `TZif` parser exists
 drop-frame timecode is available at 29.97 and 59.94 fps (project clocks and
 title templates encode the `hours_minutes_seconds_drop_frame` preset, and
 `clock-add --format hours_minutes_seconds_drop_frame:<num>/<den>` accepts it);
-there are no leap seconds or locale formats, while a
-media-remaining clock now scales its wall-clock remaining time by the
-followed input's playback speed (0.25x to 4x). `SW-013` remains planned.
+there are no leap seconds, playback-speed-aware media remaining,
+or locale formats. `SW-013` remains planned.
 
 
 Current implementation boundary for item 8: `fm-automation` provides a
