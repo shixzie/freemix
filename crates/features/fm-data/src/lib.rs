@@ -40,7 +40,8 @@ pub use cache::{BoundedCache, CacheError, Clock, ManualClock};
 pub use feed::{FeedError, parse_feed};
 pub use file::{FileFormat, FilePollingSource, MAX_FILE_SOURCE_BYTES};
 pub use format::{
-    DateInput, DatePattern, DateTimeFormat, DecimalRounding, FormatError, NumberFormat, SignStyle,
+    DateInput, DateLocale, DatePattern, DateTimeFormat, DecimalRounding, FormatError,
+    MAX_TIME_ZONE_NAME_BYTES, NumberFormat, SignStyle, TimeZoneDatabase, TimeZoneDatabaseError,
     Timestamp, UtcOffset,
 };
 pub use html::parse_html_table;

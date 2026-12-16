@@ -2,10 +2,13 @@
 //!
 //! Numbers are formatted from exact [`Decimal`] values with integer
 //! arithmetic only. Date/time values come from ISO-8601 text or Unix seconds
-//! and are rendered with a caller-supplied fixed UTC offset; there is no
-//! system clock, locale, or time-zone database.
+//! and are rendered at a caller-supplied fixed UTC offset or through a parsed
+//! IANA `TZif` zone loaded from a [`TimeZoneDatabase`], with English or
+//! Spanish month, weekday, and AM/PM names. There is no system clock.
 
-use std::{fmt, str::FromStr};
+use std::{fmt, path::PathBuf, str::FromStr};
+
+use fm_clock::production::{TzifError, TzifZone};
 
 use crate::{DataValue, Decimal, ValueType};
 
@@ -381,17 +384,6 @@ impl UtcOffset {
     pub const fn minutes(self) -> i32 {
         self.minutes
     }
-
-    fn render(self, colon: bool) -> String {
-        let sign = if self.minutes < 0 { '-' } else { '+' };
-        let absolute = self.minutes.unsigned_abs();
-        let (hours, minutes) = (absolute / 60, absolute % 60);
-        if colon {
-            format!("{sign}{hours:02}:{minutes:02}")
-        } else {
-            format!("{sign}{hours:02}{minutes:02}")
-        }
-    }
 }
 
 /// An instant as Unix seconds plus non-negative nanoseconds.
@@ -539,6 +531,172 @@ impl Timestamp {
     }
 }
 
+/// Month, weekday, and AM/PM names used by date/time directives.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DateLocale {
+    /// English names (`January`, `Monday`, `AM`/`PM`).
+    #[default]
+    English,
+    /// Spanish names (`enero`, `lunes`, `a. m.`/`p. m.`).
+    Spanish,
+}
+
+impl DateLocale {
+    const fn months(self) -> &'static [&'static str; 12] {
+        match self {
+            Self::English => &[
+                "January",
+                "February",
+                "March",
+                "April",
+                "May",
+                "June",
+                "July",
+                "August",
+                "September",
+                "October",
+                "November",
+                "December",
+            ],
+            Self::Spanish => &[
+                "enero",
+                "febrero",
+                "marzo",
+                "abril",
+                "mayo",
+                "junio",
+                "julio",
+                "agosto",
+                "septiembre",
+                "octubre",
+                "noviembre",
+                "diciembre",
+            ],
+        }
+    }
+
+    const fn short_months(self) -> &'static [&'static str; 12] {
+        match self {
+            Self::English => &[
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ],
+            Self::Spanish => &[
+                "ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic",
+            ],
+        }
+    }
+
+    const fn weekdays(self) -> &'static [&'static str; 7] {
+        match self {
+            Self::English => &[
+                "Sunday",
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+            ],
+            Self::Spanish => &[
+                "domingo",
+                "lunes",
+                "martes",
+                "miércoles",
+                "jueves",
+                "viernes",
+                "sábado",
+            ],
+        }
+    }
+
+    const fn short_weekdays(self) -> &'static [&'static str; 7] {
+        match self {
+            Self::English => &["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
+            Self::Spanish => &["dom", "lun", "mar", "mié", "jue", "vie", "sáb"],
+        }
+    }
+
+    const fn am_pm(self, hour: i64) -> &'static str {
+        match (self, hour < 12) {
+            (Self::English, true) => "AM",
+            (Self::English, false) => "PM",
+            (Self::Spanish, true) => "a. m.",
+            (Self::Spanish, false) => "p. m.",
+        }
+    }
+}
+
+/// Largest IANA zone name accepted by [`TimeZoneDatabase::load`], in bytes.
+pub const MAX_TIME_ZONE_NAME_BYTES: usize = 128;
+
+/// Why a zone name or `TZif` zone file could not be loaded.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TimeZoneDatabaseError {
+    InvalidName(String),
+    Tzif(TzifError),
+}
+
+impl fmt::Display for TimeZoneDatabaseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidName(name) => write!(formatter, "invalid IANA zone name {name:?}"),
+            Self::Tzif(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for TimeZoneDatabaseError {}
+
+/// A bounded zoneinfo directory whose files are named by IANA zone names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TimeZoneDatabase {
+    root: PathBuf,
+}
+
+impl TimeZoneDatabase {
+    /// Uses `root` (for example `/usr/share/zoneinfo`) as the zoneinfo root.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    /// Uses `TZDIR` when set, otherwise `/usr/share/zoneinfo`.
+    #[must_use]
+    pub fn system() -> Self {
+        let root = std::env::var_os("TZDIR")
+            .filter(|value| !value.is_empty())
+            .map_or_else(|| PathBuf::from("/usr/share/zoneinfo"), PathBuf::from);
+        Self::new(root)
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// Loads one IANA zone (for example `America/New_York`) from the database.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TimeZoneDatabaseError::InvalidName`] for an absolute,
+    /// traversal, control-character, or oversized name, and
+    /// [`TimeZoneDatabaseError::Tzif`] when the file is missing or invalid.
+    pub fn load(&self, name: &str) -> Result<TzifZone, TimeZoneDatabaseError> {
+        if name.is_empty()
+            || name.len() > MAX_TIME_ZONE_NAME_BYTES
+            || name.chars().any(char::is_control)
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(TimeZoneDatabaseError::InvalidName(name.to_owned()));
+        }
+        TzifZone::from_path(&self.root.join(name)).map_err(TimeZoneDatabaseError::Tzif)
+    }
+}
+
 /// One element of a validated date/time pattern.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum DateToken {
@@ -551,8 +709,10 @@ enum DateToken {
 ///
 /// Supported directives: `%Y` (4-digit year), `%y` (2-digit year), `%m`,
 /// `%d`, `%e` (space-padded day), `%j` (day of year), `%H`, `%I`, `%M`,
-/// `%S`, `%L` (milliseconds), `%p` (AM/PM), `%b`/`%B` (English month),
-/// `%a`/`%A` (English weekday), `%z` (`+hhmm`), `%Z` (`+hh:mm`), and `%%`.
+/// `%S`, `%L` (milliseconds), `%p` (localized AM/PM), `%b`/`%B` (localized
+/// short/full month), `%a`/`%A` (localized short/full weekday), `%z`
+/// (`+hhmm`, or `+hhmmss` when a zone offset has seconds), `%Z` (zone
+/// abbreviation when a zone is set, otherwise `+hh:mm`), and `%%`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DatePattern {
     source: String,
@@ -560,29 +720,6 @@ pub struct DatePattern {
 }
 
 const DIRECTIVES: &str = "YymdejHIMSLpbBaAzZ";
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
-const WEEKDAYS: [&str; 7] = [
-    "Sunday",
-    "Monday",
-    "Tuesday",
-    "Wednesday",
-    "Thursday",
-    "Friday",
-    "Saturday",
-];
 
 impl DatePattern {
     pub const MAX_BYTES: usize = 128;
@@ -640,14 +777,29 @@ impl DatePattern {
         &self.source
     }
 
-    /// Renders `instant` at `offset`.
+    /// Renders `instant` at `offset` in English names.
     ///
     /// # Errors
     ///
     /// Returns [`FormatError::DateOutOfRange`] when the local date leaves
     /// years 0000-9999.
     pub fn render(&self, instant: Timestamp, offset: UtcOffset) -> Result<String, FormatError> {
-        let local = instant.seconds + i64::from(offset.minutes) * 60;
+        self.render_with(
+            instant,
+            i64::from(offset.minutes) * 60,
+            None,
+            DateLocale::English,
+        )
+    }
+
+    fn render_with(
+        &self,
+        instant: Timestamp,
+        offset_seconds: i64,
+        abbreviation: Option<&str>,
+        locale: DateLocale,
+    ) -> Result<String, FormatError> {
+        let local = instant.seconds + offset_seconds;
         let days = local.div_euclid(86_400);
         let second_of_day = local.rem_euclid(86_400);
         let (year, month, day) = civil_from_days(days);
@@ -676,13 +828,14 @@ impl DatePattern {
                         'M' => format!("{minute:02}"),
                         'S' => format!("{second:02}"),
                         'L' => format!("{:03}", instant.nanos / 1_000_000),
-                        'p' => (if hour < 12 { "AM" } else { "PM" }).to_owned(),
-                        'b' => MONTHS[month_index][..3].to_owned(),
-                        'B' => MONTHS[month_index].to_owned(),
-                        'a' => WEEKDAYS[weekday][..3].to_owned(),
-                        'A' => WEEKDAYS[weekday].to_owned(),
-                        'z' => offset.render(false),
-                        'Z' => offset.render(true),
+                        'p' => locale.am_pm(hour).to_owned(),
+                        'b' => locale.short_months()[month_index].to_owned(),
+                        'B' => locale.months()[month_index].to_owned(),
+                        'a' => locale.short_weekdays()[weekday].to_owned(),
+                        'A' => locale.weekdays()[weekday].to_owned(),
+                        'z' => render_offset(offset_seconds, false),
+                        'Z' => abbreviation
+                            .map_or_else(|| render_offset(offset_seconds, true), str::to_owned),
                         _ => unreachable!("directives are validated by DatePattern::parse"),
                     };
                     out.push_str(&piece);
@@ -690,6 +843,25 @@ impl DatePattern {
             }
         }
         Ok(out)
+    }
+}
+
+fn render_offset(total_seconds: i64, colon: bool) -> String {
+    let sign = if total_seconds < 0 { '-' } else { '+' };
+    let absolute = total_seconds.unsigned_abs();
+    let minutes = absolute / 60;
+    let seconds = absolute % 60;
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    if seconds == 0 {
+        if colon {
+            format!("{sign}{hours:02}:{minutes:02}")
+        } else {
+            format!("{sign}{hours:02}{minutes:02}")
+        }
+    } else if colon {
+        format!("{sign}{hours:02}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{sign}{hours:02}{minutes:02}{seconds:02}")
     }
 }
 
@@ -701,15 +873,21 @@ impl FromStr for DatePattern {
     }
 }
 
-/// Date/time formatting: input shape, naive-input offset, output offset, and pattern.
+/// Date/time formatting: input shape, naive-input offset, output offset or
+/// zone, locale, and pattern.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DateTimeFormat {
     pub pattern: DatePattern,
     pub input: DateInput,
     /// Offset applied to ISO-8601 text that carries none; `None` rejects it.
     pub naive_offset: Option<UtcOffset>,
-    /// Offset at which the instant is rendered.
+    /// Offset at which the instant is rendered when no zone is set.
     pub output_offset: UtcOffset,
+    /// IANA zone whose offset and abbreviation render the instant; when set
+    /// it takes precedence over `output_offset`.
+    pub output_zone: Option<TzifZone>,
+    /// Month, weekday, and AM/PM names.
+    pub locale: DateLocale,
 }
 
 impl DateTimeFormat {
@@ -721,7 +899,21 @@ impl DateTimeFormat {
             input: DateInput::Auto,
             naive_offset: None,
             output_offset: UtcOffset::UTC,
+            output_zone: None,
+            locale: DateLocale::English,
         }
+    }
+
+    #[must_use]
+    pub fn with_output_zone(mut self, zone: TzifZone) -> Self {
+        self.output_zone = Some(zone);
+        self
+    }
+
+    #[must_use]
+    pub const fn with_locale(mut self, locale: DateLocale) -> Self {
+        self.locale = locale;
+        self
     }
 
     #[must_use]
@@ -769,8 +961,25 @@ impl DateTimeFormat {
     ///
     /// Returns a [`FormatError`] for unsupported or out-of-range input.
     pub fn format_value(&self, value: &DataValue) -> Result<String, FormatError> {
-        self.pattern
-            .render(self.instant(value)?, self.output_offset)
+        let instant = self.instant(value)?;
+        if let Some(zone) = &self.output_zone {
+            let kind = zone
+                .offset_at(instant.seconds)
+                .ok_or(FormatError::DateOutOfRange)?;
+            self.pattern.render_with(
+                instant,
+                i64::from(kind.offset_seconds),
+                Some(&kind.abbreviation),
+                self.locale,
+            )
+        } else {
+            self.pattern.render_with(
+                instant,
+                i64::from(self.output_offset.minutes()) * 60,
+                None,
+                self.locale,
+            )
+        }
     }
 }
 

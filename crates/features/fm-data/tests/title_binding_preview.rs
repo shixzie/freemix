@@ -6,11 +6,12 @@ use std::{collections::BTreeMap, str::FromStr};
 use fm_data::{
     BindingConfigError, BindingError, BindingKind, BindingReport, BindingSet, BindingStatus,
     BoundValue, BoundValueKind, CoercionPolicy, CompareOp, DataBinding, DataPath, DataValue,
-    DateInput, DatePattern, DateTimeFormat, Decimal, DecimalRounding, EdgeBehavior, FieldChange,
-    FormatError, ImageUriError, ImageUriPolicy, NumberFormat, ParseLimits, PreviewError,
-    PreviewState, RowBindingError, RowCursor, RowNavigation, SignStyle, StagePolicy, Timestamp,
-    TitleColor, TitleFieldBinding, TitleFieldKind, TitleFieldStatus, TitleFieldValue, TitleMapper,
-    Transform, TruthyRule, UtcOffset, VisibilityError, VisibilityRule, parse_json, rows_at,
+    DateInput, DateLocale, DatePattern, DateTimeFormat, Decimal, DecimalRounding, EdgeBehavior,
+    FieldChange, FormatError, ImageUriError, ImageUriPolicy, NumberFormat, ParseLimits,
+    PreviewError, PreviewState, RowBindingError, RowCursor, RowNavigation, SignStyle, StagePolicy,
+    TimeZoneDatabase, TimeZoneDatabaseError, Timestamp, TitleColor, TitleFieldBinding,
+    TitleFieldKind, TitleFieldStatus, TitleFieldValue, TitleMapper, Transform, TruthyRule,
+    UtcOffset, VisibilityError, VisibilityRule, parse_json, rows_at,
 };
 
 fn path(text: &str) -> DataPath {
@@ -167,6 +168,109 @@ fn iso_and_unix_inputs_render_at_caller_offset() {
         clock.format_value(&"2023-12-31T20:00:00Z".into()).unwrap(),
         "Monday January  1, 01:30 AM (001) +05:30 %"
     );
+}
+
+fn zone_bytes() -> Vec<u8> {
+    fn header(version: u8, counts: [u32; 6]) -> Vec<u8> {
+        let mut out = b"TZif".to_vec();
+        out.push(version);
+        out.extend([0_u8; 15]);
+        for count in counts {
+            out.extend_from_slice(&count.to_be_bytes());
+        }
+        out
+    }
+    let mut out = header(b'2', [0, 0, 0, 0, 1, 4]);
+    out.extend_from_slice(&0_i32.to_be_bytes());
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(b"UTC\0");
+    out.extend_from_slice(&header(b'2', [0, 0, 0, 2, 2, 8]));
+    out.extend_from_slice(&1000_i64.to_be_bytes());
+    out.extend_from_slice(&2000_i64.to_be_bytes());
+    out.push(1);
+    out.push(0);
+    out.extend_from_slice(&0_i32.to_be_bytes());
+    out.push(0);
+    out.push(0);
+    out.extend_from_slice(&3600_i32.to_be_bytes());
+    out.push(1);
+    out.push(4);
+    out.extend_from_slice(b"STD\0DST\0");
+    out
+}
+
+#[test]
+fn date_locales_and_tzif_zones_format_localized_dates() {
+    let pattern = DatePattern::parse("%A %d %B %Y %I:%M %p %Z").unwrap();
+    let spanish = DateTimeFormat::new(pattern).with_locale(DateLocale::Spanish);
+    assert_eq!(
+        spanish
+            .format_value(&"2023-12-31T20:00:00Z".into())
+            .unwrap(),
+        "domingo 31 diciembre 2023 08:00 p. m. +00:00"
+    );
+    assert_eq!(
+        DateTimeFormat::new(DatePattern::parse("%a %b").unwrap())
+            .with_locale(DateLocale::Spanish)
+            .format_value(&"2023-12-31T20:00:00Z".into())
+            .unwrap(),
+        "dom dic"
+    );
+    let zoned = DateTimeFormat::new(DatePattern::parse("%Y-%m-%d %H:%M:%S %Z %z").unwrap())
+        .with_output_zone(fm_clock::production::TzifZone::from_bytes(&zone_bytes()).unwrap());
+    assert_eq!(
+        zoned.format_value(&DataValue::Integer(1500)).unwrap(),
+        "1970-01-01 01:25:00 DST +0100"
+    );
+    assert_eq!(
+        zoned.format_value(&DataValue::Integer(2000)).unwrap(),
+        "1970-01-01 00:33:20 STD +0000"
+    );
+    let localized = DateTimeFormat::new(DatePattern::parse("%a %b %A %B").unwrap())
+        .with_locale(DateLocale::Spanish)
+        .with_output_zone(fm_clock::production::TzifZone::from_bytes(&zone_bytes()).unwrap());
+    assert_eq!(
+        localized.format_value(&DataValue::Integer(1500)).unwrap(),
+        "jue ene jueves enero"
+    );
+}
+
+#[test]
+fn time_zone_database_loads_validated_iana_names() {
+    let root = std::env::temp_dir().join(format!(
+        "fm-data-tzdb-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("America")).unwrap();
+    std::fs::write(root.join("America/Test"), zone_bytes()).unwrap();
+    let database = TimeZoneDatabase::new(&root);
+    let zone = database.load("America/Test").unwrap();
+    assert_eq!(zone.offset_at(1500).unwrap().abbreviation, "DST");
+    for name in [
+        "",
+        "/America/Test",
+        "../Test",
+        "America/../Test",
+        "America//Test",
+        "America\\Test",
+    ] {
+        assert_eq!(
+            database.load(name),
+            Err(TimeZoneDatabaseError::InvalidName(name.to_owned())),
+            "{name:?}"
+        );
+    }
+    assert!(matches!(
+        database.load("America/Missing"),
+        Err(TimeZoneDatabaseError::Tzif(_))
+    ));
+    assert!(!TimeZoneDatabase::system().root().as_os_str().is_empty());
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

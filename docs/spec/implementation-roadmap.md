@@ -5327,8 +5327,12 @@ allow-list, length limit, required host for HTTP), and visibility fields
 (explicit truth values, non-empty, exact numeric comparison, inversion).
 Formatted fields render exact fixed-decimal numbers with selectable rounding,
 separators, sign style, and affixes without floating point, and dates from
-ISO-8601 text or Unix seconds at a caller-supplied fixed UTC offset through a
-bounded strftime-like pattern. Bindings can follow the cursor-selected row. A
+ISO-8601 text or Unix seconds at a caller-supplied fixed UTC offset or through
+a parsed IANA `TZif` output zone (`TzifZone`, loaded by a bounded
+`TimeZoneDatabase` from `TZDIR` or `/usr/share/zoneinfo` with strict zone-name
+validation) through a bounded strftime-like pattern with English or Spanish
+month, weekday, and AM/PM names (`DateLocale`). Bindings can follow the
+cursor-selected row. A
 preview state stages a result with a per-field change list against live values
 and commits atomically with a revision counter, stale-stage detection, and a
 choice between refusing errored results and keeping live values for failed
@@ -5390,9 +5394,9 @@ also persists the staged preview (base revision, staged next values, and
 per-field report diagnostics), so a staged preview survives a daemon restart:
 the daemon syncs the staged document on stage, restores it on load, and reports
 the restored staged changes through `title_preview_state_request`. Remaining
-gaps: there is no time-zone database or localization; image URIs are never
-fetched; and row-cursor binding exists in `fm-data` but not on the wire or in
-Studio. `GX-005` remains planned.
+gaps: there is no bundled fallback time-zone database when the host has no
+zoneinfo files, image URIs are never fetched, and row-cursor binding exists in
+`fm-data` but not on the wire or in Studio. `GX-005` remains planned.
 
 Current implementation boundary for item 5: `fm-playback` provides a
 fixture-backed `ListPlayer` that advances once per monotonic engine frame tick
