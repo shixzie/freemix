@@ -89,8 +89,8 @@ use fm_auth::{AuthorizationDenial, CommandClass, Policy, Principal};
 use fm_command::{CommandReceipt, DurableEvent, IdempotencyKey, RejectionCode, Revision};
 use fm_engine::{
     EditLockScope as EngineEditLockScope, Engine, EngineAcceptance, EngineActionMotion,
-    EngineAudioMixerUpdate, EngineCommand, EngineCommandOutcome, EngineError, EngineEvent,
-    EngineFadeToBlackState, EngineInputAudioStripState, EngineInputSource,
+    EngineAudioMixerUpdate, EngineCommand, EngineCommandOutcome, EngineCrawlOperation, EngineError,
+    EngineEvent, EngineFadeToBlackState, EngineInputAudioStripState, EngineInputSource,
     EngineManualTransitionKind, EngineManualTransitionPosition, EngineManualTransitionState,
     EnginePrepareOutcome, EngineScoreboardOperation, EngineScoreboardPreset, EngineSnapshot,
     EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy, FrameResult,
@@ -3763,6 +3763,7 @@ const fn command_class(payload: &CommandPayload) -> CommandClass {
         | CommandPayload::SetTitleRow { .. }
         | CommandPayload::TitlePreview { .. }
         | CommandPayload::Scoreboard { .. }
+        | CommandPayload::Crawl { .. }
         | CommandPayload::SetTitleFieldExposure { .. }
         | CommandPayload::SetShortcut { .. }
         | CommandPayload::RemoveShortcut { .. }
@@ -4070,6 +4071,7 @@ fn engine_command(payload: &CommandPayload) -> EngineCommand {
         | CommandPayload::SetTitleRow { .. }
         | CommandPayload::TitlePreview { .. }
         | CommandPayload::Scoreboard { .. }
+        | CommandPayload::Crawl { .. }
         | CommandPayload::TakeTitle { .. }
         | CommandPayload::TitleOffAir { .. }) => title_engine_command(payload),
         payload @ CommandPayload::SetTitleFieldExposure { .. } => {
@@ -4166,6 +4168,14 @@ fn title_engine_command(payload: &CommandPayload) -> EngineCommand {
                 .map(|value| (value.field.clone(), value.value.clone()))
                 .collect(),
             keep_live: *keep_live,
+        },
+        CommandPayload::Crawl { input, operation } => EngineCommand::Crawl {
+            input: input.to_domain(),
+            operation: match operation {
+                fm_protocol::CrawlOperation::SetTexts { texts } => EngineCrawlOperation::SetTexts {
+                    texts: texts.clone(),
+                },
+            },
         },
         CommandPayload::Scoreboard { input, operation } => EngineCommand::Scoreboard {
             input: input.to_domain(),

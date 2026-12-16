@@ -3211,7 +3211,7 @@ fn an_end_trigger_retry_is_dropped_once_its_clip_is_sought_back() {
 }
 
 
-/// GX-005, Protocol 2.176: title preview stage/commit commands persist the
+/// GX-005, Protocol 2.177: title preview stage/commit commands persist the
 /// canonical preview document with the live title fields, restore both into
 /// a fresh engine, and build the wire status answer.
 #[test]
@@ -3389,7 +3389,7 @@ fn title_preview_commands_persist_restore_and_report_state() {
         .is_none());
 }
 
-/// GX-003, Protocol 2.176: scoreboard init/action commands persist the
+/// GX-003, Protocol 2.177: scoreboard init/action commands persist the
 /// canonical scoreboard document, restore into a fresh engine, and map into
 /// the wire status state.
 #[test]
@@ -3590,5 +3590,159 @@ fn scoreboard_commands_persist_restore_and_report_state() {
             .team(fm_titles::TeamSide::Home)
             .score,
         3
+    );
+}
+
+/// GX-003, Protocol 2.177: crawl documents restore into the engine, crawl
+/// item text updates sync back to project.json, and a fresh engine restores
+/// the updated crawl.
+#[test]
+#[allow(clippy::too_many_lines)] // one restore, update, and re-restore lifecycle
+fn crawl_commands_persist_and_restore_item_texts() {
+    let baseline = test_project();
+    let frame_rate = FrameRate::new(25, 1).unwrap();
+    let snapshot = fm_titles::CrawlSnapshot {
+        config: fm_titles::CrawlConfig {
+            mode: fm_titles::CrawlMode::Crawl,
+            bounds: fm_titles::Bounds {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 40,
+            },
+            speed: fm_titles::CrawlSpeed::new(60, 1).unwrap(),
+            frame_rate,
+            start_frame: 0,
+            separator: " | ".into(),
+            gap_px: 16,
+            font: fm_titles::FontStyle {
+                family: "Sans".into(),
+                size_px: 20,
+            },
+            fill: fm_titles::Color::new(255, 255, 255, 255),
+            background: None,
+            opacity: 255,
+            alignment: fm_titles::Alignment::default(),
+        },
+        items: vec![
+            fm_titles::CrawlItemSnapshot {
+                text: "Old one".into(),
+                fill: Some(fm_titles::Color::new(255, 0, 0, 255)),
+                logo: None,
+            },
+            fm_titles::CrawlItemSnapshot {
+                text: "Old two".into(),
+                fill: None,
+                logo: None,
+            },
+        ],
+    };
+    let template = fm_titles::TitleTemplate {
+        id: fm_titles::TemplateId::new(NonZeroU128::new(9).unwrap()),
+        name: "Lower".into(),
+        width: 64,
+        height: 18,
+        background: fm_titles::Color::TRANSPARENT,
+        fields: Vec::new(),
+        elements: Vec::new(),
+        animation: fm_titles::TitleAnimation::default(),
+    };
+    let mut project = baseline.project().clone();
+    project.add_input(Input {
+        id: test_input_id(3),
+        name: "Crawl title".into(),
+        kind: InputKind::Title(fm_model::TitleInput {
+            template_uri: "asset://titles/crawl.fmtitle".into(),
+            field_revision: 0,
+            fields: Vec::new(),
+        }),
+        required_capabilities: Vec::new(),
+    });
+    project
+        .set_crawl_document(test_input_id(3), snapshot.to_document())
+        .unwrap();
+    let mut durable = StoredProject::from_project(
+        project,
+        baseline.runtime_routing(),
+        ProjectPosition::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let assets = BundleAssets {
+        titles: [(test_input_id(3), template)].into(),
+        luts: std::collections::BTreeMap::new(),
+        assets_root: None,
+    };
+    let restored = restore_engine_with_titles(&durable, &assets).unwrap();
+    assert_eq!(
+        restored
+            .show()
+            .title(test_input_id(3))
+            .unwrap()
+            .crawl
+            .as_ref()
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    let mut control = ControlService::new(
+        restored,
+        Policy::development(),
+        "unit-engine",
+        "unit-log",
+        ControlLimits::default(),
+    );
+    let server = test_server(&control);
+    let store = CountingSaver::default();
+    let outcome = execute_durable_command(
+        &mut control,
+        &store,
+        &mut durable,
+        &operator(),
+        &server,
+        &test_command(
+            "crawl-texts",
+            "crawl-texts-key",
+            CommandPayload::Crawl {
+                input: fm_protocol::WireInputId::from_domain(test_input_id(3)),
+                operation: fm_protocol::CrawlOperation::SetTexts {
+                    texts: vec!["New one".into(), "New two".into()],
+                },
+            },
+        ),
+        0,
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome.submission.output.result,
+        CommandResult::Accepted { .. }
+    ));
+    let document = durable
+        .project()
+        .crawl_document(test_input_id(3))
+        .expect("the crawl document persisted");
+    let stored = fm_titles::CrawlSnapshot::from_document(document).unwrap();
+    assert_eq!(stored.items[0].text, "New one");
+    assert_eq!(
+        stored.items[0].fill,
+        Some(fm_titles::Color::new(255, 0, 0, 255))
+    );
+    assert_eq!(stored.items[1].text, "New two");
+    let fresh = restore_engine_with_titles(&durable, &assets).unwrap();
+    let crawl = fresh
+        .show()
+        .title(test_input_id(3))
+        .unwrap()
+        .crawl
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        crawl
+            .items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        ["New one", "New two"]
     );
 }

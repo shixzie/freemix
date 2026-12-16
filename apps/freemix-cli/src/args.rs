@@ -1215,6 +1215,22 @@ pub enum Command {
         key: Option<String>,
         expected_revision: Option<u64>,
     },
+    /// `remote-crawl <address> <input> status`: read a title's crawl state
+    /// (GX-003).
+    RemoteCrawl {
+        address: SocketAddr,
+        input: u128,
+    },
+    /// `remote-crawl-apply-table <address> <input> <table> --field <column>`:
+    /// replace a daemon crawl's item texts from one table column (GX-003).
+    RemoteCrawlApplyTable {
+        address: SocketAddr,
+        input: u128,
+        table: PathBuf,
+        field: String,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
     /// `remote-scoreboard <address> <input> status`: read a title's
     /// scoreboard state (GX-003).
     RemoteScoreboard {
@@ -3245,6 +3261,56 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 row,
                 row_number,
                 keep_live,
+                key,
+                expected_revision,
+            })
+        }
+        "remote-crawl" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let input = number(&required(&mut arguments, "input")?, "input")?;
+            match required(&mut arguments, "operation")?.as_str() {
+                "status" => {}
+                other => {
+                    return Err(ArgsError::InvalidChoice {
+                        field: "operation",
+                        value: other.to_owned(),
+                    });
+                }
+            }
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteCrawl { address, input })
+        }
+        "remote-crawl-apply-table" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let input = number(&required(&mut arguments, "input")?, "input")?;
+            let table = required_path(&mut arguments, "table path")?;
+            let mut field = None;
+            let mut key = None;
+            let mut expected_revision = None;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--field" => field = Some(required(&mut arguments, "field name")?),
+                    "--key" => {
+                        let value = required(&mut arguments, "idempotency key")?;
+                        if value.trim().is_empty() {
+                            return Err(ArgsError::BlankValue("idempotency key"));
+                        }
+                        key = Some(value);
+                    }
+                    "--expect" => {
+                        expected_revision = Some(number(
+                            &required(&mut arguments, "expected revision")?,
+                            "expected revision",
+                        )?);
+                    }
+                    _ => return Err(ArgsError::UnknownOption(option)),
+                }
+            }
+            Ok(Command::RemoteCrawlApplyTable {
+                address,
+                input,
+                table,
+                field: field.ok_or(ArgsError::MissingValue("--field"))?,
                 key,
                 expected_revision,
             })

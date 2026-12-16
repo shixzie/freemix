@@ -247,8 +247,8 @@ commands = ["cargo test -p fm-titles --test title_designer"]
 [[tests]]
 id = "accept-gx-003"
 state = "present"
-paths = ["crates/features/fm-titles/tests/crawl_scoreboard.rs", "crates/foundation/fm-protocol/tests/scoreboards.rs", "crates/services/fm-engine/tests/titles.rs", "apps/freemixd/src/sessions.rs", "apps/freemix-cli/src/scoreboard.rs"]
-commands = ["cargo test -p fm-titles --test crawl_scoreboard", "cargo test -p fm-protocol --test scoreboards", "cargo test -p fm-engine --test titles"]
+paths = ["crates/features/fm-titles/tests/crawl_scoreboard.rs", "crates/foundation/fm-protocol/tests/scoreboards.rs", "crates/foundation/fm-protocol/tests/crawls.rs", "crates/services/fm-engine/tests/titles.rs", "apps/freemixd/src/sessions.rs", "apps/freemix-cli/src/scoreboard.rs", "apps/freemix-cli/src/crawl_table.rs"]
+commands = ["cargo test -p fm-titles --test crawl_scoreboard", "cargo test -p fm-protocol --test scoreboards", "cargo test -p fm-protocol --test crawls", "cargo test -p fm-engine --test titles"]
 [[tests]]
 id = "accept-gx-004"
 state = "present"

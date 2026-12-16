@@ -164,6 +164,8 @@ pub struct EngineTitle {
     pub preview: fm_data::PreviewState,
     /// GX-003 operator scoreboard state, when this title has one.
     pub scoreboard: Option<fm_titles::Scoreboard>,
+    /// GX-003 persisted ticker crawl configuration and items, when present.
+    pub crawl: Option<fm_titles::CrawlSnapshot>,
 }
 
 impl EngineTitle {
@@ -177,6 +179,7 @@ impl EngineTitle {
             template: None,
             preview: fm_data::PreviewState::new(fm_data::StagePolicy::RequireComplete),
             scoreboard: None,
+            crawl: None,
         }
     }
 
@@ -191,6 +194,13 @@ impl EngineTitle {
     #[must_use]
     pub fn with_scoreboard(mut self, scoreboard: Option<fm_titles::Scoreboard>) -> Self {
         self.scoreboard = scoreboard;
+        self
+    }
+
+    /// The title with an optional restored crawl snapshot (GX-003).
+    #[must_use]
+    pub fn with_crawl(mut self, crawl: Option<fm_titles::CrawlSnapshot>) -> Self {
+        self.crawl = crawl;
         self
     }
 

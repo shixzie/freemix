@@ -16,7 +16,7 @@ use crate::table_row::read_rows;
 use fm_persistence::ProjectStore;
 
 /// Applies `field` from every row of `table` to the crawl stored on `input`.
-pub(crate) fn apply_table(path: &Path, input: u128, table: &Path, field: &str) -> AppResult<()> {
+fn table_texts(table: &Path, field: &str) -> AppResult<Vec<String>> {
     if field.is_empty() {
         return Err(AppFailure("crawl table field cannot be empty".into()).into());
     }
@@ -68,7 +68,11 @@ pub(crate) fn apply_table(path: &Path, input: u128, table: &Path, field: &str) -
         ))
         .into());
     }
+    Ok(texts)
+}
 
+pub(crate) fn apply_table(path: &Path, input: u128, table: &Path, field: &str) -> AppResult<()> {
+    let texts = table_texts(table, field)?;
     let stored = load_stored_project(path)?;
     let input = input_id(input)?;
     let document = stored
@@ -91,4 +95,48 @@ pub(crate) fn apply_table(path: &Path, input: u128, table: &Path, field: &str) -
         snapshot.items.len()
     );
     Ok(())
+}
+
+/// Reads a daemon title's crawl state and prints its canonical document.
+pub(crate) fn remote_status(address: std::net::SocketAddr, input: u128) -> AppResult<()> {
+    let input = input_id(input)?;
+    let response = crate::remote::crawl_state(address, input)?;
+    print_status(input, &response);
+    Ok(())
+}
+
+/// Applies one table column to the daemon title's crawl and prints its state.
+pub(crate) fn remote_apply_table(
+    address: std::net::SocketAddr,
+    input: u128,
+    table: &Path,
+    field: &str,
+    key: Option<String>,
+    expected_revision: Option<u64>,
+) -> AppResult<()> {
+    let input = input_id(input)?;
+    let texts = table_texts(table, field)?;
+    crate::remote::crawl_command(
+        address,
+        input,
+        fm_protocol::CrawlOperation::SetTexts { texts },
+        key,
+        expected_revision,
+    )?;
+    let response = crate::remote::crawl_state(address, input)?;
+    print_status(input, &response);
+    Ok(())
+}
+
+fn print_status(input: fm_types::InputId, response: &fm_protocol::CrawlStateResponse) {
+    match &response.document {
+        Some(document) => println!(
+            "crawl: input={input} frame={} distance_px={} present=true document=\n{document}",
+            response.frame, response.distance_px
+        ),
+        None => println!(
+            "crawl: input={input} frame={} distance_px={} present=false",
+            response.frame, response.distance_px
+        ),
+    }
 }

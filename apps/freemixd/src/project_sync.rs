@@ -576,6 +576,17 @@ pub(crate) fn sync_project_titles(
         } else {
             project.remove_scoreboard_document(input);
         }
+        if let Some(crawl) = &title.crawl {
+            project
+                .set_crawl_document(input, crawl.to_document())
+                .map_err(|error| {
+                    AppFailure(format!(
+                        "title input {input} crawl could not be persisted: {error:?}"
+                    ))
+                })?;
+        } else {
+            project.remove_crawl_document(input);
+        }
     }
     Ok(())
 }

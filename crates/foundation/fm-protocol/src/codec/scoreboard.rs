@@ -1,4 +1,4 @@
-//! Scoreboard command entries and status helpers (GX-003, Protocol 2.176).
+//! Scoreboard command entries and status helpers (GX-003, Protocol 2.177).
 
 use crate::{CodecError, ScoreboardEntry};
 

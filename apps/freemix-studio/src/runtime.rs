@@ -172,7 +172,7 @@ pub struct StudioRuntime {
     /// The latest alias-effect read refusal, with its input.
     alias_effects_error: Option<(fm_types::InputId, String)>,
     /// The latest title data-binding preview state per title (GX-005,
-    /// Protocol 2.176), from reads and post-operation refreshes.
+    /// Protocol 2.177), from reads and post-operation refreshes.
     title_preview_states:
         std::collections::BTreeMap<fm_types::InputId, fm_protocol::TitlePreviewStateResponse>,
     /// The preview-state read awaiting an answer, with its input and send time.
@@ -924,7 +924,7 @@ impl StudioRuntime {
     }
 
     /// Every title's latest data-binding preview state learned by this
-    /// session (GX-005, Protocol 2.176).
+    /// session (GX-005, Protocol 2.177).
     #[must_use]
     pub(crate) fn title_preview_states(
         &self,
@@ -942,7 +942,7 @@ impl StudioRuntime {
     }
 
     /// Asks the daemon for `input`'s current data-binding preview state
-    /// (GX-005, Protocol 2.176) without blocking; the answer arrives as
+    /// (GX-005, Protocol 2.177) without blocking; the answer arrives as
     /// [`SessionEvent::TitlePreviewStateResponse`].
     pub(crate) fn request_title_preview_state(&mut self, input: fm_types::InputId) -> bool {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

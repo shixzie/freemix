@@ -178,6 +178,17 @@ pub(crate) fn restore_titles(
             }
             None => None,
         };
+        let crawl = match project.crawl_document(input.id) {
+            Some(document) => Some(fm_titles::CrawlSnapshot::from_document(document).map_err(
+                |error| {
+                    AppFailure(format!(
+                        "title input {} crawl is invalid: {error}",
+                        input.id
+                    ))
+                },
+            )?),
+            None => None,
+        };
         // Every title input naming the same stored template shares one
         // animation, keyed by its URI (GX-011).
         show.set_title(
@@ -185,7 +196,8 @@ pub(crate) fn restore_titles(
             EngineTitle::new(template.name.clone(), fields)
                 .with_template(title.template_uri.clone(), template.clone())
                 .with_preview(preview)
-                .with_scoreboard(scoreboard),
+                .with_scoreboard(scoreboard)
+                .with_crawl(crawl),
         )?;
     }
     Ok(())

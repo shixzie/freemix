@@ -5,9 +5,10 @@ use core::num::NonZeroU128;
 use fm_clock::ClockDomainId;
 use fm_command::{CommandEnvelope, IdempotencyKey, Rejection, RejectionCode};
 use fm_engine::{
-    EditLockScope, Engine, EngineCommand, EngineCommandKind, EngineCommandOutcome, EngineEvent,
-    EngineScoreboardOperation, EngineScoreboardPreset, EngineTitle, EngineTitlePreviewOperation,
-    EngineTitlePreviewPolicy, ShowError, ShowState, TitleAirRequirement, TitleRejectionKind,
+    EditLockScope, Engine, EngineCommand, EngineCommandKind, EngineCommandOutcome,
+    EngineCrawlOperation, EngineEvent, EngineScoreboardOperation, EngineScoreboardPreset,
+    EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy, ShowError, ShowState,
+    TitleAirRequirement, TitleRejectionKind,
 };
 use fm_switcher::{OverlayChannelId, OverlayTransitionKind};
 use fm_titles::{
@@ -1318,6 +1319,91 @@ fn a_title_scoreboard_publishes_canonical_fields_atomically() {
         .as_ref()
         .unwrap();
     assert_eq!(board.revision(), 2);
+}
+
+#[test]
+fn a_title_crawl_restores_and_replaces_item_texts_preserving_style() {
+    let config = fm_titles::CrawlConfig {
+        mode: fm_titles::CrawlMode::Crawl,
+        bounds: Bounds {
+            x: 0,
+            y: 0,
+            width: 320,
+            height: 40,
+        },
+        speed: fm_titles::CrawlSpeed::new(60, 1).unwrap(),
+        frame_rate: FrameRate::new(25, 1).unwrap(),
+        start_frame: 0,
+        separator: " | ".into(),
+        gap_px: 16,
+        font: fm_titles::FontStyle {
+            family: "Sans".into(),
+            size_px: 20,
+        },
+        fill: Color::new(255, 255, 255, 255),
+        background: None,
+        opacity: 255,
+        alignment: fm_titles::Alignment::default(),
+    };
+    let snapshot = fm_titles::CrawlSnapshot {
+        config,
+        items: vec![
+            fm_titles::CrawlItemSnapshot {
+                text: "one".into(),
+                fill: Some(Color::new(255, 0, 0, 255)),
+                logo: None,
+            },
+            fm_titles::CrawlItemSnapshot {
+                text: "two".into(),
+                fill: None,
+                logo: Some(fm_titles::CrawlLogoSnapshot {
+                    asset: "asset://logos/two.png".into(),
+                    width_px: 24,
+                }),
+            },
+        ],
+    };
+    let mut show = show();
+    show.set_title(input(TITLE), title().with_crawl(Some(snapshot)))
+        .unwrap();
+    let mut engine = engine_with(show);
+    let outcome = execute(
+        &mut engine,
+        "crawl-texts",
+        EngineCommand::Crawl {
+            input: input(TITLE),
+            operation: EngineCrawlOperation::SetTexts {
+                texts: vec!["First headline".into(), "Second headline".into()],
+            },
+        },
+    );
+    assert_accepted(&outcome);
+    let crawl = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .crawl
+        .as_ref()
+        .unwrap();
+    assert_eq!(crawl.items.len(), 2);
+    assert_eq!(crawl.items[0].text, "First headline");
+    assert_eq!(crawl.items[0].fill, Some(Color::new(255, 0, 0, 255)));
+    assert_eq!(crawl.items[1].text, "Second headline");
+    assert_eq!(
+        crawl.items[1].logo.as_ref().map(|logo| logo.asset.as_str()),
+        Some("asset://logos/two.png")
+    );
+    let missing = execute(
+        &mut engine,
+        "crawl-missing",
+        EngineCommand::Crawl {
+            input: input(OTHER_TITLE),
+            operation: EngineCrawlOperation::SetTexts {
+                texts: vec!["x".into()],
+            },
+        },
+    );
+    assert_eq!(rejection(&missing).code, RejectionCode::NotFound);
 }
 
 #[test]

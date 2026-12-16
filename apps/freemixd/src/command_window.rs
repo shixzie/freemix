@@ -1737,6 +1737,7 @@ pub(crate) fn command_base_ticks(
         | CommandPayload::SetTitleRow { .. }
         | CommandPayload::TitlePreview { .. }
         | CommandPayload::Scoreboard { .. }
+        | CommandPayload::Crawl { .. }
         | CommandPayload::ReorderInputs { .. }
         | CommandPayload::SetInputAudioStrip { .. }
         | CommandPayload::SelectPreview { .. }

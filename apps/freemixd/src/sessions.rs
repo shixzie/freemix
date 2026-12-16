@@ -2727,7 +2727,7 @@ struct Runtime<'a> {
 
 impl Runtime<'_> {
     /// One title's data-binding preview state for a read-only status request
-    /// (GX-005, Protocol 2.176).
+    /// (GX-005, Protocol 2.177).
     fn title_preview_state(
         &self,
         request: &fm_protocol::TitlePreviewStateRequest,
@@ -2742,8 +2742,32 @@ impl Runtime<'_> {
         ))
     }
 
+    /// One title's crawl state for a read-only status request (GX-003,
+    /// Protocol 2.177).
+    fn crawl_state(
+        &self,
+        request: &fm_protocol::CrawlStateRequest,
+    ) -> Option<fm_protocol::CrawlStateResponse> {
+        let control = self.control.borrow();
+        let input = request.input.to_domain();
+        let title = control.show().title(input)?;
+        let frame = control.frame_cursor();
+        let (distance_px, document) = match &title.crawl {
+            Some(crawl) => (crawl.config.distance_at(frame), Some(crawl.to_document())),
+            None => (0, None),
+        };
+        Some(fm_protocol::CrawlStateResponse {
+            protocol: request.protocol,
+            request_id: request.request_id.clone(),
+            input: request.input,
+            frame,
+            distance_px,
+            document,
+        })
+    }
+
     /// One title's scoreboard state for a read-only status request (GX-003,
-    /// Protocol 2.176).
+    /// Protocol 2.177).
     fn scoreboard_state(
         &self,
         request: &fm_protocol::ScoreboardStateRequest,
@@ -3392,6 +3416,28 @@ impl Runtime<'_> {
                     .borrow_mut()
                     .configure(request, self.bundle_root);
                 peer.reply(WireMessage::TitleRowSourceResponse(response))?;
+                Ok(())
+            }
+            WireMessage::CrawlStateRequest(request) => {
+                match self.crawl_state(&request) {
+                    Some(response) => {
+                        peer.reply(WireMessage::CrawlStateResponse(response))?;
+                    }
+                    None => {
+                        peer.reply(WireMessage::Error(ErrorMessage {
+                            request_id: Some(request.request_id),
+                            current_revision: Some(
+                                self.control.borrow().diagnostics().current_revision,
+                            ),
+                            error: StructuredError {
+                                code: "crawl_unavailable".into(),
+                                message: format!("input {} is not a title", request.input),
+                                fields: Vec::new(),
+                                retryable: false,
+                            },
+                        }))?;
+                    }
+                }
                 Ok(())
             }
             WireMessage::ScoreboardStateRequest(request) => {

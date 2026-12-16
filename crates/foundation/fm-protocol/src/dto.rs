@@ -1604,6 +1604,34 @@ pub struct TitleRowSourceResponse {
     pub error: Option<String>,
 }
 
+/// One protocol ticker crawl operation (GX-003, Protocol 2.177).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CrawlOperation {
+    /// Replaces every crawl item's text, preserving per-position style.
+    SetTexts { texts: Vec<String> },
+}
+
+/// A client's read-only request for one title's crawl state (GX-003,
+/// Protocol 2.177).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrawlStateRequest {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+}
+
+/// The daemon's answer to a [`CrawlStateRequest`]: the canonical crawl
+/// document, if the title has one, and the crawl's distance at `frame`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrawlStateResponse {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+    pub frame: u64,
+    pub distance_px: u64,
+    pub document: Option<String>,
+}
+
 /// One sport preset for a protocol scoreboard (GX-003, Protocol 2.176).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScoreboardPreset {
@@ -2132,6 +2160,11 @@ pub enum CommandPayload {
     Scoreboard {
         input: WireInputId,
         operation: ScoreboardOperation,
+    },
+    /// Updates a title's persisted ticker crawl (GX-003, Protocol 2.177).
+    Crawl {
+        input: WireInputId,
+        operation: CrawlOperation,
     },
     /// Applies field values to an off-air title and takes it onto `channel`
     /// in the same revision.
@@ -3947,6 +3980,10 @@ pub enum WireMessage {
     ScoreboardStateRequest(ScoreboardStateRequest),
     /// The daemon's answer to a [`ScoreboardStateRequest`].
     ScoreboardStateResponse(ScoreboardStateResponse),
+    /// A client's read-only crawl state request (GX-003, Protocol 2.177).
+    CrawlStateRequest(CrawlStateRequest),
+    /// The daemon's answer to a [`CrawlStateRequest`].
+    CrawlStateResponse(CrawlStateResponse),
     /// A client's request for one frozen input's PNG (SW-016, Protocol
     /// 2.164).
     FrozenStillRequest(FrozenStillRequest),

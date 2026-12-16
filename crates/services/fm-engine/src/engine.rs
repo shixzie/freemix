@@ -237,6 +237,13 @@ impl EngineScoreboardPreset {
     }
 }
 
+/// One ticker crawl operation (GX-003).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EngineCrawlOperation {
+    /// Replaces every crawl item's text, preserving style at each position.
+    SetTexts { texts: Vec<String> },
+}
+
 /// One operator scoreboard operation (GX-003).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EngineScoreboardOperation {
@@ -472,6 +479,11 @@ pub enum EngineCommand {
     Scoreboard {
         input: InputId,
         operation: EngineScoreboardOperation,
+    },
+    /// Updates a title's persisted ticker crawl (GX-003).
+    Crawl {
+        input: InputId,
+        operation: EngineCrawlOperation,
     },
     /// Applies field values to an off-air title and takes it onto an overlay
     /// channel. The fields change at acceptance, before the overlay realizes,
@@ -917,6 +929,11 @@ pub enum EngineEvent {
     /// A title's scoreboard was initialized or operated (GX-003); the
     /// board afterwards is read from [`ShowState::title`].
     ScoreboardChanged {
+        input: InputId,
+    },
+    /// A title's crawl items were updated (GX-003); the crawl afterwards is
+    /// read from [`ShowState::title`].
+    CrawlChanged {
         input: InputId,
     },
     /// A playlist command was accepted for `frame`. `cue` is the entry it
@@ -4797,6 +4814,9 @@ impl EngineMutation {
                 operation,
             );
         }
+        if let EngineCommand::Crawl { input, operation } = &self.command {
+            return apply_crawl_mutation(state, events, self.target_frame, *input, operation);
+        }
         if let EngineCommand::TitleAnimation(edit) = &self.command {
             crate::title_animation::apply(state, edit, self.title_clip_bound)?;
             events.push(EngineEvent::TitleAnimationChanged { input: edit.input });
@@ -5527,6 +5547,7 @@ impl EngineMutation {
             }
             EngineCommand::Grade(_)
             | EngineCommand::Scoreboard { .. }
+            | EngineCommand::Crawl { .. }
             | EngineCommand::TitleAnimation(_)
             | EngineCommand::TitleExposure(_)
             | EngineCommand::SceneAnimation(_)
@@ -6234,6 +6255,7 @@ fn apply_runtime(
             | EngineCommand::SetTitleRow { .. }
             | EngineCommand::SetTitlePreview { .. }
             | EngineCommand::Scoreboard { .. }
+            | EngineCommand::Crawl { .. }
             | EngineCommand::Grade(_)
             | EngineCommand::TitleAnimation(_)
             | EngineCommand::TitleExposure(_)
@@ -6458,6 +6480,7 @@ fn apply_runtime(
         }
         EngineCommand::Grade(_)
         | EngineCommand::Scoreboard { .. }
+        | EngineCommand::Crawl { .. }
         | EngineCommand::TitleAnimation(_)
         | EngineCommand::TitleExposure(_)
         | EngineCommand::SceneAnimation(_)
@@ -6716,7 +6739,8 @@ fn runtime_transition_kind(show: &ShowState, command: &EngineCommand) -> Option<
         | EngineCommand::StopScript { .. }
         | EngineCommand::SetShortcut { .. }
         | EngineCommand::FireShortcut { .. }
-        | EngineCommand::Scoreboard { .. } => None,
+        | EngineCommand::Scoreboard { .. }
+        | EngineCommand::Crawl { .. } => None,
     }
 }
 
@@ -7019,6 +7043,49 @@ fn title_off_air_channel(
         (Some(channel), None) => Ok(channel),
         (Some(_), Some(_)) => Err(TitleRejection::OnMultipleOverlays(input)),
     }
+}
+
+fn apply_crawl_mutation(
+    state: &mut ShowState,
+    events: &mut Vec<EngineEvent>,
+    target_frame: FrameNumber,
+    input: InputId,
+    operation: &EngineCrawlOperation,
+) -> Result<EngineAcceptance, Rejection> {
+    let title = state
+        .title_mut(input)
+        .ok_or_else(|| TitleRejection::UnknownTitle(input).into_rejection())?;
+    let snapshot = title.crawl.as_ref().ok_or_else(|| {
+        Rejection::new(
+            RejectionCode::NotFound,
+            format!("title {input} has no crawl"),
+        )
+        .with_field(FieldIssue::new(
+            "input",
+            "no_crawl",
+            "the title has no crawl",
+        ))
+    })?;
+    let mut updated = snapshot.clone();
+    match operation {
+        EngineCrawlOperation::SetTexts { texts } => {
+            updated
+                .set_item_texts(texts.clone())
+                .map_err(|error| crawl_rejection(&error))?;
+        }
+    }
+    title.crawl = Some(updated);
+    events.push(EngineEvent::CrawlChanged { input });
+    Ok(EngineAcceptance { target_frame })
+}
+
+fn crawl_rejection(error: &fm_titles::CrawlDocumentError) -> Rejection {
+    let message = error.to_string();
+    Rejection::new(RejectionCode::InvalidCommand, message.clone()).with_field(FieldIssue::new(
+        "texts",
+        "invalid_crawl",
+        message,
+    ))
 }
 
 fn apply_scoreboard_mutation(

@@ -289,6 +289,25 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                 }
             }
         }
+        WireMessage::CrawlStateRequest(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("crawl_state_request");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+        }
+        WireMessage::CrawlStateResponse(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("crawl_state_response");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+            record.field("frame", message.frame)?;
+            record.field("distance_px", message.distance_px)?;
+            if let Some(document) = &message.document {
+                record.field_str("document", document)?;
+            }
+        }
         WireMessage::FrozenStillRequest(message) => {
             validate_request_id(&message.request_id)?;
             record.kind("frozen_still_request");
@@ -749,6 +768,7 @@ fn encode_command(record: &mut Record, message: &CommandMessage) -> Result<(), C
         | CommandPayload::SetTitleRow { .. }
         | CommandPayload::TitlePreview { .. }
         | CommandPayload::Scoreboard { .. }
+        | CommandPayload::Crawl { .. }
         | CommandPayload::TakeTitle { .. }
         | CommandPayload::TitleOffAir { .. }
         | CommandPayload::SetTitleFieldExposure { .. }) => encode_title_command(record, payload)?,
@@ -1443,6 +1463,16 @@ fn encode_title_command(record: &mut Record, payload: &CommandPayload) -> Result
                     record.field("action", "action")?;
                     record.field("scoreboard_revision", expected_revision)?;
                     record.field_string("entries", super::scoreboard::encode_entries(entries)?)
+                }
+            }
+        }
+        CommandPayload::Crawl { input, operation } => {
+            record.field("payload", "crawl")?;
+            record.field("input", input)?;
+            match operation {
+                crate::CrawlOperation::SetTexts { texts } => {
+                    record.field("action", "set_texts")?;
+                    record.field_string("texts", super::scoreboard::encode_strings(texts, "texts")?)
                 }
             }
         }

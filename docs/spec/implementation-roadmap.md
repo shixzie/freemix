@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.176 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.177 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4561,12 +4561,19 @@ players, rosters, and clocks; number or text for scores and period; other
 types are ignored), and every accepted init or action writes changed bound
 values into the live title fields in one field revision atomically, reporting
 `title_changed` when fields changed or a scoreboard-only event otherwise.
-Remaining gaps: the scoreboard clock settles expiry on commands and reports
-frame-derived readings in status, but no engine tick refreshes countdown
-fields or emits expiry events yet; there is no Studio scoreboard UI, crawls
-have no engine or protocol publication, and there are no feed transports,
-shortcut or control-surface wiring, or engine output for either. `GX-003`
-remains planned.
+Protocol 2.177 also wires crawls into the engine and protocol: a title's
+optional crawl is restored from its persisted canonical document, `crawl`
+`action=set_texts` replaces every item's text atomically while preserving
+per-position fill and logo styles and syncs the canonical snapshot back into
+`project.json`, and read-only `crawl_state_request/response` returns the
+canonical document and the crawl's integer distance at the engine frame. The
+CLI adds `remote-crawl` and `remote-crawl-apply-table`. Remaining gaps: the
+scoreboard clock settles expiry on commands and reports frame-derived
+readings in status, but no engine tick refreshes countdown fields or emits
+expiry events yet; crawls have no rasterized engine output or config-editing
+protocol command beyond item texts; there is no Studio scoreboard or crawl
+UI, and there are no feed transports, shortcut or control-surface wiring, or
+engine output for either. `GX-003` remains planned.
 
 Current implementation boundary for item 2: `fm-titles` provides a designer
 document model with a bounded tree of elements and nested groups whose offsets

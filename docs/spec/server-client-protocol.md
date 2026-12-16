@@ -4911,6 +4911,13 @@ displays, and running flags. Accepted scoreboard init/action commands also
 publish changed values onto canonically named title template fields as an
 ordinary `title_changed` title field update.
 
+Protocol 2.177 adds crawl engine/protocol wiring (GX-003): `command
+payload=crawl` carries `input` and `action=set_texts` with base64url `texts`
+replacing every crawl item text while preserving styles; `crawl_state_request`
+(`request_id`, `input`) is answered by `crawl_state_response` carrying the
+engine `frame`, the crawl's computed `distance_px`, and its canonical
+document when present.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

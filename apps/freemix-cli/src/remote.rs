@@ -1330,7 +1330,7 @@ pub fn title_source(
     }
 }
 
-/// Reads one title's data-binding preview state (GX-005, Protocol 2.176).
+/// Reads one title's data-binding preview state (GX-005, Protocol 2.177).
 pub(crate) fn title_preview_state(
     address: SocketAddr,
     input: InputId,
@@ -1376,7 +1376,73 @@ pub(crate) fn title_preview_state(
     }
 }
 
-/// Reads one title's scoreboard state (GX-003, Protocol 2.176).
+/// Reads one title's crawl state (GX-003, Protocol 2.177).
+pub(crate) fn crawl_state(
+    address: SocketAddr,
+    input: InputId,
+) -> RemoteResult<fm_protocol::CrawlStateResponse> {
+    let mut remote = Remote::connect(address, Role::Viewer)?;
+    let request_id = format!("cli-crawl-{}", unique_client_id()?);
+    remote.write(&WireMessage::CrawlStateRequest(
+        fm_protocol::CrawlStateRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            input: fm_protocol::WireInputId::from_domain(input),
+        },
+    ))?;
+    let deadline = Instant::now() + REMOTE_IO_TIMEOUT;
+    loop {
+        match remote.read_until(deadline)? {
+            WireMessage::CrawlStateResponse(response) => {
+                if response.request_id != request_id
+                    || response.protocol != CURRENT_PROTOCOL_VERSION
+                    || response.input != fm_protocol::WireInputId::from_domain(input)
+                {
+                    return Err(
+                        RemoteFailure("crawl response does not match the request".into()).into(),
+                    );
+                }
+                return Ok(response);
+            }
+            WireMessage::Event(event) => {
+                remote.client.intake(WireMessage::Event(event))?;
+            }
+            WireMessage::RuntimeEvent(event) => {
+                remote.client.intake(WireMessage::RuntimeEvent(event))?;
+            }
+            WireMessage::Error(error) => return Err(protocol_error(&error.error).into()),
+            _ => {
+                return Err(
+                    RemoteFailure("expected crawl_state_response from daemon".into()).into(),
+                );
+            }
+        }
+    }
+}
+
+/// Sends one crawl operation and waits for its command result (GX-003,
+/// Protocol 2.177).
+pub(crate) fn crawl_command(
+    address: SocketAddr,
+    input: InputId,
+    operation: fm_protocol::CrawlOperation,
+    key: Option<String>,
+    expected_revision: Option<u64>,
+) -> RemoteResult<()> {
+    let payload = CommandPayload::Crawl {
+        input: fm_protocol::WireInputId::from_domain(input),
+        operation,
+    };
+    let mut remote = Remote::connect(address, Role::Graphics)?;
+    let key = match key {
+        Some(key) => key,
+        None => implicit_key(&payload)?,
+    };
+    remote.send_command(payload, key, expected_revision)?;
+    Ok(())
+}
+
+/// Reads one title's scoreboard state (GX-003, Protocol 2.177).
 pub(crate) fn scoreboard_state(
     address: SocketAddr,
     input: InputId,
@@ -1422,7 +1488,7 @@ pub(crate) fn scoreboard_state(
 }
 
 /// Sends one scoreboard operation and waits for its command result (GX-003,
-/// Protocol 2.176).
+/// Protocol 2.177).
 pub(crate) fn scoreboard_command(
     address: SocketAddr,
     input: InputId,
@@ -1444,7 +1510,7 @@ pub(crate) fn scoreboard_command(
 }
 
 /// Sends one title data-binding preview operation and waits for its command
-/// result (GX-005, Protocol 2.176).
+/// result (GX-005, Protocol 2.177).
 pub(crate) fn title_preview_command(
     address: SocketAddr,
     input: InputId,

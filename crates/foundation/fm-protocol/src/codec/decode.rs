@@ -453,6 +453,37 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 state,
             })
         }
+        "crawl_state_request" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            WireMessage::CrawlStateRequest(crate::CrawlStateRequest {
+                protocol,
+                request_id,
+                input: fields.canonical_input("input")?,
+            })
+        }
+        "crawl_state_response" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            WireMessage::CrawlStateResponse(crate::CrawlStateResponse {
+                protocol,
+                request_id,
+                input: fields.canonical_input("input")?,
+                frame: fields.canonical_required("frame")?,
+                distance_px: fields.canonical_required("distance_px")?,
+                document: fields.optional("document"),
+            })
+        }
         "frozen_still_request" => {
             let protocol = fields.required("protocol")?;
             let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
@@ -1362,6 +1393,7 @@ fn decode_command_payload(
         | "title_row"
         | "title_preview"
         | "scoreboard"
+        | "crawl"
         | "title_take"
         | "title_off_air"
         | "title_field_exposure") => decode_title_command(fields, title)?,
@@ -1497,6 +1529,21 @@ fn decode_title_command(fields: &mut Fields, name: &str) -> Result<CommandPayloa
             values: super::title::decode_title_row(&fields.required("values")?)?,
             keep_live: fields.boolean("keep_live")?,
         },
+        "crawl" => {
+            let action = fields.required("action")?;
+            let operation = match action.as_str() {
+                "set_texts" => crate::CrawlOperation::SetTexts {
+                    texts: super::scoreboard::decode_strings(&fields.required("texts")?, "texts")?,
+                },
+                _ => {
+                    return Err(CodecError::InvalidField {
+                        field: "action",
+                        value: action,
+                    });
+                }
+            };
+            CommandPayload::Crawl { input, operation }
+        }
         "scoreboard" => {
             let action = fields.required("action")?;
             let operation = match action.as_str() {
