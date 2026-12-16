@@ -162,6 +162,8 @@ pub struct EngineTitle {
     /// GX-005 data-binding preview state: live bound values, revision,
     /// policy, and at most one staged result.
     pub preview: fm_data::PreviewState,
+    /// GX-003 operator scoreboard state, when this title has one.
+    pub scoreboard: Option<fm_titles::Scoreboard>,
 }
 
 impl EngineTitle {
@@ -174,6 +176,7 @@ impl EngineTitle {
             timing: TitleAirTiming::default(),
             template: None,
             preview: fm_data::PreviewState::new(fm_data::StagePolicy::RequireComplete),
+            scoreboard: None,
         }
     }
 
@@ -181,6 +184,13 @@ impl EngineTitle {
     #[must_use]
     pub fn with_preview(mut self, preview: fm_data::PreviewState) -> Self {
         self.preview = preview;
+        self
+    }
+
+    /// The title with an optional restored scoreboard (GX-003).
+    #[must_use]
+    pub fn with_scoreboard(mut self, scoreboard: Option<fm_titles::Scoreboard>) -> Self {
+        self.scoreboard = scoreboard;
         self
     }
 

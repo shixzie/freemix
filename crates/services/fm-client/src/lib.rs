@@ -752,6 +752,8 @@ impl Client {
             | WireMessage::TitleRowSourceResponse(_)
             | WireMessage::TitlePreviewStateRequest(_)
             | WireMessage::TitlePreviewStateResponse(_)
+            | WireMessage::ScoreboardStateRequest(_)
+            | WireMessage::ScoreboardStateResponse(_)
             | WireMessage::FrozenStillRequest(_)
             | WireMessage::FrozenStillResponse(_)
             | WireMessage::InputThumbnailSubscription(_)
@@ -2191,7 +2193,8 @@ impl Client {
             | CommandPayload::SetSceneAnimation { .. }
             | CommandPayload::ApplySceneAnimationPreset { .. }
             | CommandPayload::StretchSceneAnimation { .. }
-            | CommandPayload::TitlePreview { .. } => None,
+            | CommandPayload::TitlePreview { .. }
+            | CommandPayload::Scoreboard { .. } => None,
         };
         self.model
             .track_command(CommandId::new(command.id.clone()), optimistic)?;

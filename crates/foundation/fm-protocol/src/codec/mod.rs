@@ -25,6 +25,7 @@ mod refusal;
 mod replay;
 mod scene_layer;
 mod scene_layout;
+mod scoreboard;
 mod screen_capture;
 mod script;
 mod secondary_mix;

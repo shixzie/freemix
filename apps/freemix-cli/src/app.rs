@@ -1303,6 +1303,35 @@ pub fn run(command: Command) -> AppResult<()> {
             key,
             expected_revision,
         )?,
+        Command::RemoteScoreboard { address, input } => crate::scoreboard::status(address, input)?,
+        Command::RemoteScoreboardInit {
+            address,
+            input,
+            preset,
+            home_name,
+            home_abbreviation,
+            away_name,
+            away_abbreviation,
+            key,
+            expected_revision,
+        } => crate::scoreboard::init(
+            address,
+            input,
+            preset,
+            home_name,
+            home_abbreviation,
+            away_name,
+            away_abbreviation,
+            key,
+            expected_revision,
+        )?,
+        Command::RemoteScoreboardAction {
+            address,
+            input,
+            entries,
+            key,
+            expected_revision,
+        } => crate::scoreboard::action(address, input, entries, key, expected_revision)?,
         Command::RemoteTitlePreview {
             address,
             input,
@@ -8511,6 +8540,9 @@ Usage:
   freemix-cli title-apply-row <show.freemix> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--preview]
   freemix-cli remote-title-source <address> <input-id> start <bundle-relative.json|csv|xlsx|ods|html|rss|atom> [--every <ms>] [--keep-live] | stop | status
   freemix-cli remote-title-row <address> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--key <idempotency-key>] [--expect <revision>]
+  freemix-cli remote-scoreboard <address> <input-id> status
+  freemix-cli remote-scoreboard-init <address> <input-id> <basketball|football|hockey|soccer> <home-name> <home-abbr> <away-name> <away-abbr> [--key <idempotency-key>] [--expect <revision>]
+  freemix-cli remote-scoreboard-action <address> <input-id> <key=value>... [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-title-preview <address> <input-id> status | discard | commit [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-title-preview <address> <input-id> stage <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--key <idempotency-key>] [--expect <revision>]
       Sends a raw data row to the daemon, which maps its values onto the

@@ -466,7 +466,7 @@ impl TitlesPanel {
         self.draw_preview_state_section(ui, l, state, presentation, intents);
     }
 
-    /// GX-005 daemon preview state (Protocol 2.175): stage the row draft,
+    /// GX-005 daemon preview state (Protocol 2.176): stage the row draft,
     /// inspect the staged changes, then commit or discard them.
     #[allow(clippy::too_many_lines)] // one preview-state block
     fn draw_preview_state_section(
@@ -2761,7 +2761,7 @@ mod tests {
         assert!(later.iter().any(|text| text == "On air 2.0 s"), "{later:?}");
     }
 
-    /// GX-005, Protocol 2.175: a title's daemon preview state draws its
+    /// GX-005, Protocol 2.176: a title's daemon preview state draws its
     /// policy, live values, and staged changes, and Commit/Discard keys.
     #[test]
     fn title_preview_state_draws_live_values_and_staged_changes() {

@@ -9,6 +9,7 @@ mod project_bundle;
 mod remote;
 mod scene_animation;
 mod scene_render;
+mod scoreboard;
 mod shortcut_sets;
 mod table_row;
 mod title_animation;

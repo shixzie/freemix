@@ -1215,6 +1215,35 @@ pub enum Command {
         key: Option<String>,
         expected_revision: Option<u64>,
     },
+    /// `remote-scoreboard <address> <input> status`: read a title's
+    /// scoreboard state (GX-003).
+    RemoteScoreboard {
+        address: SocketAddr,
+        input: u128,
+    },
+    /// `remote-scoreboard-init <address> <input> <preset> <home-name>
+    /// <home-abbreviation> <away-name> <away-abbreviation>`: create or
+    /// replace a title's scoreboard (GX-003).
+    RemoteScoreboardInit {
+        address: SocketAddr,
+        input: u128,
+        preset: fm_protocol::ScoreboardPreset,
+        home_name: String,
+        home_abbreviation: String,
+        away_name: String,
+        away_abbreviation: String,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
+    /// `remote-scoreboard-action <address> <input> <key=value>...`: apply
+    /// external scoreboard actions (GX-003).
+    RemoteScoreboardAction {
+        address: SocketAddr,
+        input: u128,
+        entries: Vec<fm_protocol::ScoreboardEntry>,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
     /// `remote-title-preview <address> <input> status|stage|discard|commit`:
     /// inspect or operate a daemon title's data-binding preview state (GX-005).
     RemoteTitlePreview {
@@ -3216,6 +3245,106 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 row,
                 row_number,
                 keep_live,
+                key,
+                expected_revision,
+            })
+        }
+        "remote-scoreboard" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let input = number(&required(&mut arguments, "input")?, "input")?;
+            match required(&mut arguments, "operation")?.as_str() {
+                "status" => {}
+                other => {
+                    return Err(ArgsError::InvalidChoice {
+                        field: "operation",
+                        value: other.to_owned(),
+                    });
+                }
+            }
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteScoreboard { address, input })
+        }
+        "remote-scoreboard-init" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let input = number(&required(&mut arguments, "input")?, "input")?;
+            let preset = match required(&mut arguments, "preset")?.as_str() {
+                "basketball" => fm_protocol::ScoreboardPreset::Basketball,
+                "football" => fm_protocol::ScoreboardPreset::AmericanFootball,
+                "hockey" => fm_protocol::ScoreboardPreset::IceHockey,
+                "soccer" => fm_protocol::ScoreboardPreset::Soccer,
+                other => {
+                    return Err(ArgsError::InvalidChoice {
+                        field: "preset",
+                        value: other.to_owned(),
+                    });
+                }
+            };
+            let home_name = required(&mut arguments, "home name")?;
+            let home_abbreviation = required(&mut arguments, "home abbreviation")?;
+            let away_name = required(&mut arguments, "away name")?;
+            let away_abbreviation = required(&mut arguments, "away abbreviation")?;
+            let (key, expected_revision) = scoreboard_tail(&mut arguments)?;
+            Ok(Command::RemoteScoreboardInit {
+                address,
+                input,
+                preset,
+                home_name,
+                home_abbreviation,
+                away_name,
+                away_abbreviation,
+                key,
+                expected_revision,
+            })
+        }
+        "remote-scoreboard-action" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let input = number(&required(&mut arguments, "input")?, "input")?;
+            let mut entries = Vec::new();
+            let mut key = None;
+            let mut expected_revision = None;
+            while let Some(argument) = arguments.next() {
+                match argument.as_str() {
+                    "--key" => {
+                        let value = required(&mut arguments, "idempotency key")?;
+                        if value.trim().is_empty() {
+                            return Err(ArgsError::BlankValue("idempotency key"));
+                        }
+                        key = Some(value);
+                    }
+                    "--expect" => {
+                        expected_revision = Some(number(
+                            &required(&mut arguments, "expected revision")?,
+                            "expected revision",
+                        )?);
+                    }
+                    option if option.starts_with("--") => {
+                        return Err(ArgsError::UnknownOption(argument));
+                    }
+                    entry => {
+                        let (entry_key, value) =
+                            entry
+                                .split_once('=')
+                                .ok_or_else(|| ArgsError::InvalidChoice {
+                                    field: "entry",
+                                    value: entry.to_owned(),
+                                })?;
+                        if entry_key.is_empty() {
+                            return Err(ArgsError::BlankValue("scoreboard key"));
+                        }
+                        entries.push(fm_protocol::ScoreboardEntry {
+                            key: entry_key.to_owned(),
+                            value: value.to_owned(),
+                        });
+                    }
+                }
+            }
+            if entries.is_empty() {
+                return Err(ArgsError::MissingValue("key=value"));
+            }
+            Ok(Command::RemoteScoreboardAction {
+                address,
+                input,
+                entries,
                 key,
                 expected_revision,
             })
@@ -8131,6 +8260,32 @@ fn parse_input_freeze(
         },
         (None, None) => unreachable!("a freeze command names a target"),
     })
+}
+
+fn scoreboard_tail(
+    arguments: &mut impl Iterator<Item = String>,
+) -> Result<(Option<String>, Option<u64>), ArgsError> {
+    let mut key = None;
+    let mut expected_revision = None;
+    while let Some(option) = arguments.next() {
+        match option.as_str() {
+            "--key" => {
+                let value = required(arguments, "idempotency key")?;
+                if value.trim().is_empty() {
+                    return Err(ArgsError::BlankValue("idempotency key"));
+                }
+                key = Some(value);
+            }
+            "--expect" => {
+                expected_revision = Some(number(
+                    &required(arguments, "expected revision")?,
+                    "expected revision",
+                )?);
+            }
+            _ => return Err(ArgsError::UnknownOption(option)),
+        }
+    }
+    Ok((key, expected_revision))
 }
 
 /// The `<input> <row> [--row <n>] [--keep-live] [--preview]` tail shared by

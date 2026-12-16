@@ -173,6 +173,7 @@ impl EngineCommand {
             | Self::SetScript { .. }
             | Self::SetShortcut { .. }
             | Self::SetStreamTarget { .. }
+            | Self::Scoreboard { .. }
             | Self::InputLifecycle(_) => EngineCommandKind::ProjectEdit,
             Self::AudioMixer(edit) => {
                 if edit.is_live() {

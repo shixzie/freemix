@@ -71,7 +71,7 @@ fn gateway() -> WebGatewayStatus {
 
 #[test]
 fn the_current_protocol_is_2_71() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 175));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 176));
 }
 
 #[test]

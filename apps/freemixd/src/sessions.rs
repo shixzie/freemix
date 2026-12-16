@@ -2559,6 +2559,39 @@ fn title_row_values(value: &fm_data::DataValue) -> Result<Vec<fm_protocol::Title
         .collect()
 }
 
+pub(crate) fn scoreboard_wire_state(
+    board: &fm_titles::Scoreboard,
+    frame: u64,
+) -> fm_protocol::ScoreboardState {
+    let team = |side: fm_titles::TeamSide| {
+        let state = board.team(side);
+        fm_protocol::ScoreboardTeamStatus {
+            name: state.name.clone(),
+            abbreviation: state.abbreviation.clone(),
+            score: state.score,
+            player: state.player.as_ref().map(fm_titles::Player::display),
+            roster: state
+                .roster
+                .iter()
+                .map(fm_titles::Player::display)
+                .collect(),
+        }
+    };
+    let clock = |clock: &fm_titles::GameClock| fm_protocol::ScoreboardClockStatus {
+        value_ms: clock.value_ms(frame),
+        display: clock.display(frame),
+        running: clock.is_running(),
+    };
+    fm_protocol::ScoreboardState {
+        revision: board.revision(),
+        home: team(fm_titles::TeamSide::Home),
+        away: team(fm_titles::TeamSide::Away),
+        period: board.period(),
+        clock: clock(board.clock()),
+        shot_clock: board.shot_clock().map(clock),
+    }
+}
+
 pub(crate) fn title_preview_state_response(
     request: &fm_protocol::TitlePreviewStateRequest,
     title: &fm_engine::EngineTitle,
@@ -2694,7 +2727,7 @@ struct Runtime<'a> {
 
 impl Runtime<'_> {
     /// One title's data-binding preview state for a read-only status request
-    /// (GX-005, Protocol 2.175).
+    /// (GX-005, Protocol 2.176).
     fn title_preview_state(
         &self,
         request: &fm_protocol::TitlePreviewStateRequest,
@@ -2707,6 +2740,32 @@ impl Runtime<'_> {
             title,
             control.title_preview_on_air(input),
         ))
+    }
+
+    /// One title's scoreboard state for a read-only status request (GX-003,
+    /// Protocol 2.176).
+    fn scoreboard_state(
+        &self,
+        request: &fm_protocol::ScoreboardStateRequest,
+    ) -> Option<fm_protocol::ScoreboardStateResponse> {
+        let control = self.control.borrow();
+        let input = request.input.to_domain();
+        let title = control.show().title(input)?;
+        let cursor = control.frame_cursor();
+        let frame = title
+            .scoreboard
+            .as_ref()
+            .map_or(cursor, |board| cursor.max(board.last_frame()));
+        Some(fm_protocol::ScoreboardStateResponse {
+            protocol: request.protocol,
+            request_id: request.request_id.clone(),
+            input: request.input,
+            frame,
+            state: title
+                .scoreboard
+                .as_ref()
+                .map(|board| scoreboard_wire_state(board, frame)),
+        })
     }
 
     /// Polls every scheduled title data source and applies each refreshed row
@@ -3333,6 +3392,28 @@ impl Runtime<'_> {
                     .borrow_mut()
                     .configure(request, self.bundle_root);
                 peer.reply(WireMessage::TitleRowSourceResponse(response))?;
+                Ok(())
+            }
+            WireMessage::ScoreboardStateRequest(request) => {
+                match self.scoreboard_state(&request) {
+                    Some(response) => {
+                        peer.reply(WireMessage::ScoreboardStateResponse(response))?;
+                    }
+                    None => {
+                        peer.reply(WireMessage::Error(ErrorMessage {
+                            request_id: Some(request.request_id),
+                            current_revision: Some(
+                                self.control.borrow().diagnostics().current_revision,
+                            ),
+                            error: StructuredError {
+                                code: "scoreboard_unavailable".into(),
+                                message: format!("input {} is not a title", request.input),
+                                fields: Vec::new(),
+                                retryable: false,
+                            },
+                        }))?;
+                    }
+                }
                 Ok(())
             }
             WireMessage::TitlePreviewStateRequest(request) => {

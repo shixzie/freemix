@@ -160,13 +160,32 @@ pub(crate) fn restore_titles(
             }
             None => fm_data::PreviewState::new(fm_data::StagePolicy::RequireComplete),
         };
+        let scoreboard = match project.scoreboard_document(input.id) {
+            Some(document) => {
+                let snapshot =
+                    fm_titles::ScoreboardSnapshot::from_document(document).map_err(|error| {
+                        AppFailure(format!(
+                            "title input {} scoreboard is invalid: {error}",
+                            input.id
+                        ))
+                    })?;
+                Some(fm_titles::Scoreboard::restore(snapshot).map_err(|error| {
+                    AppFailure(format!(
+                        "title input {} scoreboard could not be restored: {error}",
+                        input.id
+                    ))
+                })?)
+            }
+            None => None,
+        };
         // Every title input naming the same stored template shares one
         // animation, keyed by its URI (GX-011).
         show.set_title(
             input.id,
             EngineTitle::new(template.name.clone(), fields)
                 .with_template(title.template_uri.clone(), template.clone())
-                .with_preview(preview),
+                .with_preview(preview)
+                .with_scoreboard(scoreboard),
         )?;
     }
     Ok(())

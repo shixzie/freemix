@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.175 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.176 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1613,7 +1613,7 @@ inspector, native GPU effect execution, and the native grade pass (`SW-019`)
 have since landed, and a deinterlace layer effect (blend fields, keep the
 top or bottom field, or motion-adaptive; Protocol 2.117) and a separable
 edge-clamped box blur (radius 0–16 pixels, exact half-up integer averages;
-Protocol 2.175, schema 114) run on both paths. The motion-adaptive mode
+Protocol 2.174, schema 114) run on both paths. The motion-adaptive mode
 predicts each pixel from its same-field vertical neighbours and falls back to
 the inter-field blend when any channel differs from that prediction by less
 than 32, so still areas stay smooth and moving detail keeps one field's
@@ -4537,14 +4537,28 @@ a crawl's configuration and items now persist per title input in
 `project.json` (schema 106) as a strict canonical document checked by
 `freemix-cli`'s crawl commands; per-item fill and logo images draw before the
 text; the
-scoreboard has two teams, and its canonical versioned document now persists
-per title input in `project.json` (schema 106), strictly parsed and
-canonicalized on load, `freemix-cli scoreboard-check`, `scoreboard-import`,
-and `scoreboard-export` validate and move one, and `freemix-cli`'s crawl
-commands do the same for crawls, but no engine or protocol publishes either;
-and there are
-no feed transports, shortcut
-or control-surface wiring, or engine output. `GX-003` remains planned.
+scoreboard has two teams, and its canonical versioned document persists per
+title input in `project.json` (schema 106), strictly parsed and canonicalized
+on load; `freemix-cli scoreboard-check`, `scoreboard-import`, and
+`scoreboard-export` validate and move one, and `freemix-cli`'s crawl commands
+do the same for crawls. Protocol 2.176 now drives the scoreboard from the
+engine: a title's optional scoreboard is restored from its persisted document,
+`scoreboard` `init` creates or replaces it from the basketball, football,
+hockey, or soccer preset, and `scoreboard` `action` applies external
+`key = value` actions atomically at the target frame with revision checks and
+the library's bounds; the canonical snapshot is synced back into
+`project.json` after every accepted command. Read-only
+`scoreboard_state_request/response` reports presence, revision, team names,
+abbreviations, scores, featured players, rosters, period, and game and shot
+clock values/displays/running state at the engine frame. The CLI exposes
+`remote-scoreboard`, `remote-scoreboard-init`, and `remote-scoreboard-action`.
+Remaining gaps: the scoreboard clock settles expiry on commands and reports
+frame readings but no engine tick emits expiry events, template field binding
+is still library-only (the engine does not yet publish scoreboard values into
+title fields), there is no Studio scoreboard UI, crawls have no engine or
+protocol publication, and there are no feed transports, shortcut or
+control-surface wiring, or engine output for either. `GX-003` remains
+planned.
 
 Current implementation boundary for item 2: `fm-titles` provides a designer
 document model with a bounded tree of elements and nested groups whose offsets

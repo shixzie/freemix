@@ -92,9 +92,9 @@ use fm_engine::{
     EngineAudioMixerUpdate, EngineCommand, EngineCommandOutcome, EngineError, EngineEvent,
     EngineFadeToBlackState, EngineInputAudioStripState, EngineInputSource,
     EngineManualTransitionKind, EngineManualTransitionPosition, EngineManualTransitionState,
-    EnginePrepareOutcome, EngineSnapshot, EngineTitle, EngineTitlePreviewOperation,
-    EngineTitlePreviewPolicy, FrameResult, PreparedEngineExecution, SnapshotError,
-    TitleAirRequirement as EngineTitleAirRequirement,
+    EnginePrepareOutcome, EngineScoreboardOperation, EngineScoreboardPreset, EngineSnapshot,
+    EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy, FrameResult,
+    PreparedEngineExecution, SnapshotError, TitleAirRequirement as EngineTitleAirRequirement,
 };
 use fm_protocol::{
     CommandMessage, CommandPayload, CommandResult, EditHistoryStatus, EditLockScope,
@@ -3762,6 +3762,7 @@ const fn command_class(payload: &CommandPayload) -> CommandClass {
         | CommandPayload::SetTitleFields { .. }
         | CommandPayload::SetTitleRow { .. }
         | CommandPayload::TitlePreview { .. }
+        | CommandPayload::Scoreboard { .. }
         | CommandPayload::SetTitleFieldExposure { .. }
         | CommandPayload::SetShortcut { .. }
         | CommandPayload::RemoveShortcut { .. }
@@ -4068,6 +4069,7 @@ fn engine_command(payload: &CommandPayload) -> EngineCommand {
         payload @ (CommandPayload::SetTitleFields { .. }
         | CommandPayload::SetTitleRow { .. }
         | CommandPayload::TitlePreview { .. }
+        | CommandPayload::Scoreboard { .. }
         | CommandPayload::TakeTitle { .. }
         | CommandPayload::TitleOffAir { .. }) => title_engine_command(payload),
         payload @ CommandPayload::SetTitleFieldExposure { .. } => {
@@ -4129,6 +4131,7 @@ fn carries_hidden_title_value(payload: &CommandPayload) -> bool {
 }
 
 /// Maps the title commands: field save, take, and off-air.
+#[allow(clippy::too_many_lines)] // one arm per title or scoreboard command
 fn title_engine_command(payload: &CommandPayload) -> EngineCommand {
     match payload {
         CommandPayload::SetTitleFields {
@@ -4163,6 +4166,45 @@ fn title_engine_command(payload: &CommandPayload) -> EngineCommand {
                 .map(|value| (value.field.clone(), value.value.clone()))
                 .collect(),
             keep_live: *keep_live,
+        },
+        CommandPayload::Scoreboard { input, operation } => EngineCommand::Scoreboard {
+            input: input.to_domain(),
+            operation: match operation {
+                fm_protocol::ScoreboardOperation::Init {
+                    preset,
+                    home_name,
+                    home_abbreviation,
+                    away_name,
+                    away_abbreviation,
+                } => EngineScoreboardOperation::Init {
+                    preset: match preset {
+                        fm_protocol::ScoreboardPreset::Basketball => {
+                            EngineScoreboardPreset::Basketball
+                        }
+                        fm_protocol::ScoreboardPreset::AmericanFootball => {
+                            EngineScoreboardPreset::AmericanFootball
+                        }
+                        fm_protocol::ScoreboardPreset::IceHockey => {
+                            EngineScoreboardPreset::IceHockey
+                        }
+                        fm_protocol::ScoreboardPreset::Soccer => EngineScoreboardPreset::Soccer,
+                    },
+                    home_name: home_name.clone(),
+                    home_abbreviation: home_abbreviation.clone(),
+                    away_name: away_name.clone(),
+                    away_abbreviation: away_abbreviation.clone(),
+                },
+                fm_protocol::ScoreboardOperation::Action {
+                    expected_revision,
+                    entries,
+                } => EngineScoreboardOperation::Action {
+                    expected_revision: *expected_revision,
+                    entries: entries
+                        .iter()
+                        .map(|entry| (entry.key.clone(), entry.value.clone()))
+                        .collect(),
+                },
+            },
         },
         CommandPayload::TitlePreview { input, operation } => EngineCommand::SetTitlePreview {
             input: input.to_domain(),

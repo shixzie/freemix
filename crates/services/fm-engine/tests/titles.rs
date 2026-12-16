@@ -6,8 +6,8 @@ use fm_clock::ClockDomainId;
 use fm_command::{CommandEnvelope, IdempotencyKey, Rejection, RejectionCode};
 use fm_engine::{
     EditLockScope, Engine, EngineCommand, EngineCommandKind, EngineCommandOutcome, EngineEvent,
-    EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy, ShowError, ShowState,
-    TitleAirRequirement, TitleRejectionKind,
+    EngineScoreboardOperation, EngineScoreboardPreset, EngineTitle, EngineTitlePreviewOperation,
+    EngineTitlePreviewPolicy, ShowError, ShowState, TitleAirRequirement, TitleRejectionKind,
 };
 use fm_switcher::{OverlayChannelId, OverlayTransitionKind};
 use fm_titles::{
@@ -1041,6 +1041,154 @@ fn a_title_preview_stages_inspects_commits_and_discards_atomically() {
         commit(2, TitleAirRequirement::OffAir),
     );
     assert_eq!(rejection(&nothing).code, RejectionCode::Conflict);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one complete scoreboard lifecycle
+fn a_title_scoreboard_initializes_operates_and_reports_errors() {
+    let mut engine = engine();
+    let init = |input_id: InputId, preset: EngineScoreboardPreset| EngineCommand::Scoreboard {
+        input: input_id,
+        operation: EngineScoreboardOperation::Init {
+            preset,
+            home_name: "Harbor City".into(),
+            home_abbreviation: "HAR".into(),
+            away_name: "Valley United".into(),
+            away_abbreviation: "VAL".into(),
+        },
+    };
+    let act = |expected_revision: u64, entries: &[(&str, &str)]| EngineCommand::Scoreboard {
+        input: input(TITLE),
+        operation: EngineScoreboardOperation::Action {
+            expected_revision,
+            entries: entries
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect(),
+        },
+    };
+
+    assert_accepted(&run(
+        &mut engine,
+        "score-init",
+        init(input(TITLE), EngineScoreboardPreset::Basketball),
+    ));
+    let board = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .scoreboard
+        .as_ref()
+        .expect("the scoreboard exists");
+    assert_eq!(board.team(fm_titles::TeamSide::Home).name, "Harbor City");
+    assert_eq!(board.revision(), 0);
+    assert_eq!(board.period(), 1);
+    assert!(board.shot_clock().is_some());
+    assert!(!board.clock().is_running());
+
+    let missing = run(
+        &mut engine,
+        "score-missing",
+        EngineCommand::Scoreboard {
+            input: input(OTHER_TITLE),
+            operation: EngineScoreboardOperation::Action {
+                expected_revision: 0,
+                entries: vec![("home.score".into(), "1".into())],
+            },
+        },
+    );
+    assert_eq!(rejection(&missing).code, RejectionCode::NotFound);
+
+    let applied = run(
+        &mut engine,
+        "score-action",
+        act(
+            0,
+            &[
+                ("home.score", "3"),
+                ("away.score", "12"),
+                ("home.player", "23 Jane Doe"),
+                ("home.roster.add", "23 Jane Doe"),
+                ("period", "2"),
+                ("clock.ms", "90000"),
+                ("clock.running", "true"),
+            ],
+        ),
+    );
+    assert_accepted(&applied);
+    let board = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .scoreboard
+        .as_ref()
+        .unwrap();
+    assert_eq!(board.revision(), 1);
+    assert_eq!(board.team(fm_titles::TeamSide::Home).score, 3);
+    assert_eq!(board.team(fm_titles::TeamSide::Away).score, 12);
+    assert_eq!(
+        board
+            .team(fm_titles::TeamSide::Home)
+            .player
+            .as_ref()
+            .map(fm_titles::Player::display)
+            .as_deref(),
+        Some("23 Jane Doe")
+    );
+    assert_eq!(board.period(), 2);
+    assert!(board.clock().is_running());
+    assert_eq!(board.clock().display(board.last_frame()), "01:30");
+    assert_eq!(
+        board
+            .team(fm_titles::TeamSide::Home)
+            .roster
+            .iter()
+            .map(fm_titles::Player::display)
+            .collect::<Vec<_>>(),
+        ["23 Jane Doe"]
+    );
+
+    // Stale revisions and out-of-range or unknown actions leave state alone.
+    let stale = run(&mut engine, "score-stale", act(0, &[("home.score", "9")]));
+    assert_eq!(rejection(&stale).code, RejectionCode::Conflict);
+    let unknown = run(&mut engine, "score-unknown", act(1, &[("home.nope", "1")]));
+    assert_eq!(rejection(&unknown).code, RejectionCode::InvalidCommand);
+    let too_high = run(&mut engine, "score-high", act(1, &[("home.score", "999")]));
+    assert_eq!(rejection(&too_high).code, RejectionCode::InvalidCommand);
+    let board = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .scoreboard
+        .as_ref()
+        .unwrap();
+    assert_eq!(board.revision(), 1);
+    assert_eq!(board.team(fm_titles::TeamSide::Home).score, 3);
+
+    // Soccer has no shot clock; the action is refused without changing state.
+    assert_accepted(&run(
+        &mut engine,
+        "score-soccer",
+        init(input(TITLE), EngineScoreboardPreset::Soccer),
+    ));
+    let board = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .scoreboard
+        .as_ref()
+        .unwrap();
+    assert!(board.shot_clock().is_none());
+    assert_eq!(
+        board.clock().config().direction,
+        fm_titles::ClockDirection::CountUp
+    );
+    let no_shot = run(
+        &mut engine,
+        "score-no-shot",
+        act(0, &[("shot_clock.running", "true")]),
+    );
+    assert_eq!(rejection(&no_shot).code, RejectionCode::InvalidCommand);
 }
 
 #[test]

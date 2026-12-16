@@ -8938,7 +8938,7 @@ fn local_secondary_mix_configuration_and_live_controls() {
     );
 }
 
-/// SW-014, Protocol 2.175: the local CLI authors and prints the operator
+/// SW-014, Protocol 2.176: the local CLI authors and prints the operator
 /// safe-area guide selection.
 #[test]
 fn local_safe_area_guides_round_trip_through_the_project() {
@@ -9003,7 +9003,7 @@ fn local_safe_area_guides_round_trip_through_the_project() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
-/// SW-014, Protocol 2.175: an explicit output route burns the selected guides
+/// SW-014, Protocol 2.176: an explicit output route burns the selected guides
 /// into the rendered Program frame; the default stays operator-only.
 #[test]
 fn local_safe_area_output_route_renders_guides_only_when_enabled() {
@@ -9049,7 +9049,7 @@ fn local_safe_area_output_route_renders_guides_only_when_enabled() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
-/// SW-014, Protocol 2.175: the remote set sends the exact selection with a
+/// SW-014, Protocol 2.176: the remote set sends the exact selection with a
 /// custom rectangle and explicit output routing.
 #[test]
 fn remote_safe_area_guides_set_sends_the_exact_selection() {

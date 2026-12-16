@@ -2358,6 +2358,8 @@ impl TcpSession {
             | WireMessage::TitleRowSourceRequest(_)
             | WireMessage::TitleRowSourceResponse(_)
             | WireMessage::TitlePreviewStateRequest(_)
+            | WireMessage::ScoreboardStateRequest(_)
+            | WireMessage::ScoreboardStateResponse(_)
             | WireMessage::FrozenStillRequest(_)
             | WireMessage::AudioPluginStatusRequest(_)
             | WireMessage::ReelStatusRequest(_)

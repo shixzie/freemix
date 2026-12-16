@@ -312,7 +312,7 @@ pub fn remote_apply_data(
 }
 
 /// Stages, inspects, commits, or discards a title data-binding preview on
-/// the daemon at `address` (GX-005, Protocol 2.175).
+/// the daemon at `address` (GX-005, Protocol 2.176).
 pub fn remote_preview(
     address: SocketAddr,
     input: u128,

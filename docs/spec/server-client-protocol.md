@@ -4899,6 +4899,16 @@ ordered field changes. Staged previews are runtime state; a commit writes the
 staged values into the title fields and persists the canonical preview
 document with the project.
 
+Protocol 2.176 adds operator scoreboards (GX-003): `command
+payload=scoreboard` carries `input` and either `action=init` with `preset`
+(`basketball|football|hockey|soccer`), team names, and abbreviations, or
+`action=action` with `scoreboard_revision` and base64url `entries` of external
+`key = value` scoreboard actions. `scoreboard_state_request` (`request_id`,
+`input`) is answered by `scoreboard_state_response` with the engine `frame`,
+`present`, and when present the revision, team names, abbreviations, scores,
+optional featured players, rosters, period, and game and shot clock values,
+displays, and running flags.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

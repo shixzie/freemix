@@ -217,6 +217,44 @@ pub enum TitleAirRequirement {
     OnAir,
 }
 
+/// A sport's standard scoreboard rules and game clock (GX-003).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EngineScoreboardPreset {
+    Basketball,
+    AmericanFootball,
+    IceHockey,
+    Soccer,
+}
+
+impl EngineScoreboardPreset {
+    const fn domain(self) -> fm_titles::ScoreboardPreset {
+        match self {
+            Self::Basketball => fm_titles::ScoreboardPreset::Basketball,
+            Self::AmericanFootball => fm_titles::ScoreboardPreset::AmericanFootball,
+            Self::IceHockey => fm_titles::ScoreboardPreset::IceHockey,
+            Self::Soccer => fm_titles::ScoreboardPreset::Soccer,
+        }
+    }
+}
+
+/// One operator scoreboard operation (GX-003).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EngineScoreboardOperation {
+    /// Creates or replaces a title's scoreboard from a sport preset.
+    Init {
+        preset: EngineScoreboardPreset,
+        home_name: String,
+        home_abbreviation: String,
+        away_name: String,
+        away_abbreviation: String,
+    },
+    /// Applies external `key = value` scoreboard actions at the target frame.
+    Action {
+        expected_revision: u64,
+        entries: Vec<(String, String)>,
+    },
+}
+
 /// How a staged title data-binding preview handles failed fields (GX-005).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum EngineTitlePreviewPolicy {
@@ -429,6 +467,11 @@ pub enum EngineCommand {
     SetTitlePreview {
         input: InputId,
         operation: EngineTitlePreviewOperation,
+    },
+    /// Creates or operates a title's operator scoreboard (GX-003).
+    Scoreboard {
+        input: InputId,
+        operation: EngineScoreboardOperation,
     },
     /// Applies field values to an off-air title and takes it onto an overlay
     /// channel. The fields change at acceptance, before the overlay realizes,
@@ -869,6 +912,11 @@ pub enum EngineEvent {
     /// A title data-binding preview was staged or discarded (GX-005); the
     /// preview state afterwards is read from [`ShowState::title`].
     TitlePreviewChanged {
+        input: InputId,
+    },
+    /// A title's scoreboard was initialized or operated (GX-003); the
+    /// board afterwards is read from [`ShowState::title`].
+    ScoreboardChanged {
         input: InputId,
     },
     /// A playlist command was accepted for `frame`. `cue` is the entry it
@@ -4739,6 +4787,16 @@ impl EngineMutation {
         if is_title_command(&self.command) {
             return apply_title_mutation(state, events, self);
         }
+        if let EngineCommand::Scoreboard { input, operation } = &self.command {
+            return apply_scoreboard_mutation(
+                state,
+                events,
+                self.frame_rate,
+                self.target_frame,
+                *input,
+                operation,
+            );
+        }
         if let EngineCommand::TitleAnimation(edit) = &self.command {
             crate::title_animation::apply(state, edit, self.title_clip_bound)?;
             events.push(EngineEvent::TitleAnimationChanged { input: edit.input });
@@ -5468,6 +5526,7 @@ impl EngineMutation {
                 unreachable!("cue mutations return before switcher command mapping")
             }
             EngineCommand::Grade(_)
+            | EngineCommand::Scoreboard { .. }
             | EngineCommand::TitleAnimation(_)
             | EngineCommand::TitleExposure(_)
             | EngineCommand::SceneAnimation(_)
@@ -6174,6 +6233,7 @@ fn apply_runtime(
             | EngineCommand::SetTitleFields { .. }
             | EngineCommand::SetTitleRow { .. }
             | EngineCommand::SetTitlePreview { .. }
+            | EngineCommand::Scoreboard { .. }
             | EngineCommand::Grade(_)
             | EngineCommand::TitleAnimation(_)
             | EngineCommand::TitleExposure(_)
@@ -6397,6 +6457,7 @@ fn apply_runtime(
             unreachable!("cue commands are realized by the engine tick")
         }
         EngineCommand::Grade(_)
+        | EngineCommand::Scoreboard { .. }
         | EngineCommand::TitleAnimation(_)
         | EngineCommand::TitleExposure(_)
         | EngineCommand::SceneAnimation(_)
@@ -6654,7 +6715,8 @@ fn runtime_transition_kind(show: &ShowState, command: &EngineCommand) -> Option<
         | EngineCommand::RunScript { .. }
         | EngineCommand::StopScript { .. }
         | EngineCommand::SetShortcut { .. }
-        | EngineCommand::FireShortcut { .. } => None,
+        | EngineCommand::FireShortcut { .. }
+        | EngineCommand::Scoreboard { .. } => None,
     }
 }
 
@@ -6957,6 +7019,110 @@ fn title_off_air_channel(
         (Some(channel), None) => Ok(channel),
         (Some(_), Some(_)) => Err(TitleRejection::OnMultipleOverlays(input)),
     }
+}
+
+fn apply_scoreboard_mutation(
+    state: &mut ShowState,
+    events: &mut Vec<EngineEvent>,
+    frame_rate: FrameRate,
+    target_frame: FrameNumber,
+    input: InputId,
+    operation: &EngineScoreboardOperation,
+) -> Result<EngineAcceptance, Rejection> {
+    if state.title(input).is_none() {
+        return Err(TitleRejection::UnknownTitle(input).into_rejection());
+    }
+    match operation {
+        EngineScoreboardOperation::Init {
+            preset,
+            home_name,
+            home_abbreviation,
+            away_name,
+            away_abbreviation,
+        } => {
+            let home = fm_titles::TeamState::new(home_name.clone(), home_abbreviation.clone());
+            let away = fm_titles::TeamState::new(away_name.clone(), away_abbreviation.clone());
+            let board = preset
+                .domain()
+                .board(home, away, frame_rate)
+                .map_err(|error| scoreboard_rejection(&error))?;
+            state
+                .title_mut(input)
+                .expect("the title was checked before the scoreboard match")
+                .scoreboard = Some(board);
+            events.push(EngineEvent::ScoreboardChanged { input });
+        }
+        EngineScoreboardOperation::Action {
+            expected_revision,
+            entries,
+        } => {
+            let board = state
+                .title_mut(input)
+                .expect("the title was checked before the scoreboard match")
+                .scoreboard
+                .as_mut()
+                .ok_or_else(|| {
+                    Rejection::new(
+                        RejectionCode::NotFound,
+                        format!("title {input} has no scoreboard"),
+                    )
+                    .with_field(FieldIssue::new(
+                        "input",
+                        "no_scoreboard",
+                        "the title has no scoreboard",
+                    ))
+                })?;
+            let pairs: Vec<(&str, &str)> = entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            board
+                .apply_external(*expected_revision, target_frame.get(), &pairs)
+                .map_err(|error| scoreboard_rejection(&error))?;
+            events.push(EngineEvent::ScoreboardChanged { input });
+        }
+    }
+    Ok(EngineAcceptance { target_frame })
+}
+
+fn scoreboard_rejection(error: &fm_titles::ScoreboardError) -> Rejection {
+    let (code, field, issue) = match error {
+        fm_titles::ScoreboardError::RevisionConflict { .. } => (
+            RejectionCode::Conflict,
+            "expected_revision",
+            "scoreboard_revision_conflict",
+        ),
+        fm_titles::ScoreboardError::FrameRegressed { .. } => (
+            RejectionCode::Conflict,
+            "expected_revision",
+            "scoreboard_frame_regressed",
+        ),
+        fm_titles::ScoreboardError::RevisionExhausted
+        | fm_titles::ScoreboardError::TooManyActions { .. } => (
+            RejectionCode::ResourceExhausted,
+            "entries",
+            "scoreboard_limit",
+        ),
+        fm_titles::ScoreboardError::UnknownExternalKey { .. }
+        | fm_titles::ScoreboardError::InvalidExternalValue { .. } => (
+            RejectionCode::InvalidCommand,
+            "entries",
+            "invalid_scoreboard_entry",
+        ),
+        _ => (
+            RejectionCode::InvalidCommand,
+            "entries",
+            "invalid_scoreboard_action",
+        ),
+    };
+    let message = error.to_string();
+    let mut rejection =
+        Rejection::new(code, message.clone()).with_field(FieldIssue::new(field, issue, message));
+    if let fm_titles::ScoreboardError::RevisionConflict { actual, .. } = error {
+        rejection =
+            rejection.with_reason(fm_command::RefusalReason::RevisionConflict { current: *actual });
+    }
+    rejection
 }
 
 #[allow(clippy::too_many_lines)] // one arm per title command

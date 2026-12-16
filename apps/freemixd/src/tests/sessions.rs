@@ -3211,7 +3211,7 @@ fn an_end_trigger_retry_is_dropped_once_its_clip_is_sought_back() {
 }
 
 
-/// GX-005, Protocol 2.175: title preview stage/commit commands persist the
+/// GX-005, Protocol 2.176: title preview stage/commit commands persist the
 /// canonical preview document with the live title fields, restore both into
 /// a fresh engine, and build the wire status answer.
 #[test]
@@ -3387,4 +3387,208 @@ fn title_preview_commands_persist_restore_and_report_state() {
         .preview
         .staged()
         .is_none());
+}
+
+/// GX-003, Protocol 2.176: scoreboard init/action commands persist the
+/// canonical scoreboard document, restore into a fresh engine, and map into
+/// the wire status state.
+#[test]
+#[allow(clippy::too_many_lines)] // one persistence and restore lifecycle
+fn scoreboard_commands_persist_restore_and_report_state() {
+    let baseline = test_project();
+    let template = fm_titles::TitleTemplate {
+        id: fm_titles::TemplateId::new(NonZeroU128::new(9).unwrap()),
+        name: "Lower".into(),
+        width: 64,
+        height: 18,
+        background: fm_titles::Color::TRANSPARENT,
+        fields: Vec::new(),
+        elements: Vec::new(),
+        animation: fm_titles::TitleAnimation::default(),
+    };
+    let mut project = baseline.project().clone();
+    project.add_input(Input {
+        id: test_input_id(3),
+        name: "Scoreboard title".into(),
+        kind: InputKind::Title(fm_model::TitleInput {
+            template_uri: "asset://titles/scoreboard.fmtitle".into(),
+            field_revision: 0,
+            fields: Vec::new(),
+        }),
+        required_capabilities: Vec::new(),
+    });
+    let mut durable = StoredProject::from_project(
+        project,
+        baseline.runtime_routing(),
+        ProjectPosition::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let assets = BundleAssets {
+        titles: [(test_input_id(3), template)].into(),
+        luts: std::collections::BTreeMap::new(),
+        assets_root: None,
+    };
+    let mut control = ControlService::new(
+        restore_engine_with_titles(&durable, &assets).unwrap(),
+        Policy::development(),
+        "unit-engine",
+        "unit-log",
+        ControlLimits::default(),
+    );
+    let server = test_server(&control);
+    let store = CountingSaver::default();
+    let execute = |control: &mut ControlService<Policy>,
+                   durable: &mut StoredProject,
+                   id: &str,
+                   key: &str,
+                   payload| {
+        execute_durable_command(
+            control,
+            &store,
+            durable,
+            &operator(),
+            &server,
+            &test_command(id, key, payload),
+            0,
+        )
+    };
+    let wire_input = fm_protocol::WireInputId::from_domain(test_input_id(3));
+    let initialized = execute(
+        &mut control,
+        &mut durable,
+        "score-init",
+        "score-init-key",
+        CommandPayload::Scoreboard {
+            input: wire_input,
+            operation: fm_protocol::ScoreboardOperation::Init {
+                preset: fm_protocol::ScoreboardPreset::Basketball,
+                home_name: "Harbor City".into(),
+                home_abbreviation: "HAR".into(),
+                away_name: "Valley United".into(),
+                away_abbreviation: "VAL".into(),
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        initialized.submission.output.result,
+        CommandResult::Accepted { .. }
+    ));
+    let document = durable
+        .project()
+        .scoreboard_document(test_input_id(3))
+        .expect("the initialized scoreboard persisted");
+    assert!(document.starts_with("freemix-scoreboard 1\n"), "{document}");
+    assert!(
+        document.contains("x486172626f722043697479"),
+        "{document}"
+    );
+
+    let acted = execute(
+        &mut control,
+        &mut durable,
+        "score-action",
+        "score-action-key",
+        CommandPayload::Scoreboard {
+            input: wire_input,
+            operation: fm_protocol::ScoreboardOperation::Action {
+                expected_revision: 0,
+                entries: vec![
+                    fm_protocol::ScoreboardEntry {
+                        key: "home.score".into(),
+                        value: "3".into(),
+                    },
+                    fm_protocol::ScoreboardEntry {
+                        key: "home.player".into(),
+                        value: "23 Jane Doe".into(),
+                    },
+                    fm_protocol::ScoreboardEntry {
+                        key: "home.roster.add".into(),
+                        value: "23 Jane Doe".into(),
+                    },
+                    fm_protocol::ScoreboardEntry {
+                        key: "clock.ms".into(),
+                        value: "90000".into(),
+                    },
+                    fm_protocol::ScoreboardEntry {
+                        key: "clock.running".into(),
+                        value: "true".into(),
+                    },
+                ],
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        acted.submission.output.result,
+        CommandResult::Accepted { .. }
+    ));
+    let document = durable
+        .project()
+        .scoreboard_document(test_input_id(3))
+        .expect("the acted scoreboard persisted");
+    assert!(document.contains("revision 1"), "{document}");
+
+    let restored = restore_engine_with_titles(&durable, &assets).unwrap();
+    let board = restored
+        .show()
+        .title(test_input_id(3))
+        .unwrap()
+        .scoreboard
+        .as_ref()
+        .expect("the scoreboard restored");
+    assert_eq!(board.revision(), 1);
+    assert_eq!(board.team(fm_titles::TeamSide::Home).score, 3);
+    assert!(board.clock().is_running());
+    let status = crate::sessions::scoreboard_wire_state(board, board.last_frame());
+    assert_eq!(status.revision, 1);
+    assert_eq!(
+        status.home,
+        fm_protocol::ScoreboardTeamStatus {
+            name: "Harbor City".into(),
+            abbreviation: "HAR".into(),
+            score: 3,
+            player: Some("23 Jane Doe".into()),
+            roster: vec!["23 Jane Doe".into()],
+        }
+    );
+    assert_eq!(status.away.name, "Valley United");
+    assert_eq!(status.clock.display, "01:30");
+    assert!(status.clock.running);
+    assert!(status.shot_clock.is_some());
+
+    let stale = execute(
+        &mut control,
+        &mut durable,
+        "score-stale",
+        "score-stale-key",
+        CommandPayload::Scoreboard {
+            input: wire_input,
+            operation: fm_protocol::ScoreboardOperation::Action {
+                expected_revision: 0,
+                entries: vec![fm_protocol::ScoreboardEntry {
+                    key: "home.score".into(),
+                    value: "9".into(),
+                }],
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        stale.submission.output.result,
+        CommandResult::Rejected { .. }
+    ));
+    assert_eq!(
+        control
+            .show()
+            .title(test_input_id(3))
+            .unwrap()
+            .scoreboard
+            .as_ref()
+            .unwrap()
+            .team(fm_titles::TeamSide::Home)
+            .score,
+        3
+    );
 }

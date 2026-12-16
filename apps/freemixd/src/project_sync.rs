@@ -565,6 +565,17 @@ pub(crate) fn sync_project_titles(
                     ))
                 })?;
         }
+        if let Some(scoreboard) = &title.scoreboard {
+            project
+                .set_scoreboard_document(input, scoreboard.snapshot().to_document())
+                .map_err(|error| {
+                    AppFailure(format!(
+                        "title input {input} scoreboard could not be persisted: {error:?}"
+                    ))
+                })?;
+        } else {
+            project.remove_scoreboard_document(input);
+        }
     }
     Ok(())
 }

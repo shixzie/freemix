@@ -241,6 +241,54 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                 )?;
             }
         }
+        WireMessage::ScoreboardStateRequest(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("scoreboard_state_request");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+        }
+        WireMessage::ScoreboardStateResponse(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("scoreboard_state_response");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+            record.field("frame", message.frame)?;
+            record.field("present", u8::from(message.state.is_some()))?;
+            if let Some(state) = &message.state {
+                record.field("revision", state.revision)?;
+                record.field_str("home_name", &state.home.name)?;
+                record.field_str("home_abbreviation", &state.home.abbreviation)?;
+                record.field("home_score", state.home.score)?;
+                if let Some(player) = &state.home.player {
+                    record.field_str("home_player", player)?;
+                }
+                record.field_string(
+                    "home_roster",
+                    super::scoreboard::encode_strings(&state.home.roster, "home_roster")?,
+                )?;
+                record.field_str("away_name", &state.away.name)?;
+                record.field_str("away_abbreviation", &state.away.abbreviation)?;
+                record.field("away_score", state.away.score)?;
+                if let Some(player) = &state.away.player {
+                    record.field_str("away_player", player)?;
+                }
+                record.field_string(
+                    "away_roster",
+                    super::scoreboard::encode_strings(&state.away.roster, "away_roster")?,
+                )?;
+                record.field("period", state.period)?;
+                record.field("clock_value_ms", state.clock.value_ms)?;
+                record.field_str("clock_display", &state.clock.display)?;
+                record.field("clock_running", u8::from(state.clock.running))?;
+                if let Some(clock) = &state.shot_clock {
+                    record.field("shot_clock_value_ms", clock.value_ms)?;
+                    record.field_str("shot_clock_display", &clock.display)?;
+                    record.field("shot_clock_running", u8::from(clock.running))?;
+                }
+            }
+        }
         WireMessage::FrozenStillRequest(message) => {
             validate_request_id(&message.request_id)?;
             record.kind("frozen_still_request");
@@ -700,6 +748,7 @@ fn encode_command(record: &mut Record, message: &CommandMessage) -> Result<(), C
         payload @ (CommandPayload::SetTitleFields { .. }
         | CommandPayload::SetTitleRow { .. }
         | CommandPayload::TitlePreview { .. }
+        | CommandPayload::Scoreboard { .. }
         | CommandPayload::TakeTitle { .. }
         | CommandPayload::TitleOffAir { .. }
         | CommandPayload::SetTitleFieldExposure { .. }) => encode_title_command(record, payload)?,
@@ -1290,6 +1339,7 @@ fn encode_input_catalogue_command(
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per title or scoreboard command
 fn encode_title_command(record: &mut Record, payload: &CommandPayload) -> Result<(), CodecError> {
     match payload {
         CommandPayload::SetTitleFields {
@@ -1366,6 +1416,34 @@ fn encode_title_command(record: &mut Record, payload: &CommandPayload) -> Result
                     record.field("require", title_air_requirement(*require))
                 }
                 crate::TitlePreviewOperation::Discard => record.field("action", "discard"),
+            }
+        }
+        CommandPayload::Scoreboard { input, operation } => {
+            record.field("payload", "scoreboard")?;
+            record.field("input", input)?;
+            match operation {
+                crate::ScoreboardOperation::Init {
+                    preset,
+                    home_name,
+                    home_abbreviation,
+                    away_name,
+                    away_abbreviation,
+                } => {
+                    record.field("action", "init")?;
+                    record.field("preset", super::scoreboard::preset_token(*preset))?;
+                    record.field_str("home_name", home_name)?;
+                    record.field_str("home_abbreviation", home_abbreviation)?;
+                    record.field_str("away_name", away_name)?;
+                    record.field_str("away_abbreviation", away_abbreviation)
+                }
+                crate::ScoreboardOperation::Action {
+                    expected_revision,
+                    entries,
+                } => {
+                    record.field("action", "action")?;
+                    record.field("scoreboard_revision", expected_revision)?;
+                    record.field_string("entries", super::scoreboard::encode_entries(entries)?)
+                }
             }
         }
         _ => unreachable!("only title commands are delegated"),

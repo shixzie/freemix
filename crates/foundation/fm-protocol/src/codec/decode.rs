@@ -330,6 +330,129 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 staged,
             })
         }
+        "scoreboard_state_request" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            WireMessage::ScoreboardStateRequest(crate::ScoreboardStateRequest {
+                protocol,
+                request_id,
+                input: fields.canonical_input("input")?,
+            })
+        }
+        "scoreboard_state_response" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let input = fields.canonical_input("input")?;
+            let frame = fields.canonical_required("frame")?;
+            let state = if fields.boolean("present")? {
+                let revision = fields.canonical_required("revision")?;
+                let number = |fields: &mut Fields, name: &'static str| -> Result<u64, CodecError> {
+                    fields.canonical_required(name)
+                };
+                let home = crate::ScoreboardTeamStatus {
+                    name: fields.required("home_name")?,
+                    abbreviation: fields.required("home_abbreviation")?,
+                    score: u32::try_from(number(&mut fields, "home_score")?).map_err(|_| {
+                        CodecError::InvalidField {
+                            field: "home_score",
+                            value: "out of range".to_owned(),
+                        }
+                    })?,
+                    player: fields.optional("home_player"),
+                    roster: super::scoreboard::decode_strings(
+                        &fields.required("home_roster")?,
+                        "home_roster",
+                    )?,
+                };
+                let away = crate::ScoreboardTeamStatus {
+                    name: fields.required("away_name")?,
+                    abbreviation: fields.required("away_abbreviation")?,
+                    score: u32::try_from(number(&mut fields, "away_score")?).map_err(|_| {
+                        CodecError::InvalidField {
+                            field: "away_score",
+                            value: "out of range".to_owned(),
+                        }
+                    })?,
+                    player: fields.optional("away_player"),
+                    roster: super::scoreboard::decode_strings(
+                        &fields.required("away_roster")?,
+                        "away_roster",
+                    )?,
+                };
+                let period = u16::try_from(number(&mut fields, "period")?).map_err(|_| {
+                    CodecError::InvalidField {
+                        field: "period",
+                        value: "out of range".to_owned(),
+                    }
+                })?;
+                let clock = crate::ScoreboardClockStatus {
+                    value_ms: number(&mut fields, "clock_value_ms")?,
+                    display: fields.required("clock_display")?,
+                    running: fields.boolean("clock_running")?,
+                };
+                let shot_value = fields.optional("shot_clock_value_ms");
+                let shot_display = fields.optional("shot_clock_display");
+                let shot_running = fields.optional("shot_clock_running");
+                let shot_clock = match (shot_value, shot_display, shot_running) {
+                    (Some(value), Some(display), Some(running)) => {
+                        let value =
+                            parse_canonical_u64(&value).ok_or(CodecError::InvalidField {
+                                field: "shot_clock_value_ms",
+                                value,
+                            })?;
+                        let running = match running.as_str() {
+                            "0" => false,
+                            "1" => true,
+                            _ => {
+                                return Err(CodecError::InvalidField {
+                                    field: "shot_clock_running",
+                                    value: running,
+                                });
+                            }
+                        };
+                        Some(crate::ScoreboardClockStatus {
+                            value_ms: value,
+                            display,
+                            running,
+                        })
+                    }
+                    (None, None, None) => None,
+                    _ => {
+                        return Err(CodecError::InvalidField {
+                            field: "shot_clock_value_ms",
+                            value: "shot clock fields must appear together".to_owned(),
+                        });
+                    }
+                };
+                Some(crate::ScoreboardState {
+                    revision,
+                    home,
+                    away,
+                    period,
+                    clock,
+                    shot_clock,
+                })
+            } else {
+                None
+            };
+            WireMessage::ScoreboardStateResponse(crate::ScoreboardStateResponse {
+                protocol,
+                request_id,
+                input,
+                frame,
+                state,
+            })
+        }
         "frozen_still_request" => {
             let protocol = fields.required("protocol")?;
             let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
@@ -1238,6 +1361,7 @@ fn decode_command_payload(
         title @ ("title_fields"
         | "title_row"
         | "title_preview"
+        | "scoreboard"
         | "title_take"
         | "title_off_air"
         | "title_field_exposure") => decode_title_command(fields, title)?,
@@ -1373,6 +1497,29 @@ fn decode_title_command(fields: &mut Fields, name: &str) -> Result<CommandPayloa
             values: super::title::decode_title_row(&fields.required("values")?)?,
             keep_live: fields.boolean("keep_live")?,
         },
+        "scoreboard" => {
+            let action = fields.required("action")?;
+            let operation = match action.as_str() {
+                "init" => crate::ScoreboardOperation::Init {
+                    preset: super::scoreboard::parse_preset(fields.required("preset")?)?,
+                    home_name: fields.required("home_name")?,
+                    home_abbreviation: fields.required("home_abbreviation")?,
+                    away_name: fields.required("away_name")?,
+                    away_abbreviation: fields.required("away_abbreviation")?,
+                },
+                "action" => crate::ScoreboardOperation::Action {
+                    expected_revision: fields.canonical_required("scoreboard_revision")?,
+                    entries: super::scoreboard::decode_entries(&fields.required("entries")?)?,
+                },
+                _ => {
+                    return Err(CodecError::InvalidField {
+                        field: "action",
+                        value: action,
+                    });
+                }
+            };
+            CommandPayload::Scoreboard { input, operation }
+        }
         "title_preview" => {
             let action = fields.required("action")?;
             let operation = match action.as_str() {

@@ -1604,6 +1604,87 @@ pub struct TitleRowSourceResponse {
     pub error: Option<String>,
 }
 
+/// One sport preset for a protocol scoreboard (GX-003, Protocol 2.176).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScoreboardPreset {
+    Basketball,
+    AmericanFootball,
+    IceHockey,
+    Soccer,
+}
+
+/// One external `key = value` scoreboard action entry (GX-003, Protocol
+/// 2.176).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScoreboardEntry {
+    pub key: String,
+    pub value: String,
+}
+
+/// One protocol scoreboard operation (GX-003, Protocol 2.176).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ScoreboardOperation {
+    Init {
+        preset: ScoreboardPreset,
+        home_name: String,
+        home_abbreviation: String,
+        away_name: String,
+        away_abbreviation: String,
+    },
+    Action {
+        expected_revision: u64,
+        entries: Vec<ScoreboardEntry>,
+    },
+}
+
+/// One scoreboard team's current state in a status answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScoreboardTeamStatus {
+    pub name: String,
+    pub abbreviation: String,
+    pub score: u32,
+    pub player: Option<String>,
+    pub roster: Vec<String>,
+}
+
+/// One scoreboard clock's current reading in a status answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScoreboardClockStatus {
+    pub value_ms: u64,
+    pub display: String,
+    pub running: bool,
+}
+
+/// One title's current scoreboard state in a status answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScoreboardState {
+    pub revision: u64,
+    pub home: ScoreboardTeamStatus,
+    pub away: ScoreboardTeamStatus,
+    pub period: u16,
+    pub clock: ScoreboardClockStatus,
+    pub shot_clock: Option<ScoreboardClockStatus>,
+}
+
+/// A client's read-only request for one title's scoreboard state (GX-003,
+/// Protocol 2.176).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScoreboardStateRequest {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+}
+
+/// The daemon's answer to a [`ScoreboardStateRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScoreboardStateResponse {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+    pub frame: u64,
+    pub state: Option<ScoreboardState>,
+}
+
 /// Whether a `title_fields` edit requires its title to be off air (prepare)
 /// or on air (live update). Wire encoding: `require=off_air|on_air`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2046,6 +2127,11 @@ pub enum CommandPayload {
     TitlePreview {
         input: WireInputId,
         operation: TitlePreviewOperation,
+    },
+    /// Initializes or operates a title's scoreboard (GX-003, Protocol 2.176).
+    Scoreboard {
+        input: WireInputId,
+        operation: ScoreboardOperation,
     },
     /// Applies field values to an off-air title and takes it onto `channel`
     /// in the same revision.
@@ -3856,6 +3942,11 @@ pub enum WireMessage {
     TitlePreviewStateRequest(TitlePreviewStateRequest),
     /// The daemon's answer to a [`TitlePreviewStateRequest`].
     TitlePreviewStateResponse(TitlePreviewStateResponse),
+    /// A client's read-only scoreboard state request (GX-003, Protocol
+    /// 2.176).
+    ScoreboardStateRequest(ScoreboardStateRequest),
+    /// The daemon's answer to a [`ScoreboardStateRequest`].
+    ScoreboardStateResponse(ScoreboardStateResponse),
     /// A client's request for one frozen input's PNG (SW-016, Protocol
     /// 2.164).
     FrozenStillRequest(FrozenStillRequest),
