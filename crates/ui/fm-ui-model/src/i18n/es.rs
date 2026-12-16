@@ -3661,6 +3661,24 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (Msg::ScoreboardApplyTeam, t("Aplicar equipo")),
     (Msg::ScoreboardSetClocks, t("Fijar relojes")),
     (
+        Msg::ScoreboardRosterAddHint,
+        t("Añadir jugador de plantilla (número nombre)"),
+    ),
+    (Msg::ScoreboardRosterAdd, t("Añadir jugador de plantilla")),
+    (
+        Msg::ScoreboardRosterFeature,
+        t("Destacar jugador de plantilla"),
+    ),
+    (
+        Msg::ScoreboardRosterRemove,
+        t("Quitar jugador de plantilla"),
+    ),
+    (
+        Msg::ScoreboardShotDurationHint,
+        t("Duración del reloj de tiro ms"),
+    ),
+    (Msg::ScoreboardShotDuration, t("Fijar duración de tiro")),
+    (
         Msg::ScoreboardError,
         t("Estado del marcador no disponible: {error}"),
     ),

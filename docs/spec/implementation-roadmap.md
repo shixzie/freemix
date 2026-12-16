@@ -4587,7 +4587,9 @@ scoreboard section that reads the selected title's daemon state and offers
 preset start, home/away score and period increments, clock start/stop, shot
 clock start, and score reset; the same section edits each team's name,
 abbreviation, and featured player and sets game and shot clock milliseconds
-(rosters, shot-clock duration, and format are not edited there yet).
+; the same section adds, features, and removes roster players and sets the
+shot-clock duration, while clock formats and roster number lookup are not
+edited there yet).
 Protocol 2.178 also carries ordered item texts in
 `crawl_state_response`, and Studio's title editor crawl section refreshes the
 selected title's crawl and edits its newline-separated item texts through

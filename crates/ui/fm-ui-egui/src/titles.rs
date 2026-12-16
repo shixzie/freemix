@@ -91,6 +91,9 @@ pub(crate) struct TitlesPanel {
     away_player: String,
     clock_ms_draft: String,
     shot_clock_ms_draft: String,
+    home_roster_add: String,
+    away_roster_add: String,
+    shot_clock_duration_draft: String,
 }
 
 /// An egui time in seconds, compared bit for bit (the panel is `Eq`).
@@ -507,6 +510,9 @@ impl TitlesPanel {
                 .shot_clock
                 .as_ref()
                 .map_or_else(String::new, |clock| clock.value_ms.to_string());
+            self.shot_clock_duration_draft = self.shot_clock_ms_draft.clone();
+            self.home_roster_add.clear();
+            self.away_roster_add.clear();
             self.scoreboard_loaded = Some(loaded);
         }
         for (side, label, name, abbreviation, player) in [
@@ -613,7 +619,99 @@ impl TitlesPanel {
                     });
                 }
             }
+            if board.shot_clock.is_some() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.shot_clock_duration_draft)
+                        .desired_width(80.0)
+                        .hint_text(l.text(Msg::ScoreboardShotDurationHint)),
+                );
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::ScoreboardShotDuration)),
+                    )
+                    .clicked()
+                    && let Ok(value) = self.shot_clock_duration_draft.trim().parse::<u64>()
+                {
+                    intents.push(StudioIntent::ScoreboardAction {
+                        input: title,
+                        expected_revision: board.revision,
+                        entries: vec![fm_protocol::ScoreboardEntry {
+                            key: "shot_clock.duration".into(),
+                            value: value.to_string(),
+                        }],
+                    });
+                }
+            }
         });
+        for (side, roster, add_draft) in [
+            ("home", &board.home.roster, &mut self.home_roster_add),
+            ("away", &board.away.roster, &mut self.away_roster_add),
+        ] {
+            if !roster.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    for (index, player) in roster.iter().enumerate() {
+                        ui.label(RichText::new(player).small().color(muted_color()));
+                        if ui
+                            .add_enabled(
+                                presentation.can_edit,
+                                egui::Button::new(l.text(Msg::ScoreboardRosterFeature)),
+                            )
+                            .clicked()
+                        {
+                            intents.push(StudioIntent::ScoreboardAction {
+                                input: title,
+                                expected_revision: board.revision,
+                                entries: vec![fm_protocol::ScoreboardEntry {
+                                    key: format!("{side}.roster.select"),
+                                    value: index.to_string(),
+                                }],
+                            });
+                        }
+                        if ui
+                            .add_enabled(
+                                presentation.can_edit,
+                                egui::Button::new(l.text(Msg::ScoreboardRosterRemove)),
+                            )
+                            .clicked()
+                        {
+                            intents.push(StudioIntent::ScoreboardAction {
+                                input: title,
+                                expected_revision: board.revision,
+                                entries: vec![fm_protocol::ScoreboardEntry {
+                                    key: format!("{side}.roster.remove"),
+                                    value: index.to_string(),
+                                }],
+                            });
+                        }
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(add_draft)
+                        .desired_width(120.0)
+                        .hint_text(l.text(Msg::ScoreboardRosterAddHint)),
+                );
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::ScoreboardRosterAdd)),
+                    )
+                    .clicked()
+                    && !add_draft.trim().is_empty()
+                {
+                    intents.push(StudioIntent::ScoreboardAction {
+                        input: title,
+                        expected_revision: board.revision,
+                        entries: vec![fm_protocol::ScoreboardEntry {
+                            key: format!("{side}.roster.add"),
+                            value: add_draft.trim().to_owned(),
+                        }],
+                    });
+                }
+            });
+        }
     }
 
     /// GX-003 crawl controls (Protocol 2.179): reads the selected title's
@@ -3288,7 +3386,7 @@ mod tests {
                         abbreviation: "HAR".into(),
                         score: 3,
                         player: None,
-                        roster: Vec::new(),
+                        roster: vec!["23 Jane Doe".into()],
                     },
                     away: fm_protocol::ScoreboardTeamStatus {
                         name: "Valley United".into(),
@@ -3322,6 +3420,11 @@ mod tests {
             "Shot 14 · stopped",
             "Start shot",
             "Reset scores",
+            "23 Jane Doe",
+            "Feature roster player",
+            "Remove roster player",
+            "Add roster player",
+            "Set shot duration",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
