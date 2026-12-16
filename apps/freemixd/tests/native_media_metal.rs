@@ -595,6 +595,7 @@ async fn assert_deadline_frame(
         revision: Revision::new(0),
         runtime_generation: RuntimeGeneration::new(0),
         scoreboard_expiries: Vec::new(),
+        scoreboard_field_updates: Vec::new(),
     };
     let selected = runtime
         .render_frame_result(registry, &frame)
@@ -828,6 +829,7 @@ fn native_metal_renders_scenes_before_exact_fade_and_wipe() {
                 revision: Revision::new(0),
                 runtime_generation: RuntimeGeneration::new(0),
                 scoreboard_expiries: Vec::new(),
+                scoreboard_field_updates: Vec::new(),
             };
             let output =
                 block_on(runtime.render_project_frame_result(playback.registry(), &plan, &frame))
@@ -889,6 +891,7 @@ fn native_metal_renders_scenes_before_exact_fade_and_wipe() {
         revision: Revision::new(0),
         runtime_generation: RuntimeGeneration::new(0),
         scoreboard_expiries: Vec::new(),
+        scoreboard_field_updates: Vec::new(),
     };
     let output = block_on(runtime.render_project_frame_result(playback.registry(), &plan, &frame))
         .expect("apply Fade-to-Black after scene and Program composition");
@@ -1000,6 +1003,7 @@ fn native_metal_project_frames_use_one_completed_in_flight_slot_without_readback
             revision: Revision::new(0),
             runtime_generation: RuntimeGeneration::new(0),
             scoreboard_expiries: Vec::new(),
+            scoreboard_field_updates: Vec::new(),
         };
         let next =
             block_on(runtime.render_project_frame_result(playback.registry(), &plan, &frame))
@@ -1062,6 +1066,7 @@ fn native_leaf_rgba16f(
         revision: Revision::new(0),
         runtime_generation: RuntimeGeneration::new(0),
         scoreboard_expiries: Vec::new(),
+        scoreboard_field_updates: Vec::new(),
     };
     let output =
         block_on(runtime.render_frame_result(registry, &frame)).expect("render timed leaf");

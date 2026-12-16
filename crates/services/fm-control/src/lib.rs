@@ -1031,6 +1031,9 @@ pub struct ControlService<A = Policy> {
     /// in order, held for [`ControlService::adopt`]; `None` on a service
     /// that publishes as it goes.
     held_publications: Option<Vec<LiveEvent>>,
+    /// Whether a tick refreshed scoreboard-bound title fields, so a daemon
+    /// should fold a checkpoint of the derived state (GX-003).
+    scoreboard_dirty: bool,
 }
 
 /// How many fired media end triggers wait for the authority at most; older
@@ -1136,6 +1139,7 @@ impl<A: AuthorizationHook> ControlService<A> {
             screen_capture_states: BTreeMap::new(),
             live_lan_status: fm_protocol::LiveLanStatus::default(),
             held_publications: None,
+            scoreboard_dirty: false,
         }
     }
 
@@ -1202,6 +1206,7 @@ impl<A: AuthorizationHook> ControlService<A> {
             screen_capture_states: self.screen_capture_states.clone(),
             live_lan_status: self.live_lan_status.clone(),
             held_publications: Some(Vec::new()),
+            scoreboard_dirty: self.scoreboard_dirty,
         }
     }
 
@@ -3052,6 +3057,12 @@ impl<A: AuthorizationHook> ControlService<A> {
         }
     }
 
+    /// Reports and clears whether a tick refreshed scoreboard-bound fields
+    /// since the last call, so a daemon can fold a project checkpoint.
+    pub fn take_scoreboard_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.scoreboard_dirty)
+    }
+
     /// Advances one engine frame, realizes it, then publishes its control effects.
     ///
     /// The realizer receives the exact [`FrameResult`] produced by the engine.
@@ -3344,6 +3355,9 @@ impl<A: AuthorizationHook> ControlService<A> {
             }
         }
 
+        if !frame.scoreboard_field_updates.is_empty() || !frame.scoreboard_expiries.is_empty() {
+            self.scoreboard_dirty = true;
+        }
         self.refresh_snapshot();
         let live_events = runtime_events
             .iter()

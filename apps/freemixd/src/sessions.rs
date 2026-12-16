@@ -1495,6 +1495,11 @@ pub(super) fn run(
             shutdown_peers(&mut peers, control, &ShutdownQueue::Replace);
             return Err(error);
         }
+        if control.borrow_mut().take_scoreboard_dirty()
+            && let Some(progress) = progress.as_mut()
+        {
+            progress.request_fold();
+        }
         // Display outputs follow the project's slots after every command
         // and frame, and their presenter's state flows back as runtime
         // events (OR-011).

@@ -1485,10 +1485,16 @@ fn scoreboard_ticks_refresh_countdown_fields_and_report_expiry() {
     let initial_revision = published.revision();
 
     let mut expiries: Vec<EngineScoreboardExpiry> = Vec::new();
+    let mut update_frames = Vec::new();
     for _ in 0..60 {
         let frame = engine.tick().unwrap();
+        if !frame.scoreboard_field_updates.is_empty() {
+            assert_eq!(frame.scoreboard_field_updates, vec![input(TITLE)]);
+            update_frames.push(frame.frame.get());
+        }
         expiries.extend(frame.scoreboard_expiries);
     }
+    assert_eq!(update_frames, vec![26, 51]);
     assert_eq!(
         expiries,
         vec![

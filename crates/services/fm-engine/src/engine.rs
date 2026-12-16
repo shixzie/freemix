@@ -1368,6 +1368,8 @@ pub struct FrameResult {
     pub secondary_mixes: fm_switcher::MixBankFrame,
     /// Scoreboard clocks that expired on this frame (GX-003).
     pub scoreboard_expiries: Vec<EngineScoreboardExpiry>,
+    /// Titles whose scoreboard tick refreshed bound fields on this frame.
+    pub scoreboard_field_updates: Vec<InputId>,
     pub revision: Revision,
     pub runtime_generation: RuntimeGeneration,
 }
@@ -3868,7 +3870,7 @@ impl Engine {
         self.last_mix_frame = secondary_mixes;
         let logical_outputs =
             crate::logical_output::frame(self.commands.state(), &self.last_mix_frame);
-        let scoreboard_expiries = self.advance_scoreboards(frame);
+        let (scoreboard_expiries, scoreboard_field_updates) = self.advance_scoreboards(frame);
         Ok(FrameResult {
             frame: tick.deadline.frame,
             deadline: ClockTime::from_nanos(tick.deadline.at_ns),
@@ -3890,6 +3892,7 @@ impl Engine {
             logical_outputs,
             secondary_mixes: self.last_mix_frame.clone(),
             scoreboard_expiries,
+            scoreboard_field_updates,
             revision: self.commands.revision(),
             runtime_generation: self.runtime_generation,
         })
@@ -3897,10 +3900,11 @@ impl Engine {
 
     /// Advances every title scoreboard to `frame`, publishes changed bound
     /// fields into its live title fields, and returns clock expiries.
-    fn advance_scoreboards(&mut self, frame: u64) -> Vec<EngineScoreboardExpiry> {
+    fn advance_scoreboards(&mut self, frame: u64) -> (Vec<EngineScoreboardExpiry>, Vec<InputId>) {
         let state = self.commands.runtime_state_mut();
         let inputs: Vec<InputId> = state.titles().keys().copied().collect();
         let mut expiries = Vec::new();
+        let mut field_updates = Vec::new();
         for input in inputs {
             let events = match state
                 .title_mut(input)
@@ -3929,9 +3933,15 @@ impl Engine {
                     }
                 }
             }
-            let _ = publish_scoreboard_fields(state, input, frame);
+            if publish_scoreboard_fields(state, input, frame)
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                field_updates.push(input);
+            }
         }
-        expiries
+        (expiries, field_updates)
     }
 
     /// Realizes one scheduled runtime action on the realized switcher at
