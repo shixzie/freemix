@@ -1303,6 +1303,13 @@ pub fn run(command: Command) -> AppResult<()> {
             key,
             expected_revision,
         )?,
+        Command::RemoteTitlePreview {
+            address,
+            input,
+            action,
+            key,
+            expected_revision,
+        } => crate::title_row::remote_preview(address, input, action, key, expected_revision)?,
         Command::TitleDesignImport {
             path,
             input,
@@ -8504,6 +8511,8 @@ Usage:
   freemix-cli title-apply-row <show.freemix> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--preview]
   freemix-cli remote-title-source <address> <input-id> start <bundle-relative.json|csv|xlsx|ods|html|rss|atom> [--every <ms>] [--keep-live] | stop | status
   freemix-cli remote-title-row <address> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--key <idempotency-key>] [--expect <revision>]
+  freemix-cli remote-title-preview <address> <input-id> status | discard | commit [--key <idempotency-key>] [--expect <revision>]
+  freemix-cli remote-title-preview <address> <input-id> stage <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--key <idempotency-key>] [--expect <revision>]
       Sends a raw data row to the daemon, which maps its values onto the
       title's own template fields and applies them atomically.
   freemix-cli remote-title-apply-row <address> <show.freemix> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--preview] [--key <idempotency-key>] [--expect <revision>]

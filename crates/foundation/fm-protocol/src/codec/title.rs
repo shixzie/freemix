@@ -448,6 +448,26 @@ fn parse_canonical_i64(value: &str) -> Option<i64> {
     value.parse().ok()
 }
 
+pub(super) const fn title_preview_policy(policy: crate::TitlePreviewPolicy) -> &'static str {
+    match policy {
+        crate::TitlePreviewPolicy::RequireComplete => "require_complete",
+        crate::TitlePreviewPolicy::KeepLiveOnError => "keep_live_on_error",
+    }
+}
+
+pub(super) fn parse_title_preview_policy(
+    value: String,
+) -> Result<crate::TitlePreviewPolicy, CodecError> {
+    match value.as_str() {
+        "require_complete" => Ok(crate::TitlePreviewPolicy::RequireComplete),
+        "keep_live_on_error" => Ok(crate::TitlePreviewPolicy::KeepLiveOnError),
+        _ => Err(CodecError::InvalidField {
+            field: "policy",
+            value,
+        }),
+    }
+}
+
 pub(super) const fn title_air_requirement(requirement: TitleAirRequirement) -> &'static str {
     match requirement {
         TitleAirRequirement::OffAir => "off_air",
@@ -747,4 +767,297 @@ pub(super) fn decode_title_phases(value: &str) -> Result<Vec<TitlePhaseStatus>, 
         .collect::<Result<Vec<_>, CodecError>>()?;
     validate_title_phase_list(&titles)?;
     Ok(titles)
+}
+
+/// Validates one preview field name.
+fn validate_preview_field(field: &str, field_name: &'static str) -> Result<(), CodecError> {
+    if field.is_empty()
+        || field.len() > crate::MAX_TITLE_ROW_FIELD_BYTES
+        || field.chars().any(char::is_control)
+    {
+        return Err(CodecError::InvalidField {
+            field: field_name,
+            value: field.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn encode_preview_bound(
+    value: &crate::TitlePreviewBoundValue,
+    field_name: &'static str,
+) -> Result<String, CodecError> {
+    let text = |text: &str| -> Result<String, CodecError> {
+        if text.len() > crate::MAX_TITLE_ROW_VALUE_BYTES {
+            return Err(CodecError::InvalidField {
+                field: field_name,
+                value: format!("{} bytes", text.len()),
+            });
+        }
+        Ok(crate::monitor_image::base64url_encode(text.as_bytes()))
+    };
+    Ok(match value {
+        crate::TitlePreviewBoundValue::Text(value) => format!("t{}", text(value)?),
+        crate::TitlePreviewBoundValue::Number(number) => format!("n{number}"),
+        crate::TitlePreviewBoundValue::Color {
+            red,
+            green,
+            blue,
+            alpha,
+        } => format!("c{}", encode_rgba(*red, *green, *blue, *alpha)),
+        crate::TitlePreviewBoundValue::Image(value) => format!("i{}", text(value)?),
+        crate::TitlePreviewBoundValue::Visible(visible) => {
+            format!("v{}", u8::from(*visible))
+        }
+    })
+}
+
+fn decode_preview_bound(
+    token: &str,
+    field_name: &'static str,
+) -> Result<crate::TitlePreviewBoundValue, CodecError> {
+    let invalid = || CodecError::InvalidField {
+        field: field_name,
+        value: token.to_owned(),
+    };
+    let (kind, rest) = token.split_at_checked(1).ok_or_else(invalid)?;
+    let decode_text = || -> Result<String, CodecError> {
+        let bytes = crate::monitor_image::base64url_decode(rest).ok_or_else(invalid)?;
+        if bytes.len() > crate::MAX_TITLE_ROW_VALUE_BYTES {
+            return Err(invalid());
+        }
+        String::from_utf8(bytes).map_err(|_| invalid())
+    };
+    let value = match kind {
+        "t" => crate::TitlePreviewBoundValue::Text(decode_text()?),
+        "n" => crate::TitlePreviewBoundValue::Number(rest.parse().map_err(|_| invalid())?),
+        "c" => {
+            let [red, green, blue, alpha] = decode_rgba(rest).ok_or_else(invalid)?;
+            crate::TitlePreviewBoundValue::Color {
+                red,
+                green,
+                blue,
+                alpha,
+            }
+        }
+        "i" => crate::TitlePreviewBoundValue::Image(decode_text()?),
+        "v" => crate::TitlePreviewBoundValue::Visible(match rest {
+            "0" => false,
+            "1" => true,
+            _ => return Err(invalid()),
+        }),
+        _ => return Err(invalid()),
+    };
+    if encode_preview_bound(&value, field_name)? != token {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+/// Encodes a title preview's live bound values, strictly ascending by field.
+pub(super) fn encode_preview_values(
+    values: &[crate::TitlePreviewValue],
+) -> Result<String, CodecError> {
+    if values.len() > crate::MAX_TITLE_ROW_VALUES {
+        return Err(CodecError::TooManyItems("preview_live"));
+    }
+    for pair in values.windows(2) {
+        if pair[0].field >= pair[1].field {
+            return Err(CodecError::InvalidField {
+                field: "preview_live",
+                value: pair[1].field.clone(),
+            });
+        }
+    }
+    let mut encoded = String::new();
+    for (index, value) in values.iter().enumerate() {
+        validate_preview_field(&value.field, "preview_live")?;
+        if index > 0 {
+            encoded.push(',');
+        }
+        encoded.push_str(&crate::monitor_image::base64url_encode(
+            value.field.as_bytes(),
+        ));
+        encoded.push('.');
+        encoded.push_str(&encode_preview_bound(&value.value, "preview_live")?);
+    }
+    if encoded.len() > crate::MAX_FIELD_VALUE_BYTES {
+        return Err(CodecError::InvalidField {
+            field: "preview_live",
+            value: format!("{} bytes", encoded.len()),
+        });
+    }
+    Ok(encoded)
+}
+
+/// Strictly decodes a title preview's live bound values.
+pub(super) fn decode_preview_values(
+    value: &str,
+) -> Result<Vec<crate::TitlePreviewValue>, CodecError> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    if value.len() > crate::MAX_FIELD_VALUE_BYTES {
+        return Err(CodecError::InvalidField {
+            field: "preview_live",
+            value: value.to_owned(),
+        });
+    }
+    let invalid = |text: &str| CodecError::InvalidField {
+        field: "preview_live",
+        value: text.to_owned(),
+    };
+    let mut values = Vec::new();
+    for item in value.split(',') {
+        if values.len() == crate::MAX_TITLE_ROW_VALUES {
+            return Err(CodecError::TooManyItems("preview_live"));
+        }
+        let (field, token) = item.split_once('.').ok_or_else(|| invalid(item))?;
+        let field = crate::monitor_image::base64url_decode(field).ok_or_else(|| invalid(item))?;
+        let field = String::from_utf8(field).map_err(|_| invalid(item))?;
+        validate_preview_field(&field, "preview_live")?;
+        if values
+            .last()
+            .is_some_and(|previous: &crate::TitlePreviewValue| previous.field >= field)
+        {
+            return Err(invalid(item));
+        }
+        values.push(crate::TitlePreviewValue {
+            field,
+            value: decode_preview_bound(token, "preview_live")?,
+        });
+    }
+    Ok(values)
+}
+
+fn preview_change_field(change: &crate::TitlePreviewChange) -> &str {
+    match change {
+        crate::TitlePreviewChange::Added { field, .. }
+        | crate::TitlePreviewChange::Removed { field, .. }
+        | crate::TitlePreviewChange::Changed { field, .. } => field.as_str(),
+    }
+}
+
+/// Encodes a staged title preview's ordered field changes.
+pub(super) fn encode_preview_changes(
+    changes: &[crate::TitlePreviewChange],
+) -> Result<String, CodecError> {
+    if changes.len() > crate::MAX_TITLE_ROW_VALUES {
+        return Err(CodecError::TooManyItems("preview_changes"));
+    }
+    for pair in changes.windows(2) {
+        if preview_change_field(&pair[0]) >= preview_change_field(&pair[1]) {
+            return Err(CodecError::InvalidField {
+                field: "preview_changes",
+                value: preview_change_field(&pair[1]).to_owned(),
+            });
+        }
+    }
+    let mut encoded = String::new();
+    for (index, change) in changes.iter().enumerate() {
+        validate_preview_field(preview_change_field(change), "preview_changes")?;
+        if index > 0 {
+            encoded.push(',');
+        }
+        let (field, kind, previous, value) = match change {
+            crate::TitlePreviewChange::Added { field, value } => {
+                (field, "a", "-".to_owned(), Some(value))
+            }
+            crate::TitlePreviewChange::Removed { field, previous } => (
+                field,
+                "r",
+                encode_preview_bound(previous, "preview_changes")?,
+                None,
+            ),
+            crate::TitlePreviewChange::Changed {
+                field,
+                previous,
+                value,
+            } => (
+                field,
+                "c",
+                encode_preview_bound(previous, "preview_changes")?,
+                Some(value),
+            ),
+        };
+        encoded.push_str(&crate::monitor_image::base64url_encode(field.as_bytes()));
+        encoded.push('.');
+        encoded.push_str(kind);
+        encoded.push('.');
+        encoded.push_str(&previous);
+        encoded.push('.');
+        if let Some(value) = value {
+            encoded.push_str(&encode_preview_bound(value, "preview_changes")?);
+        } else {
+            encoded.push('-');
+        }
+    }
+    if encoded.len() > crate::MAX_FIELD_VALUE_BYTES {
+        return Err(CodecError::InvalidField {
+            field: "preview_changes",
+            value: format!("{} bytes", encoded.len()),
+        });
+    }
+    Ok(encoded)
+}
+
+/// Strictly decodes a staged title preview's ordered field changes.
+pub(super) fn decode_preview_changes(
+    value: &str,
+) -> Result<Vec<crate::TitlePreviewChange>, CodecError> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    if value.len() > crate::MAX_FIELD_VALUE_BYTES {
+        return Err(CodecError::InvalidField {
+            field: "preview_changes",
+            value: value.to_owned(),
+        });
+    }
+    let invalid = |text: &str| CodecError::InvalidField {
+        field: "preview_changes",
+        value: text.to_owned(),
+    };
+    let mut changes = Vec::new();
+    for item in value.split(',') {
+        if changes.len() == crate::MAX_TITLE_ROW_VALUES {
+            return Err(CodecError::TooManyItems("preview_changes"));
+        }
+        let parts: Vec<&str> = item.split('.').collect();
+        if parts.len() != 4 {
+            return Err(invalid(item));
+        }
+        let field =
+            crate::monitor_image::base64url_decode(parts[0]).ok_or_else(|| invalid(item))?;
+        let field = String::from_utf8(field).map_err(|_| invalid(item))?;
+        validate_preview_field(&field, "preview_changes")?;
+        if changes
+            .last()
+            .is_some_and(|previous: &crate::TitlePreviewChange| match previous {
+                crate::TitlePreviewChange::Added { field: prior, .. }
+                | crate::TitlePreviewChange::Removed { field: prior, .. }
+                | crate::TitlePreviewChange::Changed { field: prior, .. } => *prior >= field,
+            })
+        {
+            return Err(invalid(item));
+        }
+        let change = match parts[1] {
+            "a" if parts[2] == "-" && parts[3] != "-" => crate::TitlePreviewChange::Added {
+                field,
+                value: decode_preview_bound(parts[3], "preview_changes")?,
+            },
+            "r" if parts[2] != "-" && parts[3] == "-" => crate::TitlePreviewChange::Removed {
+                field,
+                previous: decode_preview_bound(parts[2], "preview_changes")?,
+            },
+            "c" if parts[2] != "-" && parts[3] != "-" => crate::TitlePreviewChange::Changed {
+                field,
+                previous: decode_preview_bound(parts[2], "preview_changes")?,
+                value: decode_preview_bound(parts[3], "preview_changes")?,
+            },
+            _ => return Err(invalid(item)),
+        };
+        changes.push(change);
+    }
+    Ok(changes)
 }

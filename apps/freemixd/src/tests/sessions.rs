@@ -3209,3 +3209,182 @@ fn an_end_trigger_retry_is_dropped_once_its_clip_is_sought_back() {
         airing(&control)
     );
 }
+
+
+/// GX-005, Protocol 2.175: title preview stage/commit commands persist the
+/// canonical preview document with the live title fields, restore both into
+/// a fresh engine, and build the wire status answer.
+#[test]
+#[allow(clippy::too_many_lines)] // one persistence and restore lifecycle
+fn title_preview_commands_persist_restore_and_report_state() {
+    let baseline = test_project();
+    let template = fm_titles::TitleTemplate {
+        id: fm_titles::TemplateId::new(NonZeroU128::new(9).unwrap()),
+        name: "Lower".into(),
+        width: 64,
+        height: 18,
+        background: fm_titles::Color::TRANSPARENT,
+        fields: vec![fm_titles::FieldDefinition {
+            id: fm_titles::FieldId::new(NonZeroU128::new(1).unwrap()),
+            name: "Name".into(),
+            default: fm_titles::FieldValue::Text(String::new()),
+            exposed: true,
+        }],
+        elements: Vec::new(),
+        animation: fm_titles::TitleAnimation::default(),
+    };
+    let mut project = baseline.project().clone();
+    project.add_input(Input {
+        id: test_input_id(3),
+        name: "Lower third".into(),
+        kind: InputKind::Title(fm_model::TitleInput {
+            template_uri: "asset://titles/preview.fmtitle".into(),
+            field_revision: 0,
+            fields: vec![fm_model::TitleFieldEntry {
+                id: fm_model::TitleFieldId::new(NonZeroU128::new(1).unwrap()),
+                value: fm_model::TitleFieldValue::Text(String::new()),
+                revision: 0,
+            }],
+        }),
+        required_capabilities: Vec::new(),
+    });
+    let mut durable = StoredProject::from_project(
+        project,
+        baseline.runtime_routing(),
+        ProjectPosition::default(),
+        Vec::new(),
+    )
+    .unwrap();
+    let assets = BundleAssets {
+        titles: [(test_input_id(3), template)].into(),
+        luts: std::collections::BTreeMap::new(),
+        assets_root: None,
+    };
+    let mut control = ControlService::new(
+        restore_engine_with_titles(&durable, &assets).unwrap(),
+        Policy::development(),
+        "unit-engine",
+        "unit-log",
+        ControlLimits::default(),
+    );
+    let server = test_server(&control);
+    let store = CountingSaver::default();
+    let execute = |control: &mut ControlService<Policy>,
+                   durable: &mut StoredProject,
+                   id: &str,
+                   key: &str,
+                   payload| {
+        execute_durable_command(
+            control,
+            &store,
+            durable,
+            &operator(),
+            &server,
+            &test_command(id, key, payload),
+            0,
+        )
+    };
+    let wire_input = fm_protocol::WireInputId::from_domain(test_input_id(3));
+    let staged = execute(
+        &mut control,
+        &mut durable,
+        "preview-stage",
+        "preview-stage-key",
+        CommandPayload::TitlePreview {
+            input: wire_input,
+            operation: fm_protocol::TitlePreviewOperation::Stage {
+                policy: fm_protocol::TitlePreviewPolicy::RequireComplete,
+                values: vec![fm_protocol::TitleRowValue {
+                    field: "Name".into(),
+                    value: "Harbor".into(),
+                }],
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        staged.submission.output.result,
+        CommandResult::Accepted { .. }
+    ));
+    assert!(durable.project().preview_document(test_input_id(3)).is_none());
+    let request = fm_protocol::TitlePreviewStateRequest {
+        protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+        request_id: "status-1".into(),
+        input: wire_input,
+    };
+    let status = crate::sessions::title_preview_state_response(
+        &request,
+        control.show().title(test_input_id(3)).unwrap(),
+        control.title_preview_on_air(test_input_id(3)),
+    );
+    assert!(status.staged.is_some());
+    assert!(status.live.is_empty());
+    assert_eq!(status.policy, fm_protocol::TitlePreviewPolicy::RequireComplete);
+
+    let committed = execute(
+        &mut control,
+        &mut durable,
+        "preview-commit",
+        "preview-commit-key",
+        CommandPayload::TitlePreview {
+            input: wire_input,
+            operation: fm_protocol::TitlePreviewOperation::Commit {
+                base_revision: 0,
+                require: fm_protocol::TitleAirRequirement::OffAir,
+            },
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        committed.submission.output.result,
+        CommandResult::Accepted { .. }
+    ));
+    let document = durable
+        .project()
+        .preview_document(test_input_id(3))
+        .expect("the committed preview document persisted");
+    assert!(document.contains("live Name text Harbor"), "{document}");
+    let restored = restore_engine_with_titles(&durable, &assets).unwrap();
+    let title = restored.show().title(test_input_id(3)).unwrap();
+    assert_eq!(title.fields.revision(), 1);
+    assert_eq!(
+        title.fields.value(fm_titles::FieldId::new(NonZeroU128::new(1).unwrap())),
+        Some(&fm_titles::FieldValue::Text("Harbor".into()))
+    );
+    assert_eq!(title.preview.revision(), 1);
+    assert_eq!(title.preview.live().len(), 1);
+    assert!(title.preview.staged().is_none());
+    let status = crate::sessions::title_preview_state_response(&request, title, false);
+    assert_eq!(status.preview_revision, 1);
+    assert_eq!(status.title_field_revision, 1);
+    assert_eq!(
+        status.live,
+        vec![fm_protocol::TitlePreviewValue {
+            field: "Name".into(),
+            value: fm_protocol::TitlePreviewBoundValue::Text("Harbor".into()),
+        }]
+    );
+
+    let discarded = execute(
+        &mut control,
+        &mut durable,
+        "preview-discard",
+        "preview-discard-key",
+        CommandPayload::TitlePreview {
+            input: wire_input,
+            operation: fm_protocol::TitlePreviewOperation::Discard,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        discarded.submission.output.result,
+        CommandResult::Accepted { .. }
+    ));
+    assert!(control
+        .show()
+        .title(test_input_id(3))
+        .unwrap()
+        .preview
+        .staged()
+        .is_none());
+}

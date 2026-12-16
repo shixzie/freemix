@@ -6,7 +6,8 @@ use fm_clock::ClockDomainId;
 use fm_command::{CommandEnvelope, IdempotencyKey, Rejection, RejectionCode};
 use fm_engine::{
     EditLockScope, Engine, EngineCommand, EngineCommandKind, EngineCommandOutcome, EngineEvent,
-    EngineTitle, ShowError, ShowState, TitleAirRequirement, TitleRejectionKind,
+    EngineTitle, EngineTitlePreviewOperation, EngineTitlePreviewPolicy, ShowError, ShowState,
+    TitleAirRequirement, TitleRejectionKind,
 };
 use fm_switcher::{OverlayChannelId, OverlayTransitionKind};
 use fm_titles::{
@@ -812,6 +813,234 @@ fn a_title_data_row_maps_strings_by_field_name_and_keeps_live_on_request() {
     // A row naming a field the template does not define is refused.
     let unknown = run(&mut engine, "row-unknown", row(&[("nope", "1")], true, 2));
     assert_eq!(rejection(&unknown).code, RejectionCode::NotFound);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one complete preview lifecycle
+fn a_title_preview_stages_inspects_commits_and_discards_atomically() {
+    let mut engine = engine();
+    let preview = |operation: EngineTitlePreviewOperation| EngineCommand::SetTitlePreview {
+        input: input(TITLE),
+        operation,
+    };
+    let stage = |pairs: &[(&str, &str)], policy: EngineTitlePreviewPolicy| {
+        preview(EngineTitlePreviewOperation::Stage {
+            policy,
+            values: pairs
+                .iter()
+                .map(|(field, value)| ((*field).to_owned(), (*value).to_owned()))
+                .collect(),
+        })
+    };
+    let commit = |base_revision: u64, require: TitleAirRequirement| {
+        preview(EngineTitlePreviewOperation::Commit {
+            base_revision,
+            require,
+        })
+    };
+
+    assert_accepted(&run(
+        &mut engine,
+        "preview-stage",
+        stage(
+            &[
+                ("field-1", "staged"),
+                ("field-2", "#112233"),
+                ("field-4", "7"),
+            ],
+            EngineTitlePreviewPolicy::RequireComplete,
+        ),
+    ));
+    {
+        let title = engine.show().title(input(TITLE)).unwrap();
+        assert_eq!(
+            title.fields.value(field(NAME)),
+            Some(&FieldValue::Text(String::new()))
+        );
+        let staged = title.preview.staged().expect("a preview is staged");
+        assert_eq!(staged.changes.len(), 3);
+        assert_eq!(staged.next.len(), 3);
+    }
+
+    let off_air = run(
+        &mut engine,
+        "preview-commit-onaire",
+        commit(0, TitleAirRequirement::OnAir),
+    );
+    assert_eq!(rejection(&off_air).code, RejectionCode::Conflict);
+    assert_eq!(
+        fields(&engine, TITLE).value(field(NAME)),
+        Some(&FieldValue::Text(String::new()))
+    );
+    assert!(
+        engine
+            .show()
+            .title(input(TITLE))
+            .unwrap()
+            .preview
+            .staged()
+            .is_some(),
+        "an air-refused commit keeps the stage"
+    );
+
+    let stale_commit = run(
+        &mut engine,
+        "preview-commit-stale",
+        commit(1, TitleAirRequirement::OffAir),
+    );
+    assert_eq!(rejection(&stale_commit).code, RejectionCode::Conflict);
+    assert_eq!(
+        fields(&engine, TITLE).value(field(NAME)),
+        Some(&FieldValue::Text(String::new()))
+    );
+    assert!(
+        engine
+            .show()
+            .title(input(TITLE))
+            .unwrap()
+            .preview
+            .staged()
+            .is_some(),
+        "a refused commit keeps the stage"
+    );
+
+    assert_accepted(&run(
+        &mut engine,
+        "preview-commit",
+        commit(0, TitleAirRequirement::OffAir),
+    ));
+    let set = fields(&engine, TITLE);
+    assert_eq!(
+        set.value(field(NAME)),
+        Some(&FieldValue::Text("staged".into()))
+    );
+    assert_eq!(
+        set.value(field(FILL)),
+        Some(&FieldValue::Color(Color::new(0x11, 0x22, 0x33, 0xff)))
+    );
+    assert_eq!(set.value(field(SCORE)), Some(&FieldValue::Number(7)));
+    {
+        let preview = &engine.show().title(input(TITLE)).unwrap().preview;
+        assert_eq!(preview.revision(), 1);
+        assert!(preview.staged().is_none());
+        assert_eq!(preview.live().len(), 3);
+    }
+
+    // Incomplete staging is refused under require_complete and keeps live.
+    let incomplete = run(
+        &mut engine,
+        "preview-incomplete",
+        stage(
+            &[("field-1", "lost"), ("field-4", "not a number")],
+            EngineTitlePreviewPolicy::RequireComplete,
+        ),
+    );
+    assert_eq!(rejection(&incomplete).code, RejectionCode::InvalidCommand);
+    assert_eq!(
+        fields(&engine, TITLE).value(field(NAME)),
+        Some(&FieldValue::Text("staged".into()))
+    );
+
+    // keep_live_on_error keeps the live preview value of the failed field.
+    assert_accepted(&run(
+        &mut engine,
+        "preview-keep",
+        stage(
+            &[("field-1", "live"), ("field-4", "not a number")],
+            EngineTitlePreviewPolicy::KeepLiveOnError,
+        ),
+    ));
+    let staged = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .preview
+        .staged()
+        .unwrap();
+    assert_eq!(
+        staged.next.get("field-1"),
+        Some(&fm_data::BoundValue::Text("live".into()))
+    );
+    assert_eq!(
+        staged.next.get("field-4"),
+        Some(&fm_data::BoundValue::Number(7))
+    );
+    assert_eq!(staged.changes.len(), 2);
+    assert!(staged.changes.iter().any(
+        |change| matches!(change, fm_data::FieldChange::Changed { field, .. } if field == "field-1")
+    ));
+    assert!(staged.changes.iter().any(
+        |change| matches!(change, fm_data::FieldChange::Removed { field, .. } if field == "field-2")
+    ));
+    assert_accepted(&run(
+        &mut engine,
+        "preview-commit-keep",
+        commit(1, TitleAirRequirement::OffAir),
+    ));
+    assert_eq!(
+        fields(&engine, TITLE).value(field(NAME)),
+        Some(&FieldValue::Text("live".into()))
+    );
+    assert_eq!(
+        fields(&engine, TITLE).value(field(SCORE)),
+        Some(&FieldValue::Number(7))
+    );
+    assert_eq!(
+        engine
+            .show()
+            .title(input(TITLE))
+            .unwrap()
+            .preview
+            .revision(),
+        2
+    );
+
+    // Discard drops a stage without changing live values; unknown fields,
+    // empty rows, and absent stages are refused or harmless as documented.
+    assert_accepted(&run(
+        &mut engine,
+        "preview-restage",
+        stage(
+            &[("field-1", "discard me")],
+            EngineTitlePreviewPolicy::RequireComplete,
+        ),
+    ));
+    assert_accepted(&run(
+        &mut engine,
+        "preview-discard",
+        preview(EngineTitlePreviewOperation::Discard),
+    ));
+    assert!(
+        engine
+            .show()
+            .title(input(TITLE))
+            .unwrap()
+            .preview
+            .staged()
+            .is_none()
+    );
+    assert_eq!(
+        fields(&engine, TITLE).value(field(NAME)),
+        Some(&FieldValue::Text("live".into()))
+    );
+    let empty = run(
+        &mut engine,
+        "preview-empty",
+        stage(&[], EngineTitlePreviewPolicy::KeepLiveOnError),
+    );
+    assert_eq!(rejection(&empty).code, RejectionCode::InvalidCommand);
+    let unknown = run(
+        &mut engine,
+        "preview-unknown",
+        stage(&[("nope", "1")], EngineTitlePreviewPolicy::KeepLiveOnError),
+    );
+    assert_eq!(rejection(&unknown).code, RejectionCode::NotFound);
+    let nothing = run(
+        &mut engine,
+        "preview-nothing",
+        commit(2, TitleAirRequirement::OffAir),
+    );
+    assert_eq!(rejection(&nothing).code, RejectionCode::Conflict);
 }
 
 #[test]

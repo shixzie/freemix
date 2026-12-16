@@ -1612,6 +1612,109 @@ pub enum TitleAirRequirement {
     OnAir,
 }
 
+/// How a staged title data-binding preview handles failed fields (GX-005,
+/// Protocol 2.175). Wire encoding: `require_complete|keep_live_on_error`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TitlePreviewPolicy {
+    /// Refuse a mapping with any failed field.
+    #[default]
+    RequireComplete,
+    /// Keep the live bound value of each failed field.
+    KeepLiveOnError,
+}
+
+/// One title data-binding preview operation (GX-005, Protocol 2.175).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TitlePreviewOperation {
+    /// Map raw row strings by template field name and stage the result.
+    Stage {
+        policy: TitlePreviewPolicy,
+        values: Vec<crate::TitleRowValue>,
+    },
+    /// Commit the staged values into the title's live fields at
+    /// `base_revision`, requiring the title's air state.
+    Commit {
+        base_revision: u64,
+        require: TitleAirRequirement,
+    },
+    /// Drop the staged result.
+    Discard,
+}
+
+/// One bound value in a title preview state response.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TitlePreviewBoundValue {
+    Text(String),
+    Number(i64),
+    /// A straight (not premultiplied) RGBA color.
+    Color {
+        red: u8,
+        green: u8,
+        blue: u8,
+        alpha: u8,
+    },
+    Image(String),
+    Visible(bool),
+}
+
+/// One named bound value in a title preview's live state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TitlePreviewValue {
+    pub field: String,
+    pub value: TitlePreviewBoundValue,
+}
+
+/// One field difference between a title preview's live and staged values.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TitlePreviewChange {
+    Added {
+        field: String,
+        value: TitlePreviewBoundValue,
+    },
+    Removed {
+        field: String,
+        previous: TitlePreviewBoundValue,
+    },
+    Changed {
+        field: String,
+        previous: TitlePreviewBoundValue,
+        value: TitlePreviewBoundValue,
+    },
+}
+
+/// The result currently staged for a title's data-binding preview.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TitlePreviewStaged {
+    /// Live preview revision the stage was computed against.
+    pub base_revision: u64,
+    /// Ordered by field name, at most one change per field.
+    pub changes: Vec<TitlePreviewChange>,
+}
+
+/// A client's read-only request for one title's data-binding preview state
+/// (GX-005, Protocol 2.175).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TitlePreviewStateRequest {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+}
+
+/// The daemon's answer to a [`TitlePreviewStateRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TitlePreviewStateResponse {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+    pub policy: TitlePreviewPolicy,
+    pub preview_revision: u64,
+    pub title_field_revision: u64,
+    pub on_air: bool,
+    /// Live bound values, strictly ascending by field name.
+    pub live: Vec<TitlePreviewValue>,
+    pub staged: Option<TitlePreviewStaged>,
+}
+
 /// One title input's field revision at a snapshot's revision. The values
 /// follow in that title's `title_state` record.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1936,6 +2039,13 @@ pub enum CommandPayload {
         require: TitleAirRequirement,
         values: Vec<crate::TitleRowValue>,
         keep_live: bool,
+    },
+    /// Stages, commits, or discards a title data-binding preview (GX-005,
+    /// Protocol 2.175). Staging and discarding are live operations;
+    /// committing writes the staged values into the live title fields.
+    TitlePreview {
+        input: WireInputId,
+        operation: TitlePreviewOperation,
     },
     /// Applies field values to an off-air title and takes it onto `channel`
     /// in the same revision.
@@ -3741,6 +3851,11 @@ pub enum WireMessage {
     TitleRowSourceRequest(TitleRowSourceRequest),
     /// The daemon's answer to a [`TitleRowSourceRequest`].
     TitleRowSourceResponse(TitleRowSourceResponse),
+    /// A client's read-only title data-binding preview state request (GX-005,
+    /// Protocol 2.175).
+    TitlePreviewStateRequest(TitlePreviewStateRequest),
+    /// The daemon's answer to a [`TitlePreviewStateRequest`].
+    TitlePreviewStateResponse(TitlePreviewStateResponse),
     /// A client's request for one frozen input's PNG (SW-016, Protocol
     /// 2.164).
     FrozenStillRequest(FrozenStillRequest),

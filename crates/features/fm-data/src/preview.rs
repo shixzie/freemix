@@ -562,6 +562,25 @@ impl PreviewState {
         }))
     }
 
+    /// Stages `report` under `policy`, replacing the policy and any previous
+    /// stage on success. On error the previous policy and stage are kept.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PreviewError::Incomplete`] under
+    /// [`StagePolicy::RequireComplete`].
+    pub fn stage_with_policy(
+        &mut self,
+        policy: StagePolicy,
+        report: BindingReport,
+    ) -> Result<&StagedPreview, PreviewError> {
+        let mut candidate = self.clone();
+        candidate.policy = policy;
+        candidate.stage(report)?;
+        *self = candidate;
+        self.staged.as_ref().ok_or(PreviewError::NothingStaged)
+    }
+
     /// Drops the staged preview, returning it.
     pub fn discard(&mut self) -> Option<StagedPreview> {
         self.staged.take()

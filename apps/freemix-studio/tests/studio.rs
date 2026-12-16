@@ -196,6 +196,72 @@ fn title_row_intent_maps_to_the_wire_command() {
 }
 
 #[test]
+fn title_preview_intents_map_to_the_wire_commands() {
+    let values = vec![fm_protocol::TitleRowValue {
+        field: "Score".into(),
+        value: "12".into(),
+    }];
+    assert_eq!(
+        studio_intent_payload(
+            StudioIntent::StageTitlePreview {
+                input: model_input(9),
+                values: values.clone(),
+                policy: fm_protocol::TitlePreviewPolicy::KeepLiveOnError,
+            },
+            None,
+        )
+        .unwrap(),
+        CommandPayload::TitlePreview {
+            input: input(9),
+            operation: fm_protocol::TitlePreviewOperation::Stage {
+                policy: fm_protocol::TitlePreviewPolicy::KeepLiveOnError,
+                values,
+            },
+        }
+    );
+    assert_eq!(
+        studio_intent_payload(
+            StudioIntent::CommitTitlePreview {
+                input: model_input(9),
+                base_revision: 4,
+                require: fm_protocol::TitleAirRequirement::OffAir,
+            },
+            None,
+        )
+        .unwrap(),
+        CommandPayload::TitlePreview {
+            input: input(9),
+            operation: fm_protocol::TitlePreviewOperation::Commit {
+                base_revision: 4,
+                require: fm_protocol::TitleAirRequirement::OffAir,
+            },
+        }
+    );
+    assert_eq!(
+        studio_intent_payload(
+            StudioIntent::DiscardTitlePreview {
+                input: model_input(9),
+            },
+            None,
+        )
+        .unwrap(),
+        CommandPayload::TitlePreview {
+            input: input(9),
+            operation: fm_protocol::TitlePreviewOperation::Discard,
+        }
+    );
+    assert!(
+        studio_intent_payload(
+            StudioIntent::RequestTitlePreviewState {
+                input: model_input(9),
+            },
+            None,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn safe_area_guides_intent_maps_to_the_wire_command() {
     let guides = fm_protocol::WireSafeAreaGuides::from_tokens(
         "action,4:3,9:16,rect:500:250:9000:7500,outputs",

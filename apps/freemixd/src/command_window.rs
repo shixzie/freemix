@@ -1735,6 +1735,7 @@ pub(crate) fn command_base_ticks(
         CommandPayload::RenameInput { .. }
         | CommandPayload::SetTitleFields { .. }
         | CommandPayload::SetTitleRow { .. }
+        | CommandPayload::TitlePreview { .. }
         | CommandPayload::ReorderInputs { .. }
         | CommandPayload::SetInputAudioStrip { .. }
         | CommandPayload::SelectPreview { .. }

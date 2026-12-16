@@ -217,6 +217,33 @@ pub enum TitleAirRequirement {
     OnAir,
 }
 
+/// How a staged title data-binding preview handles failed fields (GX-005).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EngineTitlePreviewPolicy {
+    /// Refuse a mapping with any failed field.
+    #[default]
+    RequireComplete,
+    /// Keep the live bound value of each failed field.
+    KeepLiveOnError,
+}
+
+/// One title data-binding preview operation (GX-005).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EngineTitlePreviewOperation {
+    /// Map raw row strings by template field name and stage the result.
+    Stage {
+        policy: EngineTitlePreviewPolicy,
+        values: Vec<(String, String)>,
+    },
+    /// Commit the staged values into the title's fields at `base_revision`.
+    Commit {
+        base_revision: u64,
+        require: TitleAirRequirement,
+    },
+    /// Drop the staged result.
+    Discard,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EngineCommand {
     ReorderInputs {
@@ -395,6 +422,13 @@ pub enum EngineCommand {
         require: TitleAirRequirement,
         values: Vec<(String, String)>,
         keep_live: bool,
+    },
+    /// Stages, discards, or commits a title data-binding preview (GX-005).
+    /// Staging and discarding are live operations; committing writes the
+    /// staged values into the title's live fields atomically.
+    SetTitlePreview {
+        input: InputId,
+        operation: EngineTitlePreviewOperation,
     },
     /// Applies field values to an off-air title and takes it onto an overlay
     /// channel. The fields change at acceptance, before the overlay realizes,
@@ -831,6 +865,11 @@ pub enum EngineEvent {
     TitleFieldsChanged {
         input: InputId,
         revision: u64,
+    },
+    /// A title data-binding preview was staged or discarded (GX-005); the
+    /// preview state afterwards is read from [`ShowState::title`].
+    TitlePreviewChanged {
+        input: InputId,
     },
     /// A playlist command was accepted for `frame`. `cue` is the entry it
     /// put on air, whose input is taken to Program on `frame`; the playlist
@@ -5405,6 +5444,7 @@ impl EngineMutation {
             }
             EngineCommand::SetTitleFields { .. }
             | EngineCommand::SetTitleRow { .. }
+            | EngineCommand::SetTitlePreview { .. }
             | EngineCommand::TakeTitle { .. }
             | EngineCommand::TitleOffAir { .. }
             | EngineCommand::RealizeTitle(_) => {
@@ -6133,6 +6173,7 @@ fn apply_runtime(
             | EngineCommand::SetEditLock { .. }
             | EngineCommand::SetTitleFields { .. }
             | EngineCommand::SetTitleRow { .. }
+            | EngineCommand::SetTitlePreview { .. }
             | EngineCommand::Grade(_)
             | EngineCommand::TitleAnimation(_)
             | EngineCommand::TitleExposure(_)
@@ -6332,6 +6373,7 @@ fn apply_runtime(
         }
         EngineCommand::SetTitleFields { .. }
         | EngineCommand::SetTitleRow { .. }
+        | EngineCommand::SetTitlePreview { .. }
         | EngineCommand::TakeTitle { .. }
         | EngineCommand::TitleOffAir { .. }
         | EngineCommand::RealizeTitle(_) => {
@@ -6560,6 +6602,7 @@ fn runtime_transition_kind(show: &ShowState, command: &EngineCommand) -> Option<
         | EngineCommand::SetEditLock { .. }
         | EngineCommand::SetTitleFields { .. }
         | EngineCommand::SetTitleRow { .. }
+        | EngineCommand::SetTitlePreview { .. }
         | EngineCommand::TakeTitle { .. }
         | EngineCommand::TitleOffAir { .. }
         | EngineCommand::SetPlaylist { .. }
@@ -6719,6 +6762,7 @@ const fn is_title_command(command: &EngineCommand) -> bool {
         command,
         EngineCommand::SetTitleFields { .. }
             | EngineCommand::SetTitleRow { .. }
+            | EngineCommand::SetTitlePreview { .. }
             | EngineCommand::TakeTitle { .. }
             | EngineCommand::TitleOffAir { .. }
     )
@@ -6915,6 +6959,7 @@ fn title_off_air_channel(
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per title command
 fn apply_title_mutation(
     state: &mut ShowState,
     events: &mut Vec<EngineEvent>,
@@ -6929,6 +6974,7 @@ fn apply_title_mutation(
     let input = match &command {
         EngineCommand::SetTitleFields { input, .. }
         | EngineCommand::SetTitleRow { input, .. }
+        | EngineCommand::SetTitlePreview { input, .. }
         | EngineCommand::TakeTitle { input, .. }
         | EngineCommand::TitleOffAir { input } => *input,
         _ => unreachable!("only title commands are delegated"),
@@ -6967,6 +7013,61 @@ fn apply_title_mutation(
             let revision = update_title_fields(state, input, *base_revision, &fields)?;
             events.push(EngineEvent::TitleFieldsChanged { input, revision });
         }
+        EngineCommand::SetTitlePreview { operation, .. } => match operation {
+            EngineTitlePreviewOperation::Stage { policy, values } => {
+                if values.is_empty() {
+                    return Err(Rejection::new(
+                        RejectionCode::InvalidCommand,
+                        "a title preview row needs at least one field",
+                    ));
+                }
+                let title = state
+                    .title(input)
+                    .expect("the title was checked before the command match");
+                let report = title_row_report(title, values)?;
+                let policy = match policy {
+                    EngineTitlePreviewPolicy::RequireComplete => {
+                        fm_data::StagePolicy::RequireComplete
+                    }
+                    EngineTitlePreviewPolicy::KeepLiveOnError => {
+                        fm_data::StagePolicy::KeepLiveOnError
+                    }
+                };
+                state
+                    .title_mut(input)
+                    .expect("the title was checked before the command match")
+                    .preview
+                    .stage_with_policy(policy, report.into())
+                    .map_err(title_preview_rejection)?;
+                events.push(EngineEvent::TitlePreviewChanged { input });
+            }
+            EngineTitlePreviewOperation::Discard => {
+                state
+                    .title_mut(input)
+                    .expect("the title was checked before the command match")
+                    .preview
+                    .discard();
+                events.push(EngineEvent::TitlePreviewChanged { input });
+            }
+            EngineTitlePreviewOperation::Commit {
+                base_revision,
+                require,
+            } => {
+                check_title_air(input, *require, on_air)?;
+                state
+                    .title_mut(input)
+                    .expect("the title was checked before the command match")
+                    .preview
+                    .commit()
+                    .map_err(title_preview_rejection)?;
+                let title = state
+                    .title(input)
+                    .expect("the title was checked before the command match");
+                let fields = preview_fields(title);
+                let revision = update_title_fields(state, input, *base_revision, &fields)?;
+                events.push(EngineEvent::TitleFieldsChanged { input, revision });
+            }
+        },
         EngineCommand::TakeTitle {
             channel,
             base_revision,
@@ -7033,6 +7134,47 @@ fn map_title_row(
     values: &[(String, String)],
     keep_live: bool,
 ) -> Result<Vec<(FieldId, FieldValue)>, Rejection> {
+    let report = title_row_report(title, values)?;
+    let mut fields = Vec::new();
+    for entry in &report.fields {
+        if entry.status.is_error() {
+            if keep_live {
+                continue;
+            }
+            let status = match &entry.status {
+                fm_data::TitleFieldStatus::Missing => "missing".to_owned(),
+                fm_data::TitleFieldStatus::Path(error) => error.to_string(),
+                fm_data::TitleFieldStatus::Transform(error) => error.to_string(),
+                fm_data::TitleFieldStatus::Coercion(error) => error.to_string(),
+                fm_data::TitleFieldStatus::Mapped
+                | fm_data::TitleFieldStatus::Fallback
+                | fm_data::TitleFieldStatus::Omitted => "unmapped".to_owned(),
+            };
+            return Err(Rejection::new(
+                RejectionCode::InvalidCommand,
+                format!("title field {:?}: {status}", entry.field),
+            )
+            .with_field(FieldIssue::new("values", "invalid_title_row", status)));
+        }
+        let Some(value) = report.values.get(&entry.field) else {
+            continue;
+        };
+        let definition = title
+            .fields
+            .definitions()
+            .iter()
+            .find(|definition| definition.name == entry.field)
+            .expect("the mapper only names template fields");
+        fields.push((definition.id, title_row_field_value(value)));
+    }
+    Ok(fields)
+}
+
+/// Validates and maps raw row strings against `title`'s template fields.
+fn title_row_report(
+    title: &EngineTitle,
+    values: &[(String, String)],
+) -> Result<fm_data::TitleMappingReport, Rejection> {
     if values.len() > fm_titles::MAX_TITLE_FIELDS {
         return Err(Rejection::new(
             RejectionCode::InvalidCommand,
@@ -7080,40 +7222,64 @@ fn map_title_row(
     }
     let mapper = fm_data::TitleMapper::new(bindings, fm_data::CoercionPolicy::default())
         .map_err(|error| Rejection::new(RejectionCode::InvalidCommand, error.to_string()))?;
-    let report = mapper.map_row(&fm_data::DataValue::Object(row));
-    let mut fields = Vec::new();
-    for entry in &report.fields {
-        if entry.status.is_error() {
-            if keep_live {
-                continue;
-            }
-            let status = match &entry.status {
-                fm_data::TitleFieldStatus::Missing => "missing".to_owned(),
-                fm_data::TitleFieldStatus::Path(error) => error.to_string(),
-                fm_data::TitleFieldStatus::Transform(error) => error.to_string(),
-                fm_data::TitleFieldStatus::Coercion(error) => error.to_string(),
-                fm_data::TitleFieldStatus::Mapped
-                | fm_data::TitleFieldStatus::Fallback
-                | fm_data::TitleFieldStatus::Omitted => "unmapped".to_owned(),
-            };
-            return Err(Rejection::new(
-                RejectionCode::InvalidCommand,
-                format!("title field {:?}: {status}", entry.field),
-            )
-            .with_field(FieldIssue::new("values", "invalid_title_row", status)));
+    Ok(mapper.map_row(&fm_data::DataValue::Object(row)))
+}
+
+fn title_preview_rejection(error: fm_data::PreviewError) -> Rejection {
+    let message = error.to_string();
+    match error {
+        fm_data::PreviewError::Incomplete { errors } => {
+            Rejection::new(RejectionCode::InvalidCommand, message).with_field(FieldIssue::new(
+                "values",
+                "incomplete_title_preview",
+                errors.join(","),
+            ))
         }
-        let Some(value) = report.values.get(&entry.field) else {
-            continue;
-        };
-        let definition = title
+        fm_data::PreviewError::NothingStaged => Rejection::new(RejectionCode::Conflict, message),
+        fm_data::PreviewError::Stale { staged, live } => {
+            Rejection::new(RejectionCode::Conflict, message)
+                .with_reason(fm_command::RefusalReason::RevisionConflict { current: live })
+                .with_field(FieldIssue::new(
+                    "values",
+                    "stale_title_preview",
+                    format!("staged {staged}, live {live}"),
+                ))
+        }
+    }
+}
+
+/// Converts a title preview's live bound values into live field updates.
+fn preview_fields(title: &EngineTitle) -> Vec<(FieldId, FieldValue)> {
+    let mut fields = Vec::new();
+    for (name, value) in title.preview.live() {
+        let Some(definition) = title
             .fields
             .definitions()
             .iter()
-            .find(|definition| definition.name == entry.field)
-            .expect("the mapper only names template fields");
-        fields.push((definition.id, title_row_field_value(value)));
+            .find(|definition| definition.name == *name)
+        else {
+            continue;
+        };
+        let Some(value) = preview_bound_field_value(value) else {
+            continue;
+        };
+        fields.push((definition.id, value));
     }
-    Ok(fields)
+    fields
+}
+
+fn preview_bound_field_value(value: &fm_data::BoundValue) -> Option<FieldValue> {
+    match value {
+        fm_data::BoundValue::Text(text) => Some(FieldValue::Text(text.clone())),
+        fm_data::BoundValue::Number(number) => Some(FieldValue::Number(*number)),
+        fm_data::BoundValue::Color(color) => Some(FieldValue::Color(fm_titles::Color::new(
+            color.r, color.g, color.b, color.a,
+        ))),
+        fm_data::BoundValue::Image(asset) => Some(FieldValue::Image(fm_titles::ImageSource::new(
+            asset.clone(),
+        ))),
+        fm_data::BoundValue::Visible(_) => None,
+    }
 }
 
 fn title_row_field_value(value: &fm_data::TitleFieldValue) -> FieldValue {

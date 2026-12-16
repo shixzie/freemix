@@ -4887,6 +4887,18 @@ keeps the previous frame on air and is reported once on stderr. A title
 cannot be preloaded as Stinger media, because it is a live source. Native
 monitor frames show titles exactly as Program realizes them.
 
+Protocol 2.175 adds title data-binding preview state (GX-005):
+`command payload=title_preview` carries `input` and `action=stage` (with
+`policy=require_complete|keep_live_on_error` and the same base64url
+`values` list as `title_row`), `action=discard`, or `action=commit` (with
+`base_revision` and `require=off_air|on_air`). `title_preview_state_request`
+(`request_id`, `input`) is answered by `title_preview_state_response`
+carrying the title's `policy`, `preview_revision`, `title_field_revision`,
+`on_air` flag, live bound values, and optional staged base revision and
+ordered field changes. Staged previews are runtime state; a commit writes the
+staged values into the title fields and persists the canonical preview
+document with the project.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

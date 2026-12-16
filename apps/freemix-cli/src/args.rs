@@ -1215,6 +1215,15 @@ pub enum Command {
         key: Option<String>,
         expected_revision: Option<u64>,
     },
+    /// `remote-title-preview <address> <input> status|stage|discard|commit`:
+    /// inspect or operate a daemon title's data-binding preview state (GX-005).
+    RemoteTitlePreview {
+        address: SocketAddr,
+        input: u128,
+        action: crate::title_row::PreviewAction,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
     /// `crawl-apply-table <project> <input> <table> --field <column>`:
     /// replace a stored crawl's item texts with one table column (GX-004).
     CrawlApplyTable {
@@ -3207,6 +3216,67 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 row,
                 row_number,
                 keep_live,
+                key,
+                expected_revision,
+            })
+        }
+        "remote-title-preview" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let input = number(&required(&mut arguments, "input")?, "input")?;
+            let operation = required(&mut arguments, "operation")?;
+            let mut row = None;
+            match operation.as_str() {
+                "status" | "discard" | "commit" => {}
+                "stage" => row = Some(required_path(&mut arguments, "row path")?),
+                other => {
+                    return Err(ArgsError::InvalidChoice {
+                        field: "operation",
+                        value: other.to_owned(),
+                    });
+                }
+            }
+            let mut row_number = 1;
+            let mut keep_live = false;
+            let mut key = None;
+            let mut expected_revision = None;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--row" if operation == "stage" => {
+                        row_number =
+                            number(&required(&mut arguments, "row number")?, "row number")?;
+                    }
+                    "--keep-live" if operation == "stage" => keep_live = true,
+                    "--key" => {
+                        let value = required(&mut arguments, "idempotency key")?;
+                        if value.trim().is_empty() {
+                            return Err(ArgsError::BlankValue("idempotency key"));
+                        }
+                        key = Some(value);
+                    }
+                    "--expect" => {
+                        expected_revision = Some(number(
+                            &required(&mut arguments, "expected revision")?,
+                            "expected revision",
+                        )?);
+                    }
+                    _ => return Err(ArgsError::UnknownOption(option)),
+                }
+            }
+            let action = match operation.as_str() {
+                "status" => crate::title_row::PreviewAction::Status,
+                "discard" => crate::title_row::PreviewAction::Discard,
+                "commit" => crate::title_row::PreviewAction::Commit,
+                "stage" => crate::title_row::PreviewAction::Stage {
+                    row: row.expect("a stage operation read its row path"),
+                    row_number,
+                    keep_live,
+                },
+                _ => unreachable!("the operation was validated above"),
+            };
+            Ok(Command::RemoteTitlePreview {
+                address,
+                input,
+                action,
                 key,
                 expected_revision,
             })

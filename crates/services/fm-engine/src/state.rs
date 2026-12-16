@@ -159,6 +159,9 @@ pub struct EngineTitle {
     pub fields: TitleFieldSet,
     pub timing: TitleAirTiming,
     pub template: Option<EngineTitleTemplate>,
+    /// GX-005 data-binding preview state: live bound values, revision,
+    /// policy, and at most one staged result.
+    pub preview: fm_data::PreviewState,
 }
 
 impl EngineTitle {
@@ -170,7 +173,15 @@ impl EngineTitle {
             fields,
             timing: TitleAirTiming::default(),
             template: None,
+            preview: fm_data::PreviewState::new(fm_data::StagePolicy::RequireComplete),
         }
+    }
+
+    /// The title with a restored data-binding preview state (GX-005).
+    #[must_use]
+    pub fn with_preview(mut self, preview: fm_data::PreviewState) -> Self {
+        self.preview = preview;
+        self
     }
 
     /// The title with its stored template, shared under `key` (the stored

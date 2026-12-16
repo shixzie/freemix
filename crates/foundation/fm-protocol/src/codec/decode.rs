@@ -49,7 +49,8 @@ use super::scene_layout::{
 use super::title::{
     decode_title_field_exposure, decode_title_field_names, decode_title_field_revisions,
     decode_title_fields, decode_title_phase, decode_title_phases, decode_title_summaries,
-    decode_title_timeline, parse_title_air_requirement, validate_title_name, validate_title_phase,
+    decode_title_timeline, parse_title_air_requirement, parse_title_preview_policy,
+    validate_title_name, validate_title_phase,
 };
 use super::transition::{
     decode_auto_transition_kind, decode_favorite, decode_favorite_slot, decode_favorites,
@@ -268,6 +269,65 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 keep_live: fields.boolean("keep_live")?,
                 applied_rows: fields.parse_required("applied_rows")?,
                 error: fields.optional("error"),
+            })
+        }
+        "title_preview_state_request" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            WireMessage::TitlePreviewStateRequest(crate::TitlePreviewStateRequest {
+                protocol,
+                request_id,
+                input: fields.canonical_input("input")?,
+            })
+        }
+        "title_preview_state_response" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let input = fields.canonical_input("input")?;
+            let policy = parse_title_preview_policy(fields.required("policy")?)?;
+            let preview_revision = fields.canonical_required("preview_revision")?;
+            let title_field_revision = fields.canonical_required("title_field_revision")?;
+            let on_air = fields.boolean("on_air")?;
+            let preview_live_values =
+                super::title::decode_preview_values(&fields.required("preview_live")?)?;
+            let staged_base = fields.optional("staged_base_revision");
+            let staged_changes = fields.optional("staged_changes");
+            let staged = match (staged_base, staged_changes) {
+                (Some(base), Some(changes)) => Some(crate::TitlePreviewStaged {
+                    base_revision: parse_canonical_u64(&base).ok_or(CodecError::InvalidField {
+                        field: "staged_base_revision",
+                        value: base,
+                    })?,
+                    changes: super::title::decode_preview_changes(&changes)?,
+                }),
+                (None, None) => None,
+                _ => {
+                    return Err(CodecError::InvalidField {
+                        field: "staged_base_revision",
+                        value: "staged fields must appear together".to_owned(),
+                    });
+                }
+            };
+            WireMessage::TitlePreviewStateResponse(crate::TitlePreviewStateResponse {
+                protocol,
+                request_id,
+                input,
+                policy,
+                preview_revision,
+                title_field_revision,
+                on_air,
+                live: preview_live_values,
+                staged,
             })
         }
         "frozen_still_request" => {
@@ -1177,6 +1237,7 @@ fn decode_command_payload(
         edit @ ("undo" | "redo" | "edit_lock") => decode_edit_command(fields, edit)?,
         title @ ("title_fields"
         | "title_row"
+        | "title_preview"
         | "title_take"
         | "title_off_air"
         | "title_field_exposure") => decode_title_command(fields, title)?,
@@ -1312,6 +1373,27 @@ fn decode_title_command(fields: &mut Fields, name: &str) -> Result<CommandPayloa
             values: super::title::decode_title_row(&fields.required("values")?)?,
             keep_live: fields.boolean("keep_live")?,
         },
+        "title_preview" => {
+            let action = fields.required("action")?;
+            let operation = match action.as_str() {
+                "stage" => crate::TitlePreviewOperation::Stage {
+                    policy: parse_title_preview_policy(fields.required("policy")?)?,
+                    values: super::title::decode_title_row(&fields.required("values")?)?,
+                },
+                "commit" => crate::TitlePreviewOperation::Commit {
+                    base_revision: fields.canonical_required("base_revision")?,
+                    require: parse_title_air_requirement(fields.required("require")?)?,
+                },
+                "discard" => crate::TitlePreviewOperation::Discard,
+                _ => {
+                    return Err(CodecError::InvalidField {
+                        field: "action",
+                        value: action,
+                    });
+                }
+            };
+            CommandPayload::TitlePreview { input, operation }
+        }
         "title_take" => CommandPayload::TakeTitle {
             input,
             channel: decode_overlay_channel(fields)?,

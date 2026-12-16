@@ -237,6 +237,25 @@ pub enum StudioIntent {
         values: Vec<fm_protocol::TitleRowValue>,
         keep_live: bool,
     },
+    /// Reads one title's data-binding preview state (GX-005, Protocol
+    /// 2.175); the reply updates [`StudioUiState::title_preview_states`].
+    RequestTitlePreviewState { input: InputId },
+    /// Stages one raw data row as a title data-binding preview (GX-005,
+    /// Protocol 2.175).
+    StageTitlePreview {
+        input: InputId,
+        values: Vec<fm_protocol::TitleRowValue>,
+        policy: fm_protocol::TitlePreviewPolicy,
+    },
+    /// Commits a staged title data-binding preview into the live title
+    /// fields (GX-005).
+    CommitTitlePreview {
+        input: InputId,
+        base_revision: u64,
+        require: fm_protocol::TitleAirRequirement,
+    },
+    /// Discards a staged title data-binding preview (GX-005).
+    DiscardTitlePreview { input: InputId },
     /// Delays one input's video in frames (IN-022, Protocol 2.160); a
     /// padlocked, undoable project edit.
     SetInputVideoDelay { input: InputId, frames: u32 },
@@ -916,6 +935,12 @@ pub struct StudioUiState {
     pub alias_effects: std::collections::BTreeMap<InputId, Vec<fm_protocol::WireLayerEffect>>,
     /// The latest alias-effect read refusal, with its input.
     pub alias_effects_error: Option<(InputId, String)>,
+    /// The latest title data-binding preview state per title (GX-005,
+    /// Protocol 2.175), learned by a read or refreshed after an operation.
+    pub title_preview_states:
+        std::collections::BTreeMap<InputId, fm_protocol::TitlePreviewStateResponse>,
+    /// The latest title preview state read refusal, with its input.
+    pub title_preview_state_error: Option<(InputId, String)>,
     /// The latest title animation phases (`title_phases`, Protocol 2.90):
     /// what the TITLES timeline strip's playhead follows. `None` until the
     /// daemon sends one.
@@ -1046,6 +1071,8 @@ impl StudioUiState {
             frozen_still_error: None,
             alias_effects: std::collections::BTreeMap::new(),
             alias_effects_error: None,
+            title_preview_states: std::collections::BTreeMap::new(),
+            title_preview_state_error: None,
             title_phases: None,
             replay: None,
             reels: Vec::new(),

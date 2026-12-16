@@ -3586,6 +3586,52 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::TitleRowPreviewHeading,
         t("Previsualización de la fila"),
     ),
+    (Msg::TitlePreviewStage, t("Preparar vista previa")),
+    (
+        Msg::TitlePreviewStageHover,
+        t(
+            "Asignar esta fila a la plantilla del título en el servidor y preparar los cambios sin modificar el título",
+        ),
+    ),
+    (
+        Msg::TitlePreviewInspect,
+        t("Actualizar estado de vista previa"),
+    ),
+    (
+        Msg::TitlePreviewInspectHover,
+        t(
+            "Leer la política de vista previa actual del servidor, los valores vinculados vigentes y los cambios preparados",
+        ),
+    ),
+    (Msg::TitlePreviewCommit, t("Confirmar vista previa")),
+    (
+        Msg::TitlePreviewCommitHover,
+        t("Confirmar atómicamente los valores preparados en los campos del título"),
+    ),
+    (Msg::TitlePreviewDiscard, t("Descartar vista previa")),
+    (
+        Msg::TitlePreviewDiscardHover,
+        t("Descartar la vista previa preparada sin modificar el título"),
+    ),
+    (
+        Msg::TitlePreviewState,
+        t("Vista previa r{revision} · campos r{field_revision} · {policy} · {staged}"),
+    ),
+    (Msg::TitlePreviewLive, t("Vigentes: {values}")),
+    (Msg::TitlePreviewRequireComplete, t("exigir completa")),
+    (Msg::TitlePreviewKeepLive, t("mantener fallidos")),
+    (Msg::TitlePreviewStaged, t("preparada")),
+    (Msg::TitlePreviewUnstaged, t("sin preparar")),
+    (Msg::TitlePreviewAdded, t("+ {field} = {value}")),
+    (Msg::TitlePreviewRemoved, t("− {field} = {value}")),
+    (
+        Msg::TitlePreviewChanged,
+        t("~ {field}: {previous} → {value}"),
+    ),
+    (
+        Msg::TitlePreviewError,
+        t("Estado de vista previa no disponible: {error}"),
+    ),
     (
         Msg::TitleConflictBanner,
         t(

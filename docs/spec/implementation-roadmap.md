@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.174 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.175 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1613,7 +1613,7 @@ inspector, native GPU effect execution, and the native grade pass (`SW-019`)
 have since landed, and a deinterlace layer effect (blend fields, keep the
 top or bottom field, or motion-adaptive; Protocol 2.117) and a separable
 edge-clamped box blur (radius 0–16 pixels, exact half-up integer averages;
-Protocol 2.174, schema 114) run on both paths. The motion-adaptive mode
+Protocol 2.175, schema 114) run on both paths. The motion-adaptive mode
 predicts each pixel from its same-field vertical neighbours and falls back to
 the inter-field blend when any channel differs from that prediction by less
 than 32, so still areas stay smooth and moving detail keeps one field's
@@ -5302,14 +5302,27 @@ unique-local/link-local), so a source cannot probe the host or its LAN. An
 unchanged body emits nothing. Studio's title editor has a data-row section
 with a `Name=value` draft, a local preview against the replicated field names
 and values, a keep-failed-fields toggle, and one atomic `set_title_row`
-action. Remaining gaps: there is no time-zone database or localization; image
-URIs are never fetched; and preview state is in memory only. `GX-005` remains
-planned. Preview state now
-round-trips through a strict, versioned text document (`PreviewSnapshot`) and
-persists per title input in `project.json` (schema 106), strictly parsed and
-canonicalized on load; `freemix-cli preview-check`, `preview-import`, and
-`preview-export` validate and move one, but no protocol command or UI stages,
-inspects, or commits it yet.
+action. Preview state round-trips through a strict, versioned text document
+(`PreviewSnapshot`) and persists per title input in `project.json` (schema
+106), strictly parsed and canonicalized on load; `freemix-cli preview-check`,
+`preview-import`, and `preview-export` validate and move one. Protocol 2.175
+adds `title_preview`: `stage` maps raw row strings by template field name and
+stages them under `require_complete` or `keep_live_on_error`, `discard` drops
+the stage, and `commit` writes the staged bound values into the title's live
+fields atomically at the base field revision and air requirement; the engine
+restores the persisted preview snapshot, updates live values and revision on
+commit, and the daemon syncs the canonical preview document beside the title
+fields in `project.json`. A read-only `title_preview_state_request/response`
+returns the title's policy, preview revision, field revision, on-air state,
+live bound values, and staged per-field changes. `freemix-cli
+remote-title-preview <address> <input> status|stage|discard|commit` exposes
+those operations, and Studio's title data-row section stages the row draft,
+reads and shows the daemon's preview state, and commits or discards it beside
+the existing local row preview and atomic apply. Remaining gaps: there is no
+time-zone database or localization; image URIs are never fetched; a staged
+preview is runtime state (only committed live values, revision, and policy
+survive a daemon restart); and row-cursor binding exists in `fm-data` but not
+on the wire or in Studio. `GX-005` remains planned.
 
 Current implementation boundary for item 5: `fm-playback` provides a
 fixture-backed `ListPlayer` that advances once per monotonic engine frame tick

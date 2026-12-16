@@ -2559,6 +2559,87 @@ fn title_row_values(value: &fm_data::DataValue) -> Result<Vec<fm_protocol::Title
         .collect()
 }
 
+pub(crate) fn title_preview_state_response(
+    request: &fm_protocol::TitlePreviewStateRequest,
+    title: &fm_engine::EngineTitle,
+    on_air: bool,
+) -> fm_protocol::TitlePreviewStateResponse {
+    let preview = &title.preview;
+    fm_protocol::TitlePreviewStateResponse {
+        protocol: request.protocol,
+        request_id: request.request_id.clone(),
+        input: request.input,
+        policy: match preview.policy() {
+            fm_data::StagePolicy::RequireComplete => {
+                fm_protocol::TitlePreviewPolicy::RequireComplete
+            }
+            fm_data::StagePolicy::KeepLiveOnError => {
+                fm_protocol::TitlePreviewPolicy::KeepLiveOnError
+            }
+        },
+        preview_revision: preview.revision(),
+        title_field_revision: title.fields.revision(),
+        on_air,
+        live: preview
+            .live()
+            .iter()
+            .map(|(field, value)| fm_protocol::TitlePreviewValue {
+                field: field.clone(),
+                value: wire_preview_bound(value),
+            })
+            .collect(),
+        staged: preview
+            .staged()
+            .map(|staged| fm_protocol::TitlePreviewStaged {
+                base_revision: staged.base_revision,
+                changes: staged.changes.iter().map(wire_preview_change).collect(),
+            }),
+    }
+}
+
+fn wire_preview_bound(value: &fm_data::BoundValue) -> fm_protocol::TitlePreviewBoundValue {
+    match value {
+        fm_data::BoundValue::Text(text) => fm_protocol::TitlePreviewBoundValue::Text(text.clone()),
+        fm_data::BoundValue::Number(number) => fm_protocol::TitlePreviewBoundValue::Number(*number),
+        fm_data::BoundValue::Color(color) => fm_protocol::TitlePreviewBoundValue::Color {
+            red: color.r,
+            green: color.g,
+            blue: color.b,
+            alpha: color.a,
+        },
+        fm_data::BoundValue::Image(image) => {
+            fm_protocol::TitlePreviewBoundValue::Image(image.clone())
+        }
+        fm_data::BoundValue::Visible(visible) => {
+            fm_protocol::TitlePreviewBoundValue::Visible(*visible)
+        }
+    }
+}
+
+fn wire_preview_change(change: &fm_data::FieldChange) -> fm_protocol::TitlePreviewChange {
+    match change {
+        fm_data::FieldChange::Added { field, value } => fm_protocol::TitlePreviewChange::Added {
+            field: field.clone(),
+            value: wire_preview_bound(value),
+        },
+        fm_data::FieldChange::Removed { field, previous } => {
+            fm_protocol::TitlePreviewChange::Removed {
+                field: field.clone(),
+                previous: wire_preview_bound(previous),
+            }
+        }
+        fm_data::FieldChange::Changed {
+            field,
+            previous,
+            value,
+        } => fm_protocol::TitlePreviewChange::Changed {
+            field: field.clone(),
+            previous: wire_preview_bound(previous),
+            value: wire_preview_bound(value),
+        },
+    }
+}
+
 struct Runtime<'a> {
     server: &'a Server<ControlHandle>,
     /// The daemon identity engine ticks run under.
@@ -2612,6 +2693,22 @@ struct Runtime<'a> {
 }
 
 impl Runtime<'_> {
+    /// One title's data-binding preview state for a read-only status request
+    /// (GX-005, Protocol 2.175).
+    fn title_preview_state(
+        &self,
+        request: &fm_protocol::TitlePreviewStateRequest,
+    ) -> Option<fm_protocol::TitlePreviewStateResponse> {
+        let control = self.control.borrow();
+        let input = request.input.to_domain();
+        let title = control.show().title(input)?;
+        Some(title_preview_state_response(
+            request,
+            title,
+            control.title_preview_on_air(input),
+        ))
+    }
+
     /// Polls every scheduled title data source and applies each refreshed row
     /// as one authority `set_title_row` command (GX-005).
     #[allow(clippy::too_many_lines)] // one source's fetch and apply path
@@ -3236,6 +3333,28 @@ impl Runtime<'_> {
                     .borrow_mut()
                     .configure(request, self.bundle_root);
                 peer.reply(WireMessage::TitleRowSourceResponse(response))?;
+                Ok(())
+            }
+            WireMessage::TitlePreviewStateRequest(request) => {
+                match self.title_preview_state(&request) {
+                    Some(response) => {
+                        peer.reply(WireMessage::TitlePreviewStateResponse(response))?;
+                    }
+                    None => {
+                        peer.reply(WireMessage::Error(ErrorMessage {
+                            request_id: Some(request.request_id),
+                            current_revision: Some(
+                                self.control.borrow().diagnostics().current_revision,
+                            ),
+                            error: StructuredError {
+                                code: "title_preview_unavailable".into(),
+                                message: format!("input {} is not a title", request.input),
+                                fields: Vec::new(),
+                                retryable: false,
+                            },
+                        }))?;
+                    }
+                }
                 Ok(())
             }
             WireMessage::SlideshowSlidesRequest(request) => {

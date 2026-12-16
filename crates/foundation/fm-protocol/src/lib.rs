@@ -149,8 +149,10 @@ pub use dto::{
     MAX_TITLE_LAYOUT_BYTES, MAX_TITLE_LAYOUT_ELEMENTS, MAX_TITLE_PREVIEW_HEIGHT,
     MAX_TITLE_PREVIEW_PART_BYTES, MAX_TITLE_PREVIEW_PARTS, MAX_TITLE_PREVIEW_WIDTH,
     MAX_WEB_TITLE_PREVIEW_HEIGHT, MAX_WEB_TITLE_PREVIEW_WIDTH, TitleAnimationStateMessage,
-    TitleLayoutStateMessage, TitlePreviewFrameMessage, TitlePreviewImage, TitlePreviewRequest,
-    TitlePreviewSample, TitleRowSourceOperation, TitleRowSourceRequest, TitleRowSourceResponse,
+    TitleLayoutStateMessage, TitlePreviewBoundValue, TitlePreviewChange, TitlePreviewFrameMessage,
+    TitlePreviewImage, TitlePreviewOperation, TitlePreviewPolicy, TitlePreviewRequest,
+    TitlePreviewSample, TitlePreviewStaged, TitlePreviewStateRequest, TitlePreviewStateResponse,
+    TitlePreviewValue, TitleRowSourceOperation, TitleRowSourceRequest, TitleRowSourceResponse,
     WireTitleClip, WireTitleElementId, WireTitleElementKind, WireTitleElementOutline,
     WireTitleLayout,
 };

@@ -421,6 +421,40 @@ impl TitleMappingReport {
     }
 }
 
+impl From<TitleMappingReport> for crate::BindingReport {
+    fn from(report: TitleMappingReport) -> Self {
+        Self {
+            values: report
+                .values
+                .into_iter()
+                .map(|(field, value)| (field, value.into()))
+                .collect(),
+            fields: report
+                .fields
+                .into_iter()
+                .map(|field| crate::BindingFieldReport {
+                    field: field.field,
+                    status: match field.status {
+                        TitleFieldStatus::Mapped => crate::BindingStatus::Mapped,
+                        TitleFieldStatus::Fallback => crate::BindingStatus::Fallback,
+                        TitleFieldStatus::Omitted => crate::BindingStatus::Omitted,
+                        TitleFieldStatus::Missing => crate::BindingStatus::Missing,
+                        TitleFieldStatus::Path(error) => {
+                            crate::BindingStatus::Failed(crate::BindingError::Path(error))
+                        }
+                        TitleFieldStatus::Transform(error) => {
+                            crate::BindingStatus::Failed(crate::BindingError::Transform(error))
+                        }
+                        TitleFieldStatus::Coercion(error) => {
+                            crate::BindingStatus::Failed(crate::BindingError::Coercion(error))
+                        }
+                    },
+                })
+                .collect(),
+        }
+    }
+}
+
 /// Validated, bounded set of title field bindings.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TitleMapper {

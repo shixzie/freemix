@@ -112,6 +112,21 @@ fn parse_title_row_draft(draft: &str) -> Result<Vec<fm_protocol::TitleRowValue>,
 }
 
 /// A local preview of a data row against the title's replicated fields.
+fn preview_bound_text(value: &fm_protocol::TitlePreviewBoundValue) -> String {
+    match value {
+        fm_protocol::TitlePreviewBoundValue::Text(text) => format!("\"{text}\""),
+        fm_protocol::TitlePreviewBoundValue::Number(number) => number.to_string(),
+        fm_protocol::TitlePreviewBoundValue::Color {
+            red,
+            green,
+            blue,
+            alpha,
+        } => format!("#{red:02x}{green:02x}{blue:02x}{alpha:02x}"),
+        fm_protocol::TitlePreviewBoundValue::Image(image) => format!("image:{image}"),
+        fm_protocol::TitlePreviewBoundValue::Visible(visible) => format!("visible:{visible}"),
+    }
+}
+
 fn row_preview_text(l: Locale, presentation: &TitleEditorPresentation, draft: &str) -> String {
     let Ok(values) = parse_title_row_draft(draft) else {
         return l.text(Msg::TitleRowEmpty).to_owned();
@@ -354,7 +369,7 @@ impl TitlesPanel {
                         .map(|(_, exposed)| *exposed);
                     self.draw_field(ui, l, presentation, field, web, intents);
                 }
-                self.draw_row_section(ui, l, presentation, intents);
+                self.draw_row_section(ui, l, state, presentation, intents);
                 if presentation.previewed
                     && let Some(preview) = self.preview.as_ref().filter(|p| p.title == title)
                 {
@@ -385,6 +400,7 @@ impl TitlesPanel {
         &mut self,
         ui: &mut Ui,
         l: Locale,
+        state: &StudioUiState,
         presentation: &TitleEditorPresentation,
         intents: &mut Vec<StudioIntent>,
     ) {
@@ -446,6 +462,184 @@ impl TitlesPanel {
         });
         if let Some(preview) = &self.row_preview {
             ui.label(RichText::new(preview).small().color(muted_color()));
+        }
+        self.draw_preview_state_section(ui, l, state, presentation, intents);
+    }
+
+    /// GX-005 daemon preview state (Protocol 2.175): stage the row draft,
+    /// inspect the staged changes, then commit or discard them.
+    #[allow(clippy::too_many_lines)] // one preview-state block
+    fn draw_preview_state_section(
+        &mut self,
+        ui: &mut Ui,
+        l: Locale,
+        state: &StudioUiState,
+        presentation: &TitleEditorPresentation,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        let title = presentation.title;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    presentation.can_edit,
+                    egui::Button::new(l.text(Msg::TitlePreviewStage)),
+                )
+                .hint(
+                    l.text(Msg::TitlePreviewStageHover),
+                    Msg::ReasonNoEditProject.en(),
+                )
+                .clicked()
+            {
+                match parse_title_row_draft(&self.row_draft) {
+                    Ok(values) if !values.is_empty() => {
+                        intents.push(StudioIntent::StageTitlePreview {
+                            input: title,
+                            values,
+                            policy: if self.row_keep_live {
+                                fm_protocol::TitlePreviewPolicy::KeepLiveOnError
+                            } else {
+                                fm_protocol::TitlePreviewPolicy::RequireComplete
+                            },
+                        });
+                        intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+                    }
+                    Ok(_) | Err(()) => {
+                        self.row_preview = Some(l.text(Msg::TitleRowEmpty).to_owned());
+                    }
+                }
+            }
+            if ui
+                .button(l.text(Msg::TitlePreviewInspect))
+                .on_hover_text(l.text(Msg::TitlePreviewInspectHover))
+                .clicked()
+            {
+                intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+            }
+        });
+        if let Some((_, message)) = state
+            .title_preview_state_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == title)
+        {
+            ui.label(
+                RichText::new(l.format(Msg::TitlePreviewError, &[("error", Arg::Str(message))]))
+                    .small()
+                    .color(AMBER),
+            );
+        }
+        let Some(preview) = state.title_preview_states.get(&title) else {
+            return;
+        };
+        let policy = match preview.policy {
+            fm_protocol::TitlePreviewPolicy::RequireComplete => {
+                l.text(Msg::TitlePreviewRequireComplete)
+            }
+            fm_protocol::TitlePreviewPolicy::KeepLiveOnError => l.text(Msg::TitlePreviewKeepLive),
+        };
+        let staged = if preview.staged.is_some() {
+            l.text(Msg::TitlePreviewStaged)
+        } else {
+            l.text(Msg::TitlePreviewUnstaged)
+        };
+        ui.label(
+            RichText::new(l.format(
+                Msg::TitlePreviewState,
+                &[
+                    ("revision", Arg::Plain(preview.preview_revision)),
+                    ("field_revision", Arg::Plain(preview.title_field_revision)),
+                    ("policy", Arg::Str(policy)),
+                    ("staged", Arg::Str(staged)),
+                ],
+            ))
+            .small()
+            .color(muted_color()),
+        );
+        let live_values = preview
+            .live
+            .iter()
+            .map(|value| format!("{}={}", value.field, preview_bound_text(&value.value)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let live_text = if live_values.is_empty() {
+            "—"
+        } else {
+            &live_values
+        };
+        ui.label(
+            RichText::new(l.format(Msg::TitlePreviewLive, &[("values", Arg::Str(live_text))]))
+                .small()
+                .color(muted_color()),
+        );
+        if let Some(staged) = &preview.staged {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::TitlePreviewCommit)),
+                    )
+                    .hint(
+                        l.text(Msg::TitlePreviewCommitHover),
+                        Msg::ReasonNoEditProject.en(),
+                    )
+                    .clicked()
+                {
+                    intents.push(StudioIntent::CommitTitlePreview {
+                        input: title,
+                        base_revision: presentation.live_revision,
+                        require: if presentation.on_air {
+                            fm_protocol::TitleAirRequirement::OnAir
+                        } else {
+                            fm_protocol::TitleAirRequirement::OffAir
+                        },
+                    });
+                    intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+                }
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::TitlePreviewDiscard)),
+                    )
+                    .hint(
+                        l.text(Msg::TitlePreviewDiscardHover),
+                        Msg::ReasonNoEditProject.en(),
+                    )
+                    .clicked()
+                {
+                    intents.push(StudioIntent::DiscardTitlePreview { input: title });
+                    intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+                }
+            });
+            for change in &staged.changes {
+                let line = match change {
+                    fm_protocol::TitlePreviewChange::Added { field, value } => l.format(
+                        Msg::TitlePreviewAdded,
+                        &[
+                            ("field", Arg::Str(field)),
+                            ("value", Arg::Str(&preview_bound_text(value))),
+                        ],
+                    ),
+                    fm_protocol::TitlePreviewChange::Removed { field, previous } => l.format(
+                        Msg::TitlePreviewRemoved,
+                        &[
+                            ("field", Arg::Str(field)),
+                            ("value", Arg::Str(&preview_bound_text(previous))),
+                        ],
+                    ),
+                    fm_protocol::TitlePreviewChange::Changed {
+                        field,
+                        previous,
+                        value,
+                    } => l.format(
+                        Msg::TitlePreviewChanged,
+                        &[
+                            ("field", Arg::Str(field)),
+                            ("previous", Arg::Str(&preview_bound_text(previous))),
+                            ("value", Arg::Str(&preview_bound_text(value))),
+                        ],
+                    ),
+                };
+                ui.label(RichText::new(line).small().color(muted_color()));
+            }
         }
     }
 
@@ -2567,7 +2761,68 @@ mod tests {
         assert!(later.iter().any(|text| text == "On air 2.0 s"), "{later:?}");
     }
 
-    /// Protocol 2.59: the shell turns the input thumbnail feed on once the
+    /// GX-005, Protocol 2.175: a title's daemon preview state draws its
+    /// policy, live values, and staged changes, and Commit/Discard keys.
+    #[test]
+    fn title_preview_state_draws_live_values_and_staged_changes() {
+        let model = model(overlays(), overlays());
+        let mut state = ready_state(&model, true, false);
+        state.title_preview_states.insert(
+            input(TITLE),
+            fm_protocol::TitlePreviewStateResponse {
+                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                request_id: "state-1".into(),
+                input: WireInputId::from_domain(input(TITLE)),
+                policy: fm_protocol::TitlePreviewPolicy::KeepLiveOnError,
+                preview_revision: 2,
+                title_field_revision: 2,
+                on_air: false,
+                live: vec![
+                    fm_protocol::TitlePreviewValue {
+                        field: "Name".into(),
+                        value: fm_protocol::TitlePreviewBoundValue::Text("Harbor".into()),
+                    },
+                    fm_protocol::TitlePreviewValue {
+                        field: "Score".into(),
+                        value: fm_protocol::TitlePreviewBoundValue::Number(4),
+                    },
+                ],
+                staged: Some(fm_protocol::TitlePreviewStaged {
+                    base_revision: 2,
+                    changes: vec![
+                        fm_protocol::TitlePreviewChange::Changed {
+                            field: "Name".into(),
+                            previous: fm_protocol::TitlePreviewBoundValue::Text("Harbor".into()),
+                            value: fm_protocol::TitlePreviewBoundValue::Text("New".into()),
+                        },
+                        fm_protocol::TitlePreviewChange::Removed {
+                            field: "Score".into(),
+                            previous: fm_protocol::TitlePreviewBoundValue::Number(4),
+                        },
+                    ],
+                }),
+            },
+        );
+        let context = egui::Context::default();
+        let mut panel = TitlesPanel::default();
+        let (texts, intents) = draw_panel(&context, &mut panel, &state, 1.0);
+        assert!(intents.is_empty(), "{intents:?}");
+        for expected in [
+            "Preview r2 · fields r2 · keep failed · staged",
+            "Live: Name=\"Harbor\", Score=4",
+            "~ Name: \"Harbor\" → \"New\"",
+            "− Score = 4",
+            "Commit preview",
+            "Discard preview",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+    }
+
+    /// Protocol 2.59: the shell turns the input thumbnail feed on once the    /// Protocol 2.59: the shell turns the input thumbnail feed on once the
     /// input bank is drawn on a ready session, sends nothing while that
     /// holds, and turns it off when the session is lost. (This module's
     /// ready-session fixture is reused; the behaviour lives in the shell.)

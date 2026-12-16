@@ -240,6 +240,7 @@ impl EngineCommand {
             | Self::RecordStop { .. }
             | Self::SetTitleFields { .. }
             | Self::SetTitleRow { .. }
+            | Self::SetTitlePreview { .. }
             | Self::TakeTitle { .. }
             | Self::TitleOffAir { .. }
             | Self::SecondaryMixCut { .. }

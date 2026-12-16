@@ -11,7 +11,11 @@
 //! untouched. `--keep-live` keeps the stored value of each failed field and
 //! applies the rest.
 
-use std::{collections::BTreeMap, net::SocketAddr, path::Path};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
 
 use fm_data::{
     CoercionPolicy, DataValue, TitleFieldKind, TitleFieldReport, TitleFieldStatus,
@@ -25,6 +29,23 @@ use fm_types::InputId;
 
 use crate::app::{AppFailure, AppResult, input_id, load_stored_project};
 use crate::table_row::read_row;
+
+/// One `remote-title-preview` operation (GX-005).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PreviewAction {
+    /// Read the daemon's current preview state without changing it.
+    Status,
+    /// Stage one raw row under the require-complete or keep-live policy.
+    Stage {
+        row: PathBuf,
+        row_number: u64,
+        keep_live: bool,
+    },
+    /// Commit the staged values into the live title fields.
+    Commit,
+    /// Discard the staged values.
+    Discard,
+}
 
 /// A row mapped onto the title template it names, before any write.
 struct MappedRow {
@@ -288,6 +309,159 @@ pub fn remote_apply_data(
         if remote.on_air { "on_air" } else { "off_air" }
     );
     Ok(())
+}
+
+/// Stages, inspects, commits, or discards a title data-binding preview on
+/// the daemon at `address` (GX-005, Protocol 2.175).
+pub fn remote_preview(
+    address: SocketAddr,
+    input: u128,
+    action: PreviewAction,
+    key: Option<String>,
+    expected_revision: Option<u64>,
+) -> AppResult<()> {
+    let input = input_id(input)?;
+    match action {
+        PreviewAction::Status => {
+            let state = crate::remote::title_preview_state(address, input)?;
+            print_preview_state(input, &state);
+        }
+        PreviewAction::Stage {
+            row,
+            row_number,
+            keep_live,
+        } => {
+            let row = read_row(&row, row_number)?;
+            let mut values = Vec::new();
+            for (field, value) in row {
+                if value.is_null() {
+                    continue;
+                }
+                let Some(text) = value.scalar_text() else {
+                    return Err(
+                        AppFailure(format!("table field {field:?} is not a scalar value")).into(),
+                    );
+                };
+                values.push(fm_protocol::TitleRowValue { field, value: text });
+            }
+            if values.is_empty() {
+                return Err(AppFailure("title preview row has no scalar values".to_owned()).into());
+            }
+            let operation = fm_protocol::TitlePreviewOperation::Stage {
+                policy: if keep_live {
+                    fm_protocol::TitlePreviewPolicy::KeepLiveOnError
+                } else {
+                    fm_protocol::TitlePreviewPolicy::RequireComplete
+                },
+                values,
+            };
+            crate::remote::title_preview_command(
+                address,
+                input,
+                operation,
+                key,
+                expected_revision,
+            )?;
+            let state = crate::remote::title_preview_state(address, input)?;
+            print_preview_state(input, &state);
+        }
+        PreviewAction::Commit => {
+            let remote = crate::remote::title_state(address, input)?;
+            let operation = fm_protocol::TitlePreviewOperation::Commit {
+                base_revision: remote.field_revision,
+                require: if remote.on_air {
+                    TitleAirRequirement::OnAir
+                } else {
+                    TitleAirRequirement::OffAir
+                },
+            };
+            crate::remote::title_preview_command(
+                address,
+                input,
+                operation,
+                key,
+                expected_revision,
+            )?;
+            let state = crate::remote::title_preview_state(address, input)?;
+            print_preview_state(input, &state);
+        }
+        PreviewAction::Discard => {
+            crate::remote::title_preview_command(
+                address,
+                input,
+                fm_protocol::TitlePreviewOperation::Discard,
+                key,
+                expected_revision,
+            )?;
+            let state = crate::remote::title_preview_state(address, input)?;
+            print_preview_state(input, &state);
+        }
+    }
+    Ok(())
+}
+
+fn print_preview_state(input: InputId, state: &fm_protocol::TitlePreviewStateResponse) {
+    let policy = match state.policy {
+        fm_protocol::TitlePreviewPolicy::RequireComplete => "require_complete",
+        fm_protocol::TitlePreviewPolicy::KeepLiveOnError => "keep_live_on_error",
+    };
+    let live = state
+        .live
+        .iter()
+        .map(|value| format!("{}={}", value.field, preview_bound_text(&value.value)))
+        .collect::<Vec<_>>()
+        .join(";");
+    println!(
+        "title-preview: input={input} preview_revision={} field_revision={} on_air={} policy={policy} live=[{live}] staged={}",
+        state.preview_revision,
+        state.title_field_revision,
+        state.on_air,
+        state.staged.is_some(),
+    );
+    if let Some(staged) = &state.staged {
+        println!(
+            "title-preview-stage: base_revision={}",
+            staged.base_revision
+        );
+        for change in &staged.changes {
+            match change {
+                fm_protocol::TitlePreviewChange::Added { field, value } => {
+                    println!("change: added {field}={}", preview_bound_text(value));
+                }
+                fm_protocol::TitlePreviewChange::Removed { field, previous } => {
+                    println!("change: removed {field}={}", preview_bound_text(previous));
+                }
+                fm_protocol::TitlePreviewChange::Changed {
+                    field,
+                    previous,
+                    value,
+                } => {
+                    println!(
+                        "change: changed {field}: {} -> {}",
+                        preview_bound_text(previous),
+                        preview_bound_text(value)
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn preview_bound_text(value: &fm_protocol::TitlePreviewBoundValue) -> String {
+    match value {
+        fm_protocol::TitlePreviewBoundValue::Text(text) => format!("text:{text}"),
+        fm_protocol::TitlePreviewBoundValue::Number(number) => format!("number:{number}"),
+        fm_protocol::TitlePreviewBoundValue::Color {
+            red,
+            green,
+            blue,
+            alpha,
+        } => format!("color:#{red:02x}{green:02x}{blue:02x}{alpha:02x}"),
+        fm_protocol::TitlePreviewBoundValue::Image(image) => format!("image:{image}"),
+        fm_protocol::TitlePreviewBoundValue::Visible(visible) => {
+            format!("visible:{visible}")
+        }
+    }
 }
 
 fn wire_field_value(value: &FieldValue) -> WireTitleFieldValue {

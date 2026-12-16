@@ -551,6 +551,20 @@ pub(crate) fn sync_project_titles(
                     "title input {input} fields could not be persisted: {error:?}"
                 ))
             })?;
+        if title.preview.live().is_empty()
+            && title.preview.revision() == 0
+            && title.preview.policy() == fm_data::StagePolicy::RequireComplete
+        {
+            project.remove_preview_document(input);
+        } else {
+            project
+                .set_preview_document(input, title.preview.snapshot().to_document())
+                .map_err(|error| {
+                    AppFailure(format!(
+                        "title input {input} preview state could not be persisted: {error:?}"
+                    ))
+                })?;
+        }
     }
     Ok(())
 }

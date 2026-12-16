@@ -92,8 +92,9 @@ use fm_engine::{
     EngineAudioMixerUpdate, EngineCommand, EngineCommandOutcome, EngineError, EngineEvent,
     EngineFadeToBlackState, EngineInputAudioStripState, EngineInputSource,
     EngineManualTransitionKind, EngineManualTransitionPosition, EngineManualTransitionState,
-    EnginePrepareOutcome, EngineSnapshot, EngineTitle, FrameResult, PreparedEngineExecution,
-    SnapshotError, TitleAirRequirement as EngineTitleAirRequirement,
+    EnginePrepareOutcome, EngineSnapshot, EngineTitle, EngineTitlePreviewOperation,
+    EngineTitlePreviewPolicy, FrameResult, PreparedEngineExecution, SnapshotError,
+    TitleAirRequirement as EngineTitleAirRequirement,
 };
 use fm_protocol::{
     CommandMessage, CommandPayload, CommandResult, EditHistoryStatus, EditLockScope,
@@ -2279,6 +2280,22 @@ impl<A: AuthorizationHook> ControlService<A> {
         }
     }
 
+    /// Whether title `input` is on air in either the desired or realized
+    /// switcher (GX-005 preview status).
+    #[must_use]
+    pub fn title_preview_on_air(&self, input: InputId) -> bool {
+        self.engine
+            .show()
+            .desired_switcher()
+            .on_air_usage(input)
+            .is_some()
+            || self
+                .engine
+                .realized_switcher()
+                .on_air_usage(input)
+                .is_some()
+    }
+
     /// Returns one `title_state` per title in [`Self::snapshot`]'s title
     /// order, at the current revision.
     ///
@@ -3744,6 +3761,7 @@ const fn command_class(payload: &CommandPayload) -> CommandClass {
         | CommandPayload::SetEditLock { .. }
         | CommandPayload::SetTitleFields { .. }
         | CommandPayload::SetTitleRow { .. }
+        | CommandPayload::TitlePreview { .. }
         | CommandPayload::SetTitleFieldExposure { .. }
         | CommandPayload::SetShortcut { .. }
         | CommandPayload::RemoveShortcut { .. }
@@ -4049,6 +4067,7 @@ fn engine_command(payload: &CommandPayload) -> EngineCommand {
         | CommandPayload::SetEditLock { .. }) => edit_engine_command(payload),
         payload @ (CommandPayload::SetTitleFields { .. }
         | CommandPayload::SetTitleRow { .. }
+        | CommandPayload::TitlePreview { .. }
         | CommandPayload::TakeTitle { .. }
         | CommandPayload::TitleOffAir { .. }) => title_engine_command(payload),
         payload @ CommandPayload::SetTitleFieldExposure { .. } => {
@@ -4144,6 +4163,38 @@ fn title_engine_command(payload: &CommandPayload) -> EngineCommand {
                 .map(|value| (value.field.clone(), value.value.clone()))
                 .collect(),
             keep_live: *keep_live,
+        },
+        CommandPayload::TitlePreview { input, operation } => EngineCommand::SetTitlePreview {
+            input: input.to_domain(),
+            operation: match operation {
+                fm_protocol::TitlePreviewOperation::Stage { policy, values } => {
+                    EngineTitlePreviewOperation::Stage {
+                        policy: match policy {
+                            fm_protocol::TitlePreviewPolicy::RequireComplete => {
+                                EngineTitlePreviewPolicy::RequireComplete
+                            }
+                            fm_protocol::TitlePreviewPolicy::KeepLiveOnError => {
+                                EngineTitlePreviewPolicy::KeepLiveOnError
+                            }
+                        },
+                        values: values
+                            .iter()
+                            .map(|value| (value.field.clone(), value.value.clone()))
+                            .collect(),
+                    }
+                }
+                fm_protocol::TitlePreviewOperation::Commit {
+                    base_revision,
+                    require,
+                } => EngineTitlePreviewOperation::Commit {
+                    base_revision: *base_revision,
+                    require: match require {
+                        TitleAirRequirement::OffAir => EngineTitleAirRequirement::OffAir,
+                        TitleAirRequirement::OnAir => EngineTitleAirRequirement::OnAir,
+                    },
+                },
+                fm_protocol::TitlePreviewOperation::Discard => EngineTitlePreviewOperation::Discard,
+            },
         },
         CommandPayload::TakeTitle {
             input,

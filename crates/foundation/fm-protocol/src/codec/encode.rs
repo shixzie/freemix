@@ -45,7 +45,8 @@ use super::scene_layout::{
 use super::title::{
     encode_title_field_exposure, encode_title_field_names, encode_title_field_revisions,
     encode_title_fields, encode_title_phase, encode_title_phases, encode_title_shown,
-    encode_title_summaries, title_air_requirement, validate_title_name, validate_title_phase,
+    encode_title_summaries, title_air_requirement, title_preview_policy, validate_title_name,
+    validate_title_phase,
 };
 use super::transition::{encode_favorite, encode_favorites, validate_favorite_slot};
 use super::value::{
@@ -209,6 +210,35 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
             record.field("applied_rows", message.applied_rows)?;
             if let Some(error) = &message.error {
                 record.field_str("error", error)?;
+            }
+        }
+        WireMessage::TitlePreviewStateRequest(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("title_preview_state_request");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+        }
+        WireMessage::TitlePreviewStateResponse(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("title_preview_state_response");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+            record.field("policy", title_preview_policy(message.policy))?;
+            record.field("preview_revision", message.preview_revision)?;
+            record.field("title_field_revision", message.title_field_revision)?;
+            record.field("on_air", u8::from(message.on_air))?;
+            record.field_string(
+                "preview_live",
+                super::title::encode_preview_values(&message.live)?,
+            )?;
+            if let Some(staged) = &message.staged {
+                record.field("staged_base_revision", staged.base_revision)?;
+                record.field_string(
+                    "staged_changes",
+                    super::title::encode_preview_changes(&staged.changes)?,
+                )?;
             }
         }
         WireMessage::FrozenStillRequest(message) => {
@@ -669,6 +699,7 @@ fn encode_command(record: &mut Record, message: &CommandMessage) -> Result<(), C
         | CommandPayload::RemoveInput { .. }) => encode_input_catalogue_command(record, payload)?,
         payload @ (CommandPayload::SetTitleFields { .. }
         | CommandPayload::SetTitleRow { .. }
+        | CommandPayload::TitlePreview { .. }
         | CommandPayload::TakeTitle { .. }
         | CommandPayload::TitleOffAir { .. }
         | CommandPayload::SetTitleFieldExposure { .. }) => encode_title_command(record, payload)?,
@@ -1315,6 +1346,27 @@ fn encode_title_command(record: &mut Record, payload: &CommandPayload) -> Result
             record.field("input", input)?;
             record.field("field", field)?;
             record.field("exposed", u8::from(*exposed))
+        }
+        CommandPayload::TitlePreview { input, operation } => {
+            record.field("payload", "title_preview")?;
+            record.field("input", input)?;
+            match operation {
+                crate::TitlePreviewOperation::Stage { policy, values } => {
+                    let values = super::title::encode_title_row(values)?;
+                    record.field("action", "stage")?;
+                    record.field("policy", title_preview_policy(*policy))?;
+                    record.field_string("values", values)
+                }
+                crate::TitlePreviewOperation::Commit {
+                    base_revision,
+                    require,
+                } => {
+                    record.field("action", "commit")?;
+                    record.field("base_revision", base_revision)?;
+                    record.field("require", title_air_requirement(*require))
+                }
+                crate::TitlePreviewOperation::Discard => record.field("action", "discard"),
+            }
         }
         _ => unreachable!("only title commands are delegated"),
     }

@@ -140,12 +140,33 @@ pub(crate) fn restore_titles(
                 input.id, title.template_uri
             ))
         })?;
+        // A title's data-binding preview state is restored from its canonical
+        // snapshot; an empty state starts at revision zero (GX-005).
+        let preview = match project.preview_document(input.id) {
+            Some(document) => {
+                let snapshot =
+                    fm_data::PreviewSnapshot::from_document(document).map_err(|error| {
+                        AppFailure(format!(
+                            "title input {} preview state is invalid: {error}",
+                            input.id
+                        ))
+                    })?;
+                fm_data::PreviewState::restore(snapshot).map_err(|error| {
+                    AppFailure(format!(
+                        "title input {} preview state could not be restored: {error}",
+                        input.id
+                    ))
+                })?
+            }
+            None => fm_data::PreviewState::new(fm_data::StagePolicy::RequireComplete),
+        };
         // Every title input naming the same stored template shares one
         // animation, keyed by its URI (GX-011).
         show.set_title(
             input.id,
             EngineTitle::new(template.name.clone(), fields)
-                .with_template(title.template_uri.clone(), template.clone()),
+                .with_template(title.template_uri.clone(), template.clone())
+                .with_preview(preview),
         )?;
     }
     Ok(())
