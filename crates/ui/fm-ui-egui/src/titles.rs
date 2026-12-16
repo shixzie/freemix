@@ -82,6 +82,15 @@ pub(crate) struct TitlesPanel {
     row_keep_live: bool,
     crawl_draft: String,
     crawl_loaded: Option<(InputId, String)>,
+    scoreboard_loaded: Option<(InputId, String, u64)>,
+    home_name: String,
+    home_abbreviation: String,
+    home_player: String,
+    away_name: String,
+    away_abbreviation: String,
+    away_player: String,
+    clock_ms_draft: String,
+    shot_clock_ms_draft: String,
 }
 
 /// An egui time in seconds, compared bit for bit (the panel is `Eq`).
@@ -372,7 +381,7 @@ impl TitlesPanel {
                     self.draw_field(ui, l, presentation, field, web, intents);
                 }
                 self.draw_row_section(ui, l, state, presentation, intents);
-                Self::draw_scoreboard_section(ui, l, state, presentation, intents);
+                self.draw_scoreboard_section(ui, l, state, presentation, intents);
                 self.draw_crawl_section(ui, l, state, presentation, intents);
                 if presentation.previewed
                     && let Some(preview) = self.preview.as_ref().filter(|p| p.title == title)
@@ -470,6 +479,143 @@ impl TitlesPanel {
         self.draw_preview_state_section(ui, l, state, presentation, intents);
     }
 
+    /// Editable scoreboard team names, abbreviations, featured players, and
+    /// clock values (GX-003).
+    #[allow(clippy::too_many_lines)] // team and clock editors
+    fn draw_scoreboard_details(
+        &mut self,
+        ui: &mut Ui,
+        l: Locale,
+        presentation: &TitleEditorPresentation,
+        board: &fm_protocol::ScoreboardState,
+        response: &fm_protocol::ScoreboardStateResponse,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        let title = presentation.title;
+        let loaded = (title, response.request_id.clone(), board.revision);
+        if self.scoreboard_loaded.as_ref() != Some(&loaded) {
+            self.home_name.clone_from(&board.home.name);
+            self.home_abbreviation.clone_from(&board.home.abbreviation);
+            self.home_player
+                .clone_from(&board.home.player.clone().unwrap_or_default());
+            self.away_name.clone_from(&board.away.name);
+            self.away_abbreviation.clone_from(&board.away.abbreviation);
+            self.away_player
+                .clone_from(&board.away.player.clone().unwrap_or_default());
+            self.clock_ms_draft = board.clock.value_ms.to_string();
+            self.shot_clock_ms_draft = board
+                .shot_clock
+                .as_ref()
+                .map_or_else(String::new, |clock| clock.value_ms.to_string());
+            self.scoreboard_loaded = Some(loaded);
+        }
+        for (side, label, name, abbreviation, player) in [
+            (
+                "home",
+                l.text(Msg::ScoreboardHomeTeam),
+                &mut self.home_name,
+                &mut self.home_abbreviation,
+                &mut self.home_player,
+            ),
+            (
+                "away",
+                l.text(Msg::ScoreboardAwayTeam),
+                &mut self.away_name,
+                &mut self.away_abbreviation,
+                &mut self.away_player,
+            ),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(label).small().color(muted_color()));
+                ui.add(
+                    egui::TextEdit::singleline(name)
+                        .desired_width(100.0)
+                        .hint_text(l.text(Msg::ScoreboardTeamName)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(abbreviation)
+                        .desired_width(52.0)
+                        .hint_text(l.text(Msg::ScoreboardTeamAbbr)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(player)
+                        .desired_width(100.0)
+                        .hint_text(l.text(Msg::ScoreboardFeaturedPlayer)),
+                );
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::ScoreboardApplyTeam)),
+                    )
+                    .clicked()
+                {
+                    intents.push(StudioIntent::ScoreboardAction {
+                        input: title,
+                        expected_revision: board.revision,
+                        entries: vec![
+                            fm_protocol::ScoreboardEntry {
+                                key: format!("{side}.name"),
+                                value: name.clone(),
+                            },
+                            fm_protocol::ScoreboardEntry {
+                                key: format!("{side}.abbreviation"),
+                                value: abbreviation.clone(),
+                            },
+                            fm_protocol::ScoreboardEntry {
+                                key: format!("{side}.player"),
+                                value: player.clone(),
+                            },
+                        ],
+                    });
+                }
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.clock_ms_draft)
+                    .desired_width(80.0)
+                    .hint_text(l.text(Msg::ScoreboardGameClockMs)),
+            );
+            if board.shot_clock.is_some() {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.shot_clock_ms_draft)
+                        .desired_width(80.0)
+                        .hint_text(l.text(Msg::ScoreboardShotClockMs)),
+                );
+            }
+            if ui
+                .add_enabled(
+                    presentation.can_edit,
+                    egui::Button::new(l.text(Msg::ScoreboardSetClocks)),
+                )
+                .clicked()
+            {
+                let mut entries = Vec::new();
+                if let Ok(value) = self.clock_ms_draft.trim().parse::<u64>() {
+                    entries.push(fm_protocol::ScoreboardEntry {
+                        key: "clock.ms".into(),
+                        value: value.to_string(),
+                    });
+                }
+                if board.shot_clock.is_some()
+                    && let Ok(value) = self.shot_clock_ms_draft.trim().parse::<u64>()
+                {
+                    entries.push(fm_protocol::ScoreboardEntry {
+                        key: "shot_clock.ms".into(),
+                        value: value.to_string(),
+                    });
+                }
+                if !entries.is_empty() {
+                    intents.push(StudioIntent::ScoreboardAction {
+                        input: title,
+                        expected_revision: board.revision,
+                        entries,
+                    });
+                }
+            }
+        });
+    }
+
     /// GX-003 crawl controls (Protocol 2.179): reads the selected title's
     /// crawl and edits its ordered item texts.
     fn draw_crawl_section(
@@ -551,6 +697,7 @@ impl TitlesPanel {
     /// state for the selected title and sends one action batch per click.
     #[allow(clippy::too_many_lines)] // one scoreboard control block
     fn draw_scoreboard_section(
+        &mut self,
         ui: &mut Ui,
         l: Locale,
         state: &StudioUiState,
@@ -668,6 +815,7 @@ impl TitlesPanel {
                 .color(muted_color()),
             );
         }
+        self.draw_scoreboard_details(ui, l, presentation, board, response, intents);
         let mut entries: Option<Vec<fm_protocol::ScoreboardEntry>> = None;
         let entry = |key: &str, value: &str| fm_protocol::ScoreboardEntry {
             key: key.to_owned(),
