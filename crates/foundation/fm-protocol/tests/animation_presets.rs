@@ -20,7 +20,7 @@ use fm_protocol::{
 };
 use fm_types::FrameRate;
 
-const PREFIX: &str = "command\tprotocol=2.182\tid=a\tidempotency_key=k";
+const PREFIX: &str = "command\tprotocol=2.183\tid=a\tidempotency_key=k";
 
 fn id(value: u32) -> NonZeroU32 {
     NonZeroU32::new(value).unwrap()

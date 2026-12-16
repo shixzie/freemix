@@ -257,6 +257,11 @@ pub enum StudioIntent {
     },
     /// Discards a staged title data-binding preview (GX-005).
     DiscardTitlePreview { input: InputId },
+    /// Operates one title's data-row cursor (GX-005, Protocol 2.183).
+    TitleRowCursor {
+        input: InputId,
+        operation: fm_protocol::TitleRowCursorOperation,
+    },
     /// Reads one title's scoreboard state (GX-003, Protocol 2.176); the
     /// reply updates [`StudioUiState::scoreboard_states`].
     RequestScoreboardState { input: InputId },
@@ -977,6 +982,10 @@ pub struct StudioUiState {
         std::collections::BTreeMap<InputId, fm_protocol::TitlePreviewStateResponse>,
     /// The latest title preview state read refusal, with its input.
     pub title_preview_state_error: Option<(InputId, String)>,
+    /// The latest title row-cursor state per title (GX-005, Protocol 2.183).
+    pub title_row_cursors: std::collections::BTreeMap<InputId, fm_protocol::TitleRowCursorResponse>,
+    /// The latest title row-cursor refusal, with its input.
+    pub title_row_cursor_error: Option<(InputId, String)>,
     /// The latest scoreboard state per title (GX-003, Protocol 2.176).
     pub scoreboard_states:
         std::collections::BTreeMap<InputId, fm_protocol::ScoreboardStateResponse>,
@@ -1125,6 +1134,8 @@ impl StudioUiState {
             alias_effects_error: None,
             title_preview_states: std::collections::BTreeMap::new(),
             title_preview_state_error: None,
+            title_row_cursors: std::collections::BTreeMap::new(),
+            title_row_cursor_error: None,
             scoreboard_states: std::collections::BTreeMap::new(),
             scoreboard_state_error: None,
             crawl_states: std::collections::BTreeMap::new(),

@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.182 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.183 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -5409,10 +5409,27 @@ the existing local row preview and atomic apply. The preview snapshot document
 also persists the staged preview (base revision, staged next values, and
 per-field report diagnostics), so a staged preview survives a daemon restart:
 the daemon syncs the staged document on stage, restores it on load, and reports
-the restored staged changes through `title_preview_state_request`. Remaining
+the restored staged changes through `title_preview_state_request`.
+Protocol 2.183 adds per-title row-cursor binding: `title_row_cursor_request`
+carries `input` and `action=load` (with `edge=stop|wrap` and a bounded
+semicolon-separated encoded `rows` list), `action=navigate` with
+`navigation=first|last|next|previous|index` (and canonical `index`),
+`action=select_where` with an exact field `key` and `value`, `action=clear`,
+`action=stage` with a preview `policy`, `action=bind` with `base_revision`,
+`require`, and `keep_live`, or `action=status`; `title_row_cursor_response`
+returns `loaded`, `edge`, `rows`, optional zero-based `selected`, the selected
+raw `row`, and an optional `error`. The daemon keeps each title's runtime
+cursor with `fm-data`'s stop/wrap navigation and exact-key selection, replaces
+and clears the selection on a fresh load, and runs `stage`/`bind` as authority
+commands under the session's `EditProject` permission (`status` needs
+`ViewStatus`). Studio's title data-row section adds a multi-row
+blank-line-separated `Name=value` draft, wrap toggle, load/refresh/clear,
+exact-key selection, first/previous/next/last navigation, cursor state, and
+stage/apply selected-row actions. Remaining
 gaps: there is no bundled fallback time-zone database when the host has no
-zoneinfo files, image URIs are never fetched, and row-cursor binding exists in
-`fm-data` but not on the wire or in Studio. `GX-005` remains planned.
+zoneinfo files, image URIs are never fetched, and loaded cursor rows are
+runtime state rather than persisted across a daemon restart. `GX-005` remains
+planned.
 
 Current implementation boundary for item 5: `fm-playback` provides a
 fixture-backed `ListPlayer` that advances once per monotonic engine frame tick

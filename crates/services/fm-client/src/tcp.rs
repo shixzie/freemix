@@ -432,6 +432,11 @@ pub enum SessionEvent {
     TitlePreviewStateResponse {
         response: fm_protocol::TitlePreviewStateResponse,
     },
+    /// The daemon answered one title row-cursor request (GX-005, Protocol
+    /// 2.183).
+    TitleRowCursorResponse {
+        response: fm_protocol::TitleRowCursorResponse,
+    },
     /// The daemon answered one scoreboard state read (GX-003, Protocol
     /// 2.176).
     ScoreboardStateResponse {
@@ -606,6 +611,8 @@ pub struct TcpSession {
     pending_alias_effects: VecDeque<String>,
     /// The title data-binding preview state request IDs awaiting an answer.
     pending_title_previews: VecDeque<String>,
+    /// The title row-cursor request IDs awaiting an answer.
+    pending_title_row_cursors: VecDeque<String>,
     /// The scoreboard state request IDs awaiting an answer.
     pending_scoreboards: VecDeque<String>,
     /// The crawl state request IDs awaiting an answer.
@@ -774,6 +781,7 @@ impl TcpSession {
             pending_frozen_stills: VecDeque::new(),
             pending_alias_effects: VecDeque::new(),
             pending_title_previews: VecDeque::new(),
+            pending_title_row_cursors: VecDeque::new(),
             pending_scoreboards: VecDeque::new(),
             pending_crawls: VecDeque::new(),
             pending_multiviews: VecDeque::new(),
@@ -1863,6 +1871,53 @@ impl TcpSession {
         result
     }
 
+    /// Sends one title row-cursor operation (GX-005, Protocol 2.183) and
+    /// returns at once; the answer arrives as
+    /// [`SessionEvent::TitleRowCursorResponse`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when not connected, the request ID is invalid or
+    /// already pending, or writing the request fails.
+    pub fn send_title_row_cursor_request(
+        &mut self,
+        request: fm_protocol::TitleRowCursorRequest,
+    ) -> Result<(), TcpSessionError> {
+        if self.connection.is_none() {
+            return Err(TcpSessionError::NotConnected);
+        }
+        let request_id = request.request_id.clone();
+        if request_id.is_empty()
+            || request_id.len() > 128
+            || !request_id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "title row cursor request ID must be 1-128 ASCII graphic bytes",
+            )));
+        }
+        if self
+            .pending_title_row_cursors
+            .iter()
+            .any(|pending| pending == &request_id)
+        {
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        if self.pending_title_row_cursors.len() >= 64 {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "too many pending title row cursor requests",
+            )));
+        }
+        self.pending_title_row_cursors.push_back(request_id.clone());
+        let result = self
+            .send_wire_wait(&WireMessage::TitleRowCursorRequest(request), None)
+            .and_then(|()| self.flush_wire_wait(None));
+        if result.is_err() {
+            self.pending_title_row_cursors
+                .retain(|pending| pending != &request_id);
+        }
+        result
+    }
+
     /// Sends one scoreboard state read (GX-003, Protocol 2.176) and returns
     /// at once; the answer arrives as
     /// [`SessionEvent::ScoreboardStateResponse`].
@@ -2404,6 +2459,20 @@ impl TcpSession {
                     .retain(|pending| pending != &response.request_id);
                 Ok(SessionEvent::TitlePreviewStateResponse { response })
             }
+            WireMessage::TitleRowCursorResponse(response) => {
+                if response.protocol != CURRENT_PROTOCOL_VERSION
+                    || !self
+                        .pending_title_row_cursors
+                        .iter()
+                        .any(|pending| pending == &response.request_id)
+                {
+                    self.transition_disconnect();
+                    return Err(TcpSessionError::UnexpectedMessage);
+                }
+                self.pending_title_row_cursors
+                    .retain(|pending| pending != &response.request_id);
+                Ok(SessionEvent::TitleRowCursorResponse { response })
+            }
             WireMessage::ScoreboardStateResponse(response) => {
                 if response.protocol != CURRENT_PROTOCOL_VERSION
                     || !self
@@ -2560,6 +2629,7 @@ impl TcpSession {
             | WireMessage::TitleRowSourceRequest(_)
             | WireMessage::TitleRowSourceResponse(_)
             | WireMessage::TitlePreviewStateRequest(_)
+            | WireMessage::TitleRowCursorRequest(_)
             | WireMessage::ScoreboardStateRequest(_)
             | WireMessage::CrawlStateRequest(_)
             | WireMessage::MultiviewRequest(_)

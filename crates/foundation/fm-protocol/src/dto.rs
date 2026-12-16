@@ -1604,6 +1604,93 @@ pub struct TitleRowSourceResponse {
     pub error: Option<String>,
 }
 
+/// What happens when a title row cursor navigates past an end (GX-005,
+/// Protocol 2.183). Wire encoding: `stop|wrap`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TitleRowCursorEdge {
+    /// Stay on the first or last row.
+    #[default]
+    Stop,
+    /// Continue from the opposite end.
+    Wrap,
+}
+
+/// One title row-cursor navigation operation (GX-005, Protocol 2.183).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TitleRowCursorNavigation {
+    First,
+    Last,
+    /// Selects the first row when nothing is selected.
+    Next,
+    /// Selects the last row when nothing is selected.
+    Previous,
+    /// Selects an explicit zero-based row index.
+    Index {
+        index: u32,
+    },
+}
+
+/// One title row-cursor operation (GX-005, Protocol 2.183).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum TitleRowCursorOperation {
+    /// Replaces the title's loaded row set and resets the cursor.
+    Load {
+        rows: Vec<Vec<crate::TitleRowValue>>,
+        edge: TitleRowCursorEdge,
+    },
+    /// Moves the cursor over the loaded rows.
+    Navigate {
+        navigation: TitleRowCursorNavigation,
+    },
+    /// Selects the first row whose field at `key` equals `value` exactly.
+    SelectWhere { key: String, value: String },
+    /// Drops the loaded rows and selection.
+    Clear,
+    /// Stages the cursor-selected row as a data-binding preview.
+    Stage { policy: TitlePreviewPolicy },
+    /// Maps the cursor-selected row onto the title's template fields and
+    /// applies it at `base_revision`, requiring the title's air state.
+    Bind {
+        base_revision: u64,
+        require: TitleAirRequirement,
+        keep_live: bool,
+    },
+    /// Reads the cursor state without changing it.
+    Status,
+}
+
+/// A request to operate one title's row cursor (GX-005, Protocol 2.183).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TitleRowCursorRequest {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+    pub operation: TitleRowCursorOperation,
+}
+
+/// The daemon's answer to a [`TitleRowCursorRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TitleRowCursorResponse {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub input: WireInputId,
+    /// Whether rows are loaded for the title's cursor.
+    pub loaded: bool,
+    pub edge: TitleRowCursorEdge,
+    /// Number of loaded rows.
+    pub rows: u32,
+    /// Zero-based selected row index, when a row is selected.
+    pub selected: Option<u32>,
+    /// The selected row's raw field/value pairs, empty when none is selected.
+    pub row: Vec<crate::TitleRowValue>,
+    pub error: Option<String>,
+}
+
+/// Most rows one title row cursor may load.
+pub const MAX_TITLE_ROW_CURSOR_ROWS: usize = 64;
+/// Largest encoded row list of one title row cursor, in bytes.
+pub const MAX_TITLE_ROW_CURSOR_BYTES: usize = 32 * 1024;
+
 /// One protocol ticker crawl operation (GX-003, Protocol 2.177).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CrawlOperation {
@@ -4024,6 +4111,10 @@ pub enum WireMessage {
     TitleRowSourceRequest(TitleRowSourceRequest),
     /// The daemon's answer to a [`TitleRowSourceRequest`].
     TitleRowSourceResponse(TitleRowSourceResponse),
+    /// A client's title row-cursor request (GX-005, Protocol 2.183).
+    TitleRowCursorRequest(TitleRowCursorRequest),
+    /// The daemon's answer to a [`TitleRowCursorRequest`].
+    TitleRowCursorResponse(TitleRowCursorResponse),
     /// A client's read-only title data-binding preview state request (GX-005,
     /// Protocol 2.175).
     TitlePreviewStateRequest(TitlePreviewStateRequest),

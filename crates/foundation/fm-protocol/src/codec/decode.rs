@@ -342,6 +342,120 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 error: fields.optional("error"),
             })
         }
+        "title_row_cursor_request" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let input = fields.canonical_input("input")?;
+            let action = fields.required("action")?;
+            let operation = match action.as_str() {
+                "load" => crate::TitleRowCursorOperation::Load {
+                    edge: super::title_cursor::decode_edge(fields.required("edge")?)?,
+                    rows: super::title_cursor::decode_rows(&fields.required("rows")?)?,
+                },
+                "navigate" => {
+                    let navigation = match fields.required("navigation")?.as_str() {
+                        "first" => crate::TitleRowCursorNavigation::First,
+                        "last" => crate::TitleRowCursorNavigation::Last,
+                        "next" => crate::TitleRowCursorNavigation::Next,
+                        "previous" => crate::TitleRowCursorNavigation::Previous,
+                        "index" => {
+                            let index: u64 = fields.canonical_required("index")?;
+                            let index =
+                                u32::try_from(index).map_err(|_| CodecError::InvalidField {
+                                    field: "index",
+                                    value: index.to_string(),
+                                })?;
+                            crate::TitleRowCursorNavigation::Index { index }
+                        }
+                        other => {
+                            return Err(CodecError::InvalidField {
+                                field: "navigation",
+                                value: other.to_owned(),
+                            });
+                        }
+                    };
+                    crate::TitleRowCursorOperation::Navigate { navigation }
+                }
+                "select_where" => {
+                    let key = fields.required("key")?;
+                    let value = fields.required("value")?;
+                    super::title_cursor::validate_select_where(&key, &value)?;
+                    crate::TitleRowCursorOperation::SelectWhere { key, value }
+                }
+                "clear" => crate::TitleRowCursorOperation::Clear,
+                "stage" => crate::TitleRowCursorOperation::Stage {
+                    policy: parse_title_preview_policy(fields.required("policy")?)?,
+                },
+                "bind" => crate::TitleRowCursorOperation::Bind {
+                    base_revision: fields.canonical_required("base_revision")?,
+                    require: parse_title_air_requirement(fields.required("require")?)?,
+                    keep_live: fields.boolean("keep_live")?,
+                },
+                "status" => crate::TitleRowCursorOperation::Status,
+                _ => {
+                    return Err(CodecError::InvalidField {
+                        field: "action",
+                        value: action,
+                    });
+                }
+            };
+            WireMessage::TitleRowCursorRequest(crate::TitleRowCursorRequest {
+                protocol,
+                request_id,
+                input,
+                operation,
+            })
+        }
+        "title_row_cursor_response" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let input = fields.canonical_input("input")?;
+            let loaded = fields.boolean("loaded")?;
+            let edge = super::title_cursor::decode_edge(fields.required("edge")?)?;
+            let rows: u64 = fields.canonical_required("rows")?;
+            let rows = u32::try_from(rows).map_err(|_| CodecError::InvalidField {
+                field: "rows",
+                value: rows.to_string(),
+            })?;
+            let selected = fields
+                .optional("selected")
+                .map(|value| {
+                    let parsed: u64 =
+                        parse_canonical_u64(&value).ok_or(CodecError::InvalidField {
+                            field: "selected",
+                            value: value.clone(),
+                        })?;
+                    u32::try_from(parsed).map_err(|_| CodecError::InvalidField {
+                        field: "selected",
+                        value,
+                    })
+                })
+                .transpose()?;
+            let row = super::title::decode_title_row(&fields.required("row")?)?;
+            let response = crate::TitleRowCursorResponse {
+                protocol,
+                request_id,
+                input,
+                loaded,
+                edge,
+                rows,
+                selected,
+                row,
+                error: fields.optional("error"),
+            };
+            super::title_cursor::validate_response(&response)?;
+            WireMessage::TitleRowCursorResponse(response)
+        }
         "title_preview_state_request" => {
             let protocol = fields.required("protocol")?;
             let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {

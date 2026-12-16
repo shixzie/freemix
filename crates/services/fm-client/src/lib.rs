@@ -752,6 +752,8 @@ impl Client {
             | WireMessage::TitleRowSourceResponse(_)
             | WireMessage::TitlePreviewStateRequest(_)
             | WireMessage::TitlePreviewStateResponse(_)
+            | WireMessage::TitleRowCursorRequest(_)
+            | WireMessage::TitleRowCursorResponse(_)
             | WireMessage::ScoreboardStateRequest(_)
             | WireMessage::ScoreboardStateResponse(_)
             | WireMessage::CrawlStateRequest(_)

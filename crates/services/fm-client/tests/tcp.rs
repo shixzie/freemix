@@ -1493,6 +1493,69 @@ fn monitor_frame_with_invalid_qoi_disconnects() {
     server_thread.join().unwrap();
 }
 
+/// GX-005, Protocol 2.183: a title row-cursor request and its answer travel
+/// as a session event.
+#[test]
+fn title_row_cursor_request_round_trips_as_a_session_event() {
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        let WireMessage::TitleRowCursorRequest(request) = peer.receive() else {
+            panic!("expected a title row cursor request");
+        };
+        assert_eq!(request.request_id, "cursor-1");
+        assert_eq!(
+            request.operation,
+            fm_protocol::TitleRowCursorOperation::Load {
+                rows: vec![vec![fm_protocol::TitleRowValue {
+                    field: "Name".into(),
+                    value: "Ada".into(),
+                }]],
+                edge: fm_protocol::TitleRowCursorEdge::Wrap,
+            }
+        );
+        peer.send(&WireMessage::TitleRowCursorResponse(
+            fm_protocol::TitleRowCursorResponse {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: request.request_id,
+                input: request.input,
+                loaded: true,
+                edge: fm_protocol::TitleRowCursorEdge::Wrap,
+                rows: 1,
+                selected: Some(0),
+                row: vec![fm_protocol::TitleRowValue {
+                    field: "Name".into(),
+                    value: "Ada".into(),
+                }],
+                error: None,
+            },
+        ));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    session
+        .send_title_row_cursor_request(fm_protocol::TitleRowCursorRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "cursor-1".into(),
+            input: input(9),
+            operation: fm_protocol::TitleRowCursorOperation::Load {
+                rows: vec![vec![fm_protocol::TitleRowValue {
+                    field: "Name".into(),
+                    value: "Ada".into(),
+                }]],
+                edge: fm_protocol::TitleRowCursorEdge::Wrap,
+            },
+        })
+        .unwrap();
+    let SessionEvent::TitleRowCursorResponse { response } = session.receive().unwrap() else {
+        panic!("expected a title row cursor response event");
+    };
+    assert!(response.loaded);
+    assert_eq!(response.selected, Some(0));
+    assert_eq!(response.row[0].value, "Ada");
+    server_thread.join().unwrap();
+}
+
 /// Protocol 2.42: a display inventory request goes out on the session and
 /// its reply arrives as a session event that updates the replicated view.
 #[test]

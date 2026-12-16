@@ -1509,6 +1509,7 @@ fn run_worker(
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
+                | StudioIntent::TitleRowCursor { .. }
                 | StudioIntent::RequestScoreboardState { .. }
                 | StudioIntent::RequestCrawlState { .. }
                 | StudioIntent::RequestMultiviewState
@@ -1595,6 +1596,10 @@ fn run_worker(
                     runtime.apply_title_preview_state_response(&response);
                     true
                 }
+                Ok(Some(SessionEvent::TitleRowCursorResponse { response })) => {
+                    runtime.apply_title_row_cursor_response(&response);
+                    true
+                }
                 Ok(Some(SessionEvent::ScoreboardStateResponse { response })) => {
                     runtime.apply_scoreboard_state_response(&response);
                     true
@@ -1638,6 +1643,18 @@ fn run_worker(
                         .is_some_and(|id| id.starts_with("studio-title-preview-state-")) =>
                 {
                     runtime.apply_title_preview_state_error(
+                        error.request_id.as_deref().unwrap_or_default(),
+                        error.error.message.clone(),
+                    );
+                    true
+                }
+                Ok(Some(SessionEvent::ServerError(error)))
+                    if error
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("studio-title-row-cursor-")) =>
+                {
+                    runtime.apply_title_row_cursor_error(
                         error.request_id.as_deref().unwrap_or_default(),
                         error.error.message.clone(),
                     );
@@ -1736,6 +1753,7 @@ fn run_worker(
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
+                | StudioIntent::TitleRowCursor { .. }
                 | StudioIntent::RequestScoreboardState { .. }
                 | StudioIntent::RequestCrawlState { .. }
                 | StudioIntent::RequestMultiviewState
@@ -1874,6 +1892,14 @@ fn handle_preview_request(
     if let StudioIntent::RequestTitlePreviewState { input } = request {
         if !recovery.active() {
             runtime.request_title_preview_state(input);
+        }
+        return true;
+    }
+    // A title's row cursor (GX-005, Protocol 2.183) is operated only while
+    // connected; the answer updates the editor.
+    if let StudioIntent::TitleRowCursor { input, operation } = request {
+        if !recovery.active() {
+            runtime.request_title_row_cursor(input, operation);
         }
         return true;
     }
@@ -2435,6 +2461,10 @@ fn handle_heartbeat_timeout(
                             runtime.apply_title_preview_state_response(response);
                             Some(true)
                         }
+                        SessionEvent::TitleRowCursorResponse { response } => {
+                            runtime.apply_title_row_cursor_response(response);
+                            Some(true)
+                        }
                         SessionEvent::ScoreboardStateResponse { response } => {
                             runtime.apply_scoreboard_state_response(response);
                             Some(true)
@@ -2477,6 +2507,18 @@ fn handle_heartbeat_timeout(
                             }) =>
                         {
                             runtime.apply_title_preview_state_error(
+                                error.request_id.as_deref().unwrap_or_default(),
+                                error.error.message.clone(),
+                            );
+                            Some(true)
+                        }
+                        SessionEvent::ServerError(error)
+                            if error
+                                .request_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("studio-title-row-cursor-")) =>
+                        {
+                            runtime.apply_title_row_cursor_error(
                                 error.request_id.as_deref().unwrap_or_default(),
                                 error.error.message.clone(),
                             );
@@ -3090,6 +3132,25 @@ fn receive_command_event(
             }
             continue;
         }
+        // A title row-cursor answer is status too, not a command record.
+        if let SessionEvent::TitleRowCursorResponse { response } = &event {
+            runtime.apply_title_row_cursor_response(response);
+            publication.update(runtime, *deferred_rejections)?;
+            continue;
+        }
+        if let SessionEvent::ServerError(error) = &event
+            && error
+                .request_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("studio-title-row-cursor-"))
+        {
+            runtime.apply_title_row_cursor_error(
+                error.request_id.as_deref().unwrap_or_default(),
+                error.error.message.clone(),
+            );
+            publication.update(runtime, *deferred_rejections)?;
+            continue;
+        }
         // A refused exact preview is no command record either.
         if let SessionEvent::ServerError(error) = &event
             && let Some(request_id) = animation::preview_error_id(error)
@@ -3338,6 +3399,9 @@ fn intent_payload(
         },
         StudioIntent::RequestTitlePreviewState { .. } => {
             return Err("A title preview state read is not a command".to_owned());
+        }
+        StudioIntent::TitleRowCursor { .. } => {
+            return Err("A title row cursor request is not a command".to_owned());
         }
         StudioIntent::InitScoreboard {
             input,
@@ -4159,6 +4223,10 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
             state.title_preview_states = runtime.title_preview_states().clone();
             state.title_preview_state_error = runtime
                 .title_preview_state_error()
+                .map(|(input, message)| (input, message.to_owned()));
+            state.title_row_cursors = runtime.title_row_cursors().clone();
+            state.title_row_cursor_error = runtime
+                .title_row_cursor_error()
                 .map(|(input, message)| (input, message.to_owned()));
             state.scoreboard_states = runtime.scoreboard_states().clone();
             state.scoreboard_state_error = runtime

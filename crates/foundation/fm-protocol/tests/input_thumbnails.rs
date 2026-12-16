@@ -37,7 +37,7 @@ fn thumbnail() -> InputThumbnailMessage {
 
 #[test]
 fn the_version_is_current() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 182));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 183));
 }
 
 #[test]

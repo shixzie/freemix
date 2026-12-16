@@ -4948,6 +4948,29 @@ or an `error` while leaving the stored slots unchanged. The daemon persists
 the definitions in the bundle's `multiviews.v1` file and Studio's Outputs
 panel plus `freemix-cli remote-multiview` read and edit them.
 
+Protocol 2.183 adds per-title row-cursor binding (GX-005):
+`title_row_cursor_request` carries `protocol`, `request_id`, `input`, and
+`action`. `action=load` carries `edge=stop|wrap` and `rows`, a bounded list
+(at most 64 non-empty rows, 32 KiB encoded) of semicolon-separated row values
+using the same base64url field/value encoding as `title_row`, replacing the
+title's runtime rows and clearing its selection. `action=navigate` carries
+`navigation=first|last|next|previous|index`, with canonical `index` for
+`index`; `action=select_where` carries a bounded non-empty `key` and exact
+`value`; `action=clear` drops the rows and selection; `action=stage` carries
+`policy=require_complete|keep_live_on_error` and stages the selected row;
+`action=bind` carries `base_revision`, `require=off_air|on_air`, and
+`keep_live` and applies the selected row to the title fields;
+`action=status` reads the cursor. `title_row_cursor_response` carries
+`loaded`, `edge`, `rows`, optional zero-based `selected`, the selected raw
+`row` list, and an optional `error`; a failed navigation or selection leaves
+the previous selection unchanged and reports `error`, and `stage`/`bind`
+without a selected row report an error without changing the title. Cursor
+operations except `status` require `EditProject`; `status` requires
+`ViewStatus`; `stage`/`bind` execute their authority command at the session's
+identity and report any refusal in `error`. The daemon keeps cursors as
+runtime state (not persisted across a restart) and Studio's title editor
+operates them from its data-row section.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

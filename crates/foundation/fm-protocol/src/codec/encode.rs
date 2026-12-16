@@ -257,6 +257,82 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                 record.field_str("error", error)?;
             }
         }
+        WireMessage::TitleRowCursorRequest(message) => {
+            validate_request_id(&message.request_id)?;
+            record.kind("title_row_cursor_request");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+            match &message.operation {
+                crate::TitleRowCursorOperation::Load { rows, edge } => {
+                    let rows = super::title_cursor::encode_rows(rows)?;
+                    record.field("action", "load")?;
+                    record.field("edge", super::title_cursor::edge_token(*edge))?;
+                    record.field_string("rows", rows)?;
+                }
+                crate::TitleRowCursorOperation::Navigate { navigation } => {
+                    record.field("action", "navigate")?;
+                    match navigation {
+                        crate::TitleRowCursorNavigation::First => {
+                            record.field("navigation", "first")?;
+                        }
+                        crate::TitleRowCursorNavigation::Last => {
+                            record.field("navigation", "last")?;
+                        }
+                        crate::TitleRowCursorNavigation::Next => {
+                            record.field("navigation", "next")?;
+                        }
+                        crate::TitleRowCursorNavigation::Previous => {
+                            record.field("navigation", "previous")?;
+                        }
+                        crate::TitleRowCursorNavigation::Index { index } => {
+                            record.field("navigation", "index")?;
+                            record.field("index", index)?;
+                        }
+                    }
+                }
+                crate::TitleRowCursorOperation::SelectWhere { key, value } => {
+                    super::title_cursor::validate_select_where(key, value)?;
+                    record.field("action", "select_where")?;
+                    record.field_str("key", key)?;
+                    record.field_str("value", value)?;
+                }
+                crate::TitleRowCursorOperation::Clear => record.field("action", "clear")?,
+                crate::TitleRowCursorOperation::Stage { policy } => {
+                    record.field("action", "stage")?;
+                    record.field("policy", title_preview_policy(*policy))?;
+                }
+                crate::TitleRowCursorOperation::Bind {
+                    base_revision,
+                    require,
+                    keep_live,
+                } => {
+                    record.field("action", "bind")?;
+                    record.field("base_revision", base_revision)?;
+                    record.field("require", title_air_requirement(*require))?;
+                    record.field("keep_live", u8::from(*keep_live))?;
+                }
+                crate::TitleRowCursorOperation::Status => record.field("action", "status")?,
+            }
+        }
+        WireMessage::TitleRowCursorResponse(message) => {
+            validate_request_id(&message.request_id)?;
+            super::title_cursor::validate_response(message)?;
+            record.kind("title_row_cursor_response");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("input", message.input)?;
+            record.field("loaded", u8::from(message.loaded))?;
+            record.field("edge", super::title_cursor::edge_token(message.edge))?;
+            record.field("rows", message.rows)?;
+            if let Some(selected) = message.selected {
+                record.field("selected", selected)?;
+            }
+            record.field_string("row", super::title::encode_title_row(&message.row)?)?;
+            if let Some(error) = &message.error {
+                record.field_str("error", error)?;
+            }
+        }
         WireMessage::TitlePreviewStateRequest(message) => {
             validate_request_id(&message.request_id)?;
             record.kind("title_preview_state_request");

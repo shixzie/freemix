@@ -179,6 +179,15 @@ pub struct StudioRuntime {
     title_preview_state_request: Option<(String, fm_types::InputId, std::time::Instant)>,
     /// The latest preview-state read refusal, with its input.
     title_preview_state_error: Option<(fm_types::InputId, String)>,
+    /// The latest title row-cursor state per title (GX-005, Protocol 2.183).
+    title_row_cursors:
+        std::collections::BTreeMap<fm_types::InputId, fm_protocol::TitleRowCursorResponse>,
+    /// The row-cursor request awaiting an answer, with its input, whether it
+    /// staged or bound the row (so its preview state should refresh), and
+    /// send time.
+    title_row_cursor_request: Option<(String, fm_types::InputId, bool, std::time::Instant)>,
+    /// The latest row-cursor refusal, with its input.
+    title_row_cursor_error: Option<(fm_types::InputId, String)>,
     /// The latest scoreboard state per title (GX-003, Protocol 2.176).
     scoreboard_states:
         std::collections::BTreeMap<fm_types::InputId, fm_protocol::ScoreboardStateResponse>,
@@ -303,6 +312,9 @@ impl StudioRuntime {
             title_preview_states: std::collections::BTreeMap::new(),
             title_preview_state_request: None,
             title_preview_state_error: None,
+            title_row_cursors: std::collections::BTreeMap::new(),
+            title_row_cursor_request: None,
+            title_row_cursor_error: None,
             scoreboard_states: std::collections::BTreeMap::new(),
             scoreboard_state_request: None,
             scoreboard_state_error: None,
@@ -1038,6 +1050,112 @@ impl StudioRuntime {
         {
             self.title_preview_state_error = Some((*input, message));
             self.title_preview_state_request = None;
+        }
+    }
+
+    /// Every title's latest row-cursor state learned by this session.
+    #[must_use]
+    pub(crate) fn title_row_cursors(
+        &self,
+    ) -> &std::collections::BTreeMap<fm_types::InputId, fm_protocol::TitleRowCursorResponse> {
+        &self.title_row_cursors
+    }
+
+    /// The latest row-cursor refusal, with its input.
+    #[must_use]
+    pub(crate) fn title_row_cursor_error(&self) -> Option<(fm_types::InputId, &str)> {
+        self.title_row_cursor_error
+            .as_ref()
+            .map(|(input, message)| (*input, message.as_str()))
+    }
+
+    /// Sends one title row-cursor operation (GX-005, Protocol 2.183) without
+    /// blocking; the answer updates [`Self::title_row_cursors`].
+    pub(crate) fn request_title_row_cursor(
+        &mut self,
+        input: fm_types::InputId,
+        operation: fm_protocol::TitleRowCursorOperation,
+    ) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !self.session.is_connected() {
+            self.title_row_cursor_error =
+                Some((input, "the control connection is not ready".to_owned()));
+            return false;
+        }
+        if let Some((_, pending, _, sent_at)) = &self.title_row_cursor_request {
+            if *pending == input && sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            if sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            self.title_row_cursor_request = None;
+        }
+        let refresh_preview = matches!(
+            operation,
+            fm_protocol::TitleRowCursorOperation::Stage { .. }
+                | fm_protocol::TitleRowCursorOperation::Bind { .. }
+        );
+        let request_id = format!(
+            "studio-title-row-cursor-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent = self.transport == ControlTransport::Tcp
+            && self
+                .session
+                .send_title_row_cursor_request(fm_protocol::TitleRowCursorRequest {
+                    protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                    request_id: request_id.clone(),
+                    input: fm_protocol::WireInputId::from_domain(input),
+                    operation,
+                })
+                .is_ok();
+        if sent {
+            self.title_row_cursor_request = Some((
+                request_id,
+                input,
+                refresh_preview,
+                std::time::Instant::now(),
+            ));
+            self.title_row_cursor_error = None;
+        } else {
+            self.title_row_cursor_error = Some((
+                input,
+                "the title row cursor request could not be sent".to_owned(),
+            ));
+        }
+        sent
+    }
+
+    /// Applies the daemon's title row-cursor answer.
+    pub(crate) fn apply_title_row_cursor_response(
+        &mut self,
+        response: &fm_protocol::TitleRowCursorResponse,
+    ) {
+        let mut refresh_preview = false;
+        if let Some((request_id, _, refresh, _)) = &self.title_row_cursor_request
+            && request_id == &response.request_id
+        {
+            refresh_preview = *refresh;
+            self.title_row_cursor_request = None;
+        }
+        self.title_row_cursors
+            .insert(response.input.to_domain(), response.clone());
+        self.title_row_cursor_error = None;
+        if refresh_preview && response.error.is_none() {
+            let input = response.input.to_domain();
+            let _ = self.request_title_preview_state(input);
+        }
+    }
+
+    /// Records a title row-cursor refusal naming `request_id`, when it is the
+    /// request this runtime awaits.
+    pub(crate) fn apply_title_row_cursor_error(&mut self, request_id: &str, message: String) {
+        if let Some((id, input, _, _)) = &self.title_row_cursor_request
+            && id == request_id
+        {
+            self.title_row_cursor_error = Some((*input, message));
+            self.title_row_cursor_request = None;
         }
     }
 

@@ -37,7 +37,7 @@ fn definition(name: &str) -> WireMultiviewDefinition {
 
 #[test]
 fn multiview_requests_and_responses_round_trip() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 182));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 183));
     assert_eq!(MAX_WIRE_MULTIVIEWS, 2);
     let requests = [
         MultiviewOperation::Status,
@@ -67,7 +67,7 @@ fn multiview_requests_and_responses_round_trip() {
     });
     let line = encode_line(&response).unwrap();
     assert_eq!(decode_line(&line).unwrap(), response);
-    assert!(line.starts_with("multiview_response\tprotocol=2.182\trequest_id=mv-1\t"));
+    assert!(line.starts_with("multiview_response\tprotocol=2.183\trequest_id=mv-1\t"));
     assert!(line.contains("multiviews="));
 }
 
@@ -101,12 +101,12 @@ fn malformed_multiview_records_are_refused() {
         assert_ne!(bad, valid);
         assert!(decode_line(&bad).is_err(), "{bad}");
     }
-    let duplicate = "multiview_request\tprotocol=2.182\trequest_id=r\taction=status\textra=1\n";
+    let duplicate = "multiview_request\tprotocol=2.183\trequest_id=r\taction=status\textra=1\n";
     assert!(decode_line(duplicate).is_err());
     for response in [
-        "multiview_response\tprotocol=2.182\trequest_id=r\tmultiviews=2~A~1~1~program~none~0;1~B~1~1~preview~none~0\n",
-        "multiview_response\tprotocol=2.182\trequest_id=r\tmultiviews=1~A~1~1~program~none~0;1~B~1~1~preview~none~0\n",
-        "multiview_response\tprotocol=2.182\trequest_id=r\tmultiviews=1~A~1~1~program~none~0\textra=1\n",
+        "multiview_response\tprotocol=2.183\trequest_id=r\tmultiviews=2~A~1~1~program~none~0;1~B~1~1~preview~none~0\n",
+        "multiview_response\tprotocol=2.183\trequest_id=r\tmultiviews=1~A~1~1~program~none~0;1~B~1~1~preview~none~0\n",
+        "multiview_response\tprotocol=2.183\trequest_id=r\tmultiviews=1~A~1~1~program~none~0\textra=1\n",
     ] {
         assert!(decode_line(response).is_err(), "{response}");
     }

@@ -8086,6 +8086,225 @@ fn permission_denied(client: &mut Client, id: &str, payload: CommandPayload) {
     );
 }
 
+/// GX-005, Protocol 2.183: the daemon's per-title row cursor loads rows,
+/// navigates with wrap, selects by exact key, stages the selected row, and
+/// binds it onto the title template while refusing a role that may not edit
+/// fields.
+#[test]
+#[allow(clippy::too_many_lines)] // load, navigate, select, stage, bind, and refusal
+fn title_row_cursor_navigates_selects_stages_and_binds_through_the_daemon() {
+    use fm_protocol::{
+        TitlePreviewBoundValue, TitlePreviewChange, TitlePreviewPolicy, TitlePreviewStateRequest,
+        TitlePreviewStateResponse, TitleRowCursorEdge, TitleRowCursorNavigation,
+        TitleRowCursorOperation, TitleRowCursorRequest, TitleRowValue,
+    };
+
+    let directory = TestDirectory::new("title-row-cursor");
+    let project_path = directory.project_path();
+    create_title_project(&project_path);
+    let daemon = Daemon::start_without_once(&project_path);
+    let mut graphics = daemon.connect();
+    graphics.handshake_as(Role::Graphics, None);
+    let _ = title_sync(&mut graphics);
+
+    let mut next_id = 0_u64;
+    let mut cursor = |client: &mut Client, operation: TitleRowCursorOperation| {
+        next_id += 1;
+        let request_id = format!("cursor-{next_id}");
+        client.send(&WireMessage::TitleRowCursorRequest(TitleRowCursorRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            input: input(4),
+            operation,
+        }));
+        loop {
+            if let WireMessage::TitleRowCursorResponse(response) = client.receive()
+                && response.request_id == request_id
+            {
+                return response;
+            }
+        }
+    };
+    let row = |value: &str| {
+        vec![TitleRowValue {
+            field: "Bar".into(),
+            value: value.into(),
+        }]
+    };
+
+    let loaded = cursor(
+        &mut graphics,
+        TitleRowCursorOperation::Load {
+            rows: vec![row("#112233"), row("#445566"), row("#778899")],
+            edge: TitleRowCursorEdge::Wrap,
+        },
+    );
+    assert!(loaded.loaded);
+    assert_eq!(loaded.rows, 3);
+    assert_eq!(loaded.selected, None);
+    assert!(loaded.row.is_empty());
+    assert!(loaded.error.is_none(), "{loaded:?}");
+
+    let last = cursor(
+        &mut graphics,
+        TitleRowCursorOperation::Navigate {
+            navigation: TitleRowCursorNavigation::Last,
+        },
+    );
+    assert_eq!(last.selected, Some(2));
+    assert_eq!(last.row, row("#778899"));
+    let next = cursor(
+        &mut graphics,
+        TitleRowCursorOperation::Navigate {
+            navigation: TitleRowCursorNavigation::Next,
+        },
+    );
+    assert_eq!(next.selected, Some(0));
+    assert_eq!(next.row, row("#112233"));
+
+    let selected = cursor(
+        &mut graphics,
+        TitleRowCursorOperation::SelectWhere {
+            key: "Bar".into(),
+            value: "#445566".into(),
+        },
+    );
+    assert_eq!(selected.selected, Some(1));
+    assert_eq!(selected.row, row("#445566"));
+    let missing = cursor(
+        &mut graphics,
+        TitleRowCursorOperation::SelectWhere {
+            key: "Bar".into(),
+            value: "#000000".into(),
+        },
+    );
+    assert_eq!(missing.selected, Some(1));
+    assert_eq!(missing.error.as_deref(), Some("no row matched"));
+
+    let staged = cursor(
+        &mut graphics,
+        TitleRowCursorOperation::Stage {
+            policy: TitlePreviewPolicy::RequireComplete,
+        },
+    );
+    assert!(staged.error.is_none(), "{staged:?}");
+    assert_eq!(staged.selected, Some(1));
+    let _ = durable_event_at(&mut graphics, 1);
+
+    graphics.send(&WireMessage::TitlePreviewStateRequest(
+        TitlePreviewStateRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "preview-state".into(),
+            input: input(4),
+        },
+    ));
+    let state: TitlePreviewStateResponse = loop {
+        if let WireMessage::TitlePreviewStateResponse(response) = graphics.receive() {
+            break response;
+        }
+    };
+    assert_eq!(state.policy, TitlePreviewPolicy::RequireComplete);
+    assert_eq!(
+        state.staged.as_ref().map(|staged| staged.changes.clone()),
+        Some(vec![TitlePreviewChange::Added {
+            field: "Bar".into(),
+            value: TitlePreviewBoundValue::Color {
+                red: 0x44,
+                green: 0x55,
+                blue: 0x66,
+                alpha: 255,
+            },
+        }])
+    );
+
+    let bound = cursor(
+        &mut graphics,
+        TitleRowCursorOperation::Bind {
+            base_revision: 3,
+            require: fm_protocol::TitleAirRequirement::OffAir,
+            keep_live: false,
+        },
+    );
+    assert!(bound.error.is_none(), "{bound:?}");
+    let changed = durable_event_at(&mut graphics, 2);
+    assert!(matches!(
+        changed.payload,
+        EventPayload::TitleChanged {
+            input: id,
+            field_revision: 4,
+            ref fields,
+            ..
+        } if id == input(4)
+            && *fields == title_color(0x44, 0x55, 0x66)
+    ));
+
+    // A Viewer may read the cursor state but cannot change it or bind its
+    // row: the request needs EditProject and is refused for its role.
+    let mut viewer = daemon.connect();
+    viewer.handshake_as(Role::Viewer, None);
+    let _ = title_sync(&mut viewer);
+    next_id += 1;
+    let refused_id = format!("cursor-{next_id}");
+    viewer.send(&WireMessage::TitleRowCursorRequest(TitleRowCursorRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: refused_id.clone(),
+        input: input(4),
+        operation: TitleRowCursorOperation::Bind {
+            base_revision: 4,
+            require: fm_protocol::TitleAirRequirement::OffAir,
+            keep_live: false,
+        },
+    }));
+    let refusal = loop {
+        if let WireMessage::Error(error) = viewer.receive()
+            && error.request_id.as_deref() == Some(refused_id.as_str())
+        {
+            break error;
+        }
+    };
+    assert_eq!(refusal.error.code, "permission_denied", "{refusal:?}");
+
+    next_id += 1;
+    let status_id = format!("cursor-{next_id}");
+    viewer.send(&WireMessage::TitleRowCursorRequest(TitleRowCursorRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: status_id.clone(),
+        input: input(4),
+        operation: TitleRowCursorOperation::Status,
+    }));
+    let status = loop {
+        if let WireMessage::TitleRowCursorResponse(response) = viewer.receive()
+            && response.request_id == status_id
+        {
+            break response;
+        }
+    };
+    assert_eq!(status.rows, 3);
+    assert_eq!(status.selected, Some(1));
+    assert_eq!(status.row, row("#445566"));
+    drop(graphics);
+    drop(viewer);
+    daemon.stop();
+    // Journal recovery reconstructs the title still carrying the Graphics
+    // row, not the Viewer's refused one.
+    let recovered_daemon = Daemon::start_without_once(&project_path);
+    let mut recovered = recovered_daemon.connect();
+    recovered.handshake_as(Role::Viewer, None);
+    let (_, recovered_states) = title_sync(&mut recovered);
+    assert_eq!(recovered_states[0].field_revision, 4);
+    assert_eq!(
+        recovered_states[0].fields[0].value,
+        fm_protocol::TitleFieldValue::Color {
+            red: 0x44,
+            green: 0x55,
+            blue: 0x66,
+            alpha: 255,
+        }
+    );
+    drop(recovered);
+    recovered_daemon.stop();
+}
+
 /// Protocol 2.24 titles end to end through the daemon: snapshots are
 /// completed by `title_state`, a field save is optimistic-concurrency
 /// checked, a take fades the title onto channel 2 of Program, the roles are

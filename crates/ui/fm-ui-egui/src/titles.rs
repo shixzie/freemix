@@ -80,6 +80,11 @@ pub(crate) struct TitlesPanel {
     row_draft: String,
     row_preview: Option<String>,
     row_keep_live: bool,
+    /// The multi-row draft for the title row-cursor editor (GX-005).
+    cursor_draft: String,
+    cursor_edge_wrap: bool,
+    cursor_select_key: String,
+    cursor_select_value: String,
     crawl_draft: String,
     crawl_document_draft: String,
     crawl_config: Option<CrawlConfigDraft>,
@@ -367,6 +372,42 @@ fn parse_title_row_draft(draft: &str) -> Result<Vec<fm_protocol::TitleRowValue>,
         });
     }
     Ok(values)
+}
+
+/// Parses blank-line-separated title data rows, one `Name=value` per line.
+fn parse_title_row_cursor_draft(draft: &str) -> Result<Vec<Vec<fm_protocol::TitleRowValue>>, ()> {
+    let mut rows = Vec::new();
+    let mut current = Vec::new();
+    for line in draft.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            if !current.is_empty() {
+                rows.push(core::mem::take(&mut current));
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let Some((field, value)) = line.split_once('=') else {
+            return Err(());
+        };
+        let field = field.trim();
+        if field.is_empty() {
+            return Err(());
+        }
+        current.push(fm_protocol::TitleRowValue {
+            field: field.to_owned(),
+            value: value.trim().to_owned(),
+        });
+    }
+    if !current.is_empty() {
+        rows.push(current);
+    }
+    if rows.is_empty() {
+        return Err(());
+    }
+    Ok(rows)
 }
 
 /// A local preview of a data row against the title's replicated fields.
@@ -724,6 +765,260 @@ impl TitlesPanel {
             ui.label(RichText::new(preview).small().color(muted_color()));
         }
         self.draw_preview_state_section(ui, l, state, presentation, intents);
+        self.draw_cursor_section(ui, l, state, presentation, intents);
+    }
+
+    /// GX-005, Protocol 2.183: load a bounded row list into the title's
+    /// daemon-side cursor, navigate or select by exact key, and stage or
+    /// apply the selected row through the title's template.
+    #[allow(clippy::too_many_lines)] // one cursor editor
+    fn draw_cursor_section(
+        &mut self,
+        ui: &mut Ui,
+        l: Locale,
+        state: &StudioUiState,
+        presentation: &TitleEditorPresentation,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        let title = presentation.title;
+        ui.add_space(4.0);
+        ui.separator();
+        ui.label(RichText::new(l.text(Msg::TitleCursorSection)).strong());
+        ui.add(
+            egui::TextEdit::multiline(&mut self.cursor_draft)
+                .desired_rows(3)
+                .hint_text(l.text(Msg::TitleCursorHint)),
+        )
+        .on_hover_text(l.text(Msg::TitleCursorHint));
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    presentation.can_edit,
+                    egui::Button::new(l.text(Msg::TitleCursorLoad)),
+                )
+                .hint(
+                    l.text(Msg::TitleCursorLoadHover),
+                    Msg::ReasonNoEditProject.en(),
+                )
+                .clicked()
+            {
+                match parse_title_row_cursor_draft(&self.cursor_draft) {
+                    Ok(rows) => {
+                        intents.push(StudioIntent::TitleRowCursor {
+                            input: title,
+                            operation: fm_protocol::TitleRowCursorOperation::Load {
+                                rows,
+                                edge: if self.cursor_edge_wrap {
+                                    fm_protocol::TitleRowCursorEdge::Wrap
+                                } else {
+                                    fm_protocol::TitleRowCursorEdge::Stop
+                                },
+                            },
+                        });
+                    }
+                    Err(()) => {
+                        self.row_preview = Some(l.text(Msg::TitleCursorEmpty).to_owned());
+                    }
+                }
+            }
+            ui.checkbox(&mut self.cursor_edge_wrap, l.text(Msg::TitleCursorWrap))
+                .on_hover_text(l.text(Msg::TitleCursorWrapHover));
+            if ui
+                .button(l.text(Msg::TitleCursorRefresh))
+                .on_hover_text(l.text(Msg::TitleCursorRefreshHover))
+                .clicked()
+            {
+                intents.push(StudioIntent::TitleRowCursor {
+                    input: title,
+                    operation: fm_protocol::TitleRowCursorOperation::Status,
+                });
+            }
+            if ui
+                .add_enabled(
+                    presentation.can_edit,
+                    egui::Button::new(l.text(Msg::TitleCursorClear)),
+                )
+                .hint(
+                    l.text(Msg::TitleCursorClearHover),
+                    Msg::ReasonNoEditProject.en(),
+                )
+                .clicked()
+            {
+                intents.push(StudioIntent::TitleRowCursor {
+                    input: title,
+                    operation: fm_protocol::TitleRowCursorOperation::Clear,
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(l.text(Msg::TitleCursorKey)).small());
+            ui.add(
+                egui::TextEdit::singleline(&mut self.cursor_select_key)
+                    .desired_width(110.0)
+                    .hint_text(l.text(Msg::TitleCursorKeyHint)),
+            )
+            .on_hover_text(l.text(Msg::TitleCursorKeyHint));
+            ui.label(RichText::new(l.text(Msg::TitleCursorValue)).small());
+            ui.add(egui::TextEdit::singleline(&mut self.cursor_select_value).desired_width(140.0))
+                .on_hover_text(l.text(Msg::TitleCursorValueHint));
+            if ui
+                .add_enabled(
+                    presentation.can_edit && !self.cursor_select_key.trim().is_empty(),
+                    egui::Button::new(l.text(Msg::TitleCursorSelect)),
+                )
+                .hint(
+                    l.text(Msg::TitleCursorSelectHover),
+                    Msg::ReasonNoEditProject.en(),
+                )
+                .clicked()
+            {
+                intents.push(StudioIntent::TitleRowCursor {
+                    input: title,
+                    operation: fm_protocol::TitleRowCursorOperation::SelectWhere {
+                        key: self.cursor_select_key.trim().to_owned(),
+                        value: self.cursor_select_value.clone(),
+                    },
+                });
+            }
+        });
+        ui.horizontal(|ui| {
+            let buttons = [
+                (
+                    Msg::TitleCursorFirst,
+                    Msg::TitleCursorFirstHover,
+                    fm_protocol::TitleRowCursorNavigation::First,
+                ),
+                (
+                    Msg::TitleCursorPrevious,
+                    Msg::TitleCursorPreviousHover,
+                    fm_protocol::TitleRowCursorNavigation::Previous,
+                ),
+                (
+                    Msg::TitleCursorNext,
+                    Msg::TitleCursorNextHover,
+                    fm_protocol::TitleRowCursorNavigation::Next,
+                ),
+                (
+                    Msg::TitleCursorLast,
+                    Msg::TitleCursorLastHover,
+                    fm_protocol::TitleRowCursorNavigation::Last,
+                ),
+            ];
+            for (label, hover, navigation) in buttons {
+                if ui
+                    .add_enabled(presentation.can_edit, egui::Button::new(l.text(label)))
+                    .hint(l.text(hover), Msg::ReasonNoEditProject.en())
+                    .clicked()
+                {
+                    intents.push(StudioIntent::TitleRowCursor {
+                        input: title,
+                        operation: fm_protocol::TitleRowCursorOperation::Navigate { navigation },
+                    });
+                }
+            }
+        });
+        if let Some((_, message)) = state
+            .title_row_cursor_error
+            .as_ref()
+            .filter(|(failed, _)| *failed == title)
+        {
+            ui.label(
+                RichText::new(l.format(Msg::TitleCursorError, &[("error", Arg::Str(message))]))
+                    .small()
+                    .color(AMBER),
+            );
+        }
+        let Some(cursor) = state.title_row_cursors.get(&title) else {
+            return;
+        };
+        if let Some(error) = &cursor.error {
+            ui.label(
+                RichText::new(l.format(Msg::TitleCursorError, &[("error", Arg::Str(error))]))
+                    .small()
+                    .color(AMBER),
+            );
+        }
+        let edge = match cursor.edge {
+            fm_protocol::TitleRowCursorEdge::Stop => l.text(Msg::TitleCursorEdgeStop),
+            fm_protocol::TitleRowCursorEdge::Wrap => l.text(Msg::TitleCursorEdgeWrap),
+        };
+        let status = if !cursor.loaded {
+            l.text(Msg::TitleCursorNoRows).to_owned()
+        } else if let Some(selected) = cursor.selected {
+            let row = cursor
+                .row
+                .iter()
+                .map(|value| format!("{}={}", value.field, value.value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            l.format(
+                Msg::TitleCursorState,
+                &[
+                    ("index", Arg::Plain(u64::from(selected) + 1)),
+                    ("rows", Arg::Plain(u64::from(cursor.rows))),
+                    ("edge", Arg::Str(edge)),
+                    ("row", Arg::Str(&row)),
+                ],
+            )
+        } else {
+            l.format(
+                Msg::TitleCursorNoSelection,
+                &[
+                    ("rows", Arg::Plain(u64::from(cursor.rows))),
+                    ("edge", Arg::Str(edge)),
+                ],
+            )
+        };
+        ui.label(RichText::new(status).small().color(muted_color()));
+        if cursor.selected.is_some() {
+            ui.horizontal(|ui| {
+                let policy = if self.row_keep_live {
+                    fm_protocol::TitlePreviewPolicy::KeepLiveOnError
+                } else {
+                    fm_protocol::TitlePreviewPolicy::RequireComplete
+                };
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::TitleCursorStage)),
+                    )
+                    .hint(
+                        l.text(Msg::TitleCursorStageHover),
+                        Msg::ReasonNoEditProject.en(),
+                    )
+                    .clicked()
+                {
+                    intents.push(StudioIntent::TitleRowCursor {
+                        input: title,
+                        operation: fm_protocol::TitleRowCursorOperation::Stage { policy },
+                    });
+                }
+                if ui
+                    .add_enabled(
+                        presentation.can_edit,
+                        egui::Button::new(l.text(Msg::TitleCursorBind)),
+                    )
+                    .hint(
+                        l.text(Msg::TitleCursorBindHover),
+                        Msg::ReasonNoEditProject.en(),
+                    )
+                    .clicked()
+                {
+                    intents.push(StudioIntent::TitleRowCursor {
+                        input: title,
+                        operation: fm_protocol::TitleRowCursorOperation::Bind {
+                            base_revision: presentation.live_revision,
+                            require: if presentation.on_air {
+                                fm_protocol::TitleAirRequirement::OnAir
+                            } else {
+                                fm_protocol::TitleAirRequirement::OffAir
+                            },
+                            keep_live: self.row_keep_live,
+                        },
+                    });
+                }
+            });
+        }
     }
 
     /// Editable scoreboard team names, abbreviations, featured players, and
@@ -3894,6 +4189,86 @@ mod tests {
             "− Score = 4",
             "Commit preview",
             "Discard preview",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing {expected:?} in {texts:?}"
+            );
+        }
+    }
+
+    /// GX-005, Protocol 2.183: the titles panel shows the daemon's row
+    /// cursor, its selected row, wrap mode, and stage/apply controls.
+    #[test]
+    fn title_cursor_state_draws_selected_row_and_controls() {
+        assert_eq!(
+            parse_title_row_cursor_draft("Name=Ada\nScore=1\n\nName=Bo\nScore=2").unwrap(),
+            vec![
+                vec![
+                    fm_protocol::TitleRowValue {
+                        field: "Name".into(),
+                        value: "Ada".into(),
+                    },
+                    fm_protocol::TitleRowValue {
+                        field: "Score".into(),
+                        value: "1".into(),
+                    },
+                ],
+                vec![
+                    fm_protocol::TitleRowValue {
+                        field: "Name".into(),
+                        value: "Bo".into(),
+                    },
+                    fm_protocol::TitleRowValue {
+                        field: "Score".into(),
+                        value: "2".into(),
+                    },
+                ],
+            ]
+        );
+        assert!(parse_title_row_cursor_draft("  \n").is_err());
+        assert!(parse_title_row_cursor_draft("broken").is_err());
+
+        let model = model(overlays(), overlays());
+        let mut state = ready_state(&model, true, false);
+        state.title_row_cursors.insert(
+            input(TITLE),
+            fm_protocol::TitleRowCursorResponse {
+                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                request_id: "cursor-1".into(),
+                input: WireInputId::from_domain(input(TITLE)),
+                loaded: true,
+                edge: fm_protocol::TitleRowCursorEdge::Wrap,
+                rows: 3,
+                selected: Some(1),
+                row: vec![
+                    fm_protocol::TitleRowValue {
+                        field: "Name".into(),
+                        value: "Bo".into(),
+                    },
+                    fm_protocol::TitleRowValue {
+                        field: "Score".into(),
+                        value: "2".into(),
+                    },
+                ],
+                error: None,
+            },
+        );
+        let context = egui::Context::default();
+        let mut panel = TitlesPanel::default();
+        let (texts, intents) = draw_panel(&context, &mut panel, &state, 1.0);
+        assert!(intents.is_empty(), "{intents:?}");
+        for expected in [
+            "Data-row cursor",
+            "Load rows",
+            "Wrap at ends",
+            "First",
+            "Previous row",
+            "Next row",
+            "Last",
+            "Row 2 of 3 · wrap · Name=Bo, Score=2",
+            "Stage selected row",
+            "Apply selected row",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),

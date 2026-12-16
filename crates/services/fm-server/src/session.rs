@@ -336,6 +336,38 @@ impl Session {
         Ok(())
     }
 
+    /// Authorizes one title row-cursor request (GX-005, Protocol 2.183).
+    ///
+    /// Reading the cursor requires [`CommandClass::ViewStatus`]; loading,
+    /// navigating, selecting, clearing, staging, or binding rows requires
+    /// [`CommandClass::EditProject`], the same permission as editing the
+    /// title's data bindings.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session, protocol, or authorization error.
+    pub fn admit_title_row_cursor(
+        &self,
+        protocol: ProtocolVersion,
+        edit: bool,
+    ) -> Result<(), SessionError> {
+        self.ensure_connected()?;
+        if edit {
+            self.policy
+                .authorize(&self.principal, CommandClass::EditProject)?;
+        } else {
+            self.policy
+                .authorize(&self.principal, CommandClass::ViewStatus)?;
+        }
+        if protocol != self.protocol {
+            return Err(SessionError::ProtocolMismatch {
+                expected: self.protocol,
+                received: protocol,
+            });
+        }
+        Ok(())
+    }
+
     /// Authorizes one read of runtime status, such as the replay status
     /// (OR-012): it requires [`CommandClass::ViewStatus`].
     ///

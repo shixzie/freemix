@@ -36,6 +36,7 @@ mod still;
 mod stream_target;
 mod system_audio;
 mod title;
+mod title_cursor;
 mod transition;
 mod value;
 mod video_delay;

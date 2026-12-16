@@ -867,6 +867,9 @@ pub(super) fn run(
         as_run: std::cell::RefCell::new(crate::as_run::AsRunLog::new(as_run_root)),
         bundle_root: as_run_root,
         title_row_sources: std::cell::RefCell::new(TitleRowSources::load(as_run_root)),
+        title_row_cursors: std::cell::RefCell::new(
+            crate::title_row_cursor::TitleRowCursors::default(),
+        ),
         multiviews: std::cell::RefCell::new(crate::multiviews::Multiviews::load(as_run_root)),
     };
     let mut native = native;
@@ -2764,6 +2767,8 @@ struct Runtime<'a> {
     bundle_root: &'a std::path::Path,
     /// Scheduled title data sources (GX-005), runtime state.
     title_row_sources: std::cell::RefCell<TitleRowSources>,
+    /// Per-title data-row cursors (GX-005), runtime state.
+    title_row_cursors: std::cell::RefCell<crate::title_row_cursor::TitleRowCursors>,
     /// Two independent multiview definitions (SW-011), persisted in the bundle.
     multiviews: std::cell::RefCell<crate::multiviews::Multiviews>,
 }
@@ -3464,6 +3469,83 @@ impl Runtime<'_> {
                     .borrow_mut()
                     .configure(request, self.bundle_root);
                 peer.reply(WireMessage::TitleRowSourceResponse(response))?;
+                Ok(())
+            }
+            WireMessage::TitleRowCursorRequest(request) => {
+                let edit = !matches!(
+                    request.operation,
+                    fm_protocol::TitleRowCursorOperation::Status
+                );
+                if self.refuse_request(peer, &request.request_id, |session| {
+                    session.admit_title_row_cursor(request.protocol, edit)
+                })? {
+                    return Ok(());
+                }
+                let outcome = self.title_row_cursors.borrow_mut().apply(&request);
+                let mut response = outcome.response;
+                if let Some(command) = outcome.command {
+                    let now = now_millis().map_err(DispatchError::Daemon)?;
+                    let principal = peer.principal.clone();
+                    let payload = match command.binding {
+                        crate::title_row_cursor::CursorBinding::Stage { policy } => {
+                            fm_protocol::CommandPayload::TitlePreview {
+                                input: response.input,
+                                operation: fm_protocol::TitlePreviewOperation::Stage {
+                                    policy,
+                                    values: command.values,
+                                },
+                            }
+                        }
+                        crate::title_row_cursor::CursorBinding::Bind {
+                            base_revision,
+                            require,
+                            keep_live,
+                        } => fm_protocol::CommandPayload::SetTitleRow {
+                            input: response.input,
+                            base_revision,
+                            require,
+                            values: command.values,
+                            keep_live,
+                        },
+                    };
+                    let message = fm_protocol::CommandMessage {
+                        protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                        id: format!(
+                            "title-row-cursor-{}-{}",
+                            response.input.get().get(),
+                            command.sequence
+                        ),
+                        idempotency_key: format!(
+                            "title-row-cursor-{}-{}-{now}",
+                            response.input.get().get(),
+                            command.sequence
+                        ),
+                        expected_revision: None,
+                        deadline_ms: None,
+                        payload,
+                    };
+                    let delivery = crate::command_window::execute_authority_command(
+                        self.control,
+                        self.store,
+                        durable,
+                        &principal,
+                        self.authority,
+                        &message,
+                        now,
+                        native.as_deref_mut(),
+                        Some(self.process_shutdown),
+                    )
+                    .map_err(DispatchError::Daemon)?;
+                    match &delivery.result {
+                        fm_protocol::CommandResult::Accepted { .. } => {
+                            self.sync_title_templates();
+                        }
+                        fm_protocol::CommandResult::Rejected { message, .. } => {
+                            response.error = Some(message.clone());
+                        }
+                    }
+                }
+                peer.reply(WireMessage::TitleRowCursorResponse(response))?;
                 Ok(())
             }
             WireMessage::MultiviewRequest(request) => {
