@@ -4552,13 +4552,21 @@ the library's bounds; the canonical snapshot is synced back into
 abbreviations, scores, featured players, rosters, period, and game and shot
 clock values/displays/running state at the engine frame. The CLI exposes
 `remote-scoreboard`, `remote-scoreboard-init`, and `remote-scoreboard-action`.
+Scoreboard values also publish onto the title's template fields: fields whose
+normalized names match the canonical keys (`home_name`, `home_abbreviation`,
+`home_score`, `home_player`, `home_roster`, `away_name`, `away_abbreviation`,
+`away_score`, `away_player`, `away_roster`, `period`, `clock`, `shot_clock`)
+bind when their type can carry the value (text for names, abbreviations,
+players, rosters, and clocks; number or text for scores and period; other
+types are ignored), and every accepted init or action writes changed bound
+values into the live title fields in one field revision atomically, reporting
+`title_changed` when fields changed or a scoreboard-only event otherwise.
 Remaining gaps: the scoreboard clock settles expiry on commands and reports
-frame readings but no engine tick emits expiry events, template field binding
-is still library-only (the engine does not yet publish scoreboard values into
-title fields), there is no Studio scoreboard UI, crawls have no engine or
-protocol publication, and there are no feed transports, shortcut or
-control-surface wiring, or engine output for either. `GX-003` remains
-planned.
+frame-derived readings in status, but no engine tick refreshes countdown
+fields or emits expiry events yet; there is no Studio scoreboard UI, crawls
+have no engine or protocol publication, and there are no feed transports,
+shortcut or control-surface wiring, or engine output for either. `GX-003`
+remains planned.
 
 Current implementation boundary for item 2: `fm-titles` provides a designer
 document model with a bounded tree of elements and nested groups whose offsets

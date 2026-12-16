@@ -7050,7 +7050,7 @@ fn apply_scoreboard_mutation(
                 .title_mut(input)
                 .expect("the title was checked before the scoreboard match")
                 .scoreboard = Some(board);
-            events.push(EngineEvent::ScoreboardChanged { input });
+            events.push(scoreboard_event(state, input, target_frame.get())?);
         }
         EngineScoreboardOperation::Action {
             expected_revision,
@@ -7079,10 +7079,138 @@ fn apply_scoreboard_mutation(
             board
                 .apply_external(*expected_revision, target_frame.get(), &pairs)
                 .map_err(|error| scoreboard_rejection(&error))?;
-            events.push(EngineEvent::ScoreboardChanged { input });
+            events.push(scoreboard_event(state, input, target_frame.get())?);
         }
     }
     Ok(EngineAcceptance { target_frame })
+}
+
+fn scoreboard_event(
+    state: &mut ShowState,
+    input: InputId,
+    frame: u64,
+) -> Result<EngineEvent, Rejection> {
+    Ok(
+        if let Some(revision) = publish_scoreboard_fields(state, input, frame)? {
+            EngineEvent::TitleFieldsChanged { input, revision }
+        } else {
+            EngineEvent::ScoreboardChanged { input }
+        },
+    )
+}
+
+fn normalize_scoreboard_field(name: &str) -> String {
+    let mut normalized = String::new();
+    for character in name.trim().chars() {
+        if character.is_ascii_alphanumeric() {
+            normalized.push(character.to_ascii_lowercase());
+        } else if !normalized.is_empty() && !normalized.ends_with('_') {
+            normalized.push('_');
+        }
+    }
+    while normalized.ends_with('_') {
+        normalized.pop();
+    }
+    normalized
+}
+
+/// Binds canonical template field names to scoreboard values. A field is
+/// bound only when its type can carry the value: text fields for names,
+/// abbreviations, players, rosters, and clocks; number or text fields for
+/// scores and the period.
+fn scoreboard_binding(title: &EngineTitle) -> fm_titles::ScoreboardBinding {
+    let mut binding = fm_titles::ScoreboardBinding::default();
+    for definition in title.fields.definitions() {
+        let id = definition.id;
+        let kind = definition.field_type();
+        match normalize_scoreboard_field(&definition.name).as_str() {
+            "home_name" if kind == fm_titles::FieldType::Text => {
+                binding.home_name = Some(id);
+            }
+            "home_abbreviation" if kind == fm_titles::FieldType::Text => {
+                binding.home_abbreviation = Some(id);
+            }
+            "home_score"
+                if matches!(
+                    kind,
+                    fm_titles::FieldType::Number | fm_titles::FieldType::Text
+                ) =>
+            {
+                binding.home_score = Some(id);
+            }
+            "home_player" if kind == fm_titles::FieldType::Text => {
+                binding.home_player = Some(id);
+            }
+            "home_roster" if kind == fm_titles::FieldType::Text => {
+                binding.home_roster = Some(id);
+            }
+            "away_name" if kind == fm_titles::FieldType::Text => {
+                binding.away_name = Some(id);
+            }
+            "away_abbreviation" if kind == fm_titles::FieldType::Text => {
+                binding.away_abbreviation = Some(id);
+            }
+            "away_score"
+                if matches!(
+                    kind,
+                    fm_titles::FieldType::Number | fm_titles::FieldType::Text
+                ) =>
+            {
+                binding.away_score = Some(id);
+            }
+            "away_player" if kind == fm_titles::FieldType::Text => {
+                binding.away_player = Some(id);
+            }
+            "away_roster" if kind == fm_titles::FieldType::Text => {
+                binding.away_roster = Some(id);
+            }
+            "period"
+                if matches!(
+                    kind,
+                    fm_titles::FieldType::Number | fm_titles::FieldType::Text
+                ) =>
+            {
+                binding.period = Some(id);
+            }
+            "clock" if kind == fm_titles::FieldType::Text => {
+                binding.clock = Some(id);
+            }
+            "shot_clock" if kind == fm_titles::FieldType::Text => {
+                binding.shot_clock = Some(id);
+            }
+            _ => {}
+        }
+    }
+    binding
+}
+
+fn publish_scoreboard_fields(
+    state: &mut ShowState,
+    input: InputId,
+    frame: u64,
+) -> Result<Option<u64>, Rejection> {
+    let (expected_revision, updates) = {
+        let title = state
+            .title(input)
+            .ok_or_else(|| TitleRejection::UnknownTitle(input).into_rejection())?;
+        let Some(board) = &title.scoreboard else {
+            return Ok(None);
+        };
+        let binding = scoreboard_binding(title);
+        let updates = board.field_updates_against(&binding, title.fields.values(), frame);
+        (title.fields.revision(), updates)
+    };
+    if updates.is_empty() {
+        return Ok(None);
+    }
+    let title = state
+        .title_mut(input)
+        .expect("the title was checked before publishing scoreboard fields");
+    title
+        .fields
+        .update(expected_revision, &updates)
+        .map(Some)
+        .map_err(|error| TitleRejection::from(error).into_rejection())
 }
 
 fn scoreboard_rejection(error: &fm_titles::ScoreboardError) -> Rejection {

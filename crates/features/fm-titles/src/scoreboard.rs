@@ -1234,6 +1234,18 @@ impl Scoreboard {
         Ok(())
     }
 
+    /// Bound field values at `frame` that differ from the supplied current
+    /// field values.
+    #[must_use]
+    pub fn field_updates_against(
+        &self,
+        binding: &ScoreboardBinding,
+        current: &std::collections::BTreeMap<FieldId, FieldValue>,
+        frame: u64,
+    ) -> Vec<(FieldId, FieldValue)> {
+        self.field_updates_where(binding, frame, |field| current.get(&field).cloned())
+    }
+
     /// Bound field values at `frame` that differ from `scene`'s current ones.
     #[must_use]
     pub fn field_updates(
@@ -1241,6 +1253,15 @@ impl Scoreboard {
         binding: &ScoreboardBinding,
         scene: &TitleScene,
         frame: u64,
+    ) -> Vec<(FieldId, FieldValue)> {
+        self.field_updates_where(binding, frame, |field| scene.field_value(field).cloned())
+    }
+
+    fn field_updates_where(
+        &self,
+        binding: &ScoreboardBinding,
+        frame: u64,
+        current: impl Fn(FieldId) -> Option<FieldValue>,
     ) -> Vec<(FieldId, FieldValue)> {
         let player = |team: &TeamState| {
             team.player
@@ -1284,14 +1305,14 @@ impl Scoreboard {
         }
         for (field, number) in numbers {
             if let Some(field) = field {
-                let value = match scene.field_value(field) {
+                let value = match current(field) {
                     Some(FieldValue::Number(_)) => FieldValue::Number(number),
                     _ => FieldValue::Text(number.to_string()),
                 };
                 updates.push((field, value));
             }
         }
-        updates.retain(|(field, value)| scene.field_value(*field) != Some(value));
+        updates.retain(|(field, value)| current(*field).as_ref() != Some(value));
         updates
     }
 

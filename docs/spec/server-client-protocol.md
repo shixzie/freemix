@@ -4907,7 +4907,9 @@ payload=scoreboard` carries `input` and either `action=init` with `preset`
 `input`) is answered by `scoreboard_state_response` with the engine `frame`,
 `present`, and when present the revision, team names, abbreviations, scores,
 optional featured players, rosters, period, and game and shot clock values,
-displays, and running flags.
+displays, and running flags. Accepted scoreboard init/action commands also
+publish changed values onto canonically named title template fields as an
+ordinary `title_changed` title field update.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

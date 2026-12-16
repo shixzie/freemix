@@ -1192,6 +1192,135 @@ fn a_title_scoreboard_initializes_operates_and_reports_errors() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one template binding and publish lifecycle
+fn a_title_scoreboard_publishes_canonical_fields_atomically() {
+    let definition = |id: u128, name: &str, default: FieldValue| FieldDefinition {
+        id: field(id),
+        name: name.into(),
+        default,
+        exposed: true,
+    };
+    let template = TitleTemplate {
+        id: TemplateId::new(NonZeroU128::new(11).unwrap()),
+        name: "Scoreboard".into(),
+        width: 64,
+        height: 16,
+        background: Color::TRANSPARENT,
+        fields: vec![
+            definition(1, "Home Name", FieldValue::Text(String::new())),
+            definition(2, "home_score", FieldValue::Number(0)),
+            definition(3, "clock", FieldValue::Text(String::new())),
+            definition(4, "period", FieldValue::Number(1)),
+            definition(5, "away_player", FieldValue::Text(String::new())),
+            definition(6, "shot_clock", FieldValue::Text(String::new())),
+            // A wrong-typed field is ignored rather than breaking updates.
+            definition(7, "home_player", FieldValue::Color(Color::BLACK)),
+        ],
+        elements: Vec::new(),
+        animation: fm_titles::TitleAnimation::default(),
+    };
+    let mut show = show();
+    show.set_title(
+        input(TITLE),
+        EngineTitle::new(
+            "Scoreboard",
+            TitleFieldSet::from_template(&template).unwrap(),
+        ),
+    )
+    .unwrap();
+    let mut engine = engine_with(show);
+    let init = EngineCommand::Scoreboard {
+        input: input(TITLE),
+        operation: EngineScoreboardOperation::Init {
+            preset: EngineScoreboardPreset::Basketball,
+            home_name: "Harbor City".into(),
+            home_abbreviation: "HAR".into(),
+            away_name: "Valley United".into(),
+            away_abbreviation: "VAL".into(),
+        },
+    };
+    assert_accepted(&run(&mut engine, "score-init", init));
+    let published = fields(&engine, TITLE);
+    assert_eq!(published.revision(), 1);
+    assert_eq!(
+        published.value(field(1)),
+        Some(&FieldValue::Text("Harbor City".into()))
+    );
+    assert_eq!(published.value(field(2)), Some(&FieldValue::Number(0)));
+    assert_eq!(
+        published.value(field(3)),
+        Some(&FieldValue::Text("10:00".into()))
+    );
+    assert_eq!(published.value(field(4)), Some(&FieldValue::Number(1)));
+    assert_eq!(
+        published.value(field(6)),
+        Some(&FieldValue::Text("00:24".into()))
+    );
+    // The wrong-typed home_player field was not bound or overwritten.
+    assert_eq!(
+        published.value(field(7)),
+        Some(&FieldValue::Color(Color::BLACK))
+    );
+
+    let action = EngineCommand::Scoreboard {
+        input: input(TITLE),
+        operation: EngineScoreboardOperation::Action {
+            expected_revision: 0,
+            entries: [
+                ("home.score", "3"),
+                ("home.player", "23 Jane Doe"),
+                ("period", "2"),
+                ("clock.ms", "90000"),
+                ("clock.running", "true"),
+                ("away.player", "7 Ana"),
+            ]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect(),
+        },
+    };
+    assert_accepted(&run(&mut engine, "score-action", action));
+    let published = fields(&engine, TITLE);
+    assert_eq!(published.revision(), 2);
+    assert_eq!(published.value(field(2)), Some(&FieldValue::Number(3)));
+    assert_eq!(published.value(field(4)), Some(&FieldValue::Number(2)));
+    assert_eq!(
+        published.value(field(5)),
+        Some(&FieldValue::Text("7 Ana".into()))
+    );
+    // home_player is wrong-typed, so it remains unbound.
+    assert_eq!(
+        published.value(field(7)),
+        Some(&FieldValue::Color(Color::BLACK))
+    );
+    assert_eq!(
+        published.value(field(3)),
+        Some(&FieldValue::Text("01:30".into()))
+    );
+
+    // A board-only action changes no bound field and leaves the field
+    // revision untouched.
+    let quiet = EngineCommand::Scoreboard {
+        input: input(TITLE),
+        operation: EngineScoreboardOperation::Action {
+            expected_revision: 1,
+            entries: vec![("shot_clock.running".into(), "false".into())],
+        },
+    };
+    assert_accepted(&run(&mut engine, "score-quiet", quiet));
+    let published = fields(&engine, TITLE);
+    assert_eq!(published.revision(), 2);
+    let board = engine
+        .show()
+        .title(input(TITLE))
+        .unwrap()
+        .scoreboard
+        .as_ref()
+        .unwrap();
+    assert_eq!(board.revision(), 2);
+}
+
+#[test]
 fn take_refuses_an_on_air_title_and_stale_fields_atomically() {
     let mut engine = engine();
     // A stale take neither changes fields nor puts the title on air.
