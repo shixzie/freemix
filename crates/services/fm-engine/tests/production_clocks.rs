@@ -5,7 +5,10 @@ use core::num::NonZeroU128;
 
 use fm_clock::ClockDomainId;
 use fm_clock::production::{ClockCommand, ClockName, ReadingState, TimeReading, UtcInstant};
-use fm_engine::{Engine, EngineMediaSource, ShowState};
+use fm_command::{CommandEnvelope, IdempotencyKey};
+use fm_engine::{
+    Engine, EngineCommand, EngineMediaCommand, EngineMediaOperation, EngineMediaSource, ShowState,
+};
 use fm_model::MediaPlaybackSettings;
 use fm_switcher::RecorderSlot;
 use fm_types::{
@@ -158,6 +161,41 @@ fn a_media_clock_follows_its_input() {
     assert_eq!(after.state, ReadingState::Live, "{after:?}");
     assert!(after.value.is_some(), "{after:?}");
     assert_ne!(before.state, ReadingState::Live);
+}
+
+#[test]
+fn media_clock_remaining_scales_with_playback_speed() {
+    let mut engine = engine();
+    let _ = engine.tick().unwrap();
+    let normal = reading_at(&engine, "Media");
+    assert_eq!(normal.state, ReadingState::Live);
+    let normal_nanos = normal.value.unwrap().as_nanos();
+    assert!(normal_nanos > 0, "{normal:?}");
+
+    let outcome = engine
+        .execute(
+            CommandEnvelope::new(
+                "rate".to_owned(),
+                IdempotencyKey::new("rate"),
+                EngineCommand::Media(EngineMediaCommand {
+                    input: input(3),
+                    operation: EngineMediaOperation::Rate {
+                        speed_basis_points: 20_000,
+                    },
+                }),
+            ),
+            0,
+        )
+        .unwrap();
+    assert!(
+        outcome.receipt.accepted().is_some(),
+        "{:?}",
+        outcome.receipt
+    );
+    let _ = engine.tick().unwrap();
+    let fast = reading_at(&engine, "Media");
+    assert_eq!(fast.state, ReadingState::Live);
+    assert_eq!(fast.value.unwrap().as_nanos(), (normal_nanos + 1) / 2);
 }
 
 #[test]

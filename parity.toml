@@ -202,8 +202,8 @@ commands = ["cargo test -p fm-switcher --test logical_outputs"]
 [[tests]]
 id = "accept-sw-013"
 state = "present"
-paths = ["crates/media/fm-clock/tests/production_clocks.rs", "crates/features/fm-titles/tests/production_clock_titles.rs", "crates/services/fm-persistence/tests/title_templates.rs"]
-commands = ["cargo test -p fm-clock --test production_clocks", "cargo test -p fm-titles --test production_clock_titles", "cargo test -p fm-persistence --test title_templates"]
+paths = ["crates/media/fm-clock/src/production/media.rs", "crates/media/fm-clock/tests/production_clocks.rs", "crates/services/fm-engine/tests/production_clocks.rs", "crates/features/fm-titles/tests/production_clock_titles.rs", "crates/services/fm-persistence/tests/title_templates.rs"]
+commands = ["cargo test -p fm-clock --test production_clocks", "cargo test -p fm-engine --test production_clocks", "cargo test -p fm-titles --test production_clock_titles", "cargo test -p fm-persistence --test title_templates"]
 [[tests]]
 id = "accept-sw-014"
 state = "present"
@@ -393,7 +393,7 @@ commands = ["cargo test -p fm-io-api --test display_outputs", "cargo test -p fm-
 [[tests]]
 id = "accept-or-012"
 state = "present"
-paths = ["crates/media/fm-replay/tests/event_capture.rs", "crates/services/fm-engine/tests/replay.rs", "crates/services/fm-persistence/tests/replay.rs", "crates/foundation/fm-protocol/tests/replay.rs", "apps/freemixd/src/native_replay.rs", "apps/freemixd/src/native_daemon.rs", "apps/freemixd/tests/native_replay.rs", "apps/freemix-cli/tests/e2e.rs", "crates/ui/fm-ui-egui/tests/hover_audit.rs"]
+paths = ["crates/media/fm-replay/tests/event_capture.rs", "crates/services/fm-engine/tests/replay.rs", "crates/services/fm-persistence/tests/replay.rs", "crates/foundation/fm-protocol/tests/replay.rs", "apps/freemixd/tests/native_replay.rs", "apps/freemix-cli/tests/e2e.rs", "crates/ui/fm-ui-egui/tests/hover_audit.rs"]
 commands = ["cargo test -p fm-replay --test event_capture", "cargo test -p fm-engine --test replay", "cargo test -p fm-persistence --test replay", "cargo test -p fm-protocol --test replay", "cargo test -p freemixd --test native_replay", "cargo test -p freemix-cli --test e2e", "cargo test -p fm-ui-egui --test hover_audit"]
 [[tests]]
 id = "accept-or-013"

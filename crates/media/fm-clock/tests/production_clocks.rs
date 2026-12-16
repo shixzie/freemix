@@ -1124,6 +1124,35 @@ fn media_remaining_clamps_into_the_play_range() {
 }
 
 #[test]
+fn media_remaining_accounts_for_playback_speed() {
+    let progress = MediaProgress::new(2_000_000_000, 10_000_000_000).unwrap();
+    assert_eq!(progress.remaining(), secs(8));
+    assert_eq!(progress.speed_basis_points(), 10_000);
+    let fast = progress.with_speed(20_000).unwrap();
+    assert_eq!(fast.remaining(), secs(4));
+    assert_eq!(fast.elapsed(), secs(2));
+    assert_eq!(fast.length(), secs(10));
+    assert_eq!(progress.with_speed(5_000).unwrap().remaining(), secs(16));
+    assert_eq!(progress.with_speed(40_000).unwrap().remaining(), secs(2));
+    assert_eq!(progress.with_speed(2_500).unwrap().remaining(), secs(32));
+    // Fractional nanoseconds round up so a running item never reads zero early.
+    let tiny = MediaProgress::new(0, 1).unwrap();
+    assert_eq!(
+        tiny.with_speed(20_000).unwrap().remaining(),
+        ns(1),
+        "one nanosecond at 2x rounds up to one"
+    );
+    assert_eq!(tiny.with_speed(5_000).unwrap().remaining(), ns(2));
+    for invalid in [0, 2_499, 40_001, u32::MAX] {
+        assert_eq!(
+            progress.with_speed(invalid),
+            Err(MediaProgressError::InvalidSpeed),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
 fn media_from_frames_uses_exact_frame_start_times() {
     let progress = MediaProgress::from_frames(25, 250, rate(25, 1)).unwrap();
     assert_eq!(progress.remaining(), secs(9));

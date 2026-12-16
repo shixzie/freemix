@@ -5933,8 +5933,9 @@ crawls take no clock source; an IANA `TZif` parser exists
 drop-frame timecode is available at 29.97 and 59.94 fps (project clocks and
 title templates encode the `hours_minutes_seconds_drop_frame` preset, and
 `clock-add --format hours_minutes_seconds_drop_frame:<num>/<den>` accepts it);
-there are no leap seconds, playback-speed-aware media remaining,
-or locale formats. `SW-013` remains planned.
+there are no leap seconds or locale formats, while a
+media-remaining clock now scales its wall-clock remaining time by the
+followed input's playback speed (0.25x to 4x). `SW-013` remains planned.
 
 
 Current implementation boundary for item 8: `fm-automation` provides a
@@ -6634,8 +6635,8 @@ repeated jog keys accelerate from one frame to thirty, and console actions
 now play at 25, 50, 75, or 100 percent, select any of the eight recorded
 angles on either player, and toggle live/recorded; a Replay input shows its
 angle's live picture from the native daemon's latest source frame while live,
-plays that angle's live audio through its own strip too, and any recorded
-transport returns it to the cued event (Protocol 2.156). The typed surface's
+and any recorded transport returns it to the cued event (Protocol 2.156);
+live audio is not yet routed through the Replay input. The typed surface's
 explicit channel-selection profile remains; the native daemon samples
 its replay root's free space and reports the predicted recording time at the
 observed write rate (Protocol 2.125, shown in Studio and the CLI), and a

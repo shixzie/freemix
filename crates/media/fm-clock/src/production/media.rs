@@ -6,12 +6,21 @@ use super::ClockValue;
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
 
+/// Normal real-time playback speed in basis points.
+pub const NORMAL_PLAYBACK_BASIS_POINTS: u32 = 10_000;
+/// Slowest supported playback speed: 0.25x.
+pub const MIN_PLAYBACK_BASIS_POINTS: u32 = 2_500;
+/// Fastest supported playback speed: 4x.
+pub const MAX_PLAYBACK_BASIS_POINTS: u32 = 40_000;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MediaProgressError {
     /// A value exceeds [`ClockValue::MAX`].
     OutOfRange,
     /// The play range is empty or reversed, or ends after the duration.
     InvalidRange,
+    /// The playback speed is outside 0.25x to 4x.
+    InvalidSpeed,
 }
 
 impl fmt::Display for MediaProgressError {
@@ -19,6 +28,7 @@ impl fmt::Display for MediaProgressError {
         formatter.write_str(match self {
             Self::OutOfRange => "media time exceeds the supported clock range",
             Self::InvalidRange => "media play range must be non-empty and within the duration",
+            Self::InvalidSpeed => "media playback speed must be 2500 to 40000 basis points",
         })
     }
 }
@@ -36,6 +46,7 @@ pub struct MediaProgress {
     position: u64,
     range_start: u64,
     range_end: u64,
+    speed_basis_points: u32,
 }
 
 impl MediaProgress {
@@ -77,7 +88,29 @@ impl MediaProgress {
             position: position_nanos,
             range_start: mark_in_nanos,
             range_end: mark_out_nanos,
+            speed_basis_points: NORMAL_PLAYBACK_BASIS_POINTS,
         })
+    }
+
+    /// This progress read at `speed_basis_points` (2500 through 40000, where
+    /// 10000 is real time). [`Self::remaining`] then reports the wall-clock
+    /// time left at that speed, rounded up to the next nanosecond.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MediaProgressError::InvalidSpeed`] outside 2500..=40000.
+    pub fn with_speed(mut self, speed_basis_points: u32) -> Result<Self, MediaProgressError> {
+        if !(MIN_PLAYBACK_BASIS_POINTS..=MAX_PLAYBACK_BASIS_POINTS).contains(&speed_basis_points) {
+            return Err(MediaProgressError::InvalidSpeed);
+        }
+        self.speed_basis_points = speed_basis_points;
+        Ok(self)
+    }
+
+    /// The playback speed in basis points.
+    #[must_use]
+    pub const fn speed_basis_points(self) -> u32 {
+        self.speed_basis_points
     }
 
     /// Converts frame indexes at `rate` to exact nanosecond positions, using
@@ -101,10 +134,17 @@ impl MediaProgress {
         self.position.clamp(self.range_start, self.range_end)
     }
 
-    /// Time left until mark-out (or the end).
+    /// Wall-clock time left until mark-out (or the end) at the current
+    /// playback speed, rounded up to the next nanosecond.
     #[must_use]
     pub fn remaining(self) -> ClockValue {
-        to_value(self.range_end - self.clamped_position())
+        let content = u128::from(self.range_end - self.clamped_position());
+        let numerator = content * u128::from(NORMAL_PLAYBACK_BASIS_POINTS);
+        let denominator = u128::from(self.speed_basis_points);
+        let scaled = numerator / denominator + u128::from(numerator % denominator != 0);
+        let maximum = ClockValue::MAX.as_nanos().unsigned_abs();
+        let nanos = u64::try_from(scaled.min(u128::from(maximum))).unwrap_or(u64::MAX);
+        to_value(nanos)
     }
 
     /// Time played since mark-in (or the start).

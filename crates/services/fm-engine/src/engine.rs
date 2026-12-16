@@ -1920,6 +1920,8 @@ impl Engine {
                     u128::from(rate.numerator()),
                 )?;
                 MediaProgress::new(u64::try_from(position).ok()?, u64::try_from(duration).ok()?)
+                    .ok()?
+                    .with_speed(status.settings.speed_basis_points)
                     .ok()
             });
             let _ = self.production_clocks.apply(
