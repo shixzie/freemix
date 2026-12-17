@@ -12,6 +12,7 @@ use fm_sim::{
     SimulatedTone,
 };
 use fm_switcher::ProgramFrame;
+use fm_types::audio_bus::{AUX_BUS_COUNT, AudioSends, AuxBusNumber, BusSendState};
 use fm_types::strip_dsp::{StripDsp, StripDspTarget};
 use fm_types::{AudioFormat, ChannelLayout, FrameRate, InputId, SampleFormat, SampleRate};
 
@@ -237,6 +238,83 @@ fn frozen_inputs_are_silent_until_unfrozen() {
         resumed.iter().flatten().any(|sample| *sample != 0.0),
         "unfreezing restores the input's tone"
     );
+}
+
+#[test]
+fn aux_buses_render_sends_bus_faders_mutes_and_meters() {
+    let id = input(1);
+    let bus_a = AuxBusNumber::new(1).unwrap();
+    let bus_b = AuxBusNumber::new(2).unwrap();
+    let bus_c = AuxBusNumber::new(3).unwrap();
+    let mut config = config(id, StripDsp::DEFAULT, Some(SimulatedTone::new(997.0)));
+    config.strips[0].sends = AudioSends::MASTER
+        .with_master(false)
+        .with_aux_send(bus_a, BusSendState::UNITY)
+        .with_aux_send(
+            bus_b,
+            BusSendState {
+                enabled: true,
+                level_millidb: -12_000,
+                tap: fm_types::audio_bus::SendTap::PostFader,
+            },
+        )
+        .with_aux_send(bus_c, BusSendState::UNITY);
+    config.aux_buses[bus_a.index()].gain_millidb = -6_000;
+    config.aux_buses[bus_c.index()].muted = true;
+    let mut plane = plane(config);
+    plane.render(program(id), 0, &[]).unwrap();
+    assert!(
+        plane
+            .program_planes()
+            .iter()
+            .all(|channel| channel[..plane.program_samples()]
+                .iter()
+                .all(|sample| *sample == 0.0)),
+        "Master send off leaves Program silent"
+    );
+
+    let channels = plane.program_planes().len();
+    let samples = plane.program_samples();
+    let bus_planes = |bus: AuxBusNumber| {
+        let start = bus.index() * channels;
+        &plane.aux_planes()[start..start + channels]
+    };
+    let a = bus_planes(bus_a);
+    let b = bus_planes(bus_b);
+    let c = bus_planes(bus_c);
+    assert!(
+        a.iter()
+            .all(|channel| channel[..samples].iter().any(|s| s.abs() > 0.01))
+    );
+    assert!(
+        c.iter()
+            .all(|channel| channel[..samples].iter().all(|s| *s == 0.0))
+    );
+    let post = 10.0_f32.powf(-12.0 / 20.0);
+    let a_gain = 10.0_f32.powf(-6.0 / 20.0);
+    for ((a, b), c) in a.iter().zip(b).zip(c) {
+        for sample in 0..samples {
+            // A is the pre-fader send with its -6 dB bus fader; B is the
+            // post-fader -12 dB send on a unity bus; C is muted.
+            assert!((b[sample] - a[sample] * post / a_gain).abs() < 1.0e-5);
+            assert_eq!(c[sample], 0.0);
+        }
+    }
+
+    let meters = plane.take_meters();
+    assert_eq!(meters.aux.len(), AUX_BUS_COUNT * channels);
+    let peak = |bus: AuxBusNumber| {
+        meters.aux[bus.index() * channels..(bus.index() + 1) * channels]
+            .iter()
+            .map(|meter| meter.peak)
+            .fold(0.0_f32, f32::max)
+    };
+    assert!(peak(bus_a) > 0.05);
+    assert!((peak(bus_b) - peak(bus_a) * post / a_gain).abs() < 1.0e-5);
+    assert_eq!(peak(bus_c), 0.0);
+    for bus in AuxBusNumber::ALL.into_iter().skip(3) {
+        assert_eq!(peak(bus), 0.0);
+    }
 }
 
 /// IN-023/SW-012: the simulated plane renders logical-output audio maps,

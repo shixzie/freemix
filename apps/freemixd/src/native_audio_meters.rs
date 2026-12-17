@@ -78,7 +78,7 @@ impl<'a, 'b: 'a> From<&'a fm_sim::SimulatedAudioMeters<'b>> for AudioMeterView<'
             monitor_solo: meters.monitor_solo,
             dynamics: meters.dynamics,
             loudness: meters.loudness,
-            aux: &[],
+            aux: meters.aux,
         }
     }
 }

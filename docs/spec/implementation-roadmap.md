@@ -2754,11 +2754,16 @@ MultiView composes up to 16 cells on source-agnostic exact integer grid
 geometry (Program/Preview/settled inputs, and other logical outputs rendered
 first in `render_order`) with the output's chosen, clean, or routed overlay
 layers and its own Fade-to-Black trajectory. Display and stream targets select
-the realized texture for their bound project output. Remaining gaps: logical
-output audio maps do not reach the audio renderer (the flexible project buses
-they name are `AU-011` and not realized, and follow-video audio still switches
-only at take completion), the Main mix is not driven from a `MixBank`, and
-hardware acceptance is absent. `SW-012` remains planned.
+the realized texture for their bound project output. Logical output audio maps
+reach both renderers: Master uses the Program block, Input an input's program
+samples, Mix a secondary-mix route with its exact crossfade and one-frame
+nested delay, and Silent silence, with the output's own Fade-to-Black
+trajectory; the native capture path prefers that block for its output, and
+the simulated plane renders the same maps from its tones. Remaining gaps:
+`AudioMap::Bus` names the legacy project audio bus graph (the live aux buses
+of `AU-002` are separate), so it keeps the output's AU-002 aux-bus path
+instead of resolving that named bus; the Main mix is not driven from a
+`MixBank`, and hardware acceptance is absent. `SW-012` remains planned.
 
 
 Current implementation boundary for layer flattening (`SW-018`):
@@ -2860,8 +2865,9 @@ Studio's BUSES window edits every bus's name, fader, and mute,
 shows its level meter, and chooses which bus each project output hears,
 with English and Spanish help; the CLI does the same from the shell. The
 native daemon meters all seven buses on the wire (Protocol 2.120): each
-lossy `audio_meters` record carries every bus's channels, and the
-simulated daemon reports none. The live `MasterMixer` now gives each aux bus an optional DSP chain,
+lossy `audio_meters` record carries every bus's channels; the simulated audio
+plane renders the same sends, per-bus faders, mutes, and DSP chains from its
+deterministic tones and reports all seven buses too. The live `MasterMixer` now gives each aux bus an optional DSP chain,
 processed after its fader and mute and before its meters, and the chain
 reaches clients in the snapshot's `audio_aux_buses` (Protocol 2.133):
 Studio's BUSES window opens the FX editor on a bus (`audio_strip_dsp`
@@ -3256,9 +3262,9 @@ with the same crossfade and nested one-frame delay, and exposes each output's
 planes. The simulated session passes the realized routing and mix frame from
 the control service on every demanded meter poll. Remaining gaps: the
 simulated daemon publishes only meters and has no recorder or stream consumer
-for those output planes, its aux buses are not rendered, and `AudioMap::Bus`
-logical outputs keep the AU-002 output-aux-bus path instead of resolving the
-bus named in the plan. `IN-023` remains planned.
+for those output planes, and `AudioMap::Bus` logical outputs remain on the
+AU-002 output-aux-bus fallback instead of resolving the bus named in the plan.
+`IN-023` remains planned.
 
 Current implementation boundary for keying (`SW-008`): beyond the existing
 chroma and luma keys, rectangular masks, and straight or premultiplied alpha,

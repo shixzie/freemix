@@ -21,8 +21,8 @@ use fm_frame::ClockDomainId;
 use fm_model::{AudioGroupNumber, InputKind, Project, SimulatedAudio};
 use fm_sim::{
     SimulatedAudioConfig, SimulatedAudioError, SimulatedAudioMeters, SimulatedAudioPlane,
-    SimulatedAudioStrip, SimulatedGroupState, SimulatedOutputAudioPlan, SimulatedStripState,
-    SimulatedTone,
+    SimulatedAudioStrip, SimulatedAuxBus, SimulatedGroupState, SimulatedOutputAudioPlan,
+    SimulatedStripState, SimulatedTone,
 };
 use fm_switcher::ProgramFrame;
 use fm_types::strip_dsp::StripDspTarget;
@@ -221,8 +221,17 @@ fn config_from_project(project: &Project) -> SimulatedAudioConfig {
             dsp: strip.dsp,
             tone: tone(project, strip.input),
             group: strip.group.map(AudioGroupNumber::get),
+            sends: strip.state.sends,
         })
         .collect();
+    config.aux_buses = fm_model::AuxBusNumber::ALL.map(|number| {
+        let bus = project.aux_buses().get(number);
+        SimulatedAuxBus {
+            gain_millidb: bus.gain.get(),
+            muted: bus.muted,
+            dsp: bus.dsp,
+        }
+    });
     config
 }
 

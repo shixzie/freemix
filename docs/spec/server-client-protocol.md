@@ -4522,8 +4522,8 @@ unchanged.
   render the aux buses, else `<bus>~<channels>` entries in ascending bus
   order joined by `;` (`A` through `G`), each with Master's channel count
   and the same `<peak>:<rms>` channel form as `master`. Native `freemixd`
-  sends all seven buses; the simulated daemon renders no aux buses and
-  sends an empty field. Web peers receive the same field.
+  and the simulated daemon both send all seven buses; Web peers receive the
+  same field.
 - Studio's BUSES window shows each bus's two-bar level meter (a -60 to
   0 dBFS scale, the peaks in dBFS on hover) beside its fader.
 - 2.119 is refused.

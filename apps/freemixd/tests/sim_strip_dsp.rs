@@ -491,6 +491,98 @@ fn simulated_daemon_applies_a_strip_eq_and_reports_it_in_audio_meters() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one simulated aux-bus routing scenario
+fn simulated_daemon_renders_aux_buses_and_reports_their_meters() {
+    use fm_model::{AudioSends, AuxBus, AuxBusNumber, BusSendState, SendTap};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sim-aux-buses.freemix");
+    save_project(&path);
+    let store = ProjectStore::new(&path).unwrap();
+    let stored = store.load().unwrap();
+    let mut project = stored.project().clone();
+    let bus_a = AuxBusNumber::new(1).unwrap();
+    let bus_b = AuxBusNumber::new(2).unwrap();
+    let bus_c = AuxBusNumber::new(3).unwrap();
+    let mut strip = project.input_audio_strip(input(1)).unwrap();
+    strip.sends = AudioSends::MASTER
+        .with_master(false)
+        .with_aux_send(bus_a, BusSendState::UNITY)
+        .with_aux_send(
+            bus_b,
+            BusSendState {
+                enabled: true,
+                level_millidb: -12_000,
+                tap: SendTap::PostFader,
+            },
+        )
+        .with_aux_send(bus_c, BusSendState::UNITY);
+    assert!(project.set_input_audio_strip(input(1), strip));
+    let mut muted = project.aux_buses().get(bus_c).clone();
+    muted.muted = true;
+    project.set_aux_bus(bus_c, muted).unwrap();
+    assert_eq!(project.aux_buses().get(bus_a), &AuxBus::default_for(bus_a));
+    store
+        .save(
+            &StoredProject::from_project(
+                project,
+                stored.runtime_routing(),
+                stored.position(),
+                Vec::new(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let daemon = Daemon::start(&path);
+    let (mut client, _, _) = Client::connect(&daemon, ClientType::Studio, Role::Admin);
+    let bus_peak = |meters: &AudioMetersMessage, bus: AuxBusNumber| {
+        meters
+            .aux
+            .iter()
+            .find(|entry| entry.bus == bus)
+            .map(|entry| {
+                entry
+                    .channels
+                    .iter()
+                    .map(|channel| channel.peak_millionths)
+                    .max()
+                    .unwrap_or(0)
+            })
+            .unwrap_or_default()
+    };
+    let meters = client.wait_for("the simulated aux bus meters", |message| {
+        let WireMessage::AudioMeters(meters) = message else {
+            return None;
+        };
+        (meters.aux.len() == 7
+            && meters
+                .master
+                .iter()
+                .all(|channel| channel.peak_millionths == 0)
+            && bus_peak(&meters, bus_a) >= TONE_PEAK
+            && bus_peak(&meters, bus_b) > 0
+            && AuxBusNumber::ALL
+                .into_iter()
+                .filter(|bus| *bus != bus_a && *bus != bus_b)
+                .all(|bus| bus_peak(&meters, bus) == 0))
+        .then_some(meters)
+    });
+    assert_eq!(
+        meters.aux.iter().map(|entry| entry.bus).collect::<Vec<_>>(),
+        AuxBusNumber::ALL
+    );
+    let a = bus_peak(&meters, bus_a);
+    let b = bus_peak(&meters, bus_b);
+    // -12 dB linear is 0.251189.
+    let expected = u64::from(a) * 251_189 / 1_000_000;
+    assert!(
+        u64::from(b).abs_diff(expected) <= 1_000,
+        "bus B peak {b} should be about -12 dB from bus A peak {a}"
+    );
+}
+
+#[test]
 fn simulated_daemon_sends_meters_only_to_studio_peers() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sim-meter-demand.freemix");

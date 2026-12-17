@@ -22,16 +22,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use fm_audio::{
-    AudioError, AudioGenerator, Balance, ChannelMeter, DspDynamicsReading, Gain, GroupState,
-    InputState, LoudnessMeter, LoudnessReading, MAX_SAMPLES_PER_BLOCK, MIXER_GROUP_COUNT,
-    MasterMixer, MasterMixerDelayError, MixerGroup, MixerMeterSlices, Pan, PlanarAudioSource,
-    SilenceGenerator, SineGenerator, SoloMode,
+    AudioError, AudioGenerator, AuxBusOutput, Balance, BusSend, ChannelMeter, DspDynamicsReading,
+    Gain, GroupState, InputState, LoudnessMeter, LoudnessReading, MAX_SAMPLES_PER_BLOCK,
+    MIXER_GROUP_COUNT, MasterMixer, MasterMixerDelayError, MixBus, MixerGroup, MixerMeterSlices,
+    Pan, PlanarAudioSource, SilenceGenerator, SineGenerator, SoloMode,
 };
 use fm_frame::{
     ClockDomainId, MediaTimestamp, MediaTiming, NormalizedDuration, NormalizedTimestamp,
     OriginalTimestamp, SequenceNumber, TimeBase, TimingError,
 };
 use fm_switcher::{MixAudio, MixAudioSource, MixBankFrame, MixId, ProgramFrame, TransitionKind};
+use fm_types::audio_bus::{AUX_BUS_COUNT, AudioSends, AuxBusNumber};
 use fm_types::strip_dsp::{StripDsp, StripDspTarget};
 use fm_types::{AudioFormat, FrameRate, InputId, OutputId};
 
@@ -132,6 +133,29 @@ impl SimulatedGroupState {
     }
 }
 
+/// One aux bus's fader, mute, and processing chain (AU-002).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SimulatedAuxBus {
+    pub gain_millidb: i32,
+    pub muted: bool,
+    pub dsp: StripDsp,
+}
+
+impl SimulatedAuxBus {
+    /// Unity gain, unmuted, unprocessed.
+    pub const DEFAULT: Self = Self {
+        gain_millidb: 0,
+        muted: false,
+        dsp: StripDsp::DEFAULT,
+    };
+}
+
+impl Default for SimulatedAuxBus {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// One simulated input strip.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SimulatedAudioStrip {
@@ -143,10 +167,12 @@ pub struct SimulatedAudioStrip {
     pub tone: Option<SimulatedTone>,
     /// The strip's VCA-style group, numbered `1..=`[`MIXER_GROUP_COUNT`].
     pub group: Option<u8>,
+    /// Master and aux bus sends with their levels and pre/post taps (AU-002).
+    pub sends: AudioSends,
 }
 
 impl SimulatedAudioStrip {
-    /// A strip in `group`-less state.
+    /// A strip in `group`-less, Master-only state.
     #[must_use]
     pub const fn new(
         input: InputId,
@@ -160,6 +186,7 @@ impl SimulatedAudioStrip {
             dsp,
             tone,
             group: None,
+            sends: AudioSends::MASTER,
         }
     }
 
@@ -190,10 +217,13 @@ pub struct SimulatedAudioConfig {
     pub groups: [SimulatedGroupState; MIXER_GROUP_COUNT],
     /// How a soloed strip is heard.
     pub solo_mode: SoloMode,
+    /// Aux buses A–G's faders, mutes, and processing chains.
+    pub aux_buses: [SimulatedAuxBus; AUX_BUS_COUNT],
 }
 
 impl SimulatedAudioConfig {
-    /// An empty configuration: no strips, every group at unity, no solo.
+    /// An empty configuration: no strips, every group and aux bus at unity,
+    /// no solo.
     #[must_use]
     pub const fn new(format: AudioFormat, frame_rate: FrameRate) -> Self {
         Self {
@@ -203,6 +233,7 @@ impl SimulatedAudioConfig {
             master_dsp: StripDsp::DEFAULT,
             groups: [SimulatedGroupState::DEFAULT; MIXER_GROUP_COUNT],
             solo_mode: SoloMode::InPlace,
+            aux_buses: [SimulatedAuxBus::DEFAULT; AUX_BUS_COUNT],
         }
     }
 }
@@ -338,6 +369,9 @@ pub struct SimulatedAudioMeters<'a> {
     /// BS.1770 loudness and true peak: the Master (`None`) first, then every
     /// strip, in ascending input order.
     pub loudness: &'a [(Option<InputId>, LoudnessReading)],
+    /// Every aux bus's channel meters, bus A first, laid out like
+    /// [`Self::input_meters`] (AU-002).
+    pub aux: &'a [ChannelMeter],
 }
 
 /// One deterministic source per input: a fixed-level tone or silence.
@@ -430,12 +464,15 @@ pub struct SimulatedAudioPlane {
     master_meters: Vec<ChannelMeter>,
     input_meters: Vec<ChannelMeter>,
     monitor_meters: Vec<ChannelMeter>,
+    aux_meters: Vec<ChannelMeter>,
     input_loudness: Vec<LoudnessMeter>,
     loudness_inputs: Vec<InputId>,
     master_loudness: LoudnessMeter,
     dynamics: Vec<(Option<InputId>, DspDynamicsReading)>,
     loudness: Vec<(Option<InputId>, LoudnessReading)>,
     monitor_solo: bool,
+    /// Every aux bus's planar PCM for the last rendered frame, bus-major.
+    aux_planes: Vec<Vec<f32>>,
     /// Inputs whose audio is silenced while their picture is frozen
     /// (SW-016), restored from the strip state on unfreeze.
     frozen_inputs: BTreeSet<InputId>,
@@ -499,12 +536,14 @@ impl SimulatedAudioPlane {
             master_meters: vec![ChannelMeter::default(); channels],
             input_meters: vec![ChannelMeter::default(); loudness_inputs.len() * channels],
             monitor_meters: vec![ChannelMeter::default(); channels],
+            aux_meters: vec![ChannelMeter::default(); AUX_BUS_COUNT * channels],
             input_loudness,
             loudness_inputs,
             master_loudness,
             dynamics: Vec::new(),
             loudness: Vec::new(),
             monitor_solo: false,
+            aux_planes: vec![vec![0.0; max_samples]; AUX_BUS_COUNT * channels],
             frozen_inputs: BTreeSet::new(),
             output_planes: BTreeMap::new(),
             mix_audio_history: VecDeque::new(),
@@ -540,6 +579,14 @@ impl SimulatedAudioPlane {
     #[must_use]
     pub fn monitor_planes(&self) -> &[Vec<f32>] {
         &self.monitor
+    }
+
+    /// Every aux bus's rendered PCM of the last frame, bus A first and
+    /// channel-major within each bus (AU-002); the first
+    /// [`Self::program_samples`] samples of each plane are valid.
+    #[must_use]
+    pub fn aux_planes(&self) -> &[Vec<f32>] {
+        &self.aux_planes
     }
 
     /// Samples rendered in the last frame.
@@ -625,6 +672,7 @@ impl SimulatedAudioPlane {
         self.input_meters = vec![ChannelMeter::default(); self.loudness_inputs.len() * channels];
         self.master_meters = vec![ChannelMeter::default(); channels];
         self.monitor_meters = vec![ChannelMeter::default(); channels];
+        self.aux_meters = vec![ChannelMeter::default(); AUX_BUS_COUNT * channels];
         self.monitor_solo = false;
         self.dynamics.clear();
         self.loudness.clear();
@@ -739,13 +787,12 @@ impl SimulatedAudioPlane {
                 })
             })
             .collect::<Result<_, SimulatedAudioError>>()?;
-        self.monitor_solo = self.mixer.mix_planar_timed_into_with_monitor(
+        self.monitor_solo = self.mixer.mix_planar_timed_into_with_aux(
             timing,
             samples,
             &sources,
             &active_video_inputs[..active_video_input_count],
-            &mut self.program,
-            &mut self.monitor,
+            (&mut self.program, &mut self.monitor),
             MixerMeterSlices {
                 master: &mut self.master_meters,
                 inputs: &mut self.input_meters,
@@ -753,6 +800,11 @@ impl SimulatedAudioPlane {
                 loudness: Some(&mut self.input_loudness),
             },
             None,
+            Some(AuxBusOutput {
+                planes: &mut self.aux_planes,
+                meters: &mut self.aux_meters,
+                mix_minus: None,
+            }),
         )?;
         self.master_loudness.process_planes(&self.program, samples);
         self.render_output_audio(outputs, mixes, samples);
@@ -785,7 +837,8 @@ impl SimulatedAudioPlane {
                 fm_switcher::AudioSource::Master => {
                     add_planes(&mut planes, &self.program, samples, 1.0);
                 }
-                // The simulated plane renders no aux buses.
+                // Master and Bus logical-output maps keep the Program/aux
+                // capture path outside this plane.
                 fm_switcher::AudioSource::Bus(_) | fm_switcher::AudioSource::Silent => {}
                 fm_switcher::AudioSource::Input(input) => {
                     if let Some(source) = self.source_planes.get(&input) {
@@ -898,6 +951,7 @@ impl SimulatedAudioPlane {
             monitor_planes: &self.monitor,
             dynamics: &self.dynamics,
             loudness: &self.loudness,
+            aux: &self.aux_meters,
         }
     }
 
@@ -999,7 +1053,7 @@ fn validate_config(config: &SimulatedAudioConfig) -> Result<(), SimulatedAudioEr
         {
             return Err(SimulatedAudioError::InvalidGroup { number });
         }
-        if strip.state.delay_samples > max_delay {
+        if strip.state.delay_samples > max_delay || strip.sends.validate().is_err() {
             return Err(SimulatedAudioError::InvalidStripState { input: strip.input });
         }
     }
@@ -1038,6 +1092,33 @@ fn apply_config(
             .map_err(SimulatedAudioError::Delay)?;
         mixer.set_input_state(strip.input, state, 0)?;
         mixer.set_input_dsp(strip.input, &strip.dsp)?;
+        mixer.set_master_send(strip.input, strip.sends.master())?;
+        for bus in AuxBusNumber::ALL {
+            let send = strip.sends.aux(bus);
+            mixer.set_aux_send(
+                strip.input,
+                aux_mix_bus(bus),
+                BusSend {
+                    enabled: send.enabled,
+                    level: gain_from_millidb(send.level_millidb)?,
+                    tap: send.tap,
+                },
+            )?;
+        }
+    }
+    for (index, bus) in config.aux_buses.iter().enumerate() {
+        let Some(mixer_bus) = MixBus::from_index(index + 1) else {
+            return Err(SimulatedAudioError::FormatMismatch);
+        };
+        mixer.set_aux_bus_state(
+            mixer_bus,
+            GroupState {
+                gain: gain_from_millidb(bus.gain_millidb)?,
+                muted: bus.muted,
+            },
+            0,
+        )?;
+        mixer.set_aux_dsp(mixer_bus, &bus.dsp)?;
     }
     for (index, group) in config.groups.iter().enumerate() {
         let number = u8::try_from(index + 1).expect("a mixer group index fits u8");
@@ -1162,6 +1243,10 @@ fn normalized_sample_endpoint(
         .and_then(|nanos| nanos.checked_div(i128::from(sample_rate_hz)))
         .and_then(|nanos| i64::try_from(nanos).ok())
         .ok_or(SimulatedAudioError::TimelineOverflow)
+}
+
+fn aux_mix_bus(bus: AuxBusNumber) -> MixBus {
+    MixBus::from_index(usize::from(bus.get())).unwrap_or(MixBus::Master)
 }
 
 /// A millidecibel fader as a mixer gain, exactly as the native daemon maps it.
