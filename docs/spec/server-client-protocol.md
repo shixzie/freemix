@@ -4963,6 +4963,10 @@ labels, tally, clocks, and meters). `multiview_response` carries the configured
 or an `error` while leaving the stored slots unchanged. The daemon persists
 the definitions in the bundle's `multiviews.v1` file and Studio's Outputs
 panel plus `freemix-cli remote-multiview` read and edit them.
+`freemix-cli multiview-render` rasterizes the enabled overlay flags on its
+offline preview with a built-in 5x7 bitmap font: source/input labels, red
+Program and green Preview tally borders, a top-right clock, and stereo audio
+meter bars.
 
 Protocol 2.183 adds per-title row-cursor binding (GX-005):
 `title_row_cursor_request` carries `protocol`, `request_id`, `input`, and

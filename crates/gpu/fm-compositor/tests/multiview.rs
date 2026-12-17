@@ -2,11 +2,12 @@ use core::num::NonZeroU128;
 
 use fm_compositor::{
     ConfidenceMode, CpuSourceFrame, FitPolicy, GridLayout, MAX_MULTIVIEW_CELLS,
-    MAX_MULTIVIEW_COLUMNS, MAX_MULTIVIEW_NAME_BYTES, MAX_MULTIVIEW_ROWS, MultiviewCell,
-    MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan, MultiviewRenderError,
-    MultiviewSource, MultiviewSourceFrame, OutputTarget, Rgba8, Scene, SceneError, SourceId,
-    SourceLayer, compile_grid_scene_fitted, compile_multiview_scene, compile_scene, execute_cpu,
-    plan_grid, plan_multiview, render_multiview_frame,
+    MAX_MULTIVIEW_COLUMNS, MAX_MULTIVIEW_NAME_BYTES, MAX_MULTIVIEW_ROWS, MultiviewAudioMeter,
+    MultiviewCell, MultiviewDefinition, MultiviewError, MultiviewOverlayState, MultiviewOverlays,
+    MultiviewPlan, MultiviewRenderError, MultiviewSource, MultiviewSourceFrame, MultiviewTally,
+    OutputTarget, Rgba8, Scene, SceneError, SourceId, SourceLayer, compile_grid_scene_fitted,
+    compile_multiview_scene, compile_scene, execute_cpu, plan_grid, plan_multiview,
+    render_multiview_frame, render_multiview_frame_with_overlays,
 };
 use fm_types::InputId;
 use fm_video::ImageFrame;
@@ -1050,6 +1051,211 @@ fn solid_image(width: u32, height: u32, color: Rgba8) -> ImageFrame {
         height,
         &vec![color; usize::try_from(width * height).unwrap()],
     )
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // independent overlay flags and cell geometry in one contract
+fn multiview_overlays_rasterize_labels_tally_clock_and_meters() {
+    let program = solid_image(64, 72, Rgba8::new(20, 30, 40, 255));
+    let input7 = solid_image(64, 72, Rgba8::new(50, 60, 70, 255));
+    let background = Rgba8::new(0, 0, 0, 255);
+    let resolve = |source: MultiviewSource| match source {
+        MultiviewSource::Program => Some(&program),
+        MultiviewSource::Input(id) if id == input(7) => Some(&input7),
+        _ => None,
+    };
+    let definition = |overlays| {
+        MultiviewDefinition::new(
+            "overlays",
+            GridLayout::new(2, 1).unwrap(),
+            vec![MultiviewSource::Program, MultiviewSource::Input(input(7))],
+            ConfidenceMode::None,
+            overlays,
+        )
+        .unwrap()
+    };
+    let state = MultiviewOverlayState::new()
+        .with_label(MultiviewSource::Program, "CAM 1")
+        .with_label(MultiviewSource::Input(input(7)), "HOST")
+        .with_tally(MultiviewSource::Program, MultiviewTally::Program)
+        .with_tally(MultiviewSource::Input(input(7)), MultiviewTally::Preview)
+        .with_meter(MultiviewSource::Program, MultiviewAudioMeter::new(255, 128))
+        .with_meter(
+            MultiviewSource::Input(input(7)),
+            MultiviewAudioMeter::new(64, 0),
+        )
+        .with_clock("12:34:56");
+    let render = |overlays| {
+        render_multiview_frame_with_overlays(
+            &definition(overlays),
+            128,
+            72,
+            background,
+            0,
+            FitPolicy::Fit,
+            &state,
+            resolve,
+        )
+        .unwrap()
+    };
+    let none = render(MultiviewOverlays::NONE);
+    assert_eq!(none.pixel(0, 0), Some(Rgba8::new(20, 30, 40, 255)));
+    assert_eq!(none.pixel(64, 0), Some(Rgba8::new(50, 60, 70, 255)));
+
+    let tally = render(MultiviewOverlays::none().with_tally(true));
+    assert_eq!(tally.pixel(0, 0), Some(Rgba8::new(255, 0, 0, 255)));
+    assert_eq!(tally.pixel(64, 0), Some(Rgba8::new(0, 255, 0, 255)));
+    assert_eq!(tally.pixel(63, 71), Some(Rgba8::new(255, 0, 0, 255)));
+
+    let labels = render(MultiviewOverlays::none().with_labels(true));
+    let white_pixels = |frame: &ImageFrame| {
+        pixels(frame)
+            .into_iter()
+            .filter(|pixel| *pixel == Rgba8::new(255, 255, 255, 255))
+            .count()
+    };
+    assert!(white_pixels(&labels) > 0);
+    assert_eq!(labels.pixel(0, 0), Some(Rgba8::new(20, 30, 40, 255)));
+
+    let clock = render(MultiviewOverlays::none().with_clocks(true));
+    assert!((0..12).any(|y| (70..128).any(|x| clock.pixel(x, y) == Some(WHITE))));
+
+    let meters = render(MultiviewOverlays::none().with_meters(true));
+    assert_eq!(meters.pixel(54, 51), Some(Rgba8::new(0, 220, 0, 255)));
+    assert_eq!(meters.pixel(54, 4), Some(Rgba8::new(240, 40, 40, 255)));
+    assert_eq!(meters.pixel(54, 51), Some(Rgba8::new(0, 220, 0, 255)));
+    assert_ne!(meters.pixel(54, 20), Some(Rgba8::new(20, 30, 40, 255)));
+
+    let all = render(MultiviewOverlays::ALL);
+    assert_eq!(all.pixel(0, 0), Some(Rgba8::new(255, 0, 0, 255)));
+    assert_eq!(all.pixel(54, 51), Some(Rgba8::new(0, 220, 0, 255)));
+    assert!(white_pixels(&all) > 0);
+
+    let single = MultiviewDefinition::new(
+        "single",
+        GridLayout::new(2, 1).unwrap(),
+        vec![MultiviewSource::Program, MultiviewSource::Input(input(7))],
+        ConfidenceMode::SingleInput(input(7)),
+        MultiviewOverlays::none().with_tally(true).with_labels(true),
+    )
+    .unwrap();
+    let frame = render_multiview_frame_with_overlays(
+        &single,
+        64,
+        36,
+        background,
+        0,
+        FitPolicy::Fit,
+        &state,
+        resolve,
+    )
+    .unwrap();
+    assert_eq!(frame.pixel(0, 0), Some(Rgba8::new(0, 255, 0, 255)));
+    assert!(white_pixels(&frame) > 0);
+}
+
+#[test]
+fn multiview_overlays_default_labels_and_clip_to_cells() {
+    let program = solid_image(64, 72, Rgba8::new(20, 30, 40, 255));
+    let input7 = solid_image(64, 72, Rgba8::new(50, 60, 70, 255));
+    let background = Rgba8::new(0, 0, 0, 255);
+    let resolve = |source: MultiviewSource| match source {
+        MultiviewSource::Program => Some(&program),
+        MultiviewSource::Input(id) if id == input(7) => Some(&input7),
+        _ => None,
+    };
+    let definition = MultiviewDefinition::new(
+        "clip",
+        GridLayout::new(2, 1).unwrap(),
+        vec![MultiviewSource::Program, MultiviewSource::Input(input(7))],
+        ConfidenceMode::None,
+        MultiviewOverlays::none().with_labels(true),
+    )
+    .unwrap();
+    let state = MultiviewOverlayState::new()
+        .with_label(
+            MultiviewSource::Program,
+            "A VERY LONG LABEL THAT CANNOT FIT",
+        )
+        .with_label(MultiviewSource::Input(input(7)), "");
+    let frame = render_multiview_frame_with_overlays(
+        &definition,
+        128,
+        72,
+        background,
+        0,
+        FitPolicy::Fit,
+        &state,
+        resolve,
+    )
+    .unwrap();
+    let white = pixels(&frame)
+        .into_iter()
+        .filter(|pixel| *pixel == Rgba8::new(255, 255, 255, 255))
+        .count();
+    assert!(white > 0);
+    for y in 0..72 {
+        for x in 64..128 {
+            assert_eq!(
+                frame.pixel(x, y),
+                Some(Rgba8::new(50, 60, 70, 255)),
+                "overlay bled into cell at ({x}, {y})"
+            );
+        }
+    }
+
+    let default = MultiviewDefinition::new(
+        "default",
+        GridLayout::one_by_one(),
+        vec![MultiviewSource::Program],
+        ConfidenceMode::None,
+        MultiviewOverlays::none().with_labels(true),
+    )
+    .unwrap();
+    let frame = render_multiview_frame_with_overlays(
+        &default,
+        64,
+        36,
+        background,
+        0,
+        FitPolicy::Fit,
+        &MultiviewOverlayState::new(),
+        resolve,
+    )
+    .unwrap();
+    assert!(
+        pixels(&frame)
+            .into_iter()
+            .any(|pixel| pixel == Rgba8::new(255, 255, 255, 255))
+    );
+    assert_eq!(MultiviewSource::Program.default_label(), "PROGRAM");
+
+    let tiny = MultiviewDefinition::new(
+        "tiny",
+        GridLayout::one_by_one(),
+        vec![MultiviewSource::Program],
+        ConfidenceMode::None,
+        MultiviewOverlays::ALL,
+    )
+    .unwrap();
+    let state = MultiviewOverlayState::new()
+        .with_tally(MultiviewSource::Program, MultiviewTally::Program)
+        .with_clock("12:34:56")
+        .with_meter(MultiviewSource::Program, MultiviewAudioMeter::new(255, 255));
+    let frame = render_multiview_frame_with_overlays(
+        &tiny,
+        1,
+        1,
+        background,
+        0,
+        FitPolicy::Fit,
+        &state,
+        resolve,
+    )
+    .unwrap();
+    let pixel = frame.pixel(0, 0).unwrap();
+    assert!(pixel.r > 0);
+    assert_eq!((pixel.g, pixel.b, pixel.a), (0, 0, 255));
 }
 
 #[test]

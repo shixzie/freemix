@@ -1651,10 +1651,19 @@ path with fit policy, border, background, and confidence-mode behavior:
 `none` fills the grid, `inputs_only` draws only input cells in their original
 cells over the background, and `single_input` renders that validated input as
 one full-canvas confidence view; the daemon's persisted-slot helper renders
-either slot to an output frame the same way. Labels, tally, clocks, and meters
-remain non-rasterized intent, and daemon multiview output routing,
-confidence-view display/output options, and click/touch dispatch to the engine
-remain absent, so item 7 and `SW-011` remain planned.
+either slot to an output frame the same way. `fm-compositor` now rasterizes
+labels, tally borders, clocks, and stereo audio meters over the rendered frame
+through `MultiviewOverlayState` and a built-in 5x7 bitmap font: labels default
+to source names or caller/project input names, tally borders are red for
+Program and green for Preview, the clock draws top-right, and per-cell stereo
+bars show caller levels with green/yellow/red zones; every overlay clips to
+its cell or canvas, tiny canvases and confidence modes do not panic, and
+`freemix-cli multiview-render` supplies project input labels, Main-mix tally,
+static meters from persisted strip gain/mute/balance, and the stored clock
+position. Tests cover independent overlay flags, defaults, cell clipping,
+single-input confidence, and CLI output. Remaining gaps: daemon multiview
+output routing, confidence-view display/output options, and click/touch
+dispatch to the engine remain absent, so item 7 and `SW-011` remain planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio
 center cuts, and caller-positioned custom guides in basis points, all with

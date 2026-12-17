@@ -1,11 +1,12 @@
 //! Bounded reference model for independent multiview outputs.
 //!
 //! A multiview definition selects a rectangular grid, one source per populated
-//! cell, an optional confidence view, and overlay intent flags. Planning turns
-//! that definition into exact integer cell rectangles; compilation turns a plan
+//! cell, an optional confidence view, and overlay flags. Planning turns that
+//! definition into exact integer cell rectangles; compilation turns a plan
 //! into a [`Scene`] whose layers reproduce each cell with an optional inset
-//! border. Labels, tally, clocks, and audio meters are modeled but not
-//! rasterized by this CPU reference path.
+//! border. [`render_multiview_frame_with_overlays`] rasterizes labels, tally
+//! borders, clocks, and stereo audio meters over the composited cells with a
+//! bounded 5x7 bitmap font and deterministic clipping.
 //!
 //! Every definition is independent: callers may plan and compile two or more
 //! multiviews with different layouts and sources without shared state.
@@ -42,6 +43,19 @@ pub enum MultiviewSource {
     Input(InputId),
     /// One mix bus by number: 1 is Main, 2 through 16 are secondary mixes.
     Mix(u8),
+}
+
+impl MultiviewSource {
+    /// The default overlay label when a caller supplies none.
+    #[must_use]
+    pub fn default_label(self) -> String {
+        match self {
+            Self::Program => "PROGRAM".to_owned(),
+            Self::Preview => "PREVIEW".to_owned(),
+            Self::Input(input) => format!("INPUT {input}"),
+            Self::Mix(mix) => format!("MIX {mix}"),
+        }
+    }
 }
 
 /// A validated multiview grid shape.
@@ -188,24 +202,23 @@ pub enum ConfidenceMode {
     SingleInput(InputId),
 }
 
-/// Overlay intent flags for one multiview.
+/// Overlay flags for one multiview.
 ///
-/// The flags record placement intent for the multiview definition. The CPU
-/// reference scene compiler does not rasterize labels, tally, clocks, or audio
-/// meters. `meters` records that the operator chose audio meters for this
-/// multiview; it is not a meter layout and does not describe which channels or
-/// meters are shown.
+/// [`render_multiview_frame_with_overlays`] draws each enabled overlay:
+/// labels from the overlay state (or the source's default label), colored
+/// tally borders, a top-right clock, and per-cell stereo audio meters. A
+/// plain [`compile_multiview_scene`] contains only cell layers.
 // Each flag is an independent operator choice for the same multiview.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MultiviewOverlays {
-    /// Label overlay intent.
+    /// Label overlay flag.
     pub labels: bool,
-    /// Tally overlay intent.
+    /// Tally overlay flag.
     pub tally: bool,
-    /// Clock overlay intent.
+    /// Clock overlay flag.
     pub clocks: bool,
-    /// Chosen audio meters: placement intent only, not rasterized.
+    /// Stereo audio meter overlay flag.
     pub meters: bool,
 }
 
@@ -621,8 +634,9 @@ pub fn plan_multiview(
 /// `border_width` is nonzero. `background` must be premultiplied RGBA8. A cell
 /// whose source cannot be resolved is rejected instead of skipped.
 ///
-/// The definition overlay flags are modeled but not rasterized: this reference
-/// scene contains no labels, tally, clocks, or audio meters.
+/// This reference scene contains only cell layers; call
+/// [`render_multiview_frame_with_overlays`] to composite and rasterize
+/// labels, tally borders, clocks, and audio meters.
 ///
 /// # Errors
 ///
@@ -878,7 +892,9 @@ impl From<MultiviewError> for MultiviewRenderError {
 }
 
 /// Renders one multiview definition to a premultiplied RGBA8 frame using the
-/// planning and CPU scene path.
+/// planning and CPU scene path, rasterizing the definition's enabled overlay
+/// flags with default overlay state (source default labels, off tally, silent
+/// meters, and no clock).
 ///
 /// `ConfidenceMode::None` fills every planned grid cell, fitting each source
 /// with `policy` inside its cell and drawing an optional inset border.
@@ -899,6 +915,39 @@ pub fn render_multiview_frame<'a>(
     background: Rgba8,
     border_width: u32,
     policy: FitPolicy,
+    resolve: impl Fn(MultiviewSource) -> Option<&'a ImageFrame>,
+) -> Result<ImageFrame, MultiviewRenderError> {
+    render_multiview_frame_with_overlays(
+        definition,
+        canvas_width,
+        canvas_height,
+        background,
+        border_width,
+        policy,
+        &crate::MultiviewOverlayState::default(),
+        resolve,
+    )
+}
+
+/// [`render_multiview_frame`] with explicit overlay data for labels, tally
+/// borders, clocks, and stereo audio meters.
+///
+/// The enabled flags of `definition.overlays` decide which overlays are drawn;
+/// `overlays` supplies their per-source text, tally state, meter levels, and
+/// clock text.
+///
+/// # Errors
+///
+/// Returns the same errors as [`render_multiview_frame`].
+#[allow(clippy::too_many_arguments)] // definition, canvas, policy, overlay state, and resolver
+pub fn render_multiview_frame_with_overlays<'a>(
+    definition: &MultiviewDefinition,
+    canvas_width: u32,
+    canvas_height: u32,
+    background: Rgba8,
+    border_width: u32,
+    policy: FitPolicy,
+    overlays: &crate::MultiviewOverlayState,
     resolve: impl Fn(MultiviewSource) -> Option<&'a ImageFrame>,
 ) -> Result<ImageFrame, MultiviewRenderError> {
     definition.validate()?;
@@ -972,8 +1021,16 @@ pub fn render_multiview_frame<'a>(
                 .map(|id| CpuSourceFrame::new(SourceId::new(id), frame))
         })
         .collect::<Vec<_>>();
-    execute_cpu(&plan, &bindings)
-        .map_err(|error| MultiviewRenderError::Execution(error.to_string()))
+    let frame = execute_cpu(&plan, &bindings)
+        .map_err(|error| MultiviewRenderError::Execution(error.to_string()))?;
+    crate::multiview_overlay::draw_multiview_overlays(
+        &frame,
+        &cells,
+        &sources,
+        definition.overlays,
+        overlays,
+    )
+    .map_err(|error| MultiviewRenderError::Execution(error.to_string()))
 }
 
 /// Typed multiview validation, planning, and compilation errors.

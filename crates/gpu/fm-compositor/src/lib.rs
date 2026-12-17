@@ -7,6 +7,7 @@ mod fit;
 mod flatten;
 mod keying;
 mod multiview;
+mod multiview_overlay;
 #[cfg(feature = "native-wgpu")]
 mod native;
 #[cfg(feature = "native-wgpu")]
@@ -47,6 +48,11 @@ pub use multiview::{
     MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan, MultiviewRenderError,
     MultiviewSource, MultiviewSourceFrame, compile_grid_scene_fitted, compile_multiview_scene,
     compile_multiview_scene_fitted, plan_grid, plan_multiview, render_multiview_frame,
+    render_multiview_frame_with_overlays,
+};
+pub use multiview_overlay::{
+    MAX_MULTIVIEW_CLOCK_CHARS, MAX_MULTIVIEW_LABEL_CHARS, MultiviewAudioMeter,
+    MultiviewOverlayState, MultiviewTally,
 };
 #[cfg(feature = "native-wgpu")]
 pub use native::{

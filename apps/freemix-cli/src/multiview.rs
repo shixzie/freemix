@@ -2,16 +2,18 @@
 //!
 //! Reads a project bundle's persisted `multiviews.v1` slots, renders the
 //! selected slot through `fm-compositor`'s multiview plan/compile CPU path
-//! from the project's simulated sources, and writes the resulting frame as
-//! PPM or PNG.
+//! from the project's simulated sources, rasterizes enabled labels, tally
+//! borders, clock, and stereo audio meters from project state, and writes the
+//! resulting frame as PPM or PNG.
 
 use core::num::NonZeroU128;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use fm_compositor::{
-    ConfidenceMode, FitPolicy, GridLayout, ImageFrame, MultiviewDefinition, MultiviewOverlays,
-    MultiviewSource, Rgba8, render_multiview_frame,
+    ConfidenceMode, FitPolicy, GridLayout, ImageFrame, MultiviewAudioMeter, MultiviewDefinition,
+    MultiviewOverlayState, MultiviewOverlays, MultiviewSource, MultiviewTally, Rgba8,
+    render_multiview_frame_with_overlays,
 };
 use fm_model::{InputKind, MixNumber, Project, SecondaryMixSource};
 use fm_sim::SimulatedPipeline;
@@ -46,13 +48,15 @@ pub(crate) fn render(
     for source in &definition.sources {
         frames.insert(*source, source_frame(project, &pipeline, *source, 0, 0)?);
     }
-    let frame = render_multiview_frame(
+    let overlays = overlay_state(project, definition, stored.position().clock_time_nanos);
+    let frame = render_multiview_frame_with_overlays(
         definition,
         width,
         height,
         Rgba8::new(0, 0, 0, 255),
         0,
         FitPolicy::Fit,
+        &overlays,
         |source| frames.get(&source),
     )
     .map_err(|error| AppFailure(format!("multiview render: {error}")))?;
@@ -65,6 +69,121 @@ pub(crate) fn render(
         output.display()
     );
     Ok(())
+}
+
+/// Offline preview overlay data from the stored project: input names as
+/// labels, Program/Preview tally from the Main mix's desired inputs, static
+/// stereo meters from each input's persisted strip gain, mute, and balance,
+/// and a clock from the stored runtime clock position. Live daemon routing
+/// and measured audio levels remain outside this preview path.
+fn overlay_state(
+    project: &Project,
+    definition: &MultiviewDefinition,
+    clock_time_nanos: u64,
+) -> MultiviewOverlayState {
+    let main = project.main_mix();
+    let program = main.map(|mix| mix.desired_program);
+    let preview = main.map(|mix| mix.desired_preview);
+    let mut state = MultiviewOverlayState::new().with_clock(clock_text(clock_time_nanos));
+    for &source in &definition.sources {
+        state = state
+            .with_label(source, source_label(project, source, program, preview))
+            .with_tally(source, source_tally(source, program, preview))
+            .with_meter(source, source_meter(project, source, program, preview));
+    }
+    state
+}
+
+fn project_input_name(project: &Project, input: InputId) -> Option<&str> {
+    project
+        .inputs()
+        .iter()
+        .find(|entry| entry.id == input)
+        .map(|entry| entry.name.as_str())
+}
+
+fn source_label(
+    project: &Project,
+    source: MultiviewSource,
+    program: Option<InputId>,
+    preview: Option<InputId>,
+) -> String {
+    match source {
+        MultiviewSource::Program => program
+            .and_then(|input| project_input_name(project, input))
+            .map_or_else(|| source.default_label(), |name| format!("PGM {name}")),
+        MultiviewSource::Preview => preview
+            .and_then(|input| project_input_name(project, input))
+            .map_or_else(|| source.default_label(), |name| format!("PVW {name}")),
+        MultiviewSource::Input(input) => {
+            project_input_name(project, input).map_or_else(|| source.default_label(), str::to_owned)
+        }
+        MultiviewSource::Mix(_) => source.default_label(),
+    }
+}
+
+fn source_tally(
+    source: MultiviewSource,
+    program: Option<InputId>,
+    preview: Option<InputId>,
+) -> MultiviewTally {
+    match source {
+        MultiviewSource::Program => MultiviewTally::Program,
+        MultiviewSource::Preview => MultiviewTally::Preview,
+        MultiviewSource::Input(input) => match (program, preview) {
+            (Some(program), _) if program.get() == input.get() => MultiviewTally::Program,
+            (_, Some(preview)) if preview.get() == input.get() => MultiviewTally::Preview,
+            _ => MultiviewTally::Off,
+        },
+        MultiviewSource::Mix(_) => MultiviewTally::Off,
+    }
+}
+
+fn source_meter(
+    project: &Project,
+    source: MultiviewSource,
+    program: Option<InputId>,
+    preview: Option<InputId>,
+) -> MultiviewAudioMeter {
+    let input = match source {
+        MultiviewSource::Program => program,
+        MultiviewSource::Preview => preview,
+        MultiviewSource::Input(input) => Some(input),
+        MultiviewSource::Mix(_) => None,
+    };
+    let Some(input) = input else {
+        return MultiviewAudioMeter::SILENT;
+    };
+    let strip = project.input_audio_strip(input).unwrap_or_default();
+    if strip.muted {
+        return MultiviewAudioMeter::SILENT;
+    }
+    let db = strip.gain.get().clamp(-60_000, 12_000);
+    let base = u32::try_from(db + 60_000).unwrap_or(0) * 255 / 72_000;
+    let balance = strip.balance.get();
+    let left_scale = if balance >= 0 {
+        10_000 - balance
+    } else {
+        10_000
+    };
+    let right_scale = if balance < 0 {
+        10_000 + balance
+    } else {
+        10_000
+    };
+    let level = |scale: i32| -> u8 {
+        let scale = u32::try_from(scale.clamp(0, 10_000)).unwrap_or(0);
+        u8::try_from(base.saturating_mul(scale) / 10_000).unwrap_or(0)
+    };
+    MultiviewAudioMeter::new(level(left_scale), level(right_scale))
+}
+
+fn clock_text(clock_time_nanos: u64) -> String {
+    let seconds = clock_time_nanos / 1_000_000_000;
+    let hours = (seconds / 3600) % 24;
+    let minutes = (seconds / 60) % 60;
+    let seconds = seconds % 60;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
 fn source_frame(

@@ -6261,6 +6261,7 @@ fn title_render_frame_draws_a_persisted_crawl_over_the_title() {
 /// bundle's `multiviews.v1` through the multiview plan/compile path,
 /// including its confidence mode.
 #[test]
+#[allow(clippy::too_many_lines)] // confidence modes and overlay flags in one contract
 fn multiview_render_draws_persisted_slots_and_confidence_modes() {
     let context = ContractContext::new();
     assert_success(&invoke(&["new", context.project_path()]));
@@ -6335,6 +6336,39 @@ fn multiview_render_draws_persisted_slots_and_confidence_modes() {
     for (x, y) in [(0, 0), (3, 0), (0, 3), (3, 3)] {
         assert_eq!(ppm_pixel(&single, 4, 4, x, y), [146, 46, 142], "({x}, {y})");
     }
+
+    std::fs::write(
+        &multiviews,
+        "version=1\n1\tx47726964\t2\t2\tprogram,preview,input:1,input:2\tnone\t15\n",
+    )
+    .unwrap();
+    let overlays = context.root.join("overlays.ppm");
+    assert_success(&invoke(&[
+        "multiview-render",
+        context.project_path(),
+        "1",
+        "--width",
+        "128",
+        "--height",
+        "72",
+        overlays.to_str().unwrap(),
+    ]));
+    // Program cells carry red tally borders, Preview cells green; labels,
+    // clock, and stereo meters draw inside the cells.
+    assert_eq!(ppm_pixel(&overlays, 128, 72, 0, 0), [255, 0, 0]);
+    assert_eq!(ppm_pixel(&overlays, 128, 72, 64, 0), [0, 255, 0]);
+    assert_eq!(ppm_pixel(&overlays, 128, 72, 0, 36), [255, 0, 0]);
+    assert_eq!(ppm_pixel(&overlays, 128, 72, 64, 36), [0, 255, 0]);
+    assert_eq!(ppm_pixel(&overlays, 128, 72, 54, 31), [0, 220, 0]);
+    let mut white_pixels = 0_u32;
+    for y in 0..72 {
+        for x in 0..128 {
+            if ppm_pixel(&overlays, 128, 72, x, y) == [255, 255, 255] {
+                white_pixels += 1;
+            }
+        }
+    }
+    assert!(white_pixels > 0, "overlay labels and clock draw white text");
 
     assert_failure_contains(
         &invoke(&[
