@@ -4901,9 +4901,12 @@ most once per frame interval and never more often than every 40 ms (25 Hz),
 always at the latest published frame cursor (the same frame-zero scene time
 approximation as above). Handoff is latest-wins in both directions, so a
 slow render lowers the refresh rate instead of queueing. A failed re-render
-keeps the previous frame on air and is reported once on stderr. A title
-cannot be preloaded as Stinger media, because it is a live source. Native
-monitor frames show titles exactly as Program realizes them.
+keeps the previous frame on air and is reported once on stderr. A title can
+also be Stinger media (`preload=true` included): its Stinger registry copy is
+a live source seeded with the title's startup frame and updated by every
+re-render the worker delivers, while other live sources are still refused as
+preloaded Stinger media. Native monitor frames show titles exactly as Program
+realizes them.
 
 Protocol 2.175 adds title data-binding preview state (GX-005):
 `command payload=title_preview` carries `input` and `action=stage` (with

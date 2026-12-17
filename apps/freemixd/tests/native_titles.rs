@@ -306,10 +306,11 @@ fn shows_bar(
         })
 }
 
-fn program_frame_showing(
+fn program_frame_with_rect(
     client: &mut Client,
     assembler: &mut MonitorFrameAssembler,
-    bar: [u8; 3],
+    inside: [u8; 3],
+    outside: [u8; 3],
     expected: &str,
 ) -> MonitorImage {
     let deadline = Instant::now() + FRAME_TIMEOUT;
@@ -322,12 +323,21 @@ fn program_frame_showing(
             continue;
         }
         if let Some(image) = assembler.push(&part).unwrap()
-            && shows_bar(&image, (80, 40, 240, 100), bar, [0, 0, 0])
+            && shows_bar(&image, (80, 40, 240, 100), inside, outside)
         {
             return image;
         }
     }
     panic!("timed out waiting for {expected}");
+}
+
+fn program_frame_showing(
+    client: &mut Client,
+    assembler: &mut MonitorFrameAssembler,
+    bar: [u8; 3],
+    expected: &str,
+) -> MonitorImage {
+    program_frame_with_rect(client, assembler, bar, [0, 0, 0], expected)
 }
 
 /// Adds to the title project scene 1 (Scene input 3: the solid generator
@@ -494,6 +504,150 @@ fn native_daemon_previews_scenes_from_live_source_frames() {
     assert!(close(at(4, 30), [12, 34, 56, 255]), "{:?}", at(4, 30));
     let nested = scene_preview(&mut client, 4);
     assert_eq!(nested.rgba, direct.rgba);
+    drop(client);
+    drop(daemon);
+}
+
+fn save_stinger_title_project(path: &Path) {
+    save_title_project(path);
+    let store = ProjectStore::new(path).unwrap();
+    let stored = store.load().unwrap();
+    let mut project = stored.project().clone();
+    project.set_main_mix(MainMix::new(input(1), input(2)));
+    project.set_stinger(fm_model::StingerConfig::new(
+        fm_model::StingerSlotNumber::new(1).unwrap(),
+        input(2),
+        true,
+        200,
+        fm_model::StingerAudioPolicy::Muted,
+        fm_model::StingerMissingMediaFallback::KeepProgram,
+    ));
+    let routing = RuntimeRouting {
+        desired_program_id: Some(input(1)),
+        realized_program_id: Some(input(1)),
+        desired_preview_id: Some(input(2)),
+        realized_preview_id: Some(input(2)),
+    };
+    store
+        .save(
+            &StoredProject::from_project(project, routing, stored.position(), Vec::new()).unwrap(),
+        )
+        .unwrap();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn native_daemon_plays_and_updates_a_title_as_stinger_media() {
+    let directory = tempfile::tempdir().unwrap();
+    let project_path = directory.path().join("stinger-title.freemix");
+    save_stinger_title_project(&project_path);
+    let daemon = match start_native(&project_path) {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            assert!(
+                std::env::var("FM_REQUIRE_NATIVE_MEDIA").as_deref() != Ok("1"),
+                "FM_REQUIRE_NATIVE_MEDIA=1: {error}"
+            );
+            eprintln!("native title Stinger integration skipped: {error}");
+            return;
+        }
+    };
+    let mut client = Client::connect(daemon.address);
+    client.send(&WireMessage::HandshakeRequest(HandshakeRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        build: "native-title-stinger-test".into(),
+        client_type: ClientType::Studio,
+        desired_role: Role::Admin,
+        resume_cursor: None,
+    }));
+    assert!(matches!(
+        client.receive(),
+        WireMessage::HandshakeResponse(_)
+    ));
+    assert!(matches!(client.receive(), WireMessage::Snapshot(_)));
+
+    let mut assembler = MonitorFrameAssembler::new();
+    let solid = [12, 34, 56];
+    let first = program_frame_with_rect(
+        &mut client,
+        &mut assembler,
+        solid,
+        solid,
+        "the solid Program before the title Stinger",
+    );
+    assert_eq!(first.input, WireInputId::from_domain(input(1)));
+
+    client.send(&WireMessage::Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        id: "stinger-title".into(),
+        idempotency_key: "stinger-title-key".into(),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: CommandPayload::Stinger {
+            slot: fm_protocol::WireStingerSlotId::new(1).unwrap(),
+            duration_frames: 300,
+        },
+    }));
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        assert!(Instant::now() < deadline, "no Stinger command result");
+        if let WireMessage::CommandResult(result) = client.receive() {
+            assert!(
+                matches!(result, CommandResult::Accepted { .. }),
+                "{result:?}"
+            );
+            break;
+        }
+    }
+    let shown = program_frame_with_rect(
+        &mut client,
+        &mut assembler,
+        [230, 20, 140],
+        solid,
+        "the title's bar as Stinger media over Program",
+    );
+    assert_eq!(shown.input, WireInputId::from_domain(input(1)));
+
+    client.send(&WireMessage::Command(CommandMessage {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        id: "stinger-title-fields".into(),
+        idempotency_key: "stinger-title-fields-key".into(),
+        expected_revision: None,
+        deadline_ms: None,
+        payload: CommandPayload::SetTitleFields {
+            input: WireInputId::from_domain(input(2)),
+            base_revision: 0,
+            require: TitleAirRequirement::OnAir,
+            fields: vec![TitleFieldUpdate {
+                field: WireTitleFieldId::new(NonZeroU128::MIN),
+                value: fm_protocol::TitleFieldValue::Color {
+                    red: 20,
+                    green: 200,
+                    blue: 90,
+                    alpha: 255,
+                },
+            }],
+        },
+    }));
+    let deadline = Instant::now() + FRAME_TIMEOUT;
+    loop {
+        assert!(Instant::now() < deadline, "no title field command result");
+        if let WireMessage::CommandResult(result) = client.receive() {
+            assert!(
+                matches!(result, CommandResult::Accepted { .. }),
+                "{result:?}"
+            );
+            break;
+        }
+    }
+    let updated = program_frame_with_rect(
+        &mut client,
+        &mut assembler,
+        [20, 200, 90],
+        solid,
+        "the updated title as Stinger media over Program",
+    );
+    assert_eq!(updated.input, WireInputId::from_domain(input(1)));
     drop(client);
     drop(daemon);
 }

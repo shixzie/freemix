@@ -4595,10 +4595,15 @@ load their PNG/JPEG assets on demand, including URIs first set at runtime, in
 placeholder. The title editor core and its protocol bridge live in
 `fm-ui-model`, shared by the web editor and Studio's TITLES tab, which edits
 typed fields with conflict rebase/discard, previews, saves, takes on a chosen
-overlay channel, updates live, and takes titles off air. Remaining gaps: no
-grapheme shaping or bidi, no template designer persistence, titles cannot be
-stinger media, and template field names are not localized, so
-`GX-001` remains planned. A title input added while the daemon runs now
+overlay channel, updates live, and takes titles off air. A native title input
+can also be a configured Stinger slot's media (`preload=true` included): the
+Stinger registry holds the title's live frames and every re-render from the
+title worker updates both the input and Stinger copies, so a playing Stinger
+shows the persisted title and live field edits while it runs; other live
+sources are still refused as preloaded Stinger media. Remaining gaps: no
+grapheme shaping or bidi, no template designer persistence, and template
+field names are not localized, so `GX-001` remains planned. A title input
+added while the daemon runs now
 loads its stored template on the first engine sync, so the simulated monitor
 renders it like a startup title. Studio's TITLES tab shows the selected title's
 read-only In / Hold / Out strip from its template animation, with a playhead

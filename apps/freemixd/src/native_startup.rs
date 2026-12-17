@@ -104,12 +104,8 @@ pub(crate) fn validate_native_stinger_sources(
     stored: &StoredProject,
     sources: &[NativeResolvedSource],
 ) -> AppResult<()> {
-    for config in stored
-        .project()
-        .stingers()
-        .iter()
-        .filter(|config| config.preload)
-    {
+    let project = stored.project();
+    for config in project.stingers().iter().filter(|config| config.preload) {
         let source = sources
             .iter()
             .find(|source| source.input() == config.media_input)
@@ -120,9 +116,16 @@ pub(crate) fn validate_native_stinger_sources(
                     config.media_input
                 ))
             })?;
+        // A title input is a live source whose rendered pictures update in
+        // place, so a Stinger can show its newest title frame. Every other
+        // live source cannot be preloaded reproducibly.
+        let is_title = project.inputs().iter().any(|input| {
+            input.id == config.media_input && matches!(input.kind, InputKind::Title(_))
+        });
         match source {
             NativeResolvedSource::RetainedFrame { .. }
             | NativeResolvedSource::LocalVideo { .. } => {}
+            NativeResolvedSource::LiveFrame { .. } if is_title => {}
             NativeResolvedSource::LiveFrame { .. } => {
                 return Err(AppFailure(format!(
                     "native Stinger slot {} media input {} is live and cannot be preloaded",

@@ -2895,6 +2895,15 @@ impl NativeDaemon {
             // A title removed live keeps rendering until the worker learns
             // of it; the realizer ignores a frame for an input it no longer
             // holds.
+            if let Some(source) = Arc::make_mut(&mut self.resolved_sources)
+                .iter_mut()
+                .find(|source| source.input() == input)
+            {
+                *source = NativeResolvedSource::LiveFrame {
+                    input,
+                    frame: frame.clone(),
+                };
+            }
             self.video.ingest_frame(input, frame).map_err(AppFailure)?;
         }
         // A document's page, rendered off the loop (IN-014).

@@ -3260,6 +3260,14 @@ impl NativeSourceRegistry {
     pub fn contains(&self, input: InputId) -> bool {
         self.sources.contains_key(&input)
     }
+
+    /// Whether `input` is registered as a live source.
+    #[must_use]
+    pub fn is_live_source(&self, input: InputId) -> bool {
+        self.sources
+            .get(&input)
+            .is_some_and(|prefix| prefix.kind == NativeVideoSourceKind::Live)
+    }
 }
 
 impl NativeVideoPrefix {
@@ -3606,12 +3614,16 @@ impl NativeSourcePlayback {
         Ok(())
     }
 
-    /// Enables one decoded or retained source for an independently serviced
-    /// clip-local Stinger ring without pinning its frames.
+    /// Enables one source for an independently serviced clip-local Stinger
+    /// ring without pinning its frames.
+    ///
+    /// A decoded source replays its bounded ring from frame zero; a live
+    /// title source keeps presenting its newest rendered picture while the
+    /// Stinger runs.
     ///
     /// # Errors
     ///
-    /// Returns a typed failed-playback, missing-source, or live-source error.
+    /// Returns a typed failed-playback or missing-source error.
     pub fn enable_stinger_source(
         &mut self,
         input: InputId,
@@ -3624,9 +3636,6 @@ impl NativeSourcePlayback {
             .sources
             .get_mut(&input)
             .ok_or(NativeSourcePlaybackError::MissingSource { input })?;
-        if prefix.kind == NativeVideoSourceKind::Live {
-            return Err(NativeSourcePlaybackError::StingerSourceIsLive { input });
-        }
         prefix.available_for_stinger = true;
         Ok(())
     }

@@ -894,13 +894,23 @@ impl VideoRealizer {
                     frame,
                     reply,
                 } => {
+                    let stinger_live = self.stingers.registry().is_live_source(input);
+                    let stinger_frame = stinger_live.then(|| frame.clone());
                     let answer = if self.playback.registry().contains(input) {
                         self.runtime
                             .ingest_live_video_frame_blocking(&mut self.playback, input, frame)
                             .map_err(|error| error.to_string())
                     } else {
                         Ok(())
-                    };
+                    }
+                    .and_then(|()| {
+                        let Some(frame) = stinger_frame else {
+                            return Ok(());
+                        };
+                        self.runtime
+                            .ingest_live_video_frame_blocking(&mut self.stingers, input, frame)
+                            .map_err(|error| error.to_string())
+                    });
                     let _ = reply.send(answer);
                 }
                 VideoCommand::Service { deadline, reply } => {
