@@ -27,6 +27,20 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
    and fail designated native runs on missing adapters or FFmpeg. Record
    skips explicitly on general CI. Keep the feature ledger and generated
    matrix synchronized. Test invalid flags and empty discovery.
+
+   **Done in source** — ledger commands follow
+   `[FM_REQUIRE_<CAPABILITY>=1 ...] cargo test -p <package> [--features <a,b>] --test <target>`
+   with features allowlisted (`native-media`, `native-wgpu`, `std-tcp`) and
+   declared by the package. `xtask parity check` rejects a command whose
+   target is gated on a feature it does not enable, declares no `#[test]`,
+   or omits a capability variable that its features or source use; 55
+   commands gained `--features` and 71 gained capability variables.
+   `xtask parity run <FEATURE-ID>...` executes them as argument vectors,
+   reports commit, host, mode and per-command discovered, passed, failed,
+   ignored and skip-notice counts, fails when no case ran, and reports
+   platform-gated targets as skipped. `--lenient` drops the capability
+   variables for general CI. Still open: per-host evidence records and a
+   CI job that runs designated commands on a native runner.
 2. **Capture the existing console contract.** Inventory controls from
    `StudioIntent`, Studio's worker dispatch, keyboard profiles, MIDI/HID/OSC,
    hover audit and [screenshots](../progress/README.md). For each workflow
@@ -7566,3 +7580,13 @@ claiming the feature contract is complete. Every feature must reference its
 owned `accept-<feature-id>` record. A feature may be `verified` only when every
 referenced acceptance test is also `verified`, has both local test paths and
 resolvable test commands, and declares the test file resolved by each command.
+
+Acceptance commands are typed data, not shell text:
+`[FM_REQUIRE_<CAPABILITY>=1 ...] cargo test -p <package> [--features <a,b>] --test <target>`.
+Capabilities (`FM_REQUIRE_FFMPEG`, `FM_REQUIRE_NATIVE_MEDIA`) and features
+(`native-media`, `native-wgpu`, `std-tcp`) come from allowlists in `xtask`.
+A command must enable every feature in its target's crate-level `cfg`, its
+target must declare at least one `#[test]`, and it must set exactly the
+capability variables that its features imply or its target's source reads,
+so a designated run fails instead of skipping. `xtask parity run` executes
+the commands of named features without a shell and fails when no case ran.
