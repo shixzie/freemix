@@ -5014,6 +5014,28 @@ meters from persisted strip gain, mute, and balance. An unconfigured slot is
 refused with `not_found`; `freemix-cli remote-multiview-frame` fetches one live
 frame and writes it as PNG or PPM.
 
+Protocol 2.185 adds multiview click/touch-to-Preview dispatch and explicit
+multiview request authorization (SW-011): `multiview_request` gains
+`action=preview` with `slot`, canonical `x`/`y`, and `width`/`height` in
+`1..=640` x `1..=360`, requiring `0 <= x < width` and `0 <= y < height`.
+`multiview_response` gains optional `selected=<input>`, naming the input a
+successful preview selected. Reading with `action=status` requires
+`ViewStatus`, `action=set` and `action=clear` require `EditProject`, and
+`action=preview` requires `SelectPreview`; every operation must carry the
+session's exact protocol, fit the command byte bound, and counts against the
+inbound command rate. The daemon hit-tests the persisted definition at the
+click frame's size with the same confidence-mode geometry it renders:
+`none` resolves the planned cell, `inputs_only` resolves only input cells,
+and `single_input:<id>` maps every canvas pixel to that input. Only an input
+cell is selectable; an accepted click executes `SelectPreview` through the
+authority as the session's principal and reports it in `selected`. Program,
+Preview, and Mix cells, empty positions, and unconfigured slots return an
+`error` without changing Preview. The client library assembles
+`multiview_frame` groups into per-slot images; Studio's Outputs panel requests
+live frames, paints them, maps click or touch positions to frame pixels, and
+sends preview requests, and `freemix-cli remote-multiview <address> preview
+<slot> <x> <y> [--width] [--height]` performs the same dispatch at the CLI.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

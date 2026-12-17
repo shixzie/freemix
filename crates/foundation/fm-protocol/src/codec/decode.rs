@@ -236,6 +236,33 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                     super::multiview::validate_definition(&definition)?;
                     crate::MultiviewOperation::Set { slot, definition }
                 }
+                "preview" => {
+                    let slot = super::multiview::parse_slot(&fields.required("slot")?)?;
+                    let x = super::multiview::decode_coordinate(&fields.required("x")?)?;
+                    let y = super::multiview::decode_coordinate(&fields.required("y")?)?;
+                    let width = super::multiview::decode_coordinate(&fields.required("width")?)?;
+                    let height = super::multiview::decode_coordinate(&fields.required("height")?)?;
+                    validate_preview_size(width, height)?;
+                    if x >= width {
+                        return Err(CodecError::InvalidField {
+                            field: "x",
+                            value: x.to_string(),
+                        });
+                    }
+                    if y >= height {
+                        return Err(CodecError::InvalidField {
+                            field: "y",
+                            value: y.to_string(),
+                        });
+                    }
+                    crate::MultiviewOperation::Preview {
+                        slot,
+                        x,
+                        y,
+                        width,
+                        height,
+                    }
+                }
                 _ => {
                     return Err(CodecError::InvalidField {
                         field: "action",
@@ -258,10 +285,20 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
             let request_id = fields.required("request_id")?;
             validate_request_id(&request_id)?;
             let slots = super::multiview::decode_slots(&fields.required("multiviews")?)?;
+            let selected = fields
+                .optional("selected")
+                .map(|value| {
+                    parse_canonical_input(&value).ok_or(CodecError::InvalidField {
+                        field: "selected",
+                        value,
+                    })
+                })
+                .transpose()?;
             WireMessage::MultiviewResponse(crate::MultiviewResponse {
                 protocol,
                 request_id,
                 slots,
+                selected,
                 error: fields.optional("error"),
             })
         }

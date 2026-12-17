@@ -81,6 +81,11 @@ const MAX_PEERS: usize = 8;
 /// connection beyond this bound too is closed at once, unanswered, so no
 /// client ever waits on an unaccepted connection.
 const MAX_REFUSING_PEERS: usize = 8;
+/// Sequence for daemon-issued click-to-Preview commands (SW-011, Protocol
+/// 2.185), so two clicks in one millisecond never share a command ID.
+static NEXT_MULTIVIEW_PREVIEW_COMMAND: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
 /// How long a raw connection beyond [`MAX_PEERS`] may take to send the
 /// handshake it is refused.
 const REFUSAL_DEADLINE: Duration = Duration::from_millis(500);
@@ -3602,18 +3607,7 @@ impl Runtime<'_> {
                 Ok(())
             }
             WireMessage::MultiviewRequest(request) => {
-                let known: Vec<fm_types::InputId> = durable
-                    .project()
-                    .inputs()
-                    .iter()
-                    .map(|input| input.id)
-                    .collect();
-                let response =
-                    self.multiviews
-                        .borrow_mut()
-                        .configure(request, self.bundle_root, &known);
-                peer.reply(WireMessage::MultiviewResponse(response))?;
-                Ok(())
+                self.multiview_request(peer, &request, durable, native.as_deref_mut())
             }
             WireMessage::MultiviewFrameRequest(request) => {
                 self.live_multiview_frame(peer, &request, durable, native.as_deref())
@@ -4185,6 +4179,137 @@ impl Runtime<'_> {
                 error,
             }))?,
         }
+        Ok(())
+    }
+
+    /// Admits and applies one multiview definition or click-to-Preview
+    /// operation (SW-011, Protocols 2.182 and 2.185). A click hit-tests the
+    /// persisted slot rendered at the click frame's size, resolves an input
+    /// cell, and executes `SelectPreview` through the authority as the peer's
+    /// principal. Program, Preview, and Mix cells are not inputs to select.
+    #[allow(clippy::too_many_lines)] // definition edits and click dispatch in one operator surface
+    fn multiview_request(
+        &self,
+        peer: &mut Peer,
+        request: &fm_protocol::MultiviewRequest,
+        durable: &mut StoredProject,
+        native: Option<&mut NativeDaemon>,
+    ) -> Result<(), DispatchError> {
+        let encoded_bytes = encode_line(&WireMessage::MultiviewRequest(request.clone()))
+            .map_err(|_| ())?
+            .len();
+        let now = now_millis().map_err(|_| ())?;
+        let admitted = {
+            let session = peer.session_mut()?;
+            session.admit_multiview(request, encoded_bytes, now)
+        };
+        if let Err(error) = admitted {
+            peer.reply(WireMessage::Error(ErrorMessage {
+                request_id: Some(request.request_id.clone()),
+                current_revision: Some(self.control.borrow().diagnostics().current_revision),
+                error: structured_session_error(&error),
+            }))?;
+            return Ok(());
+        }
+        if !matches!(
+            request.operation,
+            fm_protocol::MultiviewOperation::Preview { .. }
+        ) {
+            let known: Vec<fm_types::InputId> = durable
+                .project()
+                .inputs()
+                .iter()
+                .map(|input| input.id)
+                .collect();
+            let response =
+                self.multiviews
+                    .borrow_mut()
+                    .configure(request.clone(), self.bundle_root, &known);
+            peer.reply(WireMessage::MultiviewResponse(response))?;
+            return Ok(());
+        }
+        let fm_protocol::MultiviewOperation::Preview {
+            slot,
+            x,
+            y,
+            width,
+            height,
+        } = request.operation
+        else {
+            unreachable!("non-preview operations returned above");
+        };
+        let definition = self.multiviews.borrow().definition(slot);
+        let mut selected = None;
+        let error = if let Some(definition) = definition {
+            match fm_compositor::hit_test_multiview(
+                &definition,
+                u32::from(width),
+                u32::from(height),
+                u32::from(x),
+                u32::from(y),
+            ) {
+                Ok(Some(source)) => {
+                    let input = match source {
+                        fm_compositor::MultiviewSource::Input(input) => Some(input),
+                        fm_compositor::MultiviewSource::Program
+                        | fm_compositor::MultiviewSource::Preview
+                        | fm_compositor::MultiviewSource::Mix(_) => None,
+                    };
+                    match input {
+                        Some(input) => {
+                            let sequence =
+                                NEXT_MULTIVIEW_PREVIEW_COMMAND.fetch_add(1, Ordering::Relaxed);
+                            let command = fm_protocol::CommandMessage {
+                                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                                id: format!("multiview-preview-{slot}-{sequence}"),
+                                idempotency_key: format!(
+                                    "multiview-preview-{slot}-{now}-{sequence}"
+                                ),
+                                expected_revision: None,
+                                deadline_ms: None,
+                                payload: fm_protocol::CommandPayload::SelectPreview {
+                                    input: fm_protocol::WireInputId::from_domain(input),
+                                },
+                            };
+                            let principal = peer.principal.clone();
+                            let delivery = crate::command_window::execute_authority_command(
+                                self.control,
+                                self.store,
+                                durable,
+                                &principal,
+                                self.authority,
+                                &command,
+                                now,
+                                native,
+                                Some(self.process_shutdown),
+                            )
+                            .map_err(DispatchError::Daemon)?;
+                            match delivery.result {
+                                CommandResult::Accepted { .. } => {
+                                    selected = Some(fm_protocol::WireInputId::from_domain(input));
+                                    None
+                                }
+                                CommandResult::Rejected { message, .. } => Some(message),
+                            }
+                        }
+                        None => Some(format!(
+                            "multiview cell {source:?} is not selectable on Preview"
+                        )),
+                    }
+                }
+                Ok(None) => Some(format!("no multiview cell at ({x}, {y})")),
+                Err(error) => Some(format!("multiview preview: {error}")),
+            }
+        } else {
+            Some(format!("multiview slot {slot} is not configured"))
+        };
+        let response = self.multiviews.borrow().preview_response(
+            request.protocol,
+            request.request_id.clone(),
+            selected,
+            error,
+        );
+        peer.reply(WireMessage::MultiviewResponse(response))?;
         Ok(())
     }
 

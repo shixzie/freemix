@@ -251,10 +251,12 @@ fn coalesce_adjacent_intent(tail: &mut StudioIntent, incoming: StudioIntent) -> 
         (
             current @ (StudioIntent::TitlePreview(_)
             | StudioIntent::ScenePreview(_)
-            | StudioIntent::ReplayPreview(_)),
+            | StudioIntent::ReplayPreview(_)
+            | StudioIntent::MultiviewFrame(_)),
             incoming @ (StudioIntent::TitlePreview(_)
             | StudioIntent::ScenePreview(_)
-            | StudioIntent::ReplayPreview(_)),
+            | StudioIntent::ReplayPreview(_)
+            | StudioIntent::MultiviewFrame(_)),
         ) => {
             *current = incoming;
             true
@@ -526,6 +528,7 @@ impl StudioApp {
             StudioIntent::TitlePreview(request) => Some(request.request_id.clone()),
             StudioIntent::ScenePreview(request) => Some(request.request_id.clone()),
             StudioIntent::ReplayPreview(request) => Some(request.request_id.clone()),
+            StudioIntent::MultiviewFrame(request) => Some(request.request_id.clone()),
             _ => None,
         };
         let result = self
@@ -547,6 +550,8 @@ impl StudioApp {
             if let Some(request_id) = preview {
                 if request_id.starts_with("replay-preview") {
                     self.state.error = Some("the Replay multiview request was not sent".into());
+                } else if request_id.starts_with("studio-multiview-frame-") {
+                    self.state.error = Some("the live multiview frame request was not sent".into());
                 } else {
                     self.shell.title_preview_unsent(&request_id);
                 }
@@ -1500,6 +1505,8 @@ fn run_worker(
                 request @ (StudioIntent::TitlePreview(_)
                 | StudioIntent::ScenePreview(_)
                 | StudioIntent::ReplayPreview(_)
+                | StudioIntent::MultiviewFrame(_)
+                | StudioIntent::MultiviewPreview { .. }
                 | StudioIntent::AudioPluginStatus(_)
                 | StudioIntent::RequestDisplayInventory
                 | StudioIntent::RequestCaptureDevices
@@ -1574,7 +1581,8 @@ fn run_worker(
                     SessionEvent::MonitorFrame { complete, .. }
                     | SessionEvent::TitlePreview { complete, .. }
                     | SessionEvent::ScenePreview { complete, .. }
-                    | SessionEvent::ReplayPreview { complete, .. },
+                    | SessionEvent::ReplayPreview { complete, .. }
+                    | SessionEvent::MultiviewFrame { complete, .. },
                 )) => complete,
                 Ok(Some(SessionEvent::DiagnosticsResponse { response })) => {
                     runtime.apply_clocks_response(&response);
@@ -1744,6 +1752,8 @@ fn run_worker(
                 request @ (StudioIntent::TitlePreview(_)
                 | StudioIntent::ScenePreview(_)
                 | StudioIntent::ReplayPreview(_)
+                | StudioIntent::MultiviewFrame(_)
+                | StudioIntent::MultiviewPreview { .. }
                 | StudioIntent::AudioPluginStatus(_)
                 | StudioIntent::RequestDisplayInventory
                 | StudioIntent::RequestCaptureDevices
@@ -1936,6 +1946,32 @@ fn handle_preview_request(
         }
         return publish_recovery_runtime(runtime, publisher, recovery);
     }
+    if let StudioIntent::MultiviewPreview {
+        slot,
+        x,
+        y,
+        width,
+        height,
+    } = &request
+    {
+        if !recovery.active() {
+            runtime.request_multiview(fm_protocol::MultiviewOperation::Preview {
+                slot: *slot,
+                x: *x,
+                y: *y,
+                width: *width,
+                height: *height,
+            });
+        }
+        return publish_recovery_runtime(runtime, publisher, recovery);
+    }
+    if let StudioIntent::MultiviewFrame(request) = request {
+        if recovery.active() {
+            return true;
+        }
+        runtime.send_multiview_frame(request);
+        return publish_recovery_runtime(runtime, publisher, recovery);
+    }
     // An alias's current effects (IN-024, Protocol 2.168) are read only
     // while connected; the answer updates the editor's list.
     if let StudioIntent::RequestAliasEffects { input } = request {
@@ -2075,6 +2111,8 @@ fn handle_worker_intent(
         request @ (StudioIntent::TitlePreview(_)
         | StudioIntent::ScenePreview(_)
         | StudioIntent::ReplayPreview(_)
+        | StudioIntent::MultiviewFrame(_)
+        | StudioIntent::MultiviewPreview { .. }
         | StudioIntent::AudioPluginStatus(_)
         | StudioIntent::RequestDisplayInventory
         | StudioIntent::RequestCaptureDevices
@@ -2448,7 +2486,8 @@ fn handle_heartbeat_timeout(
                         SessionEvent::MonitorFrame { complete, .. }
                         | SessionEvent::TitlePreview { complete, .. }
                         | SessionEvent::ScenePreview { complete, .. }
-                        | SessionEvent::ReplayPreview { complete, .. } => Some(*complete),
+                        | SessionEvent::ReplayPreview { complete, .. }
+                        | SessionEvent::MultiviewFrame { complete, .. } => Some(*complete),
                         SessionEvent::FrozenStillResponse { response } => {
                             runtime.apply_frozen_still_response(response);
                             Some(true)
@@ -3125,7 +3164,8 @@ fn receive_command_event(
         if let SessionEvent::MonitorFrame { complete, .. }
         | SessionEvent::TitlePreview { complete, .. }
         | SessionEvent::ScenePreview { complete, .. }
-        | SessionEvent::ReplayPreview { complete, .. } = event
+        | SessionEvent::ReplayPreview { complete, .. }
+        | SessionEvent::MultiviewFrame { complete, .. } = event
         {
             if complete {
                 publication.update(runtime, *deferred_rejections)?;
@@ -3447,7 +3487,9 @@ fn intent_payload(
         }
         StudioIntent::RequestMultiviewState
         | StudioIntent::SetMultiview { .. }
-        | StudioIntent::ClearMultiview { .. } => {
+        | StudioIntent::ClearMultiview { .. }
+        | StudioIntent::MultiviewFrame(_)
+        | StudioIntent::MultiviewPreview { .. } => {
             return Err("A multiview request is not a command".to_owned());
         }
         StudioIntent::SetAliasEffects { input, effects } => CommandPayload::SetAliasEffects {
@@ -4239,6 +4281,13 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
             state.multiviews = runtime.multiviews().to_vec();
             state.multiview_error = runtime.multiview_error().map(str::to_owned);
             state.multiview_pending = runtime.multiview_pending();
+            state.multiview_frames = std::array::from_fn(|index| {
+                let slot = u8::try_from(index + 1).ok()?;
+                runtime
+                    .session()
+                    .latest_multiview_frame(slot)
+                    .map(|(image, _)| image.clone())
+            });
             state.recording_desired = recording_desired_slots(view);
         }
         state.view = view;
@@ -9826,6 +9875,33 @@ mod tests {
             let queued: Vec<_> = pending.intents.iter().cloned().collect();
             assert_eq!(queued, vec![StudioIntent::ReplayPreview(replay.clone())]);
             assert!(intent_payload(StudioIntent::ReplayPreview(replay), None).is_err());
+            // A live multiview output frame is latest-wins too.
+            let frame = fm_protocol::MultiviewFrameRequest {
+                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                request_id: "studio-multiview-frame-1-5".to_owned(),
+                slot: 1,
+                width: 320,
+                height: 180,
+            };
+            pending
+                .push(StudioIntent::MultiviewFrame(frame.clone()))
+                .unwrap();
+            let queued: Vec<_> = pending.intents.iter().cloned().collect();
+            assert_eq!(queued, vec![StudioIntent::MultiviewFrame(frame.clone())]);
+            assert!(intent_payload(StudioIntent::MultiviewFrame(frame), None).is_err());
+            assert!(
+                intent_payload(
+                    StudioIntent::MultiviewPreview {
+                        slot: 1,
+                        x: 12,
+                        y: 7,
+                        width: 64,
+                        height: 36,
+                    },
+                    None,
+                )
+                .is_err()
+            );
         }
     }
 }

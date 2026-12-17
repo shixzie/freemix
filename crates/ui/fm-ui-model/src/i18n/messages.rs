@@ -1630,6 +1630,8 @@ messages! {
     MultiviewMeters => t("Audio meters"),
     MultiviewConfigured => t("Multiview {slot}: {name} ({columns}x{rows}) {sources} · {confidence} · overlays {overlays}"),
     MultiviewError => t("Multiviews unavailable: {error}"),
+    MultiviewLiveFrame => t("Live multiview"),
+    MultiviewLiveFrameHover => t("Click or touch an input tile to select it on Preview"),
     TitlePending => t("Waiting for the server…"),
     TitleOpSave => t("Save"),
     TitleOpTake => t("Take"),

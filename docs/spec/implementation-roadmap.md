@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.184 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.185 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1669,8 +1669,21 @@ enabled overlays, and answers as bounded QOI `multiview_frame` parts; it
 requires `ViewStatus`, shares the preview rate, and is raw-session only.
 `freemix-cli remote-multiview-frame` writes one live frame as PNG or PPM.
 Process tests cover live Cut updates, overlays, viewer access, and an
-unconfigured-slot refusal. Remaining gaps: confidence-view display/output
-options and click/touch dispatch to the engine remain absent, so item 7 and
+unconfigured-slot refusal. Protocol 2.185 adds click/touch-to-Preview
+dispatch: `fm-compositor::hit_test_multiview` maps a rendered frame pixel
+through the definition's exact confidence-mode geometry, `multiview_request`
+gains `action=preview` (`slot`, `x`, `y`, `width`, `height`) with explicit
+role checks (`ViewStatus` for reads, `EditProject` for set/clear,
+`SelectPreview` for clicks), and `multiview_response` reports `selected` when
+an input cell's realized Selection is accepted. The daemon executes
+`SelectPreview` as the session principal, refuses Program, Preview, Mix,
+empty, and unconfigured cells without changing Preview, and Studio's Outputs
+panel plus `freemix-cli remote-multiview ... preview` map click/touch or
+coordinates back to the engine; `fm-client` assembles per-slot live frames.
+Tests cover role refusals, all three confidence hit-test geometries, live
+client frame assembly, pointer-to-pixel mapping, and the daemon click changing
+Preview. Remaining gap: dedicated confidence-view display/output routing
+options beyond the configured multiview frame remain absent, so item 7 and
 `SW-011` remain planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio

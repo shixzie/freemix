@@ -32,6 +32,13 @@ fn parse_mix(value: &str) -> Result<u8, CodecError> {
         .ok_or_else(|| invalid("mix", value))
 }
 
+/// Parses a canonical decimal coordinate or dimension that fits a `u16`.
+pub(super) fn decode_coordinate(value: &str) -> Result<u16, CodecError> {
+    super::value::parse_canonical_u64(value)
+        .and_then(|value| u16::try_from(value).ok())
+        .ok_or_else(|| invalid("coordinate", value))
+}
+
 pub(super) fn source_token(source: WireMultiviewSource) -> String {
     match source {
         WireMultiviewSource::Program => "program".to_owned(),

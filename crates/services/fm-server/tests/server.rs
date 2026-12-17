@@ -972,3 +972,85 @@ fn scene_previews_need_edit_project_and_share_the_preview_rate() {
         Err(SessionError::ProtocolMismatch { .. })
     ));
 }
+
+/// SW-011, Protocols 2.182 and 2.185: multiview reads need `ViewStatus`,
+/// edits need `EditProject`, and click-to-Preview needs `SelectPreview`.
+#[test]
+fn multiview_requests_split_read_edit_and_preview_authority() {
+    use fm_protocol::{MultiviewOperation, MultiviewRequest};
+
+    let limits = SessionLimits {
+        inbound_commands: RateLimit::new(3, 100),
+        ..SessionLimits::default()
+    };
+    let server = ready_server(config().with_session_limits(limits));
+    let session_for = |role: Role, auth_role: AuthRole| {
+        server
+            .handshake(&hello(role, None), &principal(auth_role), 0)
+            .unwrap()
+            .session
+    };
+    let request = |operation| MultiviewRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "mv-1".into(),
+        operation,
+    };
+    let status = request(MultiviewOperation::Status);
+    let clear = request(MultiviewOperation::Clear { slot: 1 });
+    let preview = request(MultiviewOperation::Preview {
+        slot: 1,
+        x: 12,
+        y: 7,
+        width: 64,
+        height: 36,
+    });
+
+    let mut viewer = session_for(Role::Viewer, AuthRole::Viewer);
+    viewer.admit_multiview(&status, 10, 0).unwrap();
+    assert!(matches!(
+        viewer.admit_multiview(&clear, 10, 0),
+        Err(SessionError::Authorization(_))
+    ));
+    assert!(matches!(
+        viewer.admit_multiview(&preview, 10, 0),
+        Err(SessionError::Authorization(_))
+    ));
+
+    let mut operator = session_for(Role::Operator, AuthRole::Operator);
+    operator.admit_multiview(&status, 10, 0).unwrap();
+    operator.admit_multiview(&preview, 10, 0).unwrap();
+    assert!(matches!(
+        operator.admit_multiview(&clear, 10, 0),
+        Err(SessionError::Authorization(_))
+    ));
+
+    let mut graphics = session_for(Role::Graphics, AuthRole::Graphics);
+    graphics.admit_multiview(&clear, 10, 0).unwrap();
+    assert!(matches!(
+        graphics.admit_multiview(&preview, 10, 0),
+        Err(SessionError::Authorization(_))
+    ));
+
+    let mut admin = session_for(Role::Admin, AuthRole::Admin);
+    admin.admit_multiview(&preview, 10, 0).unwrap();
+    admin.admit_multiview(&clear, 10, 0).unwrap();
+    admin.admit_multiview(&status, 10, 0).unwrap();
+    assert_eq!(
+        admin.admit_multiview(&status, 10, 0),
+        Err(SessionError::InboundRateLimited)
+    );
+
+    let stale = MultiviewRequest {
+        protocol: ProtocolVersion::new(2, 184),
+        request_id: "mv-stale".into(),
+        operation: MultiviewOperation::Status,
+    };
+    assert!(matches!(
+        viewer.admit_multiview(&stale, 10, 0),
+        Err(SessionError::ProtocolMismatch { .. })
+    ));
+    assert!(matches!(
+        viewer.admit_multiview(&status, usize::MAX, 0),
+        Err(SessionError::CommandTooLarge { .. })
+    ));
+}

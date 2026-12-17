@@ -623,6 +623,53 @@ pub fn plan_multiview(
     Ok(MultiviewPlan { cells })
 }
 
+/// Hit-tests one pixel of a rendered multiview frame back to the source shown
+/// there, honoring the definition's confidence mode exactly as
+/// [`render_multiview_frame_with_overlays`] renders it.
+///
+/// `ConfidenceMode::None` resolves the planned cell at `(x, y)`;
+/// `ConfidenceMode::InputsOnly` resolves only an input-source cell (other
+/// cells and empty positions return `None`); and
+/// `ConfidenceMode::SingleInput(input)` resolves every pixel of the canvas to
+/// that one input.
+///
+/// # Errors
+///
+/// Returns the same definition and canvas validation errors as
+/// [`render_multiview_frame_with_overlays`].
+pub fn hit_test_multiview(
+    definition: &MultiviewDefinition,
+    canvas_width: u32,
+    canvas_height: u32,
+    x: u32,
+    y: u32,
+) -> Result<Option<MultiviewSource>, MultiviewError> {
+    definition.validate()?;
+    match definition.confidence {
+        ConfidenceMode::SingleInput(input) => {
+            let plan = plan_grid(canvas_width, canvas_height, GridLayout::one_by_one(), 1)?;
+            Ok(plan
+                .cell(0)
+                .filter(|cell| cell.contains(x, y))
+                .map(|_| MultiviewSource::Input(input)))
+        }
+        ConfidenceMode::None => {
+            let plan = plan_multiview(canvas_width, canvas_height, definition)?;
+            Ok(plan.hit_test(x, y))
+        }
+        ConfidenceMode::InputsOnly => {
+            let plan = plan_multiview(canvas_width, canvas_height, definition)?;
+            Ok(plan
+                .cells()
+                .iter()
+                .find(|cell| {
+                    cell.contains(x, y) && matches!(cell.source, MultiviewSource::Input(_))
+                })
+                .map(|cell| cell.source))
+        }
+    }
+}
+
 /// Compiles one multiview plan into a [`Scene`].
 ///
 /// Every cell becomes one enabled [`SourceLayer`] at the cell's exact position

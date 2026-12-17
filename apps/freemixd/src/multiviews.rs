@@ -100,6 +100,7 @@ impl Multiviews {
         &self,
         protocol: fm_protocol::ProtocolVersion,
         request_id: String,
+        selected: Option<WireInputId>,
         error: Option<String>,
     ) -> MultiviewResponse {
         let slots = self
@@ -118,8 +119,21 @@ impl Multiviews {
             protocol,
             request_id,
             slots,
+            selected,
             error,
         }
+    }
+
+    /// The current configured slots in a response for a click-to-Preview
+    /// operation (SW-011, Protocol 2.185).
+    pub(crate) fn preview_response(
+        &self,
+        protocol: fm_protocol::ProtocolVersion,
+        request_id: String,
+        selected: Option<WireInputId>,
+        error: Option<String>,
+    ) -> MultiviewResponse {
+        self.response(protocol, request_id, selected, error)
     }
 
     /// One configured slot's stored definition, cloned for a live frame.
@@ -141,18 +155,21 @@ impl Multiviews {
         let protocol = request.protocol;
         let request_id = request.request_id;
         match request.operation {
-            MultiviewOperation::Status => self.response(protocol, request_id, None),
+            MultiviewOperation::Status => self.response(protocol, request_id, None, None),
             MultiviewOperation::Set { slot, definition } => {
                 if !(1..=2).contains(&slot) {
                     return self.response(
                         protocol,
                         request_id,
+                        None,
                         Some("multiview slot must be 1 or 2".to_owned()),
                     );
                 }
                 let definition = match from_wire(&definition) {
                     Ok(definition) => definition,
-                    Err(error) => return self.response(protocol, request_id, Some(error)),
+                    Err(error) => {
+                        return self.response(protocol, request_id, None, Some(error));
+                    }
                 };
                 for source in &definition.sources {
                     if let MultiviewSource::Input(input) = source
@@ -161,6 +178,7 @@ impl Multiviews {
                         return self.response(
                             protocol,
                             request_id,
+                            None,
                             Some(format!("multiview input {input} does not exist")),
                         );
                     }
@@ -172,16 +190,18 @@ impl Multiviews {
                     return self.response(
                         protocol,
                         request_id,
+                        None,
                         Some(format!("multiviews could not be persisted: {error}")),
                     );
                 }
-                self.response(protocol, request_id, None)
+                self.response(protocol, request_id, None, None)
             }
             MultiviewOperation::Clear { slot } => {
                 if !(1..=2).contains(&slot) {
                     return self.response(
                         protocol,
                         request_id,
+                        None,
                         Some("multiview slot must be 1 or 2".to_owned()),
                     );
                 }
@@ -192,11 +212,18 @@ impl Multiviews {
                     return self.response(
                         protocol,
                         request_id,
+                        None,
                         Some(format!("multiviews could not be persisted: {error}")),
                     );
                 }
-                self.response(protocol, request_id, None)
+                self.response(protocol, request_id, None, None)
             }
+            MultiviewOperation::Preview { .. } => self.response(
+                protocol,
+                request_id,
+                None,
+                Some("preview is handled by the session loop".to_owned()),
+            ),
         }
     }
 
@@ -461,6 +488,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // two slots, persistence, restore, and clear
     fn two_independent_multiviews_persist_restore_and_clear() {
         let root = std::env::temp_dir().join(format!(
             "freemix-multiviews-{}-{}",
@@ -560,8 +588,12 @@ mod tests {
         assert_eq!(cleared.slots.len(), 1);
         assert_eq!(cleared.slots[0].slot, 2);
         let reloaded = Multiviews::load(&root);
-        let status =
-            reloaded.response(fm_protocol::CURRENT_PROTOCOL_VERSION, "status".into(), None);
+        let status = reloaded.response(
+            fm_protocol::CURRENT_PROTOCOL_VERSION,
+            "status".into(),
+            None,
+            None,
+        );
         assert_eq!(status.slots.len(), 1);
         assert_eq!(status.slots[0].slot, 2);
         std::fs::remove_dir_all(root).unwrap();

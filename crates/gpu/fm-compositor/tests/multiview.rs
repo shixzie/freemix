@@ -6,8 +6,8 @@ use fm_compositor::{
     MultiviewCell, MultiviewDefinition, MultiviewError, MultiviewOverlayState, MultiviewOverlays,
     MultiviewPlan, MultiviewRenderError, MultiviewSource, MultiviewSourceFrame, MultiviewTally,
     OutputTarget, Rgba8, Scene, SceneError, SourceId, SourceLayer, compile_grid_scene_fitted,
-    compile_multiview_scene, compile_scene, execute_cpu, plan_grid, plan_multiview,
-    render_multiview_frame, render_multiview_frame_with_overlays,
+    compile_multiview_scene, compile_scene, execute_cpu, hit_test_multiview, plan_grid,
+    plan_multiview, render_multiview_frame, render_multiview_frame_with_overlays,
 };
 use fm_types::InputId;
 use fm_video::ImageFrame;
@@ -1351,5 +1351,57 @@ fn multiview_rendering_honors_cells_and_confidence_modes() {
                 source: MultiviewSource::Program,
             }
         ))
+    );
+}
+
+#[test]
+fn hit_testing_honors_confidence_views_and_grid_bounds() {
+    let definition = |confidence| {
+        MultiviewDefinition::new(
+            "confidence",
+            GridLayout::new(2, 1).unwrap(),
+            vec![MultiviewSource::Program, MultiviewSource::Input(input(7))],
+            confidence,
+            MultiviewOverlays::none(),
+        )
+        .unwrap()
+    };
+    let none = definition(ConfidenceMode::None);
+    assert_eq!(
+        hit_test_multiview(&none, 10, 4, 1, 1),
+        Ok(Some(MultiviewSource::Program))
+    );
+    assert_eq!(
+        hit_test_multiview(&none, 10, 4, 8, 1),
+        Ok(Some(MultiviewSource::Input(input(7))))
+    );
+    assert_eq!(hit_test_multiview(&none, 10, 4, 10, 1), Ok(None));
+    assert_eq!(hit_test_multiview(&none, 10, 4, 1, 4), Ok(None));
+
+    let inputs_only = definition(ConfidenceMode::InputsOnly);
+    assert_eq!(hit_test_multiview(&inputs_only, 10, 4, 1, 1), Ok(None));
+    assert_eq!(
+        hit_test_multiview(&inputs_only, 10, 4, 8, 1),
+        Ok(Some(MultiviewSource::Input(input(7))))
+    );
+
+    let single = definition(ConfidenceMode::SingleInput(input(7)));
+    assert_eq!(
+        hit_test_multiview(&single, 10, 4, 0, 0),
+        Ok(Some(MultiviewSource::Input(input(7))))
+    );
+    assert_eq!(hit_test_multiview(&single, 10, 4, 10, 0), Ok(None));
+    assert_eq!(
+        hit_test_multiview(&single, 0, 4, 0, 0),
+        Err(MultiviewError::ZeroCanvasWidth)
+    );
+    assert_eq!(
+        hit_test_multiview(&none, 1, 4, 0, 0),
+        Err(MultiviewError::CanvasSmallerThanGrid {
+            width: 1,
+            height: 4,
+            columns: 2,
+            rows: 1,
+        })
     );
 }

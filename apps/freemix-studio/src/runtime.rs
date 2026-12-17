@@ -12,8 +12,8 @@ use fm_client::{
 };
 use fm_protocol::{
     AudioPluginStatusRequest, CommandMessage, CommandPayload, FrozenStillRequest,
-    FrozenStillResponse, HeartbeatMessage, ReplayPreviewRequest, ScenePreviewRequest,
-    TitlePreviewRequest,
+    FrozenStillResponse, HeartbeatMessage, MultiviewFrameRequest, ReplayPreviewRequest,
+    ScenePreviewRequest, TitlePreviewRequest,
 };
 use fm_record_doc::{BextLoudness, RecordBus, RecorderTrackMap, TrackLimits};
 use fm_ui_egui::{
@@ -393,6 +393,19 @@ impl StudioRuntime {
             && self.session.send_replay_preview(request).is_ok();
         if !sent {
             self.preview_failed = Some(request_id);
+        }
+    }
+
+    /// Sends one live multiview output frame request (SW-011, Protocol
+    /// 2.184). A request that cannot be sent is recorded for the panel;
+    /// frames are lossy and latest-wins, so it is never retried.
+    pub(crate) fn send_multiview_frame(&mut self, request: MultiviewFrameRequest) {
+        let sent = self.transport == ControlTransport::Tcp
+            && self.session.is_connected()
+            && self.session.send_multiview_frame(request).is_ok();
+        if !sent {
+            self.multiview_error =
+                Some("the live multiview frame could not be requested".to_owned());
         }
     }
 
@@ -1399,8 +1412,14 @@ impl StudioRuntime {
         self.multiview_error.clone_from(&response.error);
     }
 
-    /// Records a multiview request refusal naming `request_id`.
+    /// Records a multiview request refusal naming `request_id`. A refused
+    /// live frame request has no pending slot and records its error for the
+    /// Outputs panel directly.
     pub(crate) fn apply_multiview_error(&mut self, request_id: &str, message: String) {
+        if request_id.starts_with("studio-multiview-frame-") {
+            self.multiview_error = Some(message);
+            return;
+        }
         if self
             .multiview_request
             .as_ref()

@@ -9,6 +9,7 @@ use fm_protocol::{
     DiagnosticsRequest, DiagnosticsResponse, DurableGap, ErrorMessage, EventMessage,
     HandshakeOutcome, HeartbeatAcknowledgementMessage, InputThumbnailImage, InputThumbnailMessage,
     LineDecoder, MonitorFrameAssembler, MonitorFrameMessage, MonitorImage, MonitorTap,
+    MultiviewFrameAssembler, MultiviewFrameImage, MultiviewFrameMessage, MultiviewFrameRequest,
     RecorderStatusMessage, ReplayPreviewImage, ReplayPreviewRequest, RuntimeEventMessage,
     ScenePreviewImage, ScenePreviewRequest, SourceSyncStatusMessage, StreamStatusMessage,
     TitlePreviewAssembler, TitlePreviewFrameMessage, TitlePreviewImage, TitlePreviewRequest,
@@ -518,6 +519,15 @@ pub enum SessionEvent {
         request_id: String,
         complete: bool,
     },
+    /// One valid `multiview_frame` part arrived for `request_id` in `slot`
+    /// (SW-011, Protocol 2.184). When `complete` is `true` it finished its
+    /// group and the decoded image is available from
+    /// [`TcpSession::latest_multiview_frame`].
+    MultiviewFrame {
+        request_id: String,
+        slot: u8,
+        complete: bool,
+    },
     DurableGap {
         gap: DurableGap,
     },
@@ -647,6 +657,8 @@ pub struct TcpSession {
     latest_scene_preview: Option<(ScenePreviewImage, Instant)>,
     replay_preview_assembler: TitlePreviewAssembler,
     latest_replay_preview: Option<(ReplayPreviewImage, Instant)>,
+    multiview_assembler: MultiviewFrameAssembler,
+    latest_multiview_frames: [Option<(MultiviewFrameImage, Instant)>; 2],
     /// The latest decoded thumbnail per input and when it arrived
     /// (Protocol 2.59), at most [`MAX_RETAINED_INPUT_THUMBNAILS`].
     latest_input_thumbnails: BTreeMap<WireInputId, (InputThumbnailImage, Instant)>,
@@ -808,6 +820,8 @@ impl TcpSession {
             latest_scene_preview: None,
             replay_preview_assembler: TitlePreviewAssembler::new(),
             latest_replay_preview: None,
+            multiview_assembler: MultiviewFrameAssembler::new(),
+            latest_multiview_frames: [None, None],
             latest_input_thumbnails: BTreeMap::new(),
             latest_item_thumbnails: BTreeMap::new(),
             input_thumbnails_subscribed: false,
@@ -991,6 +1005,18 @@ impl TcpSession {
             .map(|(image, received_at)| (image, *received_at))
     }
 
+    /// The latest fully assembled and decoded live multiview output frame of
+    /// `slot` (`1` or `2`) and when it completed (SW-011, Protocol 2.184).
+    /// Cleared on disconnect.
+    #[must_use]
+    pub fn latest_multiview_frame(&self, slot: u8) -> Option<(&MultiviewFrameImage, Instant)> {
+        let index = usize::from(slot.checked_sub(1)?);
+        self.latest_multiview_frames
+            .get(index)?
+            .as_ref()
+            .map(|(image, received_at)| (image, *received_at))
+    }
+
     /// Sends one exact scene preview request (Protocol 2.32). The answer
     /// arrives later as [`SessionEvent::ScenePreview`] parts, or as a
     /// [`SessionEvent::ServerError`] naming the same `request_id`. Previews
@@ -1029,6 +1055,26 @@ impl TcpSession {
             return Err(TcpSessionError::NotConnected);
         }
         self.send_wire_wait(&WireMessage::ReplayPreviewRequest(request), None)?;
+        self.flush_wire_wait(None)
+    }
+
+    /// Sends one live multiview output frame request (SW-011, Protocol
+    /// 2.184). The answer arrives later as [`SessionEvent::MultiviewFrame`]
+    /// parts, or as a [`SessionEvent::ServerError`] naming the same
+    /// `request_id`. Frames are lossy and latest-wins.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when not connected or when encoding or writing the
+    /// request fails.
+    pub fn send_multiview_frame(
+        &mut self,
+        request: MultiviewFrameRequest,
+    ) -> Result<(), TcpSessionError> {
+        if self.connection.is_none() {
+            return Err(TcpSessionError::NotConnected);
+        }
+        self.send_wire_wait(&WireMessage::MultiviewFrameRequest(request), None)?;
         self.flush_wire_wait(None)
     }
 
@@ -2282,6 +2328,9 @@ impl TcpSession {
                     WireMessage::ReplayPreviewFrame(frame) => {
                         self.validate_replay_preview(&frame)?;
                     }
+                    WireMessage::MultiviewFrame(frame) => {
+                        self.validate_multiview_frame(&frame)?;
+                    }
                     // A page answer is lossy; the panel asks again.
                     WireMessage::PagedPage(_) => {}
                     _ => {
@@ -2530,6 +2579,16 @@ impl TcpSession {
             }
             WireMessage::TitlePreviewFrame(frame) => self.preview_part(frame, PreviewKind::Title),
             WireMessage::ReplayPreviewFrame(frame) => self.preview_part(frame, PreviewKind::Replay),
+            WireMessage::MultiviewFrame(frame) => {
+                let request_id = frame.request_id.clone();
+                let slot = frame.slot;
+                let complete = self.validate_multiview_frame(&frame)?;
+                Ok(SessionEvent::MultiviewFrame {
+                    request_id,
+                    slot,
+                    complete,
+                })
+            }
             WireMessage::PagedPage(message) => {
                 self.keep_paged_page(&message);
                 Ok(SessionEvent::PagedPage { message })
@@ -2634,7 +2693,6 @@ impl TcpSession {
             | WireMessage::CrawlStateRequest(_)
             | WireMessage::MultiviewRequest(_)
             | WireMessage::MultiviewFrameRequest(_)
-            | WireMessage::MultiviewFrame(_)
             | WireMessage::FrozenStillRequest(_)
             | WireMessage::AudioPluginStatusRequest(_)
             | WireMessage::ReelStatusRequest(_)
@@ -2881,6 +2939,8 @@ impl TcpSession {
         self.latest_scene_preview = None;
         self.replay_preview_assembler.reset();
         self.latest_replay_preview = None;
+        self.multiview_assembler.reset();
+        self.latest_multiview_frames = [None, None];
         self.latest_input_thumbnails.clear();
         self.latest_item_thumbnails.clear();
         self.input_thumbnails_subscribed = false;
@@ -3014,10 +3074,12 @@ impl TcpSession {
         let preview_open = self.title_preview_assembler.is_in_progress();
         let scene_preview_open = self.scene_preview_assembler.is_in_progress();
         let replay_preview_open = self.replay_preview_assembler.is_in_progress();
+        let multiview_open = self.multiview_assembler.is_in_progress();
         if (monitor_open && !matches!(message, WireMessage::MonitorFrame(_)))
             || (preview_open && !matches!(message, WireMessage::TitlePreviewFrame(_)))
             || (scene_preview_open && !matches!(message, WireMessage::ScenePreviewFrame(_)))
             || (replay_preview_open && !matches!(message, WireMessage::ReplayPreviewFrame(_)))
+            || (multiview_open && !matches!(message, WireMessage::MultiviewFrame(_)))
         {
             self.transition_disconnect();
             return Err(TcpSessionError::UnexpectedMessage);
@@ -3266,6 +3328,37 @@ impl TcpSession {
             Ok(None) => Ok(false),
             Ok(Some(image)) => {
                 self.latest_replay_preview = Some((image, Instant::now()));
+                Ok(true)
+            }
+            Err(_) => {
+                self.transition_disconnect();
+                Err(TcpSessionError::UnexpectedMessage)
+            }
+        }
+    }
+
+    /// Validates and assembles one `multiview_frame` part, returning whether
+    /// it completed its group. Any violation disconnects the session.
+    fn validate_multiview_frame(
+        &mut self,
+        frame: &MultiviewFrameMessage,
+    ) -> Result<bool, TcpSessionError> {
+        let valid_identity = self
+            .client
+            .session()
+            .is_some_and(|session| session.server == frame.server);
+        if !valid_identity {
+            self.transition_disconnect();
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        match self.multiview_assembler.push(frame) {
+            Ok(None) => Ok(false),
+            Ok(Some(image)) => {
+                if let Some(index) = image.slot.checked_sub(1).map(usize::from)
+                    && let Some(slot) = self.latest_multiview_frames.get_mut(index)
+                {
+                    *slot = Some((image, Instant::now()));
+                }
                 Ok(true)
             }
             Err(_) => {

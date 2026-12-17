@@ -4,8 +4,8 @@ use fm_auth::{AuthorizationDenial, CommandClass, Policy, Principal};
 use fm_control::RequiredClasses;
 use fm_protocol::{
     ClockControlRequest, CommandMessage, DiagnosticsRequest, EngineIdentity, EventCursor,
-    MultiviewFrameRequest, ProtocolVersion, ReplayPreviewRequest, ScenePreviewRequest,
-    TitlePreviewRequest,
+    MultiviewFrameRequest, MultiviewOperation, MultiviewRequest, ProtocolVersion,
+    ReplayPreviewRequest, ScenePreviewRequest, TitlePreviewRequest,
 };
 
 use crate::{RateLimit, SessionLimits};
@@ -529,6 +529,57 @@ impl Session {
         now_ms: u64,
     ) -> Result<(), SessionError> {
         self.admit_preview(request.protocol, encoded_bytes, now_ms)
+    }
+
+    /// Authorizes and accounts for one multiview state or click-to-Preview
+    /// request (SW-011, Protocols 2.182 and 2.185).
+    ///
+    /// Reading the definitions requires [`CommandClass::ViewStatus`], editing
+    /// them (`set` or `clear`) requires [`CommandClass::EditProject`], and a
+    /// `preview` click selects an input on the live switcher, so it requires
+    /// [`CommandClass::SelectPreview`]. Every operation must carry the
+    /// session's protocol, fits the command byte bound, and counts against the
+    /// inbound command rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session, authorization, protocol, size, or rate error when
+    /// the request cannot be admitted.
+    pub fn admit_multiview(
+        &mut self,
+        request: &MultiviewRequest,
+        encoded_bytes: usize,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        self.ensure_connected()?;
+        let class = match request.operation {
+            MultiviewOperation::Status => CommandClass::ViewStatus,
+            MultiviewOperation::Set { .. } | MultiviewOperation::Clear { .. } => {
+                CommandClass::EditProject
+            }
+            MultiviewOperation::Preview { .. } => CommandClass::SelectPreview,
+        };
+        self.policy.authorize(&self.principal, class)?;
+        if request.protocol != self.protocol {
+            return Err(SessionError::ProtocolMismatch {
+                expected: self.protocol,
+                received: request.protocol,
+            });
+        }
+        if encoded_bytes > self.limits.max_command_bytes {
+            return Err(SessionError::CommandTooLarge {
+                size: encoded_bytes,
+                maximum: self.limits.max_command_bytes,
+            });
+        }
+        if !self
+            .inbound_window
+            .has_capacity(now_ms, self.limits.inbound_commands)
+        {
+            return Err(SessionError::InboundRateLimited);
+        }
+        self.inbound_window.record();
+        Ok(())
     }
 
     /// Admits one live multiview frame request (SW-011, Protocol 2.184).

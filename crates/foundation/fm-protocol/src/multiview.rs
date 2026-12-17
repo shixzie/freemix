@@ -142,7 +142,7 @@ pub struct MultiviewFrameImage {
     pub rgba: Arc<[u8]>,
 }
 
-/// One multiview state operation (SW-011, Protocol 2.182).
+/// One multiview state operation (SW-011, Protocols 2.182 and 2.185).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MultiviewOperation {
     Status,
@@ -152,6 +152,17 @@ pub enum MultiviewOperation {
     },
     Clear {
         slot: u8,
+    },
+    /// Hit-tests the pixel `(x, y)` of a configured slot rendered at
+    /// `width`x`height` and selects the cell's input on Preview (Protocol
+    /// 2.185). Only an input cell is selectable; Program, Preview, and Mix
+    /// cells return a refusal without changing Preview.
+    Preview {
+        slot: u8,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
     },
 }
 
@@ -170,6 +181,9 @@ pub struct MultiviewResponse {
     pub request_id: String,
     /// Configured slots, strictly ascending by slot.
     pub slots: Vec<WireMultiviewSlot>,
+    /// The input a `preview` operation selected on Preview, when accepted
+    /// (Protocol 2.185).
+    pub selected: Option<WireInputId>,
     /// Why the operation was refused, without changing the stored slots.
     pub error: Option<String>,
 }

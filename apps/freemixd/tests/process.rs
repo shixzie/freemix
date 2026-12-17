@@ -8451,7 +8451,7 @@ fn live_multiview_frame_request_routes_realized_show_and_overlays() {
         .get_ref()
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    graphics.handshake_as(Role::Operator, None);
+    graphics.handshake_as(Role::Admin, None);
 
     let definition = |overlays: WireMultiviewOverlays| WireMultiviewDefinition {
         name: "Live".into(),
@@ -8603,6 +8603,281 @@ fn live_multiview_frame_request_routes_realized_show_and_overlays() {
     assert_eq!((viewer_frame.width, viewer_frame.height), (64, 36));
     drop(viewer);
     drop(graphics);
+    daemon.stop();
+}
+
+/// SW-011, Protocol 2.185: a multiview click hit-tests the rendered cell,
+/// dispatches `SelectPreview` as the peer, honors confidence views, and splits
+/// edit, preview, and read authority across roles.
+#[test]
+#[allow(clippy::too_many_lines)] // configure slots, click cells, and check refusals
+fn live_multiview_preview_click_selects_preview_cell_and_checks_authority() {
+    use fm_protocol::{
+        ErrorMessage, MultiviewFrameAssembler, MultiviewFrameImage, MultiviewFrameRequest,
+        MultiviewOperation, MultiviewRequest, MultiviewResponse, WireMultiviewConfidence,
+        WireMultiviewDefinition, WireMultiviewOverlays, WireMultiviewSource,
+    };
+
+    let directory = TestDirectory::new("multiview-preview");
+    let project_path = directory.project_path();
+    create_project(&project_path);
+    let daemon = Daemon::start_without_once(&project_path);
+    let mut admin = daemon.connect();
+    admin
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    admin.handshake_as(Role::Admin, None);
+
+    let exchange = |client: &mut Client,
+                    operation: MultiviewOperation,
+                    request_id: &str|
+     -> Result<MultiviewResponse, ErrorMessage> {
+        client.send(&WireMessage::MultiviewRequest(MultiviewRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            operation,
+        }));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match client.receive() {
+                WireMessage::MultiviewResponse(response) if response.request_id == request_id => {
+                    return Ok(response);
+                }
+                WireMessage::Error(error) if error.request_id.as_deref() == Some(request_id) => {
+                    return Err(error);
+                }
+                _ => {}
+            }
+        }
+        panic!("timed out waiting for multiview answer {request_id}");
+    };
+    let configure = |client: &mut Client,
+                     slot: u8,
+                     columns: u8,
+                     rows: u8,
+                     sources: Vec<WireMultiviewSource>,
+                     confidence: WireMultiviewConfidence,
+                     request_id: &str| {
+        exchange(
+            client,
+            MultiviewOperation::Set {
+                slot,
+                definition: WireMultiviewDefinition {
+                    name: format!("Slot {slot}"),
+                    columns,
+                    rows,
+                    sources,
+                    confidence,
+                    overlays: WireMultiviewOverlays::NONE,
+                },
+            },
+            request_id,
+        )
+        .unwrap_or_else(|error| panic!("configure failed: {error:?}"))
+    };
+    let click = |client: &mut Client,
+                 slot: u8,
+                 x: u16,
+                 y: u16,
+                 width: u16,
+                 height: u16,
+                 request_id: &str| {
+        exchange(
+            client,
+            MultiviewOperation::Preview {
+                slot,
+                x,
+                y,
+                width,
+                height,
+            },
+            request_id,
+        )
+    };
+    let request_frame = |client: &mut Client,
+                         request_id: &str,
+                         slot: u8,
+                         width: u16,
+                         height: u16|
+     -> MultiviewFrameImage {
+        client.send(&WireMessage::MultiviewFrameRequest(MultiviewFrameRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            slot,
+            width,
+            height,
+        }));
+        let mut assembler = MultiviewFrameAssembler::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match client.receive() {
+                WireMessage::MultiviewFrame(part) if part.request_id == request_id => {
+                    if let Some(image) = assembler.push(&part).expect("valid frame part") {
+                        return image;
+                    }
+                }
+                WireMessage::Error(error) if error.request_id.as_deref() == Some(request_id) => {
+                    panic!("multiview frame refused: {:?}", error.error);
+                }
+                _ => {}
+            }
+        }
+        panic!("timed out waiting for multiview frame {request_id}");
+    };
+    let pixel = |image: &MultiviewFrameImage, x: u32, y: u32| -> [u8; 4] {
+        let start = usize::try_from((y * u32::from(image.width) + x) * 4).unwrap();
+        let slice = &image.rgba[start..start + 4];
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+
+    configure(
+        &mut admin,
+        1,
+        2,
+        1,
+        vec![
+            WireMultiviewSource::Program,
+            WireMultiviewSource::Input(input(3)),
+        ],
+        WireMultiviewConfidence::None,
+        "mvp-set-1",
+    );
+    configure(
+        &mut admin,
+        2,
+        1,
+        1,
+        vec![WireMultiviewSource::Preview],
+        WireMultiviewConfidence::None,
+        "mvp-set-2",
+    );
+
+    // Clicking the right Input cell selects it on Preview; slot 2 shows the
+    // realized Preview picture change.
+    let selected = click(&mut admin, 1, 48, 20, 64, 36, "mvp-input-3").unwrap();
+    assert_eq!(selected.selected, Some(input(3)), "{selected:?}");
+    assert!(selected.error.is_none());
+    let preview = request_frame(&mut admin, "mvp-frame-3", 2, 32, 18);
+    assert_eq!(pixel(&preview, 8, 8), [210, 90, 30, 255]);
+
+    // The Program cell is not an input tile to select; it changes nothing.
+    let program = click(&mut admin, 1, 4, 4, 64, 36, "mvp-program").unwrap();
+    assert_eq!(program.selected, None);
+    assert!(
+        program
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("not selectable")),
+        "{program:?}"
+    );
+    let preview = request_frame(&mut admin, "mvp-frame-1", 2, 32, 18);
+    assert_eq!(pixel(&preview, 8, 8), [210, 90, 30, 255]);
+
+    // Inputs-only confidence draws only input cells; Program's cell is empty.
+    configure(
+        &mut admin,
+        2,
+        2,
+        1,
+        vec![
+            WireMultiviewSource::Program,
+            WireMultiviewSource::Input(input(3)),
+        ],
+        WireMultiviewConfidence::InputsOnly,
+        "mvp-inputs-only",
+    );
+    let empty = click(&mut admin, 2, 4, 4, 64, 36, "mvp-empty").unwrap();
+    assert_eq!(empty.selected, None);
+    assert!(
+        empty
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("no multiview cell")),
+        "{empty:?}"
+    );
+    let selected = click(&mut admin, 2, 48, 20, 64, 36, "mvp-inputs-only-cell").unwrap();
+    assert_eq!(selected.selected, Some(input(3)));
+
+    // Single-input confidence maps every pixel to that input.
+    configure(
+        &mut admin,
+        2,
+        2,
+        1,
+        vec![
+            WireMultiviewSource::Program,
+            WireMultiviewSource::Input(input(3)),
+        ],
+        WireMultiviewConfidence::SingleInput(input(3)),
+        "mvp-single",
+    );
+    let selected = click(&mut admin, 2, 4, 4, 64, 36, "mvp-single-click").unwrap();
+    assert_eq!(selected.selected, Some(input(3)), "{selected:?}");
+
+    // A Mix cell is not selectable on Preview and changes nothing.
+    configure(
+        &mut admin,
+        2,
+        1,
+        1,
+        vec![WireMultiviewSource::Mix(1)],
+        WireMultiviewConfidence::None,
+        "mvp-mix",
+    );
+    let mix = click(&mut admin, 2, 8, 8, 64, 36, "mvp-mix-click").unwrap();
+    assert_eq!(mix.selected, None);
+    assert!(
+        mix.error
+            .as_deref()
+            .is_some_and(|error| error.contains("not selectable")),
+        "{mix:?}"
+    );
+
+    // A Viewer may read multiview state, but neither edit nor click Preview.
+    let mut viewer = daemon.connect();
+    viewer
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    viewer.handshake_as(Role::Viewer, None);
+    let status = exchange(&mut viewer, MultiviewOperation::Status, "mvp-viewer-status")
+        .expect("a viewer may read definitions");
+    assert_eq!(status.slots.len(), 2);
+    let denied = click(&mut viewer, 1, 48, 20, 64, 36, "mvp-viewer-click")
+        .expect_err("a viewer lacks select_preview");
+    assert_eq!(denied.error.code, "permission_denied", "{denied:?}");
+    let denied = exchange(
+        &mut viewer,
+        MultiviewOperation::Clear { slot: 2 },
+        "mvp-viewer-clear",
+    )
+    .expect_err("a viewer lacks edit_project");
+    assert_eq!(denied.error.code, "permission_denied", "{denied:?}");
+    drop(viewer);
+
+    // An operator may click Preview but may not edit persisted definitions.
+    let mut operator = daemon.connect();
+    operator
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    operator.handshake_as(Role::Operator, None);
+    let denied = exchange(
+        &mut operator,
+        MultiviewOperation::Clear { slot: 2 },
+        "mvp-operator-clear",
+    )
+    .expect_err("an operator lacks edit_project");
+    assert_eq!(denied.error.code, "permission_denied", "{denied:?}");
+    let selected = click(&mut operator, 1, 48, 20, 64, 36, "mvp-operator-click").unwrap();
+    assert_eq!(selected.selected, Some(input(3)));
+    drop(operator);
+
+    drop(admin);
     daemon.stop();
 }
 

@@ -1871,6 +1871,72 @@ fn replay_previews_are_requested_assembled_and_atomic() {
     server_thread.join().unwrap();
 }
 
+/// SW-011, Protocol 2.184: a live multiview frame request goes out exactly
+/// and its QOI parts assemble into the slot's decoded image.
+#[test]
+fn multiview_frames_are_requested_assembled_and_atomic() {
+    use fm_protocol::{MultiviewFrameRequest, encode_qoi_rgb, multiview_frame_parts};
+
+    let width = 320_u16;
+    let height = 180_u16;
+    let rgb: Vec<u8> = (0..u32::from(width) * u32::from(height))
+        .flat_map(|index| {
+            let [a, b, c, _] = index.wrapping_mul(2_654_435_761).to_le_bytes();
+            [a, b, c]
+        })
+        .collect();
+    let qoi = encode_qoi_rgb(width, height, &rgb, usize::from(width) * 3, 3).unwrap();
+    let parts: Vec<WireMessage> =
+        multiview_frame_parts(&server(), "mv-frame-4", 2, 9, width, height, &qoi)
+            .into_iter()
+            .map(WireMessage::MultiviewFrame)
+            .collect();
+    let request = MultiviewFrameRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "mv-frame-4".into(),
+        slot: 2,
+        width,
+        height,
+    };
+    let expected_request = request.clone();
+    let records = parts.clone();
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        assert_eq!(
+            peer.receive(),
+            WireMessage::MultiviewFrameRequest(expected_request)
+        );
+        peer.send_all(&records);
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    session.send_multiview_frame(request).unwrap();
+
+    for index in 0..parts.len() {
+        let complete = index + 1 == parts.len();
+        assert_eq!(
+            session.receive().unwrap(),
+            SessionEvent::MultiviewFrame {
+                request_id: "mv-frame-4".into(),
+                slot: 2,
+                complete,
+            }
+        );
+        assert_eq!(session.latest_multiview_frame(2).is_some(), complete);
+    }
+    let (image, _) = session.latest_multiview_frame(2).unwrap();
+    assert_eq!((image.slot, image.frame), (2, 9));
+    assert_eq!((image.width, image.height), (width, height));
+    let expected: Vec<u8> = rgb
+        .chunks_exact(3)
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+        .collect();
+    assert_eq!(&*image.rgba, expected.as_slice());
+    assert!(session.latest_multiview_frame(1).is_none());
+    server_thread.join().unwrap();
+}
+
 /// IN-001, Protocol 2.47: a capture devices request goes out exactly and
 /// its reply surfaces as [`SessionEvent::CaptureDevices`] and in the model.
 #[test]

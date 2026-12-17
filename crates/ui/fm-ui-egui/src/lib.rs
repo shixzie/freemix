@@ -20,10 +20,10 @@
 use egui::{CentralPanel, Event, Frame, Key, Margin, Modifiers, Panel, Stroke, Ui, Vec2};
 use fm_protocol::{
     AudioMetersMessage, AudioPluginStatusRequest, CommandPayload, LiveInputSource,
-    ManualTransitionKind, ManualTransitionPosition, MonitorImage, RecorderRealizedState,
-    RecorderStatusSample, ReplayPreviewRequest, ScenePreviewRequest, StreamStatusMessage,
-    TitlePreviewImage, TitlePreviewRequest, WireOverlayChannelId, WireRecorderSlot,
-    WireStingerSlotId, WireStreamTargetId,
+    ManualTransitionKind, ManualTransitionPosition, MonitorImage, MultiviewFrameImage,
+    MultiviewFrameRequest, RecorderRealizedState, RecorderStatusSample, ReplayPreviewRequest,
+    ScenePreviewRequest, StreamStatusMessage, TitlePreviewImage, TitlePreviewRequest,
+    WireOverlayChannelId, WireRecorderSlot, WireStingerSlotId, WireStreamTargetId,
 };
 use fm_protocol::{
     AutoTransitionKind, MediaOperation, OverlayTransitionKind, TransitionFavoriteStatus,
@@ -676,6 +676,20 @@ pub enum StudioIntent {
     /// command: the answer arrives in [`StudioUiState::replay_preview`] or
     /// [`StudioUiState::replay_preview_failed`].
     ReplayPreview(ReplayPreviewRequest),
+    /// Asks for one configured multiview slot's live output frame (SW-011,
+    /// Protocol 2.184). Not a command: the answer arrives in
+    /// [`StudioUiState::multiview_frames`].
+    MultiviewFrame(MultiviewFrameRequest),
+    /// Click or touch pixel `(x, y)` of a configured multiview slot's
+    /// rendered frame to select its input cell on Preview (SW-011, Protocol
+    /// 2.185). Not a command: the answer updates the multiview error state.
+    MultiviewPreview {
+        slot: u8,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+    },
     /// Asks for one audio target's plugin chain (Protocol 2.129, AU-006).
     /// Not a command: the answer arrives in
     /// [`StudioUiState::audio_plugin_status`].
@@ -1002,6 +1016,9 @@ pub struct StudioUiState {
     pub multiview_error: Option<String>,
     /// Whether a multiview request is awaiting its answer.
     pub multiview_pending: bool,
+    /// The latest assembled live output frame per multiview slot (SW-011,
+    /// Protocol 2.184), slot order.
+    pub multiview_frames: [Option<MultiviewFrameImage>; 2],
     /// The latest title animation phases (`title_phases`, Protocol 2.90):
     /// what the TITLES timeline strip's playhead follows. `None` until the
     /// daemon sends one.
@@ -1143,6 +1160,7 @@ impl StudioUiState {
             multiviews: Vec::new(),
             multiview_error: None,
             multiview_pending: false,
+            multiview_frames: [None, None],
             title_phases: None,
             replay: None,
             reels: Vec::new(),

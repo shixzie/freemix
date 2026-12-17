@@ -1,17 +1,41 @@
-//! The Outputs panel's two independent multiview editors (SW-011, Protocol
-//! 2.182). Definitions are validated and persisted by the daemon; this panel
-//! reads the replicated state and sends one set or clear request per click.
+//! The Outputs panel's two independent multiview editors and live frames
+//! (SW-011, Protocols 2.182, 2.184, and 2.185). Definitions are validated
+//! and persisted by the daemon; this panel reads the replicated state, sends
+//! one set, clear, or click-to-Preview request per click, and shows each
+//! slot's latest live frame. Clicking or touching an input tile in that
+//! frame maps the pointer to the frame's pixel and asks the daemon to select
+//! that cell's input on Preview.
 
-use egui::{RichText, Ui};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use egui::{RichText, Sense, TextureHandle, TextureOptions, Ui};
 use fm_protocol::{
-    WireInputId, WireMultiviewConfidence, WireMultiviewDefinition, WireMultiviewOverlays,
-    WireMultiviewSlot, WireMultiviewSource,
+    CURRENT_PROTOCOL_VERSION, MultiviewFrameImage, MultiviewFrameRequest, WireInputId,
+    WireMultiviewConfidence, WireMultiviewDefinition, WireMultiviewOverlays, WireMultiviewSlot,
+    WireMultiviewSource,
 };
 use fm_ui_model::i18n::{Arg, Msg};
 
 use crate::l10n::Locale;
 use crate::theme::{muted_color, section_label};
-use crate::{StudioIntent, StudioUiState};
+use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
+
+const MULTIVIEW_FRAME_WIDTH: u16 = 320;
+const MULTIVIEW_FRAME_HEIGHT: u16 = 180;
+const MULTIVIEW_FRAME_REFRESH: Duration = Duration::from_millis(750);
+static NEXT_FRAME_REQUEST: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Uploaded live multiview frames by slot, keyed by request id so a
+    /// repaint does not upload the same picture again.
+    static MULTIVIEW_TEXTURES: RefCell<BTreeMap<u8, (String, TextureHandle)>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MultiviewDraft {
@@ -38,12 +62,14 @@ impl Default for MultiviewDraft {
     }
 }
 
-/// Local drafts for the two multiview slots and the last server state they
-/// were loaded from.
+/// Local drafts for the two multiview slots, the last server state they
+/// were loaded from, and the live-frame refresh cadence.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct MultiviewEditor {
     drafts: [MultiviewDraft; 2],
     seen: Vec<WireMultiviewSlot>,
+    frame_requested_at: Option<Instant>,
+    next_frame_slot: u8,
 }
 
 impl MultiviewEditor {
@@ -199,7 +225,95 @@ fn summary_line(l: Locale, slot: &WireMultiviewSlot) -> String {
     )
 }
 
-#[allow(clippy::too_many_lines)] // two independent slot editors
+/// Requests the next configured slot's live frame at the refresh cadence.
+fn request_live_frame(
+    ui: &Ui,
+    state: &StudioUiState,
+    editor: &mut MultiviewEditor,
+    intents: &mut Vec<StudioIntent>,
+) {
+    if !state.title_previews || state.connection_status != StudioConnectionStatus::Ready {
+        return;
+    }
+    let configured = |slot: u8| state.multiviews.iter().any(|entry| entry.slot == slot);
+    if !configured(1) && !configured(2) {
+        return;
+    }
+    ui.ctx().request_repaint_after(MULTIVIEW_FRAME_REFRESH);
+    if editor
+        .frame_requested_at
+        .is_some_and(|at| at.elapsed() < MULTIVIEW_FRAME_REFRESH)
+    {
+        return;
+    }
+    let start = if editor.next_frame_slot == 2 { 2 } else { 1 };
+    let slot = if configured(start) {
+        start
+    } else if configured(3 - start) {
+        3 - start
+    } else {
+        return;
+    };
+    let sequence = NEXT_FRAME_REQUEST.fetch_add(1, Ordering::Relaxed);
+    intents.push(StudioIntent::MultiviewFrame(MultiviewFrameRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: format!("studio-multiview-frame-{slot}-{sequence}"),
+        slot,
+        width: MULTIVIEW_FRAME_WIDTH,
+        height: MULTIVIEW_FRAME_HEIGHT,
+    }));
+    editor.frame_requested_at = Some(Instant::now());
+    editor.next_frame_slot = 3 - slot;
+}
+
+/// Maps a pointer position inside `rect` to the rendered frame's half-open,
+/// zero-based pixel coordinates. A pointer outside the picture or a
+/// zero-sized frame maps to `None`.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped to width-1/height-1
+fn preview_pixel_at(
+    rect: egui::Rect,
+    pos: egui::Pos2,
+    width: u16,
+    height: u16,
+) -> Option<(u16, u16)> {
+    if width == 0 || height == 0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return None;
+    }
+    if !rect.contains(pos) {
+        return None;
+    }
+    let x = ((pos.x - rect.left()) / rect.width() * f32::from(width))
+        .floor()
+        .clamp(0.0, f32::from(width - 1)) as u16;
+    let y = ((pos.y - rect.top()) / rect.height() * f32::from(height))
+        .floor()
+        .clamp(0.0, f32::from(height - 1)) as u16;
+    Some((x, y))
+}
+
+/// Uploads a completed live multiview frame when its request id changed and
+/// returns the texture handle to paint.
+fn upload_frame_texture(ui: &Ui, slot: u8, image: &MultiviewFrameImage) -> Option<TextureHandle> {
+    MULTIVIEW_TEXTURES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let outdated = cache
+            .get(&slot)
+            .is_none_or(|(request_id, _)| request_id != &image.request_id);
+        if outdated {
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [usize::from(image.width), usize::from(image.height)],
+                &image.rgba,
+            );
+            let texture =
+                ui.ctx()
+                    .load_texture(image.request_id.clone(), color, TextureOptions::LINEAR);
+            cache.insert(slot, (image.request_id.clone(), texture));
+        }
+        cache.get(&slot).map(|(_, texture)| texture.clone())
+    })
+}
+
+#[allow(clippy::too_many_lines)] // two independent slot editors with live frames
 pub(crate) fn draw_multiviews(
     ui: &mut Ui,
     l: Locale,
@@ -208,6 +322,7 @@ pub(crate) fn draw_multiviews(
     intents: &mut Vec<StudioIntent>,
 ) {
     editor.sync(state);
+    request_live_frame(ui, state, editor, intents);
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(section_label(l.text(Msg::MultiviewSection)));
@@ -263,66 +378,106 @@ pub(crate) fn draw_multiviews(
                 );
             }
         });
-        let draft = &mut editor.drafts[index];
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.name)
-                    .desired_width(110.0)
-                    .hint_text(l.text(Msg::MultiviewNameHint)),
-            );
-            ui.label(RichText::new(l.text(Msg::MultiviewColumns)).small());
-            ui.add(egui::DragValue::new(&mut draft.columns).range(1..=4));
-            ui.label(RichText::new(l.text(Msg::MultiviewRows)).small());
-            ui.add(egui::DragValue::new(&mut draft.rows).range(1..=4));
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.sources)
-                    .desired_width(220.0)
-                    .hint_text(l.text(Msg::MultiviewSourcesHint)),
-            );
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.confidence)
-                    .desired_width(120.0)
-                    .hint_text(l.text(Msg::MultiviewConfidenceHint)),
-            );
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut draft.overlays.labels, l.text(Msg::MultiviewLabels));
-            ui.checkbox(&mut draft.overlays.tally, l.text(Msg::MultiviewTally));
-            ui.checkbox(&mut draft.overlays.clocks, l.text(Msg::MultiviewClocks));
-            ui.checkbox(&mut draft.overlays.meters, l.text(Msg::MultiviewMeters));
-            if let Some(error) = draft.local_error {
-                ui.label(RichText::new(error).small().color(crate::theme::AMBER));
-            }
-        });
-        if ui
-            .add_enabled(
-                !state.multiview_pending,
-                egui::Button::new(l.text(Msg::MultiviewSet)),
-            )
-            .clicked()
         {
-            let sources = parse_sources(&draft.sources);
-            let confidence = parse_confidence(&draft.confidence);
-            match (sources, confidence) {
-                (Some(sources), Some(confidence)) if !draft.name.trim().is_empty() => {
-                    draft.local_error = None;
-                    intents.push(StudioIntent::SetMultiview {
-                        slot,
-                        definition: WireMultiviewDefinition {
-                            name: draft.name.trim().to_owned(),
-                            columns: draft.columns,
-                            rows: draft.rows,
-                            sources,
-                            confidence,
-                            overlays: draft.overlays,
-                        },
-                    });
+            let draft = &mut editor.drafts[index];
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.name)
+                        .desired_width(110.0)
+                        .hint_text(l.text(Msg::MultiviewNameHint)),
+                );
+                ui.label(RichText::new(l.text(Msg::MultiviewColumns)).small());
+                ui.add(egui::DragValue::new(&mut draft.columns).range(1..=4));
+                ui.label(RichText::new(l.text(Msg::MultiviewRows)).small());
+                ui.add(egui::DragValue::new(&mut draft.rows).range(1..=4));
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.sources)
+                        .desired_width(220.0)
+                        .hint_text(l.text(Msg::MultiviewSourcesHint)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.confidence)
+                        .desired_width(120.0)
+                        .hint_text(l.text(Msg::MultiviewConfidenceHint)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut draft.overlays.labels, l.text(Msg::MultiviewLabels));
+                ui.checkbox(&mut draft.overlays.tally, l.text(Msg::MultiviewTally));
+                ui.checkbox(&mut draft.overlays.clocks, l.text(Msg::MultiviewClocks));
+                ui.checkbox(&mut draft.overlays.meters, l.text(Msg::MultiviewMeters));
+                if let Some(error) = draft.local_error {
+                    ui.label(RichText::new(error).small().color(crate::theme::AMBER));
                 }
-                (None, _) => draft.local_error = Some("Invalid multiview sources"),
-                (_, None) => draft.local_error = Some("Invalid multiview confidence"),
-                _ => draft.local_error = Some("Enter a multiview name"),
+            });
+            if ui
+                .add_enabled(
+                    !state.multiview_pending,
+                    egui::Button::new(l.text(Msg::MultiviewSet)),
+                )
+                .clicked()
+            {
+                let sources = parse_sources(&draft.sources);
+                let confidence = parse_confidence(&draft.confidence);
+                match (sources, confidence) {
+                    (Some(sources), Some(confidence)) if !draft.name.trim().is_empty() => {
+                        draft.local_error = None;
+                        intents.push(StudioIntent::SetMultiview {
+                            slot,
+                            definition: WireMultiviewDefinition {
+                                name: draft.name.trim().to_owned(),
+                                columns: draft.columns,
+                                rows: draft.rows,
+                                sources,
+                                confidence,
+                                overlays: draft.overlays,
+                            },
+                        });
+                    }
+                    (None, _) => draft.local_error = Some("Invalid multiview sources"),
+                    (_, None) => draft.local_error = Some("Invalid multiview confidence"),
+                    _ => draft.local_error = Some("Enter a multiview name"),
+                }
+            }
+        }
+        let configured = state.multiviews.iter().any(|entry| entry.slot == slot);
+        if configured
+            && let Some(image) = state.multiview_frames[index].as_ref()
+            && let Some(texture) = upload_frame_texture(ui, slot, image)
+        {
+            ui.label(
+                RichText::new(l.text(Msg::MultiviewLiveFrame))
+                    .small()
+                    .color(muted_color()),
+            );
+            let width = ui.available_width().min(240.0);
+            let height = width * f32::from(image.height) / f32::from(image.width.max(1));
+            let image_response = ui.add_enabled(
+                state.can_select_preview,
+                egui::Image::new(&texture)
+                    .fit_to_exact_size(egui::vec2(width, height))
+                    .sense(Sense::click()),
+            );
+            let response = if state.can_select_preview {
+                image_response.on_hover_text(l.text(Msg::MultiviewLiveFrameHover))
+            } else {
+                image_response.on_disabled_hover_text(l.text(Msg::ReasonNoSelectPreview))
+            };
+            if response.clicked()
+                && state.can_select_preview
+                && let Some(pos) = response.interact_pointer_pos()
+                && let Some((x, y)) =
+                    preview_pixel_at(response.rect, pos, image.width, image.height)
+            {
+                intents.push(StudioIntent::MultiviewPreview {
+                    slot,
+                    x,
+                    y,
+                    width: image.width,
+                    height: image.height,
+                });
             }
         }
     }
@@ -400,5 +555,33 @@ mod tests {
         assert_eq!(editor.drafts[0].confidence, "inputs_only");
         assert!(editor.drafts[0].overlays.labels);
         assert_eq!(editor.drafts[1].name, "Multiview 2");
+    }
+
+    #[test]
+    fn pointer_positions_map_to_half_open_frame_pixels() {
+        let rect = egui::Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(90.0, 60.0));
+        assert_eq!(
+            preview_pixel_at(rect, egui::pos2(10.0, 20.0), 64, 36),
+            Some((0, 0))
+        );
+        assert_eq!(
+            preview_pixel_at(rect, egui::pos2(49.9, 39.9), 64, 36),
+            Some((31, 17))
+        );
+        assert_eq!(
+            preview_pixel_at(rect, egui::pos2(50.0, 40.0), 64, 36),
+            Some((32, 18))
+        );
+        assert_eq!(
+            preview_pixel_at(rect, egui::pos2(89.9, 59.9), 64, 36),
+            Some((63, 35))
+        );
+        assert_eq!(preview_pixel_at(rect, egui::pos2(9.9, 20.0), 64, 36), None);
+        assert_eq!(
+            preview_pixel_at(rect, egui::pos2(90.0, 20.0), 64, 36),
+            Some((63, 0))
+        );
+        assert_eq!(preview_pixel_at(rect, egui::pos2(90.1, 20.0), 64, 36), None);
+        assert_eq!(preview_pixel_at(rect, egui::pos2(10.0, 20.0), 0, 36), None);
     }
 }

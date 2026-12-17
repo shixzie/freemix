@@ -1337,12 +1337,20 @@ pub fn script(
     Ok(())
 }
 
-/// Reads or edits the daemon's two independent multiview definitions (SW-011).
+/// Reads, edits, or click-previews the daemon's two independent multiview
+/// definitions (SW-011). Reading needs a Viewer, editing needs an Admin, and
+/// click-to-Preview needs an Operator's `select_preview` permission.
 pub fn multiview(
     address: SocketAddr,
     operation: fm_protocol::MultiviewOperation,
 ) -> RemoteResult<()> {
-    let mut remote = Remote::connect(address, Role::Viewer)?;
+    let role = match operation {
+        fm_protocol::MultiviewOperation::Status => Role::Viewer,
+        fm_protocol::MultiviewOperation::Set { .. }
+        | fm_protocol::MultiviewOperation::Clear { .. } => Role::Graphics,
+        fm_protocol::MultiviewOperation::Preview { .. } => Role::Operator,
+    };
+    let mut remote = Remote::connect(address, role)?;
     let request_id = format!("cli-multiview-{}", unique_client_id()?);
     remote.write(&WireMessage::MultiviewRequest(
         fm_protocol::MultiviewRequest {
@@ -1401,6 +1409,9 @@ pub fn multiview(
                         confidence,
                         overlays
                     );
+                }
+                if let Some(selected) = response.selected {
+                    println!("multiview: selected={selected}");
                 }
                 println!("multiview: configured={}", response.slots.len());
                 return Ok(());

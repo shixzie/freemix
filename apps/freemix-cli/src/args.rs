@@ -3353,6 +3353,55 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                     let slot = parse_slot(required(&mut arguments, "multiview slot")?)?;
                     fm_protocol::MultiviewOperation::Clear { slot }
                 }
+                "preview" => {
+                    let slot = parse_slot(required(&mut arguments, "multiview slot")?)?;
+                    let x: u16 = number(&required(&mut arguments, "multiview x")?, "multiview x")?;
+                    let y: u16 = number(&required(&mut arguments, "multiview y")?, "multiview y")?;
+                    let mut width = 320_u16;
+                    let mut height = 180_u16;
+                    while let Some(option) = arguments.next() {
+                        match option.as_str() {
+                            "--width" => {
+                                width = preview_dimension(
+                                    &required(&mut arguments, "width")?,
+                                    "width",
+                                    640,
+                                )?;
+                            }
+                            "--height" => {
+                                height = preview_dimension(
+                                    &required(&mut arguments, "height")?,
+                                    "height",
+                                    360,
+                                )?;
+                            }
+                            _ => return Err(ArgsError::UnknownOption(option)),
+                        }
+                    }
+                    if x >= width {
+                        return Err(ArgsError::OutOfRange {
+                            field: "multiview x",
+                            minimum: 0,
+                            maximum: width - 1,
+                            value: x,
+                        });
+                    }
+                    if y >= height {
+                        return Err(ArgsError::OutOfRange {
+                            field: "multiview y",
+                            minimum: 0,
+                            maximum: height - 1,
+                            value: y,
+                        });
+                    }
+                    fm_protocol::MultiviewOperation::Preview {
+                        slot,
+                        x,
+                        y,
+                        width,
+                        height,
+                    }
+                }
                 "set" => {
                     let slot = parse_slot(required(&mut arguments, "multiview slot")?)?;
                     let mut name = None;
@@ -15540,5 +15589,40 @@ mod tests {
             })
         );
         assert!(parse(strings(&["remote-multiview", "127.0.0.1:9123", "set", "1"])).is_err());
+        assert_eq!(
+            parse(strings(&[
+                "remote-multiview",
+                "127.0.0.1:9123",
+                "preview",
+                "2",
+                "12",
+                "7",
+                "--width",
+                "160",
+                "--height",
+                "90",
+            ])),
+            Ok(Command::RemoteMultiview {
+                address: "127.0.0.1:9123".parse().unwrap(),
+                operation: fm_protocol::MultiviewOperation::Preview {
+                    slot: 2,
+                    x: 12,
+                    y: 7,
+                    width: 160,
+                    height: 90,
+                },
+            })
+        );
+        assert!(matches!(
+            parse(strings(&[
+                "remote-multiview",
+                "127.0.0.1:9123",
+                "preview",
+                "1",
+                "320",
+                "0",
+            ])),
+            Err(ArgsError::OutOfRange { .. })
+        ));
     }
 }

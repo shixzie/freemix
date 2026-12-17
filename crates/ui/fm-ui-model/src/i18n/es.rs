@@ -3841,6 +3841,11 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::MultiviewError,
         t("Multivistas no disponibles: {error}"),
     ),
+    (Msg::MultiviewLiveFrame, t("Multivista en vivo")),
+    (
+        Msg::MultiviewLiveFrameHover,
+        t("Haz clic o toca un mosaico de entrada para seleccionarlo en Previo"),
+    ),
     (
         Msg::TitleConflictBanner,
         t(

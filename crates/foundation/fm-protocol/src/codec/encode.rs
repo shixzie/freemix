@@ -242,6 +242,34 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                     )?;
                     record.field("overlays", definition.overlays.bits())?;
                 }
+                crate::MultiviewOperation::Preview {
+                    slot,
+                    x,
+                    y,
+                    width,
+                    height,
+                } => {
+                    let slot = super::multiview::parse_slot(&slot.to_string())?;
+                    validate_preview_size(*width, *height)?;
+                    if *x >= *width {
+                        return Err(CodecError::InvalidField {
+                            field: "x",
+                            value: x.to_string(),
+                        });
+                    }
+                    if *y >= *height {
+                        return Err(CodecError::InvalidField {
+                            field: "y",
+                            value: y.to_string(),
+                        });
+                    }
+                    record.field("action", "preview")?;
+                    record.field("slot", slot)?;
+                    record.field("x", x)?;
+                    record.field("y", y)?;
+                    record.field("width", width)?;
+                    record.field("height", height)?;
+                }
             }
         }
         WireMessage::MultiviewResponse(message) => {
@@ -253,6 +281,9 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                 "multiviews",
                 super::multiview::encode_slots(&message.slots)?,
             )?;
+            if let Some(selected) = message.selected {
+                record.field("selected", selected)?;
+            }
             if let Some(error) = &message.error {
                 record.field_str("error", error)?;
             }
