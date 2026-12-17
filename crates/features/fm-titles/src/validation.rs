@@ -1,6 +1,6 @@
 use crate::{
     Element, ElementId, ElementKind, FieldId, FieldType, FieldValue, FontError, FontFace,
-    MAX_FONT_SIZE_PX, TitleScene, TitleTemplate,
+    MAX_FONT_SIZE_PX, MAX_TEXT_OUTLINE_PX, MAX_TEXT_SHADOW_OFFSET_PX, TitleScene, TitleTemplate,
 };
 use core::fmt;
 use fm_animation::ClipError;
@@ -241,6 +241,25 @@ pub enum ValidationError {
     /// A text, clock, or ticker element carries no font style, so there is no
     /// face to rasterize with.
     MissingFontStyle(ElementId),
+    /// An outline width is zero or exceeds [`MAX_TEXT_OUTLINE_PX`].
+    TextOutlineWidth {
+        element: ElementId,
+        width_px: u32,
+    },
+    /// A drop-shadow offset exceeds [`MAX_TEXT_SHADOW_OFFSET_PX`].
+    TextShadowOffset {
+        element: ElementId,
+        offset_x_px: i32,
+        offset_y_px: i32,
+    },
+    /// Auto-fit names a zero minimum or a minimum above the style's font size.
+    AutoFitMinimum {
+        element: ElementId,
+        min_size_px: u32,
+        maximum: u32,
+    },
+    /// Auto-fit has no font size to fit from.
+    AutoFitWithoutFont(ElementId),
     UnknownField {
         element: ElementId,
         field: FieldId,
@@ -392,6 +411,37 @@ fn validate_element(
         }
         None if needs_font => errors.push(ValidationError::MissingFontStyle(element.id)),
         None => {}
+    }
+    if let Some(outline) = element.style.outline
+        && (outline.width_px == 0 || outline.width_px > MAX_TEXT_OUTLINE_PX)
+    {
+        errors.push(ValidationError::TextOutlineWidth {
+            element: element.id,
+            width_px: outline.width_px,
+        });
+    }
+    if let Some(shadow) = element.style.shadow
+        && (shadow.offset_x_px.unsigned_abs() > MAX_TEXT_SHADOW_OFFSET_PX.unsigned_abs()
+            || shadow.offset_y_px.unsigned_abs() > MAX_TEXT_SHADOW_OFFSET_PX.unsigned_abs())
+    {
+        errors.push(ValidationError::TextShadowOffset {
+            element: element.id,
+            offset_x_px: shadow.offset_x_px,
+            offset_y_px: shadow.offset_y_px,
+        });
+    }
+    if let Some(auto_fit) = element.style.auto_fit {
+        match element.style.font.as_ref() {
+            Some(font) if auto_fit.min_size_px == 0 || auto_fit.min_size_px > font.size_px => {
+                errors.push(ValidationError::AutoFitMinimum {
+                    element: element.id,
+                    min_size_px: auto_fit.min_size_px,
+                    maximum: font.size_px,
+                });
+            }
+            Some(_) => {}
+            None => errors.push(ValidationError::AutoFitWithoutFont(element.id)),
+        }
     }
 
     match element.kind {

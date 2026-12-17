@@ -5,10 +5,10 @@
 //! found they skip, unless `FM_REQUIRE_FONT=1` makes absence a failure.
 
 use fm_titles::{
-    Alignment, AssetCatalog, Bounds, Color, Degradation, DegradedElement, Element, ElementId,
-    ElementKind, FieldDefinition, FieldId, FieldValue, FontStyle, HorizontalAlignment,
-    MAX_GLYPHS_PER_ELEMENT, ReferenceRenderer, Style, TemplateId, TickerDirection, TickerSpec,
-    TitleId, TitleTemplate, VerticalAlignment,
+    Alignment, AssetCatalog, AutoFit, Bounds, Color, Degradation, DegradedElement, Element,
+    ElementId, ElementKind, FieldDefinition, FieldId, FieldValue, FontStyle, HorizontalAlignment,
+    MAX_GLYPHS_PER_ELEMENT, ReferenceRenderer, Style, TemplateId, TextOutline, TextShadow,
+    TickerDirection, TickerSpec, TitleId, TitleTemplate, VerticalAlignment,
 };
 use std::fs;
 use std::num::NonZeroU128;
@@ -111,6 +111,7 @@ fn text_style(size_px: u32, fill: Color, alignment: Alignment) -> Style {
             size_px,
         }),
         alignment,
+        ..Style::default()
     }
 }
 
@@ -522,5 +523,168 @@ fn text_over_the_element_cap_degrades_one_element_not_the_frame() {
             .report
             .degraded,
         Vec::new()
+    );
+}
+
+fn render_text_style(
+    assets: &AssetCatalog,
+    text: &str,
+    canvas: (u32, u32),
+    bounds: Bounds,
+    style: Style,
+) -> (Vec<u8>, fm_titles::RenderReport) {
+    let scene = scene_of(text, canvas.0, canvas.1, text_element(bounds, style))
+        .instantiate(TitleId::new(NonZeroU128::new(1).unwrap()))
+        .expect("valid template");
+    let output = ReferenceRenderer
+        .render(&scene, 0, assets)
+        .expect("frame renders");
+    (output.frame.pixels().to_vec(), output.report)
+}
+
+fn color_bounds(pixels: &[u8], width: u32, color: [u8; 4]) -> Option<(u32, u32, u32, u32)> {
+    let mut bounds: Option<(u32, u32, u32, u32)> = None;
+    for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        if *pixel != color {
+            continue;
+        }
+        let index = u32::try_from(index).unwrap();
+        let (x, y) = (index % width, index / width);
+        bounds = Some(match bounds {
+            None => (x, y, x, y),
+            Some((x0, y0, x1, y1)) => (x0.min(x), y0.min(y), x1.max(x), y1.max(y)),
+        });
+    }
+    bounds
+}
+
+#[test]
+fn text_outline_dilates_ink_and_shadow_offsets_it() {
+    let Some(assets) = catalog() else { return };
+    let bounds = Bounds {
+        x: 20,
+        y: 20,
+        width: 140,
+        height: 90,
+    };
+    let white = [255, 255, 255, 255];
+    let red = [255, 0, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let base_style = text_style(
+        40,
+        Color::new(255, 255, 255, 255),
+        Alignment {
+            horizontal: HorizontalAlignment::Center,
+            vertical: VerticalAlignment::Center,
+        },
+    );
+    let (base, base_report) =
+        render_text_style(&assets, "H", (180, 130), bounds, base_style.clone());
+    assert_eq!(base_report.degraded, Vec::new());
+    let base_ink = ink_bounds(&base, 180).expect("baseline glyph has ink");
+    assert!(color_bounds(&base, 180, white).is_some());
+    assert!(color_bounds(&base, 180, red).is_none());
+    assert!(color_bounds(&base, 180, blue).is_none());
+
+    let mut outline_style = base_style.clone();
+    outline_style.outline = Some(TextOutline {
+        color: Color::new(255, 0, 0, 255),
+        width_px: 2,
+    });
+    let (outlined, outlined_report) =
+        render_text_style(&assets, "H", (180, 130), bounds, outline_style);
+    assert_eq!(outlined_report.degraded, Vec::new());
+    assert_eq!(
+        ink_bounds(&outlined, 180),
+        Some((
+            base_ink.0 - 2,
+            base_ink.1 - 2,
+            base_ink.2 + 2,
+            base_ink.3 + 2
+        ))
+    );
+    assert!(color_bounds(&outlined, 180, red).is_some());
+    assert!(color_bounds(&outlined, 180, white).is_some());
+
+    let mut shadow_style = base_style.clone();
+    shadow_style.shadow = Some(TextShadow {
+        color: Color::new(0, 0, 255, 255),
+        offset_x_px: 4,
+        offset_y_px: 3,
+    });
+    let (shadowed, _) = render_text_style(&assets, "H", (180, 130), bounds, shadow_style);
+    assert_eq!(
+        ink_bounds(&shadowed, 180),
+        Some((base_ink.0, base_ink.1, base_ink.2 + 4, base_ink.3 + 3))
+    );
+    assert!(color_bounds(&shadowed, 180, blue).is_some());
+    assert!(color_bounds(&shadowed, 180, white).is_some());
+
+    let mut both_style = base_style;
+    both_style.outline = Some(TextOutline {
+        color: Color::new(255, 0, 0, 255),
+        width_px: 2,
+    });
+    both_style.shadow = Some(TextShadow {
+        color: Color::new(0, 0, 255, 255),
+        offset_x_px: 4,
+        offset_y_px: 3,
+    });
+    let (both, both_report) = render_text_style(&assets, "H", (180, 130), bounds, both_style);
+    assert_eq!(both_report.degraded, Vec::new());
+    let blue_ink = color_bounds(&both, 180, blue).expect("shadow composites");
+    let red_ink = color_bounds(&both, 180, red).expect("outline composites");
+    assert!(blue_ink.3 >= red_ink.3);
+    assert!(blue_ink.2 >= red_ink.2);
+    assert!(ink_bounds(&both, 180).unwrap().2 >= base_ink.2 + 4);
+    assert!(color_bounds(&both, 180, white).is_some());
+}
+
+#[test]
+fn text_auto_fit_shrinks_to_the_largest_fitting_size_and_reports_its_floor() {
+    let Some(assets) = catalog() else { return };
+    let bounds = Bounds {
+        x: 0,
+        y: 0,
+        width: 120,
+        height: 24,
+    };
+    let base = text_style(40, Color::new(255, 255, 255, 255), Alignment::default());
+    let mut fitted_style = base.clone();
+    fitted_style.auto_fit = Some(AutoFit { min_size_px: 8 });
+    let (fitted, fitted_report) =
+        render_text_style(&assets, "MMMM MMMM MMMM", (120, 24), bounds, fitted_style);
+    assert_eq!(fitted_report.degraded, Vec::new());
+    let matched = (8..40).find(|size| {
+        let style = text_style(*size, Color::new(255, 255, 255, 255), Alignment::default());
+        render_text_style(&assets, "MMMM MMMM MMMM", (120, 24), bounds, style).0 == fitted
+    });
+    assert!(
+        matched.is_some(),
+        "auto-fit output must equal an explicit smaller font size"
+    );
+    let full = render_text_style(&assets, "MMMM MMMM MMMM", (120, 24), bounds, base).0;
+    assert_ne!(fitted, full);
+
+    let mut floor_style = text_style(20, Color::new(255, 255, 255, 255), Alignment::default());
+    floor_style.auto_fit = Some(AutoFit { min_size_px: 8 });
+    let (_, floor_report) = render_text_style(
+        &assets,
+        "A\nA\nA\nA\nA\nA\nA\nA\nA\nA",
+        (120, 24),
+        Bounds {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 12,
+        },
+        floor_style,
+    );
+    assert_eq!(
+        floor_report.degraded,
+        vec![DegradedElement {
+            element: ElementId::new(NonZeroU128::new(1).unwrap()),
+            reason: Degradation::AutoFitFloor { minimum_px: 8 },
+        }]
     );
 }

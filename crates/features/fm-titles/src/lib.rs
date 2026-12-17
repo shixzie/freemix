@@ -119,10 +119,11 @@ pub use fm_animation;
 pub use font::{FontError, FontFace, MAX_FONT_BYTES};
 pub use id::{ElementId, FieldId, TemplateId, TitleId};
 pub use model::{
-    Alignment, Bounds, Color, Element, ElementKind, FieldDefinition, FieldSetError, FieldType,
-    FieldValue, FontStyle, HorizontalAlignment, ImageFilter, ImageFit, ImageSource,
-    InstantiationError, MAX_TITLE_CONTENT_BYTES, MAX_TITLE_FIELDS, MAX_TITLE_TEXT_CHARS, Style,
-    TitleFieldSet, TitleScene, TitleTemplate, UpdateError, VerticalAlignment,
+    Alignment, AutoFit, Bounds, Color, Element, ElementKind, FieldDefinition, FieldSetError,
+    FieldType, FieldValue, FontStyle, HorizontalAlignment, ImageFilter, ImageFit, ImageSource,
+    InstantiationError, MAX_TEXT_OUTLINE_PX, MAX_TEXT_SHADOW_OFFSET_PX, MAX_TITLE_CONTENT_BYTES,
+    MAX_TITLE_FIELDS, MAX_TITLE_TEXT_CHARS, Style, TextOutline, TextShadow, TitleFieldSet,
+    TitleScene, TitleTemplate, UpdateError, VerticalAlignment,
 };
 pub use on_air::{TitleAir, TitleAirFrame, TitleAirPhase, TitleAirTiming};
 pub use playback::{PlaybackError, PlaybackOutcome, PlaybackPhase, TitlePlayback};

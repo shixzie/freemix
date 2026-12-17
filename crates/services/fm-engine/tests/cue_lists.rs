@@ -800,6 +800,7 @@ fn title_show() -> ShowState {
                 opacity: 255,
                 font: None,
                 alignment: Alignment::default(),
+                ..Style::default()
             },
             color_field: None,
             kind: ElementKind::Rectangle,
@@ -1369,6 +1370,7 @@ fn score_show() -> ShowState {
                 opacity: 255,
                 font: None,
                 alignment: Alignment::default(),
+                ..Style::default()
             },
             color_field: None,
             kind: ElementKind::Rectangle,

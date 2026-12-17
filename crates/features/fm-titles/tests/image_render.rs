@@ -50,6 +50,7 @@ fn plain_style() -> Style {
         opacity: 255,
         font: None,
         alignment: Alignment::default(),
+        ..Style::default()
     }
 }
 

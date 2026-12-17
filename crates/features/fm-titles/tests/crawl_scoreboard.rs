@@ -724,6 +724,7 @@ fn reference_scene_filled(
                     size_px: 20,
                 }),
                 alignment,
+                ..Style::default()
             },
             color_field: None,
             kind: ElementKind::Text { field: field(1) },

@@ -85,6 +85,7 @@ fn template() -> TitleTemplate {
                 opacity: 255,
                 font: None,
                 alignment: Alignment::default(),
+                ..Style::default()
             },
             color_field: Some(field(FILL)),
             kind: ElementKind::Rectangle,

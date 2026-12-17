@@ -34,11 +34,11 @@ use fm_titles::fm_animation::{
     Timebase, Track, TrackKey, Value,
 };
 use fm_titles::{
-    Alignment, Bounds, ClockDirection, ClockFormat, ClockSpec, Color, Element, ElementId,
+    Alignment, AutoFit, Bounds, ClockDirection, ClockFormat, ClockSpec, Color, Element, ElementId,
     ElementKind, FieldDefinition, FieldId, FieldType, FieldValue, FontError, FontStyle,
     HorizontalAlignment, ImageFilter, ImageFit, ImageSource, ProductionClockSpec, Style,
-    TemplateId, TickerDirection, TickerSpec, TitleAnimation, TitleClock, TitleClockError,
-    TitleClockKind, TitleTemplate, ValidationError, VerticalAlignment,
+    TemplateId, TextOutline, TextShadow, TickerDirection, TickerSpec, TitleAnimation, TitleClock,
+    TitleClockError, TitleClockKind, TitleTemplate, ValidationError, VerticalAlignment,
 };
 use fm_types::{
     AudioFormat, ChannelLayout, ColorMetadata, FrameRate, InputId, PixelFormat, ProjectId,
@@ -106,6 +106,7 @@ fn style(font: Option<&str>) -> Style {
             size_px: 48,
         }),
         alignment: Alignment::default(),
+        ..Style::default()
     }
 }
 
@@ -568,7 +569,7 @@ fn assets_listing(store: &ProjectStore) -> Vec<String> {
 fn every_element_kind_round_trips_exactly() {
     let expected = rich_template();
     let encoded = encode_title_template(&expected).unwrap();
-    assert!(encoded.starts_with("{\n  \"schema_version\": 114,\n  \"template\": {\n"));
+    assert!(encoded.starts_with("{\n  \"schema_version\": 115,\n  \"template\": {\n"));
     assert!(encoded.contains(
         "\"kind\": {\"type\": \"image\", \"field\": 4, \"fit\": \"contain\", \"filter\": \"bilinear\"}"
     ));
@@ -765,13 +766,13 @@ fn strict_decoder_refuses_unknown_missing_and_out_of_contract_content() {
 
     for (schema, found) in [("91", 91), ("93", 93)] {
         let document = encoded.replacen(
-            "\"schema_version\": 114",
+            "\"schema_version\": 115",
             &format!("\"schema_version\": {schema}"),
             1,
         );
         assert!(matches!(
             decode_title_template(&document),
-            Err(TitleTemplateError::UnsupportedSchema { found: f, supported: 114 }) if f == found
+            Err(TitleTemplateError::UnsupportedSchema { found: f, supported: 115 }) if f == found
         ));
     }
 
@@ -1404,7 +1405,7 @@ fn a_compact_source_whose_stored_form_exceeds_the_cap_is_refused() {
     // would leave a template that never loads again.
     let cap = usize::try_from(fm_persistence::MAX_TITLE_TEMPLATE_BYTES).unwrap();
     let mut source = String::from(
-        r##"{"schema_version":114,"template":{"id":1,"name":"Big","width":16,"height":9,"background":"#00000000","fields":[],"elements":["##,
+        r##"{"schema_version":115,"template":{"id":1,"name":"Big","width":16,"height":9,"background":"#00000000","fields":[],"elements":["##,
     );
     let mut id = 1_u32;
     while source.len() < cap - 1024 {
@@ -2458,4 +2459,66 @@ fn every_staged_copy_in_the_bundle_commits_through_a_revision() {
         store.load_title_template(&uri).unwrap().template.animation,
         animation(10, 1)
     );
+}
+
+#[test]
+fn text_outline_shadow_and_auto_fit_round_trip_canonically() {
+    let mut expected = rich_template();
+    let style = &mut expected.template.elements[0].style;
+    style.outline = Some(TextOutline {
+        color: Color::new(255, 0, 0, 200),
+        width_px: 3,
+    });
+    style.shadow = Some(TextShadow {
+        color: Color::new(0, 0, 0, 160),
+        offset_x_px: -4,
+        offset_y_px: 5,
+    });
+    style.auto_fit = Some(AutoFit { min_size_px: 12 });
+
+    let encoded = encode_title_template(&expected).unwrap();
+    assert!(encoded.contains("\"outline\": {\"color\": \"#ff0000c8\", \"width_px\": 3}"));
+    assert!(encoded.contains(
+        "\"shadow\": {\"color\": \"#000000a0\", \"offset_x_px\": -4, \"offset_y_px\": 5}"
+    ));
+    assert!(encoded.contains("\"auto_fit\": {\"min_size_px\": 12}"));
+    let decoded = decode_title_template(&encoded).unwrap();
+    assert_eq!(decoded, expected);
+    assert_eq!(encode_title_template(&decoded).unwrap(), encoded);
+
+    let plain = StoredTitleTemplate {
+        template: TitleTemplate {
+            id: TemplateId::new(NonZeroU128::new(1).unwrap()),
+            name: "Plain".into(),
+            width: 16,
+            height: 9,
+            background: Color::TRANSPARENT,
+            fields: Vec::new(),
+            elements: vec![element(1, ElementKind::Rectangle, None)],
+            animation: TitleAnimation::default(),
+        },
+        fonts: Vec::new(),
+        clocks: Vec::new(),
+    };
+    let plain_encoded = encode_title_template(&plain).unwrap();
+    assert!(!plain_encoded.contains("outline"));
+    assert!(!plain_encoded.contains("shadow"));
+    assert!(!plain_encoded.contains("auto_fit"));
+
+    let mut invalid = expected;
+    invalid.template.elements[0].style.shadow = Some(TextShadow {
+        color: Color::BLACK,
+        offset_x_px: 513,
+        offset_y_px: 0,
+    });
+    assert!(matches!(
+        encode_title_template(&invalid),
+        Err(TitleTemplateError::InvalidTemplate(errors))
+            if errors
+                == vec![ValidationError::TextShadowOffset {
+                    element: ElementId::new(NonZeroU128::new(1).unwrap()),
+                    offset_x_px: 513,
+                    offset_y_px: 0,
+                }]
+    ));
 }

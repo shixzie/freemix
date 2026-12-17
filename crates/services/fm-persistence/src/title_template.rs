@@ -79,11 +79,12 @@ use fm_titles::fm_animation::{
     TrackKey, Value as AnimationValue,
 };
 use fm_titles::{
-    Alignment, Bounds, ClockDirection, ClockFormat, ClockSpec, Color, Element, ElementId,
+    Alignment, AutoFit, Bounds, ClockDirection, ClockFormat, ClockSpec, Color, Element, ElementId,
     ElementKind, FieldDefinition, FieldId, FieldType, FieldValue, FontError, FontFace, FontStyle,
-    HorizontalAlignment, ImageFilter, ImageFit, ImageSource, MAX_FONT_BYTES, ProductionClockSpec,
-    Style, TemplateId, TickerDirection, TickerSpec, TitleAnimation, TitleClock, TitleClockError,
-    TitleClockKind, TitleDesign, TitleTemplate, VerticalAlignment,
+    HorizontalAlignment, ImageFilter, ImageFit, ImageSource, MAX_FONT_BYTES, MAX_TEXT_OUTLINE_PX,
+    MAX_TEXT_SHADOW_OFFSET_PX, ProductionClockSpec, Style, TemplateId, TextOutline, TextShadow,
+    TickerDirection, TickerSpec, TitleAnimation, TitleClock, TitleClockError, TitleClockKind,
+    TitleDesign, TitleTemplate, VerticalAlignment,
 };
 use fm_types::{FrameRate, InputId};
 
@@ -1406,11 +1407,36 @@ pub(crate) fn write_element(output: &mut String, element: &Element) {
     }
     write!(
         output,
-        ", \"alignment\": {{\"horizontal\": \"{}\", \"vertical\": \"{}\"}}}}, \"color_field\": ",
+        ", \"alignment\": {{\"horizontal\": \"{}\", \"vertical\": \"{}\"}}",
         horizontal_name(style.alignment.horizontal),
         vertical_name(style.alignment.vertical)
     )
     .expect("writing to a string cannot fail");
+    if let Some(outline) = style.outline {
+        output.push_str(", \"outline\": {\"color\": ");
+        write_color(output, outline.color);
+        write!(output, ", \"width_px\": {}}}", outline.width_px)
+            .expect("writing to a string cannot fail");
+    }
+    if let Some(shadow) = style.shadow {
+        output.push_str(", \"shadow\": {\"color\": ");
+        write_color(output, shadow.color);
+        write!(
+            output,
+            ", \"offset_x_px\": {}, \"offset_y_px\": {}}}",
+            shadow.offset_x_px, shadow.offset_y_px
+        )
+        .expect("writing to a string cannot fail");
+    }
+    if let Some(auto_fit) = style.auto_fit {
+        write!(
+            output,
+            ", \"auto_fit\": {{\"min_size_px\": {}}}",
+            auto_fit.min_size_px
+        )
+        .expect("writing to a string cannot fail");
+    }
+    output.push_str("}, \"color_field\": ");
     match element.color_field {
         Some(field) => write!(output, "{field}").expect("writing to a string cannot fail"),
         None => output.push_str("null"),
@@ -1993,6 +2019,18 @@ fn parse_style(value: Value) -> Result<Style, DecodeError> {
     let opacity = object.u8("opacity")?;
     let font = parse_optional(object.take("font")?, parse_font_style)?;
     let alignment = parse_alignment(object.take("alignment")?)?;
+    let outline = match object.take_optional("outline") {
+        None => None,
+        Some(value) => Some(parse_text_outline(value)?),
+    };
+    let shadow = match object.take_optional("shadow") {
+        None => None,
+        Some(value) => Some(parse_text_shadow(value)?),
+    };
+    let auto_fit = match object.take_optional("auto_fit") {
+        None => None,
+        Some(value) => Some(parse_auto_fit(value)?),
+    };
     object.finish()?;
     Ok(Style {
         fill,
@@ -2000,6 +2038,9 @@ fn parse_style(value: Value) -> Result<Style, DecodeError> {
         opacity,
         font,
         alignment,
+        outline,
+        shadow,
+        auto_fit,
     })
 }
 
@@ -2011,6 +2052,49 @@ fn parse_font_style(value: Value) -> Result<FontStyle, DecodeError> {
     };
     object.finish()?;
     Ok(font)
+}
+
+fn parse_text_outline(value: Value) -> Result<TextOutline, DecodeError> {
+    let mut object = Object::new(value, "title text outline")?;
+    let color = parse_color(&object.string("color")?)?;
+    let width_px = object.u32("width_px")?;
+    if width_px == 0 || width_px > MAX_TEXT_OUTLINE_PX {
+        return Err(syntax(format!(
+            "text outline width must be 1..={MAX_TEXT_OUTLINE_PX}"
+        )));
+    }
+    object.finish()?;
+    Ok(TextOutline { color, width_px })
+}
+
+fn parse_text_shadow(value: Value) -> Result<TextShadow, DecodeError> {
+    let mut object = Object::new(value, "title text shadow")?;
+    let color = parse_color(&object.string("color")?)?;
+    let x = object.i32("offset_x_px")?;
+    let y = object.i32("offset_y_px")?;
+    if x.unsigned_abs() > MAX_TEXT_SHADOW_OFFSET_PX.unsigned_abs()
+        || y.unsigned_abs() > MAX_TEXT_SHADOW_OFFSET_PX.unsigned_abs()
+    {
+        return Err(syntax(format!(
+            "text shadow offsets must be within {MAX_TEXT_SHADOW_OFFSET_PX} pixels"
+        )));
+    }
+    object.finish()?;
+    Ok(TextShadow {
+        color,
+        offset_x_px: x,
+        offset_y_px: y,
+    })
+}
+
+fn parse_auto_fit(value: Value) -> Result<AutoFit, DecodeError> {
+    let mut object = Object::new(value, "title auto-fit")?;
+    let min_size_px = object.u32("min_size_px")?;
+    if min_size_px == 0 {
+        return Err(syntax("auto-fit minimum font size must be nonzero"));
+    }
+    object.finish()?;
+    Ok(AutoFit { min_size_px })
 }
 
 fn parse_alignment(value: Value) -> Result<Alignment, DecodeError> {

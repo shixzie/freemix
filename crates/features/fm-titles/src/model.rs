@@ -60,6 +60,34 @@ pub struct FontStyle {
     pub size_px: u32,
 }
 
+/// Largest outline width a text style may request, in pixels.
+pub const MAX_TEXT_OUTLINE_PX: u32 = 8;
+/// Largest absolute drop-shadow offset a text style may request, in pixels.
+pub const MAX_TEXT_SHADOW_OFFSET_PX: i32 = 512;
+
+/// A layering text outline, drawn beneath the fill and above a shadow.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextOutline {
+    pub color: Color,
+    /// Outline radius in whole pixels (`1..=MAX_TEXT_OUTLINE_PX`).
+    pub width_px: u32,
+}
+
+/// A text drop shadow, drawn beneath the outline and fill.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TextShadow {
+    pub color: Color,
+    pub offset_x_px: i32,
+    pub offset_y_px: i32,
+}
+
+/// Shrinks wrapped text down to `min_size_px` until its laid-out block fits
+/// inside the element bounds, keeping the largest size that fits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutoFit {
+    pub min_size_px: u32,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Style {
     pub fill: Color,
@@ -67,6 +95,9 @@ pub struct Style {
     pub opacity: u8,
     pub font: Option<FontStyle>,
     pub alignment: Alignment,
+    pub outline: Option<TextOutline>,
+    pub shadow: Option<TextShadow>,
+    pub auto_fit: Option<AutoFit>,
 }
 
 impl Default for Style {
@@ -77,6 +108,9 @@ impl Default for Style {
             opacity: 255,
             font: None,
             alignment: Alignment::default(),
+            outline: None,
+            shadow: None,
+            auto_fit: None,
         }
     }
 }

@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.187 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.187 / schema 115 (2026-12-17).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4632,7 +4632,14 @@ template (see the `GX-011` boundary below). Structural validation
 checks field types, element bounds, and referenced assets. Text is real glyph
 rasterization from caller-supplied font bytes through `ab_glyph` with kerned
 advances, greedy word wrapping, horizontal and vertical alignment,
-anti-aliased premultiplied RGBA8 coverage, and frame/box clipping. Image
+anti-aliased premultiplied RGBA8 coverage, and frame/box clipping. Text styles
+carry optional bounded decorations: an outline of 1–8 px dilates glyph coverage
+over a square kernel and draws beneath the fill, a drop shadow with offsets
+within ±512 px draws beneath the outline and fill, and wrapped auto-fit keeps
+the largest font size down to its configured minimum that fits the element
+bounds, reporting a degradation when even the minimum still overflows. All
+three persist in `.fmtitle` and `.fmdesign` documents and are strictly
+validated. Image
 elements render caller-supplied decoded RGBA8 frames with per-element
 stretch, contain, cover, and native-size fit modes placed by the element
 alignment using exact integer sizing, and with nearest-neighbor or
@@ -4645,7 +4652,7 @@ glyphs, and canvas pixels, so a huge placed image costs only the canvas
 intersection, and per-element degradation is reported instead of failing the
 frame. Remaining gaps: no grapheme-level shaping or bidi, no file
 decode/orientation/color-profile handling, no mipmapped or higher-order
-minification filtering, no GPU rasterization, no title designer, and no
+minification filtering, no GPU rasterization, no title designer UI, and no
 animation/ticker integration with real data sources (project hosting and the
 live field editor are described below). Item 1 therefore remains incomplete and `GX-001`
 remains planned.

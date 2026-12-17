@@ -1718,6 +1718,7 @@ mod clock_tests {
                     size_px: 28,
                 }),
                 alignment: fm_titles::Alignment::default(),
+                ..Style::default()
             },
             color_field: None,
             kind,

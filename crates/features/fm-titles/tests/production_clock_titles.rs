@@ -321,6 +321,7 @@ fn style() -> Style {
             size_px: 32,
         }),
         alignment: Alignment::default(),
+        ..Style::default()
     }
 }
 

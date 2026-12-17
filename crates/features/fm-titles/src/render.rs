@@ -90,8 +90,8 @@
 use crate::{
     Alignment, AssetCatalog, Bounds, ClockSource, ClockUnresolved, Color, Composition, Crawl,
     Element, ElementId, ElementKind, ElementPlacement, FieldId, FieldValue, FontFace,
-    HorizontalAlignment, ImageFilter, ImageFit, MissingFont, ResolvedClip, TickerSpec, TitleScene,
-    VerticalAlignment,
+    HorizontalAlignment, ImageFilter, ImageFit, MissingFont, ResolvedClip, TextOutline, TextShadow,
+    TickerSpec, TitleScene, VerticalAlignment,
     animation::{AnimSample, ElementAnimation},
     crawl::{CRAWL_LOGO_GAP_PX, MAX_CRAWL_VISIBLE_SEGMENTS, layout_segment},
     evaluate_clock, evaluate_production_clock, evaluate_ticker_position,
@@ -160,6 +160,9 @@ pub enum Degradation {
     /// [`MAX_ROTATED_ELEMENT_PIXELS`] or an output dimension cap; it was
     /// drawn unrotated.
     RotationTooLarge { maximum: u64 },
+    /// Auto-fit text still did not fit at its configured minimum font size;
+    /// it was drawn at that minimum.
+    AutoFitFloor { minimum_px: u32 },
 }
 
 /// One element that could not be drawn in full, and why.
@@ -197,6 +200,11 @@ impl fmt::Display for DegradedElement {
             Degradation::RotationTooLarge { maximum } => write!(
                 formatter,
                 "element {} is larger than {maximum} pixels and was drawn unrotated",
+                self.element
+            ),
+            Degradation::AutoFitFloor { minimum_px } => write!(
+                formatter,
+                "element {} auto-fit text did not fit at its {minimum_px} pixel minimum",
                 self.element
             ),
         }
@@ -953,6 +961,12 @@ fn paint_element(
         alignment: element.style.alignment,
         face,
         size_px,
+        outline: element.style.outline,
+        shadow: element.style.shadow,
+        auto_fit_min_px: element
+            .style
+            .auto_fit
+            .map(|auto| scale_extent(auto.min_size_px.max(1), font_scale_bp).clamp(1, size_px)),
     };
     let time_ms = context.time_ms;
     let flow = match element.kind {
@@ -1053,6 +1067,13 @@ enum TextFlow {
     Ticker { spec: TickerSpec, time_ms: u64 },
 }
 
+#[derive(Default)]
+struct GlyphScratch {
+    coverage: Vec<u8>,
+    horizontal: Vec<u8>,
+    dilated: Vec<u8>,
+}
+
 struct TextPaint<'a> {
     element: ElementId,
     bounds: Bounds,
@@ -1064,6 +1085,9 @@ struct TextPaint<'a> {
     alignment: Alignment,
     face: &'a FontFace,
     size_px: u32,
+    outline: Option<TextOutline>,
+    shadow: Option<TextShadow>,
+    auto_fit_min_px: Option<u32>,
 }
 
 impl TextPaint<'_> {
@@ -1074,12 +1098,23 @@ impl TextPaint<'_> {
         flow: TextFlow,
         state: &mut FrameState,
     ) -> Result<(), RenderError> {
-        let scaled = self.face.scaled(self.size_px);
         let wrap = match flow {
             TextFlow::Wrapped => Some(self.bounds.width),
             TextFlow::Ticker { .. } => None,
         };
-        let laid = layout_text(&scaled, text, wrap, MAX_GLYPHS_PER_ELEMENT);
+        let (size_px, laid) = if matches!(flow, TextFlow::Wrapped)
+            && let Some(min_px) = self.auto_fit_min_px
+            && min_px < self.size_px
+        {
+            self.layout_fitted(text, min_px, state)
+        } else {
+            let scaled = self.face.scaled(self.size_px);
+            (
+                self.size_px,
+                layout_text(&scaled, text, wrap, MAX_GLYPHS_PER_ELEMENT),
+            )
+        };
+        let scaled = self.face.scaled(size_px);
         if laid.truncated {
             // Draw the part that fit and tell the caller which element lost
             // text: an over-long field costs its own tail, not the frame.
@@ -1099,7 +1134,66 @@ impl TextPaint<'_> {
                 laid.width_px,
             )),
         };
-        self.paint_lines(canvas, &scaled, &laid, (forced_x, None), state)
+        let mut scratch = GlyphScratch::default();
+        self.paint_lines(
+            canvas,
+            &scaled,
+            &laid,
+            (forced_x, None),
+            &mut scratch,
+            state,
+        )
+    }
+
+    /// Finds the largest size in `min_px..=size_px` whose wrapped layout fits
+    /// inside the element bounds. If none fits, returns the minimum layout and
+    /// reports [`Degradation::AutoFitFloor`].
+    fn layout_fitted(&self, text: &str, min_px: u32, state: &mut FrameState) -> (u32, LaidText) {
+        let mut low = min_px;
+        let mut high = self.size_px;
+        let mut best: Option<(u32, LaidText)> = None;
+        while low <= high {
+            let mid = low + (high - low) / 2;
+            let scaled = self.face.scaled(mid);
+            let laid = layout_text(
+                &scaled,
+                text,
+                Some(self.bounds.width),
+                MAX_GLYPHS_PER_ELEMENT,
+            );
+            let block_height = i128::try_from(laid.lines.len()).unwrap_or(i128::MAX)
+                * i128::from(laid.line_height_px);
+            let fits = !laid.truncated
+                && laid.width_px <= self.bounds.width
+                && block_height <= i128::from(self.bounds.height);
+            if fits {
+                best = Some((mid, laid));
+                if mid == high {
+                    break;
+                }
+                low = mid + 1;
+            } else if mid == min_px {
+                break;
+            } else {
+                high = mid - 1;
+            }
+        }
+        if let Some(fitted) = best {
+            fitted
+        } else {
+            let scaled = self.face.scaled(min_px);
+            let laid = layout_text(
+                &scaled,
+                text,
+                Some(self.bounds.width),
+                MAX_GLYPHS_PER_ELEMENT,
+            );
+            state.degrade(
+                self.element,
+                Degradation::AutoFitFloor { minimum_px: min_px },
+            );
+            (min_px, laid)
+        }
     }
 
     fn paint_lines(
@@ -1108,6 +1202,7 @@ impl TextPaint<'_> {
         scaled: &ScaledFace<'_>,
         laid: &LaidText,
         forced: (Option<i64>, Option<i64>),
+        scratch: &mut GlyphScratch,
         state: &mut FrameState,
     ) -> Result<(), RenderError> {
         let (forced_x, forced_top) = forced;
@@ -1139,7 +1234,7 @@ impl TextPaint<'_> {
                 let pen = origin
                     .saturating_add(fixed_to_px(glyph.x_fixed))
                     .clamp(i64::from(i32::MIN), i64::from(i32::MAX));
-                if !self.draw_glyph(canvas, scaled, glyph.id, (pen, baseline), state)? {
+                if !self.draw_glyph(canvas, scaled, glyph.id, (pen, baseline), scratch, state)? {
                     state.degrade(
                         self.element,
                         Degradation::GlyphBudgetExhausted {
@@ -1154,19 +1249,31 @@ impl TextPaint<'_> {
     }
 
     /// How far outside the visible region a pen origin may sit and still ink a
-    /// visible pixel. At most `MAX_FONT_SIZE_PX * CULL_MARGIN_FACTOR` = 8192.
+    /// visible pixel, including an outline or shadow offset that reaches back
+    /// into it. A base glyph sits within `size_px * 16` (at most 8192), plus
+    /// the bounded 8 px outline and 512 px shadow offset.
     fn cull_margin(&self) -> i64 {
-        i64::from(self.size_px).saturating_mul(CULL_MARGIN_FACTOR)
+        let decoration = i64::from(self.outline.map_or(0, |outline| outline.width_px))
+            .saturating_add(self.shadow.map_or(0, |shadow| {
+                i64::from(shadow.offset_x_px)
+                    .abs()
+                    .max(i64::from(shadow.offset_y_px).abs())
+            }));
+        i64::from(self.size_px)
+            .saturating_mul(CULL_MARGIN_FACTOR)
+            .saturating_add(decoration)
     }
 
     /// Draws one glyph. `Ok(false)` means the frame glyph budget is exhausted
     /// and the caller must stop drawing this element.
+    #[allow(clippy::too_many_lines)] // plain and decorated glyph paths share one raster setup
     fn draw_glyph(
         &self,
         canvas: &mut Canvas<'_>,
         scaled: &ScaledFace<'_>,
         id: GlyphId,
         origin: (i64, i64),
+        scratch: &mut GlyphScratch,
         state: &mut FrameState,
     ) -> Result<bool, RenderError> {
         let (pen_x, baseline_y) = origin;
@@ -1214,30 +1321,255 @@ impl TextPaint<'_> {
 
         let base_x = round_to_i64(px_bounds.min.x);
         let base_y = round_to_i64(px_bounds.min.y);
-        // A raster box that cannot touch the visible region would have every
-        // one of its up to MAX_GLYPH_RASTER_PIXELS coverage samples discarded.
-        // Skip it instead of rasterizing it.
-        if !region.intersects(base_x, base_y, width, height) {
+        if self.outline.is_none() && self.shadow.is_none() {
+            // A raster box that cannot touch the visible region would have
+            // every one of its up to MAX_GLYPH_RASTER_PIXELS coverage samples
+            // discarded. Skip it instead of rasterizing it.
+            if !region.intersects(base_x, base_y, width, height) {
+                return Ok(true);
+            }
+            if !state.take_glyph() {
+                return Ok(false);
+            }
+            let glyph = Glyph {
+                id,
+                scale: scaled.scale(),
+                position,
+            };
+            let (color, opacity) = (self.color, self.opacity);
+            OutlinedGlyph::new(glyph, outline, scale_factor).draw(|x, y, coverage| {
+                let x = base_x.saturating_add(i64::from(x));
+                let y = base_y.saturating_add(i64::from(y));
+                if region.contains(x, y) {
+                    canvas.blend(x, y, color, multiply_u8(opacity, coverage_to_u8(coverage)));
+                }
+            });
+            return Ok(true);
+        }
+
+        // Decorated glyphs rasterize their coverage once, then composite the
+        // shadow, dilated outline, and fill from that bounded coverage plane.
+        let expand_left = i64::from(self.outline.map_or(0, |outline| outline.width_px))
+            .saturating_add(i64::from(
+                self.shadow.map_or(0, |shadow| shadow.offset_x_px.min(0)),
+            ));
+        let expand_right = i64::from(self.outline.map_or(0, |outline| outline.width_px))
+            .saturating_add(i64::from(
+                self.shadow.map_or(0, |shadow| shadow.offset_x_px.max(0)),
+            ));
+        let expand_top = i64::from(self.outline.map_or(0, |outline| outline.width_px))
+            .saturating_add(i64::from(
+                self.shadow.map_or(0, |shadow| shadow.offset_y_px.min(0)),
+            ));
+        let expand_bottom = i64::from(self.outline.map_or(0, |outline| outline.width_px))
+            .saturating_add(i64::from(
+                self.shadow.map_or(0, |shadow| shadow.offset_y_px.max(0)),
+            ));
+        let left = base_x.saturating_sub(expand_left);
+        let top = base_y.saturating_sub(expand_top);
+        let decorated_width = u64::from(width).saturating_add(
+            u64::try_from(expand_left.saturating_add(expand_right)).unwrap_or(u64::MAX),
+        );
+        let decorated_height = u64::from(height).saturating_add(
+            u64::try_from(expand_top.saturating_add(expand_bottom)).unwrap_or(u64::MAX),
+        );
+        let decorated_width = u32::try_from(decorated_width).unwrap_or(u32::MAX);
+        let decorated_height = u32::try_from(decorated_height).unwrap_or(u32::MAX);
+        if !region.intersects(left, top, decorated_width, decorated_height) {
             return Ok(true);
         }
         if !state.take_glyph() {
             return Ok(false);
         }
 
+        let len = usize::try_from(width)
+            .ok()
+            .and_then(|width| width.checked_mul(usize::try_from(height).ok()?));
+        let Some(len) = len else {
+            return Ok(true);
+        };
+        scratch.coverage.clear();
+        scratch.coverage.resize(len, 0);
         let glyph = Glyph {
             id,
             scale: scaled.scale(),
             position,
         };
-        let (color, opacity) = (self.color, self.opacity);
+        let coverage_width = width;
         OutlinedGlyph::new(glyph, outline, scale_factor).draw(|x, y, coverage| {
-            let x = base_x.saturating_add(i64::from(x));
-            let y = base_y.saturating_add(i64::from(y));
-            if region.contains(x, y) {
-                canvas.blend(x, y, color, multiply_u8(opacity, coverage_to_u8(coverage)));
+            let x = i64::from(x);
+            let y = i64::from(y);
+            let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+                return;
+            };
+            if x < coverage_width && y < height {
+                let index = usize::try_from(y)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(usize::try_from(coverage_width).unwrap_or(usize::MAX))
+                    .saturating_add(usize::try_from(x).unwrap_or(usize::MAX));
+                if let Some(pixel) = scratch.coverage.get_mut(index) {
+                    *pixel = coverage_to_u8(coverage);
+                }
             }
         });
+
+        let opacity = self.opacity;
+        if let Some(shadow) = self.shadow {
+            let offset_x = i64::from(shadow.offset_x_px);
+            let offset_y = i64::from(shadow.offset_y_px);
+            for y in 0..height {
+                for x in 0..width {
+                    let index = usize::try_from(y)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(usize::try_from(width).unwrap_or(usize::MAX))
+                        .saturating_add(usize::try_from(x).unwrap_or(usize::MAX));
+                    let Some(&coverage) = scratch.coverage.get(index) else {
+                        continue;
+                    };
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let tx = base_x.saturating_add(i64::from(x)).saturating_add(offset_x);
+                    let ty = base_y.saturating_add(i64::from(y)).saturating_add(offset_y);
+                    if region.contains(tx, ty) {
+                        canvas.blend(tx, ty, shadow.color, multiply_u8(opacity, coverage));
+                    }
+                }
+            }
+        }
+        if let Some(outline_style) = self.outline {
+            let radius = outline_style.width_px;
+            dilate_square(
+                &scratch.coverage,
+                width,
+                height,
+                radius,
+                &mut scratch.horizontal,
+                &mut scratch.dilated,
+            );
+            let expanded_width = width.saturating_add(radius.saturating_mul(2));
+            let expanded_height = height.saturating_add(radius.saturating_mul(2));
+            let origin_x = base_x.saturating_sub(i64::from(radius));
+            let origin_y = base_y.saturating_sub(i64::from(radius));
+            for y in 0..expanded_height {
+                for x in 0..expanded_width {
+                    let index = usize::try_from(y)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(usize::try_from(expanded_width).unwrap_or(usize::MAX))
+                        .saturating_add(usize::try_from(x).unwrap_or(usize::MAX));
+                    let Some(&coverage) = scratch.dilated.get(index) else {
+                        continue;
+                    };
+                    if coverage == 0 {
+                        continue;
+                    }
+                    let tx = origin_x.saturating_add(i64::from(x));
+                    let ty = origin_y.saturating_add(i64::from(y));
+                    if region.contains(tx, ty) {
+                        canvas.blend(tx, ty, outline_style.color, multiply_u8(opacity, coverage));
+                    }
+                }
+            }
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let index = usize::try_from(y)
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(usize::try_from(width).unwrap_or(usize::MAX))
+                    .saturating_add(usize::try_from(x).unwrap_or(usize::MAX));
+                let Some(&coverage) = scratch.coverage.get(index) else {
+                    continue;
+                };
+                if coverage == 0 {
+                    continue;
+                }
+                let tx = base_x.saturating_add(i64::from(x));
+                let ty = base_y.saturating_add(i64::from(y));
+                if region.contains(tx, ty) {
+                    canvas.blend(tx, ty, self.color, multiply_u8(opacity, coverage));
+                }
+            }
+        }
         Ok(true)
+    }
+}
+
+/// Separable square max filter over a glyph coverage plane: every output
+/// pixel receives the largest coverage within `radius` pixels of its source
+/// position, with the plane grown by `radius` on every side.
+fn dilate_square(
+    source: &[u8],
+    width: u32,
+    height: u32,
+    radius: u32,
+    horizontal: &mut Vec<u8>,
+    output: &mut Vec<u8>,
+) {
+    let w = usize::try_from(width).unwrap_or(0);
+    let h = usize::try_from(height).unwrap_or(0);
+    let r = usize::try_from(radius).unwrap_or(0);
+    if w == 0 || h == 0 {
+        horizontal.clear();
+        output.clear();
+        return;
+    }
+    let expanded_w = w.saturating_add(r.saturating_mul(2));
+    let expanded_h = h.saturating_add(r.saturating_mul(2));
+    horizontal.clear();
+    horizontal.resize(expanded_w.saturating_mul(h), 0);
+    let window = r.saturating_mul(2).saturating_add(1);
+    let mut deque: std::collections::VecDeque<(usize, u8)> = std::collections::VecDeque::new();
+    for y in 0..h {
+        deque.clear();
+        for x in 0..expanded_w {
+            let value = if x < w {
+                source
+                    .get(y.saturating_mul(w).saturating_add(x))
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            while deque.back().is_some_and(|&(_, back)| back <= value) {
+                deque.pop_back();
+            }
+            deque.push_back((x, value));
+            let earliest = x.saturating_add(1).saturating_sub(window);
+            while deque.front().is_some_and(|&(index, _)| index < earliest) {
+                deque.pop_front();
+            }
+            let max = deque.front().map_or(0, |&(_, value)| value);
+            if let Some(slot) = horizontal.get_mut(y.saturating_mul(expanded_w).saturating_add(x)) {
+                *slot = max;
+            }
+        }
+    }
+    output.clear();
+    output.resize(expanded_w.saturating_mul(expanded_h), 0);
+    for x in 0..expanded_w {
+        deque.clear();
+        for y in 0..expanded_h {
+            let value = if y < h {
+                horizontal
+                    .get(y.saturating_mul(expanded_w).saturating_add(x))
+                    .copied()
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            while deque.back().is_some_and(|&(_, back)| back <= value) {
+                deque.pop_back();
+            }
+            deque.push_back((y, value));
+            let earliest = y.saturating_add(1).saturating_sub(window);
+            while deque.front().is_some_and(|&(index, _)| index < earliest) {
+                deque.pop_front();
+            }
+            let max = deque.front().map_or(0, |&(_, value)| value);
+            if let Some(slot) = output.get_mut(y.saturating_mul(expanded_w).saturating_add(x)) {
+                *slot = max;
+            }
+        }
     }
 }
 
@@ -1282,7 +1614,11 @@ fn draw_crawl(
         alignment: config.alignment,
         face,
         size_px,
+        outline: None,
+        shadow: None,
+        auto_fit_min_px: None,
     };
+    let mut scratch = GlyphScratch::default();
     let scaled = face.scaled(size_px);
     for segment in &view.segments {
         paint.color = segment.fill.unwrap_or(config.fill);
@@ -1310,7 +1646,7 @@ fn draw_crawl(
         } else {
             (None, Some(shifted))
         };
-        paint.paint_lines(canvas, &scaled, &laid, forced, state)?;
+        paint.paint_lines(canvas, &scaled, &laid, forced, &mut scratch, state)?;
     }
     if view.truncated {
         state.degrade(

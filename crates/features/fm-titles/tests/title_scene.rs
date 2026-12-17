@@ -1,10 +1,10 @@
 use fm_titles::{
-    Alignment, AssetCatalog, Bounds, ClockDirection, ClockFormat, ClockSpec, Color, Element,
-    ElementId, ElementKind, FieldDefinition, FieldId, FieldType, FieldValue, FontError, FontFace,
-    FontStyle, ImageFilter, ImageFit, ImageSource, MAX_FONT_SIZE_PX, MAX_OUTPUT_WIDTH,
-    ReferenceRenderer, RenderError, Style, TemplateId, TickerDirection, TickerSpec, TitleId,
-    TitleTemplate, UpdateError, ValidationError, evaluate_clock, evaluate_ticker_position,
-    validate_template,
+    Alignment, AssetCatalog, AutoFit, Bounds, ClockDirection, ClockFormat, ClockSpec, Color,
+    Element, ElementId, ElementKind, FieldDefinition, FieldId, FieldType, FieldValue, FontError,
+    FontFace, FontStyle, ImageFilter, ImageFit, ImageSource, MAX_FONT_SIZE_PX, MAX_OUTPUT_WIDTH,
+    MAX_TEXT_OUTLINE_PX, MAX_TEXT_SHADOW_OFFSET_PX, ReferenceRenderer, RenderError, Style,
+    TemplateId, TextOutline, TextShadow, TickerDirection, TickerSpec, TitleId, TitleTemplate,
+    UpdateError, ValidationError, evaluate_clock, evaluate_ticker_position, validate_template,
 };
 use std::num::NonZeroU128;
 use std::sync::mpsc;
@@ -34,6 +34,7 @@ fn style(fill: Color) -> Style {
         opacity: 255,
         font: None,
         alignment: Alignment::default(),
+        ..Style::default()
     }
 }
 
@@ -353,6 +354,7 @@ fn validation_and_rendering_report_missing_assets_and_limitations() {
                 size_px: 8,
             }),
             alignment: Alignment::default(),
+            ..Style::default()
         },
         color_field: None,
         kind: ElementKind::Image {
@@ -570,5 +572,123 @@ fn oversized_output_is_refused_before_allocating() {
             }
         ),
         "expected an output size cap error, got {error}"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // each refusal case is its own construction
+fn text_outline_shadow_and_auto_fit_are_validated() {
+    let field = |id, value| FieldDefinition {
+        id: field_id(id),
+        name: format!("field-{id}"),
+        default: value,
+        exposed: true,
+    };
+    let text_element = |id: u128, style: Style| Element {
+        id: element_id(id),
+        name: "text".into(),
+        bounds: Bounds {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 40,
+        },
+        z_index: 0,
+        visible: true,
+        style,
+        color_field: None,
+        kind: ElementKind::Text { field: field_id(1) },
+    };
+    let base = Style {
+        fill: Color::new(255, 255, 255, 255),
+        font: Some(FontStyle {
+            family: "Sans".into(),
+            size_px: 24,
+        }),
+        ..Style::default()
+    };
+    let fields = vec![field(1, FieldValue::Text("Hi".into()))];
+
+    let mut style = base.clone();
+    style.outline = Some(TextOutline {
+        color: Color::BLACK,
+        width_px: 0,
+    });
+    assert_eq!(
+        validate_template(
+            &template(fields.clone(), vec![text_element(1, style)], 100, 40),
+            &AssetCatalog::new()
+        )
+        .errors,
+        vec![ValidationError::TextOutlineWidth {
+            element: element_id(1),
+            width_px: 0
+        }]
+    );
+
+    let mut style = base.clone();
+    style.outline = Some(TextOutline {
+        color: Color::BLACK,
+        width_px: MAX_TEXT_OUTLINE_PX + 1,
+    });
+    assert_eq!(
+        validate_template(
+            &template(fields.clone(), vec![text_element(1, style)], 100, 40),
+            &AssetCatalog::new()
+        )
+        .errors,
+        vec![ValidationError::TextOutlineWidth {
+            element: element_id(1),
+            width_px: MAX_TEXT_OUTLINE_PX + 1
+        }]
+    );
+
+    let mut style = base.clone();
+    style.shadow = Some(TextShadow {
+        color: Color::BLACK,
+        offset_x_px: MAX_TEXT_SHADOW_OFFSET_PX + 1,
+        offset_y_px: 0,
+    });
+    assert_eq!(
+        validate_template(
+            &template(fields.clone(), vec![text_element(1, style)], 100, 40),
+            &AssetCatalog::new()
+        )
+        .errors,
+        vec![ValidationError::TextShadowOffset {
+            element: element_id(1),
+            offset_x_px: MAX_TEXT_SHADOW_OFFSET_PX + 1,
+            offset_y_px: 0
+        }]
+    );
+
+    let mut style = base.clone();
+    style.auto_fit = Some(AutoFit { min_size_px: 0 });
+    assert_eq!(
+        validate_template(
+            &template(fields.clone(), vec![text_element(1, style)], 100, 40),
+            &AssetCatalog::new()
+        )
+        .errors,
+        vec![ValidationError::AutoFitMinimum {
+            element: element_id(1),
+            min_size_px: 0,
+            maximum: 24
+        }]
+    );
+
+    let mut style = base.clone();
+    style.font = None;
+    style.auto_fit = Some(AutoFit { min_size_px: 8 });
+    assert_eq!(
+        validate_template(
+            &template(fields.clone(), vec![text_element(1, style)], 100, 40),
+            &AssetCatalog::new()
+        )
+        .errors,
+        vec![
+            ValidationError::MissingFontStyle(element_id(1)),
+            ValidationError::AutoFitWithoutFont(element_id(1))
+        ]
     );
 }
