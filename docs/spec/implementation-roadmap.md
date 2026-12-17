@@ -5347,8 +5347,11 @@ separators, sign style, and affixes without floating point, and dates from
 ISO-8601 text or Unix seconds at a caller-supplied fixed UTC offset or through
 a parsed IANA `TZif` output zone (`TzifZone`, loaded by a bounded
 `TimeZoneDatabase` from `TZDIR` or `/usr/share/zoneinfo` with strict zone-name
-validation) through a bounded strftime-like pattern with English or Spanish
-month, weekday, and AM/PM names (`DateLocale`). Bindings can follow the
+validation and a bundled 598-zone IANA tzdata 2026f `TZif` fallback when the
+host has no zoneinfo files; the host file is preferred when present, and
+`TimeZoneDatabase::bundled()` reads only the compiled-in pack) through a
+bounded strftime-like pattern with English or Spanish month, weekday, and
+AM/PM names (`DateLocale`). Bindings can follow the
 cursor-selected row. A
 preview state stages a result with a per-field change list against live values
 and commits atomically with a revision counter, stale-stage detection, and a
@@ -5448,11 +5451,10 @@ local test image through the debug-only loopback permission and refusing the
 same destination without it; Studio intent tests cover sending a remote image
 URL edit; CLI e2e tests cover fetching, policy refusal without connecting,
 invalid-scheme mapping refusal, audit, and portable export. Remaining
-gaps: there is no bundled fallback time-zone database when the host has no
-zoneinfo files, host `file://`/path image URIs are not read by the title
-renderer, remote image bytes are fetched in memory per process rather than
-cached to disk, and loaded cursor rows are runtime state rather than persisted
-across a daemon restart. `GX-005` remains planned.
+gaps: host `file://`/path image URIs are not read by the title renderer,
+remote image bytes are fetched in memory per process rather than cached to
+disk, and loaded cursor rows are runtime state rather than persisted across a
+daemon restart. `GX-005` remains planned.
 
 Current implementation boundary for item 5: `fm-playback` provides a
 fixture-backed `ListPlayer` that advances once per monotonic engine frame tick

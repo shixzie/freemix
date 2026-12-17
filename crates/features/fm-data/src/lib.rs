@@ -26,6 +26,7 @@ mod value;
 mod xlsx;
 mod xml;
 mod xpath;
+mod zoneinfo;
 
 pub use adapters::{
     AdapterError, CsvRowsAdapter, DataAdapter, JsonObjectAdapter, MAX_XML_ROW_FIELDS,

@@ -274,6 +274,70 @@ fn time_zone_database_loads_validated_iana_names() {
 }
 
 #[test]
+fn bundled_time_zone_database_falls_back_when_host_zoneinfo_is_missing() {
+    assert_eq!(TimeZoneDatabase::bundled_zone_count(), 598);
+    let missing = std::env::temp_dir().join(format!(
+        "fm-data-no-zoneinfo-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let database = TimeZoneDatabase::new(&missing);
+    let new_york = database.load("America/New_York").unwrap();
+    let winter = new_york.offset_at(1_705_320_000).unwrap();
+    let summer = new_york.offset_at(1_721_044_800).unwrap();
+    assert_eq!(
+        (
+            winter.offset_seconds,
+            winter.is_dst,
+            winter.abbreviation.as_str()
+        ),
+        (-18_000, false, "EST")
+    );
+    assert_eq!(
+        (
+            summer.offset_seconds,
+            summer.is_dst,
+            summer.abbreviation.as_str()
+        ),
+        (-14_400, true, "EDT")
+    );
+    let formatted = DateTimeFormat::new(DatePattern::parse("%Y-%m-%d %H:%M %Z").unwrap())
+        .with_output_zone(new_york);
+    assert_eq!(
+        formatted
+            .format_value(&"2024-01-15T12:00:00Z".into())
+            .unwrap(),
+        "2024-01-15 07:00 EST"
+    );
+    for (name, offset, abbreviation) in [
+        ("UTC", 0, "UTC"),
+        ("Europe/London", 0, "GMT"),
+        ("Asia/Tokyo", 32_400, "JST"),
+        ("Australia/Sydney", 39_600, "AEDT"),
+        ("Etc/GMT+5", -18_000, "-05"),
+    ] {
+        let zone = TimeZoneDatabase::bundled().load(name).unwrap();
+        let winter = zone.offset_at(1_705_320_000).unwrap();
+        assert_eq!(
+            (winter.offset_seconds, winter.abbreviation.as_str()),
+            (offset, abbreviation),
+            "{name}"
+        );
+    }
+    assert!(matches!(
+        database.load("America/Not_A_Zone"),
+        Err(TimeZoneDatabaseError::Tzif(_))
+    ));
+    assert_eq!(
+        TimeZoneDatabase::bundled().load("../UTC"),
+        Err(TimeZoneDatabaseError::InvalidName("../UTC".into()))
+    );
+}
+
+#[test]
 fn iso_parsing_is_strict_and_naive_text_needs_an_offset() {
     let pattern = DatePattern::parse("%Y-%m-%dT%H:%M:%S").unwrap();
     let strict = DateTimeFormat::new(pattern.clone());

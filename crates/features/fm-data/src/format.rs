@@ -4,7 +4,9 @@
 //! arithmetic only. Date/time values come from ISO-8601 text or Unix seconds
 //! and are rendered at a caller-supplied fixed UTC offset or through a parsed
 //! IANA `TZif` zone loaded from a [`TimeZoneDatabase`], with English or
-//! Spanish month, weekday, and AM/PM names. There is no system clock.
+//! Spanish month, weekday, and AM/PM names. The database reads host zoneinfo
+//! files when present and falls back to a bundled IANA `TZif` snapshot when
+//! the host has no zoneinfo files. There is no system clock.
 
 use std::{fmt, path::PathBuf, str::FromStr};
 
@@ -647,20 +649,29 @@ impl fmt::Display for TimeZoneDatabaseError {
 
 impl std::error::Error for TimeZoneDatabaseError {}
 
-/// A bounded zoneinfo directory whose files are named by IANA zone names.
+/// A bounded zoneinfo directory whose files are named by IANA zone names,
+/// with a bundled IANA `TZif` fallback when the directory has no usable file
+/// for a zone.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TimeZoneDatabase {
     root: PathBuf,
+    bundled_only: bool,
 }
 
 impl TimeZoneDatabase {
-    /// Uses `root` (for example `/usr/share/zoneinfo`) as the zoneinfo root.
+    /// Uses `root` (for example `/usr/share/zoneinfo`) as the preferred
+    /// zoneinfo root, falling back to the bundled IANA database when a zone
+    /// file is absent or invalid.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            bundled_only: false,
+        }
     }
 
-    /// Uses `TZDIR` when set, otherwise `/usr/share/zoneinfo`.
+    /// Uses `TZDIR` when set, otherwise `/usr/share/zoneinfo`, with the
+    /// bundled IANA database as fallback.
     #[must_use]
     pub fn system() -> Self {
         let root = std::env::var_os("TZDIR")
@@ -669,18 +680,38 @@ impl TimeZoneDatabase {
         Self::new(root)
     }
 
+    /// Uses only the bundled IANA `TZif` database, without touching the host
+    /// filesystem.
+    #[must_use]
+    pub fn bundled() -> Self {
+        Self {
+            root: PathBuf::new(),
+            bundled_only: true,
+        }
+    }
+
+    /// The preferred host zoneinfo root (`bundled()` has an empty root).
     #[must_use]
     pub fn root(&self) -> &std::path::Path {
         &self.root
     }
 
-    /// Loads one IANA zone (for example `America/New_York`) from the database.
+    /// How many zones the compiled-in fallback database holds.
+    #[must_use]
+    pub fn bundled_zone_count() -> usize {
+        crate::zoneinfo::count()
+    }
+
+    /// Loads one IANA zone (for example `America/New_York`) from the
+    /// preferred directory, or from the bundled fallback when that file is
+    /// missing or invalid.
     ///
     /// # Errors
     ///
     /// Returns [`TimeZoneDatabaseError::InvalidName`] for an absolute,
     /// traversal, control-character, or oversized name, and
-    /// [`TimeZoneDatabaseError::Tzif`] when the file is missing or invalid.
+    /// [`TimeZoneDatabaseError::Tzif`] when neither the directory nor the
+    /// bundled database has a valid file for the zone.
     pub fn load(&self, name: &str) -> Result<TzifZone, TimeZoneDatabaseError> {
         if name.is_empty()
             || name.len() > MAX_TIME_ZONE_NAME_BYTES
@@ -693,7 +724,21 @@ impl TimeZoneDatabase {
         {
             return Err(TimeZoneDatabaseError::InvalidName(name.to_owned()));
         }
-        TzifZone::from_path(&self.root.join(name)).map_err(TimeZoneDatabaseError::Tzif)
+        let host_error = if self.bundled_only {
+            None
+        } else {
+            match TzifZone::from_path(&self.root.join(name)) {
+                Ok(zone) => return Ok(zone),
+                Err(error) => Some(error),
+            }
+        };
+        match crate::zoneinfo::load(name) {
+            Some(Ok(zone)) => Ok(zone),
+            Some(Err(error)) => Err(TimeZoneDatabaseError::Tzif(error)),
+            None => Err(TimeZoneDatabaseError::Tzif(host_error.unwrap_or_else(
+                || TzifError::Io(format!("zone {name:?} is not in the bundled database")),
+            ))),
+        }
     }
 }
 
