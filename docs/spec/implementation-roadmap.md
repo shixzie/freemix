@@ -3277,11 +3277,17 @@ legacy project audio bus graph as the native renderer: a root bus with no
 incoming send carries Program at unity and each send adds its source bus's
 signal into the destination. Project outputs also resolve their legacy
 `audio_source` bus through the same graph, and the simulated plane exposes
-each project output's rendered route planes. The simulated session passes the
-realized routing, mix frame, and Fade-to-Black trajectories from the control
-service on every demanded meter poll. Remaining gaps: the simulated daemon
-publishes only meters and opens no recorder or stream transport for those
-output planes. `IN-023` remains planned.
+each project output's rendered route planes. The simulated session syncs in-memory
+recorder and stream consumers from the realized switcher on every pass, feeds
+each rendered frame's `capture_planes` to the active consumers (recorders take
+the default capture, stream destinations their authored project output), and
+publishes ordinary lossy `recorder_status` and `stream_status` records; an
+active consumer keeps the planar render running without a peer demanding
+meters. The simulated consumers open no sockets and write no files: they
+consume the captured output audio and synthesize the same realized states and
+counters the native consumers report. Remaining gaps: the simulated consumers
+are synthetic (no encoded file or network transport), and hardware/profile
+acceptance is absent. `IN-023` remains planned.
 
 Current implementation boundary for keying (`SW-008`): beyond the existing
 chroma and luma keys, rectangular masks, and straight or premultiplied alpha,
@@ -3715,7 +3721,9 @@ Remaining gaps:
   statistics for destinations;
 - a running destination must be stopped before it can be edited;
 - there is no per-destination encoder override beyond bitrate;
-- the simulated daemon accepts every command but realizes no transport.
+- the simulated daemon runs in-memory recorder and stream consumers over its
+  captured output audio and publishes synthetic lossy status, but opens no
+  file or network transport.
 
 `OR-006` remains planned.
 
@@ -6540,8 +6548,8 @@ AIRE`). The language follows a `#lang=en|es` fragment, then a manual
 `Español`/`English` toggle saved in the browser for both pages, then the
 browser's preferred languages. The operator page's recorders now say
 `REQUESTED: REC` / `REQUESTED: OFF` (`PEDIDO: REC` / `PEDIDO: APAGADO`) when
-the daemon sends no realized recorder state (the simulated daemon; native
-daemons send `recorder_status` since Protocol 2.66, below).
+a daemon sends no realized recorder state (native and simulated daemons send
+`recorder_status` since Protocol 2.66, below).
 
 Live recorder, destination, and audio status on the Web pages (Protocol
 2.66, no schema change): native `freemixd` reports each recorder slot's
@@ -6568,8 +6576,8 @@ retained failure reads "last error"), and a Program audio
 section with per-channel RMS and peak bars on a -60 to +6 dBFS scale in
 Studio's zones (green, amber from -18, red from -6), a 1.5 s peak hold
 falling 20 dB/s, a CLIP lamp, and `METERS STALE` after a second without a
-record. A daemon that sends no `recorder_status` (the simulated daemon)
-keeps the requested-state badge and its note. The tally page shows chips
+record. A daemon that sends no `recorder_status` keeps the
+requested-state badge and its note. The tally page shows chips
 for what is recording, live, starting, or failed, with running times, and a
 slim Program level per channel; neither page gains a control. Lossy records
 repaint only the outputs and meters, never the whole page, and timers
@@ -6589,9 +6597,10 @@ page draws a small per-input peak bar from those same meters; a tally
 session opened with `#meters=off` keeps the bars off for that session
 (remembered in session storage; `on` turns them back on), so a wall mount
 can show its tally without the per-input audio. The simulated daemon
-publishes meters from its simulated audio plane and reports both recorder
-slots as unavailable, so its pages show realized state instead of only the
-requested badge.
+publishes meters from its simulated audio plane and runs in-memory recorder
+and stream consumers over its captured output audio, reporting their lossy
+`recorder_status` and `stream_status` records as they start, record, go live,
+or stop without writing files or opening sockets.
 
 Readable output failures (Protocol 2.67, no schema change): a stream
 destination's or recorder's failure now reaches every client as a stable

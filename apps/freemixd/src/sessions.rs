@@ -31,7 +31,6 @@ use std::{
 
 use fm_auth::Principal;
 use fm_control::{LiveEvent, SubscriberFailureReason, Subscription};
-use fm_daemon_status::recorder_status;
 use fm_persistence::StoredProject;
 use fm_protocol::{
     AudioMetersMessage, ClientType, CommandPayload, CommandResult, ErrorMessage,
@@ -986,10 +985,14 @@ pub(super) fn run(
         None
     };
     let mut simulated_audio_sequence = 0_u64;
-    // The simulated daemon realizes no recordings, so it reports both slots
-    // as unavailable (RC-014): its pages show realized state instead of only
-    // the requested-state badge.
-    let mut simulated_recorder_status = recorder_status::RecorderStatusTracker::default();
+    // The simulated daemon runs in-memory synthetic recorder and stream
+    // consumers over its capture audio and reports their lossy status
+    // (SW-012/IN-023, OR-006, OR-012).
+    let mut simulated_consumers = if native.is_none() {
+        Some(crate::sim_consumers::SimulatedOutputConsumers::default())
+    } else {
+        None
+    };
 
     loop {
         if let Some(reason) = requested_daemon_shutdown(native.as_deref(), Some(process_shutdown)) {
@@ -1623,11 +1626,27 @@ pub(super) fn run(
                 publish_source_sync_status(&mut peers, &status);
             }
         }
-        // A simulated daemon renders its audio plane only while a Studio
-        // peer demands meters; the engine is never ticked for it (AU-005).
+        // Follow the realized recorder and stream flags before rendering the
+        // simulated plane, so an active consumer keeps frames flowing even
+        // without a Studio meter demand.
+        if let Some(consumers) = simulated_consumers.as_mut() {
+            let control = control.borrow();
+            consumers.sync(
+                control.show(),
+                control.realized_switcher(),
+                durable.project(),
+            );
+        }
+        let simulated_consumers_demand = simulated_consumers
+            .as_ref()
+            .is_some_and(crate::sim_consumers::SimulatedOutputConsumers::is_active);
+        // A simulated daemon renders its audio plane while a Studio peer
+        // demands meters or one of its synthetic output consumers is active;
+        // the engine is never ticked for it (AU-005).
         if native.is_none()
             && let Some(audio) = simulated_audio.as_mut()
-            && (peers.iter().any(Peer::wants_audio_meters)
+            && (simulated_consumers_demand
+                || peers.iter().any(Peer::wants_audio_meters)
                 || peers
                     .iter()
                     .any(|peer| peer.phase == Phase::Active && peer.multiview_meters))
@@ -1661,6 +1680,11 @@ pub(super) fn run(
                 resets,
                 true,
                 Instant::now(),
+                |frame, plane| {
+                    if let Some(consumers) = simulated_consumers.as_mut() {
+                        consumers.consume_frame(frame, plane);
+                    }
+                },
             ) {
                 simulated_audio_sequence =
                     simulated_audio_sequence.checked_add(1).ok_or_else(|| {
@@ -1677,21 +1701,18 @@ pub(super) fn run(
                 publish_audio_meters(&mut peers, message);
             }
         }
-        // The simulated daemon realizes no recordings, so it reports both
-        // slots as unavailable at the bounded interval while a Studio peer or
-        // Web page wants realized recorder state (RC-014): its pages show
-        // "not configured" instead of only the requested-state badge.
-        if native.is_none()
+        // The simulated daemon's synthetic consumers publish the ordinary
+        // lossy stream and recorder status records at their bounded cadence.
+        if let Some(consumers) = simulated_consumers.as_mut()
             && peers.iter().any(Peer::wants_recorder_status)
-            && let Some(status) = simulated_recorder_status.poll(
-                authority,
-                [recorder_status::SlotView::Unconfigured; 2],
-                [None, None],
-                [None, None],
-                Instant::now(),
-            )
         {
-            publish_recorder_status(&mut peers, status);
+            let now = Instant::now();
+            if let Some(status) = consumers.take_recorder_status(authority, now) {
+                publish_recorder_status(&mut peers, status);
+            }
+            if let Some(status) = consumers.take_stream_status(authority, now)? {
+                publish_stream_status(&mut peers, status);
+            }
         }
         // Both daemons announce their replay recording (OR-012).
         if peers.iter().any(|peer| peer.recorder_status) {

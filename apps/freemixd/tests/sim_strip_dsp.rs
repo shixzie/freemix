@@ -17,20 +17,22 @@ use std::{
 };
 
 use fm_model::{
-    Input, InputKind, MainMix, Project, ProjectSettings, SimulatedAudio, SimulatedInput,
-    SimulatedVideo, SolidColor,
+    AudioBus, Input, InputKind, MainMix, Output, Project, ProjectSettings, Rgba8, Scene,
+    SceneAnimation, SimulatedAudio, SimulatedInput, SimulatedVideo, SolidColor, StartupPolicy,
+    StreamEndpoint, StreamKey, StreamProtocol, StreamTarget, StreamTargetId,
 };
 use fm_persistence::{ProjectPosition, ProjectStore, RuntimeRouting, StoredProject};
 use fm_protocol::{
     AudioDspTarget, AudioDynamicsMeter, AudioLoudnessMeter, AudioMetersMessage,
     AudioMixerOperation, AudioStripDspStateMessage, CURRENT_PROTOCOL_VERSION, ClientType,
-    CommandMessage, CommandPayload, CommandResult, HandshakeRequest, Role, SnapshotMessage,
-    WireInputId, WireMessage, decode_line, encode_line,
+    CommandMessage, CommandPayload, CommandResult, HandshakeRequest, RecorderRealizedState, Role,
+    SnapshotMessage, StreamRealizedState, WireInputId, WireMessage, WireRecorderSlot,
+    WireStreamTargetId, decode_line, encode_line,
 };
 use fm_types::strip_dsp::{EqBandKind, StripDsp};
 use fm_types::{
-    AudioFormat, ChannelLayout, ColorMetadata, FrameRate, InputId, PixelFormat, ProjectId,
-    SampleFormat, SampleRate, ScanMode, VideoDimensions, VideoFormat,
+    AudioFormat, BusId, ChannelLayout, ColorMetadata, FrameRate, InputId, OutputId, PixelFormat,
+    ProjectId, SampleFormat, SampleRate, ScanMode, SceneId, VideoDimensions, VideoFormat,
 };
 use freemixd::ReadinessRecord;
 
@@ -51,8 +53,27 @@ fn wire(value: u128) -> WireInputId {
     WireInputId::from_domain(input(value))
 }
 
+fn output(value: u128) -> OutputId {
+    OutputId::new(NonZeroU128::new(value).unwrap())
+}
+
+fn scene(value: u128) -> SceneId {
+    SceneId::new(NonZeroU128::new(value).unwrap())
+}
+
+fn bus(value: u128) -> BusId {
+    BusId::new(NonZeroU128::new(value).unwrap())
+}
+
+/// Stream target 90, bound to project output 30.
+const STREAM_TARGET: u128 = 90;
+
 /// Input 1 plays a 440 Hz simulated tone on Program; input 2 is silent.
 fn save_project(path: &Path) {
+    save_project_with_consumers(path, false);
+}
+
+fn save_project_with_consumers(path: &Path, with_consumers: bool) {
     let frame_rate = FrameRate::new(25, 1).unwrap();
     let mut project = Project::new(
         ProjectId::new(NonZeroU128::new(57).unwrap()),
@@ -92,6 +113,39 @@ fn save_project(path: &Path) {
         required_capabilities: Vec::new(),
     });
     project.set_main_mix(MainMix::new(input(1), input(2)));
+    if with_consumers {
+        project.add_scene(Scene {
+            id: scene(1),
+            name: "Program".into(),
+            background: Rgba8::OPAQUE_BLACK,
+            layers: Vec::new(),
+            animation: SceneAnimation::default(),
+        });
+        project.add_audio_bus(AudioBus {
+            id: bus(10),
+            name: "Program bus".into(),
+            sends: Vec::new(),
+        });
+        project.add_output(Output {
+            id: output(30),
+            name: "Program output".into(),
+            video_source: scene(1),
+            audio_source: bus(10),
+            startup: StartupPolicy::ReconcileDesiredState,
+            required_capabilities: vec!["simulation.output".into()],
+        });
+        let target = StreamTarget::new(
+            StreamTargetId::new(NonZeroU128::new(STREAM_TARGET).unwrap()),
+            "Simulated destination".into(),
+            StreamProtocol::Rtmp,
+            StreamEndpoint::parse("127.0.0.1/live").unwrap(),
+            Some(StreamKey::parse("live-key-0001").unwrap()),
+            output(30),
+        )
+        .unwrap()
+        .set_running(false);
+        project.add_stream_target_checked(target).unwrap();
+    }
     let stored = StoredProject::from_project(
         project,
         RuntimeRouting {
@@ -475,6 +529,128 @@ fn simulated_daemon_meters_follow_fade_to_black() {
     client.settled("the restored simulated tone", 3, |meters| {
         master_peak(meters) >= TONE_PEAK
             && master_momentary(meters).is_some_and(|value| (-40_000..=-5_000).contains(&value))
+    });
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // recorder and stream consumers in one scenario
+fn simulated_daemon_consumes_output_audio_for_recorders_and_streams() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sim-consumers.freemix");
+    save_project_with_consumers(&path, true);
+    let daemon = Daemon::start(&path);
+    let (mut client, _, _) = Client::connect(&daemon, ClientType::Studio, Role::Admin);
+    let slot_one = WireRecorderSlot::new(1).unwrap();
+    let slot_two = WireRecorderSlot::new(2).unwrap();
+    let target = WireStreamTargetId::new(NonZeroU128::new(STREAM_TARGET).unwrap());
+
+    // Simulated recorder slots are synthetically configured and idle.
+    client.wait_for("the synthetic recorder slots off", |message| {
+        let WireMessage::RecorderStatus(status) = message else {
+            return None;
+        };
+        let sample = |slot| status.samples.iter().find(|sample| sample.recorder == slot);
+        (sample(slot_one).is_some_and(|sample| sample.realized == RecorderRealizedState::Off)
+            && sample(slot_two).is_some_and(|sample| sample.realized == RecorderRealizedState::Off))
+        .then_some(())
+    });
+
+    // Slot 1 consumes captured Master audio and reports recording progress.
+    let result = client.submit(CommandPayload::RecordStart { recorder: slot_one });
+    assert!(
+        matches!(&result, CommandResult::Accepted { .. }),
+        "{result:?}"
+    );
+    client.wait_for("recorder 1 recording from captured audio", |message| {
+        let WireMessage::RecorderStatus(status) = message else {
+            return None;
+        };
+        status
+            .samples
+            .iter()
+            .find(|sample| sample.recorder == slot_one)
+            .is_some_and(|sample| {
+                sample.realized == RecorderRealizedState::Recording && sample.elapsed_ms > 0
+            })
+            .then_some(())
+    });
+    let result = client.submit(CommandPayload::RecordStop { recorder: slot_one });
+    assert!(
+        matches!(&result, CommandResult::Accepted { .. }),
+        "{result:?}"
+    );
+    client.wait_for("recorder 1 off", |message| {
+        let WireMessage::RecorderStatus(status) = message else {
+            return None;
+        };
+        status
+            .samples
+            .iter()
+            .find(|sample| sample.recorder == slot_one)
+            .is_some_and(|sample| {
+                sample.realized == RecorderRealizedState::Off && sample.elapsed_ms == 0
+            })
+            .then_some(())
+    });
+
+    // The stream consumes its authored project output's capture audio; its
+    // lossy status moves from Starting to Live and its counters climb.
+    let result = client.submit(CommandPayload::StreamStart { target });
+    assert!(
+        matches!(&result, CommandResult::Accepted { .. }),
+        "{result:?}"
+    );
+    let first = client.wait_for("the synthetic stream live", |message| {
+        let WireMessage::StreamStatus(status) = message else {
+            return None;
+        };
+        status
+            .samples
+            .iter()
+            .find(|sample| {
+                sample.target == target
+                    && sample.realized == StreamRealizedState::Live
+                    && sample.connected
+                    && sample.enqueued_pairs >= 1
+                    && sample.muxed_bytes > 0
+                    && sample.uptime_ms > 0
+                    && sample.bitrate_kbps > 0
+            })
+            .cloned()
+    });
+    let later = client.wait_for("the synthetic stream counters climb", |message| {
+        let WireMessage::StreamStatus(status) = message else {
+            return None;
+        };
+        status
+            .samples
+            .iter()
+            .find(|sample| sample.target == target && sample.enqueued_pairs > first.enqueued_pairs)
+            .cloned()
+    });
+    assert!(later.muxed_bytes > first.muxed_bytes);
+    assert!(later.uptime_ms > first.uptime_ms);
+
+    let result = client.submit(CommandPayload::StreamStop { target });
+    assert!(
+        matches!(&result, CommandResult::Accepted { .. }),
+        "{result:?}"
+    );
+    client.wait_for("the synthetic stream stopped", |message| {
+        let WireMessage::StreamStatus(status) = message else {
+            return None;
+        };
+        status
+            .samples
+            .iter()
+            .find(|sample| sample.target == target)
+            .is_some_and(|sample| {
+                sample.realized == StreamRealizedState::Stopped
+                    && !sample.connected
+                    && sample.uptime_ms == 0
+                    && sample.muxed_bytes == 0
+            })
+            .then_some(())
     });
 }
 

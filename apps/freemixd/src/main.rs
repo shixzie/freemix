@@ -245,6 +245,7 @@ mod multiviews;
 mod playlist_clock;
 mod sessions;
 mod sim_audio;
+mod sim_consumers;
 mod smart;
 mod vmix;
 use fm_daemon_web::{web_feed, web_titles};

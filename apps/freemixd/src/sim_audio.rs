@@ -96,6 +96,8 @@ impl SimulatedAudioRuntime {
     /// of the named buses before the next rendered frame; they are held
     /// until a frame actually renders. `fade` applies the frame's
     /// Fade-to-Black trajectories to Master and every output route (SW-004).
+    /// `consume` sees every rendered frame and its capture planes before the
+    /// next frame overwrites them (SW-012/IN-023).
     ///
     /// A poll without demand renders nothing and returns `None`; it never
     /// advances the engine.
@@ -111,6 +113,7 @@ impl SimulatedAudioRuntime {
         resets: Vec<StripDspTarget>,
         demand: bool,
         now: Instant,
+        mut consume: impl FnMut(u64, &SimulatedAudioPlane),
     ) -> Option<SimulatedAudioMeters<'a>> {
         for target in resets {
             if self.pending_resets.len() == MAX_PENDING_RESETS {
@@ -150,6 +153,7 @@ impl SimulatedAudioRuntime {
                     self.pending_resets.clear();
                     resets_applied = true;
                 }
+                consume(frame, &self.plane);
             }
             self.next_frame = frame.saturating_add(1);
             rendered += 1;
