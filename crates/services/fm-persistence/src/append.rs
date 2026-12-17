@@ -38,11 +38,12 @@ use std::{
 use fm_grade::Grade;
 use fm_model::{
     AudioBus, BusSend, GradeId, GradeSource, InputKind, LogicalAudioMap, LogicalMultiViewCell,
-    LogicalOutputConfig, LogicalOutputSlot, LogicalOutputSource, LutId, MAX_GRADE_NAME_BYTES,
-    MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER, MAX_SECONDARY_MIXES,
-    MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber, Project, ProjectGrade, ProjectLut,
-    Scene, SecondaryMixConfig, SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber,
-    StreamTargetId, lut_asset_uri, lut_id_from_uri,
+    LogicalOutputConfig, LogicalOutputSlot, LogicalOutputSource, LutId, MAX_CRAWLS,
+    MAX_GRADE_NAME_BYTES, MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER,
+    MAX_PREVIEW_STATES, MAX_SCOREBOARDS, MAX_SECONDARY_MIXES, MAX_STREAM_TARGET_NAME_BYTES,
+    MAX_STREAM_TARGETS, MixNumber, Project, ProjectGrade, ProjectLut, Scene, SecondaryMixConfig,
+    SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId, lut_asset_uri,
+    lut_id_from_uri,
 };
 use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
 use fm_types::{BusId, InputId, MAX_INPUT_NAME_BYTES, OutputId, SceneId};
@@ -250,6 +251,7 @@ impl ProjectStore {
             },
             &mut report,
         )?;
+        append_title_documents(&mut project, incoming, &input_map)?;
         append_audio_buses(&mut project, incoming, &bus_map, &mut report)?;
         append_outputs(
             &mut project,
@@ -863,6 +865,65 @@ fn append_inputs(
     }
     project.set_media_lists(lists);
 
+    Ok(())
+}
+
+/// Carries each appended title input's persisted runtime documents: its
+/// timeline, canonical scoreboard, crawl, and data-binding preview state.
+fn append_title_documents(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+) -> Result<(), BundleError> {
+    let mut timelines = project.title_timelines().clone();
+    for (input, timeline) in incoming.title_timelines() {
+        if let Some(target) = input_map.get(input) {
+            timelines.insert(*target, *timeline);
+        }
+    }
+    project.set_title_timelines(timelines);
+
+    let mut scoreboards = project.scoreboard_documents().clone();
+    for (input, document) in incoming.scoreboard_documents() {
+        if let Some(target) = input_map.get(input) {
+            scoreboards.insert(*target, document.clone());
+        }
+    }
+    if scoreboards.len() > MAX_SCOREBOARDS {
+        return Err(BundleError::AppendLimit {
+            entity: "title scoreboards",
+            maximum: MAX_SCOREBOARDS,
+        });
+    }
+    project.restore_scoreboards(scoreboards);
+
+    let mut crawls = project.crawl_documents().clone();
+    for (input, document) in incoming.crawl_documents() {
+        if let Some(target) = input_map.get(input) {
+            crawls.insert(*target, document.clone());
+        }
+    }
+    if crawls.len() > MAX_CRAWLS {
+        return Err(BundleError::AppendLimit {
+            entity: "title crawls",
+            maximum: MAX_CRAWLS,
+        });
+    }
+    project.restore_crawls(crawls);
+
+    let mut previews = project.preview_documents().clone();
+    for (input, document) in incoming.preview_documents() {
+        if let Some(target) = input_map.get(input) {
+            previews.insert(*target, document.clone());
+        }
+    }
+    if previews.len() > MAX_PREVIEW_STATES {
+        return Err(BundleError::AppendLimit {
+            entity: "title preview states",
+            maximum: MAX_PREVIEW_STATES,
+        });
+    }
+    project.restore_previews(previews);
     Ok(())
 }
 

@@ -1954,6 +1954,174 @@ fn portable_export_renames_media_rather_than_a_title_key_it_folds_onto() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
+fn append_carries_title_documents_and_their_image_assets() {
+    use std::collections::BTreeMap;
+
+    use fm_model::{TitleShownOn, TitleTimeline};
+
+    let temp = TestDirectory::new("append-title-docs");
+    let source = titled_bundle(&temp, "source.freemix", "titles/strap.fmtitle");
+    write(
+        &source.assets_root().join("logos/append.png"),
+        b"crawl logo",
+    );
+    write(
+        &source.assets_root().join("previews/append.png"),
+        b"preview image",
+    );
+
+    let crawl = fm_titles::CrawlSnapshot {
+        config: fm_titles::CrawlConfig {
+            mode: fm_titles::CrawlMode::Crawl,
+            bounds: Bounds {
+                x: 0,
+                y: 0,
+                width: 320,
+                height: 40,
+            },
+            speed: fm_titles::CrawlSpeed::new(60, 1).unwrap(),
+            frame_rate: FrameRate::new(25, 1).unwrap(),
+            start_frame: 0,
+            separator: " ".into(),
+            gap_px: 0,
+            font: FontStyle {
+                family: "Sans".into(),
+                size_px: 16,
+            },
+            fill: Color::new(255, 255, 255, 255),
+            background: None,
+            opacity: 255,
+            alignment: Alignment::default(),
+        },
+        items: vec![fm_titles::CrawlItemSnapshot {
+            text: "Hi".into(),
+            fill: None,
+            logo: Some(fm_titles::CrawlLogoSnapshot {
+                asset: "asset://logos/append.png".into(),
+                width_px: 12,
+            }),
+        }],
+    }
+    .to_document();
+    let preview = fm_data::PreviewSnapshot {
+        policy: fm_data::StagePolicy::KeepLiveOnError,
+        revision: 1,
+        live: BTreeMap::from([(
+            "logo".into(),
+            fm_data::BoundValue::Image("asset://previews/append.png".into()),
+        )]),
+        staged: None,
+    }
+    .to_document();
+    let team = |name: &str, abbreviation: &str| fm_titles::TeamState {
+        name: name.into(),
+        abbreviation: abbreviation.into(),
+        score: 0,
+        player: None,
+        roster: Vec::new(),
+    };
+    let scoreboard = fm_titles::Scoreboard::new(
+        team("Home", "HOM"),
+        team("Away", "AWY"),
+        fm_titles::ScoreboardPreset::Basketball.rules(),
+        fm_titles::GameClockConfig {
+            direction: ClockDirection::CountDown,
+            format: ClockFormat::MinutesSeconds,
+            frame_rate: FrameRate::new(25, 1).unwrap(),
+            initial_ms: 60_000,
+            limit_ms: None,
+        },
+    )
+    .unwrap()
+    .snapshot()
+    .to_document();
+    let timeline = TitleTimeline {
+        on: TitleShownOn::Air,
+        since_frame: 42,
+    };
+
+    let mut project = source.load().unwrap().project().clone();
+    project
+        .set_crawl_document(input_id(1), crawl.clone())
+        .unwrap();
+    project
+        .set_preview_document(input_id(1), preview.clone())
+        .unwrap();
+    project
+        .set_scoreboard_document(input_id(1), scoreboard.clone())
+        .unwrap();
+    project.set_title_timelines(BTreeMap::from([(input_id(1), timeline)]));
+    let source_stored = source.load().unwrap().with_project(project).unwrap();
+    source.save(&source_stored).unwrap();
+
+    let exported = temp.store("export.freemix");
+    let report = source.export_portable_bundle(&exported).unwrap();
+    assert!(
+        report
+            .assets
+            .iter()
+            .any(|asset| asset.source_uri == "asset://logos/append.png")
+            && report
+                .assets
+                .iter()
+                .any(|asset| asset.source_uri == "asset://previews/append.png")
+    );
+    assert_eq!(exported.audit_assets(&exported.load().unwrap()), Vec::new());
+
+    let target = temp.store("target.freemix");
+    let mut target_project = empty_project(2);
+    target_project.add_input(Input {
+        id: input_id(1),
+        name: "Target".into(),
+        kind: InputKind::Color,
+        required_capabilities: Vec::new(),
+    });
+    target.save(&stored(target_project)).unwrap();
+
+    let (appended, report) = target
+        .append_project(&target.load().unwrap(), &source)
+        .unwrap();
+    let target_input = input_id(2);
+    assert_eq!(report.inputs, [(input_id(1), target_input)]);
+    assert_eq!(
+        appended.project().crawl_document(target_input),
+        Some(crawl.as_str())
+    );
+    assert_eq!(
+        appended.project().preview_document(target_input),
+        Some(preview.as_str())
+    );
+    assert_eq!(
+        appended.project().scoreboard_document(target_input),
+        Some(scoreboard.as_str())
+    );
+    assert_eq!(
+        appended.project().title_timelines().get(&target_input),
+        Some(&timeline)
+    );
+    assert_eq!(
+        report
+            .assets
+            .iter()
+            .map(|asset| asset.source_uri.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "asset://fonts/Sans.ttf",
+            "asset://images/default.png",
+            "asset://images/live.png",
+            "asset://logos/append.png",
+            "asset://previews/append.png",
+            "asset://titles/strap.fmtitle",
+        ]
+    );
+    assert_eq!(target.audit_assets(&appended), Vec::new());
+    assert_eq!(target.validate_titles(&appended), Vec::new());
+    target.save(&appended).unwrap();
+    assert_eq!(target.load().unwrap(), appended);
+}
+
+#[test]
 fn append_carries_title_assets_and_refuses_key_clashes() {
     let temp = TestDirectory::new("append-titles");
     let source = titled_bundle(&temp, "source.freemix", "titles/strap.fmtitle");

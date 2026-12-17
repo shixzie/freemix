@@ -4532,11 +4532,14 @@ occupied, all reported; per-output aux-bus, mix-minus, and Fade-to-Black
 settings travel with their output, a carried program grade brings its library
 grade and LUTs, and a stream destination keeps its full authored
 configuration. A display output whose display selector conflicts with the
-target is left behind and counted. When the target already has a main mix or
+target is left behind and counted. Each appended title keeps its persisted
+timeline, canonical scoreboard, crawl, and preview-state documents, and their
+crawl logo and preview image assets travel verbatim (export portable bundles
+copy those document assets too). When the target already has a main mix or
 program grade, its own is kept and the source's is reported skipped.
-Remaining gaps: title timelines, crawls, scoreboards, playlists, cue lists,
-scripts, shortcuts, alert rules, LiveLAN, and presets are not appended;
-relink matches by name only
+Remaining gaps: playlists, cue lists, scripts, shortcuts, alert rules,
+LiveLAN, input categories/lifecycle, and presets are not appended; relink
+matches by name only
 because assets carry no size or hash; external media references are not in
 the current schema; there is no cross-process lock on recent projects,
 crash-temp cleanup, cancellation, or progress. `freemix-cli` exposes

@@ -882,6 +882,28 @@ impl ProjectStore {
             uris.extend(template.asset_uris());
             uris.extend(title_value_uris(&title.fields));
         }
+        for document in project.crawl_documents().values() {
+            if let Ok(snapshot) = fm_titles::CrawlSnapshot::from_document(document) {
+                for item in &snapshot.items {
+                    if let Some(logo) = &item.logo
+                        && !is_external_image_uri(&logo.asset)
+                    {
+                        uris.insert(logo.asset.clone());
+                    }
+                }
+            }
+        }
+        for document in project.preview_documents().values() {
+            if let Ok(snapshot) = fm_data::PreviewSnapshot::from_document(document) {
+                for value in snapshot.live.values() {
+                    if let fm_data::BoundValue::Image(uri) = value
+                        && !is_external_image_uri(uri)
+                    {
+                        uris.insert(uri.clone());
+                    }
+                }
+            }
+        }
         Ok(uris)
     }
 }
