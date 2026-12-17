@@ -162,6 +162,9 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for (from, to) in &report.cue_lists {
         println!("cue_list {from} -> {to}");
     }
+    for (from, to) in &report.shortcuts {
+        println!("shortcut {from} -> {to}");
+    }
     for renamed in &report.renamed_inputs {
         println!(
             "renamed input {}: {:?} -> {:?}",
@@ -258,6 +261,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     }
     if report.skipped.playlist_loop {
         println!("not appended: playlist_loop");
+    }
+    if report.skipped.shortcuts > 0 {
+        println!("not appended: shortcuts={}", report.skipped.shortcuts);
+    }
+    if report.skipped.ptz_presets > 0 {
+        println!("not appended: ptz_presets={}", report.skipped.ptz_presets);
     }
     let skipped = report.skipped;
     if skipped.outputs + skipped.audio_buses + skipped.stream_targets + skipped.stingers > 0

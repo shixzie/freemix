@@ -93,6 +93,11 @@ pub enum BundleError {
     AnimationPreset(fm_model::AnimationPresetError),
     /// An appended transition favourite has an invalid duration.
     TransitionFavorite(fm_model::TransitionFavoriteDurationError),
+    /// An appended PTZ preset virtual-input document could not be parsed or
+    /// merged.
+    PtzPresets(fm_ptz::PresetVirtualInputDocumentError),
+    /// The merged PTZ preset document exceeds project bounds.
+    PtzPresetsDocument(fm_model::PtzPresetsDocumentError),
     /// Appending would exceed a target entity limit.
     AppendLimit {
         entity: &'static str,
@@ -167,6 +172,15 @@ impl fmt::Display for BundleError {
                     "appended transition favourite is invalid: {error}"
                 )
             }
+            Self::PtzPresets(error) => {
+                write!(formatter, "appended PTZ presets are invalid: {error}")
+            }
+            Self::PtzPresetsDocument(error) => {
+                write!(
+                    formatter,
+                    "appended PTZ preset document is invalid: {error}"
+                )
+            }
             Self::AppendLimit { entity, maximum } => write!(
                 formatter,
                 "appending would exceed the target's {entity} limit of {maximum}"
@@ -186,6 +200,8 @@ impl Error for BundleError {
             Self::DisplayOutput(error) => Some(error),
             Self::AnimationPreset(error) => Some(error),
             Self::TransitionFavorite(error) => Some(error),
+            Self::PtzPresets(error) => Some(error),
+            Self::PtzPresetsDocument(error) => Some(error),
             _ => None,
         }
     }

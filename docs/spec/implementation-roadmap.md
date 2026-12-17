@@ -4552,11 +4552,15 @@ clashing names given `-2`, `-3`, ... suffixes and their media-remaining
 inputs remapped; cue lists append under fresh ids with every action's input,
 script, stream-destination, Stinger-effect, and clock-name reference
 remapped while appended run state resets and the target's lists stay
-untouched. When the target already has a main
+untouched. Shortcuts append under fresh ids with action, cue-list, and
+script references remapped, while shortcuts whose key or OSC name clashes
+with a target shortcut are left behind and counted. A PTZ preset
+virtual-input document carries verbatim when the target has none; otherwise
+entries merge with target entries winning their camera and preset ids and
+conflicts counted. When the target already has a main
 mix, program grade, transition favourites, LiveLAN configuration, or replay
 settings, its own is kept and the source's is reported skipped.
-Remaining gaps: shortcuts and PTZ presets are not appended; relink
-matches by name only
+Remaining gaps: relink matches by name only
 because assets carry no size or hash; external media references are not in
 the current schema; there is no cross-process lock on recent projects,
 crash-temp cleanup, cancellation, or progress. `freemix-cli` exposes

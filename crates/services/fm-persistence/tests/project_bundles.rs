@@ -1887,6 +1887,359 @@ fn append_remaps_cue_lists_and_production_clocks() {
 
 #[allow(clippy::too_many_lines)]
 #[test]
+fn append_remaps_shortcuts_and_merges_ptz_presets() {
+    use fm_model::{
+        AudioBus, Cue, CueAction, CueClockOperation, CueList, CueRunState, Output, Script,
+        Shortcut, ShortcutAction, ShortcutCueOperation, ShortcutKey, StartupPolicy,
+        StingerAudioPolicy, StingerConfig, StingerMissingMediaFallback, StingerSlotNumber,
+        StreamEndpoint, StreamProtocol, StreamTarget, StreamTargetId, TransitionEffect,
+    };
+    use fm_ptz::{
+        CameraId, PresetId, PresetVirtualInput, PresetVirtualInputId, PresetVirtualInputs,
+    };
+    use fm_types::{
+        InputTarget, ProjectClock, ProjectClockKind, ProjectDurationFormat, ProjectSessionKind,
+    };
+
+    let simulated = |id: u128, name: &str| Input {
+        id: input_id(id),
+        name: name.into(),
+        kind: InputKind::Simulated(fm_model::SimulatedInput::new(
+            fm_model::SimulatedVideo::Solid(fm_model::SolidColor::new(1, 2, 3, 255)),
+            fm_model::SimulatedAudio::Silence,
+        )),
+        required_capabilities: Vec::new(),
+    };
+    let bus_id = |value: u128| fm_types::BusId::new(nonzero(value));
+    let output_id = |value: u128| fm_types::OutputId::new(nonzero(value));
+    let stream_id = |value: u128| StreamTargetId::new(nonzero(value));
+    let slot = |value: u8| StingerSlotNumber::new(value).unwrap();
+    let preset_id = |camera: &str, preset| {
+        PresetVirtualInputId::new(CameraId::new(camera).unwrap(), PresetId::new(preset))
+    };
+
+    let temp = TestDirectory::new("append-shortcuts-ptz");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.add_input(simulated(1, "Target A"));
+    target.add_input(simulated(2, "Target B"));
+    target.restore_production_clocks(vec![ProjectClock {
+        name: "Clock".into(),
+        kind: ProjectClockKind::Session {
+            kind: ProjectSessionKind::Recording,
+            format: ProjectDurationFormat::Compact,
+        },
+    }]);
+    target.set_stinger(StingerConfig::new(
+        slot(1),
+        input_id(1),
+        false,
+        2,
+        StingerAudioPolicy::Muted,
+        StingerMissingMediaFallback::Cut,
+    ));
+    let target_list = CueList {
+        id: 1,
+        name: "Target list".into(),
+        cues: Vec::new(),
+        state: CueRunState::default(),
+    };
+    target.set_cue_lists(vec![target_list.clone()]);
+    let target_shortcut = Shortcut {
+        id: 7,
+        name: "Target shortcut".into(),
+        enabled: true,
+        key: Some(ShortcutKey::plain("F9")),
+        osc: Some("shared".into()),
+        action: ShortcutAction::Cue {
+            list: 1,
+            operation: ShortcutCueOperation::Back,
+        },
+    };
+    target.set_shortcuts(vec![target_shortcut.clone()]);
+    let mut target_presets = PresetVirtualInputs::new();
+    target_presets
+        .insert(
+            PresetVirtualInput::new(preset_id("cam-a", 1))
+                .with_name("Target A")
+                .enabled(true),
+        )
+        .unwrap();
+    target_presets
+        .insert(
+            PresetVirtualInput::new(preset_id("cam-c", 3))
+                .with_name("Target C")
+                .enabled(false),
+        )
+        .unwrap();
+    target
+        .set_ptz_presets_document(target_presets.to_document())
+        .unwrap();
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let mut source = empty_project(2, "Source");
+    source.add_input(simulated(10, "Source A"));
+    source.add_input(simulated(11, "Source B"));
+    source.add_audio_bus(AudioBus {
+        id: bus_id(50),
+        name: "Source bus".into(),
+        sends: Vec::new(),
+    });
+    source.add_scene(Scene {
+        id: scene_id(60),
+        name: "Source Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(10)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    source.add_output(Output {
+        id: output_id(70),
+        name: "Source output".into(),
+        video_source: scene_id(60),
+        audio_source: bus_id(50),
+        startup: StartupPolicy::Stopped,
+        required_capabilities: Vec::new(),
+    });
+    source
+        .add_stream_target_checked(
+            StreamTarget::new(
+                stream_id(80),
+                "Shortcut stream".into(),
+                StreamProtocol::Hls,
+                StreamEndpoint::parse_for(StreamProtocol::Hls, "/tmp/source-shortcut-live")
+                    .unwrap(),
+                None,
+                output_id(70),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    source.set_stinger(StingerConfig::new(
+        slot(3),
+        input_id(10),
+        false,
+        2,
+        StingerAudioPolicy::Muted,
+        StingerMissingMediaFallback::Cut,
+    ));
+    source.set_scripts(vec![Script {
+        id: 5,
+        name: "Shortcut script".into(),
+        source: "cut\n".into(),
+    }]);
+    source.restore_production_clocks(vec![ProjectClock {
+        name: "Clock".into(),
+        kind: ProjectClockKind::Session {
+            kind: ProjectSessionKind::Stream,
+            format: ProjectDurationFormat::Seconds,
+        },
+    }]);
+    source.set_cue_lists(vec![CueList {
+        id: 1,
+        name: "Source list".into(),
+        cues: vec![Cue {
+            id: 4,
+            name: "Go".into(),
+            actions: vec![CueAction::PlaylistStart],
+            auto_follow: false,
+        }],
+        state: CueRunState::default(),
+    }]);
+    source.set_shortcuts(vec![
+        Shortcut {
+            id: 1,
+            name: "Clash key".into(),
+            enabled: true,
+            key: Some(ShortcutKey::plain("F9")),
+            osc: None,
+            action: ShortcutAction::Script { script: 5 },
+        },
+        Shortcut {
+            id: 2,
+            name: "Clash osc".into(),
+            enabled: true,
+            key: None,
+            osc: Some("shared".into()),
+            action: ShortcutAction::Cue {
+                list: 1,
+                operation: ShortcutCueOperation::Stop,
+            },
+        },
+        Shortcut {
+            id: 3,
+            name: "Mapped actions".into(),
+            enabled: true,
+            key: Some(ShortcutKey::plain("F10")),
+            osc: Some("mapped".into()),
+            action: ShortcutAction::Actions(vec![
+                CueAction::OverlayOn {
+                    channel: 1,
+                    input: InputTarget::Fixed(input_id(10)),
+                },
+                CueAction::Take {
+                    input: Some(InputTarget::Fixed(input_id(11))),
+                    effect: TransitionEffect::Stinger(slot(3)),
+                    duration_frames: 25,
+                },
+                CueAction::Stream {
+                    target: stream_id(80),
+                    start: true,
+                },
+                CueAction::RunScript { script: 5 },
+                CueAction::Clock {
+                    name: "Clock".into(),
+                    operation: CueClockOperation::Start,
+                },
+            ]),
+        },
+        Shortcut {
+            id: 4,
+            name: "Mapped cue".into(),
+            enabled: false,
+            key: Some(ShortcutKey::plain("F11")),
+            osc: None,
+            action: ShortcutAction::Cue {
+                list: 1,
+                operation: ShortcutCueOperation::Go { cue: Some(4) },
+            },
+        },
+        Shortcut {
+            id: 5,
+            name: "Mapped script".into(),
+            enabled: true,
+            key: None,
+            osc: Some("run".into()),
+            action: ShortcutAction::Script { script: 5 },
+        },
+    ]);
+    let mut source_presets = PresetVirtualInputs::new();
+    source_presets
+        .insert(
+            PresetVirtualInput::new(preset_id("cam-a", 1))
+                .with_name("Source A")
+                .enabled(true),
+        )
+        .unwrap();
+    source_presets
+        .insert(
+            PresetVirtualInput::new(preset_id("cam-b", 2))
+                .with_name("Wide")
+                .with_thumbnail("asset://wide.png")
+                .enabled(true),
+        )
+        .unwrap();
+    let source_ptz_document = source_presets.to_document();
+    source
+        .set_ptz_presets_document(source_ptz_document.clone())
+        .unwrap();
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(
+        report.inputs,
+        [(input_id(10), input_id(3)), (input_id(11), input_id(4))]
+    );
+    assert_eq!(report.stream_targets, [(stream_id(80), stream_id(1))]);
+    assert_eq!(report.stingers, [(slot(3), slot(2))]);
+    assert_eq!(report.scripts, [(5, 1)]);
+    assert_eq!(
+        report.production_clocks,
+        [("Clock".to_owned(), "Clock-2".to_owned())]
+    );
+    assert_eq!(report.cue_lists, [(1, 2)]);
+    assert_eq!(report.shortcuts, [(3, 8), (4, 9), (5, 10)]);
+    assert_eq!(
+        report.skipped,
+        SkippedContent {
+            shortcuts: 2,
+            ptz_presets: 1,
+            ..SkippedContent::default()
+        }
+    );
+
+    let project = appended.project();
+    let lists = project.cue_lists();
+    assert_eq!(lists.len(), 2);
+    assert_eq!(lists[0], target_list);
+    assert_eq!((lists[1].id, lists[1].name.as_str()), (2, "Source list"));
+    assert_eq!(lists[1].cues, source.project().cue_lists()[0].cues);
+    assert_eq!(lists[1].state, CueRunState::default());
+    let shortcuts = project.shortcuts();
+    assert_eq!(shortcuts.len(), 4);
+    assert_eq!(shortcuts[0], target_shortcut);
+    assert_eq!(
+        (shortcuts[1].id, shortcuts[1].name.as_str()),
+        (8, "Mapped actions")
+    );
+    assert_eq!(
+        shortcuts[1].action,
+        ShortcutAction::Actions(vec![
+            CueAction::OverlayOn {
+                channel: 1,
+                input: InputTarget::Fixed(input_id(3)),
+            },
+            CueAction::Take {
+                input: Some(InputTarget::Fixed(input_id(4))),
+                effect: TransitionEffect::Stinger(slot(2)),
+                duration_frames: 25,
+            },
+            CueAction::Stream {
+                target: stream_id(1),
+                start: true,
+            },
+            CueAction::RunScript { script: 1 },
+            CueAction::Clock {
+                name: "Clock-2".into(),
+                operation: CueClockOperation::Start,
+            },
+        ])
+    );
+    assert_eq!((shortcuts[2].id, shortcuts[2].enabled), (9, false));
+    assert_eq!(
+        shortcuts[2].action,
+        ShortcutAction::Cue {
+            list: 2,
+            operation: ShortcutCueOperation::Go { cue: Some(4) },
+        }
+    );
+    assert_eq!(shortcuts[3].action, ShortcutAction::Script { script: 1 });
+
+    let parsed = PresetVirtualInputs::from_document(
+        project.ptz_presets_document().expect("merged document"),
+    )
+    .unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert_eq!(parsed.get(&preset_id("cam-a", 1)).unwrap().name, "Target A");
+    let wide = parsed.get(&preset_id("cam-b", 2)).unwrap();
+    assert_eq!(
+        (wide.name.as_str(), wide.thumbnail.as_deref(), wide.enabled),
+        ("Wide", Some("asset://wide.png"), true)
+    );
+    assert_eq!(parsed.get(&preset_id("cam-c", 3)).unwrap().name, "Target C");
+
+    assert!(project.validate().is_ok());
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+
+    let empty_store = temp.store("empty-target.freemix");
+    let empty_target = stored(empty_project(9, "Empty target"));
+    empty_store.save(&empty_target).unwrap();
+    let (inherited, inherited_report) = empty_store
+        .append_project(&empty_target, &source_store)
+        .unwrap();
+    assert_eq!(
+        inherited.project().ptz_presets_document(),
+        Some(source_ptz_document.as_str())
+    );
+    assert_eq!(inherited_report.skipped.ptz_presets, 0);
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
 fn append_carries_animation_presets_alert_rules_favorites_and_live_lan() {
     use fm_model::{
         AudioBus, Output, PlaylistEntry, PlaylistLoop, PlaylistTransition, PlaylistTransitionKind,

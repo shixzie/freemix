@@ -44,12 +44,12 @@ use fm_model::{
     MAX_ANIMATION_PRESET_NAME_BYTES, MAX_CRAWLS, MAX_CUE_LISTS, MAX_GRADE_NAME_BYTES,
     MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES,
     MAX_MIX_NUMBER, MAX_PLAYLIST_ENTRIES, MAX_PREVIEW_STATES, MAX_PROJECT_ANIMATION_PRESETS,
-    MAX_SCOREBOARDS, MAX_SCRIPT_NAME_BYTES, MAX_SCRIPTS, MAX_SECONDARY_MIXES,
+    MAX_SCOREBOARDS, MAX_SCRIPT_NAME_BYTES, MAX_SCRIPTS, MAX_SECONDARY_MIXES, MAX_SHORTCUTS,
     MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber, PlaylistEntry, PlaylistLoop,
     PlaylistTransition, Project, ProjectGrade, ProjectLut, Scene, Script, SecondaryMixConfig,
-    SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId,
-    TRANSITION_FAVORITE_COUNT, TransitionEffect, TransitionFavorite, TransitionFavorites,
-    UserAnimationPreset, lut_asset_uri, lut_id_from_uri,
+    SecondaryMixSource, Shortcut, ShortcutAction, SourceRef, StingerConfig, StingerSlotNumber,
+    StreamTargetId, TRANSITION_FAVORITE_COUNT, TransitionEffect, TransitionFavorite,
+    TransitionFavorites, UserAnimationPreset, lut_asset_uri, lut_id_from_uri,
 };
 use fm_types::alert_rules::AlertRuleSetting;
 use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
@@ -136,6 +136,12 @@ pub struct SkippedContent {
     /// Whether a non-default source playlist loop mode was left behind
     /// because the target playlist already has entries.
     pub playlist_loop: bool,
+    /// Source shortcuts left behind because their key or OSC name clashed
+    /// with a target shortcut.
+    pub shortcuts: usize,
+    /// Source PTZ preset virtual inputs left behind because the target
+    /// already defines their camera and preset id.
+    pub ptz_presets: usize,
 }
 
 /// Everything an append changed or declined to change.
@@ -174,6 +180,9 @@ pub struct AppendReport {
     pub production_clocks: Vec<(String, String)>,
     /// Source cue list id to its new target id, in source order.
     pub cue_lists: Vec<(u64, u64)>,
+    /// Source shortcut id to its new target id, in source order, for every
+    /// shortcut the append carried.
+    pub shortcuts: Vec<(u64, u64)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
     pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
@@ -254,6 +263,7 @@ impl ProjectStore {
             scripts: Vec::new(),
             production_clocks: Vec::new(),
             cue_lists: Vec::new(),
+            shortcuts: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
             renamed_audio_buses: Vec::new(),
@@ -371,18 +381,17 @@ impl ProjectStore {
             .collect::<BTreeMap<_, _>>();
         let script_map = report.scripts.iter().copied().collect::<BTreeMap<_, _>>();
         let clock_map = append_production_clocks(&mut project, incoming, &input_map, &mut report)?;
-        append_cue_lists(
-            &mut project,
-            incoming,
-            &CueRemap {
-                inputs: &input_map,
-                scripts: &script_map,
-                streams: &stream_map,
-                stingers: &stinger_map,
-                clocks: &clock_map,
-            },
-            &mut report,
-        )?;
+        let remap = CueRemap {
+            inputs: &input_map,
+            scripts: &script_map,
+            streams: &stream_map,
+            stingers: &stinger_map,
+            clocks: &clock_map,
+        };
+        append_cue_lists(&mut project, incoming, &remap, &mut report)?;
+        let cue_list_map = report.cue_lists.iter().copied().collect::<BTreeMap<_, _>>();
+        append_shortcuts(&mut project, incoming, &remap, &cue_list_map, &mut report)?;
+        append_ptz_presets(&mut project, incoming, &mut report)?;
         for (input, token) in incoming.screen_capture_restore_tokens() {
             if let Some(target) = input_map.get(input) {
                 project.restore_screen_capture_restore_token(*target, token.clone());
@@ -1963,6 +1972,120 @@ fn remap_cue_action(action: &CueAction, remap: &CueRemap<'_>) -> CueAction {
         },
         other => other,
     }
+}
+
+/// Appends the source's shortcuts under fresh ids, remapping cues, scripts,
+/// and shortcut actions' references. A shortcut whose key or OSC name
+/// clashes with a target shortcut is left behind and counted.
+fn append_shortcuts(
+    project: &mut Project,
+    incoming: &Project,
+    remap: &CueRemap<'_>,
+    cue_list_map: &BTreeMap<u64, u64>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    if incoming.shortcuts().is_empty() {
+        return Ok(());
+    }
+    let mut shortcuts = project.shortcuts().to_vec();
+    let mut next_id = shortcuts
+        .iter()
+        .map(|shortcut| shortcut.id)
+        .max()
+        .map_or(Some(1), |max| max.checked_add(1));
+    for shortcut in incoming.shortcuts() {
+        let clashes = shortcuts.iter().any(|existing| {
+            shortcut
+                .key
+                .as_ref()
+                .zip(existing.key.as_ref())
+                .is_some_and(|(key, existing)| key.clashes(existing))
+                || (shortcut.osc.is_some() && shortcut.osc.as_deref() == existing.osc.as_deref())
+        });
+        if clashes {
+            report.skipped.shortcuts += 1;
+            continue;
+        }
+        if shortcuts.len() >= MAX_SHORTCUTS {
+            return Err(BundleError::AppendLimit {
+                entity: "shortcuts",
+                maximum: MAX_SHORTCUTS,
+            });
+        }
+        let id = next_id.ok_or(BundleError::IdSpaceExhausted)?;
+        next_id = id.checked_add(1);
+        let action = match &shortcut.action {
+            ShortcutAction::Actions(actions) => ShortcutAction::Actions(
+                actions
+                    .iter()
+                    .map(|action| remap_cue_action(action, remap))
+                    .collect(),
+            ),
+            ShortcutAction::Cue { list, operation } => ShortcutAction::Cue {
+                list: cue_list_map.get(list).copied().unwrap_or(*list),
+                operation: *operation,
+            },
+            ShortcutAction::Script { script } => ShortcutAction::Script {
+                script: remap.scripts.get(script).copied().unwrap_or(*script),
+            },
+        };
+        shortcuts.push(Shortcut {
+            id,
+            name: shortcut.name.clone(),
+            enabled: shortcut.enabled,
+            key: shortcut.key.clone(),
+            osc: shortcut.osc.clone(),
+            action,
+        });
+        report.shortcuts.push((shortcut.id, id));
+    }
+    project.set_shortcuts(shortcuts);
+    Ok(())
+}
+
+/// Carries the source's PTZ preset virtual-input document, merging its
+/// entries into the target's registry when both define one. A target entry
+/// with the same camera and preset id wins and is counted.
+fn append_ptz_presets(
+    project: &mut Project,
+    incoming: &Project,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let Some(source_document) = incoming.ptz_presets_document() else {
+        return Ok(());
+    };
+    let Some(target_document) = project.ptz_presets_document() else {
+        project.restore_ptz_presets(Some(source_document.to_owned()));
+        return Ok(());
+    };
+    let mut inputs = fm_ptz::PresetVirtualInputs::from_document(target_document)
+        .map_err(BundleError::PtzPresets)?;
+    let source = fm_ptz::PresetVirtualInputs::from_document(source_document)
+        .map_err(BundleError::PtzPresets)?;
+    for input in source.list() {
+        if inputs.get(&input.id).is_some() {
+            report.skipped.ptz_presets += 1;
+            continue;
+        }
+        match inputs.insert(input.clone()) {
+            Ok(()) => {}
+            Err(fm_ptz::PresetVirtualInputError::TooMany) => {
+                return Err(BundleError::AppendLimit {
+                    entity: "PTZ preset virtual inputs",
+                    maximum: fm_ptz::MAX_PRESET_VIRTUAL_INPUTS,
+                });
+            }
+            Err(error) => {
+                return Err(BundleError::PtzPresets(
+                    fm_ptz::PresetVirtualInputDocumentError::Invalid(error),
+                ));
+            }
+        }
+    }
+    project
+        .set_ptz_presets_document(inputs.to_document())
+        .map_err(BundleError::PtzPresetsDocument)?;
+    Ok(())
 }
 
 /// Carries the source's main mix when the target has none; otherwise the
