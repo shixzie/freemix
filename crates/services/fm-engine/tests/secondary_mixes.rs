@@ -519,9 +519,199 @@ fn main_mix_frame_tracks_the_live_program_transition() {
         );
         assert_eq!(main.audio.numerator, frame.program.mix_numerator);
         assert_eq!(main.audio.denominator, frame.program.mix_denominator);
+        assert_eq!(
+            frame.secondary_mixes.main_program_frame(),
+            Some(frame.program)
+        );
         if frame.program.transition_kind == Some(TransitionKind::Fade) {
             saw_transition = true;
         }
     }
     assert!(saw_transition);
+}
+
+#[test]
+fn main_mix_is_the_interactive_preview_cut_and_transition_state() {
+    use fm_switcher::{MixId, MixLayer, TransitionKind};
+
+    let show = ShowState::new(
+        "mixes",
+        vec![
+            (input(1), "Camera".into()),
+            (input(2), "Guest".into()),
+            (input(3), "Remote".into()),
+        ],
+        input(1),
+        input(2),
+    )
+    .unwrap();
+    let mut engine = Engine::new(
+        show,
+        FrameRate::new(25, 1).unwrap(),
+        ClockDomainId::new(id(701)),
+    );
+    let first = engine.tick().unwrap();
+    let main = first.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.primary, MixLayer::Input(input(1)));
+    assert_eq!(main.preview, Some(MixLayer::Input(input(2))));
+
+    assert!(execute(
+        &mut engine,
+        "preview-3",
+        EngineCommand::SelectPreview(input(3)),
+    ));
+    let selected = engine.tick().unwrap();
+    let main = selected.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.primary, MixLayer::Input(input(1)));
+    assert_eq!(main.preview, Some(MixLayer::Input(input(3))));
+
+    assert!(execute(&mut engine, "cut-3", EngineCommand::Cut));
+    let cut = engine.tick().unwrap();
+    let main = cut.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.primary, MixLayer::Input(input(3)));
+    assert_eq!(main.preview, Some(MixLayer::Input(input(1))));
+
+    assert!(execute(
+        &mut engine,
+        "fade-2",
+        EngineCommand::Fade { duration_frames: 2 },
+    ));
+    for (start, end) in [(0, 1), (1, 2)] {
+        let frame = engine.tick().unwrap();
+        let main = frame.secondary_mixes.mix(MixId::MAIN).unwrap();
+        assert_eq!(main.transition_kind, Some(TransitionKind::Fade));
+        assert_eq!(
+            (main.mix_start_numerator, main.mix_end_numerator),
+            (start, end)
+        );
+        assert_eq!(
+            frame.secondary_mixes.main_program_frame(),
+            Some(frame.program)
+        );
+    }
+    let settled = engine.tick().unwrap();
+    let main = settled.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.primary, MixLayer::Input(input(1)));
+    assert_eq!(main.preview, Some(MixLayer::Input(input(3))));
+    assert_eq!(main.transition_kind, None);
+}
+
+#[test]
+fn main_mix_owns_fade_to_black_and_manual_transition_intervals() {
+    use fm_engine::{EngineManualTransitionKind, EngineManualTransitionPosition};
+    use fm_switcher::{FadeToBlackPosition, FadeToBlackTarget, MixId, MixLayer, TransitionKind};
+
+    let mut engine = engine();
+    assert!(execute(
+        &mut engine,
+        "black",
+        EngineCommand::FadeToBlack {
+            active: true,
+            duration_frames: 2,
+        },
+    ));
+    let first = engine.tick().unwrap();
+    let main = first.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.fade_to_black, first.fade_to_black);
+    assert_eq!(main.fade_to_black.target(), FadeToBlackTarget::Black);
+    engine.tick().unwrap();
+    let black = engine.tick().unwrap();
+    let main = black.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.fade_to_black, black.fade_to_black);
+    assert_eq!(
+        main.fade_to_black.interval_start(),
+        FadeToBlackPosition::BLACK
+    );
+
+    assert!(execute(
+        &mut engine,
+        "live",
+        EngineCommand::FadeToBlack {
+            active: false,
+            duration_frames: 2,
+        },
+    ));
+    engine.tick().unwrap();
+    engine.tick().unwrap();
+    let live = engine.tick().unwrap();
+    let main = live.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.fade_to_black, fm_switcher::FadeToBlackFrame::LIVE);
+
+    assert!(execute(
+        &mut engine,
+        "manual-fade",
+        EngineCommand::StartManualTransition {
+            kind: EngineManualTransitionKind::Fade,
+        },
+    ));
+    let started = engine.tick().unwrap();
+    let main = started.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.transition_kind, Some(TransitionKind::Fade));
+    assert_eq!((main.mix_start_numerator, main.mix_end_numerator), (0, 0));
+
+    assert!(execute(
+        &mut engine,
+        "manual-position",
+        EngineCommand::SetManualTransitionPosition {
+            position: EngineManualTransitionPosition::new(5_000).unwrap(),
+        },
+    ));
+    let moved = engine.tick().unwrap();
+    let main = moved.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(
+        (main.mix_start_numerator, main.mix_end_numerator),
+        (0, 5_000)
+    );
+    assert_eq!(
+        (
+            moved.program.mix_start_numerator,
+            moved.program.mix_end_numerator
+        ),
+        (0, 5_000)
+    );
+    assert_eq!(
+        moved.secondary_mixes.main_program_frame(),
+        Some(moved.program)
+    );
+
+    assert!(execute(
+        &mut engine,
+        "manual-commit",
+        EngineCommand::CommitManualTransition,
+    ));
+    let committed = engine.tick().unwrap();
+    let main = committed.secondary_mixes.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.primary, MixLayer::Input(input(2)));
+    assert_eq!(main.secondary, None);
+    assert_eq!(main.preview, Some(MixLayer::Input(input(1))));
+    assert_eq!(main.transition_kind, None);
+}
+
+#[test]
+fn main_mix_frame_carries_interactive_overlay_state() {
+    use fm_switcher::{MixId, MixLayer, OverlayChannelId};
+
+    let mut engine = engine();
+    let channel = OverlayChannelId::new(1).unwrap();
+    assert!(execute(
+        &mut engine,
+        "take-overlay",
+        EngineCommand::TakeOverlay {
+            channel,
+            source: input(2),
+        },
+    ));
+    let taken = engine.tick().unwrap();
+    let main = taken.secondary_mixes.mix(MixId::MAIN).unwrap();
+    let overlay = main.overlays[channel.index()].expect("Main carries the live overlay");
+    assert_eq!(overlay.source, MixLayer::Input(input(2)));
+    assert_eq!(overlay.opacity, u8::MAX);
+
+    assert!(execute(
+        &mut engine,
+        "off-overlay",
+        EngineCommand::OverlayOff { channel },
+    ));
+    let off = engine.tick().unwrap();
+    assert!(off.secondary_mixes.mix(MixId::MAIN).unwrap().overlays[channel.index()].is_none());
 }

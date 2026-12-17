@@ -1352,3 +1352,171 @@ fn mix_audio_follows_program_transitions_and_nested_mixes() {
         }
     );
 }
+
+#[test]
+fn main_transition_frames_carry_exact_interval_bounds() {
+    let mut bank = bank();
+    bank.apply(MixBankCommand::Transition {
+        mix: MixId::MAIN,
+        kind: TransitionKind::Fade,
+        duration_frames: 3,
+    })
+    .unwrap();
+    for (expected_start, expected_end) in [(0, 1), (1, 2), (2, 3)] {
+        let (frame, _) = bank.advance_frame();
+        let main = frame.mix(MixId::MAIN).unwrap();
+        assert_eq!(main.primary, MixLayer::Input(input(1)));
+        assert_eq!(main.secondary, Some(MixLayer::Input(input(2))));
+        assert_eq!(main.mix_numerator, expected_start);
+        assert_eq!(main.mix_denominator, 3);
+        assert_eq!(main.mix_start_numerator, expected_start);
+        assert_eq!(main.mix_end_numerator, expected_end);
+        assert_eq!(main.audio.numerator, expected_start);
+        assert_eq!(main.audio.denominator, 3);
+    }
+    let (done, _) = bank.advance_frame();
+    let main = done.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.primary, MixLayer::Input(input(2)));
+    assert_eq!(main.secondary, None);
+    assert_eq!(main.transition_kind, None);
+    assert_eq!(bank.mix(MixId::MAIN).unwrap().program(), src(2));
+    assert_eq!(bank.mix(MixId::MAIN).unwrap().preview(), Some(src(1)));
+}
+
+#[test]
+fn main_t_bar_scrubs_frames_and_settles_interval_bounds() {
+    let mut bank = bank();
+    let half = TBarPosition::new(5_000).unwrap();
+    bank.apply(MixBankCommand::StartTBar {
+        mix: MixId::MAIN,
+        kind: TransitionKind::Fade,
+    })
+    .unwrap();
+    let (start, _) = bank.advance_frame();
+    let main = start.mix(MixId::MAIN).unwrap();
+    assert_eq!((main.mix_start_numerator, main.mix_end_numerator), (0, 0));
+
+    bank.apply(MixBankCommand::SetTBarPosition {
+        mix: MixId::MAIN,
+        position: half,
+    })
+    .unwrap();
+    let (moved, _) = bank.advance_frame();
+    let main = moved.mix(MixId::MAIN).unwrap();
+    assert_eq!(
+        (main.mix_start_numerator, main.mix_end_numerator),
+        (0, 5_000)
+    );
+    assert_eq!(main.mix_numerator, 5_000);
+
+    let (held, _) = bank.advance_frame();
+    let main = held.mix(MixId::MAIN).unwrap();
+    assert_eq!(
+        (main.mix_start_numerator, main.mix_end_numerator),
+        (5_000, 5_000)
+    );
+    bank.apply(MixBankCommand::CancelTBar(MixId::MAIN)).unwrap();
+}
+
+#[test]
+fn main_stinger_t_bar_scrubs_clip_frames() {
+    let mut bank = bank();
+    let slot = StingerSlotId::new(3).unwrap();
+    bank.apply(MixBankCommand::StartStingerTBar {
+        mix: MixId::MAIN,
+        slot,
+        clip_frames: 5,
+    })
+    .unwrap();
+    bank.apply(MixBankCommand::SetTBarPosition {
+        mix: MixId::MAIN,
+        position: TBarPosition::new(5_000).unwrap(),
+    })
+    .unwrap();
+    let (frame, _) = bank.advance_frame();
+    let main = frame.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.transition_kind, Some(TransitionKind::Stinger(slot)));
+    assert_eq!(main.mix_numerator, 2);
+    assert_eq!(main.mix_denominator, 5);
+    assert_eq!(main.mix_start_numerator, 0);
+    assert_eq!(main.mix_end_numerator, 2);
+    assert_eq!(main.audio.numerator, 2);
+    assert_eq!(main.audio.denominator, 5);
+
+    let (held, _) = bank.advance_frame();
+    let main = held.mix(MixId::MAIN).unwrap();
+    assert_eq!((main.mix_start_numerator, main.mix_end_numerator), (2, 2));
+    assert_eq!(
+        bank.apply(MixBankCommand::StartStingerTBar {
+            mix: MixId::MAIN,
+            slot,
+            clip_frames: 0,
+        }),
+        Err(MixBankError::TransitionInProgress(MixId::MAIN))
+    );
+}
+
+#[test]
+fn bank_preserves_main_when_adopting_into_rebuilt_secondaries() {
+    let mut source = bank();
+    source
+        .apply(MixBankCommand::SelectPreview {
+            mix: MixId::MAIN,
+            source: src(3),
+        })
+        .unwrap();
+    source
+        .apply(MixBankCommand::Transition {
+            mix: MixId::MAIN,
+            kind: TransitionKind::Slide,
+            duration_frames: 4,
+        })
+        .unwrap();
+    source
+        .apply(MixBankCommand::FadeToBlack {
+            mix: MixId::MAIN,
+            target: FadeToBlackTarget::Black,
+            duration_frames: 2,
+            curve: FadeToBlackCurve::Linear,
+        })
+        .unwrap();
+    source.advance_frame();
+    let mut expected = source.clone();
+    let (expected_frame, _) = expected.advance_frame();
+
+    let mut rebuilt = bank();
+    add_pp(&mut rebuilt, 2, src(4), src(5));
+    rebuilt.adopt_main(&source);
+    let (frame, _) = rebuilt.advance_frame();
+    assert_eq!(frame.mix(MixId::MAIN), expected_frame.mix(MixId::MAIN));
+    let main = frame.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.transition_kind, Some(TransitionKind::Slide));
+    assert_eq!(main.fade_to_black.target(), FadeToBlackTarget::Black);
+    assert!(rebuild_has_mix(&rebuilt, 2));
+}
+
+fn rebuild_has_mix(bank: &MixBank, number: u8) -> bool {
+    bank.mix(mix(number)).is_some()
+}
+
+#[test]
+fn restored_main_fade_and_t_bar_keep_idle_endpoints() {
+    let mut bank = bank();
+    bank.restore_main_fade_to_black(true);
+    bank.restore_main_t_bar(
+        TransitionKind::Fade,
+        TBarPosition::new(2_500).unwrap(),
+        TBarPosition::new(2_500).unwrap(),
+        0,
+    )
+    .unwrap();
+    let (frame, _) = bank.advance_frame();
+    let main = frame.mix(MixId::MAIN).unwrap();
+    assert_eq!(main.fade_to_black.target(), FadeToBlackTarget::Black);
+    assert_eq!(
+        main.fade_to_black.interval_start().numerator(),
+        u32::from(u16::MAX)
+    );
+    assert_eq!(main.mix_start_numerator, 2_500);
+    assert_eq!(main.mix_end_numerator, 2_500);
+}

@@ -2766,12 +2766,17 @@ outputs also resolve their legacy `audio_source` bus through the same graph as
 the native capture fallback when no logical-output block or AU-002 aux-bus
 override applies, and the simulated plane exposes each project output's
 legacy route planes. MixBank's Main frame now carries exact per-frame start
-and end mix numerators, and the engine mirrors the live Program transition
-into Main; native and simulated audio renderers source Program/Main gains from
-MixBank Main when present, so secondary mixes reading Main and Program share
-one audio route. Remaining gaps: the switcher state remains the source of truth
-mirrored into MixBank Main rather than MixBank being the interactive Main state
-store, and hardware acceptance is absent. `SW-012` remains planned.
+and end mix numerators for timed transitions, T-bars, and Stinger clip scrubs,
+and MixBank Main is the authoritative interactive Main store: Preview, Cut,
+timed transitions, manual T-bar positions, Fade-to-Black, and overlay
+take/update/off commands apply to Main directly, `FrameResult.program` and
+`Engine::main_program_frame` derive from the composed Main frame, and a
+per-frame switcher copy no longer overwrites Main. Native and simulated audio
+renderers source Program/Main gains from MixBank Main when present, so
+secondary mixes reading Main and Program share one audio route. The realized
+switcher remains the compatibility projection for its existing protocol,
+overlay-rendering, and snapshot surfaces. Remaining gaps: hardware acceptance
+is absent. `SW-012` remains planned.
 
 
 Current implementation boundary for layer flattening (`SW-018`):
@@ -3204,10 +3209,11 @@ carries each mix's live Program/Preview and transition progress in the
 snapshot's `secondary_mix_states`.
 The engine owns a
 live `MixBank` for Main plus the configured mixes, advances it once per frame
-(so a mix-to-mix read sees the previous frame), follows the realized Main
-Program/Preview, exposes the bank frame as `FrameResult.secondary_mixes`, and
-resolves logical outputs against it; `cut_secondary_mix` and
-`transition_secondary_mix` move a mix. Native realization now composes a
+(so a mix-to-mix read sees the previous frame), applies interactive Main
+Preview, Cut, timed transition, manual T-bar, Fade-to-Black, and overlay
+commands directly to Main, exposes the bank frame as
+`FrameResult.secondary_mixes`, and resolves logical outputs against it;
+`cut_secondary_mix` and `transition_secondary_mix` move a mix. Native realization now composes a
 logical output's secondary-mix background: a single input, black, a nested
 mix, or a running transition, followed by the mix's full-frame overlay
 channels; a Program background still reads the shared Program transition.

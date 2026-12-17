@@ -2590,7 +2590,7 @@ impl<A: AuthorizationHook> ControlService<A> {
     /// renders the interval from it.
     #[must_use]
     pub fn realized_program_frame(&self) -> fm_switcher::ProgramFrame {
-        self.engine.realized_switcher().program_frame()
+        self.engine.main_program_frame()
     }
 
     /// The engine's realized switcher state at the current frame boundary,

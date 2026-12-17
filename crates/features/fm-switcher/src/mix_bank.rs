@@ -262,7 +262,26 @@ struct MixTBarState {
     kind: TransitionKind,
     from: MixSource,
     to: MixSource,
+    /// The position at the start of the current frame's interval.
+    interval_start: TBarPosition,
     position: TBarPosition,
+    /// The Stinger clip length this T-bar scrubs through; zero for every mix.
+    clip_frames: u32,
+}
+
+impl MixTBarState {
+    /// The Stinger clip frame `position` shows, rounded down and held on the
+    /// last frame at the end of travel.
+    fn clip_frame_at(self, position: TBarPosition) -> u32 {
+        if self.clip_frames == 0 {
+            return 0;
+        }
+        let frame = u64::from(position.basis_points()) * u64::from(self.clip_frames)
+            / u64::from(TBarPosition::MAX);
+        u32::try_from(frame)
+            .unwrap_or(u32::MAX)
+            .min(self.clip_frames - 1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -449,6 +468,13 @@ pub enum MixBankCommand {
     StartTBar {
         mix: MixId,
         kind: TransitionKind,
+    },
+    /// Starts a manual Stinger transition whose position scrubs a clip of
+    /// `clip_frames` frames.
+    StartStingerTBar {
+        mix: MixId,
+        slot: StingerSlotId,
+        clip_frames: u32,
     },
     /// Moves a mix's active T-bar to an absolute position.
     SetTBarPosition {
@@ -879,6 +905,33 @@ impl MixBank {
         self.mixes[mix.index()].as_ref()
     }
 
+    /// The current Main Program frame, composed from the bank's Main state
+    /// at [`Self::next_frame`]. Returns `None` when Main is absent or its
+    /// primary or secondary layer is not a direct input.
+    #[must_use]
+    pub fn main_program_frame(&self) -> Option<ProgramFrame> {
+        let state = self.mixes[MixId::MAIN.index()].as_ref()?;
+        let frame = compose(MixId::MAIN, state, self.next_frame);
+        let primary = match frame.primary {
+            MixLayer::Input(input) => input,
+            MixLayer::Mix { .. } | MixLayer::Black => return None,
+        };
+        let secondary = match frame.secondary {
+            None => None,
+            Some(MixLayer::Input(input)) => Some(input),
+            Some(MixLayer::Mix { .. } | MixLayer::Black) => return None,
+        };
+        Some(ProgramFrame {
+            primary,
+            secondary,
+            transition_kind: frame.transition_kind,
+            mix_numerator: frame.mix_numerator,
+            mix_denominator: frame.mix_denominator,
+            mix_start_numerator: frame.mix_start_numerator,
+            mix_end_numerator: frame.mix_end_numerator,
+        })
+    }
+
     /// Configured mixes in ascending order.
     #[must_use]
     pub fn configured_mixes(&self) -> MixSet {
@@ -894,6 +947,83 @@ impl MixBank {
     #[must_use]
     pub fn pending_effects(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Replaces this bank's Main live state (including Main's queued effects
+    /// and the bank frame cursor) with `source`'s, preserving this bank's
+    /// configured secondary mixes and input catalogue.
+    pub fn adopt_main(&mut self, source: &MixBank) {
+        self.mixes[MixId::MAIN.index()] = source.mixes[MixId::MAIN.index()];
+        self.next_frame = source.next_frame;
+        self.pending.clone_from(&source.pending);
+    }
+
+    /// Restores the Main mix's Fade-to-Black endpoint from a settled
+    /// snapshot without starting an automatic trajectory.
+    pub fn restore_main_fade_to_black(&mut self, active: bool) {
+        if let Some(state) = self.mixes[MixId::MAIN.index()].as_mut() {
+            state.fade_to_black =
+                FadeToBlackController::settled(FadeToBlackTarget::from_active(active));
+        }
+    }
+
+    /// Restores the Main mix's settled overlay channels from a snapshot.
+    pub fn restore_main_overlays(
+        &mut self,
+        overlays: impl IntoIterator<Item = (OverlayChannelId, Option<MixSource>, u8)>,
+    ) {
+        if let Some(state) = self.mixes[MixId::MAIN.index()].as_mut() {
+            state.overlays = [None; OVERLAY_CHANNEL_COUNT];
+            for (channel, source, opacity) in overlays {
+                if let Some(source) = source
+                    && opacity > 0
+                {
+                    state.overlays[channel.index()] = Some(MixOverlayState {
+                        source,
+                        opacity,
+                        fade: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Restores an active Main T-bar at an idle frame boundary.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MixBankError::TransitionInProgress`] when Main is not idle,
+    /// [`MixBankError::PreviewUnavailable`] when it has no Preview bus, or
+    /// [`MixBankError::InvalidTransitionDuration`] for an invalid Stinger
+    /// clip length.
+    pub fn restore_main_t_bar(
+        &mut self,
+        kind: TransitionKind,
+        interval_start: TBarPosition,
+        position: TBarPosition,
+        clip_frames: u32,
+    ) -> Result<(), MixBankError> {
+        let state = self.require_idle(MixId::MAIN)?;
+        let preview = state
+            .preview
+            .ok_or(MixBankError::PreviewUnavailable(MixId::MAIN))?;
+        let from = state.program;
+        let clip_frames = match kind {
+            TransitionKind::Stinger(_) => {
+                validate_duration(clip_frames)?;
+                clip_frames
+            }
+            _ => 0,
+        };
+        self.state_mut(MixId::MAIN).t_bar = Some(MixTBarState {
+            kind,
+            from,
+            to: preview,
+            interval_start,
+            position,
+            clip_frames,
+        });
+        Ok(())
     }
 
     /// Applies one command after validating it completely.
@@ -992,13 +1122,40 @@ impl MixBank {
                     kind,
                     from,
                     to,
+                    interval_start: TBarPosition::START,
                     position: TBarPosition::START,
+                    clip_frames: 0,
                 });
                 Ok(vec![MixBankEvent::TBarStarted {
                     mix,
                     kind,
                     from,
                     to,
+                }])
+            }
+            MixBankCommand::StartStingerTBar {
+                mix,
+                slot,
+                clip_frames,
+            } => {
+                let state = self.require_idle(mix)?;
+                let preview = state.preview.ok_or(MixBankError::PreviewUnavailable(mix))?;
+                validate_duration(clip_frames)?;
+                let from = state.program;
+                let kind = TransitionKind::Stinger(slot);
+                self.state_mut(mix).t_bar = Some(MixTBarState {
+                    kind,
+                    from,
+                    to: preview,
+                    interval_start: TBarPosition::START,
+                    position: TBarPosition::START,
+                    clip_frames,
+                });
+                Ok(vec![MixBankEvent::TBarStarted {
+                    mix,
+                    kind,
+                    from,
+                    to: preview,
                 }])
             }
             MixBankCommand::SetTBarPosition { mix, position } => {
@@ -1138,6 +1295,9 @@ impl MixBank {
             let Some(state) = self.mixes[mix.index()].as_mut() else {
                 continue;
             };
+            if let Some(t_bar) = &mut state.t_bar {
+                t_bar.interval_start = t_bar.position;
+            }
             let Some(mut transition) = state.transition else {
                 continue;
             };
@@ -1631,18 +1791,37 @@ const fn resolve(source: MixSource, frame: u64) -> MixLayer {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one branch per composition source
 fn compose(mix: MixId, state: &MixState, frame: u64) -> MixFrame {
     let preview = state.preview.map(|source| resolve(source, frame));
     if let Some(t_bar) = state.t_bar {
+        let (numerator, denominator, start_numerator, end_numerator) =
+            if let TransitionKind::Stinger(_) = t_bar.kind {
+                let current = t_bar.clip_frame_at(t_bar.position);
+                (
+                    current,
+                    t_bar.clip_frames,
+                    t_bar.clip_frame_at(t_bar.interval_start),
+                    current,
+                )
+            } else {
+                let current = u32::from(t_bar.position.basis_points());
+                (
+                    current,
+                    u32::from(TBarPosition::MAX),
+                    u32::from(t_bar.interval_start.basis_points()),
+                    current,
+                )
+            };
         return MixFrame {
             mix,
             primary: resolve(t_bar.from, frame),
             secondary: Some(resolve(t_bar.to, frame)),
             transition_kind: Some(t_bar.kind),
-            mix_numerator: u32::from(t_bar.position.basis_points()),
-            mix_denominator: u32::from(TBarPosition::MAX),
-            mix_start_numerator: u32::from(t_bar.position.basis_points()),
-            mix_end_numerator: u32::from(t_bar.position.basis_points()),
+            mix_numerator: numerator,
+            mix_denominator: denominator,
+            mix_start_numerator: start_numerator,
+            mix_end_numerator: end_numerator,
             preview,
             overlays: state.overlays.map(|overlay| {
                 overlay.map(|overlay| MixOverlay {
@@ -1654,36 +1833,42 @@ fn compose(mix: MixId, state: &MixState, frame: u64) -> MixFrame {
             audio: MixAudio {
                 primary: audio_source(t_bar.from, frame),
                 secondary: Some(audio_source(t_bar.to, frame)),
-                numerator: u32::from(t_bar.position.basis_points()),
-                denominator: u32::from(TBarPosition::MAX),
+                numerator,
+                denominator,
             },
         };
     }
     match state.transition {
-        Some(transition) => MixFrame {
-            mix,
-            primary: resolve(transition.from, frame),
-            secondary: Some(resolve(transition.to, frame)),
-            transition_kind: Some(transition.kind),
-            mix_numerator: transition.elapsed_frames,
-            mix_denominator: transition.duration_frames,
-            mix_start_numerator: transition.elapsed_frames,
-            mix_end_numerator: transition.elapsed_frames,
-            preview,
-            overlays: state.overlays.map(|overlay| {
-                overlay.map(|overlay| MixOverlay {
-                    source: resolve(overlay.source, frame),
-                    opacity: overlay.frame_opacity(),
-                })
-            }),
-            fade_to_black: state.fade_to_black.frame(),
-            audio: MixAudio {
-                primary: audio_source(transition.from, frame),
-                secondary: Some(audio_source(transition.to, frame)),
-                numerator: transition.elapsed_frames,
-                denominator: transition.duration_frames,
-            },
-        },
+        Some(transition) => {
+            let end_numerator = transition
+                .elapsed_frames
+                .saturating_add(1)
+                .min(transition.duration_frames);
+            MixFrame {
+                mix,
+                primary: resolve(transition.from, frame),
+                secondary: Some(resolve(transition.to, frame)),
+                transition_kind: Some(transition.kind),
+                mix_numerator: transition.elapsed_frames,
+                mix_denominator: transition.duration_frames,
+                mix_start_numerator: transition.elapsed_frames,
+                mix_end_numerator: end_numerator,
+                preview,
+                overlays: state.overlays.map(|overlay| {
+                    overlay.map(|overlay| MixOverlay {
+                        source: resolve(overlay.source, frame),
+                        opacity: overlay.frame_opacity(),
+                    })
+                }),
+                fade_to_black: state.fade_to_black.frame(),
+                audio: MixAudio {
+                    primary: audio_source(transition.from, frame),
+                    secondary: Some(audio_source(transition.to, frame)),
+                    numerator: transition.elapsed_frames,
+                    denominator: transition.duration_frames,
+                },
+            }
+        }
         None => MixFrame {
             mix,
             primary: resolve(state.program, frame),

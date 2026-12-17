@@ -1605,7 +1605,7 @@ impl Engine {
         let media_clock_inputs =
             crate::production_clock::media_clock_inputs(show.production_clocks());
         let session_clocks = crate::production_clock::session_clocks(show.production_clocks());
-        Self {
+        let engine = Self {
             commands: CommandState::new(show, StateEpoch::new(1)).with_receipt_limit(RECEIPT_LIMIT),
             receipts_recorded: 0,
             realized_switcher,
@@ -1640,7 +1640,10 @@ impl Engine {
                 .map(|plugin| (*plugin).to_owned())
                 .collect(),
             as_run: Vec::new(),
-        }
+        };
+        let mut engine = engine;
+        engine.restore_main_mix_state();
+        engine
     }
 
     /// Sets the project's audio sample rate used to align an audio strip to
@@ -3274,7 +3277,9 @@ impl Engine {
                     | EngineCommand::AddInput { .. }
                     | EngineCommand::RemoveInput { .. }
             ) {
-                self.mix_bank = crate::logical_output::bank(self.commands.state());
+                let mut bank = crate::logical_output::bank(self.commands.state());
+                bank.adopt_main(&self.mix_bank);
+                self.mix_bank = bank;
             }
             match &command {
                 EngineCommand::SecondaryMixCut { number } => {
@@ -3506,38 +3511,258 @@ impl Engine {
             .collect()
     }
 
-    /// Keeps the bank's Main Program/Preview in step with the realized
-    /// switcher, so a secondary mix reading Main follows the live show.
-    fn sync_mix_bank_main(&mut self) {
-        use fm_switcher::{MixBankCommand, MixId, MixSource, MixState};
-        const MAIN: MixId = MixId::MAIN;
-        let program = self.realized_switcher.program();
-        let preview = self.realized_switcher.preview();
-        let main = self.mix_bank.mix(MAIN);
-        let main_program = main.map(MixState::program);
-        let main_preview = main.and_then(MixState::preview);
-        if main_program == Some(MixSource::Input(program)) {
-            if preview != program && main_preview != Some(MixSource::Input(preview)) {
-                let _ = self.mix_bank.apply(MixBankCommand::SelectPreview {
-                    mix: MAIN,
-                    source: MixSource::Input(preview),
+    /// Initializes the bank's Main live state from an idle realized
+    /// switcher: settled Fade to Black and any held manual T-bar survive a
+    /// restore without the engine copying switcher state every frame.
+    fn restore_main_mix_state(&mut self) {
+        let fade = self.realized_switcher.fade_to_black();
+        self.mix_bank.restore_main_fade_to_black(fade);
+        let overlays =
+            self.realized_switcher
+                .overlays()
+                .iter()
+                .enumerate()
+                .map(|(index, overlay)| {
+                    let channel = fm_switcher::OverlayChannelId::ALL[index];
+                    let source = overlay
+                        .is_active()
+                        .then(|| overlay.source().map(fm_switcher::MixSource::Input))
+                        .flatten();
+                    (channel, source, overlay.opacity())
                 });
+        self.mix_bank.restore_main_overlays(overlays);
+        let t_bar = self.realized_switcher.t_bar();
+        if let Some(t_bar) = t_bar {
+            self.mix_bank
+                .restore_main_t_bar(
+                    t_bar.kind(),
+                    t_bar.interval_start(),
+                    t_bar.position(),
+                    t_bar.clip_frames(),
+                )
+                .expect("an idle restored switcher Main T-bar is valid for the bank");
+        }
+    }
+
+    /// Applies an interactive Main command to the authoritative Main mix
+    /// after the realized switcher has accepted and projected it.
+    #[allow(clippy::too_many_lines)] // one arm per interactive Main command
+    fn apply_main_mix_action(
+        &mut self,
+        command: &EngineCommand,
+        previous_program: InputId,
+    ) -> Result<(), EngineError> {
+        use fm_switcher::{FadeToBlackTarget, MixBankCommand, MixId, MixSource};
+        const MAIN: MixId = MixId::MAIN;
+        let transition_command = matches!(
+            command,
+            EngineCommand::Fade { .. }
+                | EngineCommand::AlphaFade { .. }
+                | EngineCommand::Slide { .. }
+                | EngineCommand::Zoom { .. }
+                | EngineCommand::Transition { .. }
+                | EngineCommand::Wipe { .. }
+                | EngineCommand::Stinger { .. }
+        );
+        if transition_command {
+            if let Some(transition) = self.realized_switcher.transition() {
+                let idle = self.mix_bank.mix(MAIN).is_some_and(|state| {
+                    state.transition().is_none() && state.t_bar_position().is_none()
+                });
+                if idle {
+                    self.mix_bank
+                        .apply(MixBankCommand::Transition {
+                            mix: MAIN,
+                            kind: transition.kind(),
+                            duration_frames: transition.duration_frames(),
+                        })
+                        .map_err(EngineError::MixBank)?;
+                }
+            } else if self.realized_switcher.program() != previous_program {
+                let idle = self.mix_bank.mix(MAIN).is_some_and(|state| {
+                    state.transition().is_none() && state.t_bar_position().is_none()
+                });
+                if idle {
+                    self.mix_bank
+                        .apply(MixBankCommand::Cut(MAIN))
+                        .map_err(EngineError::MixBank)?;
+                }
             }
-            return;
+            return Ok(());
         }
-        // A take swaps Program and Preview; follow it when the bank's Preview
-        // is exactly the realized Program.
-        if main_preview == Some(MixSource::Input(program))
-            && self.mix_bank.apply(MixBankCommand::Cut(MAIN)).is_ok()
-            && preview != program
-            && self.mix_bank.mix(MAIN).and_then(MixState::preview)
-                != Some(MixSource::Input(preview))
-        {
-            let _ = self.mix_bank.apply(MixBankCommand::SelectPreview {
-                mix: MAIN,
-                source: MixSource::Input(preview),
-            });
+        match command {
+            EngineCommand::RealizePlaylistCue(Some(_)) => {
+                let target = self.realized_switcher.transition().map_or_else(
+                    || self.realized_switcher.program(),
+                    fm_switcher::TransitionState::to,
+                );
+                if self.mix_bank.mix(MAIN).is_some_and(|state| {
+                    state.program() != MixSource::Input(target)
+                        && state.preview() != Some(MixSource::Input(target))
+                }) {
+                    let _ = self
+                        .mix_bank
+                        .apply(MixBankCommand::SelectPreview {
+                            mix: MAIN,
+                            source: MixSource::Input(target),
+                        })
+                        .map_err(EngineError::MixBank)?;
+                }
+                let idle = self.mix_bank.mix(MAIN).is_some_and(|state| {
+                    state.transition().is_none() && state.t_bar_position().is_none()
+                });
+                if let Some(transition) = self.realized_switcher.transition() {
+                    if idle {
+                        let _ = self
+                            .mix_bank
+                            .apply(MixBankCommand::Transition {
+                                mix: MAIN,
+                                kind: transition.kind(),
+                                duration_frames: transition.duration_frames(),
+                            })
+                            .map_err(EngineError::MixBank)?;
+                    }
+                } else if self.realized_switcher.program() != previous_program && idle {
+                    let _ = self
+                        .mix_bank
+                        .apply(MixBankCommand::Cut(MAIN))
+                        .map_err(EngineError::MixBank)?;
+                }
+            }
+            EngineCommand::TakeOverlay { channel, source } => {
+                let duration = main_overlay_duration(self.realized_switcher.overlay(*channel));
+                self.mix_bank
+                    .schedule_effect(
+                        fm_switcher::MixEffect::OverlayOn {
+                            channel: *channel,
+                            source: MixSource::Input(*source),
+                            duration_frames: duration,
+                        },
+                        fm_switcher::MixSet::single(MAIN),
+                    )
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::UpdateOverlay { channel, source } => {
+                let overlay = self.realized_switcher.overlay(*channel);
+                if overlay.is_active() || overlay.is_transitioning() {
+                    self.mix_bank
+                        .schedule_effect(
+                            fm_switcher::MixEffect::OverlayOn {
+                                channel: *channel,
+                                source: MixSource::Input(*source),
+                                duration_frames: 0,
+                            },
+                            fm_switcher::MixSet::single(MAIN),
+                        )
+                        .map_err(EngineError::MixBank)?;
+                }
+            }
+            EngineCommand::OverlayOff { channel } => {
+                let overlay = self.realized_switcher.overlay(*channel);
+                let duration = main_overlay_duration(overlay);
+                self.mix_bank
+                    .schedule_effect(
+                        fm_switcher::MixEffect::OverlayOff {
+                            channel: *channel,
+                            duration_frames: duration,
+                        },
+                        fm_switcher::MixSet::single(MAIN),
+                    )
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::TakeNextOverlay { channel } => {
+                let overlay = self.realized_switcher.overlay(*channel);
+                if let Some(source) = overlay.source() {
+                    let duration = main_overlay_duration(overlay);
+                    let _ = self
+                        .mix_bank
+                        .schedule_effect(
+                            fm_switcher::MixEffect::OverlayOn {
+                                channel: *channel,
+                                source: MixSource::Input(source),
+                                duration_frames: duration,
+                            },
+                            fm_switcher::MixSet::single(MAIN),
+                        )
+                        .map_err(EngineError::MixBank)?;
+                }
+            }
+            EngineCommand::SelectPreview(input) => {
+                self.mix_bank
+                    .apply(MixBankCommand::SelectPreview {
+                        mix: MAIN,
+                        source: MixSource::Input(*input),
+                    })
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::Cut => {
+                self.mix_bank
+                    .apply(MixBankCommand::Cut(MAIN))
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::StartManualTransition { .. } => {
+                let Some(t_bar) = self.realized_switcher.t_bar() else {
+                    return Ok(());
+                };
+                let command = match t_bar.kind() {
+                    fm_switcher::TransitionKind::Stinger(slot) => {
+                        MixBankCommand::StartStingerTBar {
+                            mix: MAIN,
+                            slot,
+                            clip_frames: t_bar.clip_frames(),
+                        }
+                    }
+                    kind => MixBankCommand::StartTBar { mix: MAIN, kind },
+                };
+                self.mix_bank.apply(command).map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::SetManualTransitionPosition { position } => {
+                let _ = self
+                    .mix_bank
+                    .apply(MixBankCommand::SetTBarPosition {
+                        mix: MAIN,
+                        position: position.domain(),
+                    })
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::CommitManualTransition => {
+                let _ = self
+                    .mix_bank
+                    .apply(MixBankCommand::CommitTBar(MAIN))
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::CancelManualTransition => {
+                let _ = self
+                    .mix_bank
+                    .apply(MixBankCommand::CancelTBar(MAIN))
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::FadeToBlack {
+                active,
+                duration_frames,
+            } => {
+                let _ = self
+                    .mix_bank
+                    .apply(MixBankCommand::FadeToBlack {
+                        mix: MAIN,
+                        target: FadeToBlackTarget::from_active(*active),
+                        duration_frames: *duration_frames,
+                        curve: self.realized_switcher.fade_to_black_curve(),
+                    })
+                    .map_err(EngineError::MixBank)?;
+            }
+            _ => {}
         }
+        Ok(())
+    }
+
+    /// The realized Main Program frame, composed from the authoritative
+    /// `MixBank` Main state.
+    #[must_use]
+    pub fn main_program_frame(&self) -> fm_switcher::ProgramFrame {
+        self.mix_bank
+            .main_program_frame()
+            .unwrap_or_else(|| self.realized_switcher.program_frame())
     }
 
     /// The secondary-mix state most recently advanced (IN-023).
@@ -3785,8 +4010,14 @@ impl Engine {
             self.runtime_generation = self.runtime_generation.checked_next()?;
         }
 
-        let program = self.realized_switcher.program_frame();
-        let fade_to_black = self.realized_switcher.fade_to_black_frame();
+        let (secondary_mixes, _mix_events) = self.mix_bank.advance_frame();
+        let program = secondary_mixes
+            .main_program_frame()
+            .unwrap_or_else(|| self.realized_switcher.program_frame());
+        let fade_to_black = secondary_mixes.mix(fm_switcher::MixId::MAIN).map_or_else(
+            || self.realized_switcher.fade_to_black_frame(),
+            |frame| frame.fade_to_black,
+        );
         let fade_to_black_excluded_outputs = self
             .realized_switcher
             .fade_to_black_excluded_outputs()
@@ -3794,8 +4025,10 @@ impl Engine {
             .copied()
             .collect();
         let fade_to_black_overrides = self.realized_switcher.fade_to_black_override_frames();
-        let manual_transition = self.realized_switcher.transition().is_none()
-            && self.realized_switcher.t_bar().is_some();
+        let manual_transition = self
+            .mix_bank
+            .mix(fm_switcher::MixId::MAIN)
+            .is_some_and(|state| state.t_bar_position().is_some());
         let overlays = self.realized_switcher.overlays().clone();
         // A plain overlay command that replaced or removed a title's source
         // ends its animation.
@@ -3867,27 +4100,6 @@ impl Engine {
         }
         self.title_air.retain(|_, (_, air)| air.at(next).is_some());
 
-        self.sync_mix_bank_main();
-        let (mut secondary_mixes, _mix_events) = self.mix_bank.advance_frame();
-        if let Some(main) = secondary_mixes
-            .mixes
-            .iter_mut()
-            .find(|frame| frame.mix.is_main())
-        {
-            main.primary = fm_switcher::MixLayer::Input(program.primary);
-            main.secondary = program.secondary.map(fm_switcher::MixLayer::Input);
-            main.transition_kind = program.transition_kind;
-            main.mix_numerator = program.mix_numerator;
-            main.mix_denominator = program.mix_denominator;
-            main.mix_start_numerator = program.mix_start_numerator;
-            main.mix_end_numerator = program.mix_end_numerator;
-            main.audio = fm_switcher::MixAudio {
-                primary: fm_switcher::MixAudioSource::Input(program.primary),
-                secondary: program.secondary.map(fm_switcher::MixAudioSource::Input),
-                numerator: program.mix_numerator,
-                denominator: program.mix_denominator,
-            };
-        }
         self.last_mix_frame = secondary_mixes;
         let logical_outputs =
             crate::logical_output::frame(self.commands.state(), &self.last_mix_frame);
@@ -3981,6 +4193,8 @@ impl Engine {
         }
         let titles_before = self.title_air.clone();
         let overlays_before = self.realized_switcher.overlays().clone();
+        let previous_program = self.realized_switcher.program();
+        let main_action = is_main_mix_command(&action).then(|| action.clone());
         if let EngineCommand::SetInputAudioStrip { input, state } = action {
             realized.input_audio_strip_updates.push((input, state));
         }
@@ -4020,6 +4234,9 @@ impl Engine {
             }
             apply_runtime(&mut self.realized_switcher, action)?
         };
+        if let Some(action) = main_action {
+            self.apply_main_mix_action(&action, previous_program)?;
+        }
         realized.events.extend(command_events);
         realized
             .motion
@@ -4371,7 +4588,7 @@ impl Engine {
         )
         .map_err(|_| SnapshotError::InvalidFrameCounter)?;
         let mix_bank = crate::logical_output::bank(&show);
-        Ok(Self {
+        let engine = Self {
             commands: CommandState::restore_with_receipts(
                 show,
                 restore_state.state_epoch,
@@ -4413,7 +4630,10 @@ impl Engine {
                 .map(|plugin| (*plugin).to_owned())
                 .collect(),
             as_run: Vec::new(),
-        })
+        };
+        let mut engine = engine;
+        engine.restore_main_mix_state();
+        Ok(engine)
     }
 }
 
@@ -6324,6 +6544,40 @@ fn cue_clock_command(operation: fm_model::CueClockOperation) -> fm_clock::produc
         fm_model::CueClockOperation::SetValue(nanos) => ClockCommand::SetValue(value(nanos)),
         fm_model::CueClockOperation::Adjust(nanos) => ClockCommand::Adjust(value(nanos)),
         fm_model::CueClockOperation::SetPreset(nanos) => ClockCommand::SetPreset(value(nanos)),
+    }
+}
+
+/// Whether `command` changes the interactive Main mix state.
+fn is_main_mix_command(command: &EngineCommand) -> bool {
+    matches!(
+        command,
+        EngineCommand::SelectPreview(_)
+            | EngineCommand::Cut
+            | EngineCommand::Fade { .. }
+            | EngineCommand::AlphaFade { .. }
+            | EngineCommand::Slide { .. }
+            | EngineCommand::Zoom { .. }
+            | EngineCommand::Transition { .. }
+            | EngineCommand::Wipe { .. }
+            | EngineCommand::Stinger { .. }
+            | EngineCommand::StartManualTransition { .. }
+            | EngineCommand::SetManualTransitionPosition { .. }
+            | EngineCommand::CommitManualTransition
+            | EngineCommand::CancelManualTransition
+            | EngineCommand::FadeToBlack { .. }
+            | EngineCommand::TakeOverlay { .. }
+            | EngineCommand::UpdateOverlay { .. }
+            | EngineCommand::OverlayOff { .. }
+            | EngineCommand::TakeNextOverlay { .. }
+            | EngineCommand::RealizePlaylistCue(_)
+    )
+}
+
+fn main_overlay_duration(overlay: &fm_switcher::OverlayChannelState) -> u32 {
+    if overlay.transition() == fm_switcher::OverlayTransitionKind::Fade {
+        overlay.duration_frames()
+    } else {
+        0
     }
 }
 
