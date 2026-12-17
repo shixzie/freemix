@@ -5068,14 +5068,16 @@ Protocol 2.187 extends display-output sources with `multiview:<1|2>` and
 configuration, the project schema, and display-output command payloads; a
 slot outside `1..=2` is rejected as an invalid source (`invalid_source` on
 live edits, `display_outputs.source` out of range on restored projects).
-On a native daemon each presented frame renders every configured output's
-routed slot view from the persisted `multiviews.v2` definition and the live
-source and meter frames, uploads it as a texture, and feeds the normal
-per-output scaling and presentation path. `multiview:<n>` renders the slot's
-routed multiview view (confidence inline when `confidence_display=inline`,
-otherwise the full grid), while `confidence:<n>` renders that slot's dedicated
-confidence view; a missing slot or a confidence view without a confidence
-mode renders no picture until configured. Studio's Fullscreen outputs dialog
+On a native daemon the shared per-frame project-output GPU pass renders
+every configured output's routed slot view from the persisted `multiviews.v2`
+definition and the live realized source and meter state, using one GPU overlay
+pass for enabled labels, tally, clocks, and meters, and stores the realized
+textures for the normal per-output scaling and presentation path.
+`multiview:<n>` renders the slot's routed multiview view (confidence inline
+when `confidence_display=inline`, otherwise the full grid), while
+`confidence:<n>` renders that slot's dedicated confidence view; a missing slot
+or a confidence view without a confidence mode renders no picture until
+configured. Studio's Fullscreen outputs dialog
 offers configured slots (and confidence views only when configured), and
 `freemix-cli display-output-set` accepts the new source tokens.
 

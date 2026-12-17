@@ -7,8 +7,9 @@ use fm_compositor::{
     MultiviewPlan, MultiviewRenderError, MultiviewSource, MultiviewSourceFrame, MultiviewTally,
     MultiviewView, OutputTarget, Rgba8, Scene, SceneError, SourceId, SourceLayer,
     compile_grid_scene_fitted, compile_multiview_scene, compile_scene, execute_cpu,
-    hit_test_multiview, hit_test_multiview_view, plan_grid, plan_multiview, render_multiview_frame,
-    render_multiview_frame_view_with_overlays, render_multiview_frame_with_overlays,
+    hit_test_multiview, hit_test_multiview_view, plan_grid, plan_multiview, plan_multiview_view,
+    render_multiview_frame, render_multiview_frame_view_with_overlays,
+    render_multiview_frame_with_overlays,
 };
 use fm_types::InputId;
 use fm_video::ImageFrame;
@@ -1589,4 +1590,95 @@ fn chosen_audio_meters_validate_and_restrict_meter_overlays() {
     // input cell draws green bars, while the Program cell keeps its picture.
     assert_eq!(frame.pixel(117, 51), Some(Rgba8::new(0, 220, 0, 255)));
     assert_eq!(frame.pixel(53, 51), Some(Rgba8::new(20, 30, 40, 255)));
+}
+
+#[test]
+fn plan_multiview_view_applies_confidence_routing_and_filters_inputs_only() {
+    let layout = GridLayout::new(3, 1).unwrap();
+    let inline = MultiviewDefinition::new(
+        "inline",
+        layout,
+        vec![
+            MultiviewSource::Program,
+            MultiviewSource::Input(input(7)),
+            MultiviewSource::Mix(2),
+        ],
+        ConfidenceMode::SingleInput(input(7)),
+        MultiviewOverlays::none(),
+    )
+    .unwrap();
+    let full = plan_multiview_view(&inline, MultiviewView::Multiview, 12, 4).unwrap();
+    assert_eq!(full.cells().len(), 1);
+    let cell = full.cell(0).unwrap();
+    assert_eq!(cell.source, MultiviewSource::Input(input(7)));
+    assert_eq!((cell.x, cell.y, cell.width, cell.height), (0, 0, 12, 4));
+    assert_eq!(
+        plan_multiview_view(&inline, MultiviewView::Confidence, 12, 4),
+        Ok(full)
+    );
+
+    let separate = inline
+        .clone()
+        .with_confidence_display(ConfidenceDisplay::Separate);
+    let grid = plan_multiview_view(&separate, MultiviewView::Multiview, 12, 4).unwrap();
+    assert_eq!(grid.cells().len(), 3);
+    assert_eq!(grid.cell(0).unwrap().source, MultiviewSource::Program);
+    assert_eq!(grid.cell(1).unwrap().width, 4);
+    assert_eq!(grid.cell(2).unwrap().source, MultiviewSource::Mix(2));
+    let confidence = plan_multiview_view(&separate, MultiviewView::Confidence, 12, 4).unwrap();
+    assert_eq!(confidence.cells().len(), 1);
+    assert_eq!(
+        confidence.cell(0).unwrap().source,
+        MultiviewSource::Input(input(7))
+    );
+
+    let inputs_only = MultiviewDefinition::new(
+        "confidence",
+        layout,
+        vec![
+            MultiviewSource::Program,
+            MultiviewSource::Input(input(7)),
+            MultiviewSource::Preview,
+        ],
+        ConfidenceMode::InputsOnly,
+        MultiviewOverlays::none(),
+    )
+    .unwrap();
+    let filtered = plan_multiview_view(&inputs_only, MultiviewView::Multiview, 12, 4).unwrap();
+    assert_eq!(filtered.cells().len(), 1);
+    let cell = filtered.cell(0).unwrap();
+    assert_eq!(cell.source, MultiviewSource::Input(input(7)));
+    assert_eq!((cell.x, cell.width), (4, 4));
+
+    let no_confidence = MultiviewDefinition::new(
+        "plain",
+        layout,
+        vec![MultiviewSource::Program],
+        ConfidenceMode::None,
+        MultiviewOverlays::none(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan_multiview_view(&no_confidence, MultiviewView::Confidence, 12, 4),
+        Err(MultiviewRenderError::Multiview(
+            MultiviewError::NoConfidenceView
+        ))
+    );
+    assert_eq!(
+        plan_multiview_view(&no_confidence, MultiviewView::Multiview, 12, 4),
+        Ok(plan_multiview(12, 4, &no_confidence).unwrap())
+    );
+
+    let no_inputs = MultiviewDefinition::new(
+        "no-inputs",
+        layout,
+        vec![MultiviewSource::Program],
+        ConfidenceMode::InputsOnly,
+        MultiviewOverlays::none(),
+    )
+    .unwrap();
+    assert_eq!(
+        plan_multiview_view(&no_inputs, MultiviewView::Multiview, 12, 4),
+        Err(MultiviewRenderError::NoConfidenceInputs)
+    );
 }

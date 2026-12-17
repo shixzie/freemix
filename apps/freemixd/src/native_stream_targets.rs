@@ -917,7 +917,8 @@ pub(crate) fn resolve_project_output_texture<'a>(
 /// Resolves a display output's source to the realized texture for the
 /// current frame. Program is the first realized project output (or the
 /// unbound output); Preview is the Preview composite rendered for display
-/// outputs.
+/// outputs; multiview and confidence sources are the per-frame GPU view
+/// textures realized with the project outputs.
 #[cfg(feature = "native-media")]
 pub(crate) const fn multiview_display_texture_index(source: DisplayOutputSource) -> Option<usize> {
     match source {

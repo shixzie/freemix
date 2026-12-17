@@ -683,6 +683,61 @@ pub fn plan_multiview(
     Ok(MultiviewPlan { cells })
 }
 
+/// Plans the cells of one explicitly routed view of `definition`.
+///
+/// [`MultiviewView::Multiview`] uses the definition's grid unless the
+/// definition routes confidence inline, in which case the confidence mode
+/// applies. [`MultiviewView::Confidence`] always applies the confidence mode.
+/// The returned plan uses the exact [`plan_multiview`] geometry, or the
+/// single full-canvas cell for [`ConfidenceMode::SingleInput`].
+///
+/// # Errors
+///
+/// Returns [`MultiviewRenderError::NoConfidenceInputs`] for an inputs-only
+/// confidence view with no input cell sources, and the definition, canvas, or
+/// confidence-mode errors of [`plan_multiview`] otherwise.
+pub fn plan_multiview_view(
+    definition: &MultiviewDefinition,
+    view: MultiviewView,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> Result<MultiviewPlan, MultiviewRenderError> {
+    let confidence = view_confidence(definition, view)?;
+    match confidence {
+        ConfidenceMode::SingleInput(input) => {
+            let plan = plan_grid(canvas_width, canvas_height, GridLayout::one_by_one(), 1)?;
+            let cell = *plan.cell(0).ok_or(MultiviewError::EmptyPlan)?;
+            Ok(MultiviewPlan {
+                cells: vec![MultiviewCell {
+                    source: MultiviewSource::Input(input),
+                    row: cell.row,
+                    column: cell.column,
+                    x: cell.x,
+                    y: cell.y,
+                    width: cell.width,
+                    height: cell.height,
+                }],
+            })
+        }
+        ConfidenceMode::None | ConfidenceMode::InputsOnly => {
+            let plan = plan_multiview(canvas_width, canvas_height, definition)?;
+            let cells = plan
+                .cells()
+                .iter()
+                .filter(|cell| {
+                    !matches!(confidence, ConfidenceMode::InputsOnly)
+                        || matches!(cell.source, MultiviewSource::Input(_))
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            if cells.is_empty() {
+                return Err(MultiviewRenderError::NoConfidenceInputs);
+            }
+            Ok(MultiviewPlan { cells })
+        }
+    }
+}
+
 /// Hit-tests one pixel of a rendered multiview frame back to the source shown
 /// there, honoring the definition's confidence mode exactly as
 /// [`render_multiview_frame_with_overlays`] renders it.
@@ -1134,39 +1189,24 @@ pub fn render_multiview_frame_view_with_overlays<'a>(
     overlays: &crate::MultiviewOverlayState,
     resolve: impl Fn(MultiviewSource) -> Option<&'a ImageFrame>,
 ) -> Result<ImageFrame, MultiviewRenderError> {
-    let confidence = view_confidence(definition, view)?;
-    let (cells, sources) = match confidence {
-        ConfidenceMode::SingleInput(input) => {
-            let plan = plan_grid(canvas_width, canvas_height, GridLayout::one_by_one(), 1)?;
-            let cell = *plan.cell(0).ok_or(MultiviewError::EmptyPlan)?;
-            (vec![cell], vec![MultiviewSource::Input(input)])
-        }
-        ConfidenceMode::None | ConfidenceMode::InputsOnly => {
-            let plan = plan_multiview(canvas_width, canvas_height, definition)?;
-            let mut cells = Vec::new();
-            let mut sources = Vec::new();
-            for cell in plan.cells() {
-                if matches!(confidence, ConfidenceMode::InputsOnly)
-                    && !matches!(cell.source, MultiviewSource::Input(_))
-                {
-                    continue;
-                }
-                cells.push(GridCell {
-                    row: cell.row,
-                    column: cell.column,
-                    x: cell.x,
-                    y: cell.y,
-                    width: cell.width,
-                    height: cell.height,
-                });
-                sources.push(cell.source);
-            }
-            if cells.is_empty() {
-                return Err(MultiviewRenderError::NoConfidenceInputs);
-            }
-            (cells, sources)
-        }
-    };
+    let plan = plan_multiview_view(definition, view, canvas_width, canvas_height)?;
+    let cells = plan
+        .cells()
+        .iter()
+        .map(|cell| GridCell {
+            row: cell.row,
+            column: cell.column,
+            x: cell.x,
+            y: cell.y,
+            width: cell.width,
+            height: cell.height,
+        })
+        .collect::<Vec<_>>();
+    let sources = plan
+        .cells()
+        .iter()
+        .map(|cell| cell.source)
+        .collect::<Vec<_>>();
     let mut frames = Vec::with_capacity(sources.len());
     for source in &sources {
         let frame = resolve(*source).ok_or(MultiviewError::UnresolvedSource { source: *source })?;

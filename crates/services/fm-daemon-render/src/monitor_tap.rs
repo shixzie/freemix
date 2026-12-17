@@ -66,9 +66,8 @@ use fm_model::{InputKind, MixFeed, Project, SimulatedVideo};
 use fm_overlay_layout::{overlay_border_width, overlay_transform};
 use fm_protocol::{
     MAX_MONITOR_FRAME_HEIGHT, MAX_MONITOR_FRAME_WIDTH, MonitorFrameMessage, MonitorFrameOrigin,
-    MonitorTap, OverlayBorderPreset as WireOverlayBorder,
-    OverlayPositionPreset as WireOverlayPosition, OverlayStatus, ServerIdentity, WireInputId,
-    WireMessage, encode_line, encode_qoi_rgb, monitor_frame_parts,
+    MonitorTap, ServerIdentity, WireInputId, WireMessage, encode_line, encode_qoi_rgb,
+    monitor_frame_parts,
 };
 use fm_sim::{ImageFrame, Rgba8, SimulatedPipeline, SimulatedSource, SourcePattern};
 use fm_switcher::{OverlayBorderPreset, OverlayPositionPreset};
@@ -184,27 +183,17 @@ pub struct RealizedOverlay {
 }
 
 impl RealizedOverlay {
-    /// The overlay a realized channel status shows, or `None` when the
-    /// channel is inactive or has no source.
-    fn from_status(status: &OverlayStatus) -> Option<Self> {
-        if !status.active {
+    /// The overlay a realized channel shows, or `None` when the channel is
+    /// inactive or has no source.
+    fn from_channel(channel: &fm_switcher::OverlayChannelState) -> Option<Self> {
+        if !channel.is_active() {
             return None;
         }
         Some(Self {
-            source: status.source?.to_domain(),
-            opacity: status.opacity,
-            position: match status.position {
-                WireOverlayPosition::FullFrame => OverlayPositionPreset::FullFrame,
-                WireOverlayPosition::TopLeft => OverlayPositionPreset::TopLeft,
-                WireOverlayPosition::TopRight => OverlayPositionPreset::TopRight,
-                WireOverlayPosition::BottomLeft => OverlayPositionPreset::BottomLeft,
-                WireOverlayPosition::BottomRight => OverlayPositionPreset::BottomRight,
-            },
-            border: match status.border {
-                WireOverlayBorder::None => OverlayBorderPreset::None,
-                WireOverlayBorder::ThinWhite => OverlayBorderPreset::ThinWhite,
-                WireOverlayBorder::ThickWhite => OverlayBorderPreset::ThickWhite,
-            },
+            source: channel.source()?,
+            opacity: channel.opacity(),
+            position: channel.position(),
+            border: channel.border(),
         })
     }
 }
@@ -258,16 +247,16 @@ type ChangeKey = (
 
 impl RealizedMonitorState {
     pub fn from_control(control: &ControlService<Policy>) -> Self {
-        let snapshot = &control.snapshot().snapshot;
+        let switcher = control.realized_switcher();
         Self {
-            revision: snapshot.revision,
+            revision: control.revision(),
             frame: control.frame_cursor(),
-            program: snapshot.realized_program.to_domain(),
-            preview: snapshot.realized_preview.to_domain(),
-            overlays: snapshot
-                .realized_overlays
+            program: switcher.program(),
+            preview: switcher.preview(),
+            overlays: switcher
+                .overlays()
                 .iter()
-                .filter_map(RealizedOverlay::from_status)
+                .filter_map(RealizedOverlay::from_channel)
                 .collect(),
             titles: title_poses(control),
             shown: control

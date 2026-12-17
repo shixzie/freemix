@@ -1363,10 +1363,13 @@ it runs on the paced Preview cadence after the four-times-cost yield instead
 of starving, though it still runs on the realization thread until the
 media-thread split lands; Protocol 2.187 adds
 display-output sources `multiview:<1|2>` and `confidence:<1|2>`, and the native
-presenter renders and uploads the configured slot's routed view from the
-persisted `multiviews.v2` definition plus live source and meter frames before
-scaling it to the display; and no multi-monitor hardware, Windows, or macOS
-evidence has been recorded. `OR-011` remains planned.
+realizer renders each configured slot's routed view inside the shared
+per-frame project-output GPU pass from the persisted `multiviews.v2` definition
+plus the live realized source and meter state, with a GPU overlay pass for
+labels, tally, clocks, and meters; the realized textures feed the normal
+per-output scaling and presentation path without per-present CPU rendering or
+upload; and no multi-monitor hardware, Windows, or macOS evidence has been
+recorded. `OR-011` remains planned.
 
 Exit: a useful offline/file-based switcher, with no engine dependency on UI
 lifecycle.
@@ -1710,11 +1713,15 @@ and hit testing, chosen-meter validation and rasterization, live meter mapping,
 daemon confidence/meter frames and refusals, client frame assembly, and CLI
 output. Protocol 2.187 also routes both multiview slot views and their dedicated
 confidence views through the native fullscreen display-output presenter as
-live rendered textures next to Program, Preview, and logical outputs. Remaining
-gap: the multiview outputs are still rendered and uploaded through a separate
-CPU texture path rather than shared logical-output textures, and no hardware or
-cross-platform certification evidence exists, so item 7 and `SW-011` remain
-planned.
+live rendered textures next to Program, Preview, and logical outputs. Those
+display textures now share the native realizer's per-frame project-output GPU
+pass: view planning uses the same `plan_multiview_view` geometry as the CPU
+reference, cells compose from the frame's project textures, and one GPU
+overlay pass applies enabled labels, tally borders, clocks, and chosen stereo
+meters with the CPU reference's 5x7 bitmap font, clipping, and integer blend
+over straight 8-bit sRGB codes. No per-present CPU render or upload remains.
+Remaining gap: no hardware or cross-platform certification evidence exists, so
+item 7 and `SW-011` remain planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio
 center cuts, and caller-positioned custom guides in basis points, all with

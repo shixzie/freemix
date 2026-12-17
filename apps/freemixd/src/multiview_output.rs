@@ -257,6 +257,66 @@ pub(crate) fn spawn_worker(
     })
 }
 
+/// Builds the requested SW-011 display multiview views for the native
+/// daemon's shared per-frame project output pass. Every configured display
+/// output selects at most one of the four slot views; a slot/view whose
+/// definition or confidence mode is absent yields no request.
+#[cfg(feature = "native-media")]
+pub(crate) fn display_multiview_requests(
+    control: &ControlService<Policy>,
+    project: Option<&Project>,
+    definitions: &[Option<MultiviewDefinition>; 2],
+    live_meters: Option<&AudioMetersMessage>,
+) -> [Option<freemixd::native_media::NativeDisplayMultiviewRequest>; 4] {
+    let mut requests = std::array::from_fn(|_| None);
+    let mut wanted = [false; 4];
+    for config in control.show().display_outputs().values() {
+        if let Some(index) =
+            crate::native_stream_targets::multiview_display_texture_index(config.source)
+        {
+            wanted[index] = true;
+        }
+    }
+    if !wanted.iter().any(|wanted| *wanted) {
+        return requests;
+    }
+    let Some(project) = project else {
+        return requests;
+    };
+    let state = RealizedMonitorState::from_control(control);
+    let clock = crate::transport::wall_now()
+        .unix_seconds()
+        .rem_euclid(86_400);
+    let clock_time_nanos = u64::try_from(clock).unwrap_or(0) * 1_000_000_000;
+    for (index, wanted) in wanted.into_iter().enumerate() {
+        if !wanted {
+            continue;
+        }
+        let (slot, view) = match index {
+            0 => (1_u8, MultiviewView::Multiview),
+            1 => (1_u8, MultiviewView::Confidence),
+            2 => (2_u8, MultiviewView::Multiview),
+            _ => (2_u8, MultiviewView::Confidence),
+        };
+        let Some(definition) = definitions[usize::from(slot - 1)].as_ref() else {
+            continue;
+        };
+        if view == MultiviewView::Confidence
+            && matches!(definition.confidence, fm_compositor::ConfidenceMode::None)
+        {
+            continue;
+        }
+        let overlays = overlay_state(project, &state, definition, clock_time_nanos, live_meters);
+        requests[index] = Some(freemixd::native_media::NativeDisplayMultiviewRequest {
+            definition: definition.clone(),
+            view,
+            overlays,
+            preview: state.preview,
+        });
+    }
+    requests
+}
+
 /// Overlay data for one live multiview slot: project input names for labels,
 /// realized Program/Preview tally, static stereo meter levels from persisted
 /// strip controls, and the wall clock in UTC.
@@ -416,50 +476,6 @@ fn clock_text(clock_time_nanos: u64) -> String {
     let minutes = (seconds / 60) % 60;
     let seconds = seconds % 60;
     format!("{hours:02}:{minutes:02}:{seconds:02}")
-}
-
-/// Renders one configured multiview slot and routed view for the native
-/// fullscreen display-output presenter (SW-011). The presenter uploads the
-/// returned straight-RGBA8 frame to a texture and presents it with the slot's
-/// display scaling; Program/Preview come from the newest composed tap
-/// pictures when present, other cells from the newest CPU source frames or
-/// the simulated pipeline.
-///
-/// # Errors
-///
-/// Returns a `render_failed` refusal when a cell has no live picture, the
-/// requested confidence view is absent, or the definition cannot be rendered
-/// at `width`x`height`.
-#[allow(clippy::too_many_arguments)] // control, project, definition, view, live frames, meters, and size
-pub(crate) fn render_display_frame(
-    control: &ControlService<Policy>,
-    project: &Project,
-    definition: &MultiviewDefinition,
-    view: MultiviewView,
-    live: &LiveSourceFrames,
-    feed_frames: &BTreeMap<MixFeed, Arc<ImageFrame>>,
-    live_meters: Option<&AudioMetersMessage>,
-    width: u16,
-    height: u16,
-) -> Result<ImageFrame, StructuredError> {
-    let state = RealizedMonitorState::from_control(control);
-    let mix_frame = control.realized_mix_frame();
-    let clock = crate::transport::wall_now()
-        .unix_seconds()
-        .rem_euclid(86_400);
-    let clock_time_nanos = u64::try_from(clock).unwrap_or(0) * 1_000_000_000;
-    let overlays = overlay_state(project, &state, definition, clock_time_nanos, live_meters);
-    NativeMultiviewFrame {
-        project,
-        state: &state,
-        live,
-        feed_frames,
-        mix_frame,
-        frame: control.frame_cursor(),
-        width,
-        height,
-    }
-    .render(definition, view, &overlays)
 }
 
 /// Prepares one live multiview job from the session loop's current state.

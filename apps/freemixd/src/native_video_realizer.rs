@@ -31,9 +31,9 @@ use fm_gpu::NativeTexture;
 use fm_protocol::{MonitorTap, ServerIdentity};
 use fm_types::{InputId, OutputScaling};
 use freemixd::native_media::{
-    CapturedStill, NativeFeedFrames, NativeMediaError, NativeMediaRuntime, NativeOutputFrame,
-    NativeProjectGrades, NativeProjectPlan, NativeSourceLimits, NativeSourcePlayback,
-    NativeSourceRenderError,
+    CapturedStill, NativeDisplayMultiviewRequest, NativeFeedFrames, NativeMediaError,
+    NativeMediaRuntime, NativeOutputFrame, NativeProjectGrades, NativeProjectPlan,
+    NativeSourceLimits, NativeSourcePlayback, NativeSourceRenderError,
 };
 
 use crate::native_replay::{ReplayFormat, ReplayPlayers};
@@ -113,6 +113,10 @@ pub(crate) struct VideoRenderJob {
     pub slides: Option<SlideshowJob>,
     /// The monitor taps this job may capture.
     pub monitor: MonitorJob,
+    /// The SW-011 display multiview views this frame renders alongside its
+    /// project outputs, in `[slot 1 multiview, slot 1 confidence, slot 2
+    /// multiview, slot 2 confidence]` order.
+    pub display_multiviews: [Option<NativeDisplayMultiviewRequest>; 4],
 }
 
 /// One job's monitor-tap inputs.
@@ -130,10 +134,17 @@ pub(crate) struct SlideshowJob {
     pub ahead: Vec<(Arc<str>, OutputScaling)>,
 }
 
-/// Either one Program texture (no project outputs) or every project output.
+/// Either one Program texture (no project outputs) or every project output,
+/// with the frame's shared display multiview textures.
 pub(crate) enum NativeVideoFrame {
-    Program(NativeTexture),
-    Outputs(Vec<NativeOutputFrame>),
+    Program {
+        texture: NativeTexture,
+        display_multiviews: [Option<NativeTexture>; 4],
+    },
+    Outputs {
+        outputs: Vec<NativeOutputFrame>,
+        display_multiviews: [Option<NativeTexture>; 4],
+    },
 }
 
 /// A compose's reply.
@@ -739,80 +750,61 @@ impl VideoRealizer {
                                 program: self.feed_program.as_ref(),
                                 preview: self.feed_preview.as_ref(),
                             };
-                            if job.plan.output_ids().is_empty() {
-                                let output = self
-                                    .runtime
-                                    .render_project_frame_result_with_stingers_and_feeds_blocking(
-                                        self.playback.registry(),
-                                        self.stingers.registry(),
-                                        &job.plan,
-                                        &job.frame,
-                                        feeds,
-                                    )
-                                    .map_err(VideoError::Render)?;
-                                if let Some((frame, input)) = job.monitor.program_frame {
-                                    self.monitor.capture(
-                                        MonitorTap::Program,
-                                        &self.runtime,
-                                        Some(&output),
-                                        frame,
-                                        input,
-                                        &mut self.monitor_counters,
-                                    );
-                                }
-                                Ok(NativeVideoFrame::Program(output))
-                            } else {
-                                let outputs = self
-                                    .runtime
-                                    .render_project_outputs_with_stingers_and_feeds_blocking(
-                                        self.playback.registry(),
-                                        self.stingers.registry(),
-                                        &job.plan,
-                                        &job.frame,
-                                        feeds,
-                                    )
-                                    .map_err(VideoError::Render)?;
-                                // Program is the first realized project output.
-                                if let Some((frame, input)) = job.monitor.program_frame {
-                                    self.monitor.capture(
-                                        MonitorTap::Program,
-                                        &self.runtime,
-                                        outputs.first().map(NativeOutputFrame::texture),
-                                        frame,
-                                        input,
-                                        &mut self.monitor_counters,
-                                    );
-                                }
-                                Ok(NativeVideoFrame::Outputs(outputs))
+                            let rendered = self
+                                .runtime
+                                .render_project_outputs_with_stingers_and_feeds_and_multiviews_blocking(
+                                    self.playback.registry(),
+                                    self.stingers.registry(),
+                                    &job.plan,
+                                    &job.frame,
+                                    feeds,
+                                    &job.display_multiviews,
+                                )
+                                .map_err(VideoError::Render)?;
+                            // Program is the first realized project output or
+                            // the unbound Program texture.
+                            if let Some((frame, input)) = job.monitor.program_frame {
+                                self.monitor.capture(
+                                    MonitorTap::Program,
+                                    &self.runtime,
+                                    rendered.program_texture(),
+                                    frame,
+                                    input,
+                                    &mut self.monitor_counters,
+                                );
                             }
-                            .and_then(|frame| {
-                                if job.plan.has_feed(fm_model::MixFeed::Program) {
-                                    let texture = match &frame {
-                                        NativeVideoFrame::Program(texture) => texture,
-                                        NativeVideoFrame::Outputs(outputs) => outputs
-                                            .first()
-                                            .map(NativeOutputFrame::texture)
-                                            .ok_or(VideoError::Render(
-                                                NativeSourceRenderError::ResourceBounds,
-                                            ))?,
-                                    };
-                                    let copy = self
-                                        .runtime
-                                        .copy_feed_texture_blocking(job.plan.dimensions(), texture)
-                                        .map_err(VideoError::Render)?;
-                                    if self.feed_program.is_none()
-                                        && let Some(cache) = self.feed_cache.as_ref()
-                                    {
-                                        cache.store(
-                                            &self.runtime,
-                                            fm_model::MixFeed::Program,
-                                            &copy,
-                                        );
-                                    }
-                                    self.feed_program = Some(copy);
+                            let frame = match rendered.unbound_program {
+                                Some(texture) => NativeVideoFrame::Program {
+                                    texture,
+                                    display_multiviews: rendered.multiviews,
+                                },
+                                None => NativeVideoFrame::Outputs {
+                                    outputs: rendered.outputs,
+                                    display_multiviews: rendered.multiviews,
+                                },
+                            };
+                            if job.plan.has_feed(fm_model::MixFeed::Program) {
+                                let texture = match &frame {
+                                    NativeVideoFrame::Program { texture, .. } => texture,
+                                    NativeVideoFrame::Outputs { outputs, .. } => outputs
+                                        .first()
+                                        .map(NativeOutputFrame::texture)
+                                        .ok_or(VideoError::Render(
+                                            NativeSourceRenderError::ResourceBounds,
+                                        ))?,
+                                };
+                                let copy = self
+                                    .runtime
+                                    .copy_feed_texture_blocking(job.plan.dimensions(), texture)
+                                    .map_err(VideoError::Render)?;
+                                if self.feed_program.is_none()
+                                    && let Some(cache) = self.feed_cache.as_ref()
+                                {
+                                    cache.store(&self.runtime, fm_model::MixFeed::Program, &copy);
                                 }
-                                Ok(frame)
-                            })
+                                self.feed_program = Some(copy);
+                            }
+                            Ok(frame)
                         });
                     let _ = reply.send(VideoRenderOutcome {
                         result,

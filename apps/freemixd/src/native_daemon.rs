@@ -47,8 +47,9 @@ pub(crate) struct NativeDaemon {
     pub(crate) display_multiviews: [Option<fm_compositor::MultiviewDefinition>; 2],
     /// The newest thrown audio meters, for live multiview meter overlays.
     pub(crate) latest_audio_meters: Option<AudioMetersMessage>,
-    /// Uploaded multiview display textures in `[slot 1 multiview, slot 1
-    /// confidence, slot 2 multiview, slot 2 confidence]` order.
+    /// Realized multiview display textures in `[slot 1 multiview, slot 1
+    /// confidence, slot 2 multiview, slot 2 confidence]` order, rendered by
+    /// the shared per-frame project-output pass.
     pub(crate) latest_multiview_textures: [Option<NativeTexture>; 4],
     /// The audio mixer and its decoders on their own thread (structural
     /// item 1): one bounded, ordered handoff for pushes, coverage waits,
@@ -893,6 +894,7 @@ impl NativeDaemon {
                     preview: job.preview,
                     demand: self.monitor_demand,
                 },
+                display_multiviews: std::array::from_fn(|_| None),
             })
             .map_err(|error| AppFailure(format!("Preview realizer: {error}")))?;
         self.pending_preview_render = Some(submitted);
@@ -930,123 +932,12 @@ impl NativeDaemon {
         Ok(())
     }
 
-    /// Normalizes one CPU multiview display frame as straight sRGB Rec.709
-    /// into the canonical working-light texture the native presenter expects.
-    fn upload_display_multiview_frame(
-        runtime: &NativeMediaRuntime,
-        image: &fm_video::ImageFrame,
-    ) -> Result<NativeTexture, String> {
-        use fm_frame::{
-            AlphaMode, ChromaLocation, ColorMetadata, ColorPrimaries, CpuVideoFrame,
-            CpuVideoPayload, CpuVideoPlane, MatrixCoefficients, SignalRange, TransferFunction,
-            VideoFrameMetadata,
-        };
-
-        let timing = crate::native_sources::retained_frame_timing(native_clock_domain())
-            .map_err(|error| error.to_string())?;
-        let dimensions = fm_types::VideoDimensions::new(image.width(), image.height())
-            .ok_or_else(|| "display multiview frame has zero dimensions".to_owned())?;
-        let plane = CpuVideoPlane::new(image.stride(), image.pixels().to_vec())
-            .map_err(|error| error.to_string())?;
-        let payload = CpuVideoPayload::new(fm_types::PixelFormat::Rgba8, dimensions, vec![plane])
-            .map_err(|error| error.to_string())?;
-        let metadata = VideoFrameMetadata::new(
-            ColorMetadata {
-                primaries: ColorPrimaries::Bt709,
-                transfer: TransferFunction::Srgb,
-                matrix: MatrixCoefficients::Identity,
-                range: SignalRange::Full,
-                chroma_location: ChromaLocation::Center,
-            },
-            Some(AlphaMode::Straight),
-        );
-        let frame = CpuVideoFrame::new(timing, payload)
-            .with_metadata(metadata)
-            .map_err(|error| error.to_string())?;
-        runtime
-            .upload_still_blocking(&frame)
-            .map(fm_color::NativeWorkingFrame::into_texture)
-            .map_err(|error| error.to_string())
-    }
-
-    /// Renders and uploads every configured multiview/confidence display
-    /// source (SW-011), replacing the previous texture array.
-    fn refresh_display_multiview_textures(
-        &mut self,
-        control: &ControlService<Policy>,
-    ) -> AppResult<()> {
-        let desired = control.snapshot().snapshot.display_outputs.clone();
-        let mut wanted = [false; 4];
-        for entry in &desired {
-            if let Some(index) =
-                crate::native_stream_targets::multiview_display_texture_index(entry.config.source)
-            {
-                wanted[index] = true;
-            }
-        }
-        if !wanted.iter().any(|wanted| *wanted) {
-            self.latest_multiview_textures = [None, None, None, None];
-            return Ok(());
-        }
-        let dimensions = u16::try_from(self.picture_size.0)
-            .ok()
-            .zip(u16::try_from(self.picture_size.1).ok());
-        let Some((width, height)) = dimensions else {
-            self.latest_multiview_textures = [None, None, None, None];
-            return Ok(());
-        };
-        let live = self.live_source_frames();
-        let feed_frames = self.composed_feed_frames();
-        let mut refreshed: [Option<NativeTexture>; 4] = std::array::from_fn(|_| None);
-        for (index, requested) in wanted.into_iter().enumerate() {
-            if !requested {
-                continue;
-            }
-            let Some(project) = self.display_project.as_ref() else {
-                continue;
-            };
-            let (slot, view) = match index {
-                0 => (1_u8, fm_compositor::MultiviewView::Multiview),
-                1 => (1_u8, fm_compositor::MultiviewView::Confidence),
-                2 => (2_u8, fm_compositor::MultiviewView::Multiview),
-                _ => (2_u8, fm_compositor::MultiviewView::Confidence),
-            };
-            let Some(definition) = self.display_multiviews[usize::from(slot - 1)].as_ref() else {
-                continue;
-            };
-            let Ok(image) = crate::multiview_output::render_display_frame(
-                control,
-                project,
-                definition,
-                view,
-                &live,
-                &feed_frames,
-                self.latest_audio_meters.as_ref(),
-                width,
-                height,
-            ) else {
-                continue;
-            };
-            let texture =
-                Self::upload_display_multiview_frame(&self.runtime, &image).map_err(|error| {
-                    AppFailure(format!("display multiview texture upload: {error}"))
-                })?;
-            refreshed[index] = Some(texture);
-        }
-        self.latest_multiview_textures = refreshed;
-        Ok(())
-    }
-
     /// Presents every display output's own source after the frame.
     #[cfg_attr(
         not(feature = "display-surface"),
         allow(clippy::unnecessary_wraps) // windowed presentation can fail
     )]
-    pub(crate) fn present_display_outputs(
-        &mut self,
-        control: &ControlService<Policy>,
-    ) -> AppResult<()> {
-        self.refresh_display_multiview_textures(control)?;
+    pub(crate) fn present_display_outputs(&mut self) -> AppResult<()> {
         #[cfg(feature = "display-surface")]
         for display in &mut self.displays {
             // An empty slot's window stays hidden; its surface is still
@@ -3250,6 +3141,9 @@ impl NativeDaemon {
         let project_plan = &mut self.project_plan;
         let applied_audio_strips = &mut self.applied_audio_strips;
         let applied_frozen_inputs = &self.applied_frozen_inputs;
+        let display_project = self.display_project.as_ref();
+        let display_multiviews = &self.display_multiviews;
+        let latest_audio_meters = self.latest_audio_meters.as_ref();
         let projected_frame = self.projected_frame.as_ref();
         let mut fade_to_black_excluded = Vec::new();
         let monitor_interval = self.monitor_interval;
@@ -3264,7 +3158,7 @@ impl NativeDaemon {
         // A project edit can change a strip (IN-022's audio alignment), so
         // diff the show's strips against what the audio realizer last saw.
         let show_audio_strips = control.show().input_audio_strips().clone();
-        let outcome = control.tick_with_realizer(server, |frame| {
+        let outcome = control.tick_with_realizer_state(server, |frame, control| {
             debug_assert_eq!(projected_frame, Some(frame));
             monitor_frame = Some((frame.frame.get(), frame.program.primary));
             // The Preview monitor tap composes Preview only on its due frames.
@@ -3358,6 +3252,12 @@ impl NativeDaemon {
                     frozen_inputs: applied_frozen_inputs.clone(),
                 })
                 .map_err(NativeRealizationError::RealizerThread)?;
+            let display_multiviews = crate::multiview_output::display_multiview_requests(
+                control,
+                display_project,
+                display_multiviews,
+                latest_audio_meters,
+            );
             video
                 .submit(native_video_realizer::VideoRenderJob {
                     frame: frame.clone(),
@@ -3372,6 +3272,7 @@ impl NativeDaemon {
                         preview: frame.program.primary,
                         demand: monitor_demand,
                     },
+                    display_multiviews,
                 })
                 .map_err(NativeRealizationError::RealizerThread)?;
             fade_to_black_excluded.clone_from(&frame.fade_to_black_excluded_outputs);
@@ -3436,13 +3337,21 @@ impl NativeDaemon {
                 NativeRealizationError::RealizerThread(error.to_string())
             }
         })? {
-            native_video_realizer::NativeVideoFrame::Program(output) => {
-                self.latest_output = Some(output);
+            native_video_realizer::NativeVideoFrame::Program {
+                texture,
+                display_multiviews,
+            } => {
+                self.latest_output = Some(texture);
                 self.latest_project_outputs.clear();
+                self.latest_multiview_textures = display_multiviews;
             }
-            native_video_realizer::NativeVideoFrame::Outputs(outputs) => {
+            native_video_realizer::NativeVideoFrame::Outputs {
+                outputs,
+                display_multiviews,
+            } => {
                 self.latest_project_outputs = outputs;
                 self.latest_output = None;
+                self.latest_multiview_textures = display_multiviews;
             }
         }
         let mixed = self
@@ -3654,7 +3563,7 @@ impl NativeDaemon {
             self.pending_preview.clear();
         }
         if display_due {
-            self.present_display_outputs(control)?;
+            self.present_display_outputs()?;
             self.display_pacing.presented(started, Instant::now());
         } else if let Some(host) = &mut self.display_inventory {
             // Hot-plug is still followed on a dropped frame.

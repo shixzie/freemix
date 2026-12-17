@@ -146,7 +146,10 @@ pub(crate) fn draw_multiview_overlays(
     ImageFrame::new(width, height, stride, pixels)
 }
 
-fn overlay_label(state: &MultiviewOverlayState, source: MultiviewSource) -> Option<String> {
+pub(crate) fn overlay_label(
+    state: &MultiviewOverlayState,
+    source: MultiviewSource,
+) -> Option<String> {
     match state.labels.get(&source) {
         Some(label) if label.is_empty() => None,
         Some(label) => Some(label.clone()),
@@ -431,7 +434,7 @@ fn draw_clock(canvas: &mut Canvas<'_>, canvas_clip: Rect, clock: &str) {
 /// Built-in uppercase 5x7 glyphs; lowercase maps to uppercase and unknown
 /// characters draw as `?`.
 #[allow(clippy::too_many_lines)] // the complete compact bitmap font table
-fn glyph(character: char) -> [u8; 7] {
+pub(crate) fn glyph(character: char) -> [u8; 7] {
     match character.to_ascii_uppercase() {
         'A' => [
             0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,

@@ -2593,6 +2593,13 @@ impl<A: AuthorizationHook> ControlService<A> {
         self.engine.realized_switcher().program_frame()
     }
 
+    /// The engine's realized switcher state at the current frame boundary,
+    /// before any consumer observes it through a refreshed snapshot.
+    #[must_use]
+    pub const fn realized_switcher(&self) -> &fm_switcher::SwitcherState {
+        self.engine.realized_switcher()
+    }
+
     /// The logical outputs' routing for the current realized show state
     /// (SW-012/IN-023); the simulated audio plane renders their maps.
     #[must_use]
@@ -3050,7 +3057,7 @@ impl<A: AuthorizationHook> ControlService<A> {
         &mut self,
         server: &ServerIdentity,
     ) -> Result<TickOutcome, ControlError> {
-        match self.tick_with_realizer_inner(server, |_| Ok::<(), Infallible>(()), false) {
+        match self.tick_with_realizer_inner(server, |_, _| Ok::<(), Infallible>(()), false) {
             Ok(outcome) => Ok(outcome),
             Err(TickWithRealizerError::Tick(error)) => Err(error),
             Err(TickWithRealizerError::Realization(error)) => match error {},
@@ -3080,6 +3087,24 @@ impl<A: AuthorizationHook> ControlService<A> {
         &mut self,
         server: &ServerIdentity,
         realizer: impl FnOnce(&FrameResult) -> Result<(), E>,
+    ) -> Result<TickOutcome, TickWithRealizerError<E>> {
+        self.tick_with_realizer_inner(server, |frame, _| realizer(frame), true)
+    }
+
+    /// [`Self::tick_with_realizer`] that also lends the realizer the live
+    /// control state after the engine has ticked, before the snapshot and
+    /// runtime realization pass update. A realizer that needs the current
+    /// realized switcher, overlay state, or display-output configuration can
+    /// read it here without waiting a frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same tick and realization failures as
+    /// [`Self::tick_with_realizer`].
+    pub fn tick_with_realizer_state<E>(
+        &mut self,
+        server: &ServerIdentity,
+        realizer: impl FnOnce(&FrameResult, &Self) -> Result<(), E>,
     ) -> Result<TickOutcome, TickWithRealizerError<E>> {
         self.tick_with_realizer_inner(server, realizer, true)
     }
@@ -3246,7 +3271,7 @@ impl<A: AuthorizationHook> ControlService<A> {
     fn tick_with_realizer_inner<E>(
         &mut self,
         server: &ServerIdentity,
-        realizer: impl FnOnce(&FrameResult) -> Result<(), E>,
+        realizer: impl FnOnce(&FrameResult, &Self) -> Result<(), E>,
         publish_runtime_realization: bool,
     ) -> Result<TickOutcome, TickWithRealizerError<E>> {
         if server.engine_id != self.identity.engine_id
@@ -3264,7 +3289,7 @@ impl<A: AuthorizationHook> ControlService<A> {
             .tick()
             .map_err(ControlError::from)
             .map_err(TickWithRealizerError::Tick)?;
-        realizer(&frame).map_err(TickWithRealizerError::Realization)?;
+        realizer(&frame, self).map_err(TickWithRealizerError::Realization)?;
         // A loudness reset the engine realized restarts a meter on the next
         // frame the audio plane renders (AU-005).
         for update in &frame.audio_mixer_updates {

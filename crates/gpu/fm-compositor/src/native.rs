@@ -636,6 +636,17 @@ pub enum NativeCompositionError {
     UnsupportedSafeAreas {
         count: usize,
     },
+    /// A multiview overlay pass received mismatched or oversized its cells
+    /// and sources.
+    InvalidOverlayCells {
+        cells: usize,
+        sources: usize,
+        maximum: usize,
+    },
+    /// A multiview overlay cell does not fit inside its base texture.
+    OverlayCellOutOfBounds {
+        cell: usize,
+    },
     Gpu(NativeGpuError),
 }
 
@@ -708,6 +719,18 @@ impl fmt::Display for NativeCompositionError {
             Self::UnsupportedSafeAreas { count } => write!(
                 formatter,
                 "native composition does not support {count} safe-area guides"
+            ),
+            Self::InvalidOverlayCells {
+                cells,
+                sources,
+                maximum,
+            } => write!(
+                formatter,
+                "native multiview overlay has {cells} cells and {sources} sources; maximum is {maximum} cells"
+            ),
+            Self::OverlayCellOutOfBounds { cell } => write!(
+                formatter,
+                "native multiview overlay cell {cell} does not fit inside the base texture"
             ),
             Self::Gpu(error) => error.fmt(formatter),
         }

@@ -494,12 +494,13 @@ fn native_display_outputs_route_multiview_and_confidence_views() {
     let project = directory.path().join("display-multiview.freemix");
     save_project(&project);
     // Slot 1: 2x2 Input 1, Input 2, Program, Preview, separate single-input
-    // confidence view. Every cell matches the picture's aspect ratio so the
-    // corner probe is Input 1 (red) and the center probe is the fourth cell
-    // (blue).
+    // confidence view with labels, clocks, and chosen stereo meters enabled.
+    // Every cell matches the picture's aspect ratio so the corner probe is
+    // Input 1 (red) and the center probe is the fourth cell (blue), both clear
+    // of the overlay placement.
     fs::write(
         project.join("multiviews.v2"),
-        "version=2\n1\tx4d56\t2\t2\tinput:1,input:2,program,preview\tsingle_input:2\t0\tseparate\t-\n",
+        "version=2\n1\tx4d56\t2\t2\tinput:1,input:2,program,preview\tsingle_input:2\t13\tseparate\tprogram,preview\n",
     )
     .unwrap();
     let inventory = directory.path().join("displays.tsv");
@@ -562,6 +563,54 @@ fn native_display_outputs_route_multiview_and_confidence_views() {
     assert_close(rgba(confidence["corner"]), BLUE, "confidence view corner");
     assert_close(rgba(confidence["center"]), BLUE, "confidence view center");
 
+    let tail = daemon.terminate();
+    let totals = tail
+        .iter()
+        .find(|line| line.starts_with("FREEMIXD_DISPLAY_OUTPUTS\t"))
+        .unwrap_or_else(|| panic!("no display totals in:\n{}", tail.join("\n")));
+    assert_eq!(fields(totals)["failures"], "0");
+}
+
+/// SW-011: a display output serving a multiview slot renders the persisted
+/// definition's enabled overlays through the shared native GPU pass, so the
+/// realized Program/Preview tally borders land on the first and fourth cells.
+#[test]
+fn native_display_outputs_render_multiview_tally_overlays() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("display-multiview-overlays.freemix");
+    save_project(&project);
+    fs::write(
+        project.join("multiviews.v2"),
+        "version=2\n1\tx4d56\t2\t2\tinput:1,input:2,program,preview\tnone\t2\tinline\t-\n",
+    )
+    .unwrap();
+    let inventory = directory.path().join("displays.tsv");
+    write_inventory(&inventory, &["id=left\tname=Left\tx=0\ty=0\tmode=64x36@60"]);
+    let daemon = match start_with(
+        &project,
+        &inventory,
+        &[
+            "--display-output",
+            "display=name:Left,source=multiview:1,scaling=fit",
+        ],
+    ) {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            assert!(
+                std::env::var("FM_REQUIRE_NATIVE_MEDIA").as_deref() != Ok("1"),
+                "FM_REQUIRE_NATIVE_MEDIA=1: {error}"
+            );
+            eprintln!("native display output integration skipped: {error}");
+            return;
+        }
+    };
+    let frame = daemon.expect(
+        "FREEMIXD_DISPLAY_FRAME\t",
+        &[("output", "1"), ("display", "left")],
+    );
+    let frame = fields(&frame);
+    assert_close(rgba(frame["corner"]), [255, 0, 0], "Program tally border");
+    assert_close(rgba(frame["center"]), [0, 255, 0], "Preview tally border");
     let tail = daemon.terminate();
     let totals = tail
         .iter()

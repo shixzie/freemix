@@ -14,6 +14,8 @@ mod native;
 mod native_grade;
 #[cfg(feature = "native-wgpu")]
 mod native_layer;
+#[cfg(feature = "native-wgpu")]
+mod native_multiview_overlay;
 mod plan;
 mod rotate;
 mod safe_area;
@@ -48,8 +50,9 @@ pub use multiview::{
     MultiviewCell, MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan,
     MultiviewRenderError, MultiviewSource, MultiviewSourceFrame, MultiviewView,
     compile_grid_scene_fitted, compile_multiview_scene, compile_multiview_scene_fitted,
-    hit_test_multiview, hit_test_multiview_view, plan_grid, plan_multiview, render_multiview_frame,
-    render_multiview_frame_view_with_overlays, render_multiview_frame_with_overlays,
+    hit_test_multiview, hit_test_multiview_view, plan_grid, plan_multiview, plan_multiview_view,
+    render_multiview_frame, render_multiview_frame_view_with_overlays,
+    render_multiview_frame_with_overlays,
 };
 pub use multiview_overlay::{
     MAX_MULTIVIEW_CLOCK_CHARS, MAX_MULTIVIEW_LABEL_CHARS, MultiviewAudioMeter,
@@ -65,6 +68,8 @@ pub use native::{
 pub use native_grade::{
     DEFAULT_NATIVE_GRADE_LUT_EDGE, NativeGradeError, NativeGradeLut, NativeGradeRenderer,
 };
+#[cfg(feature = "native-wgpu")]
+pub use native_multiview_overlay::NativeMultiviewOverlayRenderer;
 pub use plan::{
     CompilationReport, CompositionPlan, GuideRouting, PlanError, PlanLayer, ReportEntry,
     compile_scene, compile_scene_routed,
