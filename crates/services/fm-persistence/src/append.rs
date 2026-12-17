@@ -18,11 +18,16 @@
 //! on a name clash), and every imported LUT those grades reference is
 //! copied to the target bundle under a fresh LUT id, with the grades'
 //! LUT URIs rewritten to match. Library grades and LUTs no appended input
-//! uses stay behind.
+//! uses stay behind, except a carried program grade's library grade and
+//! LUT.
 //!
-//! Outputs, audio buses, stream targets, stingers, the main mix, the program
-//! grade, recording flags, and runtime state are not appended; the report
-//! counts what was left behind so a caller can tell the operator.
+//! Appended audio buses, project outputs, stream destinations, Stinger
+//! slots, the main mix, and the program grade travel too. Every id is fresh
+//! in the target and every cross-reference is remapped; name clashes are
+//! suffixed and reported, and Stinger slots take the lowest free numbers.
+//! The target's own main mix and program grade win when both projects have
+//! one, and the source's value is counted as skipped. Recording flags and
+//! runtime state stay behind.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -32,10 +37,12 @@ use std::{
 
 use fm_grade::Grade;
 use fm_model::{
-    GradeId, GradeSource, InputKind, LutId, MAX_GRADE_NAME_BYTES, MAX_LUT_NAME_BYTES, Project,
-    ProjectGrade, ProjectLut, Scene, SourceRef, lut_asset_uri, lut_id_from_uri,
+    AudioBus, BusSend, GradeId, GradeSource, InputKind, LutId, MAX_GRADE_NAME_BYTES,
+    MAX_LUT_NAME_BYTES, MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, Project, ProjectGrade,
+    ProjectLut, Scene, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId, lut_asset_uri,
+    lut_id_from_uri,
 };
-use fm_types::{InputId, MAX_INPUT_NAME_BYTES, SceneId};
+use fm_types::{BusId, InputId, MAX_INPUT_NAME_BYTES, OutputId, SceneId};
 
 use crate::{
     AssetAuditIssue, AssetDisposition, BundleError, ProjectStore, StoredProject,
@@ -75,14 +82,21 @@ pub struct AppendedAsset {
 }
 
 /// Source content that append does not carry over.
+///
+/// Outputs, audio buses, stream destinations, and Stingers are always
+/// carried or the whole append is refused. These two source-level values
+/// are left behind only when the target already has its own.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SkippedContent {
     pub outputs: usize,
     pub audio_buses: usize,
     pub stream_targets: usize,
     pub stingers: usize,
+    /// Whether the source's main mix was left behind because the target
+    /// already has one.
     pub main_mix: bool,
-    /// Whether the source project had a program output grade.
+    /// Whether the source's program grade was left behind because the
+    /// target already has one.
     pub program_grade: bool,
 }
 
@@ -93,8 +107,19 @@ pub struct AppendReport {
     pub inputs: Vec<(InputId, InputId)>,
     /// Source scene id to new target id, in source order.
     pub scenes: Vec<(SceneId, SceneId)>,
+    /// Source audio bus id to new target id, in source order.
+    pub audio_buses: Vec<(BusId, BusId)>,
+    /// Source output id to new target id, in source order.
+    pub outputs: Vec<(OutputId, OutputId)>,
+    /// Source stream destination id to new target id, in source order.
+    pub stream_targets: Vec<(StreamTargetId, StreamTargetId)>,
+    /// Source Stinger slot to its new target slot, in source order.
+    pub stingers: Vec<(StingerSlotNumber, StingerSlotNumber)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
+    pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
+    pub renamed_outputs: Vec<RenamedEntity<OutputId>>,
+    pub renamed_stream_targets: Vec<RenamedEntity<StreamTargetId>>,
     /// Distinct source media URIs, sorted.
     pub assets: Vec<AppendedAsset>,
     /// Source library grade id to new target id, in source library order,
@@ -119,6 +144,7 @@ impl ProjectStore {
     /// unapplied batches, [`BundleError::IdSpaceExhausted`],
     /// [`BundleError::NoAvailableKey`], and store, validation, or I/O errors.
     /// Media copied before a later failure stays in the assets directory.
+    #[allow(clippy::too_many_lines)] // one linear pass over the source project
     pub fn append_project(
         &self,
         target: &StoredProject,
@@ -136,17 +162,34 @@ impl ProjectStore {
 
         let mut next_input = next_id(project.inputs().iter().map(|input| input.id.get()));
         let mut next_scene = next_id(project.scenes().iter().map(|scene| scene.id.get()));
+        let mut next_bus = next_id(project.audio_buses().iter().map(|bus| bus.id.get()));
+        let mut next_output = next_id(project.outputs().iter().map(|output| output.id.get()));
+        let mut next_stream = next_id(
+            project
+                .stream_targets()
+                .iter()
+                .map(|target| target.id().get()),
+        );
         let mut input_map = BTreeMap::new();
         let mut scene_map = BTreeMap::new();
+        let mut bus_map = BTreeMap::new();
+        let mut output_map = BTreeMap::new();
         let mut report = AppendReport {
             inputs: Vec::new(),
             scenes: Vec::new(),
+            audio_buses: Vec::new(),
+            outputs: Vec::new(),
+            stream_targets: Vec::new(),
+            stingers: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
+            renamed_audio_buses: Vec::new(),
+            renamed_outputs: Vec::new(),
+            renamed_stream_targets: Vec::new(),
             assets: Vec::new(),
             grades: Vec::new(),
             luts: Vec::new(),
-            skipped: skipped(incoming),
+            skipped: SkippedContent::default(),
         };
         for input in incoming.inputs() {
             let id = InputId::new(allocate(&mut next_input)?);
@@ -157,6 +200,16 @@ impl ProjectStore {
             let id = SceneId::new(allocate(&mut next_scene)?);
             scene_map.insert(scene.id, id);
             report.scenes.push((scene.id, id));
+        }
+        for bus in incoming.audio_buses() {
+            let id = BusId::new(allocate(&mut next_bus)?);
+            bus_map.insert(bus.id, id);
+            report.audio_buses.push((bus.id, id));
+        }
+        for output in incoming.outputs() {
+            let id = OutputId::new(allocate(&mut next_output)?);
+            output_map.insert(output.id, id);
+            report.outputs.push((output.id, id));
         }
 
         let mut assets = self.append_assets(incoming, source)?;
@@ -179,6 +232,29 @@ impl ProjectStore {
             },
             &mut report,
         )?;
+        append_audio_buses(&mut project, incoming, &bus_map, &mut report)?;
+        append_outputs(
+            &mut project,
+            incoming,
+            &IdMaps {
+                inputs: &input_map,
+                scenes: &scene_map,
+                uris: &uri_map,
+                folders: &folder_map,
+            },
+            &output_map,
+            &bus_map,
+            &mut report,
+        )?;
+        append_stream_targets(
+            &mut project,
+            incoming,
+            &output_map,
+            &mut next_stream,
+            &mut report,
+        )?;
+        append_stingers(&mut project, incoming, &input_map, &mut report)?;
+        append_main_mix(&mut project, incoming, &input_map, &mut report);
         self.append_grading(
             &mut project,
             incoming,
@@ -459,9 +535,11 @@ impl ProjectStore {
         Ok(lut_map)
     }
 
-    /// Carries the appended inputs' and scene layers' grades, the library
-    /// grades they use, and the LUTs those grades reference into `project`,
-    /// copying each LUT file into this bundle under its fresh id.
+    /// Carries the appended inputs' and scene layers' grades, a carried
+    /// program grade, the library grades they use, and the LUTs those grades
+    /// reference into `project`, copying each LUT file into this bundle under
+    /// its fresh id.
+    #[allow(clippy::too_many_lines)] // grades, program grade, and LUTs in one plan
     fn append_grading(
         &self,
         project: &mut Project,
@@ -471,7 +549,9 @@ impl ProjectStore {
         report: &mut AppendReport,
     ) -> Result<(), BundleError> {
         let from = incoming.grading();
-        if from.inputs.is_empty() && from.layers.is_empty() {
+        let carry_program = from.program.is_some() && project.grading().program.is_none();
+        report.skipped.program_grade = from.program.is_some() && !carry_program;
+        if from.inputs.is_empty() && from.layers.is_empty() && !carry_program {
             return Ok(());
         }
         let used_grades = from
@@ -482,6 +562,12 @@ impl ProjectStore {
                 GradeSource::Library(id) => Some(*id),
                 GradeSource::Inline(_) => None,
             })
+            .chain(from.program.as_ref().filter(|_| carry_program).and_then(
+                |source| match source {
+                    GradeSource::Library(id) => Some(*id),
+                    GradeSource::Inline(_) => None,
+                },
+            ))
             .collect::<BTreeSet<_>>();
         let library = from
             .grades
@@ -497,6 +583,16 @@ impl ProjectStore {
                     GradeSource::Library(_) => None,
                 },
             ))
+            .chain(
+                from.program
+                    .as_ref()
+                    .filter(|_| carry_program)
+                    .into_iter()
+                    .filter_map(|source| match source {
+                        GradeSource::Inline(grade) => Some(grade.as_ref()),
+                        GradeSource::Library(_) => None,
+                    }),
+            )
             .filter_map(|grade| grade.lut.as_ref())
             .filter_map(|lut| lut_id_from_uri(&lut.asset_uri))
             .collect::<BTreeSet<_>>();
@@ -551,6 +647,11 @@ impl ProjectStore {
                     fm_model::SceneLayerRef::new(scene, target.layer),
                     Some(mapped(source)),
                 )
+                .map_err(grading_failure)?;
+        }
+        if carry_program {
+            grading
+                .set_program(from.program.as_ref().map(mapped))
                 .map_err(grading_failure)?;
         }
         project.set_grading(grading);
@@ -731,15 +832,194 @@ fn append_inputs(
     Ok(())
 }
 
-fn skipped(project: &Project) -> SkippedContent {
-    SkippedContent {
-        outputs: project.outputs().len(),
-        audio_buses: project.audio_buses().len(),
-        stream_targets: project.stream_targets().len(),
-        stingers: project.stingers().len(),
-        main_mix: project.main_mix().is_some(),
-        program_grade: project.grading().program.is_some(),
+/// Adds the source's legacy audio bus graph under fresh target ids.
+fn append_audio_buses(
+    project: &mut Project,
+    incoming: &Project,
+    bus_map: &BTreeMap<BusId, BusId>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let mut taken = project
+        .audio_buses()
+        .iter()
+        .map(|bus| bus.name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    for bus in incoming.audio_buses() {
+        let id = bus_map[&bus.id];
+        let name = unique_ci_name(&bus.name, usize::MAX, &mut taken)?;
+        if name != bus.name {
+            report.renamed_audio_buses.push(RenamedEntity {
+                source_id: bus.id,
+                from: bus.name.clone(),
+                to: name.clone(),
+            });
+        }
+        let sends = bus
+            .sends
+            .iter()
+            .map(|send| BusSend {
+                destination: bus_map[&send.destination],
+            })
+            .collect();
+        project.add_audio_bus(AudioBus { id, name, sends });
     }
+    Ok(())
+}
+
+/// Adds the source's outputs under fresh target ids, remapping their scene
+/// and audio-bus references and carrying per-output aux, mix-minus, and
+/// Fade-to-Black settings.
+#[allow(clippy::too_many_arguments)]
+fn append_outputs(
+    project: &mut Project,
+    incoming: &Project,
+    maps: &IdMaps<'_>,
+    output_map: &BTreeMap<OutputId, OutputId>,
+    bus_map: &BTreeMap<BusId, BusId>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let mut taken = project
+        .outputs()
+        .iter()
+        .map(|output| output.name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    for output in incoming.outputs() {
+        let id = output_map[&output.id];
+        let name = unique_ci_name(&output.name, usize::MAX, &mut taken)?;
+        if name != output.name {
+            report.renamed_outputs.push(RenamedEntity {
+                source_id: output.id,
+                from: output.name.clone(),
+                to: name.clone(),
+            });
+        }
+        project.add_output(fm_model::Output {
+            id,
+            name,
+            video_source: maps.scenes[&output.video_source],
+            audio_source: bus_map[&output.audio_source],
+            startup: output.startup,
+            required_capabilities: output.required_capabilities.clone(),
+        });
+    }
+    for (&output, &bus) in incoming.output_aux_buses() {
+        let Some(&target) = output_map.get(&output) else {
+            continue;
+        };
+        let applied = project.set_output_aux_bus(target, Some(bus));
+        debug_assert!(applied, "an appended output was just added");
+    }
+    for (&output, &input) in incoming.output_mix_minus() {
+        let Some(&target) = output_map.get(&output) else {
+            continue;
+        };
+        let applied = project.set_output_mix_minus(target, Some(maps.inputs[&input]));
+        debug_assert!(applied, "an appended output and input were just added");
+    }
+    for &output in incoming.fade_to_black_excluded_outputs() {
+        if let Some(&target) = output_map.get(&output) {
+            project.set_fade_to_black_output(target, false);
+        }
+    }
+    for (&output, &duration) in incoming.fade_to_black_output_durations() {
+        if let Some(&target) = output_map.get(&output) {
+            project.set_fade_to_black_output_duration(target, Some(duration));
+        }
+    }
+    Ok(())
+}
+
+/// Adds the source's stream destinations under fresh target ids and names,
+/// bound to the remapped outputs.
+fn append_stream_targets(
+    project: &mut Project,
+    incoming: &Project,
+    output_map: &BTreeMap<OutputId, OutputId>,
+    next: &mut Option<NonZeroU128>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let mut taken = project
+        .stream_targets()
+        .iter()
+        .map(|target| target.name().to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    for source in incoming.stream_targets() {
+        if project.stream_targets().len() >= MAX_STREAM_TARGETS {
+            return Err(BundleError::AppendLimit {
+                entity: "stream targets",
+                maximum: MAX_STREAM_TARGETS,
+            });
+        }
+        let id = StreamTargetId::new(allocate(next)?);
+        let name = unique_ci_name(source.name(), MAX_STREAM_TARGET_NAME_BYTES, &mut taken)?;
+        let mut target = source.clone().rekey(id, output_map[&source.output()]);
+        if name != source.name() {
+            report.renamed_stream_targets.push(RenamedEntity {
+                source_id: source.id(),
+                from: source.name().to_owned(),
+                to: name.clone(),
+            });
+            target.rename(name).map_err(BundleError::StreamTarget)?;
+        }
+        report.stream_targets.push((source.id(), id));
+        project.add_stream_target(target);
+    }
+    Ok(())
+}
+
+/// Adds the source's Stinger slots under the lowest free target slot numbers,
+/// remapping each slot's media input.
+fn append_stingers(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let mut occupied = project
+        .stingers()
+        .iter()
+        .map(|stinger| stinger.slot.number())
+        .collect::<BTreeSet<_>>();
+    for source in incoming.stingers() {
+        let Some(number) = (1..=u8::try_from(StingerSlotNumber::COUNT).unwrap_or(u8::MAX))
+            .find(|number| !occupied.contains(number))
+        else {
+            return Err(BundleError::AppendLimit {
+                entity: "Stinger slots",
+                maximum: StingerSlotNumber::COUNT,
+            });
+        };
+        occupied.insert(number);
+        let slot = StingerSlotNumber::new(number).ok_or(BundleError::IdSpaceExhausted)?;
+        report.stingers.push((source.slot, slot));
+        project.set_stinger(StingerConfig {
+            slot,
+            media_input: input_map[&source.media_input],
+            ..*source
+        });
+    }
+    Ok(())
+}
+
+/// Carries the source's main mix when the target has none; otherwise the
+/// target's own mix stays and the source's is reported skipped.
+fn append_main_mix(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    report: &mut AppendReport,
+) {
+    let Some(main_mix) = incoming.main_mix() else {
+        return;
+    };
+    if project.main_mix().is_some() {
+        report.skipped.main_mix = true;
+        return;
+    }
+    project.set_main_mix(fm_model::MainMix::new(
+        input_map[&main_mix.desired_program],
+        input_map[&main_mix.desired_preview],
+    ));
 }
 
 fn next_id(existing: impl Iterator<Item = NonZeroU128>) -> Option<NonZeroU128> {
@@ -752,6 +1032,20 @@ fn allocate(next: &mut Option<NonZeroU128>) -> Result<NonZeroU128, BundleError> 
     let id = next.ok_or(BundleError::IdSpaceExhausted)?;
     *next = id.checked_add(1);
     Ok(id)
+}
+
+/// `name` made unique case-insensitively against `taken`, then recorded in
+/// it. Case-insensitive names keep at most their folded key.
+fn unique_ci_name(
+    name: &str,
+    max_bytes: usize,
+    taken: &mut BTreeSet<String>,
+) -> Result<String, BundleError> {
+    let unique = unique_name(name, max_bytes, |candidate| {
+        taken.contains(&candidate.to_ascii_lowercase())
+    })?;
+    taken.insert(unique.to_ascii_lowercase());
+    Ok(unique)
 }
 
 /// `name`, then `name (2)`, `name (3)`, ... truncating the base on a char

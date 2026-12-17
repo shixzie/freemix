@@ -119,6 +119,18 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for (from, to) in &report.scenes {
         println!("scene {from} -> {to}");
     }
+    for (from, to) in &report.audio_buses {
+        println!("audio_bus {from} -> {to}");
+    }
+    for (from, to) in &report.outputs {
+        println!("output {from} -> {to}");
+    }
+    for (from, to) in &report.stream_targets {
+        println!("stream_target {from} -> {to}");
+    }
+    for (from, to) in &report.stingers {
+        println!("stinger {} -> {}", from.number(), to.number());
+    }
     for renamed in &report.renamed_inputs {
         println!(
             "renamed input {}: {:?} -> {:?}",
@@ -128,6 +140,24 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for renamed in &report.renamed_scenes {
         println!(
             "renamed scene {}: {:?} -> {:?}",
+            renamed.source_id, renamed.from, renamed.to
+        );
+    }
+    for renamed in &report.renamed_audio_buses {
+        println!(
+            "renamed audio bus {}: {:?} -> {:?}",
+            renamed.source_id, renamed.from, renamed.to
+        );
+    }
+    for renamed in &report.renamed_outputs {
+        println!(
+            "renamed output {}: {:?} -> {:?}",
+            renamed.source_id, renamed.from, renamed.to
+        );
+    }
+    for renamed in &report.renamed_stream_targets {
+        println!(
+            "renamed stream target {}: {:?} -> {:?}",
             renamed.source_id, renamed.from, renamed.to
         );
     }

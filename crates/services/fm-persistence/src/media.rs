@@ -85,6 +85,13 @@ pub enum BundleError {
     /// Appended grades do not fit the target's grading (for example a full
     /// library or LUT table).
     Grading(fm_model::GradeEditError),
+    /// A stream destination's rename or re-key failed while appending.
+    StreamTarget(fm_model::StreamTargetError),
+    /// Appending would exceed a target entity limit.
+    AppendLimit {
+        entity: &'static str,
+        maximum: usize,
+    },
 }
 
 impl fmt::Display for BundleError {
@@ -139,6 +146,13 @@ impl fmt::Display for BundleError {
             Self::EmptyName => formatter.write_str("project name must not be blank"),
             Self::IdSpaceExhausted => formatter.write_str("no fresh entity ids remain"),
             Self::Grading(error) => write!(formatter, "appended grades do not fit: {error}"),
+            Self::StreamTarget(error) => {
+                write!(formatter, "appended stream destination is invalid: {error}")
+            }
+            Self::AppendLimit { entity, maximum } => write!(
+                formatter,
+                "appending would exceed the target's {entity} limit of {maximum}"
+            ),
         }
     }
 }
@@ -149,6 +163,8 @@ impl Error for BundleError {
             Self::Store(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::Validation(error) => Some(error),
+            Self::Grading(error) => Some(error),
+            Self::StreamTarget(error) => Some(error),
             _ => None,
         }
     }

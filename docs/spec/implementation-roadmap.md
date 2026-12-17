@@ -4514,11 +4514,21 @@ caller-ordered directories by file name, reports ambiguity instead of guessing,
 and refuses stale plans; staged portable bundle export that copies only
 referenced assets, renames them to be portable, and never overwrites an
 existing destination; template instantiation with a fresh identity and no
-receipts; and append with id remapping and name-conflict reports. Remaining
-gaps: append skips outputs, buses, stream targets, and stingers; relink matches
-by name only because assets carry no size or hash; external media references
-are not in the current schema; there is no cross-process lock on recent
-projects, crash-temp cleanup, cancellation, or progress. `freemix-cli` exposes
+receipts; and append with id remapping and name-conflict reports. Append now
+carries outputs, the legacy audio bus graph, stream destinations, Stinger
+slots, the main mix, and the program grade: every id is fresh in the target
+and every scene, input, bus, output, and stream reference is remapped; bus,
+output, and destination name clashes take ` (2)`, ` (3)`, ... suffixes and
+Stinger slots take the lowest free slot numbers, all reported; per-output
+aux-bus, mix-minus, and Fade-to-Black settings travel with their output, a
+carried program grade brings its library grade and LUTs, and a stream
+destination keeps its full authored configuration. When the target already
+has a main mix or program grade, its own is kept and the source's is reported
+skipped. Remaining gaps: logical outputs, secondary mixes, display outputs,
+and other show-level lists are not appended; relink matches by name only
+because assets carry no size or hash; external media references are not in
+the current schema; there is no cross-process lock on recent projects,
+crash-temp cleanup, cancellation, or progress. `freemix-cli` exposes
 every operation as a local command (`project-export-bundle`,
 `project-from-template`, `project-append`, `project-import-media`,
 `project-relink` with preview by default, `project-autosave`,

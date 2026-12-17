@@ -1051,8 +1051,9 @@ fn append_keeps_input_grades_and_imports_their_library_grades_and_luts() {
         .unwrap();
 
     // Source: the same ids and names with different contents; input 1 uses
-    // library grade 1, input 2 an inline grade, both on LUT 1. An unused
-    // library grade and LUT stay behind, as does the program grade.
+    // library grade 1, input 2 an inline grade, both on LUT 1. The program
+    // grade is carried too, while the unused library grade and LUT stay
+    // behind.
     let mut source = media_project(2, &[(1, "asset://b.mov"), (2, "asset://c.mov")]);
     let mut grading = ProjectGrading::default();
     grading.add_lut(film_lut(1)).unwrap();
@@ -1113,7 +1114,7 @@ fn append_keeps_input_grades_and_imports_their_library_grades_and_luts() {
     );
     assert_eq!(report.luts, [(lut_id(1), lut_id(2))]);
     assert_eq!(report.grades, [(grade_id(1), grade_id(2))]);
-    assert!(report.skipped.program_grade);
+    assert!(!report.skipped.program_grade);
 
     let grading = appended.project().grading();
     assert_eq!(
@@ -1141,7 +1142,10 @@ fn append_keeps_input_grades_and_imports_their_library_grades_and_luts() {
         grading.inputs.get(&input_id(3)),
         Some(&GradeSource::Inline(Box::new(graded_with_lut(2, 300))))
     );
-    assert_eq!(grading.program, None);
+    assert_eq!(
+        grading.program,
+        Some(GradeSource::Inline(Box::new(graded_with_lut(2, 0))))
+    );
     assert!(appended.project().validate().is_ok());
 
     // The source LUT's exact text now lives under its fresh id; the
@@ -1152,6 +1156,357 @@ fn append_keeps_input_grades_and_imports_their_library_grades_and_luts() {
     let (original, _) = target_store.load_lut_source(&grading.luts[0]).unwrap();
     assert_eq!(&*original, cube(1.0));
     assert!(!target_store.assets_root().join("luts/3.cube").exists());
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
+fn append_remaps_outputs_buses_streams_stingers_and_keeps_target_singletons() {
+    use fm_model::{
+        AudioBus, AuxBusNumber, BusSend, GradeSource, MainMix, Output, ProjectGrading,
+        StartupPolicy, StingerAudioPolicy, StingerConfig, StingerMissingMediaFallback,
+        StingerSlotNumber, StreamEndpoint, StreamProtocol, StreamTarget, StreamTargetId,
+    };
+    use fm_types::{BusId, OutputId};
+
+    let simulated = |id: u128, name: &str| Input {
+        id: input_id(id),
+        name: name.into(),
+        kind: InputKind::Simulated(fm_model::SimulatedInput::new(
+            fm_model::SimulatedVideo::Solid(fm_model::SolidColor::new(1, 2, 3, 255)),
+            fm_model::SimulatedAudio::Silence,
+        )),
+        required_capabilities: Vec::new(),
+    };
+    let bus_id = |value: u128| BusId::new(nonzero(value));
+    let output_id = |value: u128| OutputId::new(nonzero(value));
+    let stream_id = |value: u128| StreamTargetId::new(nonzero(value));
+    let grade = |exposure_millistops: i16| fm_grade::Grade {
+        exposure_millistops,
+        ..fm_grade::Grade::IDENTITY
+    };
+
+    let temp = TestDirectory::new("append-graph");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.add_input(simulated(1, "Target A"));
+    target.add_input(simulated(2, "Target B"));
+    target.set_main_mix(MainMix::new(input_id(1), input_id(2)));
+    let mut grading = ProjectGrading::default();
+    grading
+        .set_program(Some(GradeSource::Inline(Box::new(grade(100)))))
+        .unwrap();
+    target.set_grading(grading);
+    target.add_audio_bus(AudioBus {
+        id: bus_id(10),
+        name: "Program bus".into(),
+        sends: Vec::new(),
+    });
+    target.add_scene(Scene {
+        id: scene_id(20),
+        name: "Target Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(1)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    target.add_output(Output {
+        id: output_id(30),
+        name: "Program".into(),
+        video_source: scene_id(20),
+        audio_source: bus_id(10),
+        startup: StartupPolicy::Stopped,
+        required_capabilities: Vec::new(),
+    });
+    assert!(target.set_output_aux_bus(output_id(30), Some(AuxBusNumber::new(2).unwrap())));
+    assert!(target.set_output_mix_minus(output_id(30), Some(input_id(1))));
+    target.set_fade_to_black_output(output_id(30), false);
+    target.set_fade_to_black_output_duration(output_id(30), Some(45));
+    target.set_stinger(StingerConfig::new(
+        StingerSlotNumber::new(1).unwrap(),
+        input_id(1),
+        false,
+        2,
+        StingerAudioPolicy::Muted,
+        StingerMissingMediaFallback::Cut,
+    ));
+    target
+        .add_stream_target_checked(
+            StreamTarget::new(
+                stream_id(40),
+                "Stream".into(),
+                StreamProtocol::Hls,
+                StreamEndpoint::parse_for(StreamProtocol::Hls, "/tmp/target-live").unwrap(),
+                None,
+                output_id(30),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let mut source = empty_project(2, "Source");
+    source.add_input(simulated(10, "Source A"));
+    source.add_input(simulated(11, "Source B"));
+    source.set_main_mix(MainMix::new(input_id(10), input_id(11)));
+    let mut grading = ProjectGrading::default();
+    grading
+        .set_program(Some(GradeSource::Inline(Box::new(grade(250)))))
+        .unwrap();
+    source.set_grading(grading);
+    source.add_audio_bus(AudioBus {
+        id: bus_id(50),
+        name: "Program bus".into(),
+        sends: vec![BusSend {
+            destination: bus_id(51),
+        }],
+    });
+    source.add_audio_bus(AudioBus {
+        id: bus_id(51),
+        name: "Aux bus".into(),
+        sends: Vec::new(),
+    });
+    source.add_scene(Scene {
+        id: scene_id(60),
+        name: "Source Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(10)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    source.add_output(Output {
+        id: output_id(70),
+        name: "Program".into(),
+        video_source: scene_id(60),
+        audio_source: bus_id(50),
+        startup: StartupPolicy::ReconcileDesiredState,
+        required_capabilities: vec!["output.hd".into()],
+    });
+    assert!(source.set_output_aux_bus(output_id(70), Some(AuxBusNumber::new(3).unwrap())));
+    assert!(source.set_output_mix_minus(output_id(70), Some(input_id(11))));
+    source.set_fade_to_black_output(output_id(70), false);
+    source.set_fade_to_black_output_duration(output_id(70), Some(120));
+    source.set_stinger(StingerConfig::new(
+        StingerSlotNumber::new(1).unwrap(),
+        input_id(10),
+        true,
+        5,
+        StingerAudioPolicy::StingerOnly,
+        StingerMissingMediaFallback::Fade,
+    ));
+    source.set_stinger(StingerConfig::new(
+        StingerSlotNumber::new(2).unwrap(),
+        input_id(11),
+        false,
+        3,
+        StingerAudioPolicy::MixWithProgram,
+        StingerMissingMediaFallback::KeepProgram,
+    ));
+    source
+        .add_stream_target_checked(
+            StreamTarget::new(
+                stream_id(80),
+                "Stream".into(),
+                StreamProtocol::Hls,
+                StreamEndpoint::parse_for(StreamProtocol::Hls, "/tmp/source-live").unwrap(),
+                None,
+                output_id(70),
+            )
+            .unwrap()
+            .with_startup(StartupPolicy::ReconcileDesiredState)
+            .set_running(true),
+        )
+        .unwrap();
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(
+        report.inputs,
+        [(input_id(10), input_id(3)), (input_id(11), input_id(4))]
+    );
+    assert_eq!(report.scenes, [(scene_id(60), scene_id(21))]);
+    assert_eq!(
+        report.audio_buses,
+        [(bus_id(50), bus_id(11)), (bus_id(51), bus_id(12))]
+    );
+    assert_eq!(report.outputs, [(output_id(70), output_id(31))]);
+    assert_eq!(report.stream_targets, [(stream_id(80), stream_id(41))]);
+    assert_eq!(
+        report.stingers,
+        [
+            (
+                StingerSlotNumber::new(1).unwrap(),
+                StingerSlotNumber::new(2).unwrap()
+            ),
+            (
+                StingerSlotNumber::new(2).unwrap(),
+                StingerSlotNumber::new(3).unwrap()
+            ),
+        ]
+    );
+    assert_eq!(
+        report.renamed_audio_buses,
+        [RenamedEntity {
+            source_id: bus_id(50),
+            from: "Program bus".into(),
+            to: "Program bus (2)".into(),
+        }]
+    );
+    assert_eq!(
+        report.renamed_outputs,
+        [RenamedEntity {
+            source_id: output_id(70),
+            from: "Program".into(),
+            to: "Program (2)".into(),
+        }]
+    );
+    assert_eq!(
+        report.renamed_stream_targets,
+        [RenamedEntity {
+            source_id: stream_id(80),
+            from: "Stream".into(),
+            to: "Stream (2)".into(),
+        }]
+    );
+    assert_eq!(
+        report.skipped,
+        SkippedContent {
+            main_mix: true,
+            program_grade: true,
+            ..SkippedContent::default()
+        }
+    );
+
+    let project = appended.project();
+    let buses = project.audio_buses();
+    assert_eq!(buses.len(), 3);
+    assert_eq!(
+        (buses[1].id, buses[1].name.as_str()),
+        (bus_id(11), "Program bus (2)")
+    );
+    assert_eq!(buses[1].sends.len(), 1);
+    assert_eq!(buses[1].sends[0].destination, bus_id(12));
+    let outputs = project.outputs();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[1].id, output_id(31));
+    assert_eq!(outputs[1].name, "Program (2)");
+    assert_eq!(outputs[1].video_source, scene_id(21));
+    assert_eq!(outputs[1].audio_source, bus_id(11));
+    assert_eq!(outputs[1].startup, StartupPolicy::ReconcileDesiredState);
+    assert_eq!(outputs[1].required_capabilities, ["output.hd"]);
+    assert_eq!(
+        project.output_aux_bus(output_id(30)),
+        Some(AuxBusNumber::new(2).unwrap())
+    );
+    assert_eq!(
+        project.output_aux_bus(output_id(31)),
+        Some(AuxBusNumber::new(3).unwrap())
+    );
+    assert_eq!(
+        project.output_mix_minus_input(output_id(30)),
+        Some(input_id(1))
+    );
+    assert_eq!(
+        project.output_mix_minus_input(output_id(31)),
+        Some(input_id(4))
+    );
+    assert!(!project.fade_to_black_affects(output_id(30)));
+    assert!(!project.fade_to_black_affects(output_id(31)));
+    assert_eq!(
+        project.fade_to_black_output_durations().get(&output_id(30)),
+        Some(&45)
+    );
+    assert_eq!(
+        project.fade_to_black_output_durations().get(&output_id(31)),
+        Some(&120)
+    );
+    let streams = project.stream_targets();
+    assert_eq!(streams.len(), 2);
+    assert_eq!(streams[1].id(), stream_id(41));
+    assert_eq!(streams[1].name(), "Stream (2)");
+    assert_eq!(streams[1].output(), output_id(31));
+    assert_eq!(streams[1].endpoint().as_str(), "/tmp/source-live");
+    assert_eq!(streams[1].startup(), StartupPolicy::ReconcileDesiredState);
+    assert!(streams[1].running());
+    let stingers = project.stingers();
+    assert_eq!(stingers.len(), 3);
+    assert_eq!(
+        (stingers[1].slot.number(), stingers[1].media_input),
+        (2, input_id(3))
+    );
+    assert_eq!(stingers[1].cut_point_frames, 5);
+    assert_eq!(stingers[1].audio_policy, StingerAudioPolicy::StingerOnly);
+    assert_eq!(
+        (stingers[2].slot.number(), stingers[2].media_input),
+        (3, input_id(4))
+    );
+    assert_eq!(
+        stingers[2].missing_media_fallback,
+        StingerMissingMediaFallback::KeepProgram
+    );
+    let main_mix = project.main_mix().unwrap();
+    assert_eq!(
+        (main_mix.desired_program, main_mix.desired_preview),
+        (input_id(1), input_id(2))
+    );
+    assert_eq!(
+        project.grading().program,
+        Some(GradeSource::Inline(Box::new(grade(100))))
+    );
+    assert!(project.validate().is_ok());
+
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+}
+
+#[test]
+fn append_carries_a_main_mix_when_the_target_has_none() {
+    use fm_model::{GradeSource, MainMix, ProjectGrading};
+
+    let temp = TestDirectory::new("append-main-mix");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.add_input(media(1, "Target", "asset://target.mov"));
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+    write_asset(&target_store, "target.mov", b"target");
+
+    let mut source = empty_project(2, "Source");
+    source.add_input(media(10, "Source A", "asset://a.mov"));
+    source.add_input(media(11, "Source B", "asset://b.mov"));
+    source.set_main_mix(MainMix::new(input_id(10), input_id(11)));
+    let mut grading = ProjectGrading::default();
+    grading
+        .set_program(Some(GradeSource::Inline(Box::new(fm_grade::Grade {
+            exposure_millistops: 200,
+            ..fm_grade::Grade::IDENTITY
+        }))))
+        .unwrap();
+    source.set_grading(grading);
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+    write_asset(&source_store, "a.mov", b"a");
+    write_asset(&source_store, "b.mov", b"b");
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert!(!report.skipped.main_mix);
+    assert!(!report.skipped.program_grade);
+    let main_mix = appended.project().main_mix().unwrap();
+    assert_eq!(
+        (main_mix.desired_program, main_mix.desired_preview),
+        (input_id(2), input_id(3))
+    );
+    assert_eq!(
+        appended.project().grading().program,
+        Some(GradeSource::Inline(Box::new(fm_grade::Grade {
+            exposure_millistops: 200,
+            ..fm_grade::Grade::IDENTITY
+        })))
+    );
+    assert!(appended.project().validate().is_ok());
 }
 
 // ---------------------------------------------------------------------------

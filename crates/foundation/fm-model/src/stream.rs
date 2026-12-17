@@ -1311,6 +1311,17 @@ impl StreamTarget {
         self.id
     }
 
+    /// Returns this destination under `id`, bound to `output`.
+    ///
+    /// This copies the whole authored configuration for project append or
+    /// duplication; every locally validated field is preserved unchanged.
+    #[must_use]
+    pub const fn rekey(mut self, id: StreamTargetId, output: OutputId) -> Self {
+        self.id = id;
+        self.output = output;
+        self
+    }
+
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
