@@ -4535,10 +4535,17 @@ configuration. A display output whose display selector conflicts with the
 target is left behind and counted. Each appended title keeps its persisted
 timeline, canonical scoreboard, crawl, and preview-state documents, and their
 crawl logo and preview image assets travel verbatim (export portable bundles
-copy those document assets too). When the target already has a main mix or
-program grade, its own is kept and the source's is reported skipped.
-Remaining gaps: playlists, cue lists, scripts, shortcuts, alert rules,
-LiveLAN, and presets are not appended; relink
+copy those document assets too). Input categories get fresh ids and
+lifecycle assignments remap; animation presets get fresh ids and unique
+names; alert rule settings merge with target settings winning the same rule;
+transition favourites carry when the target has defaults with Stinger effects
+remapped; and a non-default LiveLAN configuration carries when the target has
+defaults with its output source remapped. When the target already has a main
+mix, program grade, transition favourites, or LiveLAN configuration, its own
+is kept and the source's is reported skipped.
+Remaining gaps: playlists, cue lists, scripts, shortcuts, production clocks,
+PTZ presets, replay/reel settings, and screen-capture restore tokens are not
+appended; relink
 matches by name only
 because assets carry no size or hash; external media references are not in
 the current schema; there is no cross-process lock on recent projects,

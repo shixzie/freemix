@@ -89,6 +89,10 @@ pub enum BundleError {
     StreamTarget(fm_model::StreamTargetError),
     /// An appended display output was refused by project routing.
     DisplayOutput(fm_model::SetDisplayOutputError),
+    /// An appended animation preset was refused by the preset library.
+    AnimationPreset(fm_model::AnimationPresetError),
+    /// An appended transition favourite has an invalid duration.
+    TransitionFavorite(fm_model::TransitionFavoriteDurationError),
     /// Appending would exceed a target entity limit.
     AppendLimit {
         entity: &'static str,
@@ -154,6 +158,15 @@ impl fmt::Display for BundleError {
             Self::DisplayOutput(error) => {
                 write!(formatter, "appended display output is invalid: {error}")
             }
+            Self::AnimationPreset(error) => {
+                write!(formatter, "appended animation preset is invalid: {error}")
+            }
+            Self::TransitionFavorite(error) => {
+                write!(
+                    formatter,
+                    "appended transition favourite is invalid: {error}"
+                )
+            }
             Self::AppendLimit { entity, maximum } => write!(
                 formatter,
                 "appending would exceed the target's {entity} limit of {maximum}"
@@ -171,6 +184,8 @@ impl Error for BundleError {
             Self::Grading(error) => Some(error),
             Self::StreamTarget(error) => Some(error),
             Self::DisplayOutput(error) => Some(error),
+            Self::AnimationPreset(error) => Some(error),
+            Self::TransitionFavorite(error) => Some(error),
             _ => None,
         }
     }

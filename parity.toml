@@ -477,8 +477,8 @@ commands = ["cargo test -p fm-script --test scripts", "cargo test -p fm-persiste
 [[tests]]
 id = "accept-rc-012"
 state = "present"
-paths = ["crates/services/fm-persistence/tests/autosave_recent.rs", "crates/services/fm-persistence/tests/project_bundles.rs", "crates/services/fm-persistence/tests/title_templates.rs", "crates/services/fm-persistence/src/append.rs", "crates/services/fm-persistence/src/media.rs", "crates/services/fm-persistence/src/title_template.rs", "apps/freemix-cli/tests/project_bundles.rs", "apps/freemix-cli/src/project_bundle.rs", "crates/services/fm-persistence/tests/journal_wal.rs"]
-commands = ["cargo test -p fm-persistence --test project_bundles", "cargo test -p fm-persistence --test title_templates", "cargo test -p fm-persistence --test autosave_recent", "cargo test -p freemix-cli --test project_bundles", "cargo test -p fm-persistence --test journal_wal"]
+paths = ["crates/services/fm-persistence/tests/autosave_recent.rs", "crates/services/fm-persistence/tests/project_bundles.rs", "crates/services/fm-persistence/tests/title_templates.rs", "crates/services/fm-persistence/tests/animation_presets.rs", "crates/services/fm-persistence/src/append.rs", "crates/services/fm-persistence/src/media.rs", "crates/services/fm-persistence/src/title_template.rs", "apps/freemix-cli/tests/project_bundles.rs", "apps/freemix-cli/src/project_bundle.rs", "crates/services/fm-persistence/tests/journal_wal.rs"]
+commands = ["cargo test -p fm-persistence --test project_bundles", "cargo test -p fm-persistence --test title_templates", "cargo test -p fm-persistence --test animation_presets", "cargo test -p fm-persistence --test autosave_recent", "cargo test -p freemix-cli --test project_bundles", "cargo test -p fm-persistence --test journal_wal"]
 [[tests]]
 id = "accept-rc-013"
 state = "present"

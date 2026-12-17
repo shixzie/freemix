@@ -37,16 +37,20 @@ use std::{
 
 use fm_grade::Grade;
 use fm_model::{
-    AudioBus, BusSend, GradeId, GradeSource, InputCategory, InputCategoryId, InputKind,
-    InputLifecycle, LogicalAudioMap, LogicalMultiViewCell, LogicalOutputConfig, LogicalOutputSlot,
-    LogicalOutputSource, LutId, MAX_CRAWLS, MAX_GRADE_NAME_BYTES, MAX_INPUT_CATEGORIES,
-    MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER,
-    MAX_PREVIEW_STATES, MAX_SCOREBOARDS, MAX_SECONDARY_MIXES, MAX_STREAM_TARGET_NAME_BYTES,
-    MAX_STREAM_TARGETS, MixNumber, Project, ProjectGrade, ProjectLut, Scene, SecondaryMixConfig,
-    SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId, lut_asset_uri,
+    AnimationPresetId, AudioBus, BusSend, GradeId, GradeSource, InputCategory, InputCategoryId,
+    InputKind, InputLifecycle, LogicalAudioMap, LogicalMultiViewCell, LogicalOutputConfig,
+    LogicalOutputSlot, LogicalOutputSource, LutId, MAX_ANIMATION_PRESET_NAME_BYTES, MAX_CRAWLS,
+    MAX_GRADE_NAME_BYTES, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS,
+    MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER, MAX_PREVIEW_STATES, MAX_PROJECT_ANIMATION_PRESETS,
+    MAX_SCOREBOARDS, MAX_SECONDARY_MIXES, MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS,
+    MixNumber, Project, ProjectGrade, ProjectLut, Scene, SecondaryMixConfig, SecondaryMixSource,
+    SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId, TRANSITION_FAVORITE_COUNT,
+    TransitionEffect, TransitionFavorite, TransitionFavorites, UserAnimationPreset, lut_asset_uri,
     lut_id_from_uri,
 };
+use fm_types::alert_rules::AlertRuleSetting;
 use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
+use fm_types::live_lan::{LiveLanConfig, LiveLanSource};
 use fm_types::{BusId, InputId, MAX_INPUT_NAME_BYTES, OutputId, SceneId};
 
 use crate::{
@@ -94,6 +98,7 @@ pub struct AppendedAsset {
 /// Display outputs whose display selector conflicts with the target (or that
 /// find no free slot) are counted here.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent singleton conflicts
 pub struct SkippedContent {
     pub outputs: usize,
     pub audio_buses: usize,
@@ -108,6 +113,15 @@ pub struct SkippedContent {
     /// Source fullscreen display outputs not carried because their display
     /// selector conflicted with the target or no slot was free.
     pub display_outputs: usize,
+    /// Source alert rule settings left behind because the target already
+    /// configures the same rule.
+    pub alert_rules: usize,
+    /// Whether non-default source transition favourites were left behind
+    /// because the target already has non-default favourites.
+    pub transition_favorites: bool,
+    /// Whether a non-default source `LiveLAN` configuration was left behind
+    /// because the target already has one.
+    pub live_lan: bool,
 }
 
 /// Everything an append changed or declined to change.
@@ -134,12 +148,15 @@ pub struct AppendReport {
     pub display_outputs: Vec<(DisplayOutputSlot, DisplayOutputSlot)>,
     /// Source input category id to its new target id, in source order.
     pub input_categories: Vec<(InputCategoryId, InputCategoryId)>,
+    /// Source animation preset id to its new target id, in source order.
+    pub animation_presets: Vec<(AnimationPresetId, AnimationPresetId)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
     pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
     pub renamed_outputs: Vec<RenamedEntity<OutputId>>,
     pub renamed_stream_targets: Vec<RenamedEntity<StreamTargetId>>,
     pub renamed_input_categories: Vec<RenamedEntity<InputCategoryId>>,
+    pub renamed_animation_presets: Vec<RenamedEntity<AnimationPresetId>>,
     /// Distinct source media URIs, sorted.
     pub assets: Vec<AppendedAsset>,
     /// Source library grade id to new target id, in source library order,
@@ -205,12 +222,14 @@ impl ProjectStore {
             logical_outputs: Vec::new(),
             display_outputs: Vec::new(),
             input_categories: Vec::new(),
+            animation_presets: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
             renamed_audio_buses: Vec::new(),
             renamed_outputs: Vec::new(),
             renamed_stream_targets: Vec::new(),
             renamed_input_categories: Vec::new(),
+            renamed_animation_presets: Vec::new(),
             assets: Vec::new(),
             grades: Vec::new(),
             luts: Vec::new(),
@@ -281,7 +300,7 @@ impl ProjectStore {
             &mut next_stream,
             &mut report,
         )?;
-        append_stingers(&mut project, incoming, &input_map, &mut report)?;
+        let stinger_map = append_stingers(&mut project, incoming, &input_map, &mut report)?;
         let mix_map = append_secondary_mixes(&mut project, incoming, &input_map, &mut report)?;
         append_logical_outputs(
             &mut project,
@@ -298,6 +317,10 @@ impl ProjectStore {
             &mut report,
         )?;
         append_display_outputs(&mut project, incoming, &output_map, &mut report)?;
+        append_animation_presets(&mut project, incoming, &mut report)?;
+        append_transition_favorites(&mut project, incoming, &stinger_map, &mut report)?;
+        append_alert_rules(&mut project, incoming, &mut report);
+        append_live_lan(&mut project, incoming, &output_map, &mut report);
         append_main_mix(&mut project, incoming, &input_map, &mut report);
         self.append_grading(
             &mut project,
@@ -1151,12 +1174,13 @@ fn append_stingers(
     incoming: &Project,
     input_map: &BTreeMap<InputId, InputId>,
     report: &mut AppendReport,
-) -> Result<(), BundleError> {
+) -> Result<BTreeMap<StingerSlotNumber, StingerSlotNumber>, BundleError> {
     let mut occupied = project
         .stingers()
         .iter()
         .map(|stinger| stinger.slot.number())
         .collect::<BTreeSet<_>>();
+    let mut slot_map = BTreeMap::new();
     for source in incoming.stingers() {
         let Some(number) = (1..=u8::try_from(StingerSlotNumber::COUNT).unwrap_or(u8::MAX))
             .find(|number| !occupied.contains(number))
@@ -1168,6 +1192,7 @@ fn append_stingers(
         };
         occupied.insert(number);
         let slot = StingerSlotNumber::new(number).ok_or(BundleError::IdSpaceExhausted)?;
+        slot_map.insert(source.slot, slot);
         report.stingers.push((source.slot, slot));
         project.set_stinger(StingerConfig {
             slot,
@@ -1175,7 +1200,7 @@ fn append_stingers(
             ..*source
         });
     }
-    Ok(())
+    Ok(slot_map)
 }
 
 /// Carries the source's secondary mixes under free target numbers, remapping
@@ -1371,6 +1396,134 @@ fn append_display_outputs(
         }
     }
     Ok(())
+}
+
+/// Appends the source's animation preset library under fresh ids and unique
+/// names.
+fn append_animation_presets(
+    project: &mut Project,
+    incoming: &Project,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    if incoming.animation_presets().is_empty() {
+        return Ok(());
+    }
+    let mut library = project.animation_presets().clone();
+    for preset in incoming.animation_presets().presets() {
+        if library.len() >= MAX_PROJECT_ANIMATION_PRESETS {
+            return Err(BundleError::AppendLimit {
+                entity: "animation presets",
+                maximum: MAX_PROJECT_ANIMATION_PRESETS,
+            });
+        }
+        let id = library.next_id().ok_or(BundleError::IdSpaceExhausted)?;
+        let name = unique_name(&preset.name, MAX_ANIMATION_PRESET_NAME_BYTES, |candidate| {
+            library.by_name(candidate).is_some()
+        })?;
+        if name != preset.name {
+            report.renamed_animation_presets.push(RenamedEntity {
+                source_id: preset.id,
+                from: preset.name.clone(),
+                to: name.clone(),
+            });
+        }
+        library
+            .insert(
+                None,
+                UserAnimationPreset {
+                    id,
+                    name,
+                    phase: preset.phase,
+                    motion: preset.motion.clone(),
+                },
+            )
+            .map_err(BundleError::AnimationPreset)?;
+        report.animation_presets.push((preset.id, id));
+    }
+    project.set_animation_presets(library);
+    Ok(())
+}
+
+/// Carries non-default source transition favourites when the target still
+/// has its defaults, remapping Stinger effects to appended Stinger slots.
+fn append_transition_favorites(
+    project: &mut Project,
+    incoming: &Project,
+    stinger_map: &BTreeMap<StingerSlotNumber, StingerSlotNumber>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let source = incoming.transition_favorites();
+    if *source == TransitionFavorites::default() {
+        return Ok(());
+    }
+    if *project.transition_favorites() != TransitionFavorites::default() {
+        report.skipped.transition_favorites = true;
+        return Ok(());
+    }
+    let mut slots = Vec::with_capacity(TRANSITION_FAVORITE_COUNT);
+    for favorite in source.slots() {
+        let effect = match favorite.effect() {
+            TransitionEffect::Stinger(slot) => {
+                TransitionEffect::Stinger(stinger_map.get(&slot).copied().unwrap_or(slot))
+            }
+            other => other,
+        };
+        slots.push(
+            TransitionFavorite::new(effect, favorite.duration_frames())
+                .map_err(BundleError::TransitionFavorite)?,
+        );
+    }
+    let slots: [TransitionFavorite; TRANSITION_FAVORITE_COUNT] = slots
+        .try_into()
+        .map_err(|_| BundleError::IdSpaceExhausted)?;
+    project.set_transition_favorites(TransitionFavorites::new(slots));
+    Ok(())
+}
+
+/// Adds the source's alert rule settings the target does not configure;
+/// a target setting for the same rule wins and conflicts are counted.
+fn append_alert_rules(project: &mut Project, incoming: &Project, report: &mut AppendReport) {
+    if incoming.alert_rules().is_empty() {
+        return;
+    }
+    let mut settings: Vec<AlertRuleSetting> = project.alert_rules().to_vec();
+    for &setting in incoming.alert_rules() {
+        if settings.iter().any(|kept| kept.rule == setting.rule) {
+            report.skipped.alert_rules += 1;
+            continue;
+        }
+        settings.push(setting);
+    }
+    settings.sort_by_key(|setting| setting.rule);
+    project.restore_alert_rules(settings);
+}
+
+/// Carries a non-default source `LiveLAN` configuration when the target still
+/// has defaults, remapping its project-output source.
+fn append_live_lan(
+    project: &mut Project,
+    incoming: &Project,
+    output_map: &BTreeMap<OutputId, OutputId>,
+    report: &mut AppendReport,
+) {
+    let source = incoming.live_lan();
+    if *source == LiveLanConfig::default() {
+        return;
+    }
+    if *project.live_lan() != LiveLanConfig::default() {
+        report.skipped.live_lan = true;
+        return;
+    }
+    let mapped = LiveLanConfig {
+        enabled: source.enabled,
+        source: match source.source {
+            LiveLanSource::Program => LiveLanSource::Program,
+            LiveLanSource::Output(output) => LiveLanSource::Output(output_map[&output]),
+        },
+        max_viewers: source.max_viewers,
+        pin: source.pin.clone(),
+    };
+    project.restore_live_lan(mapped);
 }
 
 /// Carries the source's main mix when the target has none; otherwise the

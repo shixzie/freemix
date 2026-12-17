@@ -144,6 +144,9 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for (from, to) in &report.input_categories {
         println!("input_category {from} -> {to}");
     }
+    for (from, to) in &report.animation_presets {
+        println!("animation_preset {from} -> {to}");
+    }
     for renamed in &report.renamed_inputs {
         println!(
             "renamed input {}: {:?} -> {:?}",
@@ -180,6 +183,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
             renamed.source_id, renamed.from, renamed.to
         );
     }
+    for renamed in &report.renamed_animation_presets {
+        println!(
+            "renamed animation preset {}: {:?} -> {:?}",
+            renamed.source_id, renamed.from, renamed.to
+        );
+    }
     for asset in &report.assets {
         let disposition = match asset.disposition {
             AppendedAssetDisposition::Placed(AssetDisposition::Copied { bytes }) => {
@@ -207,6 +216,15 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
             "not appended: display_outputs={}",
             report.skipped.display_outputs
         );
+    }
+    if report.skipped.alert_rules > 0 {
+        println!("not appended: alert_rules={}", report.skipped.alert_rules);
+    }
+    if report.skipped.transition_favorites {
+        println!("not appended: transition_favorites");
+    }
+    if report.skipped.live_lan {
+        println!("not appended: live_lan");
     }
     let skipped = report.skipped;
     if skipped.outputs + skipped.audio_buses + skipped.stream_targets + skipped.stingers > 0

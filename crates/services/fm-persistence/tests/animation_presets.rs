@@ -126,6 +126,66 @@ fn stored(project: Project) -> StoredProject {
 }
 
 #[test]
+fn append_remaps_animation_presets_and_renames_clashes() {
+    let directory = TestDirectory::new("append");
+    let source_store = ProjectStore::new(directory.path("source.freemix")).unwrap();
+    let target_store = ProjectStore::new(directory.path("target.freemix")).unwrap();
+
+    let mut source = project();
+    source.set_animation_presets(
+        AnimationPresetLibrary::checked(vec![preset(4, "Swoosh"), preset(2, "Fresh")]).unwrap(),
+    );
+    source_store.save(&stored(source)).unwrap();
+
+    let mut target = project();
+    target
+        .set_animation_presets(AnimationPresetLibrary::checked(vec![preset(4, "Swoosh")]).unwrap());
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(
+        report.animation_presets,
+        [
+            (
+                AnimationPresetId::new(NonZeroU32::new(4).unwrap()),
+                AnimationPresetId::new(NonZeroU32::new(5).unwrap())
+            ),
+            (
+                AnimationPresetId::new(NonZeroU32::new(2).unwrap()),
+                AnimationPresetId::new(NonZeroU32::new(6).unwrap())
+            ),
+        ]
+    );
+    assert_eq!(
+        report.renamed_animation_presets,
+        [fm_persistence::RenamedEntity {
+            source_id: AnimationPresetId::new(NonZeroU32::new(4).unwrap()),
+            from: "Swoosh".into(),
+            to: "Swoosh (2)".into(),
+        }]
+    );
+    let presets = appended.project().animation_presets().presets();
+    assert_eq!(presets.len(), 3);
+    assert_eq!(
+        (presets[0].id.get().get(), presets[0].name.as_str()),
+        (4, "Swoosh")
+    );
+    assert_eq!(
+        (presets[1].id.get().get(), presets[1].name.as_str()),
+        (5, "Swoosh (2)")
+    );
+    assert_eq!(presets[1].motion, motion());
+    assert_eq!(
+        (presets[2].id.get().get(), presets[2].name.as_str()),
+        (6, "Fresh")
+    );
+    assert!(appended.project().validate().is_ok());
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+}
+
+#[test]
 fn the_library_round_trips_exactly_and_is_strict() {
     let directory = TestDirectory::new("library");
     let store = ProjectStore::new(directory.path("show.freemix")).unwrap();

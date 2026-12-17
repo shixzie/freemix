@@ -1460,6 +1460,170 @@ fn append_remaps_outputs_buses_streams_stingers_and_keeps_target_singletons() {
     assert_eq!(target_store.load().unwrap(), appended);
 }
 
+#[allow(clippy::too_many_lines)]
+#[test]
+fn append_carries_animation_presets_alert_rules_favorites_and_live_lan() {
+    use fm_model::{
+        AudioBus, Output, StartupPolicy, StingerAudioPolicy, StingerConfig,
+        StingerMissingMediaFallback, StingerSlotNumber, TransitionEffect, TransitionFavorite,
+        TransitionFavorites,
+    };
+    use fm_types::alert_rules::{AlertRuleSetting, HealthAlertRule};
+    use fm_types::live_lan::{LiveLanConfig, LiveLanSource};
+
+    let simulated = |id: u128, name: &str| Input {
+        id: input_id(id),
+        name: name.into(),
+        kind: InputKind::Simulated(fm_model::SimulatedInput::new(
+            fm_model::SimulatedVideo::Solid(fm_model::SolidColor::new(1, 2, 3, 255)),
+            fm_model::SimulatedAudio::Silence,
+        )),
+        required_capabilities: Vec::new(),
+    };
+    let bus_id = |value: u128| fm_types::BusId::new(nonzero(value));
+    let output_id = |value: u128| fm_types::OutputId::new(nonzero(value));
+    let stinger = |slot: u8, media: InputId| {
+        StingerConfig::new(
+            StingerSlotNumber::new(slot).unwrap(),
+            media,
+            false,
+            2,
+            StingerAudioPolicy::Muted,
+            StingerMissingMediaFallback::Cut,
+        )
+    };
+    let favorite = |effect, frames| TransitionFavorite::new(effect, frames).unwrap();
+
+    let temp = TestDirectory::new("append-settings");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.add_input(simulated(1, "Target input"));
+    target.add_audio_bus(AudioBus {
+        id: bus_id(10),
+        name: "Bus".into(),
+        sends: Vec::new(),
+    });
+    target.add_scene(Scene {
+        id: scene_id(20),
+        name: "Target Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(1)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    target.add_output(Output {
+        id: output_id(30),
+        name: "Program".into(),
+        video_source: scene_id(20),
+        audio_source: bus_id(10),
+        startup: StartupPolicy::Stopped,
+        required_capabilities: Vec::new(),
+    });
+    target.set_stinger(stinger(1, input_id(1)));
+    target
+        .set_alert_rule(AlertRuleSetting {
+            trigger_milli: 800,
+            clear_milli: 600,
+            ..AlertRuleSetting::default_for(HealthAlertRule::CpuSaturated)
+        })
+        .unwrap();
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let mut source = empty_project(2, "Source");
+    source.add_input(simulated(10, "Source input"));
+    source.add_audio_bus(AudioBus {
+        id: bus_id(50),
+        name: "Source bus".into(),
+        sends: Vec::new(),
+    });
+    source.add_scene(Scene {
+        id: scene_id(60),
+        name: "Source Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(10)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    source.add_output(Output {
+        id: output_id(70),
+        name: "Source output".into(),
+        video_source: scene_id(60),
+        audio_source: bus_id(50),
+        startup: StartupPolicy::Stopped,
+        required_capabilities: Vec::new(),
+    });
+    source.set_stinger(stinger(1, input_id(10)));
+    source.set_transition_favorites(TransitionFavorites::new([
+        favorite(
+            TransitionEffect::Stinger(StingerSlotNumber::new(1).unwrap()),
+            10,
+        ),
+        favorite(TransitionEffect::Fade, 20),
+        favorite(TransitionEffect::Wipe, 30),
+        favorite(TransitionEffect::Fly, 40),
+    ]));
+    source
+        .set_live_lan(LiveLanConfig {
+            enabled: true,
+            source: LiveLanSource::Output(output_id(70)),
+            max_viewers: 3,
+            pin: None,
+        })
+        .unwrap();
+    source
+        .set_alert_rule(AlertRuleSetting {
+            trigger_milli: 900,
+            clear_milli: 700,
+            ..AlertRuleSetting::default_for(HealthAlertRule::CpuSaturated)
+        })
+        .unwrap();
+    source
+        .set_alert_rule(AlertRuleSetting {
+            enabled: false,
+            ..AlertRuleSetting::default_for(HealthAlertRule::DiskLow)
+        })
+        .unwrap();
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(
+        report.stingers,
+        [(stinger(1, input_id(10)).slot, stinger(2, input_id(10)).slot)]
+    );
+    assert_eq!(
+        report.skipped,
+        SkippedContent {
+            alert_rules: 1,
+            ..SkippedContent::default()
+        }
+    );
+
+    let project = appended.project();
+    let favorites = project.transition_favorites().slots();
+    assert_eq!(
+        favorites[0].effect(),
+        TransitionEffect::Stinger(StingerSlotNumber::new(2).unwrap())
+    );
+    assert_eq!(favorites[0].duration_frames(), 10);
+    assert_eq!(favorites[1].effect(), TransitionEffect::Fade);
+    assert_eq!(favorites[3].duration_frames(), 40);
+    let network = project.live_lan();
+    assert!(network.enabled);
+    assert_eq!(network.source, LiveLanSource::Output(output_id(31)));
+    assert_eq!(network.max_viewers, 3);
+    let rules = project.alert_rules();
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0].rule, HealthAlertRule::CpuSaturated);
+    assert_eq!((rules[0].trigger_milli, rules[0].clear_milli), (800, 600));
+    assert_eq!(rules[1].rule, HealthAlertRule::DiskLow);
+    assert!(!rules[1].enabled);
+    assert!(project.validate().is_ok());
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn append_remaps_input_categories_and_lifecycles() {
