@@ -4522,16 +4522,21 @@ referenced assets, renames them to be portable, and never overwrites an
 existing destination; template instantiation with a fresh identity and no
 receipts; and append with id remapping and name-conflict reports. Append now
 carries outputs, the legacy audio bus graph, stream destinations, Stinger
-slots, the main mix, and the program grade: every id is fresh in the target
-and every scene, input, bus, output, and stream reference is remapped; bus,
-output, and destination name clashes take ` (2)`, ` (3)`, ... suffixes and
-Stinger slots take the lowest free slot numbers, all reported; per-output
-aux-bus, mix-minus, and Fade-to-Black settings travel with their output, a
-carried program grade brings its library grade and LUTs, and a stream
-destination keeps its full authored configuration. When the target already
-has a main mix or program grade, its own is kept and the source's is reported
-skipped. Remaining gaps: logical outputs, secondary mixes, display outputs,
-and other show-level lists are not appended; relink matches by name only
+slots, secondary mixes, logical outputs, fullscreen display outputs, the main
+mix, and the program grade: every id is fresh in the target and every scene,
+input, bus, output, stream, mix, and display reference is remapped; bus,
+output, and destination name clashes take ` (2)`, ` (3)`, ... suffixes,
+Stinger slots, secondary mixes, and logical output slots take the lowest free
+numbers, and display outputs move to a free slot when their source slot is
+occupied, all reported; per-output aux-bus, mix-minus, and Fade-to-Black
+settings travel with their output, a carried program grade brings its library
+grade and LUTs, and a stream destination keeps its full authored
+configuration. A display output whose display selector conflicts with the
+target is left behind and counted. When the target already has a main mix or
+program grade, its own is kept and the source's is reported skipped.
+Remaining gaps: title timelines, crawls, scoreboards, playlists, cue lists,
+scripts, shortcuts, alert rules, LiveLAN, and presets are not appended;
+relink matches by name only
 because assets carry no size or hash; external media references are not in
 the current schema; there is no cross-process lock on recent projects,
 crash-temp cleanup, cancellation, or progress. `freemix-cli` exposes

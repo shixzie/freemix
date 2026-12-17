@@ -98,6 +98,7 @@ pub const fn audit_reason_name(reason: AssetAuditReason) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_lines)] // prints every id mapping and conflict report
 pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     let store = ProjectStore::new(target)?;
     let stored = load_stored_project(target)?;
@@ -130,6 +131,15 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     }
     for (from, to) in &report.stingers {
         println!("stinger {} -> {}", from.number(), to.number());
+    }
+    for (from, to) in &report.secondary_mixes {
+        println!("secondary_mix {} -> {}", from.number(), to.number());
+    }
+    for (from, to) in &report.logical_outputs {
+        println!("logical_output {} -> {}", from.number(), to.number());
+    }
+    for (from, to) in &report.display_outputs {
+        println!("display_output {} -> {}", from.get(), to.get());
     }
     for renamed in &report.renamed_inputs {
         println!(
@@ -182,6 +192,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     }
     if report.skipped.program_grade {
         println!("not appended: program_grade");
+    }
+    if report.skipped.display_outputs > 0 {
+        println!(
+            "not appended: display_outputs={}",
+            report.skipped.display_outputs
+        );
     }
     let skipped = report.skipped;
     if skipped.outputs + skipped.audio_buses + skipped.stream_targets + skipped.stingers > 0

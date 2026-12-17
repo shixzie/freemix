@@ -87,6 +87,8 @@ pub enum BundleError {
     Grading(fm_model::GradeEditError),
     /// A stream destination's rename or re-key failed while appending.
     StreamTarget(fm_model::StreamTargetError),
+    /// An appended display output was refused by project routing.
+    DisplayOutput(fm_model::SetDisplayOutputError),
     /// Appending would exceed a target entity limit.
     AppendLimit {
         entity: &'static str,
@@ -149,6 +151,9 @@ impl fmt::Display for BundleError {
             Self::StreamTarget(error) => {
                 write!(formatter, "appended stream destination is invalid: {error}")
             }
+            Self::DisplayOutput(error) => {
+                write!(formatter, "appended display output is invalid: {error}")
+            }
             Self::AppendLimit { entity, maximum } => write!(
                 formatter,
                 "appending would exceed the target's {entity} limit of {maximum}"
@@ -165,6 +170,7 @@ impl Error for BundleError {
             Self::Validation(error) => Some(error),
             Self::Grading(error) => Some(error),
             Self::StreamTarget(error) => Some(error),
+            Self::DisplayOutput(error) => Some(error),
             _ => None,
         }
     }

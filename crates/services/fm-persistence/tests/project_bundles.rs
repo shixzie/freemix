@@ -1460,6 +1460,243 @@ fn append_remaps_outputs_buses_streams_stingers_and_keeps_target_singletons() {
     assert_eq!(target_store.load().unwrap(), appended);
 }
 
+#[allow(clippy::too_many_lines)]
+#[test]
+fn append_remaps_secondary_mixes_logical_outputs_and_display_outputs() {
+    use fm_model::{
+        AudioBus, LogicalAudioMap, LogicalMultiViewCell, LogicalOutputConfig, LogicalOutputSlot,
+        LogicalOutputSource, LogicalOverlayPolicy, MixNumber, Output, SecondaryMixConfig,
+        SecondaryMixSource, StartupPolicy,
+    };
+    use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
+    use fm_types::{BusId, OutputId};
+
+    let simulated = |id: u128, name: &str| Input {
+        id: input_id(id),
+        name: name.into(),
+        kind: InputKind::Simulated(fm_model::SimulatedInput::new(
+            fm_model::SimulatedVideo::Solid(fm_model::SolidColor::new(1, 2, 3, 255)),
+            fm_model::SimulatedAudio::Silence,
+        )),
+        required_capabilities: Vec::new(),
+    };
+    let bus_id = |value: u128| BusId::new(nonzero(value));
+    let output_id = |value: u128| OutputId::new(nonzero(value));
+    let mix = |number: u8| MixNumber::new(number).unwrap();
+    let slot = |number: u8| LogicalOutputSlot::new(number).unwrap();
+
+    let temp = TestDirectory::new("append-show-routing");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.add_input(simulated(1, "Target A"));
+    target.add_input(simulated(2, "Target B"));
+    target.add_audio_bus(AudioBus {
+        id: bus_id(10),
+        name: "Bus".into(),
+        sends: Vec::new(),
+    });
+    target.add_scene(Scene {
+        id: scene_id(20),
+        name: "Target Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(1)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    target.add_output(Output {
+        id: output_id(30),
+        name: "Program".into(),
+        video_source: scene_id(20),
+        audio_source: bus_id(10),
+        startup: StartupPolicy::Stopped,
+        required_capabilities: Vec::new(),
+    });
+    target
+        .set_secondary_mix(SecondaryMixConfig::output_only(
+            mix(2),
+            "Target mix",
+            SecondaryMixSource::Input(input_id(1)),
+        ))
+        .unwrap();
+    target
+        .set_logical_output(
+            slot(1),
+            Some(LogicalOutputConfig::program(slot(1), output_id(30))),
+        )
+        .unwrap();
+    target
+        .set_display_output(
+            DisplayOutputSlot::new(2).unwrap(),
+            DisplayOutputConfig::program_on(fm_types::display::DisplaySelector::Name(
+                "Shared".into(),
+            )),
+        )
+        .unwrap();
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let mut source = empty_project(2, "Source");
+    source.add_input(simulated(10, "Source A"));
+    source.add_input(simulated(11, "Source B"));
+    source.add_audio_bus(AudioBus {
+        id: bus_id(50),
+        name: "Source bus".into(),
+        sends: Vec::new(),
+    });
+    source.add_scene(Scene {
+        id: scene_id(60),
+        name: "Source Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(10)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    for (id, name) in [(70, "Program A"), (71, "Program B")] {
+        source.add_output(Output {
+            id: output_id(id),
+            name: name.into(),
+            video_source: scene_id(60),
+            audio_source: bus_id(50),
+            startup: StartupPolicy::Stopped,
+            required_capabilities: Vec::new(),
+        });
+    }
+    source
+        .set_secondary_mix(SecondaryMixConfig::preview_program(
+            mix(2),
+            "Clean",
+            SecondaryMixSource::Input(input_id(10)),
+            SecondaryMixSource::Input(input_id(11)),
+        ))
+        .unwrap();
+    source
+        .set_secondary_mix(SecondaryMixConfig::output_only(
+            mix(3),
+            "Nested",
+            SecondaryMixSource::Mix(mix(2)),
+        ))
+        .unwrap();
+    source
+        .set_logical_output(
+            slot(1),
+            Some(LogicalOutputConfig {
+                slot: slot(1),
+                output: output_id(70),
+                source: LogicalOutputSource::Mix(3),
+                overlays: LogicalOverlayPolicy::Clean,
+                audio: LogicalAudioMap::Bus(bus_id(50)),
+            }),
+        )
+        .unwrap();
+    source
+        .set_logical_output(
+            slot(2),
+            Some(LogicalOutputConfig {
+                slot: slot(2),
+                output: output_id(71),
+                source: LogicalOutputSource::MultiView(vec![
+                    LogicalMultiViewCell::Program,
+                    LogicalMultiViewCell::Input(input_id(11)),
+                    LogicalMultiViewCell::Mix(2),
+                    LogicalMultiViewCell::Output(slot(1)),
+                ]),
+                overlays: LogicalOverlayPolicy::All,
+                audio: LogicalAudioMap::Master,
+            }),
+        )
+        .unwrap();
+    source
+        .set_display_output(
+            DisplayOutputSlot::new(1).unwrap(),
+            DisplayOutputConfig::program_on(fm_types::display::DisplaySelector::Name(
+                "Shared".into(),
+            )),
+        )
+        .unwrap();
+    let mut side =
+        DisplayOutputConfig::program_on(fm_types::display::DisplaySelector::Name("Side".into()));
+    side.source = DisplayOutputSource::Output(output_id(70));
+    source
+        .set_display_output(DisplayOutputSlot::new(2).unwrap(), side)
+        .unwrap();
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(report.secondary_mixes, [(mix(2), mix(3)), (mix(3), mix(4))]);
+    assert_eq!(
+        report.logical_outputs,
+        [(slot(1), slot(2)), (slot(2), slot(3))]
+    );
+    assert_eq!(
+        report.display_outputs,
+        [(
+            DisplayOutputSlot::new(2).unwrap(),
+            DisplayOutputSlot::new(1).unwrap()
+        )]
+    );
+    assert_eq!(
+        report.skipped,
+        SkippedContent {
+            display_outputs: 1,
+            ..SkippedContent::default()
+        }
+    );
+
+    let project = appended.project();
+    let mixes = project.secondary_mixes();
+    assert_eq!(mixes.len(), 3);
+    assert_eq!(
+        (mixes[0].number, mixes[0].name.as_str()),
+        (mix(2), "Target mix")
+    );
+    assert_eq!((mixes[1].number, mixes[1].name.as_str()), (mix(3), "Clean"));
+    assert_eq!(mixes[1].program, SecondaryMixSource::Input(input_id(3)));
+    assert_eq!(
+        mixes[1].preview,
+        Some(SecondaryMixSource::Input(input_id(4)))
+    );
+    assert_eq!(mixes[2].number, mix(4));
+    assert_eq!(mixes[2].program, SecondaryMixSource::Mix(mix(3)));
+
+    let logical = project.logical_outputs();
+    assert_eq!(logical.len(), 3);
+    assert_eq!(logical[0].slot, slot(1));
+    assert_eq!(logical[0].output, output_id(30));
+    assert_eq!(logical[1].slot, slot(2));
+    assert_eq!(logical[1].output, output_id(31));
+    assert_eq!(logical[1].source, LogicalOutputSource::Mix(4));
+    assert_eq!(logical[1].overlays, LogicalOverlayPolicy::Clean);
+    assert_eq!(logical[1].audio, LogicalAudioMap::Bus(bus_id(11)));
+    assert_eq!(logical[2].slot, slot(3));
+    assert_eq!(logical[2].output, output_id(32));
+    assert_eq!(
+        logical[2].source,
+        LogicalOutputSource::MultiView(vec![
+            LogicalMultiViewCell::Program,
+            LogicalMultiViewCell::Input(input_id(4)),
+            LogicalMultiViewCell::Mix(3),
+            LogicalMultiViewCell::Output(slot(2)),
+        ])
+    );
+
+    let shared = project
+        .display_output(DisplayOutputSlot::new(2).unwrap())
+        .unwrap();
+    assert_eq!(shared.source, DisplayOutputSource::Program);
+    let side = project
+        .display_output(DisplayOutputSlot::new(1).unwrap())
+        .unwrap();
+    assert_eq!(
+        side.display,
+        fm_types::display::DisplaySelector::Name("Side".into())
+    );
+    assert_eq!(side.source, DisplayOutputSource::Output(output_id(31)));
+    assert!(project.validate().is_ok());
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+}
+
 #[test]
 fn append_carries_a_main_mix_when_the_target_has_none() {
     use fm_model::{GradeSource, MainMix, ProjectGrading};

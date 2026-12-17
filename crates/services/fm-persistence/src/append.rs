@@ -37,11 +37,14 @@ use std::{
 
 use fm_grade::Grade;
 use fm_model::{
-    AudioBus, BusSend, GradeId, GradeSource, InputKind, LutId, MAX_GRADE_NAME_BYTES,
-    MAX_LUT_NAME_BYTES, MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, Project, ProjectGrade,
-    ProjectLut, Scene, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId, lut_asset_uri,
-    lut_id_from_uri,
+    AudioBus, BusSend, GradeId, GradeSource, InputKind, LogicalAudioMap, LogicalMultiViewCell,
+    LogicalOutputConfig, LogicalOutputSlot, LogicalOutputSource, LutId, MAX_GRADE_NAME_BYTES,
+    MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER, MAX_SECONDARY_MIXES,
+    MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber, Project, ProjectGrade, ProjectLut,
+    Scene, SecondaryMixConfig, SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber,
+    StreamTargetId, lut_asset_uri, lut_id_from_uri,
 };
+use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
 use fm_types::{BusId, InputId, MAX_INPUT_NAME_BYTES, OutputId, SceneId};
 
 use crate::{
@@ -83,9 +86,11 @@ pub struct AppendedAsset {
 
 /// Source content that append does not carry over.
 ///
-/// Outputs, audio buses, stream destinations, and Stingers are always
-/// carried or the whole append is refused. These two source-level values
-/// are left behind only when the target already has its own.
+/// Outputs, audio buses, stream destinations, Stingers, secondary mixes, and
+/// logical outputs are always carried or the whole append is refused. Main
+/// mix and program grade stay with the target when it already has one.
+/// Display outputs whose display selector conflicts with the target (or that
+/// find no free slot) are counted here.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SkippedContent {
     pub outputs: usize,
@@ -98,6 +103,9 @@ pub struct SkippedContent {
     /// Whether the source's program grade was left behind because the
     /// target already has one.
     pub program_grade: bool,
+    /// Source fullscreen display outputs not carried because their display
+    /// selector conflicted with the target or no slot was free.
+    pub display_outputs: usize,
 }
 
 /// Everything an append changed or declined to change.
@@ -115,6 +123,13 @@ pub struct AppendReport {
     pub stream_targets: Vec<(StreamTargetId, StreamTargetId)>,
     /// Source Stinger slot to its new target slot, in source order.
     pub stingers: Vec<(StingerSlotNumber, StingerSlotNumber)>,
+    /// Source secondary mix number to its new target number, in source order.
+    pub secondary_mixes: Vec<(MixNumber, MixNumber)>,
+    /// Source logical output slot to its new target slot, in source order.
+    pub logical_outputs: Vec<(LogicalOutputSlot, LogicalOutputSlot)>,
+    /// Source display output slot to its new target slot, in source slot
+    /// order, for every display output the append carried.
+    pub display_outputs: Vec<(DisplayOutputSlot, DisplayOutputSlot)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
     pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
@@ -181,6 +196,9 @@ impl ProjectStore {
             outputs: Vec::new(),
             stream_targets: Vec::new(),
             stingers: Vec::new(),
+            secondary_mixes: Vec::new(),
+            logical_outputs: Vec::new(),
+            display_outputs: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
             renamed_audio_buses: Vec::new(),
@@ -254,6 +272,22 @@ impl ProjectStore {
             &mut report,
         )?;
         append_stingers(&mut project, incoming, &input_map, &mut report)?;
+        let mix_map = append_secondary_mixes(&mut project, incoming, &input_map, &mut report)?;
+        append_logical_outputs(
+            &mut project,
+            incoming,
+            &IdMaps {
+                inputs: &input_map,
+                scenes: &scene_map,
+                uris: &uri_map,
+                folders: &folder_map,
+            },
+            &output_map,
+            &bus_map,
+            &mix_map,
+            &mut report,
+        )?;
+        append_display_outputs(&mut project, incoming, &output_map, &mut report)?;
         append_main_mix(&mut project, incoming, &input_map, &mut report);
         self.append_grading(
             &mut project,
@@ -997,6 +1031,201 @@ fn append_stingers(
             media_input: input_map[&source.media_input],
             ..*source
         });
+    }
+    Ok(())
+}
+
+/// Carries the source's secondary mixes under free target numbers, remapping
+/// their input and mix-to-mix references, and returns the source-number map.
+fn append_secondary_mixes(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    report: &mut AppendReport,
+) -> Result<BTreeMap<MixNumber, MixNumber>, BundleError> {
+    let mut occupied = project
+        .secondary_mixes()
+        .iter()
+        .map(|mix| mix.number)
+        .collect::<BTreeSet<_>>();
+    let mut mix_map = BTreeMap::new();
+    for mix in incoming.secondary_mixes() {
+        let Some(number) = (2..=MAX_MIX_NUMBER)
+            .filter_map(MixNumber::new)
+            .find(|number| !occupied.contains(number))
+        else {
+            return Err(BundleError::AppendLimit {
+                entity: "secondary mixes",
+                maximum: MAX_SECONDARY_MIXES,
+            });
+        };
+        occupied.insert(number);
+        mix_map.insert(mix.number, number);
+        report.secondary_mixes.push((mix.number, number));
+    }
+    if incoming.secondary_mixes().is_empty() {
+        return Ok(mix_map);
+    }
+    let remap_source = |source: SecondaryMixSource| match source {
+        SecondaryMixSource::Input(input) => SecondaryMixSource::Input(input_map[&input]),
+        SecondaryMixSource::Mix(number) if number.is_main() => SecondaryMixSource::Mix(number),
+        SecondaryMixSource::Mix(number) => {
+            SecondaryMixSource::Mix(mix_map.get(&number).copied().unwrap_or(number))
+        }
+    };
+    let mut configs = project.secondary_mixes().to_vec();
+    for mix in incoming.secondary_mixes() {
+        configs.push(SecondaryMixConfig {
+            number: mix_map[&mix.number],
+            name: mix.name.clone(),
+            mode: mix.mode,
+            program: remap_source(mix.program),
+            preview: mix.preview.map(remap_source),
+        });
+    }
+    configs.sort_by_key(|mix| mix.number);
+    project.restore_secondary_mixes(configs);
+    Ok(mix_map)
+}
+
+fn remap_mix_number(number: u8, mix_map: &BTreeMap<MixNumber, MixNumber>) -> u8 {
+    if number == MixNumber::MAIN.number() {
+        return number;
+    }
+    MixNumber::new(number)
+        .and_then(|number| mix_map.get(&number).copied())
+        .map_or(number, MixNumber::number)
+}
+
+fn remap_logical_cell(
+    cell: LogicalMultiViewCell,
+    maps: &IdMaps<'_>,
+    slot_map: &BTreeMap<LogicalOutputSlot, LogicalOutputSlot>,
+    mix_map: &BTreeMap<MixNumber, MixNumber>,
+) -> LogicalMultiViewCell {
+    match cell {
+        LogicalMultiViewCell::Program => LogicalMultiViewCell::Program,
+        LogicalMultiViewCell::Preview => LogicalMultiViewCell::Preview,
+        LogicalMultiViewCell::Input(input) => LogicalMultiViewCell::Input(maps.inputs[&input]),
+        LogicalMultiViewCell::Mix(mix) => LogicalMultiViewCell::Mix(remap_mix_number(mix, mix_map)),
+        LogicalMultiViewCell::Output(slot) => LogicalMultiViewCell::Output(slot_map[&slot]),
+    }
+}
+
+/// Carries the source's logical outputs into free slots, remapping their
+/// outputs, inputs, mixes, multiviews, audio buses, and output-slot cells.
+#[allow(clippy::too_many_arguments)]
+fn append_logical_outputs(
+    project: &mut Project,
+    incoming: &Project,
+    maps: &IdMaps<'_>,
+    output_map: &BTreeMap<OutputId, OutputId>,
+    bus_map: &BTreeMap<BusId, BusId>,
+    mix_map: &BTreeMap<MixNumber, MixNumber>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let mut occupied = project
+        .logical_outputs()
+        .iter()
+        .map(|config| config.slot)
+        .collect::<BTreeSet<_>>();
+    let mut slot_map = BTreeMap::new();
+    for config in incoming.logical_outputs() {
+        let Some(slot) = LogicalOutputSlot::ALL
+            .into_iter()
+            .find(|slot| !occupied.contains(slot))
+        else {
+            return Err(BundleError::AppendLimit {
+                entity: "logical outputs",
+                maximum: MAX_LOGICAL_OUTPUTS,
+            });
+        };
+        occupied.insert(slot);
+        slot_map.insert(config.slot, slot);
+        report.logical_outputs.push((config.slot, slot));
+    }
+    if incoming.logical_outputs().is_empty() {
+        return Ok(());
+    }
+    let mut configs = project.logical_outputs().to_vec();
+    for config in incoming.logical_outputs() {
+        let source = match &config.source {
+            LogicalOutputSource::Program => LogicalOutputSource::Program,
+            LogicalOutputSource::Preview => LogicalOutputSource::Preview,
+            LogicalOutputSource::Input(input) => LogicalOutputSource::Input(maps.inputs[input]),
+            LogicalOutputSource::Mix(mix) => {
+                LogicalOutputSource::Mix(remap_mix_number(*mix, mix_map))
+            }
+            LogicalOutputSource::MultiView(cells) => LogicalOutputSource::MultiView(
+                cells
+                    .iter()
+                    .map(|cell| remap_logical_cell(*cell, maps, &slot_map, mix_map))
+                    .collect(),
+            ),
+        };
+        let audio = match config.audio {
+            LogicalAudioMap::Bus(bus) => LogicalAudioMap::Bus(bus_map[&bus]),
+            other => other,
+        };
+        configs.push(LogicalOutputConfig {
+            slot: slot_map[&config.slot],
+            output: output_map[&config.output],
+            source,
+            overlays: config.overlays,
+            audio,
+        });
+    }
+    configs.sort_by_key(|config| config.slot);
+    project.restore_logical_outputs(configs);
+    Ok(())
+}
+
+/// Carries the source's fullscreen display outputs into free slots, remapping
+/// project-output sources. A display whose selector conflicts with the target
+/// (or that finds no free slot) is left behind and counted.
+fn append_display_outputs(
+    project: &mut Project,
+    incoming: &Project,
+    output_map: &BTreeMap<OutputId, OutputId>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    for (&source_slot, source) in incoming.display_outputs() {
+        let mapped = DisplayOutputConfig {
+            display: source.display.clone(),
+            source: match source.source {
+                DisplayOutputSource::Output(output) => {
+                    DisplayOutputSource::Output(output_map[&output])
+                }
+                other => other,
+            },
+            mode: source.mode,
+            scaling: source.scaling,
+            hdr: source.hdr,
+        };
+        let mut placed = None;
+        for slot in std::iter::once(source_slot).chain(
+            DisplayOutputSlot::ALL
+                .into_iter()
+                .filter(|slot| *slot != source_slot),
+        ) {
+            if project.display_output(slot).is_some() {
+                continue;
+            }
+            match project.set_display_output(slot, mapped.clone()) {
+                Ok(_) => {
+                    placed = Some(slot);
+                    break;
+                }
+                // A display selector conflict applies to every slot.
+                Err(fm_model::SetDisplayOutputError::DisplayInUse { .. }) => break,
+                Err(error) => return Err(BundleError::DisplayOutput(error)),
+            }
+        }
+        if let Some(slot) = placed {
+            report.display_outputs.push((source_slot, slot));
+        } else {
+            report.skipped.display_outputs += 1;
+        }
     }
     Ok(())
 }
