@@ -18,7 +18,7 @@ use fm_protocol::{
     encode_line,
 };
 
-const PREFIX: &str = "command\tprotocol=2.187\tid=a\tidempotency_key=k";
+const PREFIX: &str = "command\tprotocol=2.188\tid=a\tidempotency_key=k";
 
 fn scene(value: u128) -> WireSceneId {
     WireSceneId::new(NonZeroU128::new(value).unwrap())
@@ -225,7 +225,7 @@ fn blur_is_the_seventh_effect_kind_and_round_trips() {
 
 #[test]
 fn protocol_is_2_43() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 187));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 188));
 }
 
 #[test]

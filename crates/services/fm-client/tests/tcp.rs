@@ -2571,6 +2571,66 @@ fn health_status_is_retained_latest_wins_and_strictly_ordered() {
     server_thread.join().unwrap();
 }
 
+fn project_recovery_status(server: ServerIdentity) -> WireMessage {
+    WireMessage::ProjectRecoveryStatus(fm_protocol::ProjectRecoveryStatusMessage {
+        server,
+        autosave_interval_seconds: 300,
+        autosave_generations: 2,
+        latest_autosave_generation: Some(2),
+        startup_recovered_generation: Some(1),
+        startup_recovered_revision: Some(4),
+        startup_rejected_generations: 1,
+    })
+}
+
+/// RC-012 (Protocol 2.188): the project autosave/recovery status is retained
+/// as latest status, and a foreign server identity disconnects and clears it.
+#[test]
+fn project_recovery_status_is_retained_and_identity_checked() {
+    let (release_tx, release_rx) = mpsc::channel();
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        release_rx.recv().unwrap();
+        peer.send(&project_recovery_status(server()));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    assert!(session.latest_project_recovery().is_none());
+    release_tx.send(()).unwrap();
+    let SessionEvent::ProjectRecoveryStatus { status } = session.receive().unwrap() else {
+        panic!("expected project recovery status");
+    };
+    assert_eq!(status.autosave_interval_seconds, 300);
+    assert_eq!(status.autosave_generations, 2);
+    assert_eq!(status.latest_autosave_generation, Some(2));
+    assert_eq!(status.startup_recovered_generation, Some(1));
+    assert_eq!(status.startup_recovered_revision, Some(4));
+    assert_eq!(status.startup_rejected_generations, 1);
+    assert_eq!(session.latest_project_recovery(), Some(&status));
+    assert_eq!(session.client().last_applied_cursor().unwrap().revision, 4);
+    server_thread.join().unwrap();
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        release_rx.recv().unwrap();
+        let mut foreign = server();
+        foreign.engine_id = "engine-b".into();
+        peer.send(&project_recovery_status(foreign));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        session.receive(),
+        Err(TcpSessionError::UnexpectedMessage)
+    ));
+    assert!(session.latest_project_recovery().is_none());
+    server_thread.join().unwrap();
+}
+
 /// OR-013: `reel_status` is lossy, retained latest-wins, and a request is
 /// answered with the request id echoed.
 #[test]

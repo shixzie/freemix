@@ -403,6 +403,11 @@ pub enum SessionEvent {
     HealthStatus {
         status: fm_protocol::HealthStatusMessage,
     },
+    /// The served project's autosave and startup-recovery state (RC-012,
+    /// Protocol 2.188), sent after each connection's initial sync.
+    ProjectRecoveryStatus {
+        status: fm_protocol::ProjectRecoveryStatusMessage,
+    },
     /// One valid `monitor_frame` part arrived for `tap`. When `complete` is
     /// `true` it finished its group and the decoded image is available from
     /// [`TcpSession::latest_monitor_frame`]; pixels are never carried here.
@@ -647,6 +652,8 @@ pub struct TcpSession {
     latest_source_sync_status: Option<SourceSyncStatusMessage>,
     last_health_sequence: Option<u64>,
     latest_health_status: Option<fm_protocol::HealthStatusMessage>,
+    /// The latest `project_recovery_status` (RC-012, Protocol 2.188).
+    latest_project_recovery: Option<fm_protocol::ProjectRecoveryStatusMessage>,
     /// Last completed monitor frame sequence per [`MonitorTap::index`].
     monitor_sequences: [Option<u64>; 2],
     monitor_assemblers: [MonitorFrameAssembler; 2],
@@ -811,6 +818,7 @@ impl TcpSession {
             latest_source_sync_status: None,
             last_health_sequence: None,
             latest_health_status: None,
+            latest_project_recovery: None,
             monitor_sequences: [None, None],
             monitor_assemblers: [MonitorFrameAssembler::new(), MonitorFrameAssembler::new()],
             latest_monitor: [None, None],
@@ -967,6 +975,15 @@ impl TcpSession {
     #[must_use]
     pub const fn latest_health_status(&self) -> Option<&fm_protocol::HealthStatusMessage> {
         self.latest_health_status.as_ref()
+    }
+
+    /// The latest project autosave and startup-recovery status (RC-012,
+    /// Protocol 2.188).
+    #[must_use]
+    pub const fn latest_project_recovery(
+        &self,
+    ) -> Option<&fm_protocol::ProjectRecoveryStatusMessage> {
+        self.latest_project_recovery.as_ref()
     }
 
     /// The latest fully assembled and decoded monitor image for `tap` and
@@ -2313,6 +2330,9 @@ impl TcpSession {
                     WireMessage::HealthStatus(status) => {
                         self.validate_health_status(&status)?;
                     }
+                    WireMessage::ProjectRecoveryStatus(status) => {
+                        self.validate_project_recovery_status(&status)?;
+                    }
                     WireMessage::MonitorFrame(frame) => {
                         self.validate_monitor_frame(&frame)?;
                     }
@@ -2436,6 +2456,10 @@ impl TcpSession {
             WireMessage::HealthStatus(status) => {
                 self.validate_health_status(&status)?;
                 Ok(SessionEvent::HealthStatus { status })
+            }
+            WireMessage::ProjectRecoveryStatus(status) => {
+                self.validate_project_recovery_status(&status)?;
+                Ok(SessionEvent::ProjectRecoveryStatus { status })
             }
             WireMessage::DiagnosticsResponse(response) => {
                 let expected = self.pending_diagnostics.take();
@@ -2928,6 +2952,7 @@ impl TcpSession {
         self.latest_source_sync_status = None;
         self.last_health_sequence = None;
         self.latest_health_status = None;
+        self.latest_project_recovery = None;
         self.monitor_sequences = [None, None];
         for assembler in &mut self.monitor_assemblers {
             assembler.reset();
@@ -3055,6 +3080,23 @@ impl TcpSession {
         }
         self.last_health_sequence = Some(status.sequence);
         self.latest_health_status = Some(status.clone());
+        Ok(())
+    }
+
+    /// The project-recovery status must carry this session's server identity.
+    fn validate_project_recovery_status(
+        &mut self,
+        status: &fm_protocol::ProjectRecoveryStatusMessage,
+    ) -> Result<(), TcpSessionError> {
+        let valid_identity = self
+            .client
+            .session()
+            .is_some_and(|session| session.server == status.server);
+        if !valid_identity {
+            self.transition_disconnect();
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        self.latest_project_recovery = Some(status.clone());
         Ok(())
     }
 }

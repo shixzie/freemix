@@ -4075,6 +4075,31 @@ pub struct DiagnosticsResponse {
     pub production_clocks: Vec<crate::ProductionClockStatus>,
 }
 
+/// The served project's autosave and startup-recovery state (RC-012,
+/// Protocol 2.188). Appended to a non-Web connection's initial sync when the
+/// bundle has at least one autosave generation or startup recovered one,
+/// after every title, playlist, grade, media, and other follow-on state
+/// record; omitted when there is no generation and no recovery.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectRecoveryStatusMessage {
+    pub server: ServerIdentity,
+    /// Configured automatic autosave interval in whole seconds; zero when
+    /// automatic autosave is disabled.
+    pub autosave_interval_seconds: u32,
+    /// Well-named autosave generation files currently in the bundle.
+    pub autosave_generations: u32,
+    /// Highest autosave generation number present, if any.
+    pub latest_autosave_generation: Option<u64>,
+    /// Generation restored from the bundle's autosave directory when the
+    /// manifest was unusable at startup, if startup recovered one.
+    pub startup_recovered_generation: Option<u64>,
+    /// Revision of that restored generation.
+    pub startup_recovered_revision: Option<u64>,
+    /// Newer autosave generations rejected before the restored one (damaged
+    /// or belonging to another project).
+    pub startup_rejected_generations: u32,
+}
+
 // A snapshot is sent once per (re)connection, so its inline size is not worth
 // boxing every exact-contract construction site for.
 #[allow(clippy::large_enum_variant)]
@@ -4138,6 +4163,9 @@ pub enum WireMessage {
     CapabilityReport(CapabilityReportMessage),
     DiagnosticsRequest(DiagnosticsRequest),
     DiagnosticsResponse(DiagnosticsResponse),
+    /// The served project's autosave and startup-recovery state (RC-012,
+    /// Protocol 2.188), sent once per connection after its initial sync.
+    ProjectRecoveryStatus(ProjectRecoveryStatusMessage),
     /// A client's production-clock timer control (SW-013, Protocol 2.150).
     ClockControlRequest(crate::ClockControlRequest),
     /// The daemon's answer to a production-clock control request.

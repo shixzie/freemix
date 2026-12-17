@@ -745,6 +745,7 @@ impl Client {
             | WireMessage::AudioPluginStatusRequest(_)
             | WireMessage::SourceSyncStatus(_)
             | WireMessage::HealthStatus(_)
+            | WireMessage::ProjectRecoveryStatus(_)
             | WireMessage::MonitorFrame(_)
             | WireMessage::AliasEffectsRequest(_)
             | WireMessage::AliasEffectsResponse(_)

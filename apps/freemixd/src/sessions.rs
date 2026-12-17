@@ -836,6 +836,7 @@ pub(super) fn run(
     web: Option<&WebGateway>,
     mut vmix: Option<&mut crate::vmix::VmixBridge>,
     as_run_root: &std::path::Path,
+    startup_recovery: Option<crate::recovery::StartupRecovery>,
 ) -> AppResult<DaemonShutdownReason> {
     let handshake_timeout =
         Duration::from_millis(server.config().session_limits.heartbeat_timeout_ms);
@@ -880,11 +881,14 @@ pub(super) fn run(
         crate::screen_capture_targets::enumerator(native.is_some()),
         crate::screen_capture_targets::REUSE_FOR,
     )?;
+    let mut autosave = crate::autosave::DaemonAutosave::from_env(Instant::now());
     let runtime = Runtime {
         server,
         authority,
         control,
         store,
+        autosave_interval_seconds: autosave.interval_seconds(),
+        startup_recovery,
         titles,
         title_previews: &title_previews,
         multiview_frames: &multiview_frames,
@@ -1626,6 +1630,7 @@ pub(super) fn run(
                 publish_source_sync_status(&mut peers, &status);
             }
         }
+        autosave.poll(Instant::now(), control, store, durable);
         // Follow the realized recorder and stream flags before rendering the
         // simulated plane, so an active consumer keeps frames flowing even
         // without a Studio meter demand.
@@ -2818,6 +2823,10 @@ struct Runtime<'a> {
     authority: &'a ServerIdentity,
     control: &'a SharedControl,
     store: &'a dyn DurableStore,
+    /// Configured automatic autosave interval in seconds; zero disables it.
+    autosave_interval_seconds: u32,
+    /// The autosave generation restored at startup, if any.
+    startup_recovery: Option<crate::recovery::StartupRecovery>,
     /// Templates and fonts for simulated monitor frames and exact title
     /// previews, kept in step with the engine's templates.
     titles: &'a Arc<TitleAssets>,
@@ -2873,6 +2882,29 @@ struct Runtime<'a> {
 }
 
 impl Runtime<'_> {
+    /// The served project's autosave and startup-recovery status (RC-012,
+    /// Protocol 2.188), sent at the end of each non-Web connection's initial
+    /// sync.
+    fn project_recovery_status(&self) -> fm_protocol::ProjectRecoveryStatusMessage {
+        let status = self
+            .store
+            .autosave_status()
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        fm_protocol::ProjectRecoveryStatusMessage {
+            server: self.authority.clone(),
+            autosave_interval_seconds: self.autosave_interval_seconds,
+            autosave_generations: status.generations,
+            latest_autosave_generation: status.latest_generation,
+            startup_recovered_generation: self.startup_recovery.map(|recovery| recovery.generation),
+            startup_recovered_revision: self.startup_recovery.map(|recovery| recovery.revision),
+            startup_rejected_generations: self
+                .startup_recovery
+                .map_or(0, |recovery| recovery.rejected),
+        }
+    }
+
     /// One title's data-binding preview state for a read-only status request
     /// (GX-005, Protocol 2.181).
     fn title_preview_state(
@@ -4783,6 +4815,13 @@ impl Runtime<'_> {
             return Err(DispatchError::Peer);
         }
         self.complete_snapshot(peer);
+        if request.client_type != ClientType::Web {
+            let status = self.project_recovery_status();
+            if status.autosave_generations > 0 || status.startup_recovered_generation.is_some() {
+                peer.initial_sync
+                    .push_back(WireMessage::ProjectRecoveryStatus(status));
+            }
+        }
         peer.session = Some(handshake.session);
         peer.identity = Some(identity);
         peer.subscription = Some(subscription);

@@ -8,6 +8,50 @@
 // the binary items, some of them native only
 use super::*;
 
+/// A project startup that restored an unusable manifest from an autosave
+/// generation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StartupRecovery {
+    /// The autosave generation whose snapshot was restored.
+    pub generation: u64,
+    /// The snapshot's revision.
+    pub revision: u64,
+    /// Newer autosave generations skipped as damaged or foreign.
+    pub rejected: u32,
+}
+
+/// The loaded project plus whether startup restored it from an autosave.
+pub(crate) struct LoadedProject {
+    pub project: StoredProject,
+    pub startup_recovery: Option<StartupRecovery>,
+}
+
+/// Loads and recovers the project, returning the startup-recovery record too.
+pub(crate) fn load_and_recover_with_status(
+    store: &ProjectStore,
+    recover_to_checkpoint: bool,
+) -> AppResult<LoadedProject> {
+    let (manifest, startup_recovery) = match store.load() {
+        Ok(manifest) => (manifest, None),
+        Err(error) => match recover_manifest_from_autosave(store)? {
+            Some((manifest, recovery)) => (manifest, Some(recovery)),
+            None => return Err(error.into()),
+        },
+    };
+    // Finish any checkpoint that saved the manifest but did not commit its
+    // staged title animations yet, so templates load as the manifest has
+    // them; animations staged later wait for their replayed batches.
+    journal::commit_staged_title_animations(store, &manifest, false)?;
+    let durable = recover_from_manifest(store, manifest, recover_to_checkpoint)?;
+    // Commit what replay folded into the manifest and drop staged copies of
+    // batches that were never written or were abandoned.
+    journal::commit_staged_title_animations(store, &durable, true)?;
+    Ok(LoadedProject {
+        project: durable,
+        startup_recovery,
+    })
+}
+
 /// Loads the manifest and replays whatever the journal recorded after it.
 ///
 /// The manifest is the last checkpointed state; every mutation accepted since
@@ -22,20 +66,42 @@ use super::*;
 ///
 /// `recover_to_checkpoint` abandons that history instead of replaying it. See
 /// [`abandon_to_checkpoint`].
+#[cfg(test)]
 pub(crate) fn load_and_recover(
     store: &ProjectStore,
     recover_to_checkpoint: bool,
 ) -> AppResult<StoredProject> {
-    let manifest = store.load()?;
-    // Finish any checkpoint that saved the manifest but did not commit its
-    // staged title animations yet, so templates load as the manifest has
-    // them; animations staged later wait for their replayed batches.
-    journal::commit_staged_title_animations(store, &manifest, false)?;
-    let durable = recover_from_manifest(store, manifest, recover_to_checkpoint)?;
-    // Commit what replay folded into the manifest and drop staged copies of
-    // batches that were never written or were abandoned.
-    journal::commit_staged_title_animations(store, &durable, true)?;
-    Ok(durable)
+    Ok(load_and_recover_with_status(store, recover_to_checkpoint)?.project)
+}
+
+/// Restores the newest usable autosave generation as the manifest when the
+/// bundle has no journal to reconcile. A bundle with any journal directory is
+/// left to the journal's own recovery: replacing a manifest the journal was
+/// validated against would hide unapplied history.
+fn recover_manifest_from_autosave(
+    store: &ProjectStore,
+) -> AppResult<Option<(StoredProject, StartupRecovery)>> {
+    if store.journal_path().try_exists()? {
+        return Ok(None);
+    }
+    let recovery = store
+        .recover_autosave()
+        .map_err(|error| AppFailure(format!("autosave recovery failed: {error}")))?;
+    let Some((generation, snapshot)) = recovery.recovered else {
+        return Ok(None);
+    };
+    let rejected = u32::try_from(recovery.rejected.len()).unwrap_or(u32::MAX);
+    store.save(&snapshot)?;
+    eprintln!(
+        "FREEMIXD_AUTOSAVE\tv=1\tautosave=recovered\tgeneration={generation}\trevision={}\trejected={rejected}",
+        snapshot.position().revision
+    );
+    let recovery = StartupRecovery {
+        generation,
+        revision: snapshot.position().revision,
+        rejected,
+    };
+    Ok(Some((snapshot, recovery)))
 }
 
 pub(crate) fn recover_from_manifest(

@@ -5084,6 +5084,24 @@ configured. Studio's Fullscreen outputs dialog
 offers configured slots (and confidence views only when configured), and
 `freemix-cli display-output-set` accepts the new source tokens.
 
+Protocol 2.188 adds `project_recovery_status` (RC-012), appended to a non-Web
+connection's initial sync when the bundle has at least one autosave generation
+or startup restored one, after every snapshot follow-on state record or
+resumed event; absent means no generations and no recovery. It carries this
+session's
+`engine_id`/`project_id`/`state_epoch`/`log_id` identity, then
+`autosave_interval_seconds`, `autosave_generations`, optional
+`latest_autosave_generation`, optional `startup_recovered_generation`,
+optional `startup_recovered_revision`, and `startup_rejected_generations`.
+The autosave fields report the bundle's current rotating autosave directory
+and the interval configured with `FREEMIXD_AUTOSAVE_SECONDS` (`0` disables
+it). The startup fields are present only when the daemon restored an unusable
+manifest from a generation before opening the project; newer generations
+that failed to load or named another project count toward
+`startup_rejected_generations`. Clients accept the record only with the
+session server's identity; Studio displays a notice for startup recovery.
+The record changes no durable state and is not replayed.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

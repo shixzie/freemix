@@ -225,7 +225,9 @@ pub(crate) fn serve_inner(
     }
 
     let store = ProjectStore::new(path)?;
-    let project = load_and_recover(&store, recover_to_checkpoint)?;
+    let loaded = load_and_recover_with_status(&store, recover_to_checkpoint)?;
+    let project = loaded.project;
+    let startup_recovery = loaded.startup_recovery;
     // An authored recorder track map is part of the bundle contract: load and
     // validate it before any command is accepted, so an unsupported map is a
     // startup failure instead of a surprise when a recorder opens.
@@ -718,6 +720,7 @@ pub(crate) fn serve_inner(
         web_gateway.as_ref(),
         vmix_bridge.as_mut(),
         store.root(),
+        startup_recovery,
     );
     process_shutdown.status.begin_draining();
     let gateway_result = web_gateway.map(web::WebGateway::shutdown);

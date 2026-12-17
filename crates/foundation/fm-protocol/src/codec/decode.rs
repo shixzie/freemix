@@ -152,6 +152,21 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
         "diagnostics_response" => {
             WireMessage::DiagnosticsResponse(decode_diagnostics_response(&mut fields)?)
         }
+        "project_recovery_status" => {
+            WireMessage::ProjectRecoveryStatus(crate::ProjectRecoveryStatusMessage {
+                server: decode_server_identity(&mut fields)?,
+                autosave_interval_seconds: fields.canonical_u32("autosave_interval_seconds")?,
+                autosave_generations: fields.canonical_u32("autosave_generations")?,
+                latest_autosave_generation: fields
+                    .canonical_optional("latest_autosave_generation")?,
+                startup_recovered_generation: fields
+                    .canonical_optional("startup_recovered_generation")?,
+                startup_recovered_revision: fields
+                    .canonical_optional("startup_recovered_revision")?,
+                startup_rejected_generations: fields
+                    .canonical_u32("startup_rejected_generations")?,
+            })
+        }
         "clock_control_request" => {
             WireMessage::ClockControlRequest(decode_clock_control_request(&mut fields)?)
         }

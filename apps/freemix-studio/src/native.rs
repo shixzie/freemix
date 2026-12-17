@@ -1566,6 +1566,7 @@ fn run_worker(
                     | SessionEvent::TitlePhases { .. }
                     | SessionEvent::SourceSyncStatus { .. }
                     | SessionEvent::HealthStatus { .. }
+                    | SessionEvent::ProjectRecoveryStatus { .. }
                     | SessionEvent::DisplayInventory { .. }
                     | SessionEvent::CaptureDevices { .. }
                     | SessionEvent::SystemAudioDevices { .. }
@@ -2477,6 +2478,7 @@ fn handle_heartbeat_timeout(
                         | SessionEvent::TitlePhases { .. }
                         | SessionEvent::SourceSyncStatus { .. }
                         | SessionEvent::HealthStatus { .. }
+                        | SessionEvent::ProjectRecoveryStatus { .. }
                         | SessionEvent::DisplayInventory { .. }
                         | SessionEvent::CaptureDevices { .. }
                         | SessionEvent::SystemAudioDevices { .. }
@@ -3149,6 +3151,7 @@ fn receive_command_event(
                 | SessionEvent::TitlePhases { .. }
                 | SessionEvent::SourceSyncStatus { .. }
                 | SessionEvent::HealthStatus { .. }
+                | SessionEvent::ProjectRecoveryStatus { .. }
                 | SessionEvent::DisplayInventory { .. }
                 | SessionEvent::CaptureDevices { .. }
                 | SessionEvent::SystemAudioDevices { .. }
@@ -4209,6 +4212,24 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
         .with_audio_permission(can_control_audio)
         .with_edit_project_permission(can_edit_project);
     state.reconnect = reconnect;
+    if let Some(status) = runtime.session().latest_project_recovery()
+        && let Some(generation) = status.startup_recovered_generation
+    {
+        let revision = status
+            .startup_recovered_revision
+            .map_or_else(String::new, |revision| format!(" at revision {revision}"));
+        let skipped = if status.startup_rejected_generations == 0 {
+            String::new()
+        } else {
+            format!(
+                "; skipped {} unusable newer generation(s)",
+                status.startup_rejected_generations
+            )
+        };
+        state.notice = Some(format!(
+            "Recovered the show from autosave generation {generation}{revision}{skipped}"
+        ));
+    }
     let ready = connection_status == StudioConnectionStatus::Ready;
     state.title_access = TitleAccess::from_permissions(ready, permissions.unwrap_or_default());
     if ready {
@@ -5735,6 +5756,57 @@ mod tests {
             );
         });
         (request_sender, updates, worker)
+    }
+
+    #[test]
+    fn project_recovery_status_sets_studio_recovery_notice() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = HeartbeatPeer::accept(&listener);
+            peer.handshake_request();
+            peer.send(&WireMessage::HandshakeResponse(heartbeat_handshake(
+                HandshakeOutcome::Snapshot {
+                    reason: SnapshotReason::NoCursor,
+                },
+            )));
+            peer.send(&WireMessage::Snapshot(heartbeat_snapshot()));
+            peer.send(&WireMessage::ProjectRecoveryStatus(
+                fm_protocol::ProjectRecoveryStatusMessage {
+                    server: ServerIdentity {
+                        engine_id: "e".into(),
+                        project_id: "1".into(),
+                        state_epoch: 1,
+                        log_id: "l".into(),
+                    },
+                    autosave_interval_seconds: 300,
+                    autosave_generations: 2,
+                    latest_autosave_generation: Some(2),
+                    startup_recovered_generation: Some(1),
+                    startup_recovered_revision: Some(4),
+                    startup_rejected_generations: 1,
+                },
+            ));
+            peer.acknowledge_heartbeats_until_eof();
+        });
+        let (request_sender, updates, worker) =
+            spawn_existing_worker(address, "project-recovery-idle-test");
+        let state = receive_state_where(&updates, |state| {
+            state.notice.as_deref().is_some_and(|notice| {
+                notice.contains("autosave generation 1") && notice.contains("revision 4")
+            })
+        });
+        assert_eq!(
+            state.notice.as_deref(),
+            Some(
+                "Recovered the show from autosave generation 1 at revision 4; skipped 1 unusable newer generation(s)"
+            )
+        );
+        assert_eq!(state.connection_status, StudioConnectionStatus::Ready);
+
+        request_sender.send(WorkerRequest::Shutdown).unwrap();
+        worker.join().unwrap();
+        server.join().unwrap();
     }
 
     #[test]

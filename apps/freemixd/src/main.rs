@@ -142,6 +142,10 @@ mod native_audio_meters;
 #[allow(unused_imports, clippy::wildcard_imports)]
 // the test module names these through its parent glob
 use native_audio_meters::*;
+mod autosave;
+#[allow(unused_imports, clippy::wildcard_imports)]
+// the test module names these through its parent glob
+use autosave::*;
 mod recovery;
 #[allow(unused_imports, clippy::wildcard_imports)]
 // the test module names these through its parent glob

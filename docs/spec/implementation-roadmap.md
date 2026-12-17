@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.187 / schema 115 (2026-12-17).
+(2026-10-19); items refreshed through protocol 2.188 / schema 115 (2026-12-17).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4620,8 +4620,23 @@ every operation as a local command (`project-export-bundle`,
 `project-from-template`, `project-append`, `project-import-media`,
 `project-relink` with preview by default, `project-autosave`,
 `project-recover` with journal-checkpoint guards, and `recent-projects*` on an
-explicit file), but nothing autosaves on a timer and the daemon, Studio, and
-protocol do not call these operations. `RC-012` remains planned.
+explicit file). Both daemons now autosave on a timer: every
+`FREEMIXD_AUTOSAVE_SECONDS` seconds (default 300, `0` disables; invalid values
+are reported and ignored), an idle snapshot boundary hands the durable project
+to the persistence worker, which writes one rotating generation (five
+retained) and logs `FREEMIXD_AUTOSAVE`; failures are reported without
+stopping the show. At startup, a bundle whose manifest is unusable and which
+has no journal restores the newest usable same-project autosave generation
+into `project.json` and records how many newer generations were rejected; a
+bundle with a journal refuses that fallback so unapplied history is never
+hidden. Protocol 2.188 appends a `project_recovery_status` record to a non-Web
+connection's initial sync when the bundle has autosave generations or a
+startup recovery, carrying the autosave interval, generation count, newest
+generation, and startup recovery generation/revision/rejected count; Studio
+turns a startup recovery into a visible notice. The CLI,
+protocol, and Studio still do not expose remote save/open/append/export/
+relink/recent/template operations or on-demand autosave/recovery controls, so
+`RC-012` remains planned.
 
 Current implementation boundary for item 1: `fm-titles` provides dependent,
 bounded title scenes and a deterministic CPU renderer. Templates carry typed

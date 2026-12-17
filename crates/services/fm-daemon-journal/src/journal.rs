@@ -83,6 +83,16 @@ const POSITION_BYTES: usize = 6 * 8;
 /// Bytes of record header that precede the encoded command in a payload.
 const HEADER_BYTES: usize = PROTOCOL_BYTES + SUBMITTED_AT_BYTES + BEGAN_BYTES + POSITION_BYTES;
 
+/// The served bundle's current autosave generations.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AutosaveStoreStatus {
+    /// Well-named generation files currently present, retained plus any
+    /// stale ones written before this run.
+    pub generations: u32,
+    /// The highest generation file present, if any.
+    pub latest_generation: Option<u64>,
+}
+
 /// Makes an accepted command durable.
 pub trait DurableStore {
     /// Records the mutation from `previous` to `updated`, committed with
@@ -130,6 +140,20 @@ pub trait DurableStore {
     /// journal. `project` must hold the revision of the newest recorded
     /// mutation, which is what the journal checkpoint is validated against.
     fn checkpoint(&self, project: &StoredProject) -> AppResult<()>;
+
+    /// Writes one rotating autosave generation of `project` in the background,
+    /// retaining at most `retain` generations ([`fm_persistence::ProjectStore::write_autosave`]).
+    /// Stores without a bundle write nothing; failures are reported by the
+    /// store itself and do not fail the show.
+    fn write_autosave(&self, _project: &StoredProject, _retain: usize) -> AppResult<()> {
+        Ok(())
+    }
+
+    /// The served bundle's autosave generation count and newest generation,
+    /// or `None` when the store has no bundle.
+    fn autosave_status(&self) -> AppResult<Option<AutosaveStoreStatus>> {
+        Ok(None)
+    }
 
     /// Folds the recorded mutations into the manifest ahead of the
     /// [`MAX_MUTATIONS_PER_CHECKPOINT`] bound once enough of them are pending.
@@ -308,6 +332,8 @@ pub struct DurableJournal {
     jobs: Option<mpsc::Sender<Job>>,
     worker: Option<thread::JoinHandle<()>>,
     finished: mpsc::Receiver<Finished>,
+    /// The served bundle, for read-only autosave generation status.
+    store: ProjectStore,
     /// Background jobs handed over whose [`Finished`] was not drained yet.
     in_flight: Cell<usize>,
     /// Mutations (and refusal receipts) since the newest checkpoint asked
@@ -375,6 +401,11 @@ enum Job {
     Progress {
         position: ProjectPosition,
     },
+    /// Writes one rotating autosave generation on the persistence worker.
+    Autosave {
+        project: Box<StoredProject>,
+        retain: usize,
+    },
     Stage {
         revision: u64,
         animations: Vec<(String, StagedTemplate)>,
@@ -426,6 +457,8 @@ enum Background {
     Fold { frame: u64 },
     /// A progress marker at `frame`.
     Marker { frame: u64 },
+    /// A rotating autosave generation write.
+    Autosave,
 }
 
 /// A background job's outcome.
@@ -441,6 +474,7 @@ impl DurableJournal {
         let documents = Arc::new(crate::documents::DocumentPages::with_host_converter(
             store.assets_root(),
         ));
+        let bundle_store = store.clone();
         let store = store.clone();
         let (jobs, queue) = mpsc::channel();
         let (finished_sender, finished) = mpsc::channel();
@@ -478,6 +512,7 @@ impl DurableJournal {
             jobs: Some(jobs),
             worker: Some(worker),
             finished,
+            store: bundle_store,
             in_flight: Cell::new(0),
             pending: Cell::new(0),
             checkpoints_requested: Cell::new(0),
@@ -538,7 +573,7 @@ impl DurableJournal {
         while let Ok(Finished { background, result }) = self.finished.try_recv() {
             self.in_flight.set(self.in_flight.get().saturating_sub(1));
             match background {
-                Background::None => {}
+                Background::None | Background::Autosave => {}
                 Background::Checkpoint { mutations, request } => {
                     if let Err(error) = result {
                         // Its mutations are still only in the journal: they
@@ -740,6 +775,23 @@ impl DurableStore for DurableJournal {
         self.append(appends, count)
     }
 
+    fn write_autosave(&self, project: &StoredProject, retain: usize) -> AppResult<()> {
+        self.queue(Job::Autosave {
+            project: Box::new(project.clone()),
+            retain,
+        })
+    }
+
+    fn autosave_status(&self) -> AppResult<Option<AutosaveStoreStatus>> {
+        let generations = self.store.list_autosaves().map_err(|error| {
+            AppFailure(format!("autosave generations cannot be listed: {error}"))
+        })?;
+        Ok(Some(AutosaveStoreStatus {
+            generations: u32::try_from(generations.len()).unwrap_or(u32::MAX),
+            latest_generation: generations.last().map(|generation| generation.generation),
+        }))
+    }
+
     fn recent_append_peak(&self) -> Option<Duration> {
         self.appends.borrow().iter().copied().max()
     }
@@ -814,6 +866,7 @@ struct Worker<'store> {
 }
 
 impl Worker<'_> {
+    #[allow(clippy::too_many_lines)] // one arm per persistence worker job
     fn run(mut self, queue: &mpsc::Receiver<Job>, finished: &mpsc::Sender<Finished>) {
         while let Ok(job) = queue.recv() {
             match job {
@@ -866,6 +919,24 @@ impl Worker<'_> {
                             frame: position.frames_rendered,
                         },
                         result,
+                    });
+                }
+                Job::Autosave { project, retain } => {
+                    match self.writer.project_store().write_autosave(&project, retain) {
+                        Ok(written) => eprintln!(
+                            "FREEMIXD_AUTOSAVE\tv=1\tautosave=written\tgeneration={}\trevision={}\tpruned={}",
+                            written.generation,
+                            project.position().revision,
+                            written.pruned.len()
+                        ),
+                        Err(error) => eprintln!(
+                            "FREEMIXD_AUTOSAVE\tv=1\tautosave=failed\trevision={}\terror={error}",
+                            project.position().revision
+                        ),
+                    }
+                    let _ = finished.send(Finished {
+                        background: Background::Autosave,
+                        result: Ok(()),
                     });
                 }
                 Job::Stage {

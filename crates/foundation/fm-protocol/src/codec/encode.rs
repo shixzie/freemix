@@ -525,6 +525,31 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
         WireMessage::DiagnosticsResponse(message) => {
             encode_diagnostics_response(&mut record, message)?;
         }
+        WireMessage::ProjectRecoveryStatus(message) => {
+            record.kind("project_recovery_status");
+            encode_server_identity(&mut record, &message.server)?;
+            record.field(
+                "autosave_interval_seconds",
+                message.autosave_interval_seconds,
+            )?;
+            record.field("autosave_generations", message.autosave_generations)?;
+            record.optional(
+                "latest_autosave_generation",
+                message.latest_autosave_generation,
+            )?;
+            record.optional(
+                "startup_recovered_generation",
+                message.startup_recovered_generation,
+            )?;
+            record.optional(
+                "startup_recovered_revision",
+                message.startup_recovered_revision,
+            )?;
+            record.field(
+                "startup_rejected_generations",
+                message.startup_rejected_generations,
+            )?;
+        }
         WireMessage::ClockControlRequest(message) => {
             encode_clock_control_request(&mut record, message)?;
         }
