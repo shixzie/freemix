@@ -436,6 +436,49 @@ fn simulated_daemon_meters_its_persisted_simulated_tone() {
 }
 
 #[test]
+fn simulated_daemon_meters_follow_fade_to_black() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("sim-fade-to-black.freemix");
+    save_project(&path);
+    let daemon = Daemon::start(&path);
+    let (mut client, _, _) = Client::connect(&daemon, ClientType::Studio, Role::Admin);
+    client.settled("the live simulated tone", 3, |meters| {
+        master_peak(meters) >= TONE_PEAK
+            && master_momentary(meters).is_some_and(|value| (-40_000..=-5_000).contains(&value))
+    });
+
+    // Fade to Black silences Master audio as well as picture; the lossy
+    // meters follow it through the signed loudness window.
+    let result = client.submit(CommandPayload::FadeToBlack {
+        active: true,
+        duration_frames: 1,
+    });
+    assert!(
+        matches!(&result, CommandResult::Accepted { .. }),
+        "{result:?}"
+    );
+    client.wait_for("silent Master loudness after fade to black", |message| {
+        let WireMessage::AudioMeters(meters) = message else {
+            return None;
+        };
+        (master_peak(&meters) >= TONE_PEAK && master_momentary(&meters).is_none()).then_some(())
+    });
+
+    let result = client.submit(CommandPayload::FadeToBlack {
+        active: false,
+        duration_frames: 1,
+    });
+    assert!(
+        matches!(&result, CommandResult::Accepted { .. }),
+        "{result:?}"
+    );
+    client.settled("the restored simulated tone", 3, |meters| {
+        master_peak(meters) >= TONE_PEAK
+            && master_momentary(meters).is_some_and(|value| (-40_000..=-5_000).contains(&value))
+    });
+}
+
+#[test]
 fn simulated_daemon_applies_a_strip_eq_and_reports_it_in_audio_meters() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("sim-strip-dsp.freemix");

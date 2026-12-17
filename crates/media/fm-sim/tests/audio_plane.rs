@@ -440,6 +440,7 @@ fn output_audio_renders_mix_crossfades_master_and_silence() {
 /// bus graph: root buses carry Program, sends sum upstream buses, and an
 /// unknown bus gets silence.
 #[test]
+#[allow(clippy::too_many_lines)] // the bus graph and capture fallback in one scenario
 fn output_audio_resolves_the_legacy_project_bus_graph() {
     use fm_sim::{SimulatedOutputAudioPlan, SimulatedProjectBus, SimulatedProjectOutput};
     use fm_switcher::{AudioSource, MixBankFrame};
@@ -535,6 +536,23 @@ fn output_audio_resolves_the_legacy_project_bus_graph() {
             );
         }
     }
+    // A capture follows the logical route first, then the project output's
+    // legacy route, and the first realized project output when unselected.
+    assert_eq!(
+        plane.capture_planes(Some(output(8)), &[]),
+        plane.output_planes(output(8)).unwrap()
+    );
+    for project_output in [output(30), output(31)] {
+        assert_eq!(
+            plane.capture_planes(Some(project_output), &[project_output]),
+            plane.project_output_planes(project_output).unwrap()
+        );
+    }
+    assert_eq!(
+        plane.capture_planes(None, &[output(31), output(32)]),
+        plane.project_output_planes(output(31)).unwrap()
+    );
+    assert_eq!(plane.capture_planes(None, &[]), plane.program_planes());
 }
 /// SW-012: Program/Main audio gains come from `MixBank`'s Main frame when
 /// present, not the separately supplied `ProgramFrame`.
@@ -595,5 +613,182 @@ fn main_program_audio_follows_the_mix_bank_main_frame() {
     assert_eq!(
         &from_bank.program_planes()[0][..samples],
         &expected.program_planes()[0][..samples]
+    );
+}
+
+/// SW-004/SW-012/IN-023: the simulated plane fades Master and every output
+/// route over its own trajectory, keeps excluded outputs live, and resolves
+/// capture audio with the native fallback precedence.
+#[test]
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)] // fade, exclusion, settle, and capture in one scenario
+fn fade_to_black_fades_output_audio_and_keeps_excluded_capture_live() {
+    use fm_sim::{SimulatedFadeToBlack, SimulatedOutputAudioPlan};
+    use fm_switcher::{AudioSource, MixBankFrame, SwitcherCommand, SwitcherState};
+    use fm_types::OutputId;
+
+    let source = input(1);
+    let preview = input(2);
+    let output = |value: u128| OutputId::new(NonZeroU128::new(value).unwrap());
+    let routed = output(7);
+    let excluded = output(8);
+    let silent = output(9);
+    let mut config = SimulatedAudioConfig::new(format(), frame_rate());
+    config.strips.push(SimulatedAudioStrip::new(
+        source,
+        SimulatedStripState::default(),
+        StripDsp::DEFAULT,
+        Some(SimulatedTone::new(440.0)),
+    ));
+    config.strips.push(SimulatedAudioStrip::new(
+        preview,
+        SimulatedStripState::default(),
+        StripDsp::DEFAULT,
+        None,
+    ));
+    let plans = [
+        SimulatedOutputAudioPlan {
+            output: routed,
+            audio: AudioSource::Input(source),
+        },
+        SimulatedOutputAudioPlan {
+            output: excluded,
+            audio: AudioSource::Master,
+        },
+        SimulatedOutputAudioPlan {
+            output: silent,
+            audio: AudioSource::Silent,
+        },
+    ];
+
+    let mut switcher = SwitcherState::new(vec![source, preview], source, preview).unwrap();
+    switcher
+        .apply(SwitcherCommand::SetFadeToBlackOutput {
+            output: excluded,
+            affected: false,
+        })
+        .unwrap();
+    switcher.request_fade_to_black(true, 1).unwrap();
+    let fade = SimulatedFadeToBlack::from_switcher(&switcher);
+    assert!(!fade.excludes(routed));
+    assert!(fade.excludes(excluded));
+
+    // The reference stays live; the faded frame shares its generator phase
+    // because both planes are built from the same configuration.
+    let mut reference = plane(config.clone());
+    reference
+        .render_with_outputs(program(source), 0, &[], &plans, &MixBankFrame::empty())
+        .unwrap();
+    let mut faded = plane(config);
+    faded
+        .render_with_fade(
+            program(source),
+            0,
+            &[],
+            &plans,
+            &MixBankFrame::empty(),
+            &fade,
+        )
+        .unwrap();
+    let samples = faded.program_samples();
+
+    // Shared fade ramps live-to-black across the frame; Master and the routed
+    // output both hear it, ending in silence.
+    let live_master = &reference.program_planes()[0][..samples];
+    let master = &faded.program_planes()[0][..samples];
+    let live_route = &reference.output_planes(routed).unwrap()[0][..samples];
+    let route = &faded.output_planes(routed).unwrap()[0][..samples];
+    assert!(live_route.iter().any(|sample| sample.abs() > 1.0e-4));
+    let first_audible = live_master
+        .iter()
+        .position(|sample| sample.abs() > 1.0e-4)
+        .unwrap();
+    assert!(master[first_audible].abs() < live_master[first_audible].abs());
+    assert_eq!(master[samples - 1], 0.0);
+    assert_eq!(route[samples - 1], 0.0);
+    // Both share the same linear live-to-black gain across the frame.
+    for (index, ((faded, live), (routed_sample, routed_live))) in master
+        .iter()
+        .zip(live_master)
+        .zip(route.iter().zip(live_route))
+        .enumerate()
+    {
+        let step = f64::from(u32::try_from(index + 1).unwrap());
+        let total = f64::from(u32::try_from(samples).unwrap());
+        let gain = 1.0 - step / total;
+        let expected = (f64::from(*live) * gain) as f32;
+        assert!(
+            (*faded - expected).abs() < 1.0e-5,
+            "Master sample {index}: {faded} vs {expected}"
+        );
+        let expected_routed = (f64::from(*routed_live) * gain) as f32;
+        assert!(
+            (*routed_sample - expected_routed).abs() < 1.0e-5,
+            "routed sample {index}: {routed_sample} vs {expected_routed}"
+        );
+    }
+
+    // The excluded output's Master map and a capture of it stay unfaded.
+    let reference_excluded = reference.output_planes(excluded).unwrap();
+    let excluded_planes = faded.output_planes(excluded).unwrap();
+    assert_eq!(
+        &excluded_planes[0][..samples],
+        &reference_excluded[0][..samples]
+    );
+    assert_eq!(
+        &faded.capture_planes(Some(excluded), &[])[0][..samples],
+        &reference.program_planes()[0][..samples]
+    );
+    assert_eq!(
+        faded.capture_planes(Some(routed), &[]),
+        faded.output_planes(routed).unwrap()
+    );
+    assert_eq!(
+        &faded.capture_planes(Some(output(99)), &[])[0][..samples],
+        master
+    );
+    // An unselected capture follows the first realized project output.
+    assert_eq!(
+        &faded.capture_planes(None, &[excluded])[0][..samples],
+        &reference.program_planes()[0][..samples]
+    );
+
+    // Once the controller settles black, only the excluded output stays
+    // audible; a silent map remains silence.
+    let _ = switcher.advance_frame_events();
+    let settled = SimulatedFadeToBlack::from_switcher(&switcher);
+    assert_eq!(
+        settled.shared().target(),
+        fm_switcher::FadeToBlackTarget::Black
+    );
+    faded
+        .render_with_fade(
+            program(source),
+            1,
+            &[],
+            &plans,
+            &MixBankFrame::empty(),
+            &settled,
+        )
+        .unwrap();
+    let samples = faded.program_samples();
+    assert!(
+        faded.program_planes()[0][..samples]
+            .iter()
+            .all(|sample| *sample == 0.0)
+    );
+    assert!(
+        faded.output_planes(routed).unwrap()[0][..samples]
+            .iter()
+            .all(|sample| *sample == 0.0)
+    );
+    assert!(
+        faded.output_planes(excluded).unwrap()[0][..samples]
+            .iter()
+            .any(|sample| sample.abs() > 1.0e-4)
+    );
+    assert!(
+        faded.output_planes(silent).unwrap()[0][..samples]
+            .iter()
+            .all(|sample| *sample == 0.0)
     );
 }

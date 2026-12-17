@@ -21,8 +21,9 @@ use fm_frame::ClockDomainId;
 use fm_model::{AudioGroupNumber, InputKind, Project, SimulatedAudio};
 use fm_sim::{
     SimulatedAudioConfig, SimulatedAudioError, SimulatedAudioMeters, SimulatedAudioPlane,
-    SimulatedAudioStrip, SimulatedAuxBus, SimulatedGroupState, SimulatedOutputAudioPlan,
-    SimulatedProjectBus, SimulatedProjectOutput, SimulatedStripState, SimulatedTone,
+    SimulatedAudioStrip, SimulatedAuxBus, SimulatedFadeToBlack, SimulatedGroupState,
+    SimulatedOutputAudioPlan, SimulatedProjectBus, SimulatedProjectOutput, SimulatedStripState,
+    SimulatedTone,
 };
 use fm_switcher::ProgramFrame;
 use fm_types::strip_dsp::StripDspTarget;
@@ -93,7 +94,8 @@ impl SimulatedAudioRuntime {
     /// it reached, so a long backlog is worked off at the show's pace rather
     /// than rendered in one burst. `resets` restarts the integrated loudness
     /// of the named buses before the next rendered frame; they are held
-    /// until a frame actually renders.
+    /// until a frame actually renders. `fade` applies the frame's
+    /// Fade-to-Black trajectories to Master and every output route (SW-004).
     ///
     /// A poll without demand renders nothing and returns `None`; it never
     /// advances the engine.
@@ -105,6 +107,7 @@ impl SimulatedAudioRuntime {
         program_frame: ProgramFrame,
         outputs: &[SimulatedOutputAudioPlan],
         mixes: &fm_switcher::MixBankFrame,
+        fade: &SimulatedFadeToBlack,
         resets: Vec<StripDspTarget>,
         demand: bool,
         now: Instant,
@@ -139,7 +142,7 @@ impl SimulatedAudioRuntime {
             };
             if self
                 .plane
-                .render_with_outputs(program_frame, frame, &resets, outputs, mixes)
+                .render_with_fade(program_frame, frame, &resets, outputs, mixes, fade)
                 .is_ok()
             {
                 rendered_any = true;

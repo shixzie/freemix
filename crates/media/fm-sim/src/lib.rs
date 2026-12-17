@@ -9,9 +9,9 @@ mod source;
 
 pub use audio_plane::{
     SIMULATED_TONE_LEVEL_DBFS, SimulatedAudioConfig, SimulatedAudioError, SimulatedAudioMeters,
-    SimulatedAudioPlane, SimulatedAudioStrip, SimulatedAuxBus, SimulatedGroupState,
-    SimulatedOutputAudioPlan, SimulatedProjectBus, SimulatedProjectOutput, SimulatedStripState,
-    SimulatedTone,
+    SimulatedAudioPlane, SimulatedAudioStrip, SimulatedAuxBus, SimulatedFadeToBlack,
+    SimulatedGroupState, SimulatedOutputAudioPlan, SimulatedProjectBus, SimulatedProjectOutput,
+    SimulatedStripState, SimulatedTone,
 };
 pub use error::{MediaSourceError, PipelineConfigError, RegistryError, RenderError, VideoError};
 pub use fm_video::{ImageFrame, Rgba8};

@@ -1638,6 +1638,7 @@ pub(super) fn run(
             let resets = control.take_loudness_resets();
             let routing = control.realized_logical_outputs();
             let mix_frame = control.realized_mix_frame().clone();
+            let fade = fm_sim::SimulatedFadeToBlack::from_switcher(control.realized_switcher());
             let output_plans = routing
                 .outputs
                 .iter()
@@ -1656,6 +1657,7 @@ pub(super) fn run(
                 program,
                 &output_plans,
                 &mix_frame,
+                &fade,
                 resets,
                 true,
                 Instant::now(),

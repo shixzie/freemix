@@ -468,6 +468,101 @@ pub struct SimulatedOutputAudioPlan {
     pub audio: fm_switcher::AudioSource,
 }
 
+/// One frame's Fade-to-Black trajectories (SW-004), as consumers hear them.
+///
+/// Mirrors [`fm_switcher::SwitcherState`]: the shared interval, the outputs
+/// excluded from it (which stay live), and any output whose own duration
+/// gives it a different interval.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimulatedFadeToBlack {
+    shared: fm_switcher::FadeToBlackFrame,
+    excluded: BTreeSet<OutputId>,
+    overrides: Vec<(OutputId, fm_switcher::FadeToBlackFrame)>,
+}
+
+impl Default for SimulatedFadeToBlack {
+    fn default() -> Self {
+        Self::live()
+    }
+}
+
+impl SimulatedFadeToBlack {
+    /// No Fade to Black: every output is live.
+    #[must_use]
+    pub fn live() -> Self {
+        Self {
+            shared: fm_switcher::FadeToBlackFrame::LIVE,
+            excluded: BTreeSet::new(),
+            overrides: Vec::new(),
+        }
+    }
+
+    /// Builds the frame's trajectories from `switcher`.
+    #[must_use]
+    pub fn from_switcher(switcher: &fm_switcher::SwitcherState) -> Self {
+        Self {
+            shared: switcher.fade_to_black_frame(),
+            excluded: switcher
+                .fade_to_black_excluded_outputs()
+                .iter()
+                .copied()
+                .collect(),
+            overrides: switcher.fade_to_black_override_frames(),
+        }
+    }
+
+    /// The shared Fade-to-Black interval every affected output without its
+    /// own duration follows.
+    #[must_use]
+    pub const fn shared(&self) -> fm_switcher::FadeToBlackFrame {
+        self.shared
+    }
+
+    /// Whether `output` is excluded from Fade to Black (it stays live).
+    #[must_use]
+    pub fn excludes(&self, output: OutputId) -> bool {
+        self.excluded.contains(&output)
+    }
+
+    /// This frame's trajectory as `output` hears it: live when excluded, its
+    /// own interval when overridden, otherwise the shared one.
+    #[must_use]
+    pub fn for_output(&self, output: OutputId) -> fm_switcher::FadeToBlackFrame {
+        if self.excluded.contains(&output) {
+            fm_switcher::FadeToBlackFrame::LIVE
+        } else {
+            self.overrides
+                .iter()
+                .find(|(candidate, _)| *candidate == output)
+                .map_or(self.shared, |(_, frame)| *frame)
+        }
+    }
+}
+
+/// Applies one Fade-to-Black interval linearly across `samples`, exactly as
+/// the native capture path does.
+#[allow(clippy::cast_possible_truncation)]
+fn apply_fade_to_black_audio(
+    planes: &mut [Vec<f32>],
+    samples: usize,
+    frame: fm_switcher::FadeToBlackFrame,
+) {
+    let denominator = f64::from(frame.interval_start().denominator());
+    let start =
+        f64::from(frame.interval_start().denominator() - frame.interval_start().numerator())
+            / denominator;
+    let end = f64::from(frame.interval_end().denominator() - frame.interval_end().numerator())
+        / f64::from(frame.interval_end().denominator());
+    let steps = f64::from(u32::try_from(samples).unwrap_or(u32::MAX));
+    for plane in planes {
+        for (sample, value) in plane[..samples].iter_mut().enumerate() {
+            let step = f64::from(u32::try_from(sample + 1).unwrap_or(u32::MAX));
+            let gain = start + (end - start) * (step / steps);
+            *value *= gain as f32;
+        }
+    }
+}
+
 /// How many bank frames of secondary-mix audio routes the plane retains for
 /// nested mix reads.
 const MAX_MIX_AUDIO_HISTORY: usize = 16;
@@ -504,9 +599,18 @@ pub struct SimulatedAudioPlane {
     /// Each logical output's rendered audio map for the last frame
     /// (SW-012/IN-023).
     output_planes: BTreeMap<OutputId, Vec<Vec<f32>>>,
+    /// Logical outputs whose last rendered map is a route other than
+    /// Master; only those stand in for the Master fallback of a capture.
+    routed_outputs: BTreeSet<OutputId>,
     /// Each project output's rendered legacy `audio_source` route for the
     /// last frame (AU-002).
     project_output_planes: BTreeMap<OutputId, Vec<Vec<f32>>>,
+    /// Master PCM before Fade to Black, kept while the shared fade is moving
+    /// and some output is excluded, so an excluded output's capture hears it
+    /// live (SW-004).
+    live_planes: Option<Vec<Vec<f32>>>,
+    /// The Fade-to-Black trajectories the last frame rendered with.
+    fade: SimulatedFadeToBlack,
     /// The last bank frames' mix audio routes, for nested mix reads.
     mix_audio_history: VecDeque<(u64, BTreeMap<MixId, MixAudio>)>,
     frame: u64,
@@ -576,7 +680,10 @@ impl SimulatedAudioPlane {
             frozen_inputs: BTreeSet::new(),
             project_bus_gains,
             output_planes: BTreeMap::new(),
+            routed_outputs: BTreeSet::new(),
             project_output_planes: BTreeMap::new(),
+            live_planes: None,
+            fade: SimulatedFadeToBlack::live(),
             mix_audio_history: VecDeque::new(),
             frame: 0,
             start_sample: 0,
@@ -598,8 +705,9 @@ impl SimulatedAudioPlane {
         self.frozen_inputs.extend(inputs);
     }
 
-    /// The rendered Program PCM of the last frame; the first
-    /// [`Self::program_samples`] samples of each plane are valid.
+    /// The rendered Master PCM of the last frame, after the shared
+    /// Fade-to-Black trajectory; the first [`Self::program_samples`] samples
+    /// of each plane are valid.
     #[must_use]
     pub fn program_planes(&self) -> &[Vec<f32>] {
         &self.program
@@ -632,8 +740,8 @@ impl SimulatedAudioPlane {
         self.frame
     }
 
-    /// `output`'s rendered audio map for the last frame, or `None` when its
-    /// map was Master or Bus and the plane keeps only the Program block.
+    /// `output`'s rendered audio map for the last frame, after that output's
+    /// Fade-to-Black trajectory (SW-004/SW-012/IN-023).
     #[must_use]
     pub fn output_planes(&self, output: OutputId) -> Option<&[Vec<f32>]> {
         self.output_planes.get(&output).map(Vec::as_slice)
@@ -646,7 +754,7 @@ impl SimulatedAudioPlane {
     }
 
     /// `output`'s rendered project-output legacy `audio_source` route for the
-    /// last frame.
+    /// last frame, after that output's Fade-to-Black trajectory.
     #[must_use]
     pub fn project_output_planes(&self, output: OutputId) -> Option<&[Vec<f32>]> {
         self.project_output_planes.get(&output).map(Vec::as_slice)
@@ -656,6 +764,40 @@ impl SimulatedAudioPlane {
     #[must_use]
     pub const fn rendered_project_outputs(&self) -> &BTreeMap<OutputId, Vec<Vec<f32>>> {
         &self.project_output_planes
+    }
+
+    /// The audio a recorder or stream capturing a project output hears,
+    /// mirroring the native capture path (SW-004/SW-012/IN-023).
+    ///
+    /// The captured output is `selected`, or the first realized project
+    /// output when `selected` is `None`. A logical output route other than
+    /// Master stands in first, then the project output's legacy route, and an
+    /// output excluded from Fade to Black falls back to the unfaded Master;
+    /// every other capture hears the faded Master. The first
+    /// [`Self::program_samples`] samples of each plane are valid.
+    #[must_use]
+    pub fn capture_planes(
+        &self,
+        selected: Option<OutputId>,
+        project_outputs: &[OutputId],
+    ) -> &[Vec<f32>] {
+        let output = selected.or_else(|| project_outputs.first().copied());
+        if let Some(output) = output {
+            if self.routed_outputs.contains(&output)
+                && let Some(planes) = self.output_planes.get(&output)
+            {
+                return planes;
+            }
+            if let Some(planes) = self.project_output_planes.get(&output) {
+                return planes;
+            }
+            if self.fade.excludes(output)
+                && let Some(live) = self.live_planes.as_ref()
+            {
+                return live;
+            }
+        }
+        &self.program
     }
 
     /// The last frame's absolute sample span `(start, end)`.
@@ -722,6 +864,11 @@ impl SimulatedAudioPlane {
         self.dynamics.clear();
         self.loudness.clear();
         self.project_bus_gains = project_bus_gains;
+        self.output_planes.clear();
+        self.routed_outputs.clear();
+        self.project_output_planes.clear();
+        self.live_planes = None;
+        self.fade = SimulatedFadeToBlack::live();
         self.config = config;
         Ok(())
     }
@@ -748,13 +895,11 @@ impl SimulatedAudioPlane {
     }
 
     /// Renders one video frame's Program interval and every logical output's
-    /// audio map (SW-012/IN-023).
+    /// audio map (SW-012/IN-023), with no Fade to Black.
     ///
-    /// `outputs` names the maps to render; Master and Bus maps keep the
-    /// Program block/aux path outside this plane, so they are not stored.
-    /// `mixes` supplies the frame's secondary-mix audio routes, and the plane
-    /// retains the last sixteen bank frames so a nested mix read resolves the
-    /// frame it names.
+    /// `outputs` names the maps to render; `mixes` supplies the frame's
+    /// secondary-mix audio routes, and the plane retains the last sixteen
+    /// bank frames so a nested mix read resolves the frame it names.
     ///
     /// # Errors
     ///
@@ -766,6 +911,38 @@ impl SimulatedAudioPlane {
         resets: &[StripDspTarget],
         outputs: &[SimulatedOutputAudioPlan],
         mixes: &MixBankFrame,
+    ) -> Result<(), SimulatedAudioError> {
+        self.render_with_fade(
+            program,
+            frame,
+            resets,
+            outputs,
+            mixes,
+            &SimulatedFadeToBlack::live(),
+        )
+    }
+
+    /// Renders one video frame's Program interval and every logical output's
+    /// audio map under the frame's Fade-to-Black trajectories (SW-004).
+    ///
+    /// Master fades over the shared interval. Each logical output route and
+    /// each project output's legacy route fades over its own trajectory
+    /// (`fade.for_output`), while outputs excluded from Fade to Black hear
+    /// the unfaded mix. `capture_planes` resolves the audio a recorder or
+    /// stream of a selected project output hears.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same typed error as [`Self::render`].
+    #[allow(clippy::too_many_lines)] // one frame's complete simulated audio render
+    pub fn render_with_fade(
+        &mut self,
+        program: ProgramFrame,
+        frame: u64,
+        resets: &[StripDspTarget],
+        outputs: &[SimulatedOutputAudioPlan],
+        mixes: &MixBankFrame,
+        fade: &SimulatedFadeToBlack,
     ) -> Result<(), SimulatedAudioError> {
         let program = mixes.main_program_frame().unwrap_or(program);
         let (start_sample, end_sample) =
@@ -853,8 +1030,18 @@ impl SimulatedAudioPlane {
                 mix_minus: None,
             }),
         )?;
+        self.render_output_audio(outputs, mixes, samples, fade);
+        self.live_planes = (fade.shared() != fm_switcher::FadeToBlackFrame::LIVE
+            && !fade.excluded.is_empty())
+        .then(|| {
+            self.program
+                .iter()
+                .map(|plane| plane[..samples].to_vec())
+                .collect()
+        });
+        apply_fade_to_black_audio(&mut self.program, samples, fade.shared());
+        self.fade = fade.clone();
         self.master_loudness.process_planes(&self.program, samples);
-        self.render_output_audio(outputs, mixes, samples);
         self.frame = frame;
         self.start_sample = start_sample;
         self.end_sample = end_sample;
@@ -902,14 +1089,19 @@ impl SimulatedAudioPlane {
         gains
     }
 
-    /// Renders each logical output's audio map into [`Self::output_planes`].
+    /// Renders each logical output's audio map into [`Self::output_planes`]
+    /// and each project output's legacy route into
+    /// [`Self::project_output_planes`], applying every output's Fade-to-Black
+    /// trajectory.
     fn render_output_audio(
         &mut self,
         outputs: &[SimulatedOutputAudioPlan],
         mixes: &MixBankFrame,
         samples: usize,
+        fade: &SimulatedFadeToBlack,
     ) {
         self.output_planes.clear();
+        self.routed_outputs.clear();
         self.project_output_planes.clear();
         self.mix_audio_history.push_back((
             mixes.frame,
@@ -945,6 +1137,10 @@ impl SimulatedAudioPlane {
                     self.mix_audio_planes(&mut planes, audio, 1.0, samples, 0);
                 }
             }
+            if !matches!(plan.audio, fm_switcher::AudioSource::Master) {
+                self.routed_outputs.insert(plan.output);
+            }
+            apply_fade_to_black_audio(&mut planes, samples, fade.for_output(plan.output));
             self.output_planes.insert(plan.output, planes);
         }
         let project_outputs = self
@@ -974,6 +1170,7 @@ impl SimulatedAudioPlane {
                 #[allow(clippy::cast_precision_loss)]
                 add_planes(&mut planes, &self.program, samples, gain as f32);
             }
+            apply_fade_to_black_audio(&mut planes, samples, fade.for_output(output));
             self.project_output_planes.insert(output, planes);
         }
     }

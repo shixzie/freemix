@@ -3267,14 +3267,20 @@ same maps from its deterministic tones: `SimulatedAudioPlane::render_with_output
 takes the frame's logical-output plans and secondary-mix routes, renders Master
 as the Program block, Input as that input's tone, Silent as silence, and Mix
 with the same crossfade and nested one-frame delay, and exposes each output's
-planes. A `Bus` map resolves the same legacy project audio bus graph as the
-native renderer: a root bus with no incoming send carries Program at unity
-and each send adds its source bus's signal into the destination. Project
-outputs also resolve their legacy `audio_source` bus through the same graph,
-and the simulated plane exposes each project output's rendered route planes.
-The simulated session passes the realized routing and mix frame from the
-control service on every demanded meter poll. Remaining gaps: the simulated
-daemon publishes only meters and has no recorder or stream consumer for those
+planes. `render_with_fade` applies the frame's Fade-to-Black intervals to
+Master and every output route (an excluded output stays live, and a per-output
+duration applies its own trajectory), while `capture_planes` resolves the
+audio a recorder or stream capturing a selected project output hears: logical
+output route, then project output legacy route, then the unfaded Master for an
+excluded output or the faded Master otherwise. A `Bus` map resolves the same
+legacy project audio bus graph as the native renderer: a root bus with no
+incoming send carries Program at unity and each send adds its source bus's
+signal into the destination. Project outputs also resolve their legacy
+`audio_source` bus through the same graph, and the simulated plane exposes
+each project output's rendered route planes. The simulated session passes the
+realized routing, mix frame, and Fade-to-Black trajectories from the control
+service on every demanded meter poll. Remaining gaps: the simulated daemon
+publishes only meters and opens no recorder or stream transport for those
 output planes. `IN-023` remains planned.
 
 Current implementation boundary for keying (`SW-008`): beyond the existing
