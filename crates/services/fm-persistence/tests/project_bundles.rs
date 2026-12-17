@@ -257,6 +257,7 @@ fn portable_bundle_copies_only_referenced_media_and_reopens_identically() {
 struct RecordedProgress {
     events: Vec<BundleProgress>,
     cancel_after_copy: Option<usize>,
+    cancel_after_relink: Option<usize>,
     cancelled: bool,
 }
 
@@ -269,6 +270,8 @@ impl BundleControl for RecordedProgress {
         self.events.push(progress);
         if self.cancel_after_copy.is_some_and(|done| {
             progress.phase == BundlePhase::Copying && progress.assets_done == done
+        }) || self.cancel_after_relink.is_some_and(|done| {
+            progress.phase == BundlePhase::Relinking && progress.assets_done == done
         }) {
             self.cancelled = true;
         }
@@ -292,6 +295,7 @@ fn portable_bundle_reports_progress_and_cancels_cleanly() {
     let mut control = RecordedProgress {
         events: Vec::new(),
         cancel_after_copy: None,
+        cancel_after_relink: None,
         cancelled: false,
     };
     let export = source
@@ -344,6 +348,7 @@ fn portable_bundle_reports_progress_and_cancels_cleanly() {
     let mut cancel = RecordedProgress {
         events: Vec::new(),
         cancel_after_copy: Some(1),
+        cancel_after_relink: None,
         cancelled: false,
     };
     assert!(matches!(
@@ -3243,6 +3248,185 @@ fn relink_apply_rejects_stale_plans_and_occupied_keys() {
         store.apply_media_relink(&project, &plan),
         Err(BundleError::StalePlan { .. })
     ));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // append and relink progress/cancel in one fixture
+fn append_and_relink_report_progress_and_cancel_cleanly() {
+    let temp = TestDirectory::new("append-relink-progress");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+    let target = stored(empty_project(1, "Target"));
+    target_store.save(&target).unwrap();
+    let source = stored(media_project(
+        2,
+        &[(10, "asset://a.mov"), (11, "asset://b.mov")],
+    ));
+    source_store.save(&source).unwrap();
+    write_asset(&source_store, "a.mov", b"a");
+    write_asset(&source_store, "b.mov", b"b");
+
+    let mut append = RecordedProgress {
+        events: Vec::new(),
+        cancel_after_copy: None,
+        cancel_after_relink: None,
+        cancelled: false,
+    };
+    let (appended, report) = target_store
+        .append_project_controlled(&target, &source_store, &mut append)
+        .unwrap();
+    assert_eq!(report.assets.len(), 2);
+    assert_eq!(
+        append.events,
+        [
+            BundleProgress {
+                phase: BundlePhase::Copying,
+                assets_done: 0,
+                assets_total: 2,
+                bytes_copied: 0,
+            },
+            BundleProgress {
+                phase: BundlePhase::Copying,
+                assets_done: 1,
+                assets_total: 2,
+                bytes_copied: 1,
+            },
+            BundleProgress {
+                phase: BundlePhase::Copying,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 2,
+            },
+            BundleProgress {
+                phase: BundlePhase::Appending,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 2,
+            },
+            BundleProgress {
+                phase: BundlePhase::Complete,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 2,
+            },
+        ]
+    );
+    assert_eq!(appended.project().inputs().len(), 2);
+
+    let cancel_target_store = temp.store("cancel-target.freemix");
+    let cancel_target = stored(empty_project(3, "Cancel target"));
+    cancel_target_store.save(&cancel_target).unwrap();
+    let mut cancel_append = RecordedProgress {
+        events: Vec::new(),
+        cancel_after_copy: Some(1),
+        cancel_after_relink: None,
+        cancelled: false,
+    };
+    assert!(matches!(
+        cancel_target_store.append_project_controlled(
+            &cancel_target,
+            &source_store,
+            &mut cancel_append,
+        ),
+        Err(BundleError::Cancelled)
+    ));
+    assert_eq!(
+        cancel_append
+            .events
+            .iter()
+            .map(|event| (event.phase, event.assets_done))
+            .collect::<Vec<_>>(),
+        [(BundlePhase::Copying, 0), (BundlePhase::Copying, 1),]
+    );
+    assert_eq!(cancel_target_store.load().unwrap(), cancel_target);
+
+    let relink_store = temp.store("relink.freemix");
+    let missing = media_project(4, &[(1, "asset://a.mov"), (2, "asset://b.mov")]);
+    let missing = stored(missing);
+    relink_store.save(&missing).unwrap();
+    let search = temp.path("search");
+    write(&search.join("a.mov"), b"a");
+    write(&search.join("b.mov"), b"b");
+    let search = RelinkSearch::new(vec![search]);
+    let mut plan_progress = RecordedProgress {
+        events: Vec::new(),
+        cancel_after_copy: None,
+        cancel_after_relink: None,
+        cancelled: false,
+    };
+    let plan = relink_store
+        .plan_media_relink_controlled(&missing, &search, &mut plan_progress)
+        .unwrap();
+    assert_eq!(plan.entries.len(), 2);
+    assert_eq!(
+        plan_progress
+            .events
+            .iter()
+            .map(|event| (event.phase, event.assets_done, event.assets_total))
+            .collect::<Vec<_>>(),
+        [
+            (BundlePhase::Scanning, 0, 2),
+            (BundlePhase::Scanning, 1, 2),
+            (BundlePhase::Scanning, 2, 2),
+        ]
+    );
+
+    let mut apply_progress = RecordedProgress {
+        events: Vec::new(),
+        cancel_after_copy: None,
+        cancel_after_relink: None,
+        cancelled: false,
+    };
+    let outcome = relink_store
+        .apply_media_relink_controlled(&missing, &plan, &mut apply_progress)
+        .unwrap();
+    assert_eq!(outcome.relinked.len(), 2);
+    assert_eq!(
+        apply_progress.events,
+        [
+            BundleProgress {
+                phase: BundlePhase::Relinking,
+                assets_done: 1,
+                assets_total: 2,
+                bytes_copied: 1,
+            },
+            BundleProgress {
+                phase: BundlePhase::Relinking,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 2,
+            },
+            BundleProgress {
+                phase: BundlePhase::Complete,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 2,
+            },
+        ]
+    );
+
+    let cancel_relink_store = temp.store("cancel-relink.freemix");
+    cancel_relink_store.save(&missing).unwrap();
+    let mut cancel_relink = RecordedProgress {
+        events: Vec::new(),
+        cancel_after_copy: None,
+        cancel_after_relink: Some(1),
+        cancelled: false,
+    };
+    assert!(matches!(
+        cancel_relink_store.apply_media_relink_controlled(&missing, &plan, &mut cancel_relink),
+        Err(BundleError::Cancelled)
+    ));
+    assert_eq!(
+        cancel_relink
+            .events
+            .iter()
+            .map(|event| (event.phase, event.assets_done))
+            .collect::<Vec<_>>(),
+        [(BundlePhase::Relinking, 1)]
+    );
+    assert!(cancel_relink_store.assets_root().join("a.mov").exists());
+    assert!(!cancel_relink_store.assets_root().join("b.mov").exists());
 }
 
 #[test]

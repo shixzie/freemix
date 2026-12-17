@@ -3586,7 +3586,12 @@ pub fn run(command: Command) -> AppResult<()> {
             destination,
             name,
         } => project_bundle::from_template(&template, &destination, &name)?,
-        Command::ProjectAppend { target, source } => project_bundle::append(&target, &source)?,
+        Command::ProjectAppend {
+            target,
+            source,
+            progress,
+            cancel_file,
+        } => project_bundle::append(&target, &source, progress, cancel_file.as_deref())?,
         Command::ProjectImportMedia {
             path,
             file,
@@ -3597,7 +3602,9 @@ pub fn run(command: Command) -> AppResult<()> {
             path,
             search,
             apply,
-        } => project_bundle::relink(&path, search, apply)?,
+            progress,
+            cancel_file,
+        } => project_bundle::relink(&path, search, apply, progress, cancel_file.as_deref())?,
         Command::TitleInputAdd {
             path,
             input,
@@ -8914,9 +8921,9 @@ Usage:
   freemix-cli demo <show.freemix> [output.ppm]
   freemix-cli project-export-bundle <source.freemix> <destination.freemix> [--progress] [--cancel-file <path>]
   freemix-cli project-from-template <template.freemix> <destination.freemix> --name <name>
-  freemix-cli project-append <target.freemix> <source.freemix>
+  freemix-cli project-append <target.freemix> <source.freemix> [--progress] [--cancel-file <path>]
   freemix-cli project-import-media <show.freemix> <media-file|pdf|pptx|odp> [--input <new-nonzero-input-id> [--name <name>]]
-  freemix-cli project-relink <show.freemix> [--search <dir>]... [--apply]
+  freemix-cli project-relink <show.freemix> [--search <dir>]... [--apply] [--progress] [--cancel-file <path>]
   freemix-cli project-autosave <show.freemix> [--keep <1..=64>]
   freemix-cli project-recover <show.freemix> [--restore]
   freemix-cli recent-projects <recent.json>

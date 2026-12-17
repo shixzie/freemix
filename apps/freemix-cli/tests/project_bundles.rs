@@ -240,9 +240,14 @@ fn relink_previews_by_default_and_applies_only_with_flag() {
         text(&show),
         "--search",
         text(&search),
+        "--progress",
     ]));
     assert!(
         preview.contains("input=9 asset=asset://clip.ppm reason=missing-asset import "),
+        "{preview}"
+    );
+    assert!(
+        preview.contains("progress phase=scanning copied=2/2"),
         "{preview}"
     );
     assert!(
@@ -262,9 +267,14 @@ fn relink_previews_by_default_and_applies_only_with_flag() {
         "--search",
         text(&search),
         "--apply",
+        "--progress",
     ]));
     assert!(
         applied.contains("relinked=1 unresolved=1 imported_bytes=4"),
+        "{applied}"
+    );
+    assert!(
+        applied.contains("progress phase=relinking copied=2/2"),
         "{applied}"
     );
     assert_eq!(fs::read(show.join("assets/clip.ppm")).unwrap(), b"clip");
@@ -444,11 +454,19 @@ fn append_remaps_inputs_copies_media_and_saves_the_target() {
     assert_success(&run(&["cut", text(&target)]));
     let before = load(&target);
 
-    let appended = assert_success(&run(&["project-append", text(&target), text(&source)]));
+    let appended = assert_success(&run(&[
+        "project-append",
+        text(&target),
+        text(&source),
+        "--progress",
+    ]));
     assert!(
         appended.contains("appended 3 input(s) and 0 scene(s)"),
         "{appended}"
     );
+    assert!(appended.contains("progress phase=copying"), "{appended}");
+    assert!(appended.contains("progress phase=appending"), "{appended}");
+    assert!(appended.contains("progress phase=complete"), "{appended}");
     assert!(appended.contains("input 9 -> 5"), "{appended}");
     assert!(
         appended.contains("renamed input 1: \"Input 1\" -> \"Input 1 (2)\""),

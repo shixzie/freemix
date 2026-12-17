@@ -62,14 +62,27 @@ use fm_types::{
 };
 
 use crate::{
-    AssetAuditIssue, AssetDisposition, BundleError, ProjectStore, StoredProject,
+    AssetAuditIssue, AssetDisposition, BundleControl, BundleError, BundlePhase, BundleProgress,
+    NoBundleControl, ProjectStore, StoredProject,
     asset::asset_uri_key,
+    bundle::report_progress,
     fsutil,
     media::{asset_uri, place_file, suffixed_key},
     title_template::template_issue,
 };
 
 const MAX_NAME_SUFFIX: u32 = 10_000;
+
+fn appended_asset_bytes(assets: &[AppendedAsset]) -> u64 {
+    assets
+        .iter()
+        .filter_map(|asset| match asset.disposition {
+            AppendedAssetDisposition::Placed(AssetDisposition::Copied { bytes }) => Some(bytes),
+            AppendedAssetDisposition::MissingInSource
+            | AppendedAssetDisposition::Placed(AssetDisposition::Reused) => None,
+        })
+        .fold(0_u64, u64::saturating_add)
+}
 
 /// An appended entity whose name was changed to avoid a clash.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -216,11 +229,27 @@ impl ProjectStore {
     /// unapplied batches, [`BundleError::IdSpaceExhausted`],
     /// [`BundleError::NoAvailableKey`], and store, validation, or I/O errors.
     /// Media copied before a later failure stays in the assets directory.
-    #[allow(clippy::too_many_lines)] // one linear pass over the source project
     pub fn append_project(
         &self,
         target: &StoredProject,
         source: &ProjectStore,
+    ) -> Result<(StoredProject, AppendReport), BundleError> {
+        self.append_project_controlled(target, source, &mut NoBundleControl)
+    }
+
+    /// Appends `source` with cooperative progress and cancellation. Copied
+    /// media is not rolled back when cancelled, matching a later append error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BundleError::Cancelled`] when `control` cancels, and the same
+    /// errors as [`Self::append_project`].
+    #[allow(clippy::too_many_lines)] // one linear pass over the source project
+    pub fn append_project_controlled(
+        &self,
+        target: &StoredProject,
+        source: &ProjectStore,
+        control: &mut dyn BundleControl,
     ) -> Result<(StoredProject, AppendReport), BundleError> {
         let journal = source.scan_journal()?;
         if !journal.batches().is_empty() {
@@ -299,13 +328,27 @@ impl ProjectStore {
             report.outputs.push((output.id, id));
         }
 
-        let mut assets = self.append_assets(incoming, source)?;
+        if control.is_cancelled() {
+            return Err(BundleError::Cancelled);
+        }
+        let mut assets = self.append_assets(incoming, source, control)?;
         let uri_map = assets
             .iter()
             .map(|asset| (asset.source_uri.clone(), asset.target_uri.clone()))
             .collect::<BTreeMap<_, _>>();
-        let folder_map = self.append_slideshow_folders(incoming, source, &mut assets)?;
+        let folder_map = self.append_slideshow_folders(incoming, source, &mut assets, control)?;
         report.assets = assets;
+        let bytes_copied = appended_asset_bytes(&report.assets);
+        let assets_total = report.assets.len();
+        report_progress(
+            control,
+            BundleProgress {
+                phase: BundlePhase::Appending,
+                assets_done: assets_total,
+                assets_total,
+                bytes_copied,
+            },
+        )?;
 
         append_scenes(&mut project, incoming, &input_map, &scene_map, &mut report)?;
         let category_map = append_input_categories(&mut project, incoming, &mut report)?;
@@ -411,15 +454,29 @@ impl ProjectStore {
             &mut report,
         )?;
 
+        if control.is_cancelled() {
+            return Err(BundleError::Cancelled);
+        }
         let appended = target.with_project(project)?;
+        control.progress(BundleProgress {
+            phase: BundlePhase::Complete,
+            assets_done: assets_total,
+            assets_total,
+            bytes_copied,
+        });
         Ok((appended, report))
     }
 
+    #[allow(clippy::too_many_lines)] // one asset place/reuse/missing decision each
     fn append_assets(
         &self,
         incoming: &Project,
         source: &ProjectStore,
+        control: &mut dyn BundleControl,
     ) -> Result<Vec<AppendedAsset>, BundleError> {
+        if control.is_cancelled() {
+            return Err(BundleError::Cancelled);
+        }
         let mut assets = self.append_title_assets(incoming, source)?;
         let title_keys = assets
             .iter()
@@ -455,50 +512,84 @@ impl ProjectStore {
             .filter_map(|uri| asset_uri_key(uri).ok().map(str::to_owned))
             .collect::<BTreeSet<_>>();
         let mut claimed_missing = BTreeSet::new();
+        let assets_total = assets.len() + uris.len();
+        let mut bytes_copied = appended_asset_bytes(&assets);
+        report_progress(
+            control,
+            BundleProgress {
+                phase: BundlePhase::Copying,
+                assets_done: assets.len(),
+                assets_total,
+                bytes_copied,
+            },
+        )?;
         for uri in &uris {
+            if control.is_cancelled() {
+                return Err(BundleError::Cancelled);
+            }
             let uri = uri.clone();
-            let Ok(key) = asset_uri_key(&uri) else {
+            let appended = match asset_uri_key(&uri) {
                 // A syntactically invalid URI can never resolve in any
                 // bundle, so it is kept verbatim and reported as missing.
-                assets.push(AppendedAsset {
+                Err(_) => AppendedAsset {
                     target_uri: uri.clone(),
                     source_uri: uri,
                     disposition: AppendedAssetDisposition::MissingInSource,
-                });
-                continue;
+                },
+                Ok(key) => {
+                    let (target_uri, disposition) = if let Ok(resolved) =
+                        source.resolve_asset_uri(&uri)
+                    {
+                        let (key, disposition) =
+                            place_file(&assets_root, &resolved, key, |candidate| {
+                                claimed_missing.contains(candidate)
+                                    || title_keys.contains(candidate)
+                            })?;
+                        (
+                            asset_uri(&key),
+                            AppendedAssetDisposition::Placed(disposition),
+                        )
+                    } else {
+                        // Keep the key only if nothing in the target occupies it,
+                        // so a missing source asset never silently binds to an
+                        // unrelated target file.
+                        let key = (1..=MAX_NAME_SUFFIX)
+                            .map(|attempt| suffixed_key(key, attempt))
+                            .find(|candidate| {
+                                (candidate == key || !source_keys.contains(candidate))
+                                    && !claimed_missing.contains(candidate)
+                                    && !title_keys.contains(candidate)
+                                    && asset_uri_key(&asset_uri(candidate)).is_ok()
+                                    && fs::symlink_metadata(assets_root.join(candidate)).is_err()
+                            })
+                            .ok_or_else(|| BundleError::NoAvailableKey {
+                                key: key.to_owned(),
+                            })?;
+                        claimed_missing.insert(key.clone());
+                        (asset_uri(&key), AppendedAssetDisposition::MissingInSource)
+                    };
+                    AppendedAsset {
+                        source_uri: uri,
+                        target_uri,
+                        disposition,
+                    }
+                }
             };
-            let (target_uri, disposition) = if let Ok(resolved) = source.resolve_asset_uri(&uri) {
-                let (key, disposition) = place_file(&assets_root, &resolved, key, |candidate| {
-                    claimed_missing.contains(candidate) || title_keys.contains(candidate)
-                })?;
-                (
-                    asset_uri(&key),
-                    AppendedAssetDisposition::Placed(disposition),
-                )
-            } else {
-                // Keep the key only if nothing in the target occupies it,
-                // so a missing source asset never silently binds to an
-                // unrelated target file.
-                let key = (1..=MAX_NAME_SUFFIX)
-                    .map(|attempt| suffixed_key(key, attempt))
-                    .find(|candidate| {
-                        (candidate == key || !source_keys.contains(candidate))
-                            && !claimed_missing.contains(candidate)
-                            && !title_keys.contains(candidate)
-                            && asset_uri_key(&asset_uri(candidate)).is_ok()
-                            && fs::symlink_metadata(assets_root.join(candidate)).is_err()
-                    })
-                    .ok_or_else(|| BundleError::NoAvailableKey {
-                        key: key.to_owned(),
-                    })?;
-                claimed_missing.insert(key.clone());
-                (asset_uri(&key), AppendedAssetDisposition::MissingInSource)
-            };
-            assets.push(AppendedAsset {
-                source_uri: uri,
-                target_uri,
-                disposition,
-            });
+            if let AppendedAssetDisposition::Placed(AssetDisposition::Copied { bytes }) =
+                appended.disposition
+            {
+                bytes_copied = bytes_copied.saturating_add(bytes);
+            }
+            assets.push(appended);
+            report_progress(
+                control,
+                BundleProgress {
+                    phase: BundlePhase::Copying,
+                    assets_done: assets.len(),
+                    assets_total,
+                    bytes_copied,
+                },
+            )?;
         }
         assets.sort_by(|left, right| left.source_uri.cmp(&right.source_uri));
         Ok(assets)
@@ -515,10 +606,14 @@ impl ProjectStore {
         incoming: &Project,
         source: &ProjectStore,
         assets: &mut Vec<AppendedAsset>,
+        control: &mut dyn BundleControl,
     ) -> Result<BTreeMap<String, String>, BundleError> {
         let assets_root = self.assets_root();
         let mut folders = BTreeMap::new();
         for folder in crate::asset::folder_slideshow_uris(incoming) {
+            if control.is_cancelled() {
+                return Err(BundleError::Cancelled);
+            }
             let Ok(base) = asset_uri_key(&folder).map(str::to_owned) else {
                 continue;
             };
@@ -554,6 +649,9 @@ impl ProjectStore {
                 created.ok_or_else(|| BundleError::NoAvailableKey { key: base.clone() })?;
             let copy = asset_uri(&key);
             for picture in pictures {
+                if control.is_cancelled() {
+                    return Err(BundleError::Cancelled);
+                }
                 let resolved = source
                     .resolve_asset_uri(&picture)
                     .map_err(|_| BundleError::UnresolvedAssets(source.audit_assets_of(incoming)))?;

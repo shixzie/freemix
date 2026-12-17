@@ -19,9 +19,10 @@ use fm_model::InputKind;
 use fm_types::InputId;
 
 use crate::{
-    AssetAuditIssue, AssetAuditReason, ProjectStore, ProjectValidationError, StoreError,
-    StoredProject,
+    AssetAuditIssue, AssetAuditReason, BundleControl, BundlePhase, BundleProgress, NoBundleControl,
+    ProjectStore, ProjectValidationError, StoreError, StoredProject,
     asset::{ASSET_URI_PREFIX, asset_uri_key},
+    bundle::report_progress,
     digest::{ContentDigest, digest_file, digest_folder},
     fsutil,
 };
@@ -459,6 +460,22 @@ impl ProjectStore {
         project: &StoredProject,
         search: &RelinkSearch,
     ) -> Result<RelinkPlan, BundleError> {
+        self.plan_media_relink_controlled(project, search, &mut NoBundleControl)
+    }
+
+    /// Plans missing-media repairs with cooperative progress and cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BundleError::Cancelled`] when `control` cancels, and the same
+    /// errors as [`Self::plan_media_relink`].
+    #[allow(clippy::too_many_lines)] // one candidate group per ranked directory
+    pub fn plan_media_relink_controlled(
+        &self,
+        project: &StoredProject,
+        search: &RelinkSearch,
+        control: &mut dyn BundleControl,
+    ) -> Result<RelinkPlan, BundleError> {
         // Title assets are not media: they are repaired by re-importing the
         // template, never by name search.
         let issues = self
@@ -466,6 +483,16 @@ impl ProjectStore {
             .into_iter()
             .filter(|issue| media_uri(project, issue.input_id).is_some())
             .collect::<Vec<_>>();
+        let entries_total = issues.len();
+        report_progress(
+            control,
+            BundleProgress {
+                phase: BundlePhase::Scanning,
+                assets_done: 0,
+                assets_total: entries_total,
+                bytes_copied: 0,
+            },
+        )?;
         let mut wanted_files = BTreeSet::new();
         let mut wanted_folders = BTreeSet::new();
         for issue in &issues {
@@ -496,6 +523,9 @@ impl ProjectStore {
                 roots.push((index + 1, Some(fs::canonicalize(directory)?)));
             }
             for (rank, directory) in roots {
+                if control.is_cancelled() {
+                    return Err(BundleError::Cancelled);
+                }
                 let Some(directory) = directory else {
                     continue;
                 };
@@ -532,6 +562,9 @@ impl ProjectStore {
         let assets_root = fs::canonicalize(self.assets_root()).ok();
         let mut entries = Vec::with_capacity(issues.len());
         for issue in issues {
+            if control.is_cancelled() {
+                return Err(BundleError::Cancelled);
+            }
             let asset_uri = media_uri(project, issue.input_id)
                 .unwrap_or_default()
                 .to_owned();
@@ -563,6 +596,15 @@ impl ProjectStore {
                 resolution: choice.resolution,
                 content_digest: choice.digest,
             });
+            report_progress(
+                control,
+                BundleProgress {
+                    phase: BundlePhase::Scanning,
+                    assets_done: entries.len(),
+                    assets_total: entries_total,
+                    bytes_copied: 0,
+                },
+            )?;
         }
         Ok(RelinkPlan {
             entries,
@@ -585,11 +627,33 @@ impl ProjectStore {
         project: &StoredProject,
         plan: &RelinkPlan,
     ) -> Result<RelinkOutcome, BundleError> {
+        self.apply_media_relink_controlled(project, plan, &mut NoBundleControl)
+    }
+
+    /// Applies a relink plan with cooperative progress and cancellation.
+    /// Copied files before cancellation stay in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BundleError::Cancelled`] when `control` cancels, and the same
+    /// errors as [`Self::apply_media_relink`].
+    #[allow(clippy::too_many_lines)] // one validation and copy step per entry
+    pub fn apply_media_relink_controlled(
+        &self,
+        project: &StoredProject,
+        plan: &RelinkPlan,
+        control: &mut dyn BundleControl,
+    ) -> Result<RelinkOutcome, BundleError> {
         let mut domain = project.project().clone();
         let mut relinked = Vec::new();
         let mut unresolved = Vec::new();
         let mut imported_bytes = 0;
+        let entries_total = plan.entries.len();
+        let mut processed = 0;
         for entry in &plan.entries {
+            if control.is_cancelled() {
+                return Err(BundleError::Cancelled);
+            }
             if media_uri(project, entry.input_id) != Some(entry.asset_uri.as_str()) {
                 return Err(BundleError::StalePlan {
                     input: entry.input_id,
@@ -688,6 +752,9 @@ impl ProjectStore {
                         return Err(BundleError::Collision { key });
                     }
                     for (name, _) in &pictures {
+                        if control.is_cancelled() {
+                            return Err(BundleError::Cancelled);
+                        }
                         let target = destination.join(name);
                         match fsutil::copy_new_file(&source.join(name), &target) {
                             Ok(copied) => imported_bytes += copied,
@@ -705,6 +772,16 @@ impl ProjectStore {
                 | RelinkResolution::NotFound
                 | RelinkResolution::Unrelinkable => unresolved.push(entry.input_id),
             }
+            processed += 1;
+            report_progress(
+                control,
+                BundleProgress {
+                    phase: BundlePhase::Relinking,
+                    assets_done: processed,
+                    assets_total: entries_total,
+                    bytes_copied: imported_bytes,
+                },
+            )?;
         }
         let project = project.with_project(domain)?;
         for input in &relinked {
@@ -720,6 +797,12 @@ impl ProjectStore {
         }
         relinked.sort_unstable();
         unresolved.sort_unstable();
+        control.progress(BundleProgress {
+            phase: BundlePhase::Complete,
+            assets_done: processed,
+            assets_total: entries_total,
+            bytes_copied: imported_bytes,
+        });
         Ok(RelinkOutcome {
             project,
             relinked,

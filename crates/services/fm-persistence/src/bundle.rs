@@ -36,6 +36,8 @@ const MAX_PORTABLE_SUFFIX: u32 = 10_000;
 pub enum BundlePhase {
     Scanning,
     Copying,
+    Appending,
+    Relinking,
     Saving,
     Publishing,
     Complete,
@@ -48,6 +50,8 @@ impl BundlePhase {
         match self {
             Self::Scanning => "scanning",
             Self::Copying => "copying",
+            Self::Appending => "appending",
+            Self::Relinking => "relinking",
             Self::Saving => "saving",
             Self::Publishing => "publishing",
             Self::Complete => "complete",
@@ -196,7 +200,7 @@ impl ProjectStore {
     }
 }
 
-fn report_progress(
+pub(crate) fn report_progress(
     control: &mut dyn BundleControl,
     progress: BundleProgress,
 ) -> Result<(), BundleError> {

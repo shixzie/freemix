@@ -2470,6 +2470,8 @@ pub enum Command {
     ProjectAppend {
         target: PathBuf,
         source: PathBuf,
+        progress: bool,
+        cancel_file: Option<PathBuf>,
     },
     ProjectImportMedia {
         path: PathBuf,
@@ -2483,6 +2485,8 @@ pub enum Command {
         path: PathBuf,
         search: Vec<PathBuf>,
         apply: bool,
+        progress: bool,
+        cancel_file: Option<PathBuf>,
     },
     ProjectAutosave {
         path: PathBuf,
@@ -4136,8 +4140,26 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "project-append" => {
             let target = required_path(&mut arguments, "target project path")?;
             let source = required_path(&mut arguments, "source project path")?;
-            reject_extra(&mut arguments)?;
-            Ok(Command::ProjectAppend { target, source })
+            let mut progress = false;
+            let mut cancel_file = None;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--progress" => progress = true,
+                    "--cancel-file" => {
+                        cancel_file = Some(required_path(&mut arguments, "cancel file")?);
+                    }
+                    _ if option.starts_with("--") => {
+                        return Err(ArgsError::UnknownOption(option));
+                    }
+                    _ => return Err(ArgsError::UnexpectedArgument(option)),
+                }
+            }
+            Ok(Command::ProjectAppend {
+                target,
+                source,
+                progress,
+                cancel_file,
+            })
         }
         "project-import-media" => parse_project_import_media(arguments),
         "project-relink" => parse_project_relink(arguments),
@@ -5709,10 +5731,16 @@ fn parse_project_relink(mut arguments: impl Iterator<Item = String>) -> Result<C
     let path = required_path(&mut arguments, "project path")?;
     let mut search = Vec::new();
     let mut apply = false;
+    let mut progress = false;
+    let mut cancel_file = None;
     while let Some(option) = arguments.next() {
         match option.as_str() {
             "--search" => search.push(required_path(&mut arguments, "search directory")?),
             "--apply" => apply = true,
+            "--progress" => progress = true,
+            "--cancel-file" => {
+                cancel_file = Some(required_path(&mut arguments, "cancel file")?);
+            }
             _ => return Err(ArgsError::UnknownOption(option)),
         }
     }
@@ -5720,6 +5748,8 @@ fn parse_project_relink(mut arguments: impl Iterator<Item = String>) -> Result<C
         path,
         search,
         apply,
+        progress,
+        cancel_file,
     })
 }
 
@@ -13333,6 +13363,8 @@ mod tests {
                 path: "show.freemix".into(),
                 search: vec!["a".into(), "b".into()],
                 apply: true,
+                progress: false,
+                cancel_file: None,
             })
         );
         assert_eq!(

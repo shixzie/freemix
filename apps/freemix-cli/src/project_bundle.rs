@@ -26,12 +26,12 @@ use crate::app::{
     inspect_stored_project, load_stored_project,
 };
 
-struct ExportControl<'a> {
+struct CliBundleControl<'a> {
     show_progress: bool,
     cancel_file: Option<&'a Path>,
 }
 
-impl BundleControl for ExportControl<'_> {
+impl BundleControl for CliBundleControl<'_> {
     fn is_cancelled(&self) -> bool {
         self.cancel_file.is_some_and(Path::exists)
     }
@@ -56,7 +56,7 @@ pub fn export_bundle(
     cancel_file: Option<&Path>,
 ) -> AppResult<()> {
     let destination_store = ProjectStore::new(destination)?;
-    let mut control = ExportControl {
+    let mut control = CliBundleControl {
         show_progress,
         cancel_file,
     };
@@ -133,11 +133,20 @@ pub const fn audit_reason_name(reason: AssetAuditReason) -> &'static str {
 }
 
 #[allow(clippy::too_many_lines)] // prints every id mapping and conflict report
-pub fn append(target: &Path, source: &Path) -> AppResult<()> {
+pub fn append(
+    target: &Path,
+    source: &Path,
+    show_progress: bool,
+    cancel_file: Option<&Path>,
+) -> AppResult<()> {
     let store = ProjectStore::new(target)?;
     let stored = load_stored_project(target)?;
+    let mut control = CliBundleControl {
+        show_progress,
+        cancel_file,
+    };
     let (appended, report) = store
-        .append_project(&stored, &ProjectStore::new(source)?)
+        .append_project_controlled(&stored, &ProjectStore::new(source)?, &mut control)
         .map_err(|error| bundle_failure("append", &error))?;
     store.save(&appended)?;
 
@@ -490,7 +499,13 @@ fn disposition_name(disposition: AssetDisposition) -> String {
     }
 }
 
-pub fn relink(path: &Path, search: Vec<PathBuf>, apply: bool) -> AppResult<()> {
+pub fn relink(
+    path: &Path,
+    search: Vec<PathBuf>,
+    apply: bool,
+    show_progress: bool,
+    cancel_file: Option<&Path>,
+) -> AppResult<()> {
     for directory in &search {
         if !directory.is_dir() {
             return Err(AppFailure(format!(
@@ -506,8 +521,12 @@ pub fn relink(path: &Path, search: Vec<PathBuf>, apply: bool) -> AppResult<()> {
     } else {
         inspect_stored_project(path)?
     };
+    let mut control = CliBundleControl {
+        show_progress,
+        cancel_file,
+    };
     let plan = store
-        .plan_media_relink(&stored, &RelinkSearch::new(search))
+        .plan_media_relink_controlled(&stored, &RelinkSearch::new(search), &mut control)
         .map_err(|error| bundle_failure("relink planning", &error))?;
     if plan.entries.is_empty() {
         println!("project-relink: no unresolved media");
@@ -564,7 +583,7 @@ pub fn relink(path: &Path, search: Vec<PathBuf>, apply: bool) -> AppResult<()> {
         return Ok(());
     }
     let outcome = store
-        .apply_media_relink(&stored, &plan)
+        .apply_media_relink_controlled(&stored, &plan, &mut control)
         .map_err(|error| bundle_failure("relink", &error))?;
     if !outcome.relinked.is_empty() {
         store.save(&outcome.project)?;
