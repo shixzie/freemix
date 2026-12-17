@@ -22,6 +22,7 @@ use crate::{
     AssetAuditIssue, AssetAuditReason, ProjectStore, ProjectValidationError, StoreError,
     StoredProject,
     asset::{ASSET_URI_PREFIX, asset_uri_key},
+    digest::{ContentDigest, digest_file, digest_folder},
     fsutil,
 };
 
@@ -290,6 +291,9 @@ pub struct RelinkEntry {
     pub asset_uri: String,
     pub reason: AssetAuditReason,
     pub resolution: RelinkResolution,
+    /// The SHA-256 digest of the chosen file, or of the folder's picture
+    /// names, lengths, and contents, when [`Self::resolution`] names one.
+    pub content_digest: Option<ContentDigest>,
 }
 
 /// A deterministic report of every unresolved media input.
@@ -529,7 +533,7 @@ impl ProjectStore {
                 .unwrap_or_default()
                 .to_owned();
             let folder = media_is_folder(project, issue.input_id);
-            let resolution = if issue.reason == AssetAuditReason::MissingAsset {
+            let choice = if issue.reason == AssetAuditReason::MissingAsset {
                 let name = asset_uri_key(&asset_uri)
                     .ok()
                     .and_then(|key| key.rsplit('/').next())
@@ -544,13 +548,17 @@ impl ProjectStore {
                     choose(candidates, assets_root.as_deref())?
                 }
             } else {
-                RelinkResolution::Unrelinkable
+                RelinkChoice {
+                    resolution: RelinkResolution::Unrelinkable,
+                    digest: None,
+                }
             };
             entries.push(RelinkEntry {
                 input_id: issue.input_id,
                 asset_uri,
                 reason: issue.reason,
-                resolution,
+                resolution: choice.resolution,
+                content_digest: choice.digest,
             });
         }
         Ok(RelinkPlan {
@@ -586,6 +594,36 @@ impl ProjectStore {
             }
             match &entry.resolution {
                 RelinkResolution::RewriteUri { asset_uri } => {
+                    if let Some(expected) = entry.content_digest {
+                        let actual = if media_is_folder(project, entry.input_id) {
+                            let path = self.resolve_asset_folder(asset_uri).map_err(|_| {
+                                BundleError::StalePlan {
+                                    input: entry.input_id,
+                                }
+                            })?;
+                            let pictures =
+                                folder_pictures(&path).map_err(|_| BundleError::StalePlan {
+                                    input: entry.input_id,
+                                })?;
+                            digest_folder(&path, &pictures).map_err(|_| BundleError::StalePlan {
+                                input: entry.input_id,
+                            })?
+                        } else {
+                            let path = self.resolve_asset_uri(asset_uri).map_err(|_| {
+                                BundleError::StalePlan {
+                                    input: entry.input_id,
+                                }
+                            })?;
+                            digest_file(&path).map_err(|_| BundleError::StalePlan {
+                                input: entry.input_id,
+                            })?
+                        };
+                        if actual != expected {
+                            return Err(BundleError::StalePlan {
+                                input: entry.input_id,
+                            });
+                        }
+                    }
                     domain
                         .relink_media_input(entry.input_id, asset_uri.clone())
                         .map_err(|_| BundleError::StalePlan {
@@ -594,7 +632,11 @@ impl ProjectStore {
                     relinked.push(entry.input_id);
                 }
                 RelinkResolution::Import { source, bytes } => {
-                    if fs::metadata(source).map(|metadata| metadata.len()).ok() != Some(*bytes) {
+                    if fs::metadata(source).map(|metadata| metadata.len()).ok() != Some(*bytes)
+                        || entry
+                            .content_digest
+                            .is_some_and(|expected| digest_file(source).ok() != Some(expected))
+                    {
                         return Err(BundleError::StalePlan {
                             input: entry.input_id,
                         });
@@ -620,7 +662,11 @@ impl ProjectStore {
                 }
                 RelinkResolution::ImportFolder { source, bytes } => {
                     let pictures = folder_pictures(source)?;
-                    if pictures.iter().map(|(_, length)| length).sum::<u64>() != *bytes {
+                    if pictures.iter().map(|(_, length)| length).sum::<u64>() != *bytes
+                        || entry.content_digest.is_some_and(|expected| {
+                            digest_folder(source, &pictures).ok() != Some(expected)
+                        })
+                    {
                         return Err(BundleError::StalePlan {
                             input: entry.input_id,
                         });
@@ -861,10 +907,15 @@ fn collect_named_folders(
     Ok(false)
 }
 
+struct RelinkChoice {
+    resolution: RelinkResolution,
+    digest: Option<ContentDigest>,
+}
+
 fn choose_folder(
     candidates: &[Candidate],
     assets_root: Option<&Path>,
-) -> Result<RelinkResolution, BundleError> {
+) -> Result<RelinkChoice, BundleError> {
     let mut usable = candidates
         .iter()
         .filter(|candidate| {
@@ -879,7 +930,10 @@ fn choose_folder(
         ))
     });
     let Some(best) = usable.first() else {
-        return Ok(RelinkResolution::NotFound);
+        return Ok(RelinkChoice {
+            resolution: RelinkResolution::NotFound,
+            digest: None,
+        });
     };
     let tier = usable
         .iter()
@@ -888,31 +942,41 @@ fn choose_folder(
         })
         .collect::<Vec<_>>();
     let best_pictures = folder_pictures(&best.path)?;
+    let digest = digest_folder(&best.path, &best_pictures)?;
     for other in &tier[1..] {
-        if folder_pictures(&other.path)? != best_pictures {
-            return Ok(RelinkResolution::Ambiguous {
-                candidates: tier
-                    .iter()
-                    .map(|candidate| candidate.path.clone())
-                    .collect(),
+        let pictures = folder_pictures(&other.path)?;
+        if pictures != best_pictures || digest_folder(&other.path, &pictures)? != digest {
+            return Ok(RelinkChoice {
+                resolution: RelinkResolution::Ambiguous {
+                    candidates: tier
+                        .iter()
+                        .map(|candidate| candidate.path.clone())
+                        .collect(),
+                },
+                digest: None,
             });
         }
     }
-    if let Some(key) = in_bundle_key(best, assets_root) {
-        return Ok(RelinkResolution::RewriteUri {
+    let resolution = if let Some(key) = in_bundle_key(best, assets_root) {
+        RelinkResolution::RewriteUri {
             asset_uri: asset_uri(&key),
-        });
-    }
-    Ok(RelinkResolution::ImportFolder {
-        source: best.path.clone(),
-        bytes: best_pictures.iter().map(|(_, bytes)| bytes).sum(),
+        }
+    } else {
+        RelinkResolution::ImportFolder {
+            source: best.path.clone(),
+            bytes: best_pictures.iter().map(|(_, bytes)| bytes).sum(),
+        }
+    };
+    Ok(RelinkChoice {
+        resolution,
+        digest: Some(digest),
     })
 }
 
 fn choose(
     candidates: &[Candidate],
     assets_root: Option<&Path>,
-) -> Result<RelinkResolution, BundleError> {
+) -> Result<RelinkChoice, BundleError> {
     let mut usable = candidates
         .iter()
         .filter(|candidate| {
@@ -927,7 +991,10 @@ fn choose(
         ))
     });
     let Some(best) = usable.first() else {
-        return Ok(RelinkResolution::NotFound);
+        return Ok(RelinkChoice {
+            resolution: RelinkResolution::NotFound,
+            digest: None,
+        });
     };
     let tier = usable
         .iter()
@@ -937,22 +1004,30 @@ fn choose(
         .collect::<Vec<_>>();
     for other in &tier[1..] {
         if !fsutil::same_contents(&best.path, &other.path)? {
-            return Ok(RelinkResolution::Ambiguous {
-                candidates: tier
-                    .iter()
-                    .map(|candidate| candidate.path.clone())
-                    .collect(),
+            return Ok(RelinkChoice {
+                resolution: RelinkResolution::Ambiguous {
+                    candidates: tier
+                        .iter()
+                        .map(|candidate| candidate.path.clone())
+                        .collect(),
+                },
+                digest: None,
             });
         }
     }
-    if let Some(key) = in_bundle_key(best, assets_root) {
-        return Ok(RelinkResolution::RewriteUri {
+    let resolution = if let Some(key) = in_bundle_key(best, assets_root) {
+        RelinkResolution::RewriteUri {
             asset_uri: asset_uri(&key),
-        });
-    }
-    Ok(RelinkResolution::Import {
-        source: best.path.clone(),
-        bytes: fs::metadata(&best.path)?.len(),
+        }
+    } else {
+        RelinkResolution::Import {
+            source: best.path.clone(),
+            bytes: fs::metadata(&best.path)?.len(),
+        }
+    };
+    Ok(RelinkChoice {
+        resolution,
+        digest: Some(digest_file(&best.path)?),
     })
 }
 

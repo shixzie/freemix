@@ -4560,8 +4560,11 @@ entries merge with target entries winning their camera and preset ids and
 conflicts counted. When the target already has a main
 mix, program grade, transition favourites, LiveLAN configuration, or replay
 settings, its own is kept and the source's is reported skipped.
-Remaining gaps: relink matches by name only
-because assets carry no size or hash; external media references are not in
+Relink plans carry the chosen file's or folder's picture-list SHA-256 content
+digest, stale apply refuses same-size content changes, and folder ambiguity
+compares picture contents as well as names and lengths, but relink still
+searches by name because assets persist no expected size or hash; external
+media references are not in
 the current schema; there is no cross-process lock on recent projects,
 crash-temp cleanup, cancellation, or progress. `freemix-cli` exposes
 every operation as a local command (`project-export-bundle`,

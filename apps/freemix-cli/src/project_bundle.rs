@@ -499,8 +499,11 @@ pub fn relink(path: &Path, search: Vec<PathBuf>, apply: bool) -> AppResult<()> {
             RelinkResolution::NotFound => "not-found".to_owned(),
             RelinkResolution::Unrelinkable => "unrelinkable".to_owned(),
         };
+        let digest = entry
+            .content_digest
+            .map_or_else(String::new, |digest| format!(" digest={digest}"));
         println!(
-            "input={} asset={} reason={} {resolution}",
+            "input={} asset={} reason={} {resolution}{digest}",
             entry.input_id,
             entry.asset_uri,
             audit_reason_name(entry.reason)

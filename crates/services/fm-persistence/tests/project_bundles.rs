@@ -3137,6 +3137,89 @@ fn relink_apply_rejects_stale_plans_and_occupied_keys() {
 }
 
 #[test]
+fn relink_plan_digests_detect_same_size_changes_and_folder_ambiguity() {
+    let temp = TestDirectory::new("relink-digests");
+    let store = temp.store("show.freemix");
+    let project = stored(media_project(1, &[(1, "asset://clip.mov")]));
+    store.save(&project).unwrap();
+    write(&temp.path("file-search/clip.mov"), b"aaaa");
+    let file_search = RelinkSearch::new(vec![temp.path("file-search")]);
+    let first = store.plan_media_relink(&project, &file_search).unwrap();
+    assert!(matches!(
+        first.entries[0].resolution,
+        RelinkResolution::Import { ref source, bytes: 4 }
+            if source == &temp.path("file-search/clip.mov")
+    ));
+    let first_digest = first.entries[0].content_digest.expect("file digest");
+    write(&temp.path("file-search/clip.mov"), b"bbbb");
+    let second = store.plan_media_relink(&project, &file_search).unwrap();
+    let second_digest = second.entries[0].content_digest.expect("file digest");
+    assert_ne!(first_digest, second_digest);
+    assert!(matches!(
+        store.apply_media_relink(&project, &first),
+        Err(BundleError::StalePlan { input }) if input == input_id(1)
+    ));
+    let outcome = store.apply_media_relink(&project, &second).unwrap();
+    assert_eq!(outcome.relinked, [input_id(1)]);
+    assert_eq!(
+        fs::read(store.assets_root().join("clip.mov")).unwrap(),
+        b"bbbb"
+    );
+
+    let mut slides = empty_project(2, "Slides");
+    slides.add_input(Input {
+        id: input_id(2),
+        name: "Slides".into(),
+        kind: InputKind::Slideshow(fm_types::still::SlideshowConfig::new(
+            fm_types::still::SlideshowSource::Folder {
+                asset_uri: "asset://slides".into(),
+            },
+        )),
+        required_capabilities: Vec::new(),
+    });
+    let slides = stored(slides);
+    store.save(&slides).unwrap();
+    write(&temp.path("folder-search/x/slides/one.png"), b"one");
+    write(&temp.path("folder-search/y/slides/one.png"), b"ONE");
+    let folder_search = RelinkSearch::new(vec![temp.path("folder-search")]);
+    let ambiguous = store.plan_media_relink(&slides, &folder_search).unwrap();
+    assert_eq!(
+        ambiguous.entries[0].resolution,
+        RelinkResolution::Ambiguous {
+            candidates: vec![
+                temp.path("folder-search/x/slides"),
+                temp.path("folder-search/y/slides"),
+            ],
+        }
+    );
+    assert!(ambiguous.entries[0].content_digest.is_none());
+
+    write(&temp.path("folder-search/y/slides/one.png"), b"one");
+    let folder = store.plan_media_relink(&slides, &folder_search).unwrap();
+    assert!(matches!(
+        folder.entries[0].resolution,
+        RelinkResolution::ImportFolder { ref source, bytes: 3 }
+            if source == &temp.path("folder-search/x/slides")
+    ));
+    let folder_digest = folder.entries[0].content_digest.expect("folder digest");
+    write(&temp.path("folder-search/x/slides/one.png"), b"ONE");
+    write(&temp.path("folder-search/y/slides/one.png"), b"ONE");
+    let changed = store.plan_media_relink(&slides, &folder_search).unwrap();
+    let changed_digest = changed.entries[0].content_digest.expect("folder digest");
+    assert_ne!(folder_digest, changed_digest);
+    assert!(matches!(
+        store.apply_media_relink(&slides, &folder),
+        Err(BundleError::StalePlan { input }) if input == input_id(2)
+    ));
+    let outcome = store.apply_media_relink(&slides, &changed).unwrap();
+    assert_eq!(outcome.relinked, [input_id(2)]);
+    assert_eq!(
+        fs::read(store.assets_root().join("slides/one.png")).unwrap(),
+        b"ONE"
+    );
+}
+
+#[test]
 fn a_missing_slideshow_folder_is_relinked_as_a_folder() {
     let temp = TestDirectory::new("relink-folder");
     let store = temp.store("show.freemix");

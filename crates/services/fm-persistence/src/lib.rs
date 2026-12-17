@@ -4,6 +4,7 @@ mod append;
 mod asset;
 mod autosave;
 mod bundle;
+mod digest;
 mod fsutil;
 mod journal;
 mod journal_db;
@@ -28,6 +29,7 @@ pub use autosave::{
     DEFAULT_AUTOSAVE_GENERATIONS, MAX_AUTOSAVE_GENERATIONS,
 };
 pub use bundle::{BundleExport, BundledAsset};
+pub use digest::ContentDigest;
 pub use fm_preset_file::{
     ANIMATION_PRESET_EXTENSION, AnimationPresetFile, ExportedGradeLut, GRADE_PRESET_EXTENSION,
     GradeExportLut, GradeFileLut, GradeLutSource, GradePresetFile, LoadedGradeLut,
