@@ -715,3 +715,129 @@ fn main_mix_frame_carries_interactive_overlay_state() {
     let off = engine.tick().unwrap();
     assert!(off.secondary_mixes.mix(MixId::MAIN).unwrap().overlays[channel.index()].is_none());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)] // motion, queue, appearance, and off timings in one scenario
+fn main_overlays_own_motion_queue_appearance_and_off_timings() {
+    use fm_switcher::{
+        MixId, MixLayer, OverlayBorderPreset, OverlayChannelId, OverlayMotion,
+        OverlayPositionPreset, OverlayTransitionKind,
+    };
+
+    let mut engine = engine();
+    let channel = OverlayChannelId::new(2).unwrap();
+    for (key, command) in [
+        (
+            "overlay-transition",
+            EngineCommand::ConfigureOverlayTransition {
+                channel,
+                transition: OverlayTransitionKind::Wipe,
+                duration_frames: 3,
+            },
+        ),
+        (
+            "overlay-appearance",
+            EngineCommand::ConfigureOverlayAppearance {
+                channel,
+                position: OverlayPositionPreset::TopRight,
+                border: OverlayBorderPreset::ThinWhite,
+            },
+        ),
+        (
+            "overlay-queue",
+            EngineCommand::QueueOverlay {
+                channel,
+                source: input(1),
+            },
+        ),
+    ] {
+        assert!(execute(&mut engine, key, command));
+    }
+    let configured = engine.tick().unwrap();
+    assert_eq!(
+        configured.overlays[channel.index()].queued_sources(),
+        &[input(1)]
+    );
+
+    assert!(execute(
+        &mut engine,
+        "overlay-take",
+        EngineCommand::TakeOverlay {
+            channel,
+            source: input(2),
+        },
+    ));
+    let first = engine.tick().unwrap();
+    let overlay = &first.overlays[channel.index()];
+    assert_eq!(overlay.source(), Some(input(2)));
+    assert!(overlay.is_active());
+    assert_eq!(overlay.position(), OverlayPositionPreset::TopRight);
+    assert_eq!(overlay.border(), OverlayBorderPreset::ThinWhite);
+    assert_eq!(overlay.queued_sources(), &[input(1)]);
+    assert_eq!(
+        overlay.motion(),
+        Some(OverlayMotion {
+            kind: OverlayTransitionKind::Wipe,
+            entering: true,
+            numerator: 0,
+            denominator: 3,
+        })
+    );
+    assert_eq!(
+        first.secondary_mixes.mix(MixId::MAIN).unwrap().overlays[channel.index()],
+        Some(fm_switcher::MixOverlay {
+            source: MixLayer::Input(input(2)),
+            opacity: u8::MAX,
+        })
+    );
+    assert_eq!(
+        engine
+            .secondary_mix_frame()
+            .mix(MixId::MAIN)
+            .unwrap()
+            .overlays[channel.index()]
+        .unwrap()
+        .source,
+        MixLayer::Input(input(2))
+    );
+    let second = engine.tick().unwrap();
+    assert_eq!(
+        second.overlays[channel.index()].motion().unwrap().numerator,
+        1
+    );
+    let third = engine.tick().unwrap();
+    assert_eq!(
+        third.overlays[channel.index()].motion().unwrap().numerator,
+        2
+    );
+    let settled = engine.tick().unwrap();
+    assert_eq!(settled.overlays[channel.index()].motion(), None);
+    assert!(settled.overlays[channel.index()].is_active());
+
+    assert!(execute(
+        &mut engine,
+        "overlay-next",
+        EngineCommand::TakeNextOverlay { channel },
+    ));
+    let next = engine.tick().unwrap();
+    let overlay = &next.overlays[channel.index()];
+    assert_eq!(overlay.source(), Some(input(1)));
+    assert!(overlay.queued_sources().is_empty());
+    assert_eq!(overlay.motion().unwrap().kind, OverlayTransitionKind::Wipe);
+
+    assert!(execute(
+        &mut engine,
+        "overlay-off",
+        EngineCommand::OverlayOff { channel },
+    ));
+    let leaving = engine.tick().unwrap();
+    let motion = leaving.overlays[channel.index()].motion().unwrap();
+    assert!(!motion.entering);
+    for _ in 0..3 {
+        engine.tick().unwrap();
+    }
+    let gone = engine.tick().unwrap();
+    assert!(!gone.overlays[channel.index()].is_active());
+    assert_eq!(gone.overlays[channel.index()].motion(), None);
+    assert!(gone.secondary_mixes.mix(MixId::MAIN).unwrap().overlays[channel.index()].is_none());
+}

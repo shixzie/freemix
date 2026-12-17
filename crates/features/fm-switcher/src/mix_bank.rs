@@ -32,9 +32,10 @@ use fm_types::InputId;
 
 use crate::{
     FadeToBlackController, FadeToBlackCurve, FadeToBlackError, FadeToBlackFrame,
-    FadeToBlackPosition, FadeToBlackRequest, FadeToBlackTarget,
+    FadeToBlackPosition, FadeToBlackRequest, FadeToBlackTarget, MAX_OVERLAY_QUEUE_DEPTH,
     MAX_OVERLAY_TRANSITION_DURATION_FRAMES, MissingMediaFallback, OVERLAY_CHANNEL_COUNT,
-    OverlayChannelId, ProgramFrame, StingerSlotId, TBarPosition, TransitionKind,
+    OverlayBorderPreset, OverlayChannelId, OverlayChannelState, OverlayPositionPreset,
+    OverlayTransitionKind, ProgramFrame, StingerSlotId, TBarPosition, TransitionKind,
 };
 
 /// Number of secondary mixes addressable beside the Main mix.
@@ -639,6 +640,13 @@ pub enum MixBankError {
         duration_frames: u32,
         maximum: u32,
     },
+    /// An overlay queue already holds the maximum number of sources.
+    OverlayQueueFull {
+        channel: OverlayChannelId,
+        maximum: usize,
+    },
+    /// An overlay channel's queue is empty.
+    OverlayQueueEmpty(OverlayChannelId),
     EmptyTargetSet,
     PendingEffectsFull {
         maximum: usize,
@@ -718,6 +726,18 @@ impl core::fmt::Display for MixBankError {
                 formatter,
                 "overlay fade duration {duration_frames} exceeds {maximum} frames"
             ),
+            Self::OverlayQueueFull { channel, maximum } => write!(
+                formatter,
+                "overlay channel {} queue already holds {maximum} sources",
+                channel.number()
+            ),
+            Self::OverlayQueueEmpty(channel) => {
+                write!(
+                    formatter,
+                    "overlay channel {} queue is empty",
+                    channel.number()
+                )
+            }
             Self::EmptyTargetSet => formatter.write_str("an effect needs at least one target mix"),
             Self::PendingEffectsFull { maximum } => {
                 write!(
@@ -852,6 +872,12 @@ struct PendingEffect {
 pub struct MixBank {
     inputs: Vec<InputId>,
     mixes: [Option<MixState>; MIX_BANK_CAPACITY],
+    /// Main's rich overlay channels: transition/motion configuration,
+    /// automatic progress, queue, appearance, and output inclusion.
+    main_overlays: [OverlayChannelState; OVERLAY_CHANNEL_COUNT],
+    /// Whether Main's rich overlay channels have been driven directly; when
+    /// false, Main frames keep using the simplified `MixEffect` overlay state.
+    main_overlays_rich: bool,
     pending: Vec<PendingEffect>,
     next_frame: u64,
 }
@@ -883,6 +909,8 @@ impl MixBank {
         let mut bank = Self {
             inputs,
             mixes: [None; MIX_BANK_CAPACITY],
+            main_overlays: std::array::from_fn(|_| OverlayChannelState::empty()),
+            main_overlays_rich: false,
             pending: Vec::new(),
             next_frame: 0,
         };
@@ -954,8 +982,155 @@ impl MixBank {
     /// configured secondary mixes and input catalogue.
     pub fn adopt_main(&mut self, source: &MixBank) {
         self.mixes[MixId::MAIN.index()] = source.mixes[MixId::MAIN.index()];
+        self.main_overlays.clone_from(&source.main_overlays);
+        self.main_overlays_rich = source.main_overlays_rich;
         self.next_frame = source.next_frame;
         self.pending.clone_from(&source.pending);
+    }
+
+    /// Main's rich overlay channels for the current frame.
+    #[must_use]
+    pub const fn main_overlays(&self) -> &[OverlayChannelState; OVERLAY_CHANNEL_COUNT] {
+        &self.main_overlays
+    }
+
+    /// One of Main's rich overlay channels.
+    #[must_use]
+    pub fn main_overlay(&self, channel: OverlayChannelId) -> &OverlayChannelState {
+        &self.main_overlays[channel.index()]
+    }
+
+    /// Restores Main's rich overlay channels from a snapshot.
+    pub fn restore_main_overlay_channels(
+        &mut self,
+        overlays: [OverlayChannelState; OVERLAY_CHANNEL_COUNT],
+    ) {
+        self.main_overlays = overlays;
+        self.main_overlays_rich = true;
+    }
+
+    /// Configures Main overlay `channel`'s transition and duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MixBankError::InvalidOverlayDuration`] when the duration is
+    /// zero or exceeds the bounded overlay transition length.
+    pub fn configure_main_overlay_transition(
+        &mut self,
+        channel: OverlayChannelId,
+        transition: OverlayTransitionKind,
+        duration_frames: u32,
+    ) -> Result<(), MixBankError> {
+        if duration_frames == 0 || duration_frames > MAX_OVERLAY_TRANSITION_DURATION_FRAMES {
+            return Err(MixBankError::InvalidOverlayDuration {
+                duration_frames,
+                maximum: MAX_OVERLAY_TRANSITION_DURATION_FRAMES,
+            });
+        }
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].configure_transition(transition, duration_frames);
+        Ok(())
+    }
+
+    /// Configures Main overlay `channel`'s layout position and border.
+    pub fn configure_main_overlay_appearance(
+        &mut self,
+        channel: OverlayChannelId,
+        position: OverlayPositionPreset,
+        border: OverlayBorderPreset,
+    ) {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].configure_appearance(position, border);
+    }
+
+    /// Takes `source` onto Main overlay `channel` using its configured
+    /// transition.
+    pub fn request_main_overlay_take(&mut self, channel: OverlayChannelId, source: InputId) {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].request_take(source);
+    }
+
+    /// Takes `source` onto Main overlay `channel` immediately at full
+    /// opacity, whatever its configured transition.
+    pub fn request_main_overlay_cut_take(&mut self, channel: OverlayChannelId, source: InputId) {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].take(source);
+    }
+
+    /// Replaces Main overlay `channel`'s source without changing its
+    /// on/off state.
+    pub fn update_main_overlay(&mut self, channel: OverlayChannelId, source: InputId) {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].update(source);
+    }
+
+    /// Turns Main overlay `channel` off using its configured transition.
+    pub fn request_main_overlay_off(&mut self, channel: OverlayChannelId) {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].request_off();
+    }
+
+    /// Holds Main overlay `channel` on air for `frames` frames and then turns
+    /// it off.
+    pub fn request_main_overlay_off_after(&mut self, channel: OverlayChannelId, frames: u32) {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].request_off_after(frames);
+    }
+
+    /// Appends `source` to Main overlay `channel`'s queue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MixBankError::OverlayQueueFull`] at the queue bound.
+    pub fn queue_main_overlay(
+        &mut self,
+        channel: OverlayChannelId,
+        source: InputId,
+    ) -> Result<(), MixBankError> {
+        self.main_overlays_rich = true;
+        if self.main_overlays[channel.index()].enqueue(source) {
+            Ok(())
+        } else {
+            Err(MixBankError::OverlayQueueFull {
+                channel,
+                maximum: MAX_OVERLAY_QUEUE_DEPTH,
+            })
+        }
+    }
+
+    /// Pops and takes the head of Main overlay `channel`'s queue using its
+    /// configured transition.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MixBankError::OverlayQueueEmpty`] when the queue is empty.
+    pub fn request_main_overlay_take_next(
+        &mut self,
+        channel: OverlayChannelId,
+    ) -> Result<InputId, MixBankError> {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()]
+            .request_take_next()
+            .ok_or(MixBankError::OverlayQueueEmpty(channel))
+    }
+
+    /// Chooses whether `output` includes Main overlay `channel`.
+    pub fn set_main_overlay_output_inclusion(
+        &mut self,
+        channel: OverlayChannelId,
+        output: fm_types::OutputId,
+        included: bool,
+    ) {
+        self.main_overlays_rich = true;
+        self.main_overlays[channel.index()].set_output_inclusion(output, included);
+    }
+
+    /// Whether any Main rich overlay channel is in a transition.
+    #[must_use]
+    pub fn main_overlays_in_motion(&self) -> bool {
+        self.main_overlays
+            .iter()
+            .any(OverlayChannelState::is_transitioning)
     }
 
     /// Restores the Main mix's Fade-to-Black endpoint from a settled
@@ -1259,6 +1434,7 @@ impl MixBank {
     }
 
     /// Produces the next bank frame following the module timing contract.
+    #[allow(clippy::too_many_lines)] // one frame boundary: effects, compose, advance
     pub fn advance_frame(&mut self) -> (MixBankFrame, Vec<MixBankEvent>) {
         let frame = self.next_frame;
         let mut events = Vec::new();
@@ -1283,13 +1459,25 @@ impl MixBank {
             }
         }
 
-        let mixes = MixId::all()
+        let mut mixes: Vec<MixFrame> = MixId::all()
             .filter_map(|mix| {
                 self.mixes[mix.index()]
                     .as_ref()
                     .map(|state| compose(mix, state, frame))
             })
             .collect();
+        if self.main_overlays_rich
+            && let Some(main) = mixes.iter_mut().find(|frame| frame.mix == MixId::MAIN)
+        {
+            main.overlays = std::array::from_fn(|index| {
+                let overlay = &self.main_overlays[index];
+                let source = overlay.source()?;
+                (overlay.is_active() || overlay.is_transitioning()).then_some(MixOverlay {
+                    source: MixLayer::Input(source),
+                    opacity: overlay.opacity(),
+                })
+            });
+        }
 
         for mix in MixId::all() {
             let Some(state) = self.mixes[mix.index()].as_mut() else {
@@ -1357,6 +1545,9 @@ impl MixBank {
             }
         }
 
+        for overlay in &mut self.main_overlays {
+            let _ = overlay.advance();
+        }
         self.next_frame += 1;
         (MixBankFrame { frame, mixes }, events)
     }

@@ -3531,6 +3531,8 @@ impl Engine {
                     (channel, source, overlay.opacity())
                 });
         self.mix_bank.restore_main_overlays(overlays);
+        self.mix_bank
+            .restore_main_overlay_channels(self.realized_switcher.overlays().clone());
         let t_bar = self.realized_switcher.t_bar();
         if let Some(t_bar) = t_bar {
             self.mix_bank
@@ -3630,62 +3632,49 @@ impl Engine {
                 }
             }
             EngineCommand::TakeOverlay { channel, source } => {
-                let duration = main_overlay_duration(self.realized_switcher.overlay(*channel));
-                self.mix_bank
-                    .schedule_effect(
-                        fm_switcher::MixEffect::OverlayOn {
-                            channel: *channel,
-                            source: MixSource::Input(*source),
-                            duration_frames: duration,
-                        },
-                        fm_switcher::MixSet::single(MAIN),
-                    )
-                    .map_err(EngineError::MixBank)?;
+                self.mix_bank.request_main_overlay_take(*channel, *source);
             }
             EngineCommand::UpdateOverlay { channel, source } => {
-                let overlay = self.realized_switcher.overlay(*channel);
-                if overlay.is_active() || overlay.is_transitioning() {
-                    self.mix_bank
-                        .schedule_effect(
-                            fm_switcher::MixEffect::OverlayOn {
-                                channel: *channel,
-                                source: MixSource::Input(*source),
-                                duration_frames: 0,
-                            },
-                            fm_switcher::MixSet::single(MAIN),
-                        )
-                        .map_err(EngineError::MixBank)?;
-                }
+                self.mix_bank.update_main_overlay(*channel, *source);
             }
             EngineCommand::OverlayOff { channel } => {
-                let overlay = self.realized_switcher.overlay(*channel);
-                let duration = main_overlay_duration(overlay);
+                self.mix_bank.request_main_overlay_off(*channel);
+            }
+            EngineCommand::ConfigureOverlayTransition {
+                channel,
+                transition,
+                duration_frames,
+            } => {
                 self.mix_bank
-                    .schedule_effect(
-                        fm_switcher::MixEffect::OverlayOff {
-                            channel: *channel,
-                            duration_frames: duration,
-                        },
-                        fm_switcher::MixSet::single(MAIN),
-                    )
+                    .configure_main_overlay_transition(*channel, *transition, *duration_frames)
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::ConfigureOverlayAppearance {
+                channel,
+                position,
+                border,
+            } => {
+                self.mix_bank
+                    .configure_main_overlay_appearance(*channel, *position, *border);
+            }
+            EngineCommand::QueueOverlay { channel, source } => {
+                self.mix_bank
+                    .queue_main_overlay(*channel, *source)
                     .map_err(EngineError::MixBank)?;
             }
             EngineCommand::TakeNextOverlay { channel } => {
-                let overlay = self.realized_switcher.overlay(*channel);
-                if let Some(source) = overlay.source() {
-                    let duration = main_overlay_duration(overlay);
-                    let _ = self
-                        .mix_bank
-                        .schedule_effect(
-                            fm_switcher::MixEffect::OverlayOn {
-                                channel: *channel,
-                                source: MixSource::Input(source),
-                                duration_frames: duration,
-                            },
-                            fm_switcher::MixSet::single(MAIN),
-                        )
-                        .map_err(EngineError::MixBank)?;
-                }
+                let _ = self
+                    .mix_bank
+                    .request_main_overlay_take_next(*channel)
+                    .map_err(EngineError::MixBank)?;
+            }
+            EngineCommand::SetOverlayOutputInclusion {
+                channel,
+                output,
+                included,
+            } => {
+                self.mix_bank
+                    .set_main_overlay_output_inclusion(*channel, *output, *included);
             }
             EngineCommand::SelectPreview(input) => {
                 self.mix_bank
@@ -4010,6 +3999,7 @@ impl Engine {
             self.runtime_generation = self.runtime_generation.checked_next()?;
         }
 
+        let overlays = self.mix_bank.main_overlays().clone();
         let (secondary_mixes, _mix_events) = self.mix_bank.advance_frame();
         let program = secondary_mixes
             .main_program_frame()
@@ -4029,7 +4019,6 @@ impl Engine {
             .mix_bank
             .mix(fm_switcher::MixId::MAIN)
             .is_some_and(|state| state.t_bar_position().is_some());
-        let overlays = self.realized_switcher.overlays().clone();
         // A plain overlay command that replaced or removed a title's source
         // ends its animation.
         let realized = &self.realized_switcher;
@@ -4096,6 +4085,7 @@ impl Engine {
                     self.realized_switcher
                         .request_overlay_off_after(*channel, 0),
                 );
+                self.mix_bank.request_main_overlay_off_after(*channel, 0);
             }
         }
         self.title_air.retain(|_, (_, air)| air.at(next).is_some());
@@ -4192,7 +4182,7 @@ impl Engine {
             return Ok(());
         }
         let titles_before = self.title_air.clone();
-        let overlays_before = self.realized_switcher.overlays().clone();
+        let overlays_before = self.mix_bank.main_overlays().clone();
         let previous_program = self.realized_switcher.program();
         let main_action = is_main_mix_command(&action).then(|| action.clone());
         if let EngineCommand::SetInputAudioStrip { input, state } = action {
@@ -4218,6 +4208,7 @@ impl Engine {
         } else if let EngineCommand::RealizeTitle(cue) = action {
             realize_title(
                 &mut self.realized_switcher,
+                &mut self.mix_bank,
                 &mut self.title_air,
                 cue,
                 frame,
@@ -4243,7 +4234,7 @@ impl Engine {
             .record_titles(&titles_before, &self.title_air);
         realized
             .motion
-            .record_channels(&overlays_before, self.realized_switcher.overlays());
+            .record_channels(&overlays_before, self.mix_bank.main_overlays());
         Ok(())
     }
 
@@ -4271,6 +4262,7 @@ impl Engine {
                 .fade_to_black_is_automatic()
             || self.realized_switcher.fade_to_black_is_automatic()
             || self.realized_switcher.overlays_in_motion()
+            || self.mix_bank.main_overlays_in_motion()
             || self
                 .titles_on_air()
                 .iter()
@@ -6568,17 +6560,13 @@ fn is_main_mix_command(command: &EngineCommand) -> bool {
             | EngineCommand::TakeOverlay { .. }
             | EngineCommand::UpdateOverlay { .. }
             | EngineCommand::OverlayOff { .. }
+            | EngineCommand::ConfigureOverlayTransition { .. }
+            | EngineCommand::ConfigureOverlayAppearance { .. }
+            | EngineCommand::QueueOverlay { .. }
             | EngineCommand::TakeNextOverlay { .. }
+            | EngineCommand::SetOverlayOutputInclusion { .. }
             | EngineCommand::RealizePlaylistCue(_)
     )
-}
-
-fn main_overlay_duration(overlay: &fm_switcher::OverlayChannelState) -> u32 {
-    if overlay.transition() == fm_switcher::OverlayTransitionKind::Fade {
-        overlay.duration_frames()
-    } else {
-        0
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -7299,6 +7287,7 @@ fn runtime_action(state: &ShowState, command: &EngineCommand) -> EngineCommand {
 /// while the Out phase plays restarts the In phase at its first frame.
 fn realize_title(
     switcher: &mut SwitcherState,
+    mix_bank: &mut fm_switcher::MixBank,
     title_air: &mut BTreeMap<InputId, (OverlayChannelId, TitleAir)>,
     cue: TitleCue,
     frame: u64,
@@ -7313,9 +7302,13 @@ fn realize_title(
     match action {
         TitleCueAction::Take => {
             let events = if timing.in_frames == 0 {
-                switcher.request_overlay_take(channel, input)?
+                let events = switcher.request_overlay_take(channel, input)?;
+                mix_bank.request_main_overlay_take(channel, input);
+                events
             } else {
-                switcher.request_overlay_cut_take(channel, input)?
+                let events = switcher.request_overlay_cut_take(channel, input)?;
+                mix_bank.request_main_overlay_cut_take(channel, input);
+                events
             };
             let air = match title_air.get(&input) {
                 Some((shown_on, air)) if *shown_on == channel => air.retake(frame),
@@ -7335,13 +7328,13 @@ fn realize_title(
             let out_frames = air.phase_frames();
             if out_frames == 0 {
                 title_air.remove(&input);
+                mix_bank.request_main_overlay_off(channel);
                 Ok(switcher.request_overlay_off(channel))
             } else {
                 title_air.insert(input, (channel, air));
-                Ok(switcher.request_overlay_off_after(
-                    channel,
-                    u32::try_from(out_frames).unwrap_or(u32::MAX),
-                ))
+                let frames = u32::try_from(out_frames).unwrap_or(u32::MAX);
+                mix_bank.request_main_overlay_off_after(channel, frames);
+                Ok(switcher.request_overlay_off_after(channel, frames))
             }
         }
     }

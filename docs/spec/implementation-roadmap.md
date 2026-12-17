@@ -2773,10 +2773,14 @@ take/update/off commands apply to Main directly, `FrameResult.program` and
 `Engine::main_program_frame` derive from the composed Main frame, and a
 per-frame switcher copy no longer overwrites Main. Native and simulated audio
 renderers source Program/Main gains from MixBank Main when present, so
-secondary mixes reading Main and Program share one audio route. The realized
-switcher remains the compatibility projection for its existing protocol,
-overlay-rendering, and snapshot surfaces. Remaining gaps: hardware acceptance
-is absent. `SW-012` remains planned.
+secondary mixes reading Main and Program share one audio route. MixBank Main
+also owns the full rich overlay channel state — transition kind and duration,
+exact motion progress, queue, appearance presets, hold-off timing, and output
+inclusion — with `FrameResult.overlays` taken from those Main channels and
+title take/off-air timings synchronized into them; the realized switcher
+remains the compatibility projection for its existing protocol and snapshot
+surfaces. Remaining gaps: hardware acceptance is absent. `SW-012` remains
+planned.
 
 
 Current implementation boundary for layer flattening (`SW-018`):
@@ -3211,7 +3215,9 @@ The engine owns a
 live `MixBank` for Main plus the configured mixes, advances it once per frame
 (so a mix-to-mix read sees the previous frame), applies interactive Main
 Preview, Cut, timed transition, manual T-bar, Fade-to-Black, and overlay
-commands directly to Main, exposes the bank frame as
+commands directly to Main, including the rich overlay transition/motion,
+queue, appearance, hold-off, and output-inclusion state, exposes the bank
+frame as
 `FrameResult.secondary_mixes`, and resolves logical outputs against it;
 `cut_secondary_mix` and `transition_secondary_mix` move a mix. Native realization now composes a
 logical output's secondary-mix background: a single input, black, a nested

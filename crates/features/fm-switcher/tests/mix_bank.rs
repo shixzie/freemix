@@ -2,10 +2,11 @@ use std::num::NonZeroU128;
 
 use fm_switcher::{
     FadeToBlackCurve, FadeToBlackTarget, MAX_MIX_BANK_INPUTS, MAX_MIX_TRANSITION_DURATION_FRAMES,
-    MAX_PENDING_MIX_EFFECTS, MAX_SECONDARY_MIXES, MIX_BANK_CAPACITY, MissingMediaFallback,
-    MixAudioSource, MixBank, MixBankCommand, MixBankError, MixBankEvent, MixConfig, MixEffect,
-    MixId, MixLayer, MixMode, MixOverlay, MixSet, MixSource, MixStingerAction, OverlayChannelId,
-    StingerSlotId, TBarPosition, TransitionKind,
+    MAX_OVERLAY_QUEUE_DEPTH, MAX_PENDING_MIX_EFFECTS, MAX_SECONDARY_MIXES, MIX_BANK_CAPACITY,
+    MissingMediaFallback, MixAudioSource, MixBank, MixBankCommand, MixBankError, MixBankEvent,
+    MixConfig, MixEffect, MixId, MixLayer, MixMode, MixOverlay, MixSet, MixSource,
+    MixStingerAction, OverlayBorderPreset, OverlayChannelId, OverlayMotion, OverlayPositionPreset,
+    OverlayTransitionKind, StingerSlotId, TBarPosition, TransitionKind,
 };
 use fm_types::InputId;
 
@@ -1519,4 +1520,99 @@ fn restored_main_fade_and_t_bar_keep_idle_endpoints() {
     );
     assert_eq!(main.mix_start_numerator, 2_500);
     assert_eq!(main.mix_end_numerator, 2_500);
+}
+
+#[test]
+fn main_rich_overlay_transition_motion_and_queue() {
+    let mut bank = bank();
+    let channel = OverlayChannelId::new(2).unwrap();
+    bank.configure_main_overlay_transition(channel, OverlayTransitionKind::Wipe, 3)
+        .unwrap();
+    bank.configure_main_overlay_appearance(
+        channel,
+        OverlayPositionPreset::TopRight,
+        OverlayBorderPreset::ThinWhite,
+    );
+    bank.set_main_overlay_output_inclusion(
+        channel,
+        fm_types::OutputId::new(NonZeroU128::new(8).unwrap()),
+        true,
+    );
+    bank.queue_main_overlay(channel, input(6)).unwrap();
+    bank.request_main_overlay_take(channel, input(5));
+
+    let overlay = bank.main_overlay(channel);
+    assert_eq!(overlay.source(), Some(input(5)));
+    assert!(overlay.is_active());
+    assert_eq!(overlay.opacity(), u8::MAX);
+    assert_eq!(overlay.transition(), OverlayTransitionKind::Wipe);
+    assert_eq!(overlay.duration_frames(), 3);
+    assert_eq!(overlay.position(), OverlayPositionPreset::TopRight);
+    assert_eq!(overlay.border(), OverlayBorderPreset::ThinWhite);
+    assert_eq!(overlay.queued_sources(), &[input(6)]);
+    assert!(overlay.is_included_in(fm_types::OutputId::new(NonZeroU128::new(8).unwrap())));
+    assert_eq!(
+        overlay.motion(),
+        Some(OverlayMotion {
+            kind: OverlayTransitionKind::Wipe,
+            entering: true,
+            numerator: 0,
+            denominator: 3,
+        })
+    );
+
+    let (frame, _) = bank.advance_frame();
+    assert_eq!(
+        frame.mix(MixId::MAIN).unwrap().overlays[channel.index()],
+        Some(MixOverlay {
+            source: MixLayer::Input(input(5)),
+            opacity: u8::MAX,
+        })
+    );
+    assert_eq!(bank.main_overlay(channel).motion().unwrap().numerator, 1);
+    bank.advance_frame();
+    assert_eq!(bank.main_overlay(channel).motion().unwrap().numerator, 2);
+    bank.advance_frame();
+    assert_eq!(bank.main_overlay(channel).motion(), None);
+    assert!(bank.main_overlay(channel).is_active());
+
+    assert_eq!(bank.request_main_overlay_take_next(channel), Ok(input(6)));
+    assert!(bank.main_overlay(channel).queued_sources().is_empty());
+    assert_eq!(
+        bank.main_overlay(channel).motion().unwrap().kind,
+        OverlayTransitionKind::Wipe
+    );
+    assert_eq!(
+        bank.request_main_overlay_take_next(channel),
+        Err(MixBankError::OverlayQueueEmpty(channel))
+    );
+}
+
+#[test]
+fn main_rich_overlay_queue_bounds_off_after_and_hold() {
+    let mut full = bank();
+    let channel = OverlayChannelId::new(4).unwrap();
+    for _ in 0..MAX_OVERLAY_QUEUE_DEPTH {
+        full.queue_main_overlay(channel, input(5)).unwrap();
+    }
+    assert_eq!(
+        full.queue_main_overlay(channel, input(5)),
+        Err(MixBankError::OverlayQueueFull {
+            channel,
+            maximum: MAX_OVERLAY_QUEUE_DEPTH,
+        })
+    );
+
+    let mut holding = bank();
+    holding.request_main_overlay_take(channel, input(5));
+    holding.request_main_overlay_off_after(channel, 2);
+    let (first, _) = holding.advance_frame();
+    assert!(holding.main_overlay(channel).is_active());
+    assert_eq!(holding.main_overlay(channel).opacity(), u8::MAX);
+    assert!(first.mix(MixId::MAIN).unwrap().overlays[channel.index()].is_some());
+    holding.advance_frame();
+    let (settled, _) = holding.advance_frame();
+    assert!(!holding.main_overlay(channel).is_active());
+    assert_eq!(holding.main_overlay(channel).opacity(), 0);
+    assert!(settled.mix(MixId::MAIN).unwrap().overlays[channel.index()].is_none());
 }
