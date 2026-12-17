@@ -175,6 +175,21 @@ fn remote_https_images_apply_and_invalid_image_uris_are_refused_whole() {
         )))
     );
 
+    let absolute = std::env::temp_dir().join("freemix-mapping logo.png");
+    let absolute = absolute.to_string_lossy().into_owned();
+    let mut path_scene = scene(&template);
+    let mut path = report();
+    path.values
+        .insert("logo".into(), TitleFieldValue::Image(absolute.clone()));
+    assert_eq!(
+        apply_title_mapping(&mut path_scene, &template, 0, &path),
+        Ok(1)
+    );
+    assert_eq!(
+        path_scene.field_value(field(4)),
+        Some(&FieldValue::Image(ImageSource::new(absolute.clone())))
+    );
+
     let mut scene = scene(&template);
     let before = scene.clone();
     for bad_uri in [
@@ -186,7 +201,11 @@ fn remote_https_images_apply_and_invalid_image_uris_are_refused_whole() {
         "file://srv/logo.png",
         "file:///srv/logo.png?x=1",
         "file:/srv/logo.png",
-        "/srv/logo.png",
+        "logos/logo.png",
+        "./logo.png",
+        "../logo.png",
+        "/srv/../logo.png",
+        "/srv/./logo.png",
     ] {
         let mut bad = report();
         bad.values

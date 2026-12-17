@@ -16,8 +16,9 @@ use fm_titles::{
 pub enum TitleMappingError {
     /// The report names a field the template does not define.
     UnknownField { field: String },
-    /// An image value is neither a project `asset://` reference, a validated
-    /// host `file://` URL, nor a public `http://`/`https://` URL.
+    /// An image value is neither a project `asset://` reference, an absolute
+    /// host path, a validated host `file://` URL, nor a public
+    /// `http://`/`https://` URL.
     InvalidAsset { field: String, asset: String },
     /// The scene refused the update (a stale revision, a duplicate field, or
     /// a value of the wrong type).
@@ -32,7 +33,7 @@ impl fmt::Display for TitleMappingError {
             }
             Self::InvalidAsset { field, asset } => write!(
                 formatter,
-                "title field {field:?} names {asset:?}, which is not a project asset URI, file URL, or http(s) image URL"
+                "title field {field:?} names {asset:?}, which is not a project asset URI, absolute host path, file URL, or http(s) image URL"
             ),
             Self::Update(error) => error.fmt(formatter),
         }

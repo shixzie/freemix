@@ -5953,7 +5953,7 @@ fn title_render_frame_fetches_remote_image_uris_with_bounded_policy() {
             "9",
             row.to_str().unwrap(),
         ]),
-        "not a project asset URI, file URL, or http(s) image URL",
+        "not a project asset URI, absolute host path, file URL, or http(s) image URL",
     );
     fs::remove_dir_all(context.root).unwrap();
 }
@@ -6068,6 +6068,81 @@ fn title_render_frame_reads_file_image_uris_with_bounded_policy() {
     );
     assert_ne!(fs::read(&missing).unwrap(), image_golden());
 
+    // An absolute host path (with a space) is accepted without a file://
+    // scheme and read under the same bounded regular-file policy.
+    let host_path = host.to_string_lossy().into_owned();
+    fs::write(
+        &row,
+        format!(r#"{{"Logo": "{}"}}"#, host_path.replace('\\', "\\\\")),
+    )
+    .unwrap();
+    assert_success(&invoke(&[
+        "title-apply-row",
+        context.project_path(),
+        "9",
+        row.to_str().unwrap(),
+    ]));
+    let path_audit = invoke(&["asset-audit", context.project_path()]);
+    assert_success(&path_audit);
+    assert_eq!(stdout(&path_audit), "asset-audit: clean");
+    let path_exported = context.root.join("portable-path.freemix");
+    assert_success(&invoke(&[
+        "project-export-bundle",
+        context.project_path(),
+        path_exported.to_str().unwrap(),
+    ]));
+    let path_output = context.root.join("path.ppm");
+    let rendered = invoke(&[
+        "title-render-frame",
+        context.project_path(),
+        "9",
+        "--phase",
+        "in",
+        "--frame",
+        "0",
+        path_output.to_str().unwrap(),
+    ]);
+    assert_success(&rendered);
+    let report = stdout(&rendered);
+    assert!(!report.contains("placeholder image"), "{report}");
+    assert_eq!(fs::read(&path_output).unwrap(), image_golden());
+
+    // A missing absolute host path keeps the placeholder and names the field.
+    let missing_host = context.root.join("missing host.png");
+    let missing_host_path = missing_host.to_string_lossy().into_owned();
+    fs::write(
+        &row,
+        format!(
+            r#"{{"Logo": "{}"}}"#,
+            missing_host_path.replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    assert_success(&invoke(&[
+        "title-apply-row",
+        context.project_path(),
+        "9",
+        row.to_str().unwrap(),
+    ]));
+    let missing_path_output = context.root.join("missing-path.ppm");
+    let rendered = invoke(&[
+        "title-render-frame",
+        context.project_path(),
+        "9",
+        "--phase",
+        "in",
+        "--frame",
+        "0",
+        missing_path_output.to_str().unwrap(),
+    ]);
+    assert_success(&rendered);
+    let report = stdout(&rendered);
+    assert!(
+        report.contains(&format!("placeholder image: field 1 {missing_host_path}")),
+        "{report}"
+    );
+    assert_ne!(fs::read(&missing_path_output).unwrap(), image_golden());
+
     // Parent traversal in a file URL is refused when the row maps.
     fs::write(&row, r#"{"Logo": "file:///srv/../logo.png"}"#).unwrap();
     assert_failure_contains(
@@ -6077,8 +6152,21 @@ fn title_render_frame_reads_file_image_uris_with_bounded_policy() {
             "9",
             row.to_str().unwrap(),
         ]),
-        "not a project asset URI, file URL, or http(s) image URL",
+        "not a project asset URI, absolute host path, file URL, or http(s) image URL",
     );
+    // Relative and traversal host paths are refused when the row maps.
+    for bad_path in ["logos/logo.png", "/srv/../logo.png"] {
+        fs::write(&row, format!(r#"{{"Logo": "{bad_path}"}}"#)).unwrap();
+        assert_failure_contains(
+            &invoke(&[
+                "title-apply-row",
+                context.project_path(),
+                "9",
+                row.to_str().unwrap(),
+            ]),
+            "not a project asset URI, absolute host path, file URL, or http(s) image URL",
+        );
+    }
     fs::remove_dir_all(context.root).unwrap();
 }
 

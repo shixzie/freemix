@@ -4834,12 +4834,15 @@ so a client keeps its placeholder instead of seeing invented video:
   by `fm-codec-image`, at most 64 kept per template (a new one past that
   evicts the least recently drawn image the render does not need, which
   reloads when drawn again). A field image URI may be a bundle `asset://`
-  reference, a validated host `file://` URL, or a public `http://`/`https://`
-  URL (image URI policy: 2048 bytes, no whitespace or control characters; a
-  `file://` URL allows an empty or `localhost` authority, an absolute path,
-  strict percent decoding, and rejects traversal components, queries, and
-  fragments). Local files open only as regular files within the 32 MiB
-  encoded bound. Remote image URIs are fetched through the daemon's bounded
+  reference, an absolute host path, a validated host `file://` URL, or a
+  public `http://`/`https://` URL (URL policy: 2048 bytes, no whitespace or
+  control characters; a `file://` URL allows an empty or `localhost`
+  authority, an absolute path, strict percent decoding, and rejects traversal
+  components, queries, and fragments; an absolute host path follows the host
+  platform's path rules, is at most 2048 bytes, and rejects control
+  characters and `.`/`..` components). Local files open only as regular files
+  within the 32 MiB encoded bound. Remote image URIs are fetched through the
+  daemon's bounded
   HTTP client: three-second connect and five-second read timeouts,
   four-megabyte response cap, at most three redirects, rustls HTTPS with
   Mozilla roots, and refusal of non-public destination addresses on every

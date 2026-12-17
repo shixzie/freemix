@@ -12,16 +12,18 @@
 //! Image assets load on demand, at render time (in `freemixd` therefore off
 //! the session loop): every image URI a render needs (a template default or
 //! a field value, including one an operator changed at runtime) is read from
-//! the project store, read from a validated host `file://` URL, or fetched
-//! from a public `http://`/`https://` URL through [`http_fetch`], bounded to
-//! [`MAX_TITLE_IMAGE_ENCODED_BYTES`] encoded and
+//! the project store, read from a validated host `file://` URL or absolute
+//! host path, or fetched from a public `http://`/`https://` URL through
+//! [`http_fetch`], bounded to [`MAX_TITLE_IMAGE_ENCODED_BYTES`] encoded and
 //! [`fm_titles::MAX_IMAGE_ASSET_BYTES`] decoded, decoded by `fm-codec-image`
 //! (PNG or JPEG), premultiplied, and kept in the template's catalog. Remote
 //! and file URIs use the image URI policy (http/https/file, at most 2048
 //! bytes, no whitespace or control characters); a `file://` path must be
 //! absolute and must not use traversal, queries, fragments, bad percent
-//! escapes, or a host other than empty/`localhost`, and is opened only when
-//! it is a regular file within the encoded size bound. Remote URIs also use
+//! escapes, or a host other than empty/`localhost`; an absolute host path is
+//! at most 2048 bytes with no control characters or `.`/`..` components and
+//! is not percent-decoded. Local files are opened only when they are regular
+//! files within the encoded size bound. Remote URIs also use
 //! the shared HTTP client's public-address, redirect, timeout, and body-size
 //! bounds, and a successfully decoded remote image is cached on disk under
 //! the project bundle's `cache/title-images` directory (bounded by entry
@@ -112,9 +114,10 @@ pub const MAX_TITLE_IMAGE_ATTEMPTS: usize = 4 * fm_titles::MAX_IMAGE_ASSETS;
 
 /// Normalizes one title image URI accepted by mapping and rendering:
 /// either a strict project `asset://` reference, a validated host `file://`
-/// URL, or a public `http://` / `https://` URL passing the image URI policy.
-/// Other schemes, paths, whitespace, control characters, invalid file URLs,
-/// and over-long references return `None`.
+/// URL, an absolute host filesystem path, or a public `http://` / `https://`
+/// URL passing the image URI policy. Other schemes, relative paths,
+/// traversal paths, control characters, invalid file URLs, and over-long
+/// references return `None`.
 #[must_use]
 pub fn normalize_title_image_uri(uri: &str) -> Option<String> {
     if fm_persistence::validate_asset_uri(uri).is_ok() {
@@ -125,15 +128,17 @@ pub fn normalize_title_image_uri(uri: &str) -> Option<String> {
         allow_paths: false,
         max_bytes: 2048,
     };
-    let normalized = policy.check(uri).ok()?;
-    if normalized.starts_with("https://") || normalized.starts_with("http://") {
-        return Some(normalized);
+    if let Ok(normalized) = policy.check(uri) {
+        if normalized.starts_with("https://") || normalized.starts_with("http://") {
+            return Some(normalized);
+        }
+        if normalized.starts_with("file://") {
+            fm_data::file_image_uri_path(&normalized)?;
+            return Some(normalized);
+        }
     }
-    if normalized.starts_with("file://") {
-        fm_data::file_image_uri_path(&normalized)?;
-        return Some(normalized);
-    }
-    None
+    fm_data::host_image_path(uri)?;
+    Some(uri.trim().to_owned())
 }
 
 /// One loaded template and the assets it renders with.
@@ -477,9 +482,9 @@ impl TitleAssets {
     }
 }
 
-/// Reads one bounded regular image file: a host `file://` target or a bundle
-/// asset. Directories, devices, pipes, and files larger than the encoded
-/// title image bound are refused before reading.
+/// Reads one bounded regular image file: a host `file://` target, absolute
+/// host path, or bundle asset. Directories, devices, pipes, and files larger
+/// than the encoded title image bound are refused before reading.
 #[cfg(feature = "images")]
 fn read_image_file(path: &std::path::Path) -> Option<Vec<u8>> {
     let limit = u64::try_from(MAX_TITLE_IMAGE_ENCODED_BYTES).ok()?;
@@ -510,6 +515,9 @@ fn read_image_encoded(store: &ProjectStore, uri: &str) -> Option<(Vec<u8>, bool)
     }
     if normalized.starts_with("file://") {
         let path = fm_data::file_image_uri_path(&normalized)?;
+        return read_image_file(&path).map(|encoded| (encoded, false));
+    }
+    if let Some(path) = fm_data::host_image_path(&normalized) {
         return read_image_file(&path).map(|encoded| (encoded, false));
     }
     if let Some(cached) = image_cache::read(store, &normalized) {
@@ -1466,6 +1474,14 @@ mod tests {
             normalize_title_image_uri("FILE:///srv/logo.png"),
             Some("file:///srv/logo.png".into())
         );
+        let raw = host.to_string_lossy().into_owned();
+        assert_eq!(normalize_title_image_uri(&raw), Some(raw.clone()));
+        let rendered = render_title_at(&assets, input, &title(&raw), frame_zero(), 64, 36).unwrap();
+        for (x, y) in [(8, 8), (23, 15), (16, 12)] {
+            assert_eq!(pixel(&rendered, x, y), [100, 50, 25, 128], "({x}, {y})");
+        }
+        let traversal = format!("{}/../host logo.png", directory.path().display());
+        assert_eq!(normalize_title_image_uri(&traversal), None);
         for bad in [
             "file://example.test/srv/logo.png",
             "file:///srv/../logo.png",
@@ -1473,7 +1489,9 @@ mod tests {
             "file:///srv/logo.png?x=1",
             "file:///srv/logo%ZZ.png",
             "file:logo.png",
-            "/srv/logo.png",
+            "srv/logo.png",
+            "./srv/logo.png",
+            "../srv/logo.png",
         ] {
             assert_eq!(normalize_title_image_uri(bad), None, "{bad}");
         }
@@ -1482,6 +1500,15 @@ mod tests {
         let missing = format!("file://{}/missing.png", directory.path().display());
         let rendered =
             render_title_at(&assets, input, &title(&missing), frame_zero(), 64, 36).unwrap();
+        assert_ne!(pixel(&rendered, 8, 8), [100, 50, 25, 128]);
+        assert_ne!(pixel(&rendered, 8, 8), [0; 4]);
+        let missing_raw = directory
+            .path()
+            .join("missing raw.png")
+            .to_string_lossy()
+            .into_owned();
+        let rendered =
+            render_title_at(&assets, input, &title(&missing_raw), frame_zero(), 64, 36).unwrap();
         assert_ne!(pixel(&rendered, 8, 8), [100, 50, 25, 128]);
         assert_ne!(pixel(&rendered, 8, 8), [0; 4]);
     }

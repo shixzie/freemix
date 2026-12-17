@@ -8,9 +8,9 @@
 //! data bindings use) and written through `fm-title-render`'s mapping bridge
 //! onto the project's stored field set, so a row that names an unknown field,
 //! carries an invalid image URI (a bundle `asset://` reference, validated
-//! host `file://` URL, or public `http(s)://` URL are accepted), or fails coercion leaves the bundle
-//! untouched. `--keep-live` keeps the stored value of each failed field and
-//! applies the rest.
+//! host `file://` URL, absolute host path, or public `http(s)://` URL are
+//! accepted), or fails coercion leaves the bundle untouched. `--keep-live`
+//! keeps the stored value of each failed field and applies the rest.
 
 use std::{
     collections::BTreeMap,

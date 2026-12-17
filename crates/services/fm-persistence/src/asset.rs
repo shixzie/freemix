@@ -284,10 +284,14 @@ pub(crate) fn folder_slideshow_uris(project: &Project) -> std::collections::BTre
         .collect()
 }
 
-/// Whether `uri` is a public `http://`/`https://` image reference or a
-/// validated host `file://` image URL, rather than a bundle `asset://` URI.
-/// External images are left in the project by asset audit and bundle export.
+/// Whether `uri` is a public `http://`/`https://` image reference, a
+/// validated host `file://` image URL, or an absolute host path, rather than
+/// a bundle `asset://` URI. External images are left in the project by asset
+/// audit and bundle export.
 pub(crate) fn is_external_image_uri(uri: &str) -> bool {
+    if fm_data::host_image_path(uri).is_some() {
+        return true;
+    }
     let policy = fm_data::ImageUriPolicy {
         allowed_schemes: vec!["https".to_owned(), "http".to_owned(), "file".to_owned()],
         allow_paths: false,

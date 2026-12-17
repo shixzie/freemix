@@ -11,7 +11,8 @@ use fm_data::{
     PreviewError, PreviewState, RowBindingError, RowCursor, RowNavigation, SignStyle, StagePolicy,
     TimeZoneDatabase, TimeZoneDatabaseError, Timestamp, TitleColor, TitleFieldBinding,
     TitleFieldKind, TitleFieldStatus, TitleFieldValue, TitleMapper, Transform, TruthyRule,
-    UtcOffset, VisibilityError, VisibilityRule, file_image_uri_path, parse_json, rows_at,
+    UtcOffset, VisibilityError, VisibilityRule, file_image_uri_path, host_image_path, parse_json,
+    rows_at,
 };
 
 fn path(text: &str) -> DataPath {
@@ -599,6 +600,36 @@ fn image_uris_validate_scheme_length_and_characters() {
         "https://example.test/logo.png",
     ] {
         assert_eq!(file_image_uri_path(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn host_image_paths_validate_absolute_bounded_paths() {
+    let absolute = std::env::temp_dir().join("fm-data host logo.png");
+    let absolute_text = absolute.to_string_lossy().into_owned();
+    assert_eq!(host_image_path(&absolute_text), Some(absolute.clone()));
+    assert_eq!(
+        host_image_path(&format!("  {absolute_text}  ")),
+        Some(absolute.clone())
+    );
+    let traversal = format!(
+        "{}{}..{}logo.png",
+        absolute_text,
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR
+    );
+    assert_eq!(host_image_path(&traversal), None);
+    assert_eq!(host_image_path(&format!("{absolute_text}\0")), None);
+    for bad in [
+        "logos/a.png",
+        "./logo.png",
+        "../logo.png",
+        "",
+        "   ",
+        "file:///srv/logo.png",
+        "https://example.test/logo.png",
+    ] {
+        assert_eq!(host_image_path(bad), None, "{bad}");
     }
 }
 

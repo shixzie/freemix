@@ -306,6 +306,35 @@ pub fn file_image_uri_path(uri: &str) -> Option<PathBuf> {
     Some(path)
 }
 
+/// Parses an absolute host filesystem path image reference under the bounded
+/// local-file policy: the trimmed text must be a non-empty absolute path no
+/// longer than 2048 bytes, with no control characters, current-directory, or
+/// parent-directory components. Path syntax follows the host platform (Unix
+/// roots, Windows drive and UNC paths); percent escapes are literal and the
+/// path is not opened or canonicalized.
+#[must_use]
+pub fn host_image_path(uri: &str) -> Option<PathBuf> {
+    let text = uri.trim();
+    if text.is_empty()
+        || text.len() > 2048
+        || text.chars().any(char::is_control)
+        || text
+            .split(['/', '\\'])
+            .any(|segment| segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let path = PathBuf::from(text);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
 fn percent_decode_strict(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());

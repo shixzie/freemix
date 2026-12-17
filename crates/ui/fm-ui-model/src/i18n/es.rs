@@ -3551,7 +3551,7 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (Msg::TitleColorPickHover, t("Elegir un color")),
     (
         Msg::TitleImageHint,
-        t("URI de recurso, URL de archivo o URL http(s)"),
+        t("URI de recurso, ruta absoluta, URL de archivo o URL http(s)"),
     ),
     (Msg::TitleMine, t("MÍO")),
     (Msg::TitleTheirs, t("SUYO")),
@@ -4291,7 +4291,7 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::TitleImageFieldHover,
         t(
-            "URI de recurso de imagen, URL de archivo local o URL http(s) pública que el título muestra en el campo",
+            "URI de recurso de imagen, ruta absoluta local, URL de archivo local o URL http(s) pública que el título muestra en el campo",
         ),
     ),
     (

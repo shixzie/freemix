@@ -36,7 +36,7 @@ pub use bind::{
     BindingConfigError, BindingError, BindingFieldReport, BindingKind, BindingReport, BindingSet,
     BindingStatus, BoundValue, BoundValueKind, CompareOp, DataBinding, ImageUriError,
     ImageUriPolicy, RowBindingError, TruthyRule, VisibilityError, VisibilityRule,
-    file_image_uri_path,
+    file_image_uri_path, host_image_path,
 };
 pub use cache::{BoundedCache, CacheError, Clock, ManualClock};
 pub use feed::{FeedError, parse_feed};
