@@ -147,6 +147,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for (from, to) in &report.animation_presets {
         println!("animation_preset {from} -> {to}");
     }
+    for (from, to) in &report.playlist_entries {
+        println!("playlist_entry {from} -> {to}");
+    }
+    for (from, to) in &report.reels {
+        println!("reel {from} -> {to}");
+    }
     for renamed in &report.renamed_inputs {
         println!(
             "renamed input {}: {:?} -> {:?}",
@@ -225,6 +231,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     }
     if report.skipped.live_lan {
         println!("not appended: live_lan");
+    }
+    if report.skipped.replay_settings {
+        println!("not appended: replay_settings");
+    }
+    if report.skipped.playlist_loop {
+        println!("not appended: playlist_loop");
     }
     let skipped = report.skipped;
     if skipped.outputs + skipped.audio_buses + skipped.stream_targets + skipped.stingers > 0

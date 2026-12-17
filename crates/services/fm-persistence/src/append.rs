@@ -41,16 +41,19 @@ use fm_model::{
     InputKind, InputLifecycle, LogicalAudioMap, LogicalMultiViewCell, LogicalOutputConfig,
     LogicalOutputSlot, LogicalOutputSource, LutId, MAX_ANIMATION_PRESET_NAME_BYTES, MAX_CRAWLS,
     MAX_GRADE_NAME_BYTES, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS,
-    MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER, MAX_PREVIEW_STATES, MAX_PROJECT_ANIMATION_PRESETS,
-    MAX_SCOREBOARDS, MAX_SECONDARY_MIXES, MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS,
-    MixNumber, Project, ProjectGrade, ProjectLut, Scene, SecondaryMixConfig, SecondaryMixSource,
-    SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId, TRANSITION_FAVORITE_COUNT,
-    TransitionEffect, TransitionFavorite, TransitionFavorites, UserAnimationPreset, lut_asset_uri,
-    lut_id_from_uri,
+    MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER, MAX_PLAYLIST_ENTRIES, MAX_PREVIEW_STATES,
+    MAX_PROJECT_ANIMATION_PRESETS, MAX_SCOREBOARDS, MAX_SECONDARY_MIXES,
+    MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber, PlaylistEntry, PlaylistLoop,
+    PlaylistTransition, Project, ProjectGrade, ProjectLut, Scene, SecondaryMixConfig,
+    SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId,
+    TRANSITION_FAVORITE_COUNT, TransitionEffect, TransitionFavorite, TransitionFavorites,
+    UserAnimationPreset, lut_asset_uri, lut_id_from_uri,
 };
 use fm_types::alert_rules::AlertRuleSetting;
 use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
 use fm_types::live_lan::{LiveLanConfig, LiveLanSource};
+use fm_types::reel::{MAX_REELS, ReelClip, ReelSpec};
+use fm_types::replay::ReplaySettings;
 use fm_types::{BusId, InputId, MAX_INPUT_NAME_BYTES, OutputId, SceneId};
 
 use crate::{
@@ -122,6 +125,12 @@ pub struct SkippedContent {
     /// Whether a non-default source `LiveLAN` configuration was left behind
     /// because the target already has one.
     pub live_lan: bool,
+    /// Whether non-default source replay settings were left behind because
+    /// the target already has non-default replay settings.
+    pub replay_settings: bool,
+    /// Whether a non-default source playlist loop mode was left behind
+    /// because the target playlist already has entries.
+    pub playlist_loop: bool,
 }
 
 /// Everything an append changed or declined to change.
@@ -150,6 +159,10 @@ pub struct AppendReport {
     pub input_categories: Vec<(InputCategoryId, InputCategoryId)>,
     /// Source animation preset id to its new target id, in source order.
     pub animation_presets: Vec<(AnimationPresetId, AnimationPresetId)>,
+    /// Source playlist entry id to its new target id, in source order.
+    pub playlist_entries: Vec<(u64, u64)>,
+    /// Source highlight reel id to its new target id, in source order.
+    pub reels: Vec<(u64, u64)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
     pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
@@ -223,6 +236,8 @@ impl ProjectStore {
             display_outputs: Vec::new(),
             input_categories: Vec::new(),
             animation_presets: Vec::new(),
+            playlist_entries: Vec::new(),
+            reels: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
             renamed_audio_buses: Vec::new(),
@@ -321,6 +336,15 @@ impl ProjectStore {
         append_transition_favorites(&mut project, incoming, &stinger_map, &mut report)?;
         append_alert_rules(&mut project, incoming, &mut report);
         append_live_lan(&mut project, incoming, &output_map, &mut report);
+        append_playlist(
+            &mut project,
+            incoming,
+            &input_map,
+            &stinger_map,
+            &mut report,
+        )?;
+        append_replay_settings(&mut project, incoming, &input_map, &mut report);
+        append_reels(&mut project, incoming, &input_map, &mut report)?;
         append_main_mix(&mut project, incoming, &input_map, &mut report);
         self.append_grading(
             &mut project,
@@ -1524,6 +1548,140 @@ fn append_live_lan(
         pin: source.pin.clone(),
     };
     project.restore_live_lan(mapped);
+}
+
+/// Appends the source playlist's entries under fresh ids, remapping entry
+/// inputs and Stinger transition slots, and carries its loop mode when the
+/// target playlist has no entries. Target playback state stays untouched.
+fn append_playlist(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    stinger_map: &BTreeMap<StingerSlotNumber, StingerSlotNumber>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    let source = incoming.playlist();
+    let target_had_entries = !project.playlist().entries.is_empty();
+    if source.entries.is_empty() && source.loop_mode == PlaylistLoop::Off {
+        return Ok(());
+    }
+    let mut playlist = project.playlist().clone();
+    let mut next_id = playlist
+        .entries
+        .iter()
+        .map(|entry| entry.id)
+        .max()
+        .map_or(Some(1), |max| max.checked_add(1));
+    for entry in &source.entries {
+        if playlist.entries.len() >= MAX_PLAYLIST_ENTRIES {
+            return Err(BundleError::AppendLimit {
+                entity: "playlist entries",
+                maximum: MAX_PLAYLIST_ENTRIES,
+            });
+        }
+        let id = next_id.ok_or(BundleError::IdSpaceExhausted)?;
+        next_id = id.checked_add(1);
+        let stinger_slot = entry.transition.stinger_slot.map(|slot| {
+            StingerSlotNumber::new(slot)
+                .and_then(|slot| stinger_map.get(&slot).copied())
+                .map_or(slot, StingerSlotNumber::number)
+        });
+        playlist.entries.push(PlaylistEntry {
+            id,
+            input: input_map[&entry.input],
+            duration_frames: entry.duration_frames,
+            follow_media: entry.follow_media,
+            transition: PlaylistTransition {
+                kind: entry.transition.kind,
+                duration_frames: entry.transition.duration_frames,
+                stinger_slot,
+            },
+            enabled: entry.enabled,
+        });
+        report.playlist_entries.push((entry.id, id));
+    }
+    if !target_had_entries {
+        playlist.loop_mode = source.loop_mode;
+    } else if source.loop_mode != PlaylistLoop::Off && source.loop_mode != playlist.loop_mode {
+        report.skipped.playlist_loop = true;
+    }
+    project.set_playlist(playlist);
+    Ok(())
+}
+
+/// Carries non-default source replay settings when the target has defaults,
+/// remapping their recorded input angles.
+fn append_replay_settings(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    report: &mut AppendReport,
+) {
+    let source = incoming.replay();
+    if *source == ReplaySettings::default() {
+        return;
+    }
+    if *project.replay() != ReplaySettings::default() {
+        report.skipped.replay_settings = true;
+        return;
+    }
+    project.restore_replay(ReplaySettings {
+        sources: source
+            .sources
+            .iter()
+            .map(|input| input_map[input])
+            .collect(),
+        retention_seconds: source.retention_seconds,
+        storage_root: source.storage_root.clone(),
+        auto_return: source.auto_return,
+        transition: source.transition,
+    });
+}
+
+/// Appends the source's highlight reels under fresh ids, remapping clip
+/// angles.
+fn append_reels(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    if incoming.reels().is_empty() {
+        return Ok(());
+    }
+    let mut reels = project.reels().to_vec();
+    let mut next_id = reels
+        .iter()
+        .map(|reel| reel.id)
+        .max()
+        .map_or(Some(1), |max| max.checked_add(1));
+    for reel in incoming.reels() {
+        if reels.len() >= MAX_REELS {
+            return Err(BundleError::AppendLimit {
+                entity: "highlight reels",
+                maximum: MAX_REELS,
+            });
+        }
+        let id = next_id.ok_or(BundleError::IdSpaceExhausted)?;
+        next_id = id.checked_add(1);
+        let clips = reel
+            .clips
+            .iter()
+            .map(|clip| ReelClip {
+                angle: input_map[&clip.angle],
+                ..*clip
+            })
+            .collect();
+        reels.push(ReelSpec {
+            id,
+            name: reel.name.clone(),
+            clips,
+            music: reel.music.clone(),
+        });
+        report.reels.push((reel.id, id));
+    }
+    project.restore_reels(reels);
+    Ok(())
 }
 
 /// Carries the source's main mix when the target has none; otherwise the

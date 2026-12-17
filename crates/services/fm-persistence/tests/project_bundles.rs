@@ -1464,12 +1464,14 @@ fn append_remaps_outputs_buses_streams_stingers_and_keeps_target_singletons() {
 #[test]
 fn append_carries_animation_presets_alert_rules_favorites_and_live_lan() {
     use fm_model::{
-        AudioBus, Output, StartupPolicy, StingerAudioPolicy, StingerConfig,
-        StingerMissingMediaFallback, StingerSlotNumber, TransitionEffect, TransitionFavorite,
-        TransitionFavorites,
+        AudioBus, Output, PlaylistEntry, PlaylistLoop, PlaylistTransition, PlaylistTransitionKind,
+        StartupPolicy, StingerAudioPolicy, StingerConfig, StingerMissingMediaFallback,
+        StingerSlotNumber, TransitionEffect, TransitionFavorite, TransitionFavorites,
     };
     use fm_types::alert_rules::{AlertRuleSetting, HealthAlertRule};
     use fm_types::live_lan::{LiveLanConfig, LiveLanSource};
+    use fm_types::reel::{ReelClip, ReelSpec};
+    use fm_types::replay::ReplaySettings;
 
     let simulated = |id: u128, name: &str| Input {
         id: input_id(id),
@@ -1584,6 +1586,46 @@ fn append_carries_animation_presets_alert_rules_favorites_and_live_lan() {
             ..AlertRuleSetting::default_for(HealthAlertRule::DiskLow)
         })
         .unwrap();
+    source.set_playlist(fm_model::Playlist {
+        loop_mode: PlaylistLoop::All,
+        entries: vec![PlaylistEntry {
+            id: 5,
+            input: input_id(10),
+            duration_frames: 100,
+            follow_media: false,
+            transition: PlaylistTransition {
+                kind: PlaylistTransitionKind::Stinger,
+                duration_frames: 10,
+                stinger_slot: Some(1),
+            },
+            enabled: true,
+        }],
+        ..fm_model::Playlist::default()
+    });
+    source
+        .set_replay(ReplaySettings {
+            sources: vec![input_id(10)],
+            retention_seconds: 120,
+            auto_return: Some(10),
+            ..ReplaySettings::default()
+        })
+        .unwrap();
+    source
+        .set_reel(ReelSpec {
+            id: 7,
+            name: "Highlights".into(),
+            clips: vec![ReelClip {
+                event: 1,
+                angle: input_id(10),
+                trim_in_frames: 0,
+                trim_out_frames: 0,
+                speed_percent: 100,
+                reverse: false,
+                dissolve_frames: 0,
+            }],
+            music: None,
+        })
+        .unwrap();
     let source = stored(source);
     source_store.save(&source).unwrap();
 
@@ -1599,8 +1641,34 @@ fn append_carries_animation_presets_alert_rules_favorites_and_live_lan() {
             ..SkippedContent::default()
         }
     );
+    assert_eq!(report.playlist_entries, [(5, 1)]);
+    assert_eq!(report.reels, [(7, 1)]);
 
     let project = appended.project();
+    let playlist = project.playlist();
+    assert_eq!(playlist.loop_mode, PlaylistLoop::All);
+    assert_eq!(playlist.entries.len(), 1);
+    assert_eq!(playlist.entries[0].id, 1);
+    assert_eq!(playlist.entries[0].input, input_id(2));
+    assert_eq!(
+        playlist.entries[0].transition,
+        PlaylistTransition {
+            kind: PlaylistTransitionKind::Stinger,
+            duration_frames: 10,
+            stinger_slot: Some(2),
+        }
+    );
+    assert_eq!(project.replay().sources, [input_id(2)]);
+    assert_eq!(project.replay().retention_seconds, 120);
+    assert_eq!(project.replay().auto_return, Some(10));
+    assert_eq!(project.reels().len(), 1);
+    assert_eq!(
+        (project.reels()[0].id, project.reels()[0].name.as_str()),
+        (1, "Highlights")
+    );
+    assert_eq!(project.reels()[0].clips.len(), 1);
+    assert_eq!(project.reels()[0].clips[0].angle, input_id(2));
+    assert_eq!(project.reels()[0].clips[0].event, 1);
     let favorites = project.transition_favorites().slots();
     assert_eq!(
         favorites[0].effect(),
