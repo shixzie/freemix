@@ -99,6 +99,8 @@ pub enum BundleError {
     PtzPresets(fm_ptz::PresetVirtualInputDocumentError),
     /// The merged PTZ preset document exceeds project bounds.
     PtzPresetsDocument(fm_model::PtzPresetsDocumentError),
+    /// A controlled bundle operation was cancelled by its caller.
+    Cancelled,
     /// Appending would exceed a target entity limit.
     AppendLimit {
         entity: &'static str,
@@ -182,6 +184,7 @@ impl fmt::Display for BundleError {
                     "appended PTZ preset document is invalid: {error}"
                 )
             }
+            Self::Cancelled => formatter.write_str("bundle operation cancelled"),
             Self::AppendLimit { entity, maximum } => write!(
                 formatter,
                 "appending would exceed the target's {entity} limit of {maximum}"

@@ -28,7 +28,9 @@ pub use autosave::{
     AutosaveError, AutosaveGeneration, AutosaveRecovery, AutosaveRejection, AutosaveWrite,
     DEFAULT_AUTOSAVE_GENERATIONS, MAX_AUTOSAVE_GENERATIONS,
 };
-pub use bundle::{BundleExport, BundledAsset};
+pub use bundle::{
+    BundleControl, BundleExport, BundlePhase, BundleProgress, BundledAsset, NoBundleControl,
+};
 pub use digest::ContentDigest;
 pub use fm_preset_file::{
     ANIMATION_PRESET_EXTENSION, AnimationPresetFile, ExportedGradeLut, GRADE_PRESET_EXTENSION,

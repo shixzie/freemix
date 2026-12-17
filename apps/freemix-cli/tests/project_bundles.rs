@@ -314,6 +314,34 @@ fn export_bundle_copies_referenced_media_and_never_overwrites() {
     assert_eq!(load(&portable), load(&show));
     assert_eq!(fs::read(portable.join("assets/clip.ppm")).unwrap(), b"clip");
     assert!(!portable.join("assets/unused.ppm").exists());
+
+    let progress_destination = root.path("portable-progress.freemix");
+    let progress = assert_success(&run(&[
+        "project-export-bundle",
+        text(&show),
+        text(&progress_destination),
+        "--progress",
+    ]));
+    assert!(progress.contains("progress phase=scanning"), "{progress}");
+    assert!(
+        progress.contains("progress phase=copying copied=1/1 bytes=4"),
+        "{progress}"
+    );
+    assert!(progress.contains("progress phase=complete"), "{progress}");
+    assert_eq!(load(&progress_destination), load(&show));
+
+    let cancel_file = root.path("cancel-export");
+    fs::write(&cancel_file, b"stop").unwrap();
+    let cancelled_destination = root.path("cancelled.freemix");
+    let cancelled = run(&[
+        "project-export-bundle",
+        text(&show),
+        text(&cancelled_destination),
+        "--cancel-file",
+        text(&cancel_file),
+    ]);
+    assert_failure_contains(&cancelled, "bundle operation cancelled");
+    assert!(!cancelled_destination.exists());
     assert!(!portable.join("autosave").exists());
 
     let before = fs::read(portable.join("project.json")).unwrap();

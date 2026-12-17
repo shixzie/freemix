@@ -31,6 +31,56 @@ use crate::{
 
 const MAX_PORTABLE_SUFFIX: u32 = 10_000;
 
+/// A stage of a controlled portable-bundle operation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum BundlePhase {
+    Scanning,
+    Copying,
+    Saving,
+    Publishing,
+    Complete,
+}
+
+impl BundlePhase {
+    /// Stable lowercase progress token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Scanning => "scanning",
+            Self::Copying => "copying",
+            Self::Saving => "saving",
+            Self::Publishing => "publishing",
+            Self::Complete => "complete",
+        }
+    }
+}
+
+/// One progress snapshot from a controlled portable-bundle operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BundleProgress {
+    pub phase: BundlePhase,
+    pub assets_done: usize,
+    pub assets_total: usize,
+    pub bytes_copied: u64,
+}
+
+/// Cooperative cancellation and progress hooks for bundle operations.
+pub trait BundleControl {
+    /// Whether the operation should stop with [`BundleError::Cancelled`].
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+
+    /// Receives one ordered progress snapshot per stage or copied asset.
+    fn progress(&mut self, _progress: BundleProgress) {}
+}
+
+/// A no-op [`BundleControl`] for uncontrolled operations.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoBundleControl;
+
+impl BundleControl for NoBundleControl {}
+
 /// One asset copied into a new bundle.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BundledAsset {
@@ -72,7 +122,23 @@ impl ProjectStore {
         &self,
         destination: &ProjectStore,
     ) -> Result<BundleExport, BundleError> {
-        export_bundle(self, destination, Ok)
+        export_bundle(self, destination, Ok, &mut NoBundleControl)
+    }
+
+    /// Writes a self-contained copy with progress updates and cooperative
+    /// cancellation. Cancellation removes the staging directory and leaves
+    /// `destination` untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BundleError::Cancelled`] when `control` cancels, and the same
+    /// errors as [`Self::export_portable_bundle`].
+    pub fn export_portable_bundle_controlled(
+        &self,
+        destination: &ProjectStore,
+        control: &mut dyn BundleControl,
+    ) -> Result<BundleExport, BundleError> {
+        export_bundle(self, destination, Ok, control)
     }
 
     /// Creates a new project bundle at `destination` from this template
@@ -95,23 +161,59 @@ impl ProjectStore {
         project_id: ProjectId,
         name: &str,
     ) -> Result<BundleExport, BundleError> {
-        export_bundle(self, destination, |stored| {
-            if stored.project().id() == project_id {
-                return Err(BundleError::TemplateIdentityReused);
-            }
-            let mut project = stored.project().clone().with_id(project_id);
-            project
-                .rename_project(name.to_owned())
-                .map_err(|_| BundleError::EmptyName)?;
-            Ok(stored.without_history().with_project(project)?)
-        })
+        self.instantiate_template_controlled(destination, project_id, name, &mut NoBundleControl)
+    }
+
+    /// Creates a new project bundle from this template with progress updates
+    /// and cooperative cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BundleError::Cancelled`] when `control` cancels, and the same
+    /// errors as [`Self::instantiate_template`].
+    pub fn instantiate_template_controlled(
+        &self,
+        destination: &ProjectStore,
+        project_id: ProjectId,
+        name: &str,
+        control: &mut dyn BundleControl,
+    ) -> Result<BundleExport, BundleError> {
+        export_bundle(
+            self,
+            destination,
+            |stored| {
+                if stored.project().id() == project_id {
+                    return Err(BundleError::TemplateIdentityReused);
+                }
+                let mut project = stored.project().clone().with_id(project_id);
+                project
+                    .rename_project(name.to_owned())
+                    .map_err(|_| BundleError::EmptyName)?;
+                Ok(stored.without_history().with_project(project)?)
+            },
+            control,
+        )
     }
 }
 
+fn report_progress(
+    control: &mut dyn BundleControl,
+    progress: BundleProgress,
+) -> Result<(), BundleError> {
+    control.progress(progress);
+    if control.is_cancelled() {
+        Err(BundleError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_lines)] // one linear pass over the exported bundle
 fn export_bundle(
     source: &ProjectStore,
     destination: &ProjectStore,
     transform: impl FnOnce(StoredProject) -> Result<StoredProject, BundleError>,
+    control: &mut dyn BundleControl,
 ) -> Result<BundleExport, BundleError> {
     let stored = source.load()?;
     let journal = source.scan_journal()?;
@@ -192,6 +294,17 @@ fn export_bundle(
     project.set_media_lists(lists);
     let project = stored.with_project(project)?;
     rewritten_inputs.sort_unstable();
+    let assets_total = mapping.len();
+    let mut bytes_copied = 0_u64;
+    report_progress(
+        control,
+        BundleProgress {
+            phase: BundlePhase::Scanning,
+            assets_done: 0,
+            assets_total,
+            bytes_copied,
+        },
+    )?;
 
     let staging = StagingDirectory::create(target)?;
     let staging_store = ProjectStore::new(staging.path.clone())?;
@@ -204,15 +317,52 @@ fn export_bundle(
             key: bundled_uri.clone(),
         })?;
         let destination = fsutil::create_parents_within(&staging_store.assets_root(), key)?;
+        if control.is_cancelled() {
+            return Err(BundleError::Cancelled);
+        }
         let bytes = fsutil::copy_new_file(&resolved, &destination)?;
+        bytes_copied = bytes_copied.saturating_add(bytes);
         assets.push(BundledAsset {
             source_uri: source_uri.clone(),
             bundled_uri: bundled_uri.clone(),
             bytes,
         });
+        report_progress(
+            control,
+            BundleProgress {
+                phase: BundlePhase::Copying,
+                assets_done: assets.len(),
+                assets_total,
+                bytes_copied,
+            },
+        )?;
     }
+    report_progress(
+        control,
+        BundleProgress {
+            phase: BundlePhase::Saving,
+            assets_done: assets.len(),
+            assets_total,
+            bytes_copied,
+        },
+    )?;
     staging_store.save(&project)?;
+    report_progress(
+        control,
+        BundleProgress {
+            phase: BundlePhase::Publishing,
+            assets_done: assets.len(),
+            assets_total,
+            bytes_copied,
+        },
+    )?;
     staging.publish(target)?;
+    control.progress(BundleProgress {
+        phase: BundlePhase::Complete,
+        assets_done: assets.len(),
+        assets_total,
+        bytes_copied,
+    });
     Ok(BundleExport {
         project,
         assets,

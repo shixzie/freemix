@@ -3576,7 +3576,11 @@ pub fn run(command: Command) -> AppResult<()> {
         Command::ProjectExportBundle {
             source,
             destination,
-        } => project_bundle::export_bundle(&source, &destination)?,
+            progress,
+            cancel_file,
+        } => {
+            project_bundle::export_bundle(&source, &destination, progress, cancel_file.as_deref())?;
+        }
         Command::ProjectFromTemplate {
             template,
             destination,
@@ -8908,7 +8912,7 @@ Usage:
   freemix-cli remote-record-stop <127.0.0.1:port> [--recorder <1|2>] [--key <key>] [--expect <revision>]
   freemix-cli render <show.freemix> <output.ppm> [--width <px>] [--height <px>]
   freemix-cli demo <show.freemix> [output.ppm]
-  freemix-cli project-export-bundle <source.freemix> <destination.freemix>
+  freemix-cli project-export-bundle <source.freemix> <destination.freemix> [--progress] [--cancel-file <path>]
   freemix-cli project-from-template <template.freemix> <destination.freemix> --name <name>
   freemix-cli project-append <target.freemix> <source.freemix>
   freemix-cli project-import-media <show.freemix> <media-file|pdf|pptx|odp> [--input <new-nonzero-input-id> [--name <name>]]

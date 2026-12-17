@@ -4573,8 +4573,11 @@ searches by name because assets persist no expected size or hash; external
 media references are not in the current schema; recent-projects updates take
 an exclusive cross-process OS file lock (a second writer gets a typed `locked`
 error) and remove crash-leftover atomic-write temporary siblings while the
-lock is held. There is still no cancellation or progress reporting, and
-`freemix-cli` exposes
+lock is held. Portable bundle export and template instantiation accept a
+cooperative `BundleControl` with ordered phase/asset/byte progress and
+cancellation that removes the hidden staging directory; `project-export-bundle`
+exposes `--progress` and `--cancel-file`, while append and relink still have no
+cancellation or progress hooks, and `freemix-cli` exposes
 every operation as a local command (`project-export-bundle`,
 `project-from-template`, `project-append`, `project-import-media`,
 `project-relink` with preview by default, `project-autosave`,

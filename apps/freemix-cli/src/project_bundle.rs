@@ -15,9 +15,10 @@ use std::{
 
 use fm_model::{InputKind, TitleInput};
 use fm_persistence::{
-    AppendedAssetDisposition, AssetAuditReason, AssetDisposition, AutosaveRejection, BundleError,
-    BundleExport, MAX_RECENT_PROJECTS, ProjectStore, RecentProjectStatus, RecentProjects,
-    RelinkResolution, RelinkSearch, StoredProject, title_field_defaults,
+    AppendedAssetDisposition, AssetAuditReason, AssetDisposition, AutosaveRejection, BundleControl,
+    BundleError, BundleExport, BundleProgress, MAX_RECENT_PROJECTS, ProjectStore,
+    RecentProjectStatus, RecentProjects, RelinkResolution, RelinkSearch, StoredProject,
+    title_field_defaults,
 };
 
 use crate::app::{
@@ -25,9 +26,42 @@ use crate::app::{
     inspect_stored_project, load_stored_project,
 };
 
-pub fn export_bundle(source: &Path, destination: &Path) -> AppResult<()> {
+struct ExportControl<'a> {
+    show_progress: bool,
+    cancel_file: Option<&'a Path>,
+}
+
+impl BundleControl for ExportControl<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_file.is_some_and(Path::exists)
+    }
+
+    fn progress(&mut self, progress: BundleProgress) {
+        if self.show_progress {
+            println!(
+                "progress phase={} copied={}/{} bytes={}",
+                progress.phase.token(),
+                progress.assets_done,
+                progress.assets_total,
+                progress.bytes_copied
+            );
+        }
+    }
+}
+
+pub fn export_bundle(
+    source: &Path,
+    destination: &Path,
+    show_progress: bool,
+    cancel_file: Option<&Path>,
+) -> AppResult<()> {
+    let destination_store = ProjectStore::new(destination)?;
+    let mut control = ExportControl {
+        show_progress,
+        cancel_file,
+    };
     let export = ProjectStore::new(source)?
-        .export_portable_bundle(&ProjectStore::new(destination)?)
+        .export_portable_bundle_controlled(&destination_store, &mut control)
         .map_err(|error| bundle_failure("export", &error))?;
     print_bundle_export("project-export-bundle", destination, &export);
     Ok(())

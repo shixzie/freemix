@@ -13,9 +13,10 @@ use fm_model::{
     ProjectSettings, Rgba8, Rotation, Scene, SourceRef,
 };
 use fm_persistence::{
-    AppendedAssetDisposition, AssetAuditIssue, AssetAuditReason, AssetDisposition, BundleError,
-    IdempotencyReceipt, MutationBatch, ProjectPosition, ProjectStore, RelinkResolution,
-    RelinkSearch, RenamedEntity, RuntimeRouting, SkippedContent, StoredProject,
+    AppendedAssetDisposition, AssetAuditIssue, AssetAuditReason, AssetDisposition, BundleControl,
+    BundleError, BundlePhase, BundleProgress, IdempotencyReceipt, MutationBatch, ProjectPosition,
+    ProjectStore, RelinkResolution, RelinkSearch, RenamedEntity, RuntimeRouting, SkippedContent,
+    StoredProject,
 };
 use fm_types::{
     AudioFormat, ChannelLayout, ColorMetadata, FrameRate, InputId, PixelFormat, ProjectId,
@@ -251,6 +252,114 @@ fn portable_bundle_copies_only_referenced_media_and_reopens_identically() {
     // The source is untouched.
     assert_eq!(source.load().unwrap(), project);
     assert!(source.assets_root().join("unused.wav").exists());
+}
+
+struct RecordedProgress {
+    events: Vec<BundleProgress>,
+    cancel_after_copy: Option<usize>,
+    cancelled: bool,
+}
+
+impl BundleControl for RecordedProgress {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    fn progress(&mut self, progress: BundleProgress) {
+        self.events.push(progress);
+        if self.cancel_after_copy.is_some_and(|done| {
+            progress.phase == BundlePhase::Copying && progress.assets_done == done
+        }) {
+            self.cancelled = true;
+        }
+    }
+}
+
+#[test]
+fn portable_bundle_reports_progress_and_cancels_cleanly() {
+    let temp = TestDirectory::new("portable-progress");
+    let source = temp.store("show.freemix");
+    let project = stored(media_project(
+        1,
+        &[(1, "asset://clips/intro.mov"), (2, "asset://logo.png")],
+    ));
+    source.save(&project).unwrap();
+    write_asset(&source, "clips/intro.mov", b"intro");
+    write_asset(&source, "logo.png", b"logo");
+    fs::create_dir(temp.path("export")).unwrap();
+
+    let destination = ProjectStore::new(temp.path("export/good.freemix")).unwrap();
+    let mut control = RecordedProgress {
+        events: Vec::new(),
+        cancel_after_copy: None,
+        cancelled: false,
+    };
+    let export = source
+        .export_portable_bundle_controlled(&destination, &mut control)
+        .unwrap();
+    assert_eq!(export.assets.len(), 2);
+    assert_eq!(
+        control.events,
+        [
+            BundleProgress {
+                phase: BundlePhase::Scanning,
+                assets_done: 0,
+                assets_total: 2,
+                bytes_copied: 0,
+            },
+            BundleProgress {
+                phase: BundlePhase::Copying,
+                assets_done: 1,
+                assets_total: 2,
+                bytes_copied: 5,
+            },
+            BundleProgress {
+                phase: BundlePhase::Copying,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 9,
+            },
+            BundleProgress {
+                phase: BundlePhase::Saving,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 9,
+            },
+            BundleProgress {
+                phase: BundlePhase::Publishing,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 9,
+            },
+            BundleProgress {
+                phase: BundlePhase::Complete,
+                assets_done: 2,
+                assets_total: 2,
+                bytes_copied: 9,
+            },
+        ]
+    );
+
+    let cancelled_destination = ProjectStore::new(temp.path("export/cancelled.freemix")).unwrap();
+    let mut cancel = RecordedProgress {
+        events: Vec::new(),
+        cancel_after_copy: Some(1),
+        cancelled: false,
+    };
+    assert!(matches!(
+        source.export_portable_bundle_controlled(&cancelled_destination, &mut cancel),
+        Err(BundleError::Cancelled)
+    ));
+    assert_eq!(
+        cancel
+            .events
+            .iter()
+            .map(|event| event.phase)
+            .collect::<Vec<_>>(),
+        [BundlePhase::Scanning, BundlePhase::Copying]
+    );
+    assert!(!cancelled_destination.root().exists());
+    assert_eq!(sibling_names(&temp.path("export")), ["good.freemix"]);
 }
 
 /// A folder slideshow (IN-009) shows every picture file directly inside its

@@ -2459,6 +2459,8 @@ pub enum Command {
     ProjectExportBundle {
         source: PathBuf,
         destination: PathBuf,
+        progress: bool,
+        cancel_file: Option<PathBuf>,
     },
     ProjectFromTemplate {
         template: PathBuf,
@@ -4112,10 +4114,22 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "project-export-bundle" => {
             let source = required_path(&mut arguments, "source project path")?;
             let destination = required_path(&mut arguments, "destination project path")?;
-            reject_extra(&mut arguments)?;
+            let mut progress = false;
+            let mut cancel_file = None;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--progress" => progress = true,
+                    "--cancel-file" => {
+                        cancel_file = Some(required_path(&mut arguments, "cancel file")?);
+                    }
+                    _ => return Err(ArgsError::UnknownOption(option)),
+                }
+            }
             Ok(Command::ProjectExportBundle {
                 source,
                 destination,
+                progress,
+                cancel_file,
             })
         }
         "project-from-template" => parse_project_from_template(arguments),
