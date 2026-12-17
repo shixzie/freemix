@@ -34,7 +34,7 @@ use fm_frame::{
 use fm_switcher::{MixAudio, MixAudioSource, MixBankFrame, MixId, ProgramFrame, TransitionKind};
 use fm_types::audio_bus::{AUX_BUS_COUNT, AudioSends, AuxBusNumber};
 use fm_types::strip_dsp::{StripDsp, StripDspTarget};
-use fm_types::{AudioFormat, FrameRate, InputId, OutputId};
+use fm_types::{AudioFormat, BusId, FrameRate, InputId, OutputId};
 
 /// Level of every simulated input tone, in dBFS.
 ///
@@ -55,6 +55,16 @@ impl SimulatedTone {
     pub const fn new(frequency_hz: f32) -> Self {
         Self { frequency_hz }
     }
+}
+
+/// One node of the legacy project audio bus graph (SW-012/IN-023).
+///
+/// A root bus (no incoming send) carries Program at unity; each send adds
+/// its source bus's signal into the destination bus.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimulatedProjectBus {
+    pub id: BusId,
+    pub sends: Vec<BusId>,
 }
 
 /// The protocol-neutral fader, pan, delay, and switch state of one strip.
@@ -219,6 +229,8 @@ pub struct SimulatedAudioConfig {
     pub solo_mode: SoloMode,
     /// Aux buses A–G's faders, mutes, and processing chains.
     pub aux_buses: [SimulatedAuxBus; AUX_BUS_COUNT],
+    /// The legacy project audio bus graph (SW-012/IN-023).
+    pub project_buses: Vec<SimulatedProjectBus>,
 }
 
 impl SimulatedAudioConfig {
@@ -234,6 +246,7 @@ impl SimulatedAudioConfig {
             groups: [SimulatedGroupState::DEFAULT; MIXER_GROUP_COUNT],
             solo_mode: SoloMode::InPlace,
             aux_buses: [SimulatedAuxBus::DEFAULT; AUX_BUS_COUNT],
+            project_buses: Vec::new(),
         }
     }
 }
@@ -476,6 +489,8 @@ pub struct SimulatedAudioPlane {
     /// Inputs whose audio is silenced while their picture is frozen
     /// (SW-016), restored from the strip state on unfreeze.
     frozen_inputs: BTreeSet<InputId>,
+    /// Each legacy project audio bus's Program gain through its send graph.
+    project_bus_gains: BTreeMap<BusId, u64>,
     /// Each logical output's rendered audio map for the last frame
     /// (SW-012/IN-023).
     output_planes: BTreeMap<OutputId, Vec<Vec<f32>>>,
@@ -499,6 +514,7 @@ impl SimulatedAudioPlane {
         clock_domain: ClockDomainId,
     ) -> Result<Self, SimulatedAudioError> {
         validate_config(&config)?;
+        let project_bus_gains = Self::project_bus_gains(&config.project_buses);
         let format = config.format.clone();
         let frame_rate = config.frame_rate;
         let max_samples = max_frame_samples(format.sample_rate.hertz(), frame_rate)?;
@@ -545,6 +561,7 @@ impl SimulatedAudioPlane {
             monitor_solo: false,
             aux_planes: vec![vec![0.0; max_samples]; AUX_BUS_COUNT * channels],
             frozen_inputs: BTreeSet::new(),
+            project_bus_gains,
             output_planes: BTreeMap::new(),
             mix_audio_history: VecDeque::new(),
             frame: 0,
@@ -637,6 +654,7 @@ impl SimulatedAudioPlane {
             return Err(SimulatedAudioError::FormatMismatch);
         }
         validate_config(&config)?;
+        let project_bus_gains = Self::project_bus_gains(&config.project_buses);
         let generators = build_generators(&config, Some(&self.config), &self.generators)?;
         let mut mixer = self.mixer.clone();
         let existing: Vec<InputId> = self.config.strips.iter().map(|strip| strip.input).collect();
@@ -676,6 +694,7 @@ impl SimulatedAudioPlane {
         self.monitor_solo = false;
         self.dynamics.clear();
         self.loudness.clear();
+        self.project_bus_gains = project_bus_gains;
         self.config = config;
         Ok(())
     }
@@ -815,6 +834,46 @@ impl SimulatedAudioPlane {
         Ok(())
     }
 
+    /// Computes each legacy project audio bus's Program gain through its send
+    /// graph. A root bus (no incoming send) carries Program at unity; each send
+    /// adds its source bus's gain into the destination.
+    fn project_bus_gains(buses: &[SimulatedProjectBus]) -> BTreeMap<BusId, u64> {
+        let mut incoming: BTreeMap<BusId, usize> = buses.iter().map(|bus| (bus.id, 0)).collect();
+        let mut outgoing: BTreeMap<BusId, Vec<BusId>> = BTreeMap::new();
+        for bus in buses {
+            let destinations = outgoing.entry(bus.id).or_default();
+            for send in &bus.sends {
+                if let Some(count) = incoming.get_mut(send) {
+                    *count += 1;
+                    destinations.push(*send);
+                }
+            }
+        }
+        let mut queue: VecDeque<BusId> = incoming
+            .iter()
+            .filter(|(_, count)| **count == 0)
+            .map(|(bus, _)| *bus)
+            .collect();
+        let mut gains: BTreeMap<BusId, u64> = queue.iter().map(|bus| (*bus, 1)).collect();
+        while let Some(bus) = queue.pop_front() {
+            let gain = gains.get(&bus).copied().unwrap_or(0);
+            let Some(destinations) = outgoing.get(&bus) else {
+                continue;
+            };
+            for destination in destinations {
+                let entry = gains.entry(*destination).or_insert(0);
+                *entry = entry.saturating_add(gain);
+                if let Some(count) = incoming.get_mut(destination) {
+                    *count -= 1;
+                    if *count == 0 {
+                        queue.push_back(*destination);
+                    }
+                }
+            }
+        }
+        gains
+    }
+
     /// Renders each logical output's audio map into [`Self::output_planes`].
     fn render_output_audio(
         &mut self,
@@ -837,9 +896,17 @@ impl SimulatedAudioPlane {
                 fm_switcher::AudioSource::Master => {
                     add_planes(&mut planes, &self.program, samples, 1.0);
                 }
-                // Master and Bus logical-output maps keep the Program/aux
-                // capture path outside this plane.
-                fm_switcher::AudioSource::Bus(_) | fm_switcher::AudioSource::Silent => {}
+                // Master keeps the Program/aux capture path outside this
+                // plane; Bus resolves the legacy project audio bus graph.
+                fm_switcher::AudioSource::Silent => {}
+                fm_switcher::AudioSource::Bus(bus) => {
+                    if let Some(&gain) = self.project_bus_gains.get(&bus) {
+                        #[allow(clippy::cast_precision_loss)]
+                        {
+                            add_planes(&mut planes, &self.program, samples, gain as f32);
+                        }
+                    }
+                }
                 fm_switcher::AudioSource::Input(input) => {
                     if let Some(source) = self.source_planes.get(&input) {
                         add_planes(&mut planes, source, samples, 1.0);

@@ -241,9 +241,9 @@ there come before any new breadth below.
     local audio output device (Protocol 2.135, schema 95), chosen in
     Studio's BUSES window and the CLI (`audio-aux-device`), with the
     device reopened on its own after a failure. Remaining: network
-    destinations are not wired, and the legacy
-    project audio bus graph is unchanged (see the Phase 3 `AU-002`
-    boundary).
+    destinations are not wired, and the legacy project audio bus graph is
+    resolved only for logical-output `AudioMap::Bus` plans while each project
+    output's `audio_source` is unchanged (see the Phase 3 `AU-002` boundary).
 14. **Audio plugin chains (`AU-006`).** `fm-plugin-host-api` models an
     ordered chain of up to eight bypassable, latency-reporting plugins, the
     native daemon renders the `freemix.reference.*` processors on input
@@ -2757,13 +2757,13 @@ layers and its own Fade-to-Black trajectory. Display and stream targets select
 the realized texture for their bound project output. Logical output audio maps
 reach both renderers: Master uses the Program block, Input an input's program
 samples, Mix a secondary-mix route with its exact crossfade and one-frame
-nested delay, and Silent silence, with the output's own Fade-to-Black
-trajectory; the native capture path prefers that block for its output, and
-the simulated plane renders the same maps from its tones. Remaining gaps:
-`AudioMap::Bus` names the legacy project audio bus graph (the live aux buses
-of `AU-002` are separate), so it keeps the output's AU-002 aux-bus path
-instead of resolving that named bus; the Main mix is not driven from a
-`MixBank`, and hardware acceptance is absent. `SW-012` remains planned.
+nested delay, Silent silence, and Bus the legacy project audio bus graph (a
+root bus with no incoming send carries Program at unity and each send adds
+its source bus's signal into the destination), all with the output's own
+Fade-to-Black trajectory; the native capture path prefers that block for its
+output, and the simulated plane renders the same maps from its tones.
+Remaining gaps: the Main mix is not driven from a `MixBank`, and hardware
+acceptance is absent. `SW-012` remains planned.
 
 
 Current implementation boundary for layer flattening (`SW-018`):
@@ -2890,10 +2890,9 @@ through G), feeds it the rendered bus's samples at every audio-meter
 interval with the interval's start sample as the OMT timestamp, and starts
 or stops the sender from the live mixer update; Studio's BUSES window has
 the OMT toggle and the CLI has `audio-aux-omt <A-G> on|off`. Remaining gaps:
-network destinations other than OMT, and
-the legacy
-project audio bus graph and each output's `audio_source` are unchanged.
-`AU-002` remains planned.
+network destinations other than OMT, and the legacy project audio bus graph
+is resolved only for logical-output `AudioMap::Bus` plans while each project
+output's `audio_source` remains unchanged. `AU-002` remains planned.
 
 Current implementation boundary for multichannel audio (`AU-003`): `fm-audio`
 provides a 1–16 channel layout catalog (1.0, 2.0, 2.1, 5.1, 7.1, and 16
@@ -3259,12 +3258,13 @@ same maps from its deterministic tones: `SimulatedAudioPlane::render_with_output
 takes the frame's logical-output plans and secondary-mix routes, renders Master
 as the Program block, Input as that input's tone, Silent as silence, and Mix
 with the same crossfade and nested one-frame delay, and exposes each output's
-planes. The simulated session passes the realized routing and mix frame from
-the control service on every demanded meter poll. Remaining gaps: the
-simulated daemon publishes only meters and has no recorder or stream consumer
-for those output planes, and `AudioMap::Bus` logical outputs remain on the
-AU-002 output-aux-bus fallback instead of resolving the bus named in the plan.
-`IN-023` remains planned.
+planes. A `Bus` map resolves the same legacy project audio bus graph as the
+native renderer: a root bus with no incoming send carries Program at unity
+and each send adds its source bus's signal into the destination. The
+simulated session passes the realized routing and mix frame from the control
+service on every demanded meter poll. Remaining gaps: the simulated daemon
+publishes only meters and has no recorder or stream consumer for those output
+planes. `IN-023` remains planned.
 
 Current implementation boundary for keying (`SW-008`): beyond the existing
 chroma and luma keys, rectangular masks, and straight or premultiplied alpha,

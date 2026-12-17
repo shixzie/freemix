@@ -76,8 +76,8 @@ use fm_switcher::{
     ProgramFrame, TransitionKind as SwitcherTransitionKind,
 };
 use fm_types::{
-    AudioFormat, FrameRate, InputId, OutputId, SafeAreaGuideSelection, SampleFormat, SceneId,
-    TimeBase, VideoDimensions,
+    AudioFormat, BusId, FrameRate, InputId, OutputId, SafeAreaGuideSelection, SampleFormat,
+    SceneId, TimeBase, VideoDimensions,
 };
 
 use fm_overlay_layout::{overlay_border_width, overlay_transform};
@@ -674,6 +674,10 @@ pub struct NativeProjectPlan {
     audio_group_parents: [Option<fm_model::AudioGroupNumber>; fm_model::AUDIO_GROUP_COUNT],
     /// How a soloed strip is heard (AU-001).
     audio_solo_mode: fm_model::AudioSoloMode,
+    /// Each legacy project audio bus's Program gain through its send graph
+    /// (SW-012/IN-023): a root bus carries Program once and each send adds
+    /// its source bus's gain into the destination.
+    audio_bus_gains: BTreeMap<BusId, u64>,
     /// Every aux bus's fader (millidB) and mute, bus A first (AU-002).
     aux_bus_levels: [(i32, bool); fm_model::AUX_BUS_COUNT],
     /// The outputs that hear an aux bus instead of Master (AU-002).
@@ -1153,6 +1157,7 @@ impl NativeProjectPlan {
             let route = resolve_audio_route(input.id, &inputs, &mut audio_routes, &mut visiting)?;
             audio_routes.insert(input.id, route);
         }
+        let audio_bus_gains = legacy_audio_bus_gains(project);
         let stingers = project
             .stingers()
             .iter()
@@ -1200,6 +1205,7 @@ impl NativeProjectPlan {
             audio_group_parents: fm_model::AudioGroupNumber::ALL
                 .map(|group| project.audio_groups().get(group).parent),
             audio_solo_mode: project.audio_solo_mode(),
+            audio_bus_gains,
             aux_bus_levels: fm_model::AuxBusNumber::ALL.map(|bus| {
                 let level = project.aux_buses().get(bus);
                 (level.gain.get(), level.muted)
@@ -1301,6 +1307,12 @@ impl NativeProjectPlan {
     #[must_use]
     pub fn audio_route(&self, input: InputId) -> Option<NativeAudioRoute> {
         self.audio_routes.get(&input).copied()
+    }
+
+    /// A legacy project audio bus's Program gain through the bus send graph.
+    #[must_use]
+    pub fn audio_bus_gain(&self, bus: BusId) -> u64 {
+        self.audio_bus_gains.get(&bus).copied().unwrap_or(0)
     }
 
     #[must_use]
@@ -5328,18 +5340,20 @@ impl NativeMasterRuntime {
     }
 
     /// Renders this frame's audio for every logical output whose map names an
-    /// input or a secondary mix (SW-012/IN-023).
+    /// input, a legacy project audio bus, or a secondary mix (SW-012/IN-023).
     ///
     /// Program/Master and aux-bus maps keep the capture path's existing
     /// blocks; a Silent map becomes silence, an Input map the input's rendered
-    /// program samples, and a Mix map that mix's Program route with its exact
-    /// transition crossfade and one-frame-delayed nested reads. The output's
-    /// own Fade-to-Black trajectory applies after the route.
+    /// program samples, a Bus map the legacy project bus graph's Program gain,
+    /// and a Mix map that mix's Program route with its exact transition
+    /// crossfade and one-frame-delayed nested reads. The output's own
+    /// Fade-to-Black trajectory applies after the route.
     fn render_logical_output_audio(
         &mut self,
         frame: &FrameResult,
         timing: MediaTiming,
         samples: usize,
+        project: Option<&NativeProjectPlan>,
     ) -> Result<(), NativeMasterError> {
         self.logical_output_audio.clear();
         let bank_frame = frame.secondary_mixes.frame;
@@ -5360,9 +5374,8 @@ impl NativeMasterRuntime {
             let Some(Ok(plan)) = slot else {
                 continue;
             };
-            match plan.audio {
-                fm_switcher::AudioSource::Master | fm_switcher::AudioSource::Bus(_) => continue,
-                _ => {}
+            if matches!(plan.audio, fm_switcher::AudioSource::Master) {
+                continue;
             }
             let mut planes = vec![vec![0.0_f32; samples]; channels];
             match plan.audio {
@@ -5370,6 +5383,17 @@ impl NativeMasterRuntime {
                 fm_switcher::AudioSource::Input(input) => {
                     if let Some(source) = self.scratch.rendered.get(&input) {
                         add_audio_planes(&mut planes, source, samples, 1.0);
+                    }
+                }
+                fm_switcher::AudioSource::Bus(bus) => {
+                    let gain = project.map_or(1.0, |project| {
+                        #[allow(clippy::cast_precision_loss)]
+                        {
+                            project.audio_bus_gain(bus) as f32
+                        }
+                    });
+                    if gain != 0.0 {
+                        add_audio_planes(&mut planes, &self.scratch.mix, samples, gain);
                     }
                 }
                 fm_switcher::AudioSource::Mix(audio) => {
@@ -5383,9 +5407,7 @@ impl NativeMasterRuntime {
                         0,
                     );
                 }
-                fm_switcher::AudioSource::Master | fm_switcher::AudioSource::Bus(_) => {
-                    unreachable!("filtered above")
-                }
+                fm_switcher::AudioSource::Master => unreachable!("filtered above"),
             }
             apply_fade_to_black_audio(&mut planes, samples, frame.fade_to_black_for(plan.output));
             self.logical_output_audio.push((
@@ -6742,8 +6764,8 @@ impl NativeMasterRuntime {
                 )?,
             ));
         }
+        self.render_logical_output_audio(frame, timing, samples, project)?;
         apply_fade_to_black_audio(&mut self.scratch.mix, samples, frame.fade_to_black);
-        self.render_logical_output_audio(frame, timing, samples)?;
         // Master loudness measures what Program carries (AU-005).
         if let Some(meter) = &mut self.scratch.master_loudness {
             meter.process_planes(&self.scratch.mix, samples);
@@ -7607,6 +7629,51 @@ struct NativeAudioMixPlan {
     primary: InputId,
     primary_gain: SourceGain,
     secondary: Option<(InputId, SourceGain)>,
+}
+
+/// Computes each legacy project audio bus's Program gain through its send
+/// graph. A root bus (no incoming send) carries Program at unity; each send
+/// adds its source bus's gain into the destination. Invalid cycles simply
+/// yield no gain for the unresolved buses.
+fn legacy_audio_bus_gains(project: &Project) -> BTreeMap<BusId, u64> {
+    let mut incoming: BTreeMap<BusId, usize> = project
+        .audio_buses()
+        .iter()
+        .map(|bus| (bus.id, 0))
+        .collect();
+    let mut outgoing: BTreeMap<BusId, Vec<BusId>> = BTreeMap::new();
+    for bus in project.audio_buses() {
+        let destinations = outgoing.entry(bus.id).or_default();
+        for send in &bus.sends {
+            if let Some(count) = incoming.get_mut(&send.destination) {
+                *count += 1;
+                destinations.push(send.destination);
+            }
+        }
+    }
+    let mut queue: VecDeque<BusId> = incoming
+        .iter()
+        .filter(|(_, count)| **count == 0)
+        .map(|(bus, _)| *bus)
+        .collect();
+    let mut gains: BTreeMap<BusId, u64> = queue.iter().map(|bus| (*bus, 1)).collect();
+    while let Some(bus) = queue.pop_front() {
+        let gain = gains.get(&bus).copied().unwrap_or(0);
+        let Some(destinations) = outgoing.get(&bus) else {
+            continue;
+        };
+        for destination in destinations {
+            let entry = gains.entry(*destination).or_insert(0);
+            *entry = entry.saturating_add(gain);
+            if let Some(count) = incoming.get_mut(destination) {
+                *count -= 1;
+                if *count == 0 {
+                    queue.push_back(*destination);
+                }
+            }
+        }
+    }
+    gains
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20156,6 +20223,88 @@ mod tests {
         for sample in outputs[0].1.plane(0).unwrap() {
             assert_sample_exact(*sample, 0.4);
         }
+    }
+
+    #[test]
+    fn logical_output_bus_maps_resolve_the_legacy_project_bus_graph() {
+        use fm_model::{AudioBus, BusSend};
+
+        let program = input(1);
+        let bus = |value: u128| BusId::new(NonZeroU128::new(value).unwrap());
+        let root = bus(10);
+        let mid = bus(11);
+        let leaf = bus(12);
+        let mut project = native_plan_project(4, 2);
+        add_leaf(&mut project, program);
+        for (id, name, destinations) in [
+            (root, "Root", vec![mid, leaf]),
+            (mid, "Mid", vec![leaf]),
+            (leaf, "Leaf", Vec::new()),
+        ] {
+            project.add_audio_bus(AudioBus {
+                id,
+                name: name.into(),
+                sends: destinations
+                    .into_iter()
+                    .map(|destination| BusSend { destination })
+                    .collect(),
+            });
+        }
+        let plan = NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        assert_eq!(plan.audio_bus_gain(root), 1);
+        assert_eq!(plan.audio_bus_gain(mid), 1);
+        assert_eq!(plan.audio_bus_gain(leaf), 2);
+        assert_eq!(plan.audio_bus_gain(bus(99)), 0);
+
+        let mut master = audio_test_master(&[(program, 0.25)], 2);
+        master.realize_project_audio(&plan).unwrap();
+        let mut frame = frame_result(0, program, None);
+        frame.logical_outputs = fm_switcher::OutputRoutingFrame {
+            outputs: std::array::from_fn(|index| match index {
+                0 => Some(Ok(output_plan(1, 7, fm_switcher::AudioSource::Bus(root)))),
+                1 => Some(Ok(output_plan(2, 8, fm_switcher::AudioSource::Bus(mid)))),
+                2 => Some(Ok(output_plan(3, 9, fm_switcher::AudioSource::Bus(leaf)))),
+                3 => Some(Ok(output_plan(
+                    4,
+                    10,
+                    fm_switcher::AudioSource::Bus(bus(99)),
+                ))),
+                _ => None,
+            }),
+            render_order: Vec::new(),
+        };
+        assert!(master.service_next_frame().unwrap());
+        master.render_project_frame_audio(&frame, &plan).unwrap();
+        let outputs = master.take_logical_output_audio();
+        assert_eq!(
+            outputs
+                .iter()
+                .map(|(output, _)| *output)
+                .collect::<Vec<_>>(),
+            [
+                OutputId::new(NonZeroU128::new(7).unwrap()),
+                OutputId::new(NonZeroU128::new(8).unwrap()),
+                OutputId::new(NonZeroU128::new(9).unwrap()),
+                OutputId::new(NonZeroU128::new(10).unwrap()),
+            ]
+        );
+        for sample in outputs[0].1.plane(0).unwrap() {
+            assert_sample_exact(*sample, 0.25);
+        }
+        for sample in outputs[1].1.plane(0).unwrap() {
+            assert_sample_exact(*sample, 0.25);
+        }
+        for sample in outputs[2].1.plane(0).unwrap() {
+            assert_sample_exact(*sample, 0.5);
+        }
+        assert!(
+            outputs[3]
+                .1
+                .plane(0)
+                .unwrap()
+                .iter()
+                .all(|sample| *sample == 0.0)
+        );
     }
 
     #[test]

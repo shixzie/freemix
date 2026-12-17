@@ -435,3 +435,79 @@ fn output_audio_renders_mix_crossfades_master_and_silence() {
             .all(|plane| plane[..samples].iter().all(|sample| *sample == 0.0))
     );
 }
+
+/// IN-023/SW-012: logical-output audio maps resolve the legacy project audio
+/// bus graph: root buses carry Program, sends sum upstream buses, and an
+/// unknown bus gets silence.
+#[test]
+fn output_audio_resolves_the_legacy_project_bus_graph() {
+    use fm_sim::{SimulatedOutputAudioPlan, SimulatedProjectBus};
+    use fm_switcher::{AudioSource, MixBankFrame};
+    use fm_types::{BusId, OutputId};
+
+    let source = input(1);
+    let mut config = SimulatedAudioConfig::new(format(), frame_rate());
+    config.strips.push(SimulatedAudioStrip::new(
+        source,
+        SimulatedStripState::default(),
+        StripDsp::DEFAULT,
+        Some(SimulatedTone::new(440.0)),
+    ));
+    let bus = |value: u128| BusId::new(NonZeroU128::new(value).unwrap());
+    let output = |value: u128| OutputId::new(NonZeroU128::new(value).unwrap());
+    let root = bus(10);
+    let mid = bus(11);
+    let leaf = bus(12);
+    config.project_buses = vec![
+        SimulatedProjectBus {
+            id: root,
+            sends: vec![mid, leaf],
+        },
+        SimulatedProjectBus {
+            id: mid,
+            sends: vec![leaf],
+        },
+        SimulatedProjectBus {
+            id: leaf,
+            sends: Vec::new(),
+        },
+    ];
+    let mut plane = plane(config);
+    let routes = [
+        SimulatedOutputAudioPlan {
+            output: output(7),
+            audio: AudioSource::Bus(root),
+        },
+        SimulatedOutputAudioPlan {
+            output: output(8),
+            audio: AudioSource::Bus(mid),
+        },
+        SimulatedOutputAudioPlan {
+            output: output(9),
+            audio: AudioSource::Bus(leaf),
+        },
+        SimulatedOutputAudioPlan {
+            output: output(10),
+            audio: AudioSource::Bus(bus(99)),
+        },
+    ];
+    plane
+        .render_with_outputs(program(source), 0, &[], &routes, &MixBankFrame::empty())
+        .unwrap();
+    let samples = plane.program_samples();
+    let program = plane.program_planes()[0][..samples].to_vec();
+    for (expected, bus_output) in [
+        (1.0_f32, output(7)),
+        (1.0, output(8)),
+        (2.0, output(9)),
+        (0.0, output(10)),
+    ] {
+        let planes = plane.output_planes(bus_output).unwrap();
+        for (rendered, program) in planes[0][..samples].iter().zip(&program) {
+            assert!(
+                (rendered - program * expected).abs() < 1.0e-6,
+                "output {bus_output} expected gain {expected}"
+            );
+        }
+    }
+}
