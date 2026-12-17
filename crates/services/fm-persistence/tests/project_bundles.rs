@@ -239,6 +239,7 @@ fn portable_bundle_copies_only_referenced_media_and_reopens_identically() {
     assert_eq!(
         tree(destination.root()),
         [
+            ".asset-fingerprints",
             "assets/",
             "assets/clips/",
             "assets/clips/intro.mov",
@@ -401,6 +402,7 @@ fn portable_bundle_copies_a_folder_slideshows_pictures() {
     assert_eq!(
         tree(destination.root()),
         [
+            ".asset-fingerprints",
             "assets/",
             "assets/slides/",
             "assets/slides/1.png",
@@ -3203,6 +3205,43 @@ fn relink_plan_is_deterministic_ranked_and_applies_only_unambiguous_matches() {
     );
     // `..` never lets a relink write outside the assets directory.
     assert!(!store.root().join("e.mov").exists());
+}
+
+#[test]
+fn relink_matches_persisted_asset_hash_regardless_of_name() {
+    let temp = TestDirectory::new("relink-hash");
+    let store = temp.store("show.freemix");
+    let project = stored(media_project(1, &[(1, "asset://original.mov")]));
+    write_asset(&store, "original.mov", b"payload");
+    store.save(&project).unwrap();
+    let metadata = fs::read_to_string(store.root().join(".asset-fingerprints")).unwrap();
+    assert!(
+        metadata.contains("freemix-asset-fingerprints 1"),
+        "{metadata}"
+    );
+    assert!(metadata.contains("entry 7 "), "{metadata}");
+    assert!(metadata.ends_with("asset://original.mov\n"), "{metadata}");
+
+    fs::remove_file(store.assets_root().join("original.mov")).unwrap();
+    let search = temp.path("search");
+    write(&search.join("original.mov"), b"PAYLOAD");
+    write(&search.join("renamed.mov"), b"payload");
+    let plan = store
+        .plan_media_relink(&project, &RelinkSearch::new(vec![search.clone()]))
+        .unwrap();
+    assert_eq!(
+        plan.entries[0].resolution,
+        RelinkResolution::Import {
+            source: search.join("renamed.mov"),
+            bytes: 7,
+        }
+    );
+    let outcome = store.apply_media_relink(&project, &plan).unwrap();
+    assert_eq!(outcome.relinked, [input_id(1)]);
+    assert_eq!(
+        fs::read(store.assets_root().join("original.mov")).unwrap(),
+        b"payload"
+    );
 }
 
 #[test]

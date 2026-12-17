@@ -99,6 +99,35 @@ impl ContentDigest {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Parses a lowercase 64-character hexadecimal digest.
+    #[must_use]
+    pub(crate) fn from_hex(text: &str) -> Option<Self> {
+        if text.len() != 64 {
+            return None;
+        }
+        let byte = |pair: &[u8]| match pair {
+            [high, low] => {
+                let high = match high {
+                    b'0'..=b'9' => high - b'0',
+                    b'a'..=b'f' => high - b'a' + 10,
+                    _ => return None,
+                };
+                let low = match low {
+                    b'0'..=b'9' => low - b'0',
+                    b'a'..=b'f' => low - b'a' + 10,
+                    _ => return None,
+                };
+                Some((high << 4) | low)
+            }
+            _ => None,
+        };
+        let mut bytes = [0_u8; 32];
+        for (output, pair) in bytes.iter_mut().zip(text.as_bytes().chunks_exact(2)) {
+            *output = byte(pair)?;
+        }
+        Some(Self(bytes))
+    }
 }
 
 impl fmt::Display for ContentDigest {

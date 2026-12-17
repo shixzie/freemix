@@ -24,6 +24,7 @@ use crate::{
     asset::{ASSET_URI_PREFIX, asset_uri_key},
     bundle::report_progress,
     digest::{ContentDigest, digest_file, digest_folder},
+    fingerprint::{AssetFingerprint, load_fingerprints},
     fsutil,
 };
 
@@ -493,19 +494,33 @@ impl ProjectStore {
                 bytes_copied: 0,
             },
         )?;
+        let fingerprints = load_fingerprints(self)?;
         let mut wanted_files = BTreeSet::new();
         let mut wanted_folders = BTreeSet::new();
+        let mut wanted_fingerprints = BTreeSet::new();
         for issue in &issues {
             if issue.reason != AssetAuditReason::MissingAsset {
                 continue;
             }
-            let Some(name) = media_uri(project, issue.input_id)
-                .and_then(|uri| asset_uri_key(uri).ok())
+            let Some(uri) = media_uri(project, issue.input_id) else {
+                continue;
+            };
+            let folder = media_is_folder(project, issue.input_id);
+            if let Some(fingerprint) = fingerprints.get(uri) {
+                wanted_fingerprints.insert(FingerprintKey {
+                    folder,
+                    size: fingerprint.size,
+                    digest: fingerprint.digest,
+                });
+                continue;
+            }
+            let Some(name) = asset_uri_key(uri)
+                .ok()
                 .and_then(|key| key.rsplit('/').next())
             else {
                 continue;
             };
-            if media_is_folder(project, issue.input_id) {
+            if folder {
                 wanted_folders.insert(OsString::from(name));
             } else {
                 wanted_files.insert(OsString::from(name));
@@ -516,8 +531,10 @@ impl ProjectStore {
         let mut truncated = false;
         let mut found: BTreeMap<OsString, Vec<Candidate>> = BTreeMap::new();
         let mut found_folders: BTreeMap<OsString, Vec<Candidate>> = BTreeMap::new();
-        if !wanted_files.is_empty() || !wanted_folders.is_empty() {
-            let assets_root = fs::canonicalize(self.assets_root()).ok();
+        let mut found_fingerprints: BTreeMap<FingerprintKey, Vec<Candidate>> = BTreeMap::new();
+        let assets_root = fs::canonicalize(self.assets_root()).ok();
+        if !wanted_files.is_empty() || !wanted_folders.is_empty() || !wanted_fingerprints.is_empty()
+        {
             let mut roots = vec![(0usize, assets_root.clone())];
             for (index, directory) in search.directories.iter().enumerate() {
                 roots.push((index + 1, Some(fs::canonicalize(directory)?)));
@@ -556,10 +573,19 @@ impl ProjectStore {
                         &mut found_folders,
                     )?;
                 }
+                if !wanted_fingerprints.is_empty() {
+                    truncated |= collect_fingerprint_matches(
+                        &directory,
+                        rank,
+                        search.max_depth,
+                        &wanted_fingerprints,
+                        &mut budget,
+                        &mut found_fingerprints,
+                    )?;
+                }
             }
         }
 
-        let assets_root = fs::canonicalize(self.assets_root()).ok();
         let mut entries = Vec::with_capacity(issues.len());
         for issue in issues {
             if control.is_cancelled() {
@@ -569,19 +595,30 @@ impl ProjectStore {
                 .unwrap_or_default()
                 .to_owned();
             let folder = media_is_folder(project, issue.input_id);
+            let fingerprint = fingerprints.get(&asset_uri).copied();
             let choice = if issue.reason == AssetAuditReason::MissingAsset {
-                let name = asset_uri_key(&asset_uri)
-                    .ok()
-                    .and_then(|key| key.rsplit('/').next())
-                    .unwrap_or_default();
-                if folder {
-                    let candidates = found_folders
-                        .get(OsStr::new(name))
-                        .map_or(&[][..], Vec::as_slice);
-                    choose_folder(candidates, assets_root.as_deref())?
+                if let Some(fingerprint) = fingerprint {
+                    let key = FingerprintKey {
+                        folder,
+                        size: fingerprint.size,
+                        digest: fingerprint.digest,
+                    };
+                    let candidates = found_fingerprints.get(&key).map_or(&[][..], Vec::as_slice);
+                    choose_fingerprint(candidates, assets_root.as_deref(), folder, fingerprint)
                 } else {
-                    let candidates = found.get(OsStr::new(name)).map_or(&[][..], Vec::as_slice);
-                    choose(candidates, assets_root.as_deref())?
+                    let name = asset_uri_key(&asset_uri)
+                        .ok()
+                        .and_then(|key| key.rsplit('/').next())
+                        .unwrap_or_default();
+                    if folder {
+                        let candidates = found_folders
+                            .get(OsStr::new(name))
+                            .map_or(&[][..], Vec::as_slice);
+                        choose_folder(candidates, assets_root.as_deref())?
+                    } else {
+                        let candidates = found.get(OsStr::new(name)).map_or(&[][..], Vec::as_slice);
+                        choose(candidates, assets_root.as_deref())?
+                    }
                 }
             } else {
                 RelinkChoice {
@@ -917,7 +954,7 @@ fn collect_named(
 }
 
 /// The picture files directly inside `folder`, as `(name, length)`, sorted.
-fn folder_pictures(folder: &Path) -> io::Result<Vec<(OsString, u64)>> {
+pub(crate) fn folder_pictures(folder: &Path) -> io::Result<Vec<(OsString, u64)>> {
     let mut pictures = fs::read_dir(folder)?
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
@@ -996,6 +1033,158 @@ fn collect_named_folders(
 struct RelinkChoice {
     resolution: RelinkResolution,
     digest: Option<ContentDigest>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct FingerprintKey {
+    folder: bool,
+    size: u64,
+    digest: ContentDigest,
+}
+
+/// Walks `root` breadth-first, hashing files and folders whose byte sizes
+/// match a wanted fingerprint; returns whether the entry budget ran out.
+fn collect_fingerprint_matches(
+    root: &Path,
+    source_rank: usize,
+    max_depth: usize,
+    wanted: &BTreeSet<FingerprintKey>,
+    budget: &mut usize,
+    found: &mut BTreeMap<FingerprintKey, Vec<Candidate>>,
+) -> io::Result<bool> {
+    let mut file_sizes: BTreeSet<u64> = wanted
+        .iter()
+        .filter(|key| !key.folder)
+        .map(|key| key.size)
+        .collect();
+    let folder_sizes: BTreeSet<u64> = wanted
+        .iter()
+        .filter(|key| key.folder)
+        .map(|key| key.size)
+        .collect();
+    let mut level = vec![root.to_path_buf()];
+    for depth in 0..=max_depth {
+        let mut next = Vec::new();
+        for directory in level {
+            let mut children = match fs::read_dir(&directory) {
+                Ok(entries) => entries
+                    .map(|entry| entry.map(|entry| entry.path()))
+                    .collect::<io::Result<Vec<_>>>()?,
+                Err(error) if depth > 0 => {
+                    let _ = error;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            children.sort();
+            for child in children {
+                if *budget == 0 {
+                    return Ok(true);
+                }
+                *budget -= 1;
+                let Ok(link) = fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if link.is_dir() {
+                    if !folder_sizes.is_empty()
+                        && let Ok(pictures) = folder_pictures(&child)
+                        && !pictures.is_empty()
+                    {
+                        let size = pictures.iter().map(|(_, bytes)| *bytes).sum::<u64>();
+                        if folder_sizes.contains(&size)
+                            && let Ok(digest) = digest_folder(&child, &pictures)
+                        {
+                            let key = FingerprintKey {
+                                folder: true,
+                                size,
+                                digest,
+                            };
+                            if wanted.contains(&key) {
+                                found.entry(key).or_default().push(Candidate {
+                                    source_rank,
+                                    depth,
+                                    path: child.clone(),
+                                });
+                            }
+                        }
+                    }
+                    next.push(child);
+                    continue;
+                }
+                if !file_sizes.is_empty()
+                    && let Ok(metadata) = fs::metadata(&child)
+                    && metadata.is_file()
+                {
+                    let size = metadata.len();
+                    if file_sizes.remove(&size)
+                        && let Ok(digest) = digest_file(&child)
+                    {
+                        let key = FingerprintKey {
+                            folder: false,
+                            size,
+                            digest,
+                        };
+                        if wanted.contains(&key) {
+                            found.entry(key).or_default().push(Candidate {
+                                source_rank,
+                                depth,
+                                path: child,
+                            });
+                        }
+                        file_sizes.insert(size);
+                    }
+                }
+            }
+        }
+        level = next;
+    }
+    Ok(false)
+}
+
+fn choose_fingerprint(
+    candidates: &[Candidate],
+    assets_root: Option<&Path>,
+    folder: bool,
+    fingerprint: AssetFingerprint,
+) -> RelinkChoice {
+    let mut usable = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.source_rank != 0 || in_bundle_key(candidate, assets_root).is_some()
+        })
+        .collect::<Vec<_>>();
+    usable.sort_by(|left, right| {
+        (left.source_rank, left.depth, &left.path).cmp(&(
+            right.source_rank,
+            right.depth,
+            &right.path,
+        ))
+    });
+    let Some(best) = usable.first() else {
+        return RelinkChoice {
+            resolution: RelinkResolution::NotFound,
+            digest: None,
+        };
+    };
+    let resolution = if let Some(key) = in_bundle_key(best, assets_root) {
+        RelinkResolution::RewriteUri {
+            asset_uri: asset_uri(&key),
+        }
+    } else if folder {
+        RelinkResolution::ImportFolder {
+            source: best.path.clone(),
+            bytes: fingerprint.size,
+        }
+    } else {
+        RelinkResolution::Import {
+            source: best.path.clone(),
+            bytes: fingerprint.size,
+        }
+    };
+    RelinkChoice {
+        resolution,
+        digest: Some(fingerprint.digest),
+    }
 }
 
 fn choose_folder(

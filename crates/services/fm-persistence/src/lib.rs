@@ -5,6 +5,7 @@ mod asset;
 mod autosave;
 mod bundle;
 mod digest;
+mod fingerprint;
 mod fsutil;
 mod journal;
 mod journal_db;

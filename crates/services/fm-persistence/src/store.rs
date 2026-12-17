@@ -86,6 +86,7 @@ impl ProjectStore {
         fs::rename(&temp_path, &manifest_path).map_err(StoreError::Io)?;
         guard.disarm();
         sync_directory(&self.root)?;
+        crate::fingerprint::refresh_fingerprints(self, project)?;
         Ok(())
     }
 

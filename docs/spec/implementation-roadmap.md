@@ -4571,11 +4571,16 @@ entries merge with target entries winning their camera and preset ids and
 conflicts counted. When the target already has a main
 mix, program grade, transition favourites, LiveLAN configuration, or replay
 settings, its own is kept and the source's is reported skipped.
-Relink plans carry the chosen file's or folder's picture-list SHA-256 content
+Saving a bundle writes a hidden `.asset-fingerprints` sidecar with each
+resolved media input's size and SHA-256 content digest (or folder picture-list
+digest), retaining entries for already-recorded URIs because asset keys are
+immutable; relink prefers persisted digest matches across arbitrary file or
+folder names while ignoring same-name files with different content, and falls
+back to name search for media without a persisted fingerprint or other
+assets. Relink plans carry the chosen file's or folder's SHA-256 content
 digest, stale apply refuses same-size content changes, and folder ambiguity
-compares picture contents as well as names and lengths, but relink still
-searches by name because assets persist no expected size or hash; external
-media references are not in the current schema; recent-projects updates take
+compares picture contents as well as names and lengths; external media
+references are not in the current schema; recent-projects updates take
 an exclusive cross-process OS file lock (a second writer gets a typed `locked`
 error) and remove crash-leftover atomic-write temporary siblings while the
 lock is held. Portable bundle export, template instantiation, project append, relink
