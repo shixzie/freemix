@@ -265,6 +265,27 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 error: fields.optional("error"),
             })
         }
+        "multiview_frame_request" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let slot = super::multiview::parse_slot(&fields.required("slot")?)?;
+            let width = decode_preview_dimension(&mut fields, "width")?;
+            let height = decode_preview_dimension(&mut fields, "height")?;
+            validate_preview_size(width, height)?;
+            WireMessage::MultiviewFrameRequest(crate::MultiviewFrameRequest {
+                protocol,
+                request_id,
+                slot,
+                width,
+                height,
+            })
+        }
+        "multiview_frame" => WireMessage::MultiviewFrame(decode_multiview_frame(&mut fields)?),
         "title_row_source_request" => {
             let protocol = fields.required("protocol")?;
             let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
@@ -2247,6 +2268,41 @@ fn decode_preview_dimension(fields: &mut Fields, name: &'static str) -> Result<u
     parse_canonical_u64(&value)
         .and_then(|dimension| u16::try_from(dimension).ok())
         .ok_or(CodecError::InvalidField { field: name, value })
+}
+
+fn decode_multiview_frame(fields: &mut Fields) -> Result<crate::MultiviewFrameMessage, CodecError> {
+    let server = decode_server_identity(fields)?;
+    let request_id = fields.required("request_id")?;
+    validate_request_id(&request_id)?;
+    let slot = super::multiview::parse_slot(&fields.required("slot")?)?;
+    let frame = fields.canonical_required("frame")?;
+    let width = decode_preview_dimension(fields, "width")?;
+    let height = decode_preview_dimension(fields, "height")?;
+    let part = decode_preview_dimension(fields, "part")?;
+    let parts = decode_preview_dimension(fields, "parts")?;
+    let data_value = fields.required("data")?;
+    let encoded_limit = (crate::MAX_TITLE_PREVIEW_PART_BYTES * 4).div_ceil(3);
+    let data = if data_value.len() > encoded_limit {
+        None
+    } else {
+        crate::monitor_image::base64url_decode(&data_value)
+    }
+    .ok_or_else(|| CodecError::InvalidField {
+        field: "data",
+        value: format!("{} characters", data_value.len()),
+    })?;
+    validate_preview_part(width, height, part, parts, data.len())?;
+    Ok(crate::MultiviewFrameMessage {
+        server,
+        request_id,
+        slot,
+        frame,
+        width,
+        height,
+        part,
+        parts,
+        data,
+    })
 }
 
 fn decode_title_preview_frame(fields: &mut Fields) -> Result<TitlePreviewFrameMessage, CodecError> {

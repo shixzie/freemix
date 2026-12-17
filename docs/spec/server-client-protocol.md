@@ -4995,6 +4995,25 @@ back and reports an error if a cursor change cannot be written, and logs and
 ignores a malformed or oversized sidecar at startup. Studio's title editor
 operates cursors from its data-row section.
 
+Protocol 2.184 adds live daemon multiview output frames (SW-011):
+`multiview_frame_request` carries `protocol`, `request_id`, `slot` (`1` or
+`2`), and `width`/`height` in `1..=640` x `1..=360`. It is not a command: it
+requires `ViewStatus`, shares the session's preview rate window, and is
+served to raw protocol sessions only. The daemon renders the slot's persisted
+definition from the live show and answers with `multiview_frame` parts
+carrying server identity, `request_id`, `slot`, the realized engine `frame`,
+`width`, `height`, `part`, `parts`, and canonical unpadded base64url `data`:
+one standard three-channel QOI stream split into contiguous parts of at most
+32 KiB (at most 36 parts), with the same group-contiguity and header-match
+rules as monitor frames. A simulated daemon resolves Program, Preview, Input,
+and Mix cells through the same CPU source renderer as its monitor taps; a
+native daemon uses its newest CPU source frames and composed Program/Preview
+monitor pictures. Enabled overlays draw labels from project input names,
+realized Program/Preview tally borders, the wall clock in UTC, and stereo
+meters from persisted strip gain, mute, and balance. An unconfigured slot is
+refused with `not_found`; `freemix-cli remote-multiview-frame` fetches one live
+frame and writes it as PNG or PPM.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

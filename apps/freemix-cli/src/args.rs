@@ -831,6 +831,15 @@ pub enum Command {
         width: u16,
         height: u16,
     },
+    /// Renders one configured multiview slot's live frame from the daemon
+    /// (SW-011, Protocol 2.184).
+    RemoteMultiviewFrame {
+        address: SocketAddr,
+        slot: u8,
+        output: PathBuf,
+        width: u16,
+        height: u16,
+    },
     /// Replaces one input strip's audio plugin chain (AU-006).
     RemoteAudioPluginChain {
         address: SocketAddr,
@@ -2953,6 +2962,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "scene-layer-auto-key" => parse_scene_layer_auto_key(arguments),
         "remote-scene-layer-auto-key" => parse_remote_scene_layer_auto_key(arguments),
         "remote-replay-multiview" => parse_remote_replay_multiview(arguments),
+        "remote-multiview-frame" => parse_remote_multiview_frame(arguments),
         "remote-audio-plugin-chain" => parse_remote_audio_plugin_chain(arguments),
         "audio-plugin-chain" => parse_audio_plugin_chain(arguments),
         "remote-scene-layer-effects" => parse_remote_scene_layer_effects(arguments),
@@ -7703,6 +7713,48 @@ fn parse_remote_replay_multiview(
         address,
         input,
         output: output.ok_or(ArgsError::MissingValue("--output <file.png>"))?,
+        width,
+        height,
+    })
+}
+
+/// `remote-multiview-frame <address> <slot 1|2> --output <file> [--width
+/// <16..=640>] [--height <16..=360>]` (SW-011): the configured slot's live
+/// frame from the daemon rendered over its realized Program/Preview/Input/Mix
+/// sources and enabled overlays.
+fn parse_remote_multiview_frame(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Command, ArgsError> {
+    let address = socket_address(&required(&mut arguments, "address")?)?;
+    let slot = match required(&mut arguments, "multiview slot")?.as_str() {
+        "1" => 1,
+        "2" => 2,
+        other => {
+            return Err(ArgsError::InvalidChoice {
+                field: "multiview slot",
+                value: other.to_owned(),
+            });
+        }
+    };
+    let mut output = None;
+    let mut width = 320_u16;
+    let mut height = 180_u16;
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--output" => output = Some(PathBuf::from(required(&mut arguments, "output file")?)),
+            "--width" => {
+                width = preview_dimension(&required(&mut arguments, "width")?, "width", 640)?;
+            }
+            "--height" => {
+                height = preview_dimension(&required(&mut arguments, "height")?, "height", 360)?;
+            }
+            other => return Err(ArgsError::UnknownOption(other.to_owned())),
+        }
+    }
+    Ok(Command::RemoteMultiviewFrame {
+        address,
+        slot,
+        output: output.ok_or(ArgsError::MissingValue("--output <file>"))?,
         width,
         height,
     })
@@ -15369,6 +15421,56 @@ mod tests {
                 value: "0".into(),
             })
         );
+    }
+
+    #[test]
+    fn parses_remote_multiview_frame() {
+        assert_eq!(
+            parse(strings(&[
+                "remote-multiview-frame",
+                "127.0.0.1:9123",
+                "1",
+                "--output",
+                "/tmp/live.png",
+                "--width",
+                "640",
+                "--height",
+                "360",
+            ])),
+            Ok(Command::RemoteMultiviewFrame {
+                address: "127.0.0.1:9123".parse().unwrap(),
+                slot: 1,
+                output: PathBuf::from("/tmp/live.png"),
+                width: 640,
+                height: 360,
+            })
+        );
+        assert!(matches!(
+            parse(strings(&[
+                "remote-multiview-frame",
+                "127.0.0.1:9123",
+                "3",
+                "--output",
+                "/tmp/live.png",
+            ])),
+            Err(ArgsError::InvalidChoice { .. })
+        ));
+        assert_eq!(
+            parse(strings(&["remote-multiview-frame", "127.0.0.1:9123", "2",])),
+            Err(ArgsError::MissingValue("--output <file>"))
+        );
+        assert!(matches!(
+            parse(strings(&[
+                "remote-multiview-frame",
+                "127.0.0.1:9123",
+                "2",
+                "--output",
+                "/tmp/live.png",
+                "--width",
+                "15",
+            ])),
+            Err(ArgsError::OutOfRange { .. })
+        ));
     }
 
     #[test]

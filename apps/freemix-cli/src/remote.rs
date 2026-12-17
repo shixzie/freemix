@@ -597,6 +597,69 @@ pub(crate) fn replay_multiview(
     }
 }
 
+/// Renders one configured multiview slot's live frame from the daemon and
+/// writes it to `output` as a PNG or PPM (SW-011, Protocol 2.184).
+pub(crate) fn multiview_frame(
+    address: SocketAddr,
+    slot: u8,
+    output: &std::path::Path,
+    width: u16,
+    height: u16,
+) -> RemoteResult<()> {
+    let mut remote = Remote::connect(address, Role::Viewer)?;
+    let request_id = format!("cli-multiview-frame-{}", unique_client_id()?);
+    remote.write(&WireMessage::MultiviewFrameRequest(
+        fm_protocol::MultiviewFrameRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            slot,
+            width,
+            height,
+        },
+    ))?;
+    let deadline = Instant::now() + REMOTE_IO_TIMEOUT;
+    let mut assembler = fm_protocol::MultiviewFrameAssembler::new();
+    loop {
+        match remote.read_until(deadline)? {
+            WireMessage::MultiviewFrame(part) if part.request_id == request_id => {
+                let image = assembler.push(&part).map_err(|error| {
+                    RemoteFailure(format!("the multiview frame is malformed: {error}"))
+                })?;
+                if let Some(image) = image {
+                    let frame = fm_video::ImageFrame::new(
+                        u32::from(image.width),
+                        u32::from(image.height),
+                        usize::from(image.width) * 4,
+                        image.rgba.to_vec(),
+                    )
+                    .map_err(|error| {
+                        RemoteFailure(format!("the multiview frame is malformed: {error}"))
+                    })?;
+                    crate::app::write_title_frame(output, &frame).map_err(|error| {
+                        RemoteFailure(format!("multiview frame output: {error}"))
+                    })?;
+                    println!(
+                        "multiview-frame: slot={} frame={} {}x{} to {}",
+                        image.slot,
+                        image.frame,
+                        image.width,
+                        image.height,
+                        output.display()
+                    );
+                    return Ok(());
+                }
+            }
+            WireMessage::Error(error) if error.request_id.as_deref() == Some(&request_id) => {
+                return Err(protocol_error(&error.error).into());
+            }
+            message @ (WireMessage::Event(_) | WireMessage::RuntimeEvent(_)) => {
+                remote.client.intake(message)?;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Replaces input strip `input`'s ordered audio plugin chain (AU-006); no
 /// slots clears it.
 pub(crate) fn audio_plugin_chain(

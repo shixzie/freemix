@@ -4236,6 +4236,12 @@ pub enum WireMessage {
     MultiviewRequest(crate::MultiviewRequest),
     /// Answers a [`crate::MultiviewRequest`] (SW-011, Protocol 2.182).
     MultiviewResponse(crate::MultiviewResponse),
+    /// Asks for one configured multiview slot's live frame (SW-011, Protocol
+    /// 2.184).
+    MultiviewFrameRequest(crate::MultiviewFrameRequest),
+    /// One part of a [`crate::MultiviewFrameRequest`]'s answer (SW-011,
+    /// Protocol 2.184).
+    MultiviewFrame(crate::MultiviewFrameMessage),
     /// Lossy highlight reel status (Protocol 2.107, OR-013).
     ReelStatus(Box<crate::ReelStatusMessage>),
     /// Asks for a [`crate::ReelStatusMessage`] (Protocol 2.107, OR-013).

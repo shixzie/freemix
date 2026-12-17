@@ -287,10 +287,12 @@ enum LossySlot {
     ReplayStatus,
     /// The latest `reel_status` (OR-013).
     ReelStatus,
+    /// The latest live multiview output frame (SW-011, Protocol 2.184).
+    MultiviewFrame,
 }
 
 impl LossySlot {
-    const COUNT: usize = 12;
+    const COUNT: usize = 13;
 
     const fn index(self) -> usize {
         match self {
@@ -306,6 +308,7 @@ impl LossySlot {
             Self::HealthStatus => 9,
             Self::ReplayStatus => 10,
             Self::ReelStatus => 11,
+            Self::MultiviewFrame => 12,
         }
     }
 
@@ -698,6 +701,34 @@ impl Peer {
         Ok(())
     }
 
+    /// Coalesces the latest live multiview frame answer (its
+    /// `multiview_frame` parts, or the refusal its render met) in its own
+    /// slot. Only raw peers receive live multiview output frames.
+    fn replace_multiview_frame(
+        &mut self,
+        answer: crate::multiview_output::MultiviewFrameAnswer,
+        current_revision: u64,
+    ) -> Result<(), QueueRefusal> {
+        let messages = match answer.parts {
+            Ok(parts) => parts
+                .into_iter()
+                .map(WireMessage::MultiviewFrame)
+                .collect::<Vec<_>>(),
+            Err(error) => vec![WireMessage::Error(ErrorMessage {
+                request_id: Some(answer.request_id),
+                current_revision: Some(current_revision),
+                error,
+            })],
+        };
+        let mut bytes = Vec::new();
+        for message in &messages {
+            let line = encode_line(message).map_err(|_| QueueRefusal::Fatal)?;
+            bytes.extend_from_slice(line.as_bytes());
+        }
+        self.lossy.replace(LossySlot::MultiviewFrame, bytes);
+        Ok(())
+    }
+
     fn wants_monitor_frames(&self) -> bool {
         self.monitor_frames && self.phase == Phase::Active
     }
@@ -834,6 +865,8 @@ pub(super) fn run(
     // Document pages render off this loop too (IN-014).
     let documents = store.documents().cloned().unwrap_or_default();
     let document_pages = fm_daemon_journal::documents::PageWorker::spawn(Arc::clone(&documents))?;
+    let multiview_frames =
+        crate::multiview_output::spawn_worker(Arc::clone(titles), Arc::clone(&documents))?;
     // What the server can capture is listed off this loop too (IN-011).
     let screen_capture_targets = crate::screen_capture_targets::ScreenCaptureTargets::spawn(
         crate::screen_capture_targets::enumerator(native.is_some()),
@@ -846,6 +879,7 @@ pub(super) fn run(
         store,
         titles,
         title_previews: &title_previews,
+        multiview_frames: &multiview_frames,
         system_audio_devices: &system_audio_devices,
         audio_output_devices: &audio_output_devices,
         web_access: web.map(WebGateway::access),
@@ -1281,6 +1315,20 @@ pub(super) fn run(
                     && !close[index]
                     && peers[index]
                         .replace_preview(answer, current_revision)
+                        .is_err()
+                {
+                    close[index] = true;
+                }
+            }
+        }
+        let multiview_frames = multiview_frames.take_finished();
+        if !multiview_frames.is_empty() {
+            let current_revision = control.borrow().diagnostics().current_revision;
+            for (id, answer) in multiview_frames {
+                if let Some(index) = peers.iter().position(|peer| peer.id == id)
+                    && !close[index]
+                    && peers[index]
+                        .replace_multiview_frame(answer, current_revision)
                         .is_err()
                 {
                     close[index] = true;
@@ -2728,6 +2776,8 @@ struct Runtime<'a> {
     titles: &'a Arc<TitleAssets>,
     /// Renders exact title previews off this loop.
     title_previews: &'a crate::title_preview::TitlePreviewWorker,
+    /// Renders live multiview output frames off this loop (SW-011).
+    multiview_frames: &'a crate::multiview_output::MultiviewFrameWorker,
     /// Lists system audio devices off this loop (Protocol 2.68).
     system_audio_devices: &'a crate::system_audio_devices::SystemAudioDevices,
     /// Lists headphone output devices off this loop (Protocol 2.102).
@@ -3565,6 +3615,9 @@ impl Runtime<'_> {
                 peer.reply(WireMessage::MultiviewResponse(response))?;
                 Ok(())
             }
+            WireMessage::MultiviewFrameRequest(request) => {
+                self.live_multiview_frame(peer, &request, durable, native.as_deref())
+            }
             WireMessage::CrawlStateRequest(request) => {
                 match self.crawl_state(&request) {
                     Some(response) => {
@@ -4126,6 +4179,111 @@ impl Runtime<'_> {
             });
         match prepared {
             Ok(job) => self.title_previews.submit(peer.id, job),
+            Err(error) => peer.reply(WireMessage::Error(ErrorMessage {
+                request_id: Some(request_id),
+                current_revision: Some(self.control.borrow().diagnostics().current_revision),
+                error,
+            }))?,
+        }
+        Ok(())
+    }
+
+    /// Admits and resolves one live multiview output frame request (SW-011,
+    /// Protocol 2.184) and hands it to the multiview worker. The frame is
+    /// rendered from the current realized show state and persisted slot
+    /// definition, with enabled overlays, off the session loop.
+    fn live_multiview_frame(
+        &self,
+        peer: &mut Peer,
+        request: &fm_protocol::MultiviewFrameRequest,
+        durable: &StoredProject,
+        native: Option<&NativeDaemon>,
+    ) -> Result<(), DispatchError> {
+        let request_id = request.request_id.clone();
+        if peer.transport.is_web() {
+            peer.reply(WireMessage::Error(ErrorMessage {
+                request_id: Some(request_id),
+                current_revision: None,
+                error: StructuredError {
+                    code: "unsupported".into(),
+                    message: "live multiview frames are served to raw protocol sessions only"
+                        .into(),
+                    fields: Vec::new(),
+                    retryable: false,
+                },
+            }))?;
+            return Ok(());
+        }
+        let encoded_bytes = encode_line(&WireMessage::MultiviewFrameRequest(request.clone()))
+            .map_err(|_| ())?
+            .len();
+        let session = peer.session_mut()?;
+        let now = now_millis().map_err(|_| ())?;
+        let admitted = session.admit_multiview_frame(request, encoded_bytes, now);
+        let server = peer.identity()?.clone();
+        let prepared = admitted
+            .map_err(|error| structured_session_error(&error))
+            .and_then(|()| {
+                if !(1..=2).contains(&request.slot) {
+                    return Err(crate::title_preview::refusal(
+                        "not_found",
+                        format!("multiview slot {} is not configured", request.slot),
+                    ));
+                }
+                if request.width == 0
+                    || request.width > fm_protocol::MAX_TITLE_PREVIEW_WIDTH
+                    || request.height == 0
+                    || request.height > fm_protocol::MAX_TITLE_PREVIEW_HEIGHT
+                {
+                    return Err(crate::title_preview::refusal(
+                        "invalid_request",
+                        format!(
+                            "multiview frame must be 1..={}x1..={}",
+                            fm_protocol::MAX_TITLE_PREVIEW_WIDTH,
+                            fm_protocol::MAX_TITLE_PREVIEW_HEIGHT
+                        ),
+                    ));
+                }
+                let definition = self
+                    .multiviews
+                    .borrow()
+                    .definition(request.slot)
+                    .ok_or_else(|| {
+                        crate::title_preview::refusal(
+                            "not_found",
+                            format!("multiview slot {} is not configured", request.slot),
+                        )
+                    })?;
+                let control = self.control.borrow();
+                let state = crate::monitor_tap::RealizedMonitorState::from_control(&control);
+                let grades = self.grade_cache.borrow_mut().at(&control);
+                let (live, feed_frames, is_native) = match native {
+                    Some(native) => (
+                        native.live_source_frames(),
+                        native.composed_feed_frames(),
+                        true,
+                    ),
+                    None => (
+                        crate::scene_preview::LiveSourceFrames::default(),
+                        std::collections::BTreeMap::new(),
+                        false,
+                    ),
+                };
+                Ok(crate::multiview_output::prepare_job(
+                    &control,
+                    durable.project(),
+                    &server,
+                    request,
+                    definition,
+                    grades,
+                    &state,
+                    live,
+                    feed_frames,
+                    is_native,
+                ))
+            });
+        match prepared {
+            Ok(job) => self.multiview_frames.submit(peer.id, job),
             Err(error) => peer.reply(WireMessage::Error(ErrorMessage {
                 request_id: Some(request_id),
                 current_revision: Some(self.control.borrow().diagnostics().current_revision),

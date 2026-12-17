@@ -56,8 +56,9 @@ use std::time::{Duration, Instant};
 
 use fm_auth::Policy;
 use fm_compositor::{
-    AlphaMode, CpuSourceFrame, OutputTarget, Rotation, Scene, SourceId, SourceLayer, Transform,
-    compile_scene, execute_cpu,
+    AlphaMode, CpuSourceFrame, FitPolicy, MultiviewDefinition, MultiviewOverlayState,
+    MultiviewSource, OutputTarget, Rotation, Scene, SourceId, SourceLayer, Transform,
+    compile_scene, execute_cpu, render_multiview_frame_with_overlays,
 };
 use fm_control::ControlService;
 use fm_engine::CompiledProjectGrades;
@@ -646,6 +647,172 @@ impl SimulatedMonitorTap {
         });
         if state.overlays.is_empty() {
             self.program_overlaid = None;
+        }
+    }
+
+    /// Renders one configured multiview definition from the live realized
+    /// simulator state at exactly `width`x`height`, using `overlays` for its
+    /// enabled labels, tally borders, clock, and stereo meters.
+    ///
+    /// This is the live daemon output path: Program/Preview cells use the
+    /// same composed pictures as the monitor taps (program overlays, program
+    /// grade, and routed guides included), Input cells use the same honest
+    /// input-picture renderer, and Mix cells resolve the realized `MixBank`
+    /// Program layer through the project's mix graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the definition cannot be rendered at the
+    /// requested size or a cell source has no renderable picture.
+    #[allow(clippy::too_many_arguments)] // state, project, grades, definition, overlays, and size
+    pub fn render_multiview_frame(
+        &mut self,
+        state: &RealizedMonitorState,
+        project: &Project,
+        grades: Arc<CompiledProjectGrades>,
+        mix_frame: &fm_switcher::MixBankFrame,
+        definition: &MultiviewDefinition,
+        overlays: &MultiviewOverlayState,
+        width: u16,
+        height: u16,
+    ) -> Result<ImageFrame, String> {
+        self.grades = grades;
+        self.pipeline = Some(
+            simulated_pipeline_at(project, u32::from(width), u32::from(height))
+                .ok_or_else(|| "simulated multiview pipeline is unavailable".to_owned())?,
+        );
+        self.built_revision = Some(state.revision);
+        self.composed.clear();
+        self.rendered_titles.clear();
+        self.program_overlaid = None;
+        let mut used_scenes = Vec::new();
+        let mut frames = BTreeMap::new();
+        for &source in &definition.sources {
+            let image = self
+                .multiview_source(source, state, project, mix_frame, &mut used_scenes)
+                .ok_or_else(|| {
+                    format!("multiview cell source {source:?} has no live picture on this daemon")
+                })?;
+            frames.insert(source, image);
+        }
+        render_multiview_frame_with_overlays(
+            definition,
+            u32::from(width),
+            u32::from(height),
+            fm_video::Rgba8::new(0, 0, 0, 255),
+            0,
+            FitPolicy::Fit,
+            overlays,
+            |source| frames.get(&source).map(Arc::as_ref),
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn live_program_picture(
+        &mut self,
+        state: &RealizedMonitorState,
+        project: &Project,
+        used_scenes: &mut Vec<ComposeKey>,
+    ) -> Option<Arc<ImageFrame>> {
+        let mut image = self.input_picture(state.program, state, project, used_scenes);
+        if !state.overlays.is_empty() {
+            image = image
+                .and_then(|program| self.overlaid_program(program, state, project, used_scenes));
+        }
+        if let Some(grade) = self.grades.program() {
+            image = image
+                .and_then(|program| fm_compositor::apply_grade(&program, grade).ok())
+                .map(Arc::new);
+        }
+        routed_output_picture(image, project, MonitorTap::Program)
+    }
+
+    fn multiview_source(
+        &mut self,
+        source: MultiviewSource,
+        state: &RealizedMonitorState,
+        project: &Project,
+        mix_frame: &fm_switcher::MixBankFrame,
+        used_scenes: &mut Vec<ComposeKey>,
+    ) -> Option<Arc<ImageFrame>> {
+        match source {
+            MultiviewSource::Program => self.live_program_picture(state, project, used_scenes),
+            MultiviewSource::Preview => routed_output_picture(
+                self.input_picture(state.preview, state, project, used_scenes),
+                project,
+                MonitorTap::Preview,
+            ),
+            MultiviewSource::Input(input) => self.input_picture(input, state, project, used_scenes),
+            MultiviewSource::Mix(mix) => {
+                self.live_mix_picture(mix, state, project, mix_frame, used_scenes, 0)
+            }
+        }
+    }
+
+    fn live_mix_picture(
+        &mut self,
+        mix: u8,
+        state: &RealizedMonitorState,
+        project: &Project,
+        mix_frame: &fm_switcher::MixBankFrame,
+        used_scenes: &mut Vec<ComposeKey>,
+        depth: u8,
+    ) -> Option<Arc<ImageFrame>> {
+        if usize::from(depth) > fm_model::MAX_SECONDARY_MIXES {
+            return None;
+        }
+        if mix == fm_model::MAIN_MIX_NUMBER {
+            return self.live_program_picture(state, project, used_scenes);
+        }
+        let id = fm_switcher::MixId::new(mix)?;
+        let frame = mix_frame.mix(id)?;
+        self.live_mix_layer(
+            frame.primary,
+            state,
+            project,
+            mix_frame,
+            used_scenes,
+            depth + 1,
+        )
+    }
+
+    fn live_mix_layer(
+        &mut self,
+        layer: fm_switcher::MixLayer,
+        state: &RealizedMonitorState,
+        project: &Project,
+        mix_frame: &fm_switcher::MixBankFrame,
+        used_scenes: &mut Vec<ComposeKey>,
+        depth: u8,
+    ) -> Option<Arc<ImageFrame>> {
+        if usize::from(depth) > fm_model::MAX_SECONDARY_MIXES {
+            return None;
+        }
+        match layer {
+            fm_switcher::MixLayer::Input(input) => {
+                self.input_picture(input, state, project, used_scenes)
+            }
+            fm_switcher::MixLayer::Mix { mix, .. } => {
+                let frame = mix_frame.mix(mix)?;
+                self.live_mix_layer(
+                    frame.primary,
+                    state,
+                    project,
+                    mix_frame,
+                    used_scenes,
+                    depth + 1,
+                )
+            }
+            fm_switcher::MixLayer::Black => {
+                let pipeline = self.pipeline.as_ref()?;
+                let black = fm_video::solid_color(
+                    pipeline.width(),
+                    pipeline.height(),
+                    fm_video::Rgba8::new(0, 0, 0, 255),
+                )
+                .ok()?;
+                Some(Arc::new(black))
+            }
         }
     }
 

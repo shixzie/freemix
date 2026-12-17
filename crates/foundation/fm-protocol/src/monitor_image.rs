@@ -757,6 +757,38 @@ pub fn title_preview_parts(
         .collect()
 }
 
+/// Splits one encoded three-channel QOI stream into `multiview_frame` parts
+/// of at most [`crate::MAX_TITLE_PREVIEW_PART_BYTES`] raw bytes, each
+/// repeating the header. An empty `qoi` yields no parts.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn multiview_frame_parts(
+    server: &ServerIdentity,
+    request_id: &str,
+    slot: u8,
+    frame: u64,
+    width: u16,
+    height: u16,
+    qoi: &[u8],
+) -> Vec<crate::MultiviewFrameMessage> {
+    let chunks = qoi.chunks(crate::MAX_TITLE_PREVIEW_PART_BYTES);
+    let parts = u16::try_from(chunks.len()).unwrap_or(u16::MAX);
+    chunks
+        .enumerate()
+        .map(|(part, data)| crate::MultiviewFrameMessage {
+            server: server.clone(),
+            request_id: request_id.to_owned(),
+            slot,
+            frame,
+            width,
+            height,
+            part: u16::try_from(part).unwrap_or(u16::MAX),
+            parts,
+            data: data.to_vec(),
+        })
+        .collect()
+}
+
 /// Reassembles `title_preview_frame` parts into decoded previews, with the
 /// same contiguity rules as [`MonitorFrameAssembler`]: a group starts at
 /// part `0`, continues with contiguous parts whose header fields are
@@ -861,6 +893,113 @@ impl TitlePreviewAssembler {
             input: header.input,
             animation_revision: header.animation_revision,
             draft: header.draft,
+            width: header.width,
+            height: header.height,
+            rgba: Arc::from(rgba),
+        }))
+    }
+}
+
+/// Reassembles `multiview_frame` parts into decoded multiview frames, with
+/// the same contiguity rules as [`MonitorFrameAssembler`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MultiviewFrameAssembler {
+    pending: Option<(crate::MultiviewFrameMessage, Vec<u8>)>,
+}
+
+impl MultiviewFrameAssembler {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { pending: None }
+    }
+
+    /// Whether a group has started but not completed.
+    #[must_use]
+    pub const fn is_in_progress(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Discards any in-progress group.
+    pub fn reset(&mut self) {
+        self.pending = None;
+    }
+
+    /// Adds one part. Returns the decoded frame when `message` completes
+    /// its group.
+    ///
+    /// # Errors
+    ///
+    /// A [`MonitorImageError`] for an out-of-order or out-of-bounds part, a
+    /// header that differs from the in-progress group, or a stream that
+    /// fails strict decoding. The in-progress group is discarded on error.
+    pub fn push(
+        &mut self,
+        message: &crate::MultiviewFrameMessage,
+    ) -> Result<Option<crate::MultiviewFrameImage>, MonitorImageError> {
+        let result = self.push_inner(message);
+        if result.is_err() {
+            self.pending = None;
+        }
+        result
+    }
+
+    fn push_inner(
+        &mut self,
+        message: &crate::MultiviewFrameMessage,
+    ) -> Result<Option<crate::MultiviewFrameImage>, MonitorImageError> {
+        if !preview_dimensions_valid(message.width, message.height) {
+            return Err(MonitorImageError::InvalidDimensions {
+                width: message.width,
+                height: message.height,
+            });
+        }
+        let expected = self
+            .pending
+            .as_ref()
+            .map_or(0, |(header, _)| header.part + 1);
+        if message.parts == 0
+            || message.parts > crate::MAX_TITLE_PREVIEW_PARTS
+            || message.part != expected
+            || message.part >= message.parts
+            || message.data.is_empty()
+            || message.data.len() > crate::MAX_TITLE_PREVIEW_PART_BYTES
+        {
+            return Err(MonitorImageError::UnexpectedPart {
+                expected,
+                actual: message.part,
+            });
+        }
+        if let Some((header, data)) = self.pending.as_mut() {
+            let same = header.server == message.server
+                && header.request_id == message.request_id
+                && header.slot == message.slot
+                && header.frame == message.frame
+                && header.width == message.width
+                && header.height == message.height
+                && header.parts == message.parts;
+            if !same {
+                return Err(MonitorImageError::HeaderMismatch);
+            }
+            header.part = message.part;
+            data.extend_from_slice(&message.data);
+        } else {
+            let header = crate::MultiviewFrameMessage {
+                data: Vec::new(),
+                ..message.clone()
+            };
+            self.pending = Some((header, message.data.clone()));
+        }
+        if message.part + 1 < message.parts {
+            return Ok(None);
+        }
+        let Some((header, data)) = self.pending.take() else {
+            return Ok(None);
+        };
+        let rgba = decode_qoi_rgb(header.width, header.height, &data)?;
+        Ok(Some(crate::MultiviewFrameImage {
+            request_id: header.request_id,
+            slot: header.slot,
+            frame: header.frame,
             width: header.width,
             height: header.height,
             rgba: Arc::from(rgba),

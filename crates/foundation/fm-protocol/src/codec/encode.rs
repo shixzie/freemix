@@ -257,6 +257,18 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                 record.field_str("error", error)?;
             }
         }
+        WireMessage::MultiviewFrameRequest(message) => {
+            validate_request_id(&message.request_id)?;
+            validate_preview_size(message.width, message.height)?;
+            let slot = super::multiview::parse_slot(&message.slot.to_string())?;
+            record.kind("multiview_frame_request");
+            record.field("protocol", message.protocol)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field("slot", slot)?;
+            record.field("width", message.width)?;
+            record.field("height", message.height)?;
+        }
+        WireMessage::MultiviewFrame(message) => encode_multiview_frame(&mut record, message)?,
         WireMessage::TitleRowCursorRequest(message) => {
             validate_request_id(&message.request_id)?;
             record.kind("title_row_cursor_request");
@@ -2045,6 +2057,35 @@ fn encode_preview_frame(
     record.field("input", message.input)?;
     record.field("animation_revision", message.animation_revision)?;
     record.field("draft", u8::from(message.draft))?;
+    record.field("width", message.width)?;
+    record.field("height", message.height)?;
+    record.field("part", message.part)?;
+    record.field("parts", message.parts)?;
+    record.field_string(
+        "data",
+        crate::monitor_image::base64url_encode(&message.data),
+    )
+}
+
+/// One `multiview_frame` part: a bounded three-channel QOI stream.
+fn encode_multiview_frame(
+    record: &mut Record,
+    message: &crate::MultiviewFrameMessage,
+) -> Result<(), CodecError> {
+    validate_request_id(&message.request_id)?;
+    let slot = super::multiview::parse_slot(&message.slot.to_string())?;
+    validate_preview_part(
+        message.width,
+        message.height,
+        message.part,
+        message.parts,
+        message.data.len(),
+    )?;
+    record.kind("multiview_frame");
+    encode_server_identity(record, &message.server)?;
+    record.field_str("request_id", &message.request_id)?;
+    record.field("slot", slot)?;
+    record.field("frame", message.frame)?;
     record.field("width", message.width)?;
     record.field("height", message.height)?;
     record.field("part", message.part)?;

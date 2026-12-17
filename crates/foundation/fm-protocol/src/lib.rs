@@ -217,14 +217,16 @@ pub use media_list::{
     MediaListTransitionKind, MediaListTransitionSpec,
 };
 pub use monitor_image::{
-    MonitorFrameAssembler, MonitorImageError, TitlePreviewAssembler, decode_qoi_rgb,
-    decode_qoi_rgba, encode_qoi_rgb, encode_qoi_rgba, monitor_frame_parts, title_preview_parts,
+    MonitorFrameAssembler, MonitorImageError, MultiviewFrameAssembler, TitlePreviewAssembler,
+    decode_qoi_rgb, decode_qoi_rgba, encode_qoi_rgb, encode_qoi_rgba, monitor_frame_parts,
+    multiview_frame_parts, title_preview_parts,
 };
 pub use multiview::{
     MAX_WIRE_MULTIVIEW_CELLS, MAX_WIRE_MULTIVIEW_COLUMNS, MAX_WIRE_MULTIVIEW_MIX,
     MAX_WIRE_MULTIVIEW_NAME_BYTES, MAX_WIRE_MULTIVIEW_ROWS, MAX_WIRE_MULTIVIEWS,
-    MultiviewOperation, MultiviewRequest, MultiviewResponse, WireMultiviewConfidence,
-    WireMultiviewDefinition, WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource,
+    MultiviewFrameImage, MultiviewFrameMessage, MultiviewFrameRequest, MultiviewOperation,
+    MultiviewRequest, MultiviewResponse, WireMultiviewConfidence, WireMultiviewDefinition,
+    WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource,
 };
 pub use network_stream::{
     AudioChannels, GiveUp, ListenEndpoint, ListenTransport, MAX_NETWORK_STREAM_INPUTS,

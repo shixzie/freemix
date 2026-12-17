@@ -5,7 +5,9 @@
 //! populated cell in row-major order, an optional confidence mode, and label,
 //! tally, clock, and audio-meter overlay intent flags.
 
-use crate::WireInputId;
+use std::sync::Arc;
+
+use crate::{ServerIdentity, WireInputId};
 
 /// Number of independent multiview slots.
 pub const MAX_WIRE_MULTIVIEWS: usize = 2;
@@ -93,6 +95,51 @@ pub struct WireMultiviewDefinition {
 pub struct WireMultiviewSlot {
     pub slot: u8,
     pub definition: WireMultiviewDefinition,
+}
+
+/// A client's request to render one configured multiview slot from the live
+/// show (SW-011, Protocol 2.184). The frame is a bounded QOI image carried
+/// as `multiview_frame` parts; it is not a command and changes no state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiviewFrameRequest {
+    pub protocol: crate::ProtocolVersion,
+    pub request_id: String,
+    pub slot: u8,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// One part of the answer to a [`MultiviewFrameRequest`].
+///
+/// The image is one standard three-channel QOI stream (opaque RGB, sRGB)
+/// split into at most [`crate::MAX_TITLE_PREVIEW_PARTS`] contiguous chunks
+/// of at most [`crate::MAX_TITLE_PREVIEW_PART_BYTES`] raw bytes. Every part
+/// repeats the header fields. Lossy and latest-wins like a monitor frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiviewFrameMessage {
+    pub server: ServerIdentity,
+    pub request_id: String,
+    pub slot: u8,
+    /// The engine frame the live picture depicts.
+    pub frame: u64,
+    pub width: u16,
+    pub height: u16,
+    pub part: u16,
+    pub parts: u16,
+    /// Raw QOI bytes for this part; base64url (no padding) on the wire.
+    pub data: Vec<u8>,
+}
+
+/// One fully assembled and decoded multiview frame.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiviewFrameImage {
+    pub request_id: String,
+    pub slot: u8,
+    pub frame: u64,
+    pub width: u16,
+    pub height: u16,
+    /// Opaque straight RGBA8, row-major and tightly packed.
+    pub rgba: Arc<[u8]>,
 }
 
 /// One multiview state operation (SW-011, Protocol 2.182).

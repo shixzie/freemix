@@ -122,6 +122,14 @@ impl Multiviews {
         }
     }
 
+    /// One configured slot's stored definition, cloned for a live frame.
+    pub(crate) fn definition(&self, slot: u8) -> Option<MultiviewDefinition> {
+        if !(1..=2).contains(&slot) {
+            return None;
+        }
+        self.slots[usize::from(slot - 1)].clone()
+    }
+
     /// Applies one multiview state operation and returns the resulting state.
     #[allow(clippy::too_many_lines)] // set/clear/status share response construction
     pub(crate) fn configure(

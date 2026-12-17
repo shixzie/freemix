@@ -2633,6 +2633,8 @@ impl TcpSession {
             | WireMessage::ScoreboardStateRequest(_)
             | WireMessage::CrawlStateRequest(_)
             | WireMessage::MultiviewRequest(_)
+            | WireMessage::MultiviewFrameRequest(_)
+            | WireMessage::MultiviewFrame(_)
             | WireMessage::FrozenStillRequest(_)
             | WireMessage::AudioPluginStatusRequest(_)
             | WireMessage::ReelStatusRequest(_)

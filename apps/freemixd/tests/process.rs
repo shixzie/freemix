@@ -8429,6 +8429,183 @@ fn title_row_cursor_navigates_selects_stages_and_binds_through_the_daemon() {
     recovered_daemon.stop();
 }
 
+/// SW-011, Protocol 2.184: the daemon renders a persisted multiview slot
+/// from the live realized show through `multiview_frame_request`, reflects a
+/// live Cut, rasterizes enabled overlays, and refuses an unconfigured slot.
+#[test]
+#[allow(clippy::too_many_lines)] // configure, live cut, overlays, and refusal in one contract
+fn live_multiview_frame_request_routes_realized_show_and_overlays() {
+    use fm_protocol::{
+        MultiviewFrameAssembler, MultiviewFrameImage, MultiviewFrameRequest, MultiviewOperation,
+        MultiviewRequest, WireMultiviewConfidence, WireMultiviewDefinition, WireMultiviewOverlays,
+        WireMultiviewSource,
+    };
+
+    let directory = TestDirectory::new("live-multiview");
+    let project_path = directory.project_path();
+    create_project(&project_path);
+    let daemon = Daemon::start_without_once(&project_path);
+    let mut graphics = daemon.connect();
+    graphics
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    graphics.handshake_as(Role::Operator, None);
+
+    let definition = |overlays: WireMultiviewOverlays| WireMultiviewDefinition {
+        name: "Live".into(),
+        columns: 2,
+        rows: 1,
+        sources: vec![
+            WireMultiviewSource::Program,
+            WireMultiviewSource::Input(input(3)),
+        ],
+        confidence: WireMultiviewConfidence::None,
+        overlays,
+    };
+    let configure = |client: &mut Client, request_id: &str, overlays| {
+        client.send(&WireMessage::MultiviewRequest(MultiviewRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            operation: MultiviewOperation::Set {
+                slot: 1,
+                definition: definition(overlays),
+            },
+        }));
+        loop {
+            if let WireMessage::MultiviewResponse(response) = client.receive()
+                && response.request_id == request_id
+            {
+                break response;
+            }
+        }
+    };
+    let response = configure(&mut graphics, "live-mv-set", WireMultiviewOverlays::NONE);
+    assert!(response.error.is_none(), "{response:?}");
+    assert_eq!(response.slots.len(), 1);
+
+    let request_frame = |client: &mut Client,
+                         request_id: &str,
+                         slot: u8,
+                         width: u16,
+                         height: u16|
+     -> MultiviewFrameImage {
+        client.send(&WireMessage::MultiviewFrameRequest(MultiviewFrameRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            slot,
+            width,
+            height,
+        }));
+        let mut assembler = MultiviewFrameAssembler::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match client.receive() {
+                WireMessage::MultiviewFrame(part) if part.request_id == request_id => {
+                    if let Some(image) = assembler.push(&part).expect("valid frame part") {
+                        return image;
+                    }
+                }
+                WireMessage::Error(error) if error.request_id.as_deref() == Some(request_id) => {
+                    panic!("multiview frame refused: {:?}", error.error);
+                }
+                _ => {}
+            }
+        }
+        panic!("timed out waiting for multiview frame {request_id}");
+    };
+    let pixel = |image: &MultiviewFrameImage, x: u32, y: u32| -> [u8; 4] {
+        let start = usize::try_from((y * u32::from(image.width) + x) * 4).unwrap();
+        let slice = &image.rgba[start..start + 4];
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+
+    let first = request_frame(&mut graphics, "live-mv-1", 1, 64, 36);
+    assert_eq!((first.slot, first.width, first.height), (1, 64, 36));
+    assert_eq!(pixel(&first, 10, 20), [12, 34, 56, 255]);
+    assert_eq!(pixel(&first, 48, 20), [210, 90, 30, 255]);
+
+    // A live Preview selection and Cut change the Program cell's source.
+    graphics.send(&command(
+        "live-preview",
+        "live-preview-key",
+        CommandPayload::SelectPreview { input: input(3) },
+    ));
+    assert!(matches!(
+        graphics.next_result(),
+        CommandResult::Accepted { .. }
+    ));
+    graphics.send(&command("live-cut", "live-cut-key", CommandPayload::Cut));
+    assert!(matches!(
+        graphics.next_result(),
+        CommandResult::Accepted { .. }
+    ));
+    let cut = request_frame(&mut graphics, "live-mv-cut", 1, 64, 36);
+    assert_eq!(pixel(&cut, 10, 20), [210, 90, 30, 255]);
+    assert_eq!(pixel(&cut, 48, 20), [210, 90, 30, 255]);
+
+    // Enabled overlays draw the realized tally border, white labels/clock,
+    // and stereo meters over the live cells.
+    let response = configure(
+        &mut graphics,
+        "live-mv-overlays",
+        WireMultiviewOverlays {
+            labels: true,
+            tally: true,
+            clocks: true,
+            meters: true,
+        },
+    );
+    assert!(response.error.is_none(), "{response:?}");
+    let overlaid = request_frame(&mut graphics, "live-mv-overlay", 1, 128, 72);
+    assert_eq!(pixel(&overlaid, 0, 0), [255, 0, 0, 255]);
+    assert_eq!(pixel(&overlaid, 54, 31), [0, 220, 0, 255]);
+    let white = overlaid
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| **pixel == [255, 255, 255, 255])
+        .count();
+    assert!(white > 0, "enabled labels and clock draw white text");
+
+    // An unconfigured slot is refused with a structured error.
+    graphics.send(&WireMessage::MultiviewFrameRequest(MultiviewFrameRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "live-mv-missing".into(),
+        slot: 2,
+        width: 64,
+        height: 36,
+    }));
+    let refusal = receive_within(
+        &mut graphics,
+        Duration::from_secs(5),
+        "unconfigured multiview refusal",
+        |message| match message {
+            WireMessage::Error(error) if error.request_id.as_deref() == Some("live-mv-missing") => {
+                Some(error)
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(refusal.error.code, "not_found", "{refusal:?}");
+
+    // A Viewer may read the live multiview output (ViewStatus).
+    let mut viewer = daemon.connect();
+    viewer
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    viewer.handshake_as(Role::Viewer, None);
+    let viewer_frame = request_frame(&mut viewer, "live-mv-viewer", 1, 64, 36);
+    assert_eq!((viewer_frame.width, viewer_frame.height), (64, 36));
+    drop(viewer);
+    drop(graphics);
+    daemon.stop();
+}
+
 /// GX-005: the daemon's title preview fetches a remote http(s) image URI
 /// through the shared bounded HTTP client and renders the decoded picture.
 #[test]

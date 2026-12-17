@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.183 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.184 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1661,9 +1661,17 @@ its cell or canvas, tiny canvases and confidence modes do not panic, and
 `freemix-cli multiview-render` supplies project input labels, Main-mix tally,
 static meters from persisted strip gain/mute/balance, and the stored clock
 position. Tests cover independent overlay flags, defaults, cell clipping,
-single-input confidence, and CLI output. Remaining gaps: daemon multiview
-output routing, confidence-view display/output options, and click/touch
-dispatch to the engine remain absent, so item 7 and `SW-011` remain planned.
+single-input confidence, and CLI output. Protocol 2.184 adds live daemon
+multiview output: `multiview_frame_request` renders one persisted slot from the
+live realized show (simulated sources through the monitor tap, or native CPU
+source frames and composed Program/Preview pictures), applies the slot's
+enabled overlays, and answers as bounded QOI `multiview_frame` parts; it
+requires `ViewStatus`, shares the preview rate, and is raw-session only.
+`freemix-cli remote-multiview-frame` writes one live frame as PNG or PPM.
+Process tests cover live Cut updates, overlays, viewer access, and an
+unconfigured-slot refusal. Remaining gaps: confidence-view display/output
+options and click/touch dispatch to the engine remain absent, so item 7 and
+`SW-011` remain planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio
 center cuts, and caller-positioned custom guides in basis points, all with

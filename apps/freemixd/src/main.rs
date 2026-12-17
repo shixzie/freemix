@@ -113,6 +113,7 @@ mod latest_record;
 use fm_daemon_web::live_lan;
 mod media_clock;
 mod media_lengths;
+mod multiview_output;
 #[cfg(feature = "native-media")]
 mod native_audio_realizer;
 mod native_daemon;

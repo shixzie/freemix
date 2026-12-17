@@ -760,6 +760,8 @@ impl Client {
             | WireMessage::CrawlStateResponse(_)
             | WireMessage::MultiviewRequest(_)
             | WireMessage::MultiviewResponse(_)
+            | WireMessage::MultiviewFrameRequest(_)
+            | WireMessage::MultiviewFrame(_)
             | WireMessage::FrozenStillRequest(_)
             | WireMessage::FrozenStillResponse(_)
             | WireMessage::InputThumbnailSubscription(_)

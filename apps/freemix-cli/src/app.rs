@@ -1268,6 +1268,13 @@ pub fn run(command: Command) -> AppResult<()> {
         Command::RemoteMultiview { address, operation } => {
             remote::multiview(address, operation)?;
         }
+        Command::RemoteMultiviewFrame {
+            address,
+            slot,
+            output,
+            width,
+            height,
+        } => remote::multiview_frame(address, slot, &output, width, height)?,
         Command::RemoteTitleRow {
             address,
             input,
@@ -8586,6 +8593,7 @@ Usage:
   freemix-cli remote-title-source <address> <input-id> start <bundle-relative.json|csv|xlsx|ods|html|rss|atom> [--every <ms>] [--keep-live] | stop | status
   freemix-cli remote-title-row <address> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-multiview <address> status | clear <slot> | set <slot> --name <name> --grid <cols>x<rows> --sources <program,preview,input:N,mix:N> [--confidence <none|inputs_only|single_input:N>] [--overlays <labels,tally,clocks,meters|none>]
+  freemix-cli remote-multiview-frame <address> <slot 1|2> --output <file> [--width <16..=640>] [--height <16..=360>]
   freemix-cli remote-crawl <address> <input-id> status
   freemix-cli remote-crawl-document <address> <input-id> <crawl-document> [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-crawl-apply-table <address> <input-id> <table> --field <column> [--key <idempotency-key>] [--expect <revision>]

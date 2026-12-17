@@ -4,7 +4,8 @@ use fm_auth::{AuthorizationDenial, CommandClass, Policy, Principal};
 use fm_control::RequiredClasses;
 use fm_protocol::{
     ClockControlRequest, CommandMessage, DiagnosticsRequest, EngineIdentity, EventCursor,
-    ProtocolVersion, ReplayPreviewRequest, ScenePreviewRequest, TitlePreviewRequest,
+    MultiviewFrameRequest, ProtocolVersion, ReplayPreviewRequest, ScenePreviewRequest,
+    TitlePreviewRequest,
 };
 
 use crate::{RateLimit, SessionLimits};
@@ -528,6 +529,53 @@ impl Session {
         now_ms: u64,
     ) -> Result<(), SessionError> {
         self.admit_preview(request.protocol, encoded_bytes, now_ms)
+    }
+
+    /// Admits one live multiview frame request (SW-011, Protocol 2.184).
+    /// Rendering a configured multiview is a read-only view of realized
+    /// state, so it requires [`CommandClass::ViewStatus`] and shares the
+    /// preview rate window to bound repeated renders.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session, authorization, protocol, size, or rate error when
+    /// the request cannot be admitted.
+    pub fn admit_multiview_frame(
+        &mut self,
+        request: &MultiviewFrameRequest,
+        encoded_bytes: usize,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        self.ensure_connected()?;
+        self.policy
+            .authorize(&self.principal, CommandClass::ViewStatus)?;
+        if request.protocol != self.protocol {
+            return Err(SessionError::ProtocolMismatch {
+                expected: self.protocol,
+                received: request.protocol,
+            });
+        }
+        if encoded_bytes > self.limits.max_command_bytes {
+            return Err(SessionError::CommandTooLarge {
+                size: encoded_bytes,
+                maximum: self.limits.max_command_bytes,
+            });
+        }
+        if !self
+            .inbound_window
+            .has_capacity(now_ms, self.limits.inbound_commands)
+        {
+            return Err(SessionError::InboundRateLimited);
+        }
+        if !self
+            .preview_window
+            .has_capacity(now_ms, self.limits.title_previews)
+        {
+            return Err(SessionError::TitlePreviewRateLimited);
+        }
+        self.inbound_window.record();
+        self.preview_window.record();
+        Ok(())
     }
 
     fn admit_preview(
