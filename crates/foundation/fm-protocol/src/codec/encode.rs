@@ -545,6 +545,12 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
             record.optional("written_generation", message.written_generation)?;
             record.optional("saved_revision", message.saved_revision)?;
         }
+        WireMessage::ProjectBundleRequest(message) => {
+            encode_project_bundle_request(&mut record, message)?;
+        }
+        WireMessage::ProjectBundleResponse(message) => {
+            encode_project_bundle_response(&mut record, message)?;
+        }
         WireMessage::ClockControlRequest(message) => {
             encode_clock_control_request(&mut record, message)?;
         }
@@ -4440,6 +4446,212 @@ fn encode_capability_summary(
     record.field("capability_available", summary.available)?;
     record.field("capability_degraded", summary.degraded)?;
     record.field("capability_unavailable", summary.unavailable)
+}
+
+fn encode_bundle_component(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_graphic() && !matches!(byte, b'%' | b';' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            use core::fmt::Write;
+            write!(encoded, "%{byte:02X}").expect("writing to a string cannot fail");
+        }
+    }
+    encoded
+}
+
+fn encode_bundle_path(
+    record: &mut Record,
+    field: &'static str,
+    value: &str,
+) -> Result<(), CodecError> {
+    super::validate_project_bundle_path(field, value)?;
+    record.field_str(field, value)
+}
+
+fn encode_bundle_path_list(
+    record: &mut Record,
+    field: &'static str,
+    values: &[String],
+    maximum: usize,
+) -> Result<(), CodecError> {
+    if values.len() > maximum {
+        return Err(CodecError::TooManyItems(field));
+    }
+    for value in values {
+        super::validate_project_bundle_path(field, value)?;
+    }
+    let joined = values
+        .iter()
+        .map(|value| encode_bundle_component(value))
+        .collect::<Vec<_>>()
+        .join(";");
+    record.field_str(field, &joined)
+}
+
+fn encode_project_bundle_request(
+    record: &mut Record,
+    message: &crate::ProjectBundleRequest,
+) -> Result<(), CodecError> {
+    record.kind("project_bundle_request");
+    record.field("protocol", message.protocol)?;
+    validate_request_id(&message.request_id)?;
+    record.field_str("request_id", &message.request_id)?;
+    record.field_str("operation", message.operation.token())?;
+    match &message.operation {
+        crate::ProjectBundleOperation::Export {
+            source,
+            destination,
+        } => {
+            encode_bundle_path(record, "source", source)?;
+            encode_bundle_path(record, "destination", destination)?;
+        }
+        crate::ProjectBundleOperation::Template {
+            template,
+            destination,
+            name,
+        } => {
+            encode_bundle_path(record, "template", template)?;
+            encode_bundle_path(record, "destination", destination)?;
+            record.field_str("name", name)?;
+        }
+        crate::ProjectBundleOperation::Append { target, source } => {
+            encode_bundle_path(record, "target", target)?;
+            encode_bundle_path(record, "source", source)?;
+        }
+        crate::ProjectBundleOperation::Relink {
+            path,
+            search,
+            apply,
+        } => {
+            encode_bundle_path(record, "path", path)?;
+            encode_bundle_path_list(
+                record,
+                "search",
+                search,
+                crate::MAX_PROJECT_BUNDLE_SEARCH_DIRS,
+            )?;
+            record.field("apply", u8::from(*apply))?;
+        }
+        crate::ProjectBundleOperation::RecentList { file }
+        | crate::ProjectBundleOperation::RecentPrune { file } => {
+            encode_bundle_path(record, "file", file)?;
+        }
+        crate::ProjectBundleOperation::RecentAdd {
+            file,
+            project,
+            capacity,
+        } => {
+            encode_bundle_path(record, "file", file)?;
+            encode_bundle_path(record, "project", project)?;
+            record.field("capacity", capacity)?;
+        }
+        crate::ProjectBundleOperation::RecentRemove { file, project } => {
+            encode_bundle_path(record, "file", file)?;
+            encode_bundle_path(record, "project", project)?;
+        }
+    }
+    Ok(())
+}
+
+fn encode_project_bundle_response(
+    record: &mut Record,
+    message: &crate::ProjectBundleResponse,
+) -> Result<(), CodecError> {
+    record.kind("project_bundle_response");
+    record.field("protocol", message.protocol)?;
+    validate_request_id(&message.request_id)?;
+    record.field_str("request_id", &message.request_id)?;
+    match &message.outcome {
+        crate::ProjectBundleOutcome::Exported {
+            project_id,
+            name,
+            assets,
+            bytes,
+        } => {
+            record.field_str("outcome", "exported")?;
+            record.field_str("project_id", project_id)?;
+            record.field_str("name", name)?;
+            record.field("assets", assets)?;
+            record.field("bytes", bytes)?;
+        }
+        crate::ProjectBundleOutcome::Appended {
+            inputs,
+            scenes,
+            audio_buses,
+            outputs,
+            stream_targets,
+            assets,
+            renamed,
+            skipped,
+        } => {
+            record.field_str("outcome", "appended")?;
+            record.field("inputs", inputs)?;
+            record.field("scenes", scenes)?;
+            record.field("audio_buses", audio_buses)?;
+            record.field("outputs", outputs)?;
+            record.field("stream_targets", stream_targets)?;
+            record.field("assets", assets)?;
+            record.field("renamed", renamed)?;
+            record.field("skipped", skipped)?;
+        }
+        crate::ProjectBundleOutcome::Relinked {
+            resolved,
+            unresolved,
+            relinked,
+            imported_bytes,
+            applied,
+        } => {
+            record.field_str("outcome", "relinked")?;
+            record.field("resolved", resolved)?;
+            record.field("unresolved", unresolved)?;
+            record.field("relinked", relinked)?;
+            record.field("imported_bytes", imported_bytes)?;
+            record.field("applied", u8::from(*applied))?;
+        }
+        crate::ProjectBundleOutcome::Recent {
+            capacity,
+            total,
+            truncated,
+            entries,
+            removed,
+            removed_total,
+        } => {
+            if entries.len() > crate::MAX_PROJECT_BUNDLE_RECENT_ENTRIES {
+                return Err(CodecError::TooManyItems("entries"));
+            }
+            record.field_str("outcome", "recent")?;
+            record.field("capacity", capacity)?;
+            record.field("total", total)?;
+            record.field("truncated", u8::from(*truncated))?;
+            let joined = entries
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "{}~{}~{}~{}",
+                        encode_bundle_component(&entry.path),
+                        encode_bundle_component(&entry.name),
+                        entry.opened_at_unix_ms,
+                        entry.state.token()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(";");
+            record.field_str("entries", &joined)?;
+            if removed.len() > crate::MAX_PROJECT_BUNDLE_RECENT_ENTRIES {
+                return Err(CodecError::TooManyItems("removed"));
+            }
+            let removed_joined = removed
+                .iter()
+                .map(|path| encode_bundle_component(path))
+                .collect::<Vec<_>>()
+                .join(";");
+            record.field_str("removed", &removed_joined)?;
+            record.field("removed_total", removed_total)?;
+        }
+    }
+    Ok(())
 }
 
 fn encode_project_recovery_status(

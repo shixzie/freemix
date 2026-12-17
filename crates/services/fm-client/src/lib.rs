@@ -748,6 +748,8 @@ impl Client {
             | WireMessage::ProjectRecoveryStatus(_)
             | WireMessage::ProjectRecoveryRequest(_)
             | WireMessage::ProjectRecoveryResponse(_)
+            | WireMessage::ProjectBundleRequest(_)
+            | WireMessage::ProjectBundleResponse(_)
             | WireMessage::MonitorFrame(_)
             | WireMessage::AliasEffectsRequest(_)
             | WireMessage::AliasEffectsResponse(_)

@@ -4,9 +4,9 @@ use fm_auth::{AuthorizationDenial, CommandClass, Policy, Principal};
 use fm_control::RequiredClasses;
 use fm_protocol::{
     ClockControlRequest, CommandMessage, DiagnosticsRequest, EngineIdentity, EventCursor,
-    MultiviewFrameRequest, MultiviewOperation, MultiviewRequest, ProjectRecoveryOperation,
-    ProjectRecoveryRequest, ProtocolVersion, ReplayPreviewRequest, ScenePreviewRequest,
-    TitlePreviewRequest,
+    MultiviewFrameRequest, MultiviewOperation, MultiviewRequest, ProjectBundleOperation,
+    ProjectBundleRequest, ProjectRecoveryOperation, ProjectRecoveryRequest, ProtocolVersion,
+    ReplayPreviewRequest, ScenePreviewRequest, TitlePreviewRequest,
 };
 
 use crate::{RateLimit, SessionLimits};
@@ -272,6 +272,58 @@ impl Session {
             ProjectRecoveryOperation::Autosave | ProjectRecoveryOperation::Save => {
                 CommandClass::EditProject
             }
+        };
+        self.policy.authorize(&self.principal, class)?;
+        if request.protocol != self.protocol {
+            return Err(SessionError::ProtocolMismatch {
+                expected: self.protocol,
+                received: request.protocol,
+            });
+        }
+        if encoded_bytes > self.limits.max_command_bytes {
+            return Err(SessionError::CommandTooLarge {
+                size: encoded_bytes,
+                maximum: self.limits.max_command_bytes,
+            });
+        }
+        if !self
+            .inbound_window
+            .has_capacity(now_ms, self.limits.inbound_commands)
+        {
+            return Err(SessionError::InboundRateLimited);
+        }
+        self.inbound_window.record();
+        Ok(())
+    }
+
+    /// Authorizes and accounts for one remote project bundle file operation
+    /// (RC-012, Protocol 2.190): read-only relink previews and recent-project
+    /// listings require [`CommandClass::ViewStatus`], while export, template
+    /// instantiation, append, relink apply, and recent mutations write host
+    /// files and require [`CommandClass::EditProject`]. The request counts
+    /// against the inbound command rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session, authorization, protocol, size, or rate error when
+    /// the operation cannot be admitted.
+    pub fn admit_project_bundle(
+        &mut self,
+        request: &ProjectBundleRequest,
+        encoded_bytes: usize,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        self.ensure_connected()?;
+        let class = match request.operation {
+            ProjectBundleOperation::Relink { apply: false, .. }
+            | ProjectBundleOperation::RecentList { .. } => CommandClass::ViewStatus,
+            ProjectBundleOperation::Export { .. }
+            | ProjectBundleOperation::Template { .. }
+            | ProjectBundleOperation::Append { .. }
+            | ProjectBundleOperation::Relink { apply: true, .. }
+            | ProjectBundleOperation::RecentAdd { .. }
+            | ProjectBundleOperation::RecentRemove { .. }
+            | ProjectBundleOperation::RecentPrune { .. } => CommandClass::EditProject,
         };
         self.policy.authorize(&self.principal, class)?;
         if request.protocol != self.protocol {

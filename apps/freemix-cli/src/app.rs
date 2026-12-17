@@ -1913,6 +1913,45 @@ pub fn run(command: Command) -> AppResult<()> {
         Command::RemoteProjectRecovery { address, operation } => {
             remote::project_recovery(address, operation)?;
         }
+        Command::RemoteProjectExportBundle {
+            address,
+            source,
+            destination,
+        } => remote::project_export(address, &source, &destination)?,
+        Command::RemoteProjectFromTemplate {
+            address,
+            template,
+            destination,
+            name,
+        } => remote::project_from_template(address, &template, &destination, &name)?,
+        Command::RemoteProjectAppend {
+            address,
+            target,
+            source,
+        } => remote::project_append(address, &target, &source)?,
+        Command::RemoteProjectRelink {
+            address,
+            path,
+            search,
+            apply,
+        } => remote::project_relink(address, &path, &search, apply)?,
+        Command::RemoteRecentProjects { address, file } => {
+            remote::recent_projects(address, &file)?;
+        }
+        Command::RemoteRecentProjectsAdd {
+            address,
+            file,
+            project,
+            capacity,
+        } => remote::recent_projects_add(address, &file, &project, capacity)?,
+        Command::RemoteRecentProjectsRemove {
+            address,
+            file,
+            project,
+        } => remote::recent_projects_remove(address, &file, &project)?,
+        Command::RemoteRecentProjectsPrune { address, file } => {
+            remote::recent_projects_prune(address, &file)?;
+        }
         Command::RemoteClockControl {
             address,
             name,
@@ -8743,6 +8782,18 @@ Usage:
       one rotating autosave generation now, or checkpoints and compacts the
       durable manifest now. Autosave and save need edit_project permission and
       refuse with retryable project_busy while project work is in flight.
+  freemix-cli remote-project-export-bundle <address> <source> <destination>
+  freemix-cli remote-project-from-template <address> <template> <destination> <name>
+  freemix-cli remote-project-append <address> <target> <source>
+  freemix-cli remote-project-relink <address> <path> [--search <dir>]... [--apply]
+  freemix-cli remote-recent-projects <address> <file>
+  freemix-cli remote-recent-projects-add <address> <file> <project> [--capacity <n>]
+  freemix-cli remote-recent-projects-remove <address> <file> <project>
+  freemix-cli remote-recent-projects-prune <address> <file>
+      Runs the project bundle file operations on the daemon host using explicit
+      absolute paths. Export, template, append, relink, and recent mutations
+      need edit_project; relink preview and recent listing need view_status.
+      A bundle locked by a running daemon is refused as project_locked.
   freemix-cli remote-clock-control <127.0.0.1:port> <clock> start|pause|reset | set|adjust|preset <HH:MM:SS or seconds>
     operates one of the show's production clocks and prints its reading (SW-013, Protocol 2.150)
   freemix-cli remote-alert <127.0.0.1:port> <rule> acknowledge|silence <1..1440 minutes> | unsilence

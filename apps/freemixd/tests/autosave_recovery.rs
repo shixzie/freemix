@@ -21,7 +21,8 @@ use fm_model::{
 };
 use fm_persistence::{ProjectPosition, ProjectStore, RuntimeRouting, StoredProject};
 use fm_protocol::{
-    CURRENT_PROTOCOL_VERSION, ClientType, CommandPayload, CommandResult, ProjectRecoveryOperation,
+    CURRENT_PROTOCOL_VERSION, ClientType, CommandPayload, CommandResult, ProjectBundleOperation,
+    ProjectBundleOutcome, ProjectBundleRequest, ProjectBundleResponse, ProjectRecoveryOperation,
     ProjectRecoveryRequest, ProjectRecoveryResponse, ProjectRecoveryStatusMessage, Role,
     WireInputId,
 };
@@ -544,4 +545,331 @@ fn on_demand_recovery_status_autosave_and_save_answer_and_enforce_permissions() 
         refreshed.status.server.engine_id,
         response.status.server.engine_id
     );
+}
+
+fn send_project_bundle(
+    session: &mut TcpSession,
+    request_id: &str,
+    operation: ProjectBundleOperation,
+) {
+    session
+        .send_project_bundle_request(ProjectBundleRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            operation,
+        })
+        .unwrap();
+}
+
+fn receive_project_bundle(
+    session: &mut TcpSession,
+    request_id: &str,
+) -> Result<ProjectBundleResponse, fm_protocol::ErrorMessage> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no project bundle answer for {request_id}"
+        );
+        match session.receive().unwrap() {
+            SessionEvent::ProjectBundleResponse { response }
+                if response.request_id == request_id =>
+            {
+                return Ok(response);
+            }
+            SessionEvent::ServerError(error) if error.request_id.as_deref() == Some(request_id) => {
+                return Err(error);
+            }
+            SessionEvent::Event { .. }
+            | SessionEvent::RuntimeEvent { .. }
+            | SessionEvent::CommandResult { .. }
+            | SessionEvent::ProjectRecoveryStatus { .. }
+            | SessionEvent::AudioMeters { .. }
+            | SessionEvent::StreamStatus { .. }
+            | SessionEvent::RecorderStatus { .. }
+            | SessionEvent::ReplayStatus { .. }
+            | SessionEvent::TitlePhases { .. }
+            | SessionEvent::SourceSyncStatus { .. }
+            | SessionEvent::HealthStatus { .. } => {}
+            other => panic!("unexpected event while awaiting bundle answer: {other:?}"),
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // export, template, append, relink, recent, perms, and locks
+fn remote_project_bundle_operations_answer_and_refuse_live_bundles() {
+    let directory = tempfile::tempdir().unwrap();
+    let served = directory.path().join("served.freemix");
+    let source = directory.path().join("source.freemix");
+    save_project(&served, "Served Show");
+    save_project(&source, "Source Show");
+    let daemon = Daemon::start(&served, &[("FREEMIXD_AUTOSAVE_SECONDS", "0")]);
+    let mut admin = daemon.connect_as(Role::Admin);
+
+    let exported_path = directory.path().join("exported.freemix");
+    send_project_bundle(
+        &mut admin,
+        "bundle-export",
+        ProjectBundleOperation::Export {
+            source: source.to_string_lossy().into_owned(),
+            destination: exported_path.to_string_lossy().into_owned(),
+        },
+    );
+    let response = receive_project_bundle(&mut admin, "bundle-export").unwrap();
+    let ProjectBundleOutcome::Exported {
+        project_id,
+        name,
+        assets,
+        ..
+    } = response.outcome
+    else {
+        panic!("expected exported outcome");
+    };
+    assert_eq!(project_id, "57");
+    assert_eq!(name, "Source Show");
+    assert_eq!(assets, 0);
+    assert!(ProjectStore::new(&exported_path).unwrap().load().is_ok());
+
+    let templated_path = directory.path().join("templated.freemix");
+    send_project_bundle(
+        &mut admin,
+        "bundle-template",
+        ProjectBundleOperation::Template {
+            template: source.to_string_lossy().into_owned(),
+            destination: templated_path.to_string_lossy().into_owned(),
+            name: "Fresh From Template".into(),
+        },
+    );
+    let response = receive_project_bundle(&mut admin, "bundle-template").unwrap();
+    let ProjectBundleOutcome::Exported {
+        project_id,
+        name,
+        assets,
+        ..
+    } = response.outcome
+    else {
+        panic!("expected exported template outcome");
+    };
+    assert_ne!(project_id, "57");
+    assert_eq!(name, "Fresh From Template");
+    assert_eq!(assets, 0);
+    assert_eq!(
+        ProjectStore::new(&templated_path)
+            .unwrap()
+            .load()
+            .unwrap()
+            .project()
+            .name(),
+        "Fresh From Template"
+    );
+
+    // Appending into an offline bundle saves the target with fresh entities.
+    let append_target = directory.path().join("append-target.freemix");
+    send_project_bundle(
+        &mut admin,
+        "bundle-copy-for-append",
+        ProjectBundleOperation::Export {
+            source: source.to_string_lossy().into_owned(),
+            destination: append_target.to_string_lossy().into_owned(),
+        },
+    );
+    receive_project_bundle(&mut admin, "bundle-copy-for-append").unwrap();
+    send_project_bundle(
+        &mut admin,
+        "bundle-append",
+        ProjectBundleOperation::Append {
+            target: append_target.to_string_lossy().into_owned(),
+            source: source.to_string_lossy().into_owned(),
+        },
+    );
+    let response = receive_project_bundle(&mut admin, "bundle-append").unwrap();
+    let ProjectBundleOutcome::Appended { inputs, scenes, .. } = response.outcome else {
+        panic!("expected appended outcome");
+    };
+    assert_eq!((inputs, scenes), (2, 0));
+    assert_eq!(
+        ProjectStore::new(&append_target)
+            .unwrap()
+            .load()
+            .unwrap()
+            .project()
+            .inputs()
+            .len(),
+        4
+    );
+
+    // A relink preview succeeds on an offline bundle and leaves it untouched.
+    send_project_bundle(
+        &mut admin,
+        "bundle-relink-preview",
+        ProjectBundleOperation::Relink {
+            path: append_target.to_string_lossy().into_owned(),
+            search: Vec::new(),
+            apply: false,
+        },
+    );
+    let response = receive_project_bundle(&mut admin, "bundle-relink-preview").unwrap();
+    assert!(matches!(
+        response.outcome,
+        ProjectBundleOutcome::Relinked {
+            resolved: 0,
+            unresolved: 0,
+            relinked: 0,
+            imported_bytes: 0,
+            applied: false,
+        }
+    ));
+
+    // Recent-projects maintenance uses the explicit host file and sees the
+    // offline export as available until it is removed.
+    let recent_file = directory.path().join("recent.json");
+    send_project_bundle(
+        &mut admin,
+        "recent-add",
+        ProjectBundleOperation::RecentAdd {
+            file: recent_file.to_string_lossy().into_owned(),
+            project: exported_path.to_string_lossy().into_owned(),
+            capacity: 10,
+        },
+    );
+    let response = receive_project_bundle(&mut admin, "recent-add").unwrap();
+    let ProjectBundleOutcome::Recent {
+        capacity,
+        total,
+        entries,
+        ..
+    } = response.outcome
+    else {
+        panic!("expected recent outcome");
+    };
+    assert_eq!((capacity, total), (10, 1));
+    assert_eq!(entries[0].name, "Source Show");
+    assert_eq!(
+        entries[0].state,
+        fm_protocol::ProjectBundleRecentState::Available
+    );
+
+    send_project_bundle(
+        &mut admin,
+        "recent-list",
+        ProjectBundleOperation::RecentList {
+            file: recent_file.to_string_lossy().into_owned(),
+        },
+    );
+    let response = receive_project_bundle(&mut admin, "recent-list").unwrap();
+    assert!(matches!(
+        response.outcome,
+        ProjectBundleOutcome::Recent { total: 1, .. }
+    ));
+    send_project_bundle(
+        &mut admin,
+        "recent-remove",
+        ProjectBundleOperation::RecentRemove {
+            file: recent_file.to_string_lossy().into_owned(),
+            project: exported_path.to_string_lossy().into_owned(),
+        },
+    );
+    let response = receive_project_bundle(&mut admin, "recent-remove").unwrap();
+    let ProjectBundleOutcome::Recent { total, removed, .. } = response.outcome else {
+        panic!("expected recent outcome");
+    };
+    assert_eq!(total, 0);
+    assert_eq!(removed.len(), 1);
+
+    // A bundle currently served by the daemon is locked: operations that
+    // would scan or mutate its journal refuse instead of touching it.
+    for (request_id, operation, expected_code) in [
+        (
+            "locked-export",
+            ProjectBundleOperation::Export {
+                source: served.to_string_lossy().into_owned(),
+                destination: directory
+                    .path()
+                    .join("locked-export.freemix")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            "project_locked",
+        ),
+        (
+            "locked-append",
+            ProjectBundleOperation::Append {
+                target: served.to_string_lossy().into_owned(),
+                source: source.to_string_lossy().into_owned(),
+            },
+            "project_locked",
+        ),
+        (
+            "locked-relink",
+            ProjectBundleOperation::Relink {
+                path: served.to_string_lossy().into_owned(),
+                search: Vec::new(),
+                apply: true,
+            },
+            "project_locked",
+        ),
+    ] {
+        send_project_bundle(&mut admin, request_id, operation);
+        let error = receive_project_bundle(&mut admin, request_id)
+            .expect_err("a live served bundle must be refused");
+        assert_eq!(error.error.code, expected_code, "{error:?}");
+        assert!(!error.error.retryable);
+    }
+
+    // Viewer may preview relink or list recent projects, but every write
+    // operation is refused as permission_denied before touching host files.
+    let mut viewer = daemon.connect_as(Role::Viewer);
+    send_project_bundle(
+        &mut viewer,
+        "viewer-preview",
+        ProjectBundleOperation::Relink {
+            path: append_target.to_string_lossy().into_owned(),
+            search: Vec::new(),
+            apply: false,
+        },
+    );
+    assert!(receive_project_bundle(&mut viewer, "viewer-preview").is_ok());
+    send_project_bundle(
+        &mut viewer,
+        "viewer-list",
+        ProjectBundleOperation::RecentList {
+            file: recent_file.to_string_lossy().into_owned(),
+        },
+    );
+    assert!(receive_project_bundle(&mut viewer, "viewer-list").is_ok());
+    for (request_id, operation) in [
+        (
+            "viewer-export",
+            ProjectBundleOperation::Export {
+                source: source.to_string_lossy().into_owned(),
+                destination: directory
+                    .path()
+                    .join("viewer-export.freemix")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+        ),
+        (
+            "viewer-append",
+            ProjectBundleOperation::Append {
+                target: append_target.to_string_lossy().into_owned(),
+                source: source.to_string_lossy().into_owned(),
+            },
+        ),
+        (
+            "viewer-recent-add",
+            ProjectBundleOperation::RecentAdd {
+                file: recent_file.to_string_lossy().into_owned(),
+                project: exported_path.to_string_lossy().into_owned(),
+                capacity: 10,
+            },
+        ),
+    ] {
+        send_project_bundle(&mut viewer, request_id, operation);
+        let error = receive_project_bundle(&mut viewer, request_id)
+            .expect_err("a Viewer must not write host bundles or recent files");
+        assert_eq!(error.error.code, "permission_denied");
+    }
+    assert!(!directory.path().join("viewer-export.freemix").exists());
 }

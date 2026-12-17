@@ -88,6 +88,25 @@ use crate::{
     MAX_MONITOR_FRAME_PART_BYTES, MAX_MONITOR_FRAME_PARTS, MAX_MONITOR_FRAME_WIDTH, WireInputId,
 };
 
+/// Validates one host path or search directory carried by a remote project
+/// bundle operation: absolute, bounded, UTF-8, and free of control bytes.
+pub(super) fn validate_project_bundle_path(
+    field: &'static str,
+    value: &str,
+) -> Result<(), CodecError> {
+    if value.is_empty()
+        || value.len() > crate::MAX_PROJECT_BUNDLE_PATH_BYTES
+        || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        || !std::path::Path::new(value).is_absolute()
+    {
+        return Err(CodecError::InvalidField {
+            field,
+            value: value.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// Enforces the undo/redo summary invariants shared by the encoder and
 /// decoder: each depth is at most [`MAX_EDIT_HISTORY_DEPTH`], each top edit
 /// is present exactly when its depth is nonzero, names a revision in

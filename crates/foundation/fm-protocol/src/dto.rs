@@ -4159,6 +4159,175 @@ pub struct ProjectRecoveryResponse {
     pub saved_revision: Option<u64>,
 }
 
+/// Longest host path or search directory a remote project bundle operation
+/// carries (RC-012, Protocol 2.190).
+pub const MAX_PROJECT_BUNDLE_PATH_BYTES: usize = 512;
+/// Most search directories one relink request names.
+pub const MAX_PROJECT_BUNDLE_SEARCH_DIRS: usize = 32;
+/// Most recent-project entries one response lists; `total` reports the rest.
+pub const MAX_PROJECT_BUNDLE_RECENT_ENTRIES: usize = 16;
+/// Largest recent-projects list capacity a remote add may request.
+pub const MAX_PROJECT_BUNDLE_RECENT_CAPACITY: u32 = 100;
+
+/// One host-side project bundle file operation (RC-012, Protocol 2.190).
+/// Paths are absolute daemon-host paths within
+/// [`MAX_PROJECT_BUNDLE_PATH_BYTES`], and every operation reads or writes the
+/// explicit bundle or recent-projects file rather than the served project.
+/// Export, append, relink, template, and recent mutations require
+/// `edit_project`; a relink preview and a recent list require `view_status`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProjectBundleOperation {
+    /// Writes a self-contained portable copy of `source` to `destination`.
+    Export { source: String, destination: String },
+    /// Instantiates `template` as a new project at `destination` with `name`.
+    Template {
+        template: String,
+        destination: String,
+        name: String,
+    },
+    /// Appends `source` into `target`, saving the target bundle.
+    Append { target: String, source: String },
+    /// Plans relink repairs for `path`, searching `search` after its assets,
+    /// and applies and saves them when `apply` is true.
+    Relink {
+        path: String,
+        search: Vec<String>,
+        apply: bool,
+    },
+    /// Lists `file`'s recent-project entries.
+    RecentList { file: String },
+    /// Records `project` in `file` with `capacity` entries.
+    RecentAdd {
+        file: String,
+        project: String,
+        capacity: u32,
+    },
+    /// Removes `project` from `file`.
+    RecentRemove { file: String, project: String },
+    /// Removes unavailable entries from `file`.
+    RecentPrune { file: String },
+}
+
+impl ProjectBundleOperation {
+    /// The wire operation token.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::Export { .. } => "export",
+            Self::Template { .. } => "template",
+            Self::Append { .. } => "append",
+            Self::Relink { .. } => "relink",
+            Self::RecentList { .. } => "recent_list",
+            Self::RecentAdd { .. } => "recent_add",
+            Self::RecentRemove { .. } => "recent_remove",
+            Self::RecentPrune { .. } => "recent_prune",
+        }
+    }
+}
+
+/// A client's remote project bundle operation request (RC-012, Protocol
+/// 2.190). The answer is a [`ProjectBundleResponse`] with the same
+/// `request_id`, or an error naming it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectBundleRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: String,
+    pub operation: ProjectBundleOperation,
+}
+
+/// Availability recorded for one recent-project entry on the daemon host.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ProjectBundleRecentState {
+    Available,
+    Missing,
+    NotABundle,
+}
+
+impl ProjectBundleRecentState {
+    /// The wire token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Missing => "missing",
+            Self::NotABundle => "not_a_bundle",
+        }
+    }
+
+    /// Parses [`Self::token`].
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "available" => Some(Self::Available),
+            "missing" => Some(Self::Missing),
+            "not_a_bundle" => Some(Self::NotABundle),
+            _ => None,
+        }
+    }
+}
+
+/// One entry of a remote recent-projects answer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectBundleRecentEntry {
+    pub path: String,
+    pub name: String,
+    pub opened_at_unix_ms: u64,
+    pub state: ProjectBundleRecentState,
+}
+
+/// What one remote project bundle operation accomplished.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProjectBundleOutcome {
+    /// Export or template instantiation produced this bundle.
+    Exported {
+        project_id: String,
+        name: String,
+        assets: u32,
+        bytes: u64,
+    },
+    /// Append carried these entities into the saved target.
+    Appended {
+        inputs: u32,
+        scenes: u32,
+        audio_buses: u32,
+        outputs: u32,
+        stream_targets: u32,
+        assets: u32,
+        renamed: u32,
+        skipped: u32,
+    },
+    /// Relink planned, and optionally applied, these repairs.
+    Relinked {
+        resolved: u32,
+        unresolved: u32,
+        relinked: u32,
+        imported_bytes: u64,
+        applied: bool,
+    },
+    /// Recent-projects entry list after the operation. `entries` carries at
+    /// most [`MAX_PROJECT_BUNDLE_RECENT_ENTRIES`], newest first; `total` is
+    /// the full list length and `truncated` is true when older entries were
+    /// left out of `entries`.
+    Recent {
+        capacity: u32,
+        total: u32,
+        truncated: bool,
+        entries: Vec<ProjectBundleRecentEntry>,
+        /// Up to [`MAX_PROJECT_BUNDLE_RECENT_ENTRIES`] removed paths.
+        removed: Vec<String>,
+        /// Full number of removed paths, even when `removed` is capped.
+        removed_total: u32,
+    },
+}
+
+/// The daemon's answer to a [`ProjectBundleRequest`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectBundleResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: String,
+    pub outcome: ProjectBundleOutcome,
+}
+
 // A snapshot is sent once per (re)connection, so its inline size is not worth
 // boxing every exact-contract construction site for.
 #[allow(clippy::large_enum_variant)]
@@ -4230,6 +4399,11 @@ pub enum WireMessage {
     ProjectRecoveryRequest(ProjectRecoveryRequest),
     /// The answer to a [`ProjectRecoveryRequest`].
     ProjectRecoveryResponse(ProjectRecoveryResponse),
+    /// A client's host-side project bundle operation (RC-012, Protocol
+    /// 2.190).
+    ProjectBundleRequest(ProjectBundleRequest),
+    /// The answer to a [`ProjectBundleRequest`].
+    ProjectBundleResponse(ProjectBundleResponse),
     /// A client's production-clock timer control (SW-013, Protocol 2.150).
     ClockControlRequest(crate::ClockControlRequest),
     /// The daemon's answer to a production-clock control request.

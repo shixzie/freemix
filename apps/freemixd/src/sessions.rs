@@ -95,6 +95,8 @@ const OUTBOUND_CAPACITY: usize = 32;
 /// of waiting behind a queue filled with events.
 const REPLY_RESERVE: usize = 1;
 const LIVE_EVENTS_PER_PASS: usize = 8;
+/// Most remote project bundle operations a daemon runs at once.
+const MAX_BUNDLE_OPS_IN_FLIGHT: usize = 4;
 /// The most bytes one raw peer is written per loop pass. A pass writes
 /// records until the socket would block or this budget is spent, so session
 /// throughput never depends on how long the native frame realized in the
@@ -882,6 +884,7 @@ pub(super) fn run(
         crate::screen_capture_targets::REUSE_FOR,
     )?;
     let mut autosave = crate::autosave::DaemonAutosave::from_env(Instant::now());
+    let (bundle_reply_sender, bundle_replies) = std::sync::mpsc::channel();
     let runtime = Runtime {
         server,
         authority,
@@ -918,6 +921,9 @@ pub(super) fn run(
         )),
         multiviews: std::cell::RefCell::new(crate::multiviews::Multiviews::load(as_run_root)),
         latest_audio_meters: std::cell::RefCell::new(None),
+        bundle_reply_sender,
+        bundle_replies: std::cell::RefCell::new(bundle_replies),
+        bundle_in_flight: std::cell::Cell::new(0),
     };
     let mut native = native;
     // Only the native pacer realizes idle frames between commands, so only
@@ -1336,6 +1342,21 @@ pub(super) fn run(
                 {
                     close[index] = true;
                 }
+            }
+        }
+        loop {
+            let result = runtime.bundle_replies.borrow_mut().try_recv();
+            let Ok((peer_id, message)) = result else {
+                break;
+            };
+            runtime
+                .bundle_in_flight
+                .set(runtime.bundle_in_flight.get().saturating_sub(1));
+            if let Some(index) = peers.iter().position(|peer| peer.id == peer_id)
+                && !close[index]
+                && peers[index].reply(message).is_err()
+            {
+                close[index] = true;
             }
         }
         let multiview_frames = multiview_frames.take_finished();
@@ -2885,6 +2906,12 @@ struct Runtime<'a> {
     multiviews: std::cell::RefCell<crate::multiviews::Multiviews>,
     /// The newest measured audio meters (AU-005) for live multiview overlays.
     latest_audio_meters: std::cell::RefCell<Option<AudioMetersMessage>>,
+    /// Sends asynchronous project bundle operation answers back to the loop.
+    bundle_reply_sender: std::sync::mpsc::Sender<(u64, WireMessage)>,
+    /// Answers from completed project bundle operations, keyed by peer id.
+    bundle_replies: std::cell::RefCell<std::sync::mpsc::Receiver<(u64, WireMessage)>>,
+    /// Project bundle operations still running.
+    bundle_in_flight: std::cell::Cell<usize>,
 }
 
 impl Runtime<'_> {
@@ -3534,6 +3561,90 @@ impl Runtime<'_> {
                     }),
                 };
                 peer.reply(response)?;
+                Ok(())
+            }
+            WireMessage::ProjectBundleRequest(request) => {
+                let encoded_bytes =
+                    encode_line(&WireMessage::ProjectBundleRequest(request.clone()))
+                        .map_err(|_| ())?
+                        .len();
+                let current_revision = self.control.borrow().diagnostics().current_revision;
+                let admitted = peer
+                    .session_mut()
+                    .map_err(|_| DispatchError::Peer)?
+                    .admit_project_bundle(&request, encoded_bytes, now_millis().map_err(|_| ())?);
+                let immediate_error = match admitted {
+                    Err(error) => {
+                        Some((structured_session_error(&error), request.request_id.clone()))
+                    }
+                    Ok(()) if self.bundle_in_flight.get() >= MAX_BUNDLE_OPS_IN_FLIGHT => Some((
+                        StructuredError {
+                            code: "resource_exhausted".into(),
+                            message: "too many project bundle operations are already running"
+                                .into(),
+                            fields: Vec::new(),
+                            retryable: true,
+                        },
+                        request.request_id.clone(),
+                    )),
+                    Ok(()) => {
+                        let sender = self.bundle_reply_sender.clone();
+                        let peer_id = peer.id;
+                        let request_id = request.request_id.clone();
+                        let protocol = request.protocol;
+                        let work_request = request.clone();
+                        let served_root = self.bundle_root.to_path_buf();
+                        self.bundle_in_flight
+                            .set(self.bundle_in_flight.get().saturating_add(1));
+                        let spawned = std::thread::Builder::new()
+                            .name("freemixd-bundle-ops".into())
+                            .spawn(move || {
+                                let message =
+                                    match crate::bundle_ops::execute(&work_request, &served_root) {
+                                        Ok(outcome) => WireMessage::ProjectBundleResponse(
+                                            fm_protocol::ProjectBundleResponse {
+                                                protocol,
+                                                request_id,
+                                                outcome,
+                                            },
+                                        ),
+                                        Err(failure) => WireMessage::Error(ErrorMessage {
+                                            request_id: Some(request_id),
+                                            current_revision: Some(current_revision),
+                                            error: StructuredError {
+                                                code: failure.code.into(),
+                                                message: failure.message,
+                                                fields: Vec::new(),
+                                                retryable: failure.retryable,
+                                            },
+                                        }),
+                                    };
+                                let _ = sender.send((peer_id, message));
+                            });
+                        if spawned.is_err() {
+                            self.bundle_in_flight
+                                .set(self.bundle_in_flight.get().saturating_sub(1));
+                            Some((
+                                StructuredError {
+                                    code: "bundle_worker_unavailable".into(),
+                                    message: "the project bundle worker could not start".into(),
+                                    fields: Vec::new(),
+                                    retryable: true,
+                                },
+                                request.request_id,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some((error, request_id)) = immediate_error {
+                    peer.reply(WireMessage::Error(ErrorMessage {
+                        request_id: Some(request_id),
+                        current_revision: Some(current_revision),
+                        error,
+                    }))?;
+                }
                 Ok(())
             }
             WireMessage::ClockControlRequest(request) => {

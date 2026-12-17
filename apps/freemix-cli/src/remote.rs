@@ -3,6 +3,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpStream},
     num::NonZeroU128,
+    path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -10,9 +11,11 @@ use fm_client::{Client, ClientConfig, ConnectionState, Intake, Outbound};
 use fm_protocol::{
     CURRENT_PROTOCOL_VERSION, ClientType, CommandPayload, CommandResult, DiagnosticsRequest,
     DiagnosticsResponse, EventPayload, FadeToBlackState, FrozenStillRequest, HandshakeOutcome,
-    HandshakeRequest, HeartbeatMessage, MAX_LINE_BYTES, ProjectRecoveryOperation,
-    ProjectRecoveryRequest, ProjectRecoveryResponse, Role, RuntimeLifecycleEvent, ServerIdentity,
-    StreamRealizedState, StreamStatusMessage, WireMessage, decode_line, encode_line,
+    HandshakeRequest, HeartbeatMessage, MAX_LINE_BYTES, ProjectBundleOperation,
+    ProjectBundleOutcome, ProjectBundleRecentState, ProjectBundleRequest, ProjectBundleResponse,
+    ProjectRecoveryOperation, ProjectRecoveryRequest, ProjectRecoveryResponse, Role,
+    RuntimeLifecycleEvent, ServerIdentity, StreamRealizedState, StreamStatusMessage, WireMessage,
+    decode_line, encode_line,
 };
 use fm_types::{InputId, ProjectId};
 use fm_ui_model::{ManualTransitionStatus, ProjectState};
@@ -265,6 +268,351 @@ fn print_project_recovery(operation: ProjectRecoveryOperation, response: &Projec
         optional_number(response.written_generation),
         optional_number(response.saved_revision),
     );
+}
+
+fn bundle_host_path(path: &Path) -> RemoteResult<String> {
+    let text = path
+        .to_str()
+        .ok_or_else(|| RemoteFailure("remote bundle paths must be valid UTF-8".into()))?;
+    if !path.is_absolute() {
+        return Err(
+            RemoteFailure("remote bundle paths must be absolute daemon-host paths".into()).into(),
+        );
+    }
+    Ok(text.to_owned())
+}
+
+fn request_project_bundle(
+    address: SocketAddr,
+    role: Role,
+    operation: ProjectBundleOperation,
+) -> RemoteResult<ProjectBundleOutcome> {
+    let mut remote = Remote::connect(address, role)?;
+    let request_id = format!("cli-project-bundle-{}", unique_client_id()?);
+    remote.write(&WireMessage::ProjectBundleRequest(ProjectBundleRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: request_id.clone(),
+        operation,
+    }))?;
+    let waiting = Instant::now();
+    let mut heartbeats = 0;
+    loop {
+        match remote.read_awaiting_realization(waiting, &mut heartbeats)? {
+            WireMessage::ProjectBundleResponse(ProjectBundleResponse {
+                protocol,
+                request_id: id,
+                outcome,
+            }) if id == request_id => {
+                if protocol != CURRENT_PROTOCOL_VERSION {
+                    return Err(RemoteFailure(
+                        "project bundle response does not match the request".into(),
+                    )
+                    .into());
+                }
+                return Ok(outcome);
+            }
+            WireMessage::Error(error) => return Err(protocol_error(&error.error).into()),
+            message @ (WireMessage::Event(_) | WireMessage::RuntimeEvent(_)) => {
+                remote.client.intake(message)?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bundle_exported(
+    address: SocketAddr,
+    operation: ProjectBundleOperation,
+    label: &str,
+) -> RemoteResult<()> {
+    let destination = match &operation {
+        ProjectBundleOperation::Export { destination, .. }
+        | ProjectBundleOperation::Template { destination, .. } => destination.clone(),
+        _ => String::new(),
+    };
+    match request_project_bundle(address, Role::Graphics, operation)? {
+        ProjectBundleOutcome::Exported {
+            project_id,
+            name,
+            assets,
+            bytes,
+        } => {
+            println!(
+                "{label}: wrote {destination} project_id={project_id} name={name:?} assets={assets} bytes={bytes}"
+            );
+            Ok(())
+        }
+        _ => Err(RemoteFailure("unexpected project bundle response".into()).into()),
+    }
+}
+
+/// Exports an explicit daemon-host bundle as a portable bundle (RC-012,
+/// Protocol 2.190).
+pub fn project_export(address: SocketAddr, source: &Path, destination: &Path) -> RemoteResult<()> {
+    bundle_exported(
+        address,
+        ProjectBundleOperation::Export {
+            source: bundle_host_path(source)?,
+            destination: bundle_host_path(destination)?,
+        },
+        "project-export-bundle",
+    )
+}
+
+/// Instantiates an explicit daemon-host template into a fresh bundle
+/// (RC-012, Protocol 2.190).
+pub fn project_from_template(
+    address: SocketAddr,
+    template: &Path,
+    destination: &Path,
+    name: &str,
+) -> RemoteResult<()> {
+    bundle_exported(
+        address,
+        ProjectBundleOperation::Template {
+            template: bundle_host_path(template)?,
+            destination: bundle_host_path(destination)?,
+            name: name.to_owned(),
+        },
+        "project-from-template",
+    )
+}
+
+/// Appends an explicit daemon-host source bundle into a target bundle
+/// (RC-012, Protocol 2.190).
+pub fn project_append(address: SocketAddr, target: &Path, source: &Path) -> RemoteResult<()> {
+    let target_text = bundle_host_path(target)?;
+    match request_project_bundle(
+        address,
+        Role::Graphics,
+        ProjectBundleOperation::Append {
+            target: target_text.clone(),
+            source: bundle_host_path(source)?,
+        },
+    )? {
+        ProjectBundleOutcome::Appended {
+            inputs,
+            scenes,
+            audio_buses,
+            outputs,
+            stream_targets,
+            assets,
+            renamed,
+            skipped,
+        } => {
+            println!(
+                "project-append: appended {inputs} input(s), {scenes} scene(s), {audio_buses} bus(es), {outputs} output(s), {stream_targets} stream target(s), {assets} asset(s) into {target_text} renamed={renamed} skipped={skipped}"
+            );
+            Ok(())
+        }
+        _ => Err(RemoteFailure("unexpected project bundle response".into()).into()),
+    }
+}
+
+/// Plans or applies relink repairs on an explicit daemon-host bundle (RC-012,
+/// Protocol 2.190).
+pub fn project_relink(
+    address: SocketAddr,
+    path: &Path,
+    search: &[PathBuf],
+    apply: bool,
+) -> RemoteResult<()> {
+    let search = search
+        .iter()
+        .map(|directory| bundle_host_path(directory))
+        .collect::<RemoteResult<Vec<_>>>()?;
+    let role = if apply { Role::Graphics } else { Role::Viewer };
+    match request_project_bundle(
+        address,
+        role,
+        ProjectBundleOperation::Relink {
+            path: bundle_host_path(path)?,
+            search,
+            apply,
+        },
+    )? {
+        ProjectBundleOutcome::Relinked {
+            resolved,
+            unresolved,
+            relinked,
+            imported_bytes,
+            applied,
+        } => {
+            if applied {
+                println!(
+                    "project-relink: relinked={relinked} unresolved={unresolved} imported_bytes={imported_bytes}"
+                );
+            } else {
+                println!(
+                    "project-relink: preview only; {resolved} of {} input(s) can be relinked; rerun with --apply to write changes",
+                    u64::from(resolved) + u64::from(unresolved)
+                );
+            }
+            Ok(())
+        }
+        _ => Err(RemoteFailure("unexpected project bundle response".into()).into()),
+    }
+}
+
+const fn recent_state_name(state: ProjectBundleRecentState) -> &'static str {
+    match state {
+        ProjectBundleRecentState::Available => "available",
+        ProjectBundleRecentState::Missing => "missing",
+        ProjectBundleRecentState::NotABundle => "not-a-bundle",
+    }
+}
+
+struct RemoteRecentEntry {
+    path: String,
+    name: String,
+    opened_at_unix_ms: u64,
+    state: String,
+}
+
+struct RemoteRecent {
+    capacity: u32,
+    total: u32,
+    truncated: bool,
+    entries: Vec<RemoteRecentEntry>,
+    removed: Vec<String>,
+    removed_total: u32,
+}
+
+fn recent_outcome(
+    address: SocketAddr,
+    role: Role,
+    operation: ProjectBundleOperation,
+) -> RemoteResult<RemoteRecent> {
+    match request_project_bundle(address, role, operation)? {
+        ProjectBundleOutcome::Recent {
+            capacity,
+            total,
+            truncated,
+            entries,
+            removed,
+            removed_total,
+        } => Ok(RemoteRecent {
+            capacity,
+            total,
+            truncated,
+            entries: entries
+                .into_iter()
+                .map(|entry| RemoteRecentEntry {
+                    path: entry.path,
+                    name: entry.name,
+                    opened_at_unix_ms: entry.opened_at_unix_ms,
+                    state: recent_state_name(entry.state).to_owned(),
+                })
+                .collect(),
+            removed,
+            removed_total,
+        }),
+        _ => Err(RemoteFailure("unexpected project bundle response".into()).into()),
+    }
+}
+
+fn print_recent_entries(entries: &[RemoteRecentEntry]) {
+    for entry in entries {
+        println!(
+            "{} name={:?} opened_at_unix_ms={} status={}",
+            entry.path, entry.name, entry.opened_at_unix_ms, entry.state
+        );
+    }
+}
+
+pub fn recent_projects(address: SocketAddr, file: &Path) -> RemoteResult<()> {
+    let recent = recent_outcome(
+        address,
+        Role::Viewer,
+        ProjectBundleOperation::RecentList {
+            file: bundle_host_path(file)?,
+        },
+    )?;
+    if recent.entries.is_empty() {
+        println!("recent-projects: none");
+    } else {
+        print_recent_entries(&recent.entries);
+        if recent.truncated {
+            println!(
+                "recent-projects: truncated; {} of {} entries not shown",
+                u64::from(recent.total).saturating_sub(recent.entries.len() as u64),
+                recent.total
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn recent_projects_add(
+    address: SocketAddr,
+    file: &Path,
+    project: &Path,
+    capacity: u32,
+) -> RemoteResult<()> {
+    let recent = recent_outcome(
+        address,
+        Role::Graphics,
+        ProjectBundleOperation::RecentAdd {
+            file: bundle_host_path(file)?,
+            project: bundle_host_path(project)?,
+            capacity,
+        },
+    )?;
+    let name = recent
+        .entries
+        .first()
+        .map_or_else(|| "-".to_owned(), |entry| format!("{:?}", entry.name));
+    println!(
+        "recent-projects-add: recorded {name}; {} of {} entries",
+        recent.total, recent.capacity
+    );
+    Ok(())
+}
+
+pub fn recent_projects_remove(
+    address: SocketAddr,
+    file: &Path,
+    project: &Path,
+) -> RemoteResult<()> {
+    let project_text = bundle_host_path(project)?;
+    let recent = recent_outcome(
+        address,
+        Role::Graphics,
+        ProjectBundleOperation::RecentRemove {
+            file: bundle_host_path(file)?,
+            project: project_text,
+        },
+    )?;
+    let path = recent
+        .removed
+        .first()
+        .cloned()
+        .unwrap_or_else(|| project.to_string_lossy().into_owned());
+    println!("recent-projects-remove: removed {path}");
+    Ok(())
+}
+
+pub fn recent_projects_prune(address: SocketAddr, file: &Path) -> RemoteResult<()> {
+    let recent = recent_outcome(
+        address,
+        Role::Graphics,
+        ProjectBundleOperation::RecentPrune {
+            file: bundle_host_path(file)?,
+        },
+    )?;
+    for path in &recent.removed {
+        println!("pruned {path}");
+    }
+    println!(
+        "recent-projects-prune: removed {} unavailable entr{}",
+        recent.removed_total,
+        if recent.removed_total == 1 {
+            "y"
+        } else {
+            "ies"
+        }
+    );
+    Ok(())
 }
 
 /// Prints the daemon's operator safe-area guides (SW-014, Protocol 2.173).

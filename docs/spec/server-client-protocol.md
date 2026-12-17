@@ -5124,6 +5124,40 @@ checkpoint persists. `freemix-cli remote-project-recovery <address>
 status|autosave|save` exposes the operations, and Studio's File menu displays
 the latest status and offers status refresh, autosave now, and save now.
 
+Protocol 2.190 adds `project_bundle_request` and `project_bundle_response`
+(RC-012), a host-side file operation pair separate from the served project.
+Requests carry `protocol`, `request_id`, and one `operation`: `export` (source
+and destination bundle paths), `template` (template, destination, and new
+name), `append` (target and source bundle paths), `relink` (bundle path,
+`;`-separated search directories, and canonical `apply=0|1`), or one of
+`recent_list`, `recent_add` (file, project path, capacity `1..=100`),
+`recent_remove` (file and project path), and `recent_prune` (file). Every path
+is an absolute daemon-host UTF-8 path of at most 512 bytes with no control
+bytes; relink carries at most 32 search directories. `relink` previews and
+`recent_list` require `view_status`; export, template, append, relink apply,
+and recent mutations require `edit_project`. Every request counts against the
+session's inbound rate and answers with the same `request_id` or an error
+naming it. The response carries one `outcome`: `exported` (`project_id`, `name`,
+`assets`, `bytes`), `appended` (carried counts and `assets`/`renamed`/`skipped`),
+`relinked` (`resolved`, `unresolved`, `relinked`, `imported_bytes`, canonical
+`applied`), or `recent` (`capacity`, `total`, canonical `truncated`, at most 16
+newest entries of `path~name~opened_at_unix_ms~state` with state `available`,
+`missing`, or `not_a_bundle`, plus at most 16 `removed` paths and
+`removed_total`). Entry components
+percent-escape delimiters and `%` within the field. Operations run on a
+bounded background worker (at most four at once; excess answers retryable
+`resource_exhausted`); each opens only the explicit paths it names and
+refuses any path inside the served bundle's live root with non-retryable
+`project_locked`. Offline journal-lock or unapplied-batch conflicts answer
+`project_locked`/`journal_unapplied`, destination collisions answer
+`destination_exists`, unresolved media answer `unresolved_assets`, and recent
+document conflicts answer `recent_locked`/`recent_failed`. A successful
+append, relink apply, or recent mutation saves its target document; previews
+and reads leave it untouched. `freemix-cli` exposes `remote-project-export-
+bundle`, `remote-project-from-template`, `remote-project-append`,
+`remote-project-relink`, and the four `remote-recent-projects*` commands; the
+remote worker never blocks the control or media loop.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

@@ -1578,6 +1578,62 @@ pub enum Command {
         address: SocketAddr,
         operation: fm_protocol::ProjectRecoveryOperation,
     },
+    /// `remote-project-export-bundle <address> <source> <destination>`
+    /// (RC-012, Protocol 2.190).
+    RemoteProjectExportBundle {
+        address: SocketAddr,
+        source: PathBuf,
+        destination: PathBuf,
+    },
+    /// `remote-project-from-template <address> <template> <destination> <name>`
+    /// (RC-012, Protocol 2.190).
+    RemoteProjectFromTemplate {
+        address: SocketAddr,
+        template: PathBuf,
+        destination: PathBuf,
+        name: String,
+    },
+    /// `remote-project-append <address> <target> <source>` (RC-012,
+    /// Protocol 2.190).
+    RemoteProjectAppend {
+        address: SocketAddr,
+        target: PathBuf,
+        source: PathBuf,
+    },
+    /// `remote-project-relink <address> <path> [--search <dir>]... [--apply]`
+    /// (RC-012, Protocol 2.190).
+    RemoteProjectRelink {
+        address: SocketAddr,
+        path: PathBuf,
+        search: Vec<PathBuf>,
+        apply: bool,
+    },
+    /// `remote-recent-projects <address> <file>` (RC-012, Protocol 2.190).
+    RemoteRecentProjects {
+        address: SocketAddr,
+        file: PathBuf,
+    },
+    /// `remote-recent-projects-add <address> <file> <project> [--capacity N]`
+    /// (RC-012, Protocol 2.190).
+    RemoteRecentProjectsAdd {
+        address: SocketAddr,
+        file: PathBuf,
+        project: PathBuf,
+        capacity: u32,
+    },
+    /// `remote-recent-projects-remove <address> <file> <project>`
+    /// (RC-012, Protocol 2.190).
+    RemoteRecentProjectsRemove {
+        address: SocketAddr,
+        file: PathBuf,
+        project: PathBuf,
+    },
+    /// `remote-recent-projects-prune <address> <file>` (RC-012, Protocol
+    /// 2.190).
+    RemoteRecentProjectsPrune {
+        address: SocketAddr,
+        file: PathBuf,
+    },
     /// Operates one production clock on the daemon (SW-013, Protocol
     /// 2.150): start, pause, or reset it, set or adjust its value, or set
     /// its preset.
@@ -3895,6 +3951,104 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "remote-status" => parse_remote_status(arguments),
         "remote-diagnostics" => parse_remote_diagnostics(arguments),
         "remote-project-recovery" => parse_remote_project_recovery(arguments),
+        "remote-project-export-bundle" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let source = required_path(&mut arguments, "source project path")?;
+            let destination = required_path(&mut arguments, "destination project path")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteProjectExportBundle {
+                address,
+                source,
+                destination,
+            })
+        }
+        "remote-project-from-template" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let template = required_path(&mut arguments, "template project path")?;
+            let destination = required_path(&mut arguments, "destination project path")?;
+            let name = nonblank(&mut arguments, "project name")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteProjectFromTemplate {
+                address,
+                template,
+                destination,
+                name,
+            })
+        }
+        "remote-project-append" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let target = required_path(&mut arguments, "target project path")?;
+            let source = required_path(&mut arguments, "source project path")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteProjectAppend {
+                address,
+                target,
+                source,
+            })
+        }
+        "remote-project-relink" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let path = required_path(&mut arguments, "project path")?;
+            let mut search = Vec::new();
+            let mut apply = false;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--search" => search.push(required_path(&mut arguments, "search directory")?),
+                    "--apply" => apply = true,
+                    _ => return Err(ArgsError::UnknownOption(option)),
+                }
+            }
+            Ok(Command::RemoteProjectRelink {
+                address,
+                path,
+                search,
+                apply,
+            })
+        }
+        "remote-recent-projects" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let file = required_path(&mut arguments, "recent-projects file")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteRecentProjects { address, file })
+        }
+        "remote-recent-projects-add" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let file = required_path(&mut arguments, "recent-projects file")?;
+            let project = required_path(&mut arguments, "project path")?;
+            let mut capacity =
+                u32::try_from(fm_persistence::DEFAULT_RECENT_PROJECTS).unwrap_or(u32::MAX);
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--capacity" => {
+                        capacity = number(&required(&mut arguments, "capacity")?, "capacity")?;
+                    }
+                    _ => return Err(ArgsError::UnknownOption(option)),
+                }
+            }
+            Ok(Command::RemoteRecentProjectsAdd {
+                address,
+                file,
+                project,
+                capacity,
+            })
+        }
+        "remote-recent-projects-remove" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let file = required_path(&mut arguments, "recent-projects file")?;
+            let project = required_path(&mut arguments, "project path")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteRecentProjectsRemove {
+                address,
+                file,
+                project,
+            })
+        }
+        "remote-recent-projects-prune" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let file = required_path(&mut arguments, "recent-projects file")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteRecentProjectsPrune { address, file })
+        }
         "remote-clock-control" => parse_remote_clock_control(arguments),
         "remote-alert" => parse_remote_alert(arguments),
         "remote-alert-rules" => {

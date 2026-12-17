@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.189 / schema 115 (2026-12-17).
+(2026-10-19); items refreshed through protocol 2.190 / schema 115 (2026-12-17).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4643,8 +4643,19 @@ is in flight and returning the generation or checkpoint revision produced.
 the operations with least-privilege Viewer/Graphics sessions; Studio's File
 menu shows the latest status and an error surface and offers status refresh,
 autosave now, and save now gated by connection, permission, and pending state.
-The CLI, protocol, and Studio still do not expose remote open/append/export/
-relink/recent/template operations or a live daemon project swap/restore, so
+Protocol 2.190 adds remote host-side `project_bundle_request`/`project_bundle_response`
+operations for explicit daemon-host paths: portable export, template
+instantiation, append, relink plan/apply, and recent-projects list/add/remove/
+prune. Paths are bounded absolute UTF-8 host paths; relink previews and recent
+lists require `view_status`, while writes require `edit_project`; operations
+run on a four-at-a-time background worker. Every operation refuses any path
+inside the served bundle's live root with `project_locked`, and offline
+journal/asset/destination/recent conflicts map to typed non-retryable errors.
+`freemix-cli` exposes these as `remote-project-export-bundle`,
+`remote-project-from-template`, `remote-project-append`, `remote-project-relink`,
+and `remote-recent-projects*` (least-privilege Viewer for previews/lists and
+Graphics for writes). Studio still has no remote bundle operation surface,
+and the daemon still has no live project open/swap/restore contract, so
 `RC-012` remains planned.
 
 Current implementation boundary for item 1: `fm-titles` provides dependent,

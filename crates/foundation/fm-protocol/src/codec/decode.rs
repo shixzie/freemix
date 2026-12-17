@@ -192,6 +192,12 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 saved_revision: fields.canonical_optional("saved_revision")?,
             })
         }
+        "project_bundle_request" => {
+            WireMessage::ProjectBundleRequest(decode_project_bundle_request(&mut fields)?)
+        }
+        "project_bundle_response" => {
+            WireMessage::ProjectBundleResponse(decode_project_bundle_response(&mut fields)?)
+        }
         "clock_control_request" => {
             WireMessage::ClockControlRequest(decode_clock_control_request(&mut fields)?)
         }
@@ -5149,6 +5155,284 @@ fn decode_health_alert_request(
                 value: action,
             },
         )?,
+    })
+}
+
+fn parse_bundle_flag(field: &'static str, value: &str) -> Result<bool, CodecError> {
+    match value {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(CodecError::InvalidField {
+            field,
+            value: value.to_owned(),
+        }),
+    }
+}
+
+fn decode_bundle_component(field: &'static str, value: &str) -> Result<String, CodecError> {
+    let bytes = value.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let Some(hex) = bytes.get(index + 1..index + 3) else {
+                return Err(CodecError::InvalidField {
+                    field,
+                    value: value.to_owned(),
+                });
+            };
+            let high = (hex[0] as char)
+                .to_digit(16)
+                .ok_or_else(|| CodecError::InvalidField {
+                    field,
+                    value: value.to_owned(),
+                })?;
+            let low = (hex[1] as char)
+                .to_digit(16)
+                .ok_or_else(|| CodecError::InvalidField {
+                    field,
+                    value: value.to_owned(),
+                })?;
+            decoded.push(u8::try_from((high << 4) | low).unwrap_or_default());
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).map_err(|_| CodecError::InvalidUtf8)
+}
+
+fn decode_bundle_path(fields: &mut Fields, field: &'static str) -> Result<String, CodecError> {
+    let value = fields.required(field)?;
+    super::validate_project_bundle_path(field, &value)?;
+    Ok(value)
+}
+
+fn decode_bundle_path_list(
+    fields: &mut Fields,
+    field: &'static str,
+    maximum: usize,
+) -> Result<Vec<String>, CodecError> {
+    let value = fields.required(field)?;
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts = value.split(';').collect::<Vec<_>>();
+    if parts.len() > maximum {
+        return Err(CodecError::TooManyItems(field));
+    }
+    parts
+        .into_iter()
+        .map(|part| {
+            let path = decode_bundle_component(field, part)?;
+            super::validate_project_bundle_path(field, &path)?;
+            Ok(path)
+        })
+        .collect()
+}
+
+fn decode_project_bundle_request(
+    fields: &mut Fields,
+) -> Result<crate::ProjectBundleRequest, CodecError> {
+    let protocol = fields.required("protocol")?;
+    let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+        field: "protocol",
+        value: protocol,
+    })?;
+    let request_id = fields.required("request_id")?;
+    validate_request_id(&request_id)?;
+    let token = fields.required("operation")?;
+    let operation = match token.as_str() {
+        "export" => crate::ProjectBundleOperation::Export {
+            source: decode_bundle_path(fields, "source")?,
+            destination: decode_bundle_path(fields, "destination")?,
+        },
+        "template" => crate::ProjectBundleOperation::Template {
+            template: decode_bundle_path(fields, "template")?,
+            destination: decode_bundle_path(fields, "destination")?,
+            name: fields.required("name")?,
+        },
+        "append" => crate::ProjectBundleOperation::Append {
+            target: decode_bundle_path(fields, "target")?,
+            source: decode_bundle_path(fields, "source")?,
+        },
+        "relink" => {
+            let path = decode_bundle_path(fields, "path")?;
+            let search =
+                decode_bundle_path_list(fields, "search", crate::MAX_PROJECT_BUNDLE_SEARCH_DIRS)?;
+            let flag = fields.required("apply")?;
+            let apply = parse_bundle_flag("apply", &flag)?;
+            crate::ProjectBundleOperation::Relink {
+                path,
+                search,
+                apply,
+            }
+        }
+        "recent_list" => crate::ProjectBundleOperation::RecentList {
+            file: decode_bundle_path(fields, "file")?,
+        },
+        "recent_add" => {
+            let file = decode_bundle_path(fields, "file")?;
+            let project = decode_bundle_path(fields, "project")?;
+            let capacity = fields.canonical_u32("capacity")?;
+            if !(1..=crate::MAX_PROJECT_BUNDLE_RECENT_CAPACITY).contains(&capacity) {
+                return Err(CodecError::InvalidField {
+                    field: "capacity",
+                    value: capacity.to_string(),
+                });
+            }
+            crate::ProjectBundleOperation::RecentAdd {
+                file,
+                project,
+                capacity,
+            }
+        }
+        "recent_remove" => crate::ProjectBundleOperation::RecentRemove {
+            file: decode_bundle_path(fields, "file")?,
+            project: decode_bundle_path(fields, "project")?,
+        },
+        "recent_prune" => crate::ProjectBundleOperation::RecentPrune {
+            file: decode_bundle_path(fields, "file")?,
+        },
+        _ => {
+            return Err(CodecError::InvalidField {
+                field: "operation",
+                value: token,
+            });
+        }
+    };
+    Ok(crate::ProjectBundleRequest {
+        protocol,
+        request_id,
+        operation,
+    })
+}
+
+#[allow(clippy::too_many_lines)] // one arm per project bundle outcome
+fn decode_project_bundle_response(
+    fields: &mut Fields,
+) -> Result<crate::ProjectBundleResponse, CodecError> {
+    let protocol = fields.required("protocol")?;
+    let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+        field: "protocol",
+        value: protocol,
+    })?;
+    let request_id = fields.required("request_id")?;
+    validate_request_id(&request_id)?;
+    let outcome = fields.required("outcome")?;
+    let outcome = match outcome.as_str() {
+        "exported" => crate::ProjectBundleOutcome::Exported {
+            project_id: fields.required("project_id")?,
+            name: fields.required("name")?,
+            assets: fields.canonical_u32("assets")?,
+            bytes: fields.canonical_required("bytes")?,
+        },
+        "appended" => crate::ProjectBundleOutcome::Appended {
+            inputs: fields.canonical_u32("inputs")?,
+            scenes: fields.canonical_u32("scenes")?,
+            audio_buses: fields.canonical_u32("audio_buses")?,
+            outputs: fields.canonical_u32("outputs")?,
+            stream_targets: fields.canonical_u32("stream_targets")?,
+            assets: fields.canonical_u32("assets")?,
+            renamed: fields.canonical_u32("renamed")?,
+            skipped: fields.canonical_u32("skipped")?,
+        },
+        "relinked" => {
+            let resolved = fields.canonical_u32("resolved")?;
+            let unresolved = fields.canonical_u32("unresolved")?;
+            let relinked = fields.canonical_u32("relinked")?;
+            let imported_bytes = fields.canonical_required("imported_bytes")?;
+            let flag = fields.required("applied")?;
+            let applied = parse_bundle_flag("applied", &flag)?;
+            crate::ProjectBundleOutcome::Relinked {
+                resolved,
+                unresolved,
+                relinked,
+                imported_bytes,
+                applied,
+            }
+        }
+        "recent" => {
+            let capacity = fields.canonical_u32("capacity")?;
+            let total = fields.canonical_u32("total")?;
+            let flag = fields.required("truncated")?;
+            let truncated = parse_bundle_flag("truncated", &flag)?;
+            let raw_entries = fields.required("entries")?;
+            let entries = if raw_entries.is_empty() {
+                Vec::new()
+            } else {
+                let parts = raw_entries.split(';').collect::<Vec<_>>();
+                if parts.len() > crate::MAX_PROJECT_BUNDLE_RECENT_ENTRIES {
+                    return Err(CodecError::TooManyItems("entries"));
+                }
+                let mut entries = Vec::with_capacity(parts.len());
+                for part in parts {
+                    let fields: Vec<&str> = part.split('~').collect();
+                    let [path, name, opened, state] = fields.as_slice() else {
+                        return Err(CodecError::InvalidField {
+                            field: "entries",
+                            value: part.to_owned(),
+                        });
+                    };
+                    let path = decode_bundle_component("entries", path)?;
+                    let name = decode_bundle_component("entries", name)?;
+                    let opened_at_unix_ms =
+                        opened
+                            .parse::<u64>()
+                            .map_err(|_| CodecError::InvalidField {
+                                field: "entries",
+                                value: part.to_owned(),
+                            })?;
+                    let state = crate::ProjectBundleRecentState::from_token(state).ok_or(
+                        CodecError::InvalidField {
+                            field: "entries",
+                            value: part.to_owned(),
+                        },
+                    )?;
+                    entries.push(crate::ProjectBundleRecentEntry {
+                        path,
+                        name,
+                        opened_at_unix_ms,
+                        state,
+                    });
+                }
+                entries
+            };
+            let raw_removed = fields.required("removed")?;
+            let removed_total = fields.canonical_u32("removed_total")?;
+            let removed = if raw_removed.is_empty() {
+                Vec::new()
+            } else {
+                let parts = raw_removed.split(';').collect::<Vec<_>>();
+                if parts.len() > crate::MAX_PROJECT_BUNDLE_RECENT_ENTRIES {
+                    return Err(CodecError::TooManyItems("removed"));
+                }
+                parts
+                    .into_iter()
+                    .map(|part| decode_bundle_component("removed", part))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            crate::ProjectBundleOutcome::Recent {
+                capacity,
+                total,
+                truncated,
+                entries,
+                removed,
+                removed_total,
+            }
+        }
+        _ => {
+            return Err(CodecError::InvalidField {
+                field: "outcome",
+                value: outcome,
+            });
+        }
+    };
+    Ok(crate::ProjectBundleResponse {
+        protocol,
+        request_id,
+        outcome,
     })
 }
 

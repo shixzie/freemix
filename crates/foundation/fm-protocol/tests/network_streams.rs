@@ -17,7 +17,7 @@ use fm_protocol::{
 };
 use fm_types::network_stream::{AudioChannels, SrtKeyLength, StreamMode};
 
-const PREFIX: &str = "command\tprotocol=2.189\tid=a\tidempotency_key=k";
+const PREFIX: &str = "command\tprotocol=2.190\tid=a\tidempotency_key=k";
 
 fn input(value: u128) -> WireInputId {
     WireInputId::new(core::num::NonZeroU128::new(value).unwrap())
@@ -105,7 +105,7 @@ fn set(url: Option<StreamUrl>, settings: NetworkStreamSettings) -> CommandPayloa
 
 #[test]
 fn the_current_protocol_version_is_pinned() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 189));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 190));
 }
 
 #[test]

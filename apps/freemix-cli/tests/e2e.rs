@@ -2804,6 +2804,320 @@ fn remote_project_recovery_prints_status_autosave_and_save() {
     assert_failure_contains(&bad, "invalid recovery operation");
 }
 
+/// RC-012 (Protocol 2.190): the remote project bundle commands send exact
+/// host-path operations with least-privilege roles and print their answers.
+#[test]
+#[allow(clippy::too_many_lines)] // nine scripted daemon sessions in one test
+fn remote_project_bundle_commands_send_exact_operations() {
+    use fm_protocol::{
+        ProjectBundleOperation, ProjectBundleOutcome, ProjectBundleRecentEntry,
+        ProjectBundleRecentState, ProjectBundleResponse,
+    };
+    let directory = unique_test_root();
+    fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("source.freemix");
+    let exported = directory.join("exported.freemix");
+    let template = directory.join("template.freemix");
+    let templated = directory.join("templated.freemix");
+    let target = directory.join("target.freemix");
+    let relink_path = directory.join("relink.freemix");
+    let search = directory.join("media");
+    let recent = directory.join("recent.json");
+    let recent_project = directory.join("listed.freemix");
+    let s = |path: &Path| path.to_string_lossy().into_owned();
+    let operations = vec![
+        (
+            Role::Graphics,
+            ProjectBundleOperation::Export {
+                source: s(&source),
+                destination: s(&exported),
+            },
+            ProjectBundleOutcome::Exported {
+                project_id: "77".into(),
+                name: "Exported".into(),
+                assets: 2,
+                bytes: 1234,
+            },
+        ),
+        (
+            Role::Graphics,
+            ProjectBundleOperation::Template {
+                template: s(&template),
+                destination: s(&templated),
+                name: "Template Show".into(),
+            },
+            ProjectBundleOutcome::Exported {
+                project_id: "78".into(),
+                name: "Template Show".into(),
+                assets: 1,
+                bytes: 34,
+            },
+        ),
+        (
+            Role::Graphics,
+            ProjectBundleOperation::Append {
+                target: s(&target),
+                source: s(&source),
+            },
+            ProjectBundleOutcome::Appended {
+                inputs: 2,
+                scenes: 1,
+                audio_buses: 7,
+                outputs: 2,
+                stream_targets: 1,
+                assets: 1,
+                renamed: 2,
+                skipped: 1,
+            },
+        ),
+        (
+            Role::Viewer,
+            ProjectBundleOperation::Relink {
+                path: s(&relink_path),
+                search: vec![s(&search)],
+                apply: false,
+            },
+            ProjectBundleOutcome::Relinked {
+                resolved: 2,
+                unresolved: 1,
+                relinked: 0,
+                imported_bytes: 0,
+                applied: false,
+            },
+        ),
+        (
+            Role::Graphics,
+            ProjectBundleOperation::Relink {
+                path: s(&relink_path),
+                search: vec![s(&search)],
+                apply: true,
+            },
+            ProjectBundleOutcome::Relinked {
+                resolved: 2,
+                unresolved: 1,
+                relinked: 2,
+                imported_bytes: 500,
+                applied: true,
+            },
+        ),
+        (
+            Role::Viewer,
+            ProjectBundleOperation::RecentList { file: s(&recent) },
+            ProjectBundleOutcome::Recent {
+                capacity: 20,
+                total: 2,
+                truncated: false,
+                entries: vec![
+                    ProjectBundleRecentEntry {
+                        path: "/tmp/a.freemix".into(),
+                        name: "Show A".into(),
+                        opened_at_unix_ms: 123,
+                        state: ProjectBundleRecentState::Available,
+                    },
+                    ProjectBundleRecentEntry {
+                        path: "/tmp/b.freemix".into(),
+                        name: "Show B".into(),
+                        opened_at_unix_ms: 45,
+                        state: ProjectBundleRecentState::Missing,
+                    },
+                ],
+                removed: Vec::new(),
+                removed_total: 0,
+            },
+        ),
+        (
+            Role::Graphics,
+            ProjectBundleOperation::RecentAdd {
+                file: s(&recent),
+                project: s(&recent_project),
+                capacity: 7,
+            },
+            ProjectBundleOutcome::Recent {
+                capacity: 7,
+                total: 1,
+                truncated: false,
+                entries: vec![ProjectBundleRecentEntry {
+                    path: "/tmp/a.freemix".into(),
+                    name: "Show A".into(),
+                    opened_at_unix_ms: 123,
+                    state: ProjectBundleRecentState::Available,
+                }],
+                removed: Vec::new(),
+                removed_total: 0,
+            },
+        ),
+        (
+            Role::Graphics,
+            ProjectBundleOperation::RecentRemove {
+                file: s(&recent),
+                project: "/tmp/a.freemix".into(),
+            },
+            ProjectBundleOutcome::Recent {
+                capacity: 20,
+                total: 0,
+                truncated: false,
+                entries: Vec::new(),
+                removed: vec!["/tmp/a.freemix".into()],
+                removed_total: 1,
+            },
+        ),
+        (
+            Role::Graphics,
+            ProjectBundleOperation::RecentPrune { file: s(&recent) },
+            ProjectBundleOutcome::Recent {
+                capacity: 20,
+                total: 0,
+                truncated: false,
+                entries: Vec::new(),
+                removed: vec!["/tmp/gone.freemix".into()],
+                removed_total: 1,
+            },
+        ),
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        let engine = EngineIdentity {
+            engine_id: "bundle-engine".into(),
+            state_epoch: 1,
+            log_id: "bundle-log".into(),
+        };
+        for (role, expected, outcome) in operations {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TEST_PEER_TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TEST_PEER_TIMEOUT)).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_handshake_request_role(read_message(&mut reader), role);
+            write_handshake_role(&mut writer, &engine, 0, role);
+            let WireMessage::ProjectBundleRequest(request) = read_message(&mut reader) else {
+                panic!("expected project bundle request");
+            };
+            assert_eq!(request.protocol, CURRENT_PROTOCOL_VERSION);
+            assert_eq!(request.operation, expected);
+            assert!(request.request_id.starts_with("cli-project-bundle-"));
+            write_message(
+                &mut writer,
+                &WireMessage::ProjectBundleResponse(ProjectBundleResponse {
+                    protocol: CURRENT_PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    outcome,
+                }),
+            );
+        }
+    });
+
+    let output = invoke_bounded(&[
+        "remote-project-export-bundle",
+        &address,
+        &s(&source),
+        &s(&exported),
+    ]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "project-export-bundle: wrote {} project_id=77 name=\"Exported\" assets=2 bytes=1234",
+            s(&exported)
+        )
+    );
+    let output = invoke_bounded(&[
+        "remote-project-from-template",
+        &address,
+        &s(&template),
+        &s(&templated),
+        "Template Show",
+    ]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "project-from-template: wrote {} project_id=78 name=\"Template Show\" assets=1 bytes=34",
+            s(&templated)
+        )
+    );
+    let output = invoke_bounded(&["remote-project-append", &address, &s(&target), &s(&source)]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        format!(
+            "project-append: appended 2 input(s), 1 scene(s), 7 bus(es), 2 output(s), 1 stream target(s), 1 asset(s) into {} renamed=2 skipped=1",
+            s(&target)
+        )
+    );
+    let output = invoke_bounded(&[
+        "remote-project-relink",
+        &address,
+        &s(&relink_path),
+        "--search",
+        &s(&search),
+    ]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        "project-relink: preview only; 2 of 3 input(s) can be relinked; rerun with --apply to write changes"
+    );
+    let output = invoke_bounded(&[
+        "remote-project-relink",
+        &address,
+        &s(&relink_path),
+        "--search",
+        &s(&search),
+        "--apply",
+    ]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        "project-relink: relinked=2 unresolved=1 imported_bytes=500"
+    );
+    let output = invoke_bounded(&["remote-recent-projects", &address, &s(&recent)]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        "/tmp/a.freemix name=\"Show A\" opened_at_unix_ms=123 status=available\n/tmp/b.freemix name=\"Show B\" opened_at_unix_ms=45 status=missing"
+    );
+    let output = invoke_bounded(&[
+        "remote-recent-projects-add",
+        &address,
+        &s(&recent),
+        &s(&recent_project),
+        "--capacity",
+        "7",
+    ]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        "recent-projects-add: recorded \"Show A\"; 1 of 7 entries"
+    );
+    let output = invoke_bounded(&[
+        "remote-recent-projects-remove",
+        &address,
+        &s(&recent),
+        "/tmp/a.freemix",
+    ]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        "recent-projects-remove: removed /tmp/a.freemix"
+    );
+    let output = invoke_bounded(&["remote-recent-projects-prune", &address, &s(&recent)]);
+    assert_success(&output);
+    assert_eq!(
+        stdout(&output),
+        "pruned /tmp/gone.freemix\nrecent-projects-prune: removed 1 unavailable entry"
+    );
+    server.join().unwrap();
+
+    let relative = invoke_bounded(&[
+        "remote-project-export-bundle",
+        &address,
+        "relative-source.freemix",
+        &s(&exported),
+    ]);
+    assert_failure_contains(&relative, "absolute daemon-host paths");
+    fs::remove_dir_all(directory).unwrap();
+}
+
 /// AU-004: `remote-diagnostics` lists every live source's drift loop the
 /// daemon reports, one line each.
 #[test]
