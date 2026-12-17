@@ -8,25 +8,25 @@ use fm_protocol::AudioMeterChannel;
 use fm_types::InputId;
 
 /// How long a new peak is held before it starts to fall.
-pub(crate) const PEAK_HOLD_MS: u32 = 1_500;
+const PEAK_HOLD_MS: u32 = 1_500;
 /// Fall rate of a released peak-hold marker in milli-dB per millisecond
 /// (20 dB/s).
-pub(crate) const PEAK_DECAY_MDB_PER_MS: i32 = 20;
+const PEAK_DECAY_MDB_PER_MS: i32 = 20;
 /// Peaks at or above this level (milli-dBFS) light the clip lamp.
-pub(crate) const CLIP_THRESHOLD_MDB: i32 = -100;
+const CLIP_THRESHOLD_MDB: i32 = -100;
 /// Floor below which a held marker is considered gone (matches the meter
 /// scale floor of -60 dBFS).
-pub(crate) const FLOOR_MDB: i32 = -60_000;
+const FLOOR_MDB: i32 = -60_000;
 /// Meters with no new meter message for longer than this are stale: they
 /// keep the last sample, dimmed and marked `STALE`, like monitor frames.
-pub(crate) const METER_STALE_AFTER_MS: u32 = 1_000;
+pub const METER_STALE_AFTER_MS: u32 = 1_000;
 /// Longest frame step applied at once, so a stalled frame cannot skip the
 /// whole hold window in one jump.
 const MAX_STEP_MS: u32 = 250;
 
 /// Converts a linear meter value in millionths of full scale to milli-dBFS,
 /// clamped to the meter floor.
-pub(crate) fn millionths_to_mdb(millionths: u32) -> i32 {
+fn millionths_to_mdb(millionths: u32) -> i32 {
     if millionths == 0 {
         return FLOOR_MDB;
     }
@@ -38,15 +38,15 @@ pub(crate) fn millionths_to_mdb(millionths: u32) -> i32 {
 
 /// Ballistic state of one meter channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ChannelBallistics {
+pub struct ChannelBallistics {
     /// Held peak level in milli-dBFS.
-    pub(crate) held_mdb: i32,
+    pub held_mdb: i32,
     /// Remaining hold time before the marker starts to fall.
-    pub(crate) hold_remaining_ms: u32,
+    hold_remaining_ms: u32,
     /// The clip lamp is latched until the operator clears it.
-    pub(crate) clip_latched: bool,
+    clip_latched: bool,
     /// Latest observed peak; a released marker never falls below it.
-    pub(crate) live_mdb: i32,
+    live_mdb: i32,
 }
 
 impl Default for ChannelBallistics {
@@ -65,7 +65,7 @@ impl ChannelBallistics {
     ///
     /// Without a new sample the state only ages: a repeated stale sample
     /// does not re-arm a cleared clip lamp.
-    pub(crate) fn step(&mut self, sample_mdb: Option<i32>, dt_ms: u32) {
+    fn step(&mut self, sample_mdb: Option<i32>, dt_ms: u32) {
         let dt_ms = dt_ms.min(MAX_STEP_MS);
         // Age the existing hold first, then let a louder sample capture it.
         if self.hold_remaining_ms >= dt_ms {
@@ -91,20 +91,21 @@ impl ChannelBallistics {
     }
 
     /// Whether the clip lamp is lit.
-    pub(crate) const fn clipping(self) -> bool {
+    #[must_use]
+    pub const fn clipping(self) -> bool {
         self.clip_latched
     }
 
     /// Whether the marker still moves over time without new input. A latched
     /// clip lamp is static until cleared.
-    pub(crate) const fn animating(self) -> bool {
+    const fn animating(self) -> bool {
         self.held_mdb > self.live_mdb
     }
 }
 
 /// Which meter a ballistic state belongs to.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum MeterKey {
+pub enum MeterKey {
     Input(InputId),
     /// A VCA group strip (1-4): the loudest of its member strips.
     Group(u8),
@@ -115,7 +116,7 @@ pub(crate) enum MeterKey {
 
 /// Ballistic state for every visible meter.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct MeterBallistics {
+pub struct MeterBallistics {
     meters: Vec<(MeterKey, Vec<ChannelBallistics>)>,
     /// Sequence of the meter message whose peaks were last folded in.
     last_sequence: Option<u64>,
@@ -130,7 +131,7 @@ pub(crate) struct MeterBallistics {
 impl MeterBallistics {
     /// Starts a frame with the sequence of the latest meter message, if any,
     /// `dt_ms` after the previous frame.
-    pub(crate) fn begin_frame(&mut self, sequence: Option<u64>, dt_ms: u32) {
+    pub fn begin_frame(&mut self, sequence: Option<u64>, dt_ms: u32) {
         self.fresh = sequence.is_some() && sequence != self.last_sequence;
         self.has_sample = sequence.is_some();
         if self.fresh {
@@ -145,12 +146,14 @@ impl MeterBallistics {
 
     /// Whether the shown meter message is older than
     /// [`METER_STALE_AFTER_MS`]; never without a message.
-    pub(crate) const fn stale(&self) -> bool {
+    #[must_use]
+    pub const fn stale(&self) -> bool {
         self.has_sample && self.since_message_ms > METER_STALE_AFTER_MS
     }
 
     /// Frame time since the latest new meter message, for the `STALE` label.
-    pub(crate) const fn message_age_ms(&self) -> u32 {
+    #[must_use]
+    pub const fn message_age_ms(&self) -> u32 {
         self.since_message_ms
     }
 
@@ -158,7 +161,7 @@ impl MeterBallistics {
     ///
     /// With no sample the meter's ballistic state is dropped so an unlit meter
     /// never shows a stale held peak or clip lamp.
-    pub(crate) fn update(
+    pub fn update(
         &mut self,
         key: MeterKey,
         channels: Option<&[AudioMeterChannel]>,
@@ -191,7 +194,7 @@ impl MeterBallistics {
     }
 
     /// Clears the latched clip lamps of one meter.
-    pub(crate) fn clear_clip(&mut self, key: MeterKey) {
+    pub fn clear_clip(&mut self, key: MeterKey) {
         for (_, states) in self
             .meters
             .iter_mut()
@@ -204,7 +207,7 @@ impl MeterBallistics {
     }
 
     /// Clears every latched clip lamp.
-    pub(crate) fn clear_all_clips(&mut self) {
+    pub fn clear_all_clips(&mut self) {
         for (_, states) in &mut self.meters {
             for state in states {
                 state.clip_latched = false;
@@ -213,7 +216,8 @@ impl MeterBallistics {
     }
 
     /// Number of meters with a latched clip lamp.
-    pub(crate) fn clipped_meters(&self) -> usize {
+    #[must_use]
+    pub fn clipped_meters(&self) -> usize {
         self.meters
             .iter()
             .filter(|(_, states)| states.iter().any(|state| state.clip_latched))
@@ -221,12 +225,13 @@ impl MeterBallistics {
     }
 
     /// Drops meters whose keys are no longer shown.
-    pub(crate) fn retain(&mut self, mut keep: impl FnMut(MeterKey) -> bool) {
+    pub fn retain(&mut self, mut keep: impl FnMut(MeterKey) -> bool) {
         self.meters.retain(|(key, _)| keep(*key));
     }
 
     /// Whether any meter needs further repaints to finish its animation.
-    pub(crate) fn animating(&self) -> bool {
+    #[must_use]
+    pub fn animating(&self) -> bool {
         self.meters
             .iter()
             .any(|(_, states)| states.iter().any(|state| state.animating()))
@@ -234,13 +239,15 @@ impl MeterBallistics {
 }
 
 /// The highest held peak across a meter's channels, in milli-dBFS.
-pub(crate) fn held_peak_mdb(states: &[ChannelBallistics]) -> Option<i32> {
+#[must_use]
+pub fn held_peak_mdb(states: &[ChannelBallistics]) -> Option<i32> {
     states.iter().map(|state| state.held_mdb).max()
 }
 
 /// Peak-hold readout text: `--` without a sample, `-inf` at the floor,
 /// `CLIP` while latched, else the held level to one decimal (`-12.4`).
-pub(crate) fn peak_readout(states: &[ChannelBallistics]) -> String {
+#[must_use]
+pub fn peak_readout(states: &[ChannelBallistics]) -> String {
     if states.iter().any(|state| state.clip_latched) {
         return "CLIP".to_owned();
     }
@@ -261,8 +268,9 @@ pub(crate) fn peak_readout(states: &[ChannelBallistics]) -> String {
     }
 }
 
-/// Converts an `egui` frame time in seconds to whole milliseconds.
-pub(crate) fn frame_dt_ms(dt_seconds: f32) -> u32 {
+/// Converts a display frame time in seconds to whole milliseconds.
+#[must_use]
+pub fn frame_dt_ms(dt_seconds: f32) -> u32 {
     if !dt_seconds.is_finite() || dt_seconds <= 0.0 {
         return 0;
     }

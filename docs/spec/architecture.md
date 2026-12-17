@@ -208,7 +208,11 @@ recorded here so the rest of the specification does not read as a promise:
   JavaScript over its WebSocket control transport. There is no `wasm32`
   target, no SPA build, and no WebRTC preview in the shipped web surface.
 - **No `fm-ui-widgets` crate.** Shared view state lives in `fm-ui-model`;
-  `fm-ui-egui` owns the immediate-mode presentation.
+  `fm-ui-egui` owns the current presentation. The [Rune migration](implementation-roadmap.md#whats-next)
+  keeps the worker, device bindings and supervisor in Studio. Both shells
+  must use the same reducer and intent queue during the transition. Only
+  one shell runs per process. UI rendering must remain independent of
+  production GPU submission, audio timing and project durability.
 - **One portable wgpu backend.** There are no `fm-gpu-dx12`, `fm-gpu-metal`,
   or `fm-gpu-vulkan` crates. Platform interop is limited to the portable
   `wgpu` backend plus the optional display-surface presenter; hardware encode

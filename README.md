@@ -3,18 +3,20 @@
 FreeMix is a cross-platform, GPU-first, Rust live production system
 targeting the complete public vMix 29 Pro/Max feature surface.
 
-The repository now includes a runnable deterministic MVP and its dependency-light
-Phase 1 foundation:
+## Current development
 
-- `fm-types`: portable media, time, format, and identity types;
-- `fm-model`: versioned project configuration and preflight validation;
-- `fm-command`: idempotent command, revision, transaction, and lifecycle state;
-- `fm-capabilities`: discovery records, requirements, and compatibility reports;
-- `fm-clock`, `fm-graph`, and `fm-scheduler`: deterministic media planning;
-- `fm-switcher` and `fm-engine`: preview/program command acceptance and
-  frame-boundary realization;
-- `fm-video` and `fm-sim`: dependency-free CPU reference rendering; and
-- `fm-persistence`: strict, atomically saved `.freemix/project.json` projects.
+- `freemixd` owns the production. Native media requires both the
+  `native-media` Cargo feature and the `--native-media` runtime option.
+- `freemix-studio` supervises or connects to the daemon. Its current
+  egui/eframe shell is scheduled for replacement by Anomaly Rune. The
+  daemon keeps its wgpu video compositor.
+- `freemix-cli` runs simulated shows and supports remote control.
+
+Start with the [active plan](docs/spec/implementation-roadmap.md#whats-next)
+and [capability matrix](docs/spec/capability-matrix.md). No production
+profile is certified.
+
+## Simulated quick start
 
 Run a complete simulated show, restart it, and render Program to a PPM image:
 
@@ -26,20 +28,8 @@ cargo run -p freemix-cli -- status demo.freemix
 Use `cargo run -p freemix-cli -- help` for the individual `new`, `preview`,
 `cut`, `fade`, `status`, and `render` commands.
 
-Run all checks with:
+## Development
 
-```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-```
-
-The product specification remains the contract for subsequent phases:
-
-- [Product and architecture specification](docs/spec/README.md)
-- [Feature parity ledger](docs/spec/feature-parity.md)
-- [Rust crate map](docs/spec/crates.md)
-- [Step-by-step implementation roadmap](docs/spec/implementation-roadmap.md)
-
-The specification is intentionally split into focused chapters. Start with the
-index, then treat the parity ledger and phase exit criteria as the product
-contract.
+See [repository checks](AGENTS.md#toolchain-and-checks) for the pinned Rust
+toolchain and full workspace commands. The [specification index](docs/spec/README.md)
+links the architecture, product contracts and platform requirements.

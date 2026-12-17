@@ -168,10 +168,11 @@ adapters into narrow registries and owns process lifecycle.
 | `freemix-dsp-host` | Dedicated real-time shared-memory audio plugin process |
 | `freemix-capture-node` | Per-user-session permission broker and camera/screen/application-audio publisher |
 
-Native previews share GPU resources with the local engine where supported.
-Remote/web previews are decoded or encoded monitor renditions. UI crates never
-link capture card SDKs or FFmpeg. There is no `fm-ui-widgets` crate: shared
-view state lives in `fm-ui-model` and `fm-ui-egui` owns presentation.
+Studio consumes monitor renditions. Keep texture upload local to the selected
+shell. UI crates never link capture card SDKs or FFmpeg. The
+[Rune plan](implementation-roadmap.md#whats-next) moves reusable state into
+`fm-ui-model` and retires `fm-ui-egui` after workflow verification. It adds
+no shared widget crate.
 
 ## 9. Dependency direction
 

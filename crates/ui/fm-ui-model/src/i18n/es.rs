@@ -3865,7 +3865,7 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (Msg::TitlePreviewRemoved, t("− {field} = {value}")),
     (
         Msg::TitlePreviewChanged,
-        t("~ {field}: {previous} → {value}"),
+        t("~ {field}: {previous} -> {value}"),
     ),
     (
         Msg::TitlePreviewError,

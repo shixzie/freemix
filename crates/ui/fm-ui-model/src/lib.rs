@@ -50,6 +50,7 @@ mod grading;
 pub mod i18n;
 mod input_lifecycle;
 mod media_lists;
+pub mod meter_ballistics;
 
 mod paged;
 pub mod scene_designer;

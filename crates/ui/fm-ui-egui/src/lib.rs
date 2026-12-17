@@ -10,7 +10,7 @@
 //! rows), `panels`/`overlays` (side panel),
 //! `menu` (menu bar and Help windows), `connection_overlay` (the status card
 //! over the monitors), and `toasts` (transient notices). Pure helpers live in
-//! `gating` (disabled-control reasons), `meter_ballistics` (peak hold),
+//! `gating` (disabled-control reasons),
 //! `stream_control` (per-target stream Start/Stop gating), and
 //! `stinger_config` (Stinger slot assignment and clearing), and
 //! `input_catalogue` (live input add and remove, with its dialogs), and
@@ -31,6 +31,7 @@ use fm_protocol::{
 use fm_types::{InputId, OutputId};
 use fm_ui_model::grade_editor::GradeCommand;
 use fm_ui_model::i18n::{Locale, Msg};
+use fm_ui_model::meter_ballistics;
 use fm_ui_model::title_editor::{TitleAccess, TitleCommand};
 use fm_ui_model::{ClientView, ManualTransitionStatus, ProjectState, StreamStatus, SwitcherState};
 
@@ -67,7 +68,6 @@ mod live_lan;
 mod media_list_ui;
 mod media_transport;
 mod menu;
-mod meter_ballistics;
 mod midi_bindings;
 mod mixer;
 mod monitors;
