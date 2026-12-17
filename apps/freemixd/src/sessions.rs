@@ -867,9 +867,9 @@ pub(super) fn run(
         as_run: std::cell::RefCell::new(crate::as_run::AsRunLog::new(as_run_root)),
         bundle_root: as_run_root,
         title_row_sources: std::cell::RefCell::new(TitleRowSources::load(as_run_root)),
-        title_row_cursors: std::cell::RefCell::new(
-            crate::title_row_cursor::TitleRowCursors::default(),
-        ),
+        title_row_cursors: std::cell::RefCell::new(crate::title_row_cursor::TitleRowCursors::load(
+            as_run_root,
+        )),
         multiviews: std::cell::RefCell::new(crate::multiviews::Multiviews::load(as_run_root)),
     };
     let mut native = native;
@@ -2767,7 +2767,7 @@ struct Runtime<'a> {
     bundle_root: &'a std::path::Path,
     /// Scheduled title data sources (GX-005), runtime state.
     title_row_sources: std::cell::RefCell<TitleRowSources>,
-    /// Per-title data-row cursors (GX-005), runtime state.
+    /// Per-title data-row cursors (GX-005), persisted in the bundle.
     title_row_cursors: std::cell::RefCell<crate::title_row_cursor::TitleRowCursors>,
     /// Two independent multiview definitions (SW-011), persisted in the bundle.
     multiviews: std::cell::RefCell<crate::multiviews::Multiviews>,
@@ -3481,7 +3481,10 @@ impl Runtime<'_> {
                 })? {
                     return Ok(());
                 }
-                let outcome = self.title_row_cursors.borrow_mut().apply(&request);
+                let outcome = self
+                    .title_row_cursors
+                    .borrow_mut()
+                    .apply_persisted(&request, self.bundle_root);
                 let mut response = outcome.response;
                 if let Some(command) = outcome.command {
                     let now = now_millis().map_err(DispatchError::Daemon)?;

@@ -50,6 +50,9 @@ pub use media_list::media_list_status_fits;
 pub use refusal::{decode_refusal_reason, encode_refusal_reason};
 pub use scene_layout::scene_layout_wire_bytes;
 pub use shortcut::{parse_shortcut_action_text, shortcut_action_text, validate_shortcut_spec};
+pub use title_cursor::{
+    decode_rows as decode_title_cursor_rows, encode_rows as encode_title_cursor_rows,
+};
 
 use core::fmt;
 

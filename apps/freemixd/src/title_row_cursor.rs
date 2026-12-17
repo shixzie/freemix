@@ -7,6 +7,10 @@
 //! reports the refusal, if any.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::io::{self, Read as _};
+use std::num::NonZeroU128;
+use std::path::Path;
 use std::str::FromStr;
 
 use fm_data::{DataPath, DataValue, EdgeBehavior, RowCursor, RowNavigation, RowSelectionError};
@@ -15,6 +19,15 @@ use fm_protocol::{
     TitleRowCursorOperation, TitleRowCursorRequest, TitleRowCursorResponse, TitleRowValue,
 };
 use fm_types::InputId;
+
+/// The bundle document holding every title's loaded row cursor.
+pub(crate) const TITLE_ROW_CURSORS_FILE: &str = "title-row-cursors.v1";
+/// Version of [`TITLE_ROW_CURSORS_FILE`].
+const VERSION: &str = "1";
+/// Most titles whose cursor one project may persist.
+pub(crate) const MAX_TITLE_ROW_CURSORS: usize = 256;
+/// Largest persisted cursor sidecar accepted or written, in bytes.
+const MAX_TITLE_ROW_CURSORS_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How a selected cursor row binds onto its title.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,7 +64,7 @@ struct CursorState {
     cursor: RowCursor,
 }
 
-/// Every title's loaded row cursor, runtime state.
+/// Every title's loaded row cursor, persisted in the bundle sidecar.
 #[derive(Default)]
 pub(crate) struct TitleRowCursors {
     cursors: BTreeMap<InputId, CursorState>,
@@ -59,6 +72,125 @@ pub(crate) struct TitleRowCursors {
 }
 
 impl TitleRowCursors {
+    /// Loads persisted cursors from the bundle. A missing document is empty;
+    /// a malformed, oversized, or out-of-order document is logged and ignored
+    /// rather than preventing the daemon from starting.
+    pub(crate) fn load(bundle_root: &Path) -> Self {
+        let path = bundle_root.join(TITLE_ROW_CURSORS_FILE);
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Self::default(),
+            Err(error) => {
+                eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=read_failed\terror={error}");
+                return Self::default();
+            }
+        };
+        let mut bytes = Vec::new();
+        if let Err(error) = file
+            .take(MAX_TITLE_ROW_CURSORS_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+        {
+            eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=read_failed\terror={error}");
+            return Self::default();
+        }
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_TITLE_ROW_CURSORS_FILE_BYTES {
+            eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=too_large");
+            return Self::default();
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=malformed");
+            return Self::default();
+        };
+        let mut lines = text.lines();
+        if lines.next() != Some(&format!("version={VERSION}")) {
+            eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=bad_version");
+            return Self::default();
+        }
+        let mut loaded = Self::default();
+        let mut previous_input = None;
+        for line in lines {
+            if line.is_empty() {
+                eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=malformed");
+                return Self::default();
+            }
+            match parse_line(line) {
+                Ok((input, state)) => {
+                    if previous_input.is_some_and(|previous: InputId| previous >= input) {
+                        eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=out_of_order");
+                        return Self::default();
+                    }
+                    if loaded.cursors.len() >= MAX_TITLE_ROW_CURSORS {
+                        eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=too_many");
+                        return Self::default();
+                    }
+                    previous_input = Some(input);
+                    loaded.cursors.insert(input, state);
+                }
+                Err(error) => {
+                    eprintln!("FREEMIXD_TITLE_ROW_CURSORS\tstate=malformed\terror={error}");
+                    return Self::default();
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Writes the loaded cursors in ascending input order, strict version-1
+    /// canonical form, replacing the sidecar atomically.
+    fn save(&self, bundle_root: &Path) -> io::Result<()> {
+        let mut text = format!("version={VERSION}\n");
+        for (input, state) in &self.cursors {
+            let rows = fm_protocol::encode_title_cursor_rows(&state.rows)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+            let edge = match state.cursor.edge() {
+                EdgeBehavior::Stop => "stop",
+                EdgeBehavior::Wrap => "wrap",
+            };
+            let selected = state
+                .cursor
+                .selected()
+                .map_or_else(|| "-".to_owned(), |index| index.to_string());
+            let _ = writeln!(text, "{input}\t{edge}\t{selected}\t{rows}");
+        }
+        let path = bundle_root.join(TITLE_ROW_CURSORS_FILE);
+        let temporary = bundle_root.join(format!("{TITLE_ROW_CURSORS_FILE}.tmp"));
+        std::fs::write(&temporary, text)?;
+        std::fs::rename(temporary, path)
+    }
+
+    /// Applies one cursor request and persists every successful mutating
+    /// operation to the bundle sidecar. If the write fails the cursor is
+    /// rolled back and the response reports the refusal.
+    pub(crate) fn apply_persisted(
+        &mut self,
+        request: &TitleRowCursorRequest,
+        bundle_root: &Path,
+    ) -> CursorOutcome {
+        let mutates = matches!(
+            &request.operation,
+            TitleRowCursorOperation::Load { .. }
+                | TitleRowCursorOperation::Navigate { .. }
+                | TitleRowCursorOperation::SelectWhere { .. }
+                | TitleRowCursorOperation::Clear
+        );
+        if !mutates {
+            return self.apply(request);
+        }
+        let previous = self.cursors.clone();
+        let mut outcome = self.apply(request);
+        if outcome.response.error.is_none()
+            && let Err(error) = self.save(bundle_root)
+        {
+            self.cursors = previous;
+            outcome.response = self.response(
+                request,
+                Some(format!("title row cursor could not be persisted: {error}")),
+            );
+            outcome.command = None;
+        }
+        outcome
+    }
+
     /// Applies one cursor request. `Stage` and `Bind` return the command the
     /// caller must execute; the response carries the cursor's state before
     /// the command and any immediate cursor error.
@@ -67,6 +199,14 @@ impl TitleRowCursors {
         let input = request.input.to_domain();
         match &request.operation {
             TitleRowCursorOperation::Load { rows, edge } => {
+                if !self.cursors.contains_key(&input) && self.cursors.len() >= MAX_TITLE_ROW_CURSORS
+                {
+                    return CursorOutcome {
+                        response: self
+                            .response(request, Some("too many title row cursors".to_owned())),
+                        command: None,
+                    };
+                }
                 self.cursors.insert(
                     input,
                     CursorState {
@@ -288,6 +428,51 @@ impl TitleRowCursors {
     }
 }
 
+fn parse_line(line: &str) -> Result<(InputId, CursorState), String> {
+    let mut parts = line.splitn(4, '\t');
+    let (Some(input), Some(edge), Some(selected), Some(rows)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err("expected four tab-separated fields".to_owned());
+    };
+    let input_number = input
+        .parse::<u128>()
+        .map_err(|_| "invalid input".to_owned())?;
+    if input_number == 0 || input_number.to_string() != input {
+        return Err("invalid input".to_owned());
+    }
+    let input =
+        InputId::new(NonZeroU128::new(input_number).ok_or_else(|| "invalid input".to_owned())?);
+    let edge = match edge {
+        "stop" => EdgeBehavior::Stop,
+        "wrap" => EdgeBehavior::Wrap,
+        _ => return Err("invalid edge".to_owned()),
+    };
+    let rows =
+        fm_protocol::decode_title_cursor_rows(rows).map_err(|error| format!("rows: {error}"))?;
+    let selected = if selected == "-" {
+        None
+    } else {
+        let index = selected
+            .parse::<usize>()
+            .map_err(|_| "invalid selected row".to_owned())?;
+        if index.to_string() != selected {
+            return Err("selected row is not canonical".to_owned());
+        }
+        if index >= rows.len() {
+            return Err("selected row is out of range".to_owned());
+        }
+        Some(index)
+    };
+    let mut cursor = RowCursor::new(rows.len(), edge);
+    if let Some(index) = selected {
+        cursor
+            .navigate(RowNavigation::Index(index))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok((input, CursorState { rows, cursor }))
+}
+
 const fn edge_to_data(edge: TitleRowCursorEdge) -> EdgeBehavior {
     match edge {
         TitleRowCursorEdge::Stop => EdgeBehavior::Stop,
@@ -325,13 +510,30 @@ mod tests {
         InputId::new(NonZeroU128::new(9).unwrap())
     }
 
-    fn request(operation: TitleRowCursorOperation) -> TitleRowCursorRequest {
+    fn request_for(input: InputId, operation: TitleRowCursorOperation) -> TitleRowCursorRequest {
         TitleRowCursorRequest {
             protocol: CURRENT_PROTOCOL_VERSION,
             request_id: "cursor-1".into(),
-            input: WireInputId::from_domain(input()),
+            input: WireInputId::from_domain(input),
             operation,
         }
+    }
+
+    fn request(operation: TitleRowCursorOperation) -> TitleRowCursorRequest {
+        request_for(input(), operation)
+    }
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "freemix-title-row-cursors-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        root
     }
 
     fn row(name: &str) -> Vec<TitleRowValue> {
@@ -505,5 +707,168 @@ mod tests {
         assert_eq!(response.request_id, "cursor-1");
         assert_eq!(response.edge, TitleRowCursorEdge::Wrap);
         assert_eq!(response.rows, 3);
+    }
+
+    #[test]
+    fn loaded_cursors_persist_restore_and_clear_in_a_canonical_sidecar() {
+        let root = temp_root("persist");
+        let rows = vec![
+            vec![
+                TitleRowValue {
+                    field: "Name".into(),
+                    value: "Ada \t \"Lovelace\"".into(),
+                },
+                TitleRowValue {
+                    field: "Score".into(),
+                    value: "42".into(),
+                },
+            ],
+            vec![TitleRowValue {
+                field: "Name".into(),
+                value: "Bo,=;%\n".into(),
+            }],
+        ];
+        let mut cursors = TitleRowCursors::default();
+        let loaded = cursors
+            .apply_persisted(
+                &request(TitleRowCursorOperation::Load {
+                    rows: rows.clone(),
+                    edge: TitleRowCursorEdge::Wrap,
+                }),
+                &root,
+            )
+            .response;
+        assert!(loaded.error.is_none(), "{loaded:?}");
+        assert!(loaded.loaded);
+        assert_eq!(loaded.rows, 2);
+        assert_eq!(loaded.selected, None);
+        let last = cursors
+            .apply_persisted(
+                &request(TitleRowCursorOperation::Navigate {
+                    navigation: TitleRowCursorNavigation::Last,
+                }),
+                &root,
+            )
+            .response;
+        assert_eq!(last.selected, Some(1));
+        assert_eq!(last.row, rows[1]);
+
+        let second = InputId::new(NonZeroU128::new(10).unwrap());
+        let other = cursors
+            .apply_persisted(
+                &request_for(
+                    second,
+                    TitleRowCursorOperation::Load {
+                        rows: vec![row("Zed")],
+                        edge: TitleRowCursorEdge::Stop,
+                    },
+                ),
+                &root,
+            )
+            .response;
+        assert!(other.error.is_none(), "{other:?}");
+
+        let document = std::fs::read_to_string(root.join(TITLE_ROW_CURSORS_FILE)).unwrap();
+        assert!(document.starts_with("version=1\n"), "{document}");
+        let lines = document.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3, "{document}");
+        assert!(lines[1].starts_with("9\twrap\t1\t"), "{document}");
+        assert!(lines[2].starts_with("10\tstop\t-\t"), "{document}");
+        let encoded_rows = fm_protocol::encode_title_cursor_rows(&rows).unwrap();
+        assert!(lines[1].ends_with(&encoded_rows), "{document}");
+
+        let mut restored = TitleRowCursors::load(&root);
+        let status = restored
+            .apply(&request(TitleRowCursorOperation::Status))
+            .response;
+        assert!(status.loaded);
+        assert_eq!(status.edge, TitleRowCursorEdge::Wrap);
+        assert_eq!(status.rows, 2);
+        assert_eq!(status.selected, Some(1));
+        assert_eq!(status.row, rows[1]);
+        let cleared = restored
+            .apply_persisted(&request(TitleRowCursorOperation::Clear), &root)
+            .response;
+        assert!(!cleared.loaded);
+        let mut reloaded = TitleRowCursors::load(&root);
+        let status = reloaded
+            .apply(&request(TitleRowCursorOperation::Status))
+            .response;
+        assert!(!status.loaded);
+        let status = reloaded
+            .apply(&request_for(second, TitleRowCursorOperation::Status))
+            .response;
+        assert!(status.loaded);
+        assert_eq!(status.rows, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_cursor_sidecars_are_ignored() {
+        let root = temp_root("malformed");
+        let encoded = fm_protocol::encode_title_cursor_rows(&[row("Ada")]).unwrap();
+        let cases = [
+            "version=2\n",
+            "version=1\n\n",
+            "version=1\n10\tstop\t-\t\n9\tstop\t-\t\n",
+            "version=1\n09\tstop\t-\t\n",
+            "version=1\n9\tstop\t1\t0\n",
+            &format!("version=1\n9\tstop\t1\t{encoded}\n"),
+            &format!("version=1\n9\twrap\t-\t{encoded}\n9\tstop\t-\t\n"),
+            "version=1\n9\tstop\t-\t!!!\n",
+        ];
+        for (index, case) in cases.iter().enumerate() {
+            std::fs::write(root.join(TITLE_ROW_CURSORS_FILE), case).unwrap();
+            let mut cursors = TitleRowCursors::load(&root);
+            let status = cursors
+                .apply(&request(TitleRowCursorOperation::Status))
+                .response;
+            assert!(!status.loaded, "case {index}: {case:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cursor_persistence_failure_rolls_back_and_too_many_cursors_are_refused() {
+        let root = temp_root("failure");
+        let missing = root.join("missing");
+        let mut cursors = TitleRowCursors::default();
+        let outcome = cursors.apply_persisted(
+            &request(TitleRowCursorOperation::Load {
+                rows: vec![row("Ada")],
+                edge: TitleRowCursorEdge::Stop,
+            }),
+            &missing,
+        );
+        let error = outcome.response.error.expect("save failure is reported");
+        assert!(error.contains("could not be persisted"), "{error}");
+        let status = cursors
+            .apply(&request(TitleRowCursorOperation::Status))
+            .response;
+        assert!(!status.loaded);
+
+        for index in 1..=MAX_TITLE_ROW_CURSORS {
+            let id = InputId::new(NonZeroU128::new(u128::try_from(index).unwrap()).unwrap());
+            cursors.cursors.insert(
+                id,
+                CursorState {
+                    rows: vec![row("Ada")],
+                    cursor: RowCursor::new(1, EdgeBehavior::Stop),
+                },
+            );
+        }
+        let extra = InputId::new(NonZeroU128::new(9_999).unwrap());
+        let refused = cursors
+            .apply(&request_for(
+                extra,
+                TitleRowCursorOperation::Load {
+                    rows: vec![row("Ada")],
+                    edge: TitleRowCursorEdge::Stop,
+                },
+            ))
+            .response;
+        assert_eq!(refused.error.as_deref(), Some("too many title row cursors"));
+        assert!(!cursors.cursors.contains_key(&extra));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

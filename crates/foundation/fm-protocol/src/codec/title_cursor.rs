@@ -29,7 +29,13 @@ pub(super) fn decode_edge(value: String) -> Result<TitleRowCursorEdge, CodecErro
 }
 
 /// Validates and encodes loaded cursor rows as semicolon-separated title rows.
-pub(super) fn encode_rows(rows: &[Vec<TitleRowValue>]) -> Result<String, CodecError> {
+///
+/// # Errors
+///
+/// Returns [`CodecError`] when a row is empty, has too many or invalid
+/// field/value pairs, exceeds the row or cursor byte bounds, or there are
+/// too many rows.
+pub fn encode_rows(rows: &[Vec<TitleRowValue>]) -> Result<String, CodecError> {
     validate_rows(rows)?;
     let encoded = rows
         .iter()
@@ -46,7 +52,12 @@ pub(super) fn encode_rows(rows: &[Vec<TitleRowValue>]) -> Result<String, CodecEr
 }
 
 /// Strictly decodes loaded cursor rows.
-pub(super) fn decode_rows(value: &str) -> Result<Vec<Vec<TitleRowValue>>, CodecError> {
+///
+/// # Errors
+///
+/// Returns [`CodecError`] when the encoded list is oversized, has too many
+/// rows, is not canonical base64url row text, or violates the row bounds.
+pub fn decode_rows(value: &str) -> Result<Vec<Vec<TitleRowValue>>, CodecError> {
     if value.is_empty() {
         return Ok(Vec::new());
     }

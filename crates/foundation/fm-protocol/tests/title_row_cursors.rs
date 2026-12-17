@@ -6,7 +6,8 @@ use core::num::NonZeroU128;
 use fm_protocol::{
     CURRENT_PROTOCOL_VERSION, ProtocolVersion, TitleAirRequirement, TitlePreviewPolicy,
     TitleRowCursorEdge, TitleRowCursorNavigation, TitleRowCursorOperation, TitleRowCursorRequest,
-    TitleRowCursorResponse, TitleRowValue, WireInputId, WireMessage, decode_line, encode_line,
+    TitleRowCursorResponse, TitleRowValue, WireInputId, WireMessage, decode_line,
+    decode_title_cursor_rows, encode_line, encode_title_cursor_rows,
 };
 
 fn input(value: u128) -> WireInputId {
@@ -79,6 +80,16 @@ fn title_row_cursor_requests_round_trip() {
         assert!(line.starts_with("title_row_cursor_request\t"), "{line}");
         assert_eq!(decode_line(&line).unwrap(), message);
     }
+}
+
+#[test]
+fn title_cursor_row_lists_round_trip_and_reject_non_rows() {
+    let rows = vec![row("Ada", "1"), row("Bo,=;%", "2\n3")];
+    let encoded = encode_title_cursor_rows(&rows).unwrap();
+    assert_eq!(decode_title_cursor_rows(&encoded).unwrap(), rows);
+    assert!(decode_title_cursor_rows("!!!").is_err());
+    assert!(decode_title_cursor_rows("").unwrap().is_empty());
+    assert!(encode_title_cursor_rows(&[Vec::new()]).is_err());
 }
 
 #[test]

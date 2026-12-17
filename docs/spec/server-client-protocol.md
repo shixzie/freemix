@@ -4980,9 +4980,13 @@ the previous selection unchanged and reports `error`, and `stage`/`bind`
 without a selected row report an error without changing the title. Cursor
 operations except `status` require `EditProject`; `status` requires
 `ViewStatus`; `stage`/`bind` execute their authority command at the session's
-identity and report any refusal in `error`. The daemon keeps cursors as
-runtime state (not persisted across a restart) and Studio's title editor
-operates them from its data-row section.
+identity and report any refusal in `error`. The daemon persists each title's
+loaded cursor (rows, edge, and selection) in the bundle's strict version-1
+canonical `title-row-cursors.v1` sidecar file in ascending input order (at
+most 256 cursors and 16 MiB, atomic replace), restores it on startup, rolls
+back and reports an error if a cursor change cannot be written, and logs and
+ignores a malformed or oversized sidecar at startup. Studio's title editor
+operates cursors from its data-row section.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

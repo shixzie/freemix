@@ -8386,8 +8386,12 @@ fn title_row_cursor_navigates_selects_stages_and_binds_through_the_daemon() {
     drop(graphics);
     drop(viewer);
     daemon.stop();
+    let sidecar = std::fs::read_to_string(project_path.join("title-row-cursors.v1")).unwrap();
+    assert!(sidecar.starts_with("version=1\n"), "{sidecar}");
+    assert!(sidecar.contains("\twrap\t1\t"), "{sidecar}");
     // Journal recovery reconstructs the title still carrying the Graphics
-    // row, not the Viewer's refused one.
+    // row, not the Viewer's refused one; the sidecar restores the loaded row
+    // cursor and its selection across the restart.
     let recovered_daemon = Daemon::start_without_once(&project_path);
     let mut recovered = recovered_daemon.connect();
     recovered.handshake_as(Role::Viewer, None);
@@ -8402,6 +8406,25 @@ fn title_row_cursor_navigates_selects_stages_and_binds_through_the_daemon() {
             alpha: 255,
         }
     );
+    recovered.send(&WireMessage::TitleRowCursorRequest(TitleRowCursorRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "cursor-restored".into(),
+        input: input(4),
+        operation: TitleRowCursorOperation::Status,
+    }));
+    let restored = loop {
+        if let WireMessage::TitleRowCursorResponse(response) = recovered.receive()
+            && response.request_id == "cursor-restored"
+        {
+            break response;
+        }
+    };
+    assert!(restored.loaded);
+    assert_eq!(restored.edge, TitleRowCursorEdge::Wrap);
+    assert_eq!(restored.rows, 3);
+    assert_eq!(restored.selected, Some(1));
+    assert_eq!(restored.row, row("#445566"));
+    assert!(restored.error.is_none(), "{restored:?}");
     drop(recovered);
     recovered_daemon.stop();
 }

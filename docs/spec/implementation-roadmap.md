@@ -5428,7 +5428,13 @@ raw `row`, and an optional `error`. The daemon keeps each title's runtime
 cursor with `fm-data`'s stop/wrap navigation and exact-key selection, replaces
 and clears the selection on a fresh load, and runs `stage`/`bind` as authority
 commands under the session's `EditProject` permission (`status` needs
-`ViewStatus`). Studio's title data-row section adds a multi-row
+`ViewStatus`). The daemon persists each title's loaded rows, edge, and
+selection in the bundle's strict version-1 canonical `title-row-cursors.v1`
+sidecar file on every successful load, navigate, select, or clear (ascending
+input order, at most 256 cursors and 16 MiB, atomic replace), restores them at
+startup, rolls a cursor change back and reports an error if the write fails,
+and logs and ignores a malformed or oversized sidecar rather than preventing
+startup. Studio's title data-row section adds a multi-row
 blank-line-separated `Name=value` draft, wrap toggle, load/refresh/clear,
 exact-key selection, first/previous/next/last navigation, cursor state, and
 stage/apply selected-row actions. Image URIs are read on demand by the
@@ -5465,9 +5471,7 @@ file URL edits; CLI e2e tests cover fetching, disk-cache reuse from a fresh
 process, policy refusal without connecting, file URL rendering and bounded
 refusal, placeholder reporting, invalid-scheme mapping refusal, audit, and
 portable export. Remaining gaps: raw host path image URIs without a `file://`
-scheme are still rejected by the image URI policy, and loaded cursor rows are
-runtime state rather than persisted across a daemon restart. `GX-005` remains
-planned.
+scheme are still rejected by the image URI policy. `GX-005` remains planned.
 
 Current implementation boundary for item 5: `fm-playback` provides a
 fixture-backed `ListPlayer` that advances once per monotonic engine frame tick
