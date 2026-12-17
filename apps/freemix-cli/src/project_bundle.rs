@@ -153,6 +153,9 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for (from, to) in &report.reels {
         println!("reel {from} -> {to}");
     }
+    for (from, to) in &report.scripts {
+        println!("script {from} -> {to}");
+    }
     for renamed in &report.renamed_inputs {
         println!(
             "renamed input {}: {:?} -> {:?}",
@@ -192,6 +195,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for renamed in &report.renamed_animation_presets {
         println!(
             "renamed animation preset {}: {:?} -> {:?}",
+            renamed.source_id, renamed.from, renamed.to
+        );
+    }
+    for renamed in &report.renamed_scripts {
+        println!(
+            "renamed script {}: {:?} -> {:?}",
             renamed.source_id, renamed.from, renamed.to
         );
     }

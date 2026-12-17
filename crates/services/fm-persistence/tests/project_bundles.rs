@@ -1460,6 +1460,114 @@ fn append_remaps_outputs_buses_streams_stingers_and_keeps_target_singletons() {
     assert_eq!(target_store.load().unwrap(), appended);
 }
 
+#[test]
+fn append_remaps_scripts_and_screen_capture_restore_tokens() {
+    use std::collections::BTreeMap;
+
+    use fm_model::{Input, InputKind, Project, ProjectSettings, Script};
+    use fm_types::screen_capture::{ScreenCaptureConfig, ScreenCaptureTarget};
+    use fm_types::{
+        AudioFormat, ChannelLayout, ColorMetadata, FrameRate, PixelFormat, ProjectId, SampleFormat,
+        SampleRate, ScanMode, VideoDimensions, VideoFormat,
+    };
+
+    let temp = TestDirectory::new("append-scripts");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.set_scripts(vec![Script {
+        id: 1,
+        name: "Setup".into(),
+        source: "cut\n".into(),
+    }]);
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let frame_rate = FrameRate::new(25, 1).unwrap();
+    let mut source = Project::new(
+        ProjectId::new(nonzero(2)),
+        "Source",
+        ProjectSettings {
+            frame_rate,
+            video: VideoFormat {
+                dimensions: VideoDimensions::new(16, 9).unwrap(),
+                frame_rate,
+                pixel_format: PixelFormat::Rgba8,
+                scan: ScanMode::Progressive,
+                color: ColorMetadata::default(),
+            },
+            audio: AudioFormat {
+                sample_rate: SampleRate::new(48_000).unwrap(),
+                sample_format: SampleFormat::F32,
+                channels: ChannelLayout::stereo(),
+            },
+        },
+    );
+    source.add_input(Input {
+        id: input_id(10),
+        name: "Screen".into(),
+        kind: InputKind::ScreenCapture(ScreenCaptureConfig::new(ScreenCaptureTarget::Screen {
+            index: 0,
+        })),
+        required_capabilities: Vec::new(),
+    });
+    source.set_scripts(vec![
+        Script {
+            id: 1,
+            name: "Setup".into(),
+            source: "cut\n".into(),
+        },
+        Script {
+            id: 5,
+            name: "One".into(),
+            source: "preview 1\ncut\n".into(),
+        },
+    ]);
+    assert!(
+        source.set_screen_capture_restore_tokens(BTreeMap::from([(
+            input_id(10),
+            "token-abc".into(),
+        )]))
+    );
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(report.inputs, [(input_id(10), input_id(1))]);
+    assert_eq!(report.scripts, [(1, 2), (5, 3)]);
+    assert_eq!(
+        report.renamed_scripts,
+        [RenamedEntity {
+            source_id: 1,
+            from: "Setup".into(),
+            to: "Setup (2)".into(),
+        }]
+    );
+    let project = appended.project();
+    assert_eq!(
+        project
+            .scripts()
+            .iter()
+            .map(|script| (script.id, script.name.as_str(), script.source.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (1, "Setup", "cut\n"),
+            (2, "Setup (2)", "cut\n"),
+            (3, "One", "preview 1\ncut\n"),
+        ]
+    );
+    assert_eq!(project.script_run().last_run, 0);
+    assert!(project.script_run().is_empty());
+    assert_eq!(
+        project.screen_capture_restore_tokens().get(&input_id(1)),
+        Some(&"token-abc".to_owned())
+    );
+    assert!(project.validate().is_ok());
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn append_carries_animation_presets_alert_rules_favorites_and_live_lan() {

@@ -4545,11 +4545,13 @@ ids with input and Stinger-transition remapping, carrying the source loop
 mode when the target playlist is empty while target playback state stays
 untouched; non-default replay settings carry when the target has defaults
 with source angles remapped; and highlight reels append under fresh ids with
-clip angles remapped. When the target already has a main
+clip angles remapped. Scripts append under fresh ids with unique names while
+the target script run state stays untouched, and screen-capture restore
+tokens travel with their remapped inputs. When the target already has a main
 mix, program grade, transition favourites, LiveLAN configuration, or replay
 settings, its own is kept and the source's is reported skipped.
-Remaining gaps: cue lists, scripts, shortcuts, production clocks,
-PTZ presets, and screen-capture restore tokens are not appended; relink
+Remaining gaps: cue lists, shortcuts, production clocks,
+and PTZ presets are not appended; relink
 matches by name only
 because assets carry no size or hash; external media references are not in
 the current schema; there is no cross-process lock on recent projects,

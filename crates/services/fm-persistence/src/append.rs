@@ -42,12 +42,12 @@ use fm_model::{
     LogicalOutputSlot, LogicalOutputSource, LutId, MAX_ANIMATION_PRESET_NAME_BYTES, MAX_CRAWLS,
     MAX_GRADE_NAME_BYTES, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS,
     MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER, MAX_PLAYLIST_ENTRIES, MAX_PREVIEW_STATES,
-    MAX_PROJECT_ANIMATION_PRESETS, MAX_SCOREBOARDS, MAX_SECONDARY_MIXES,
-    MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber, PlaylistEntry, PlaylistLoop,
-    PlaylistTransition, Project, ProjectGrade, ProjectLut, Scene, SecondaryMixConfig,
-    SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId,
-    TRANSITION_FAVORITE_COUNT, TransitionEffect, TransitionFavorite, TransitionFavorites,
-    UserAnimationPreset, lut_asset_uri, lut_id_from_uri,
+    MAX_PROJECT_ANIMATION_PRESETS, MAX_SCOREBOARDS, MAX_SCRIPT_NAME_BYTES, MAX_SCRIPTS,
+    MAX_SECONDARY_MIXES, MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber,
+    PlaylistEntry, PlaylistLoop, PlaylistTransition, Project, ProjectGrade, ProjectLut, Scene,
+    Script, SecondaryMixConfig, SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber,
+    StreamTargetId, TRANSITION_FAVORITE_COUNT, TransitionEffect, TransitionFavorite,
+    TransitionFavorites, UserAnimationPreset, lut_asset_uri, lut_id_from_uri,
 };
 use fm_types::alert_rules::AlertRuleSetting;
 use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
@@ -163,6 +163,8 @@ pub struct AppendReport {
     pub playlist_entries: Vec<(u64, u64)>,
     /// Source highlight reel id to its new target id, in source order.
     pub reels: Vec<(u64, u64)>,
+    /// Source script id to its new target id, in source order.
+    pub scripts: Vec<(u64, u64)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
     pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
@@ -170,6 +172,7 @@ pub struct AppendReport {
     pub renamed_stream_targets: Vec<RenamedEntity<StreamTargetId>>,
     pub renamed_input_categories: Vec<RenamedEntity<InputCategoryId>>,
     pub renamed_animation_presets: Vec<RenamedEntity<AnimationPresetId>>,
+    pub renamed_scripts: Vec<RenamedEntity<u64>>,
     /// Distinct source media URIs, sorted.
     pub assets: Vec<AppendedAsset>,
     /// Source library grade id to new target id, in source library order,
@@ -238,6 +241,7 @@ impl ProjectStore {
             animation_presets: Vec::new(),
             playlist_entries: Vec::new(),
             reels: Vec::new(),
+            scripts: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
             renamed_audio_buses: Vec::new(),
@@ -245,6 +249,7 @@ impl ProjectStore {
             renamed_stream_targets: Vec::new(),
             renamed_input_categories: Vec::new(),
             renamed_animation_presets: Vec::new(),
+            renamed_scripts: Vec::new(),
             assets: Vec::new(),
             grades: Vec::new(),
             luts: Vec::new(),
@@ -345,6 +350,12 @@ impl ProjectStore {
         )?;
         append_replay_settings(&mut project, incoming, &input_map, &mut report);
         append_reels(&mut project, incoming, &input_map, &mut report)?;
+        append_scripts(&mut project, incoming, &mut report)?;
+        for (input, token) in incoming.screen_capture_restore_tokens() {
+            if let Some(target) = input_map.get(input) {
+                project.restore_screen_capture_restore_token(*target, token.clone());
+            }
+        }
         append_main_mix(&mut project, incoming, &input_map, &mut report);
         self.append_grading(
             &mut project,
@@ -1681,6 +1692,56 @@ fn append_reels(
         report.reels.push((reel.id, id));
     }
     project.restore_reels(reels);
+    Ok(())
+}
+
+/// Appends the source's named scripts under fresh ids and unique names.
+fn append_scripts(
+    project: &mut Project,
+    incoming: &Project,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    if incoming.scripts().is_empty() {
+        return Ok(());
+    }
+    let mut scripts = project.scripts().to_vec();
+    let mut taken = scripts
+        .iter()
+        .map(|script| script.name.clone())
+        .collect::<BTreeSet<_>>();
+    let mut next_id = scripts
+        .iter()
+        .map(|script| script.id)
+        .max()
+        .map_or(Some(1), |max| max.checked_add(1));
+    for script in incoming.scripts() {
+        if scripts.len() >= MAX_SCRIPTS {
+            return Err(BundleError::AppendLimit {
+                entity: "scripts",
+                maximum: MAX_SCRIPTS,
+            });
+        }
+        let id = next_id.ok_or(BundleError::IdSpaceExhausted)?;
+        next_id = id.checked_add(1);
+        let name = unique_name(&script.name, MAX_SCRIPT_NAME_BYTES, |candidate| {
+            taken.contains(candidate)
+        })?;
+        if name != script.name {
+            report.renamed_scripts.push(RenamedEntity {
+                source_id: script.id,
+                from: script.name.clone(),
+                to: name.clone(),
+            });
+        }
+        taken.insert(name.clone());
+        scripts.push(Script {
+            id,
+            name,
+            source: script.source.clone(),
+        });
+        report.scripts.push((script.id, id));
+    }
+    project.set_scripts(scripts);
     Ok(())
 }
 
