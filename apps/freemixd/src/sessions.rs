@@ -1569,8 +1569,14 @@ pub(super) fn run(
         // Display outputs follow the project's slots after every command
         // and frame, and their presenter's state flows back as runtime
         // events (OR-011).
+        let multiview_definitions = runtime.multiviews.borrow().definitions();
         let synced = native.as_deref_mut().map(|native| {
-            native.sync_display_outputs(&mut control.borrow_mut(), authority)?;
+            native.sync_display_outputs(
+                &mut control.borrow_mut(),
+                authority,
+                durable.project(),
+                &multiview_definitions,
+            )?;
             // Network stream receive status flows back the same way
             // (IN-015).
             native.report_network_streams(&mut control.borrow_mut(), authority)
@@ -1707,30 +1713,6 @@ pub(super) fn run(
                 publish_reel_status(&mut peers, status);
             }
         }
-        // Both daemons sample their named statistics once a second (RC-015).
-        let now = Instant::now();
-        if runtime.statistics.borrow().due(now) {
-            let diagnostics = control.borrow().diagnostics();
-            let (inputs_total, inputs_offline, inputs_failed) = control.borrow().input_health();
-            let sample = crate::statistics::ControlSample {
-                subscribers: u64::try_from(diagnostics.subscriber_count).unwrap_or(u64::MAX),
-                revision: diagnostics.current_revision,
-                inputs_total,
-                inputs_offline,
-                inputs_failed,
-            };
-            let native_sample = native
-                .as_deref_mut()
-                .map(NativeDaemon::take_statistics_sample);
-            let mut statistics = runtime.statistics.borrow_mut();
-            // The show's alert rule settings (RC-015) apply from this sample.
-            statistics.apply_alert_rules(control.borrow().alert_rules());
-            statistics.sample(now, sample, native_sample);
-            process_shutdown.publish_statistics(|| statistics.render());
-            if let Some(status) = statistics.health_status(authority, now) {
-                publish_health_status(&mut peers, &status);
-            }
-        }
         let phases_demand = peers.iter().any(Peer::wants_title_phases);
         if let Some(phases) = phase_pacer.poll(Instant::now(), phases_demand, || {
             control.borrow().title_phases()
@@ -1862,6 +1844,33 @@ pub(super) fn run(
         {
             shutdown_peers(&mut peers, control, &ShutdownQueue::Replace);
             return Err(error);
+        }
+        // Sample statistics after collecting the frame's video and audio jobs
+        // so the native video thread is idle when the sample queries its
+        // slideshow cache; sampling while a render is pending deadlocks.
+        // Both daemons sample their named statistics once a second (RC-015).
+        let now = Instant::now();
+        if runtime.statistics.borrow().due(now) {
+            let diagnostics = control.borrow().diagnostics();
+            let (inputs_total, inputs_offline, inputs_failed) = control.borrow().input_health();
+            let sample = crate::statistics::ControlSample {
+                subscribers: u64::try_from(diagnostics.subscriber_count).unwrap_or(u64::MAX),
+                revision: diagnostics.current_revision,
+                inputs_total,
+                inputs_offline,
+                inputs_failed,
+            };
+            let native_sample = native
+                .as_deref_mut()
+                .map(NativeDaemon::take_statistics_sample);
+            let mut statistics = runtime.statistics.borrow_mut();
+            // The show's alert rule settings (RC-015) apply from this sample.
+            statistics.apply_alert_rules(control.borrow().alert_rules());
+            statistics.sample(now, sample, native_sample);
+            process_shutdown.publish_statistics(|| statistics.render());
+            if let Some(status) = statistics.health_status(authority, now) {
+                publish_health_status(&mut peers, &status);
+            }
         }
         // Preview's composite and tap use the slack left after this pass's
         // peer work, never the slot before the next Program frame.

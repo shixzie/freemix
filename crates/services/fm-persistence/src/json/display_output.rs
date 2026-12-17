@@ -13,7 +13,8 @@
 //! At most two entries, strictly ascending by slot (`1..=2`). `display`
 //! holds exactly one of `id` (optionally with `name`, the fallback when the
 //! platform re-numbers the display), `name`, or `index`. `source` is
-//! `program`, `preview`, or `output:<id>`; `mode` is `"current"` or an exact
+//! `program`, `preview`, `output:<id>`, `multiview:<1|2>`, or
+//! `confidence:<1|2>`; `mode` is `"current"` or an exact
 //! raster with a refresh in millihertz (zero when unspecified); `scaling` is
 //! `fit`, `fill`, `stretch`, or `1:1`; `hdr` is `off` or `auto`. Unknown
 //! source outputs and two slots claiming one display are reported by

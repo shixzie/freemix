@@ -256,6 +256,16 @@ pub fn display_output_set_intent(
         DisplayOutputSource::Output(output) => {
             view.outputs.iter().any(|status| status.output == output)
         }
+        DisplayOutputSource::Multiview(slot) => {
+            state.multiviews.iter().any(|entry| entry.slot == slot)
+        }
+        DisplayOutputSource::Confidence(slot) => state.multiviews.iter().any(|entry| {
+            entry.slot == slot
+                && !matches!(
+                    entry.definition.confidence,
+                    fm_protocol::WireMultiviewConfidence::None
+                )
+        }),
         DisplayOutputSource::Program | DisplayOutputSource::Preview => true,
     };
     (display_output_block_reason(state).is_none()
@@ -449,6 +459,14 @@ fn source_label(l: Locale, view: &ClientView, source: DisplayOutputSource) -> St
             .iter()
             .find(|status| status.output == output)
             .map_or_else(|| output.to_string(), |status| status.name.clone()),
+        DisplayOutputSource::Multiview(slot) => l.format(
+            Msg::DisplaySourceMultiview,
+            &[("slot", Arg::Count(u64::from(slot)))],
+        ),
+        DisplayOutputSource::Confidence(slot) => l.format(
+            Msg::DisplaySourceConfidence,
+            &[("slot", Arg::Count(u64::from(slot)))],
+        ),
     }
 }
 
@@ -722,6 +740,16 @@ fn draw_slot(
                         .truncate()
                         .selected_text(source_label(l, view, config.source))
                         .show_ui(ui, |ui| {
+                            let multiviews = state.multiviews.iter().flat_map(|entry| {
+                                let mut sources = vec![DisplayOutputSource::Multiview(entry.slot)];
+                                if !matches!(
+                                    entry.definition.confidence,
+                                    fm_protocol::WireMultiviewConfidence::None
+                                ) {
+                                    sources.push(DisplayOutputSource::Confidence(entry.slot));
+                                }
+                                sources
+                            });
                             let sources =
                                 [DisplayOutputSource::Program, DisplayOutputSource::Preview]
                                     .into_iter()
@@ -729,7 +757,8 @@ fn draw_slot(
                                         view.outputs.iter().map(|status| {
                                             DisplayOutputSource::Output(status.output)
                                         }),
-                                    );
+                                    )
+                                    .chain(multiviews);
                             for source in sources {
                                 let label = source_label(l, view, source);
                                 if ui
@@ -1184,6 +1213,69 @@ mod tests {
                 entry("wall", "Wall"),
             ],
         }
+    }
+
+    #[test]
+    fn multiview_sources_require_a_configured_slot_and_confidence_view() {
+        use fm_protocol::{
+            WireMultiviewConfidence, WireMultiviewConfidenceDisplay, WireMultiviewDefinition,
+            WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource,
+        };
+
+        let mut state = state(None, 4);
+        let mut multiview = config(OutputScaling::Fit);
+        multiview.source = DisplayOutputSource::Multiview(1);
+        let mut confidence = multiview.clone();
+        confidence.source = DisplayOutputSource::Confidence(1);
+        assert!(display_output_set_intent(&state, slot(1), &multiview).is_none());
+        assert!(display_output_set_intent(&state, slot(1), &confidence).is_none());
+        state.multiviews.push(WireMultiviewSlot {
+            slot: 1,
+            definition: WireMultiviewDefinition {
+                name: "Wall grid".into(),
+                columns: 2,
+                rows: 1,
+                sources: vec![WireMultiviewSource::Program],
+                confidence: WireMultiviewConfidence::None,
+                confidence_display: WireMultiviewConfidenceDisplay::Inline,
+                overlays: WireMultiviewOverlays {
+                    labels: false,
+                    tally: false,
+                    clocks: false,
+                    meters: false,
+                },
+                audio_meters: Vec::new(),
+            },
+        });
+        assert!(matches!(
+            display_output_set_intent(&state, slot(1), &multiview),
+            Some(StudioIntent::SetDisplayOutput { .. })
+        ));
+        assert!(
+            display_output_set_intent(&state, slot(1), &confidence).is_none(),
+            "no confidence mode means no confidence view"
+        );
+        let mut multiview2 = multiview.clone();
+        multiview2.source = DisplayOutputSource::Multiview(2);
+        assert!(display_output_set_intent(&state, slot(1), &multiview2).is_none());
+        state.multiviews[0].definition.confidence = WireMultiviewConfidence::InputsOnly;
+        assert!(matches!(
+            display_output_set_intent(&state, slot(1), &confidence),
+            Some(StudioIntent::SetDisplayOutput { .. })
+        ));
+        let view = state.view.as_ref().unwrap();
+        assert_eq!(
+            source_label(Locale::ENGLISH, view, DisplayOutputSource::Multiview(1)),
+            "Multiview 1"
+        );
+        assert_eq!(
+            source_label(
+                Locale::new(fm_ui_model::i18n::Language::Spanish),
+                view,
+                DisplayOutputSource::Confidence(2)
+            ),
+            "Vista de confianza 2"
+        );
     }
 
     #[test]

@@ -15711,4 +15711,45 @@ mod tests {
             Err(ArgsError::OutOfRange { .. })
         ));
     }
+
+    #[test]
+    fn display_output_specs_parse_multiview_and_confidence_sources() {
+        let Command::DisplayOutputSet { slot, config, .. } = parse(strings(&[
+            "display-output-set",
+            "show.freemix",
+            "2",
+            "display=index:0,source=multiview:2,scaling=fit",
+        ]))
+        .unwrap() else {
+            panic!("expected display-output-set");
+        };
+        assert_eq!(slot.get(), 2);
+        assert_eq!(
+            config.source,
+            fm_types::display::DisplayOutputSource::Multiview(2)
+        );
+        let Command::RemoteDisplayOutputSet { slot, config, .. } = parse(strings(&[
+            "remote-display-output-set",
+            "127.0.0.1:9123",
+            "1",
+            "display=name:Wall,source=confidence:1,hdr=auto",
+        ]))
+        .unwrap() else {
+            panic!("expected remote-display-output-set");
+        };
+        assert_eq!(slot.get(), 1);
+        assert_eq!(
+            config.source,
+            fm_types::display::DisplayOutputSource::Confidence(1)
+        );
+        assert!(matches!(
+            parse(strings(&[
+                "display-output-set",
+                "show.freemix",
+                "1",
+                "display=index:0,source=multiview:3",
+            ])),
+            Err(ArgsError::InvalidDisplayOutput(_))
+        ));
+    }
 }

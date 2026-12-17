@@ -8673,7 +8673,7 @@ Usage:
   freemix-cli ftb-output <show.freemix> <output> <affected:on|off> [--key <key>] [--expect <revision>]
   freemix-cli ftb-output-duration <show.freemix> <output> <frames:1..=3600|none> [--key <key>] [--expect <revision>]
   freemix-cli ftb-curve <show.freemix> <linear|ease> [--key <key>] [--expect <revision>]
-  freemix-cli display-output-set <show.freemix> <slot:1|2> <display=index:N|name:NAME|id:ID[,source=program|preview|output:ID][,mode=current|WxH[@HZ]][,scaling=fit|fill|stretch|1:1][,hdr=off|auto]> [--key <key>] [--expect <revision>]
+  freemix-cli display-output-set <show.freemix> <slot:1|2> <display=index:N|name:NAME|id:ID[,source=program|preview|output:ID|multiview:1|2|confidence:1|2][,mode=current|WxH[@HZ]][,scaling=fit|fill|stretch|1:1][,hdr=off|auto]> [--key <key>] [--expect <revision>]
   freemix-cli display-output-clear <show.freemix> <slot:1|2> [--key <key>] [--expect <revision>]
   freemix-cli display-output-list <show.freemix>
   freemix-cli replay <show.freemix>

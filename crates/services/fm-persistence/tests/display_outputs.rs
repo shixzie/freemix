@@ -185,7 +185,26 @@ fn display_output_slots_round_trip_exactly_and_strictly() {
         .unwrap();
     store.save(&stored(named.clone())).unwrap();
     assert_eq!(store.load().unwrap().project(), &named);
-    store.save(&stored(expected)).unwrap();
+    let mut routed = expected.clone();
+    routed
+        .set_display_output(
+            slot(1),
+            "display=id:cg:69733382,source=multiview:1,scaling=fit"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+    routed
+        .set_display_output(
+            slot(2),
+            "display=name:Right,source=confidence:2,scaling=fill"
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+    store.save(&stored(routed.clone())).unwrap();
+    assert_eq!(store.load().unwrap().project(), &routed);
+    store.save(&stored(expected.clone())).unwrap();
 
     for (from, to) in [
         // Structure: slots, ordering, count, and field shapes.
@@ -208,6 +227,7 @@ fn display_output_slots_round_trip_exactly_and_strictly() {
         ),
         ("\"source\": \"output:41\"", "\"source\": \"output:0\""),
         ("\"source\": \"output:41\"", "\"source\": \"multiview\""),
+        ("\"source\": \"output:41\"", "\"source\": \"multiview:3\""),
         ("\"mode\": \"current\"", "\"mode\": \"native\""),
         (
             "\"refresh_millihertz\": 59940}",

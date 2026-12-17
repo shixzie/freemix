@@ -98,7 +98,7 @@ fn inventory() -> DisplayInventory {
 
 #[test]
 fn the_current_protocol_version_is_pinned() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 186));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 187));
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn commands_have_an_exact_wire_form_and_are_strict() {
         )),
     });
     let line = round_trip(&set);
-    let prefix = "command\tprotocol=2.186\tid=a\tidempotency_key=k";
+    let prefix = "command\tprotocol=2.187\tid=a\tidempotency_key=k";
     assert_eq!(
         line,
         format!(
@@ -125,6 +125,8 @@ fn commands_have_an_exact_wire_form_and_are_strict() {
     for config in [
         "display=name:Studio Left,source=preview",
         "display=index:3,mode=current,scaling=fill,hdr=off",
+        "display=index:0,source=multiview:1",
+        "display=index:1,source=confidence:2,scaling=fill",
     ] {
         round_trip(&command(CommandPayload::SetDisplayOutput {
             slot: slot(1),
@@ -137,6 +139,10 @@ fn commands_have_an_exact_wire_form_and_are_strict() {
         ("slot=2", "slot=02"),
         ("source=output%3A41", "source=output%3A0"),
         ("source=output%3A41", "source=multiview"),
+        ("source=output%3A41", "source=multiview%3A0"),
+        ("source=output%3A41", "source=multiview%3A3"),
+        ("source=output%3A41", "source=confidence%3A0"),
+        ("source=output%3A41", "source=confidence%3A3"),
         ("mode=1920x1080%4059940", "mode=1920x1080"),
         ("mode=1920x1080%4059940", "mode=0x1080%4059940"),
         ("scaling=1%3A1", "scaling=zoom"),

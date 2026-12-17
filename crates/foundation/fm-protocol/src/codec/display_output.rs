@@ -2,7 +2,8 @@
 //!
 //! * A configuration is the fields `display` (`id:<id>`,
 //!   `id:<id>|name:<name>`, `name:<name>`, or `index:<n>`), `source`
-//!   (`program`, `preview`, or `output:<id>`), `mode` (`current` or
+//!   (`program`, `preview`, `output:<id>`, `multiview:<1|2>`, or
+//!   `confidence:<1|2>`), `mode` (`current` or
 //!   `<w>x<h>@<millihertz>`), `scaling` (`fit`, `fill`, `stretch`, `1:1`),
 //!   and `hdr` (`off`, `auto`).
 //! * `display_outputs` is a comma-separated list of

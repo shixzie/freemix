@@ -140,6 +140,12 @@ impl Multiviews {
         self.response(protocol, request_id, selected, error)
     }
 
+    /// Both configured slot definitions, in slot order (SW-011 display
+    /// routing).
+    pub(crate) fn definitions(&self) -> [Option<MultiviewDefinition>; 2] {
+        self.slots.clone()
+    }
+
     /// One configured slot's stored definition, cloned for a live frame.
     pub(crate) fn definition(&self, slot: u8) -> Option<MultiviewDefinition> {
         if !(1..=2).contains(&slot) {

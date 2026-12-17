@@ -5509,7 +5509,10 @@ fn help_documents_program_output_and_fullscreen_selection() {
     assert!(stdout.contains("--fullscreen-display 0"));
     assert!(stdout.contains("--display-output <spec>"));
     assert!(stdout.contains("--display-presenter"));
-    assert!(stdout.contains("source=program|preview|output:<output-id>"));
+    assert!(
+        stdout
+            .contains("source=program|preview|output:<output-id>|multiview:<1|2>|confidence:<1|2>")
+    );
     assert!(stdout.contains("scaling=fit|fill|stretch|1:1"));
     assert!(stdout.contains("--record-program output.mp4"));
     assert!(stdout.contains("--camera-helper PATH"));

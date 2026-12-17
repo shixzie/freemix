@@ -33,6 +33,8 @@ pub enum SetDisplayOutputError {
     InvalidDisplay(DisplaySelector),
     /// The exact mode is outside the supported raster or refresh range.
     InvalidMode,
+    /// A display source is malformed (for example an invalid multiview slot).
+    InvalidSource,
 }
 
 impl std::fmt::Display for SetDisplayOutputError {
@@ -45,6 +47,7 @@ impl std::fmt::Display for SetDisplayOutputError {
             ),
             Self::InvalidDisplay(display) => write!(formatter, "display {display} is invalid"),
             Self::InvalidMode => formatter.write_str("display mode is out of range"),
+            Self::InvalidSource => formatter.write_str("display source is invalid"),
         }
     }
 }
@@ -60,6 +63,7 @@ impl SetDisplayOutputError {
             Self::DisplayInUse { .. } => "display_in_use",
             Self::InvalidDisplay(_) => "invalid_display",
             Self::InvalidMode => "invalid_mode",
+            Self::InvalidSource => "invalid_source",
         }
     }
 }
@@ -100,10 +104,20 @@ pub fn check_display_output<'a>(
     {
         return Err(SetDisplayOutputError::InvalidMode);
     }
-    if let DisplayOutputSource::Output(output) = config.source
-        && !outputs.contains(&output)
-    {
-        return Err(SetDisplayOutputError::UnknownOutput(output));
+    match config.source {
+        DisplayOutputSource::Output(output) if !outputs.contains(&output) => {
+            return Err(SetDisplayOutputError::UnknownOutput(output));
+        }
+        DisplayOutputSource::Multiview(slot) | DisplayOutputSource::Confidence(slot)
+            if !(1..=2).contains(&slot) =>
+        {
+            return Err(SetDisplayOutputError::InvalidSource);
+        }
+        DisplayOutputSource::Program
+        | DisplayOutputSource::Preview
+        | DisplayOutputSource::Output(_)
+        | DisplayOutputSource::Multiview(_)
+        | DisplayOutputSource::Confidence(_) => {}
     }
     for (other, existing) in others {
         if other != slot && existing.display.conflicts_with(&config.display) {

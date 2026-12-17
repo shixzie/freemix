@@ -156,6 +156,56 @@ fn slots_configure_replace_and_clear_with_every_field() {
         vec![slot(1)]
     );
     assert_eq!(project.display_output(slot(1)), Some(&retuned));
+
+    // A multiview or confidence source is valid configuration; its slot must
+    // be 1 or 2 even when restored outside the parser.
+    assert_eq!(
+        project.set_display_output(slot(2), config("display=name:Wall,source=multiview:1")),
+        Ok(None)
+    );
+    assert_eq!(
+        project.set_display_output(slot(2), config("display=name:Wall,source=confidence:2")),
+        Ok(Some(config("display=name:Wall,source=multiview:1")))
+    );
+    assert_eq!(project.validate(), Ok(()));
+    project
+        .set_display_output(slot(2), config("display=name:Wall"))
+        .unwrap();
+}
+
+#[test]
+fn restored_display_outputs_reject_invalid_multiview_slots() {
+    let mut project = project();
+    project.restore_display_output(
+        slot(1),
+        DisplayOutputConfig {
+            display: DisplaySelector::Name("Wall".into()),
+            source: DisplayOutputSource::Multiview(3),
+            mode: ModeRequest::Current,
+            scaling: OutputScaling::Fit,
+            hdr: HdrRequest::Off,
+        },
+    );
+    let errors = project.validate().unwrap_err();
+    assert!(
+        errors.iter().any(|error| {
+            error.field == "display_outputs.source" && error.kind == ValidationErrorKind::OutOfRange
+        }),
+        "{errors:?}"
+    );
+    assert_eq!(
+        project.set_display_output(
+            slot(2),
+            DisplayOutputConfig {
+                display: DisplaySelector::Name("Right".into()),
+                source: DisplayOutputSource::Confidence(0),
+                mode: ModeRequest::Current,
+                scaling: OutputScaling::Fit,
+                hdr: HdrRequest::Off,
+            },
+        ),
+        Err(SetDisplayOutputError::InvalidSource)
+    );
 }
 
 #[test]

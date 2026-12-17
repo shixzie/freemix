@@ -2158,11 +2158,13 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::DisplaySourceHover,
         t(
-            "Elija la imagen que muestra esta salida: Programa, Vista previa o la mezcla de una salida",
+            "Elija la imagen que muestra esta salida: Programa, Vista previa, la mezcla de una salida o un multivista o vista de confianza configurados",
         ),
     ),
     (Msg::DisplaySourceProgram, t("Bus de programa")),
     (Msg::DisplaySourcePreview, t("Bus de vista previa")),
+    (Msg::DisplaySourceMultiview, t("Multivista {slot}")),
+    (Msg::DisplaySourceConfidence, t("Vista de confianza {slot}")),
     (
         Msg::DisplaySourceOptionHover,
         t("Mostrar {source} en esta pantalla"),
@@ -3717,6 +3719,10 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     ),
     (Msg::ScoreboardSection, t("Marcador")),
     (Msg::ScoreboardRefresh, t("Actualizar marcador")),
+    (
+        Msg::ScoreboardRefreshHover,
+        t("Leer del servidor el estado del marcador del título seleccionado"),
+    ),
     (Msg::ScoreboardNone, t("Este título no tiene marcador")),
     (Msg::ScoreboardStart, t("Iniciar marcador")),
     (
@@ -3772,6 +3778,10 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     ),
     (Msg::CrawlSection, t("Ticker de arrastre")),
     (Msg::CrawlRefresh, t("Actualizar arrastre")),
+    (
+        Msg::CrawlRefreshHover,
+        t("Leer del servidor el estado de arrastre del título seleccionado"),
+    ),
     (Msg::CrawlNone, t("Este título no tiene arrastre")),
     (Msg::CrawlHint, t("Un elemento de arrastre por línea")),
     (Msg::CrawlApply, t("Aplicar textos de arrastre")),
@@ -3811,26 +3821,78 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     ),
     (Msg::MultiviewSection, t("Multivistas")),
     (Msg::MultiviewRefresh, t("Actualizar multivistas")),
+    (
+        Msg::MultiviewRefreshHover,
+        t("Recargar del servidor las ranuras de multivista configuradas"),
+    ),
     (Msg::MultiviewPending, t("Multivistas pendientes")),
+    (
+        Msg::MultiviewReasonPending,
+        t("hay una solicitud de multivista anterior pendiente"),
+    ),
     (Msg::MultiviewSlot, t("Ranura de multivista {slot}")),
     (Msg::MultiviewNone, t("Ningún multivista configurado")),
     (Msg::MultiviewClear, t("Borrar multivista")),
+    (
+        Msg::MultiviewClearHover,
+        t("Quitar la configuración de multivista de esta ranura"),
+    ),
     (Msg::MultiviewSet, t("Aplicar multivista")),
+    (
+        Msg::MultiviewSetHover,
+        t("Validar y guardar esta ranura de multivista"),
+    ),
     (Msg::MultiviewNameHint, t("Nombre del multivista")),
+    (
+        Msg::MultiviewNameHover,
+        t("Nombre que muestra esta ranura de multivista"),
+    ),
     (
         Msg::MultiviewSourcesHint,
         t("Fuentes: program, preview, input:N, mix:N"),
     ),
     (
+        Msg::MultiviewSourcesHover,
+        t("Fuentes de las celdas, separadas por comas: program, preview, input:N, mix:N"),
+    ),
+    (
         Msg::MultiviewConfidenceHint,
         t("none, inputs_only o single_input:N"),
     ),
+    (
+        Msg::MultiviewConfidenceHover,
+        t("Vista de confianza: none, inputs_only o single_input:N"),
+    ),
     (Msg::MultiviewColumns, t("Columnas")),
+    (
+        Msg::MultiviewColumnsHover,
+        t("Número de columnas de la cuadrícula (1 a 4)"),
+    ),
     (Msg::MultiviewRows, t("Filas")),
+    (
+        Msg::MultiviewRowsHover,
+        t("Número de filas de la cuadrícula (1 a 4)"),
+    ),
     (Msg::MultiviewLabels, t("Etiquetas")),
+    (
+        Msg::MultiviewLabelsHover,
+        t("Superponer los nombres de entrada en las celdas del multivista"),
+    ),
     (Msg::MultiviewTally, t("Tally")),
+    (
+        Msg::MultiviewTallyHover,
+        t("Superponer bordes de tally de Programa y Previo en las celdas del multivista"),
+    ),
     (Msg::MultiviewClocks, t("Relojes")),
+    (
+        Msg::MultiviewClocksHover,
+        t("Superponer el reloj UTC en el multivista"),
+    ),
     (Msg::MultiviewMeters, t("Medidores de audio")),
+    (
+        Msg::MultiviewMetersCheckboxHover,
+        t("Superponer medidores de audio en el multivista"),
+    ),
     (
         Msg::MultiviewConfigured,
         t(
@@ -3851,8 +3913,18 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         t("Display de confianza: inline o separate"),
     ),
     (
+        Msg::MultiviewConfidenceDisplayHover,
+        t("Display de confianza: inline en la cuadrícula de esta ranura o vista separate"),
+    ),
+    (
         Msg::MultiviewMetersHint,
         t("Medidores: program, preview, input:N, mix:N o none"),
+    ),
+    (
+        Msg::MultiviewMetersHover,
+        t(
+            "Fuentes de medidores de audio, separadas por comas: program, preview, input:N, mix:N; vacío usa las fuentes de las celdas",
+        ),
     ),
     (Msg::MultiviewViewMultiview, t("Multivista")),
     (Msg::MultiviewViewConfidence, t("Confianza")),

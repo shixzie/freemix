@@ -108,23 +108,56 @@ impl MultiviewFrameJob {
     }
 
     fn render_native(&self) -> Result<ImageFrame, StructuredError> {
+        NativeMultiviewFrame {
+            project: &self.project,
+            state: &self.state,
+            live: &self.live,
+            feed_frames: &self.feed_frames,
+            mix_frame: &self.mix_frame,
+            frame: self.frame,
+            width: self.width,
+            height: self.height,
+        }
+        .render(&self.definition, compositor_view(self.view), &self.overlays)
+    }
+}
+
+/// Native live sources and sizing for one multiview frame render.
+struct NativeMultiviewFrame<'a> {
+    project: &'a Project,
+    state: &'a RealizedMonitorState,
+    live: &'a LiveSourceFrames,
+    feed_frames: &'a BTreeMap<MixFeed, Arc<ImageFrame>>,
+    mix_frame: &'a fm_switcher::MixBankFrame,
+    frame: u64,
+    width: u16,
+    height: u16,
+}
+
+impl NativeMultiviewFrame<'_> {
+    fn render(
+        &self,
+        definition: &MultiviewDefinition,
+        view: MultiviewView,
+        overlays: &MultiviewOverlayState,
+    ) -> Result<ImageFrame, StructuredError> {
         let width = u32::from(self.width);
         let height = u32::from(self.height);
         let mut frames = BTreeMap::new();
-        for &source in &self.definition.sources {
+        for &source in &definition.sources {
             let image = match source {
                 MultiviewSource::Program => self
                     .feed_frames
                     .get(&MixFeed::Program)
                     .map(|frame| frame.as_ref().clone())
-                    .or_else(|| self.native_input_picture(self.state.program)),
+                    .or_else(|| self.input_picture(self.state.program)),
                 MultiviewSource::Preview => self
                     .feed_frames
                     .get(&MixFeed::Preview)
                     .map(|frame| frame.as_ref().clone())
-                    .or_else(|| self.native_input_picture(self.state.preview)),
-                MultiviewSource::Input(input) => self.native_input_picture(input),
-                MultiviewSource::Mix(mix) => self.native_mix_picture(mix, 0),
+                    .or_else(|| self.input_picture(self.state.preview)),
+                MultiviewSource::Input(input) => self.input_picture(input),
+                MultiviewSource::Mix(mix) => self.mix_picture(mix, 0),
             };
             let image = image.ok_or_else(|| {
                 refusal(
@@ -135,26 +168,26 @@ impl MultiviewFrameJob {
             frames.insert(source, image);
         }
         render_multiview_frame_view_with_overlays(
-            &self.definition,
+            definition,
             width,
             height,
             Rgba8::new(0, 0, 0, 255),
             0,
             FitPolicy::Fit,
-            compositor_view(self.view),
-            &self.overlays,
+            view,
+            overlays,
             |source| frames.get(&source),
         )
         .map_err(|error| refusal("render_failed", error.to_string()))
     }
 
-    fn native_input_picture(&self, input: InputId) -> Option<ImageFrame> {
+    fn input_picture(&self, input: InputId) -> Option<ImageFrame> {
         let width = u32::from(self.width);
         let height = u32::from(self.height);
         if let Some(frame) = self.live.sampled(input, width, height) {
             return Some(frame);
         }
-        let pipeline = scene_render::simulated_pipeline(&self.project, width, height)?;
+        let pipeline = scene_render::simulated_pipeline(self.project, width, height)?;
         let entry = self
             .project
             .inputs()
@@ -163,7 +196,7 @@ impl MultiviewFrameJob {
         pipeline.leaf(entry, self.frame, width, height)
     }
 
-    fn native_mix_picture(&self, mix: u8, depth: u8) -> Option<ImageFrame> {
+    fn mix_picture(&self, mix: u8, depth: u8) -> Option<ImageFrame> {
         if usize::from(depth) > fm_model::MAX_SECONDARY_MIXES {
             return None;
         }
@@ -172,22 +205,22 @@ impl MultiviewFrameJob {
                 .feed_frames
                 .get(&MixFeed::Program)
                 .map(|frame| frame.as_ref().clone())
-                .or_else(|| self.native_input_picture(self.state.program));
+                .or_else(|| self.input_picture(self.state.program));
         }
         let id = fm_switcher::MixId::new(mix)?;
         let frame = self.mix_frame.mix(id)?;
-        self.native_mix_layer(frame.primary, depth + 1)
+        self.mix_layer(frame.primary, depth + 1)
     }
 
-    fn native_mix_layer(&self, layer: fm_switcher::MixLayer, depth: u8) -> Option<ImageFrame> {
+    fn mix_layer(&self, layer: fm_switcher::MixLayer, depth: u8) -> Option<ImageFrame> {
         if usize::from(depth) > fm_model::MAX_SECONDARY_MIXES {
             return None;
         }
         match layer {
-            fm_switcher::MixLayer::Input(input) => self.native_input_picture(input),
+            fm_switcher::MixLayer::Input(input) => self.input_picture(input),
             fm_switcher::MixLayer::Mix { mix, .. } => {
                 let frame = self.mix_frame.mix(mix)?;
-                self.native_mix_layer(frame.primary, depth + 1)
+                self.mix_layer(frame.primary, depth + 1)
             }
             fm_switcher::MixLayer::Black => fm_video::solid_color(
                 u32::from(self.width),
@@ -383,6 +416,50 @@ fn clock_text(clock_time_nanos: u64) -> String {
     let minutes = (seconds / 60) % 60;
     let seconds = seconds % 60;
     format!("{hours:02}:{minutes:02}:{seconds:02}")
+}
+
+/// Renders one configured multiview slot and routed view for the native
+/// fullscreen display-output presenter (SW-011). The presenter uploads the
+/// returned straight-RGBA8 frame to a texture and presents it with the slot's
+/// display scaling; Program/Preview come from the newest composed tap
+/// pictures when present, other cells from the newest CPU source frames or
+/// the simulated pipeline.
+///
+/// # Errors
+///
+/// Returns a `render_failed` refusal when a cell has no live picture, the
+/// requested confidence view is absent, or the definition cannot be rendered
+/// at `width`x`height`.
+#[allow(clippy::too_many_arguments)] // control, project, definition, view, live frames, meters, and size
+pub(crate) fn render_display_frame(
+    control: &ControlService<Policy>,
+    project: &Project,
+    definition: &MultiviewDefinition,
+    view: MultiviewView,
+    live: &LiveSourceFrames,
+    feed_frames: &BTreeMap<MixFeed, Arc<ImageFrame>>,
+    live_meters: Option<&AudioMetersMessage>,
+    width: u16,
+    height: u16,
+) -> Result<ImageFrame, StructuredError> {
+    let state = RealizedMonitorState::from_control(control);
+    let mix_frame = control.realized_mix_frame();
+    let clock = crate::transport::wall_now()
+        .unix_seconds()
+        .rem_euclid(86_400);
+    let clock_time_nanos = u64::try_from(clock).unwrap_or(0) * 1_000_000_000;
+    let overlays = overlay_state(project, &state, definition, clock_time_nanos, live_meters);
+    NativeMultiviewFrame {
+        project,
+        state: &state,
+        live,
+        feed_frames,
+        mix_frame,
+        frame: control.frame_cursor(),
+        width,
+        height,
+    }
+    .render(definition, view, &overlays)
 }
 
 /// Prepares one live multiview job from the session loop's current state.

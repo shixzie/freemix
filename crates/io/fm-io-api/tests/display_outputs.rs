@@ -76,6 +76,14 @@ fn display_output_specs_parse_every_field_and_round_trip() {
         DisplayOutputSource::Preview
     );
     assert_eq!(
+        config("display=id:cg:42,source=multiview:1").source,
+        DisplayOutputSource::Multiview(1)
+    );
+    assert_eq!(
+        config("display=id:cg:42,source=confidence:2").source,
+        DisplayOutputSource::Confidence(2)
+    );
+    assert_eq!(
         "1920x1080@60000".parse::<DisplayMode>(),
         Ok(DisplayMode::new(1920, 1080, 60_000))
     );
@@ -97,6 +105,22 @@ fn display_output_specs_parse_every_field_and_round_trip() {
         (
             "display=0,source=output:0",
             DisplayConfigError::InvalidSource("output:0".into()),
+        ),
+        (
+            "display=0,source=multiview:0",
+            DisplayConfigError::InvalidSource("multiview:0".into()),
+        ),
+        (
+            "display=0,source=multiview:3",
+            DisplayConfigError::InvalidSource("multiview:3".into()),
+        ),
+        (
+            "display=0,source=confidence:0",
+            DisplayConfigError::InvalidSource("confidence:0".into()),
+        ),
+        (
+            "display=0,source=confidence:3",
+            DisplayConfigError::InvalidSource("confidence:3".into()),
         ),
         (
             "display=0,mode=0x1080",

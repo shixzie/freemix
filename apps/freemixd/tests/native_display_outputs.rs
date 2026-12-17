@@ -485,6 +485,91 @@ fn two_display_outputs_present_independent_sources_and_recover_from_hot_plug() {
     assert_eq!(totals["failures"], "0");
 }
 
+/// SW-011, Protocol 2.187: fullscreen display outputs route a persisted
+/// multiview slot as its full grid and the independently routed confidence
+/// view over the live realized show.
+#[test]
+fn native_display_outputs_route_multiview_and_confidence_views() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("display-multiview.freemix");
+    save_project(&project);
+    // Slot 1: 2x2 Input 1, Input 2, Program, Preview, separate single-input
+    // confidence view. Every cell matches the picture's aspect ratio so the
+    // corner probe is Input 1 (red) and the center probe is the fourth cell
+    // (blue).
+    fs::write(
+        project.join("multiviews.v2"),
+        "version=2\n1\tx4d56\t2\t2\tinput:1,input:2,program,preview\tsingle_input:2\t0\tseparate\t-\n",
+    )
+    .unwrap();
+    let inventory = directory.path().join("displays.tsv");
+    write_inventory(
+        &inventory,
+        &[
+            "id=left\tname=Left\tx=0\ty=0\tmode=64x36@60",
+            "id=right\tname=Right\tx=64\ty=0\tmode=64x36@60",
+        ],
+    );
+    let daemon = match start_with(
+        &project,
+        &inventory,
+        &[
+            "--display-output",
+            "display=name:Left,source=multiview:1,scaling=fit",
+            "--display-output",
+            "display=name:Right,source=confidence:1,scaling=fit",
+        ],
+    ) {
+        Ok(daemon) => daemon,
+        Err(error) => {
+            assert!(
+                std::env::var("FM_REQUIRE_NATIVE_MEDIA").as_deref() != Ok("1"),
+                "FM_REQUIRE_NATIVE_MEDIA=1: {error}"
+            );
+            eprintln!("native display output integration skipped: {error}");
+            return;
+        }
+    };
+
+    let left = daemon.expect(
+        "FREEMIXD_DISPLAY_OUTPUT\t",
+        &[("output", "1"), ("state", "active"), ("display", "left")],
+    );
+    assert_eq!(fields(&left)["source"], "multiview:1");
+    let right = daemon.expect(
+        "FREEMIXD_DISPLAY_OUTPUT\t",
+        &[("output", "2"), ("state", "active"), ("display", "right")],
+    );
+    assert_eq!(fields(&right)["source"], "confidence:1");
+
+    // The slot frame is the full 2x2 grid: Input 1/red at the top-left and
+    // the final Preview/blue cell at the center. The confidence view maps
+    // every pixel to the selected Input 2.
+    let grid = daemon.expect(
+        "FREEMIXD_DISPLAY_FRAME\t",
+        &[("output", "1"), ("display", "left")],
+    );
+    let grid = fields(&grid);
+    assert_eq!((grid["width"], grid["height"]), ("64", "36"));
+    assert_close(rgba(grid["corner"]), RED, "multiview Program cell corner");
+    assert_close(rgba(grid["center"]), BLUE, "multiview Input 2 cell center");
+    let confidence = daemon.expect(
+        "FREEMIXD_DISPLAY_FRAME\t",
+        &[("output", "2"), ("display", "right")],
+    );
+    let confidence = fields(&confidence);
+    assert_eq!((confidence["width"], confidence["height"]), ("64", "36"));
+    assert_close(rgba(confidence["corner"]), BLUE, "confidence view corner");
+    assert_close(rgba(confidence["center"]), BLUE, "confidence view center");
+
+    let tail = daemon.terminate();
+    let totals = tail
+        .iter()
+        .find(|line| line.starts_with("FREEMIXD_DISPLAY_OUTPUTS\t"))
+        .unwrap_or_else(|| panic!("no display totals in:\n{}", tail.join("\n")));
+    assert_eq!(fields(totals)["failures"], "0");
+}
+
 #[test]
 fn display_outputs_refuse_unknown_sources_before_readiness() {
     let directory = tempfile::tempdir().unwrap();

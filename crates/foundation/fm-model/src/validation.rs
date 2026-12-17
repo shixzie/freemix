@@ -2420,6 +2420,11 @@ fn validate_display_outputs(project: &Project, errors: &mut Vec<ValidationError>
                 field: "display_outputs.mode",
                 kind: ValidationErrorKind::OutOfRange,
             },
+            crate::SetDisplayOutputError::InvalidSource => ValidationError {
+                entity: None,
+                field: "display_outputs.source",
+                kind: ValidationErrorKind::OutOfRange,
+            },
         });
     }
 }

@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.186 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.187 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1299,8 +1299,9 @@ Current implementation boundary for fullscreen display outputs (`OR-011`):
 `DisplayInfo` with a platform display id, name, desktop origin, current and
 advertised modes, and `HdrCapability`), a validated `DisplayOutputSet` of one or
 two outputs (display selector by id, name, or index; source Program, Preview,
-or a project output; `current` or exact mode; Fit, Fill, Stretch, or 1:1
-scaling; `off`/`auto` HDR), and the `DisplayOutputTracker` hot-plug state
+a project output, or since Protocol 2.187 a configured multiview slot or its
+confidence view; `current` or exact mode; Fit, Fill, Stretch, or 1:1 scaling;
+`off`/`auto` HDR), and the `DisplayOutputTracker` hot-plug state
 machine. Outputs bind by selector once, then follow their display by id and
 then by unique name (rebinding a renumbered display), never jump by index, wait
 with an explicit reason (absent, in use by the other output, ambiguous name,
@@ -1354,9 +1355,12 @@ polled every 500 ms rather than on platform hot-plug notifications; the
 Preview composite now runs after the pass's peer work in the slack before the
 next Program deadline (a one-slot latest-wins job, at most one frame late)
 rather than between Program and that deadline, though it still runs on the
-realization thread until the media-thread split lands; and no multi-monitor
-hardware, Windows, or macOS evidence has been recorded. `OR-011` remains
-planned.
+realization thread until the media-thread split lands; Protocol 2.187 adds
+display-output sources `multiview:<1|2>` and `confidence:<1|2>`, and the native
+presenter renders and uploads the configured slot's routed view from the
+persisted `multiviews.v2` definition plus live source and meter frames before
+scaling it to the display; and no multi-monitor hardware, Windows, or macOS
+evidence has been recorded. `OR-011` remains planned.
 
 Exit: a useful offline/file-based switcher, with no engine dependency on UI
 lifecycle.
@@ -1698,9 +1702,13 @@ between Multiview and Confidence views, the CLI passes `--view`,
 version-2 `multiviews.v2` sidecar. Tests cover separate confidence rendering
 and hit testing, chosen-meter validation and rasterization, live meter mapping,
 daemon confidence/meter frames and refusals, client frame assembly, and CLI
-output. Remaining gap: two-slot output is consumed as live frames rather than
-via the fullscreen display-output presenter or logical-output textures, so item
-7 and `SW-011` remain planned.
+output. Protocol 2.187 also routes both multiview slot views and their dedicated
+confidence views through the native fullscreen display-output presenter as
+live rendered textures next to Program, Preview, and logical outputs. Remaining
+gap: the multiview outputs are still rendered and uploaded through a separate
+CPU texture path rather than shared logical-output textures, and no hardware or
+cross-platform certification evidence exists, so item 7 and `SW-011` remain
+planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio
 center cuts, and caller-positioned custom guides in basis points, all with

@@ -21,6 +21,7 @@ use fm_protocol::{
 };
 use fm_ui_model::i18n::{Arg, Msg};
 
+use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::Locale;
 use crate::theme::{muted_color, section_label};
 use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
@@ -411,6 +412,11 @@ pub(crate) fn draw_multiviews(
                 !state.multiview_pending,
                 egui::Button::new(l.text(Msg::MultiviewRefresh)),
             )
+            .hint_in(
+                l,
+                l.text(Msg::MultiviewRefreshHover),
+                Msg::MultiviewReasonPending.en(),
+            )
             .clicked()
         {
             intents.push(StudioIntent::RequestMultiviewState);
@@ -441,11 +447,17 @@ pub(crate) fn draw_multiviews(
             );
             if let Some(configured) = state.multiviews.iter().find(|entry| entry.slot == slot) {
                 ui.label(RichText::new(summary_line(l, configured)).small());
+                let clear_reason = if state.multiview_pending {
+                    Msg::MultiviewReasonPending.en()
+                } else {
+                    unavailable_reason(state, Capability::EditProject)
+                };
                 if ui
                     .add_enabled(
                         !state.multiview_pending && state.can_edit_project,
                         egui::Button::new(l.text(Msg::MultiviewClear)),
                     )
+                    .hint_in(l, l.text(Msg::MultiviewClearHover), clear_reason)
                     .clicked()
                 {
                     intents.push(StudioIntent::ClearMultiview { slot });
@@ -465,41 +477,52 @@ pub(crate) fn draw_multiviews(
                     egui::TextEdit::singleline(&mut draft.name)
                         .desired_width(110.0)
                         .hint_text(l.text(Msg::MultiviewNameHint)),
-                );
+                )
+                .on_hover_text(l.text(Msg::MultiviewNameHover));
                 ui.label(RichText::new(l.text(Msg::MultiviewColumns)).small());
-                ui.add(egui::DragValue::new(&mut draft.columns).range(1..=4));
+                ui.add(egui::DragValue::new(&mut draft.columns).range(1..=4))
+                    .on_hover_text(l.text(Msg::MultiviewColumnsHover));
                 ui.label(RichText::new(l.text(Msg::MultiviewRows)).small());
-                ui.add(egui::DragValue::new(&mut draft.rows).range(1..=4));
+                ui.add(egui::DragValue::new(&mut draft.rows).range(1..=4))
+                    .on_hover_text(l.text(Msg::MultiviewRowsHover));
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.sources)
                         .desired_width(220.0)
                         .hint_text(l.text(Msg::MultiviewSourcesHint)),
-                );
+                )
+                .on_hover_text(l.text(Msg::MultiviewSourcesHover));
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.confidence)
                         .desired_width(120.0)
                         .hint_text(l.text(Msg::MultiviewConfidenceHint)),
-                );
+                )
+                .on_hover_text(l.text(Msg::MultiviewConfidenceHover));
             });
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.confidence_display)
                         .desired_width(100.0)
                         .hint_text(l.text(Msg::MultiviewConfidenceDisplayHint)),
-                );
+                )
+                .on_hover_text(l.text(Msg::MultiviewConfidenceDisplayHover));
                 ui.add(
                     egui::TextEdit::singleline(&mut draft.meters)
                         .desired_width(220.0)
                         .hint_text(l.text(Msg::MultiviewMetersHint)),
-                );
+                )
+                .on_hover_text(l.text(Msg::MultiviewMetersHover));
             });
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut draft.overlays.labels, l.text(Msg::MultiviewLabels));
-                ui.checkbox(&mut draft.overlays.tally, l.text(Msg::MultiviewTally));
-                ui.checkbox(&mut draft.overlays.clocks, l.text(Msg::MultiviewClocks));
-                ui.checkbox(&mut draft.overlays.meters, l.text(Msg::MultiviewMeters));
+                ui.checkbox(&mut draft.overlays.labels, l.text(Msg::MultiviewLabels))
+                    .on_hover_text(l.text(Msg::MultiviewLabelsHover));
+                ui.checkbox(&mut draft.overlays.tally, l.text(Msg::MultiviewTally))
+                    .on_hover_text(l.text(Msg::MultiviewTallyHover));
+                ui.checkbox(&mut draft.overlays.clocks, l.text(Msg::MultiviewClocks))
+                    .on_hover_text(l.text(Msg::MultiviewClocksHover));
+                ui.checkbox(&mut draft.overlays.meters, l.text(Msg::MultiviewMeters))
+                    .on_hover_text(l.text(Msg::MultiviewMetersCheckboxHover));
                 if let Some(error) = draft.local_error {
                     ui.label(RichText::new(error).small().color(crate::theme::AMBER));
                 }
@@ -508,6 +531,11 @@ pub(crate) fn draw_multiviews(
                 .add_enabled(
                     !state.multiview_pending,
                     egui::Button::new(l.text(Msg::MultiviewSet)),
+                )
+                .hint_in(
+                    l,
+                    l.text(Msg::MultiviewSetHover),
+                    Msg::MultiviewReasonPending.en(),
                 )
                 .clicked()
             {

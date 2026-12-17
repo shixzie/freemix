@@ -1177,7 +1177,8 @@ Protocol 2.42 makes fullscreen display outputs project configuration
 - A display-output configuration is the fields `display` (`id:<id>`,
   `id:<id>|name:<name>` — the id, falling back to a unique display with
   the name — `name:<name>`, or `index:<n>` in desktop order), `source`
-  (`program`, `preview`, or `output:<output id>`), `mode` (`current` or
+  (`program`, `preview`, `output:<output id>`, and since Protocol 2.187
+  `multiview:<1|2>` or `confidence:<1|2>`), `mode` (`current` or
   `<w>x<h>@<millihertz>`), `scaling` (`fit`, `fill`, `stretch`, `1:1`), and
   `hdr` (`off`, `auto`). Display ids and names are non-empty, at most 256
   bytes, and contain no control characters or commas.
@@ -5060,6 +5061,22 @@ Confidence views; `freemix-cli remote-multiview-status` prints them, while
 `multiview-render` and `remote-multiview-frame` accept `--view` and
 `remote-multiview set` accepts `--confidence-display` and `--meters`. The
 daemon loads and saves only the current strict version-2 sidecar format.
+
+Protocol 2.187 extends display-output sources with `multiview:<1|2>` and
+`confidence:<1|2>` (SW-011). The tokens parse and round-trip in project
+configuration, the project schema, and display-output command payloads; a
+slot outside `1..=2` is rejected as an invalid source (`invalid_source` on
+live edits, `display_outputs.source` out of range on restored projects).
+On a native daemon each presented frame renders every configured output's
+routed slot view from the persisted `multiviews.v2` definition and the live
+source and meter frames, uploads it as a texture, and feeds the normal
+per-output scaling and presentation path. `multiview:<n>` renders the slot's
+routed multiview view (confidence inline when `confidence_display=inline`,
+otherwise the full grid), while `confidence:<n>` renders that slot's dedicated
+confidence view; a missing slot or a confidence view without a confidence
+mode renders no picture until configured. Studio's Fullscreen outputs dialog
+offers configured slots (and confidence views only when configured), and
+`freemix-cli display-output-set` accepts the new source tokens.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

@@ -919,11 +919,27 @@ pub(crate) fn resolve_project_output_texture<'a>(
 /// unbound output); Preview is the Preview composite rendered for display
 /// outputs.
 #[cfg(feature = "native-media")]
+pub(crate) const fn multiview_display_texture_index(source: DisplayOutputSource) -> Option<usize> {
+    match source {
+        DisplayOutputSource::Multiview(1) => Some(0),
+        DisplayOutputSource::Confidence(1) => Some(1),
+        DisplayOutputSource::Multiview(2) => Some(2),
+        DisplayOutputSource::Confidence(2) => Some(3),
+        DisplayOutputSource::Program
+        | DisplayOutputSource::Preview
+        | DisplayOutputSource::Output(_)
+        | DisplayOutputSource::Multiview(_)
+        | DisplayOutputSource::Confidence(_) => None,
+    }
+}
+
+#[cfg(feature = "native-media")]
 pub(crate) fn resolve_display_source_texture<'a>(
     source: DisplayOutputSource,
     project_outputs: &'a [NativeOutputFrame],
     unbound_output: Option<&'a NativeTexture>,
     preview: Option<&'a NativeTexture>,
+    multiviews: &'a [Option<NativeTexture>; 4],
 ) -> Option<&'a NativeTexture> {
     match source {
         DisplayOutputSource::Program => {
@@ -933,6 +949,11 @@ pub(crate) fn resolve_display_source_texture<'a>(
             resolve_project_output_texture(Some(output), project_outputs, unbound_output)
         }
         DisplayOutputSource::Preview => preview,
+        DisplayOutputSource::Multiview(_) | DisplayOutputSource::Confidence(_) => {
+            multiview_display_texture_index(source)
+                .and_then(|index| multiviews.get(index))
+                .and_then(Option::as_ref)
+        }
     }
 }
 
@@ -2050,5 +2071,43 @@ mod capture_audio_tests {
         };
         assert_eq!(audio.for_output(Some(routed), &[]).sample(0, 0), Some(0.7));
         assert_eq!(audio.for_output(Some(other), &[]).sample(0, 0), Some(0.1));
+    }
+}
+
+#[cfg(all(test, feature = "native-media"))]
+mod display_source_tests {
+    use super::multiview_display_texture_index;
+    use fm_protocol::DisplayOutputSource;
+
+    #[test]
+    fn multiview_display_sources_map_to_their_routed_texture_slots() {
+        assert_eq!(
+            multiview_display_texture_index(DisplayOutputSource::Multiview(1)),
+            Some(0)
+        );
+        assert_eq!(
+            multiview_display_texture_index(DisplayOutputSource::Confidence(1)),
+            Some(1)
+        );
+        assert_eq!(
+            multiview_display_texture_index(DisplayOutputSource::Multiview(2)),
+            Some(2)
+        );
+        assert_eq!(
+            multiview_display_texture_index(DisplayOutputSource::Confidence(2)),
+            Some(3)
+        );
+        assert_eq!(
+            multiview_display_texture_index(DisplayOutputSource::Multiview(3)),
+            None
+        );
+        assert_eq!(
+            multiview_display_texture_index(DisplayOutputSource::Confidence(0)),
+            None
+        );
+        assert_eq!(
+            multiview_display_texture_index(DisplayOutputSource::Program),
+            None
+        );
     }
 }

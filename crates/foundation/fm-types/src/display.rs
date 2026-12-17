@@ -392,6 +392,11 @@ pub enum DisplayOutputSource {
     Preview,
     /// A configured project output by id.
     Output(OutputId),
+    /// Configured multiview slot 1 or 2 (SW-011).
+    Multiview(u8),
+    /// The dedicated confidence view of configured multiview slot 1 or 2
+    /// (SW-011).
+    Confidence(u8),
 }
 
 impl fmt::Display for DisplayOutputSource {
@@ -400,6 +405,8 @@ impl fmt::Display for DisplayOutputSource {
             Self::Program => formatter.write_str("program"),
             Self::Preview => formatter.write_str("preview"),
             Self::Output(output) => write!(formatter, "output:{output}"),
+            Self::Multiview(slot) => write!(formatter, "multiview:{slot}"),
+            Self::Confidence(slot) => write!(formatter, "confidence:{slot}"),
         }
     }
 }
@@ -411,12 +418,31 @@ impl FromStr for DisplayOutputSource {
         match value {
             "program" => Ok(Self::Program),
             "preview" => Ok(Self::Preview),
-            other => other
-                .strip_prefix("output:")
-                .and_then(|id| id.parse::<u128>().ok())
-                .and_then(NonZeroU128::new)
-                .map(|id| Self::Output(OutputId::new(id)))
-                .ok_or_else(|| DisplayConfigError::InvalidSource(other.to_owned())),
+            other => {
+                if let Some(id) = other.strip_prefix("output:") {
+                    return id
+                        .parse::<u128>()
+                        .ok()
+                        .and_then(NonZeroU128::new)
+                        .map(|id| Self::Output(OutputId::new(id)))
+                        .ok_or_else(|| DisplayConfigError::InvalidSource(other.to_owned()));
+                }
+                if let Some(slot) = other.strip_prefix("multiview:") {
+                    return match slot {
+                        "1" => Ok(Self::Multiview(1)),
+                        "2" => Ok(Self::Multiview(2)),
+                        _ => Err(DisplayConfigError::InvalidSource(other.to_owned())),
+                    };
+                }
+                if let Some(slot) = other.strip_prefix("confidence:") {
+                    return match slot {
+                        "1" => Ok(Self::Confidence(1)),
+                        "2" => Ok(Self::Confidence(2)),
+                        _ => Err(DisplayConfigError::InvalidSource(other.to_owned())),
+                    };
+                }
+                Err(DisplayConfigError::InvalidSource(other.to_owned()))
+            }
         }
     }
 }
@@ -597,7 +623,7 @@ impl fmt::Display for DisplayConfigError {
             ),
             Self::InvalidSource(text) => write!(
                 formatter,
-                "invalid display source `{text}`; expected program, preview, or output:<id>"
+                "invalid display source `{text}`; expected program, preview, output:<id>, multiview:<1|2>, or confidence:<1|2>"
             ),
             Self::InvalidScaling(text) => write!(
                 formatter,

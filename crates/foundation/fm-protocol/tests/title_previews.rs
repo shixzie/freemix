@@ -70,11 +70,11 @@ fn title_preview_operations_round_trip() {
 #[test]
 fn malformed_preview_commands_are_refused() {
     for line in [
-        "command\tprotocol=2.186\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=stage\tpolicy=nope\tvalues=\n",
-        "command\tprotocol=2.186\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=stage\tpolicy=require_complete\tvalues=ZmllbGQ6dmFsdWU\n",
-        "command\tprotocol=2.186\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=commit\tbase_revision=01\trequire=on_air\n",
-        "command\tprotocol=2.186\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=commit\tbase_revision=1\trequire=maybe\n",
-        "command\tprotocol=2.186\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=unknown\n",
+        "command\tprotocol=2.187\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=stage\tpolicy=nope\tvalues=\n",
+        "command\tprotocol=2.187\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=stage\tpolicy=require_complete\tvalues=ZmllbGQ6dmFsdWU\n",
+        "command\tprotocol=2.187\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=commit\tbase_revision=01\trequire=on_air\n",
+        "command\tprotocol=2.187\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=commit\tbase_revision=1\trequire=maybe\n",
+        "command\tprotocol=2.187\tid=a\tidempotency_key=k\tpayload=title_preview\tinput=7\taction=unknown\n",
     ] {
         assert!(decode_line(line).is_err(), "{line:?}");
     }
@@ -169,7 +169,7 @@ fn title_preview_state_requests_and_responses_round_trip() {
 
 #[test]
 fn malformed_preview_state_responses_are_refused() {
-    let base = "title_preview_state_response\tprotocol=2.186\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=";
+    let base = "title_preview_state_response\tprotocol=2.187\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=";
     for suffix in [
         "c1122334", // color missing alpha
         "v2",
@@ -182,10 +182,10 @@ fn malformed_preview_state_responses_are_refused() {
         assert!(decode_line(&line).is_err(), "{line:?}");
     }
     for line in [
-        "title_preview_state_response\tprotocol=2.186\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\n",
-        "title_preview_state_response\tprotocol=2.186\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\tstaged_changes=QQ.x.t.t\n",
-        "title_preview_state_response\tprotocol=2.186\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\tstaged_changes=QQ.a.t.-\n",
-        "title_preview_state_response\tprotocol=2.186\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\tstaged_changes=QQ.a.-.t,QQ.r.t.-\n",
+        "title_preview_state_response\tprotocol=2.187\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\n",
+        "title_preview_state_response\tprotocol=2.187\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\tstaged_changes=QQ.x.t.t\n",
+        "title_preview_state_response\tprotocol=2.187\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\tstaged_changes=QQ.a.t.-\n",
+        "title_preview_state_response\tprotocol=2.187\trequest_id=r\tinput=7\tpolicy=require_complete\tpreview_revision=0\ttitle_field_revision=0\ton_air=0\tpreview_live=\tstaged_base_revision=0\tstaged_changes=QQ.a.-.t,QQ.r.t.-\n",
     ] {
         assert!(decode_line(line).is_err(), "{line:?}");
     }

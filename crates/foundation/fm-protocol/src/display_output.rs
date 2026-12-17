@@ -1,10 +1,11 @@
 //! Fullscreen display outputs (Protocol 2.42, OR-011).
 //!
 //! A project has two display-output slots. Each configured slot shows one
-//! picture (`program`, `preview`, or `output:<id>`) borderless and
-//! cursor-hidden on one display, chosen by platform id (optionally with the
-//! name it falls back to when the platform re-numbers the display), by
-//! name, or by desktop index.
+//! picture (`program`, `preview`, `output:<id>`, or the configured
+//! `multiview:<1|2>` / `confidence:<1|2>` view added in Protocol 2.187)
+//! borderless and cursor-hidden on one display, chosen by platform id
+//! (optionally with the name it falls back to when the platform re-numbers
+//! the display), by name, or by desktop index.
 //!
 //! | Command | Payload | Fields | Class |
 //! |---|---|---|---|
@@ -122,10 +123,14 @@ pub struct DisplayInventoryMessage {
 #[must_use]
 pub fn display_source_is_known(source: DisplayOutputSource, outputs: &[WireOutputId]) -> bool {
     match source {
-        DisplayOutputSource::Program | DisplayOutputSource::Preview => true,
+        DisplayOutputSource::Program
+        | DisplayOutputSource::Preview
+        | DisplayOutputSource::Multiview(1 | 2)
+        | DisplayOutputSource::Confidence(1 | 2) => true,
         DisplayOutputSource::Output(output) => {
             outputs.iter().any(|known| known.to_domain() == output)
         }
+        DisplayOutputSource::Multiview(_) | DisplayOutputSource::Confidence(_) => false,
     }
 }
 

@@ -1364,7 +1364,11 @@ impl TitlesPanel {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(RichText::new(l.text(Msg::CrawlSection)).strong());
-            if ui.button(l.text(Msg::CrawlRefresh)).clicked() {
+            if ui
+                .button(l.text(Msg::CrawlRefresh))
+                .on_hover_text(l.text(Msg::CrawlRefreshHover))
+                .clicked()
+            {
                 intents.push(StudioIntent::RequestCrawlState { input: title });
             }
         });
@@ -1638,7 +1642,11 @@ impl TitlesPanel {
         ui.separator();
         ui.horizontal(|ui| {
             ui.label(RichText::new(l.text(Msg::ScoreboardSection)).strong());
-            if ui.button(l.text(Msg::ScoreboardRefresh)).clicked() {
+            if ui
+                .button(l.text(Msg::ScoreboardRefresh))
+                .on_hover_text(l.text(Msg::ScoreboardRefreshHover))
+                .clicked()
+            {
                 intents.push(StudioIntent::RequestScoreboardState { input: title });
             }
         });
