@@ -7,7 +7,7 @@
 - Match CI with `cargo fmt --all --check`, `cargo check --workspace --all-targets --all-features`, `cargo test --workspace --all-targets --all-features`, and `cargo clippy --workspace --all-targets --all-features -- -D warnings`. Pull requests run these on Linux only; macOS and Windows run on merge, nightly, and manual dispatch.
 - Long-running tests run in the scheduled `soak` job: `cargo test -p freemixd --test native_soak --all-features -- --ignored` and the process target.
 - Run policy gates with `cargo run -p xtask -- parity check`, `cargo run -p xtask -- deps check`, and `cargo run -p xtask -- matrix check`; `cargo run -p xtask -- matrix write` regenerates the capability matrix after ledger changes.
-- Focus an integration target with `cargo test -p <package> --test <target>`; append `<test-name> -- --exact` for one named test. Acceptance commands are recorded in `parity.toml`.
+- Focus an integration target with `cargo test -p <package> --test <target>`; append `<test-name> -- --exact` for one named test. Acceptance commands are recorded in `parity.toml` as `[FM_REQUIRE_<CAPABILITY>=1 ...] cargo test -p <package> [--features <a,b>] --test <target>`: `parity check` requires every crate-level feature gate of the target to be enabled, at least one `#[test]`, and the capability variables its features or source use. `cargo run -p xtask -- parity run <FEATURE-ID>...` executes them without a shell and fails on zero cases; `--lenient` drops the capability variables for general CI and reports skip notices.
 
 ## Boundaries And Entrypoints
 
@@ -18,7 +18,7 @@
 
 ## Contracts And Test Quirks
 
-- Keep `parity.toml` and `docs/spec/feature-parity.md` synchronized. `xtask parity check` validates ledger structure and local evidence but does not execute acceptance commands; `--phase N` additionally enforces phase completion.
+- Keep `parity.toml` and `docs/spec/feature-parity.md` synchronized. `xtask parity check` validates ledger structure and local evidence but does not execute acceptance commands (`xtask parity run` does); `--phase N` additionally enforces phase completion.
 - A `.freemix` project path is a directory bundle containing `project.json`, not a single extension file.
 - Protocol and persistence tests cover only the exact current wire and project contracts. Do not add old-version fixtures or migration paths during current development.
 - FFmpeg integration tests skip when `ffmpeg`/`ffprobe` are unavailable; set `FM_REQUIRE_FFMPEG=1` when their absence must fail verification.

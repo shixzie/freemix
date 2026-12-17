@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod acceptance;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fmt::Write as _;
@@ -134,6 +136,9 @@ fn run(args: &[String]) -> Result<String, String> {
             }
             check_parity(&root, Some(phase))
         }
+        [group, command, rest @ ..] if group == "parity" && command == "run" => {
+            run_acceptance(&root, rest)
+        }
         [group, command] if group == "deps" && command == "check" => {
             let dependency_count = check_dependencies(&root)?;
             Ok(format!(
@@ -143,7 +148,7 @@ fn run(args: &[String]) -> Result<String, String> {
         [group, command] if group == "matrix" && command == "write" => write_capability_matrix(&root),
         [group, command] if group == "matrix" && command == "check" => check_capability_matrix(&root),
         _ => Err(
-            "usage: cargo run -p xtask -- <parity check [--phase N]|deps check|matrix write|matrix check>"
+            "usage: cargo run -p xtask -- <parity check [--phase N]|parity run [--lenient] <FEATURE-ID>...|deps check|matrix write|matrix check>"
                 .to_owned(),
         ),
     }
@@ -159,6 +164,165 @@ fn check_parity(root: &Path, phase: Option<u8>) -> Result<String, String> {
         "parity check passed: {} features (P0=24, P1=73, P2=9){phase_claim}",
         ledger.features.len()
     ))
+}
+
+/// Executes the acceptance commands of the named features without a shell
+/// and reports the commit, host, mode, each command, its skips and results.
+///
+/// By default each command runs with the capability variables the ledger
+/// declares, so a missing adapter or `FFmpeg` fails the run. `--lenient`
+/// drops them for general CI, where tests may skip; the report counts their
+/// skip notices. A target whose crate-level platform gate excludes this host
+/// is reported as skipped, never as passed.
+fn run_acceptance(root: &Path, args: &[String]) -> Result<String, String> {
+    let lenient = args.iter().any(|arg| arg == "--lenient");
+    let feature_ids: Vec<_> = args.iter().filter(|arg| *arg != "--lenient").collect();
+    if feature_ids.is_empty() {
+        return Err(
+            "usage: cargo run -p xtask -- parity run [--lenient] <FEATURE-ID>...".to_owned(),
+        );
+    }
+    let ledger = parse_ledger(&read(&root.join("parity.toml"))?)?;
+    let markdown = read(&root.join("docs/spec/feature-parity.md"))?;
+    validate_ledger(&ledger, &markdown, root, None)?;
+    let packages = workspace_packages(root)?;
+    let commands = acceptance_commands(&ledger, &feature_ids)?;
+    let commit = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map_or_else(
+            || "unknown".to_owned(),
+            |output| String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+        );
+    let mut report = format!(
+        "acceptance run: commit {commit}, host {}-{}, mode {}\n",
+        env::consts::OS,
+        env::consts::ARCH,
+        if lenient {
+            "lenient (skips allowed)"
+        } else {
+            "designated (capabilities required)"
+        },
+    );
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let mut failures = 0_usize;
+    for (test_id, command) in &commands {
+        let resolved = resolve_acceptance_command(&packages, test_id, command)?;
+        if let Some(platform) = resolved
+            .gate
+            .platforms
+            .iter()
+            .find(|platform| !platform.matches_host())
+        {
+            let _ = writeln!(
+                report,
+                "SKIP {command} (platform: requires {})",
+                platform.describe()
+            );
+            continue;
+        }
+        let (passed, line) = run_acceptance_command(&cargo, root, &resolved, command, lenient)?;
+        if !passed {
+            failures += 1;
+        }
+        report.push_str(&line);
+    }
+    if failures > 0 {
+        return Err(format!(
+            "{report}{failures} of {} acceptance commands failed",
+            commands.len()
+        ));
+    }
+    let _ = write!(
+        report,
+        "{} acceptance commands passed or skipped explicitly",
+        commands.len()
+    );
+    Ok(report)
+}
+
+fn acceptance_commands(
+    ledger: &Ledger,
+    feature_ids: &[&String],
+) -> Result<Vec<(String, String)>, String> {
+    let mut commands: Vec<(String, String)> = Vec::new();
+    for id in feature_ids {
+        let feature = ledger
+            .features
+            .iter()
+            .find(|feature| feature.id == **id)
+            .ok_or_else(|| format!("unknown feature {id}"))?;
+        for test_id in &feature.tests {
+            let Some(record) = ledger.tests.iter().find(|test| test.id == *test_id) else {
+                continue;
+            };
+            if record.commands.is_empty() {
+                return Err(format!(
+                    "{} has no runnable commands ({})",
+                    record.id, record.state
+                ));
+            }
+            for command in &record.commands {
+                if !commands.iter().any(|(_, existing)| existing == command) {
+                    commands.push((record.id.clone(), command.clone()));
+                }
+            }
+        }
+    }
+    Ok(commands)
+}
+
+/// Runs one resolved command and returns whether it passed with its report
+/// lines.
+fn run_acceptance_command(
+    cargo: &str,
+    root: &Path,
+    resolved: &ResolvedCommand,
+    command: &str,
+    lenient: bool,
+) -> Result<(bool, String), String> {
+    let mut process = std::process::Command::new(cargo);
+    process
+        .args(resolved.command.cargo_args())
+        .current_dir(root);
+    for capability in acceptance::Capability::ALL {
+        process.env_remove(capability.env());
+    }
+    if !lenient {
+        for capability in &resolved.command.capabilities {
+            process.env(capability.env(), "1");
+        }
+    }
+    // Tests print skip notices to stderr; show them in the output.
+    process.args(["--", "--nocapture"]);
+    let output = process
+        .output()
+        .map_err(|error| format!("failed to start {cargo}: {error}"))?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let totals = acceptance::parse_run_output(&text);
+    let outcome = if !output.status.success() {
+        "FAIL"
+    } else if totals.passed == 0 {
+        "FAIL (no test cases ran)"
+    } else {
+        "PASS"
+    };
+    let mut report = format!(
+        "{outcome} {command}: {} discovered, {} passed, {} failed, {} ignored, {} skip notices\n",
+        totals.discovered, totals.passed, totals.failed, totals.ignored, totals.skip_notices
+    );
+    let passed = outcome == "PASS";
+    if !passed {
+        let tail: Vec<_> = text.lines().rev().take(30).collect();
+        for line in tail.into_iter().rev() {
+            let _ = writeln!(report, "    {line}");
+        }
+    }
+    Ok((passed, report))
 }
 
 fn write_capability_matrix(root: &Path) -> Result<String, String> {
@@ -828,35 +992,48 @@ fn resolve_test_command(
     test_id: &str,
     command: &str,
 ) -> Result<PathBuf, String> {
-    let parts: Vec<_> = command.split_ascii_whitespace().collect();
-    let ["cargo", "test", "-p", package, "--test", target] = parts.as_slice() else {
-        return Err(format!(
-            "{test_id} command must be exactly `cargo test -p <package> --test <target>`: {command}"
-        ));
-    };
-    let directory = packages.get(*package).ok_or_else(|| {
+    resolve_acceptance_command(packages, test_id, command).map(|resolved| resolved.path)
+}
+
+/// A ledger command resolved against the workspace.
+struct ResolvedCommand {
+    command: acceptance::AcceptanceCommand,
+    path: PathBuf,
+    gate: acceptance::TargetGate,
+}
+
+fn resolve_acceptance_command(
+    packages: &BTreeMap<String, PathBuf>,
+    test_id: &str,
+    command: &str,
+) -> Result<ResolvedCommand, String> {
+    let parsed =
+        acceptance::parse_command(command).map_err(|error| format!("{test_id} {error}"))?;
+    let package = parsed.package.as_str();
+    let target = parsed.target.as_str();
+    let directory = packages.get(package).ok_or_else(|| {
         format!("{test_id} command references missing workspace package {package}")
     })?;
-    if target.is_empty()
-        || !target
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(format!(
-            "{test_id} command has invalid test target {target}"
-        ));
-    }
     let file_target = directory.join("tests").join(format!("{target}.rs"));
     let directory_target = directory.join("tests").join(target).join("main.rs");
-    if file_target.is_file() {
-        return Ok(file_target);
-    }
-    if directory_target.is_file() {
-        return Ok(directory_target);
-    }
-    Err(format!(
-        "{test_id} command target {package} --test {target} does not resolve locally"
-    ))
+    let path = if file_target.is_file() {
+        file_target
+    } else if directory_target.is_file() {
+        directory_target
+    } else {
+        return Err(format!(
+            "{test_id} command target {package} --test {target} does not resolve locally"
+        ));
+    };
+    let manifest = read(&directory.join("Cargo.toml"))?;
+    let sources = acceptance::target_sources(&path)?;
+    let gate = acceptance::validate_command(&parsed, command, &manifest, &sources)
+        .map_err(|error| format!("{test_id} {error}"))?;
+    Ok(ResolvedCommand {
+        command: parsed,
+        path,
+        gate,
+    })
 }
 
 fn unique_registry<'a>(values: &'a [String], kind: &str) -> Result<BTreeSet<&'a str>, String> {
