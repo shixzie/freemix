@@ -5,18 +5,21 @@
 //! existing entry to the front instead of adding a duplicate. The list is
 //! stored as a small JSON document using the exact
 //! [`RECENT_PROJECTS_CONTRACT`]; on Unix a path that is not valid UTF-8 is
-//! stored losslessly as hexadecimal bytes.
+//! stored losslessly as hexadecimal bytes. Writes take an exclusive
+//! cross-process advisory lock and remove crash-leftover temporary siblings.
 
 use std::{
     error::Error,
     fmt::{self, Write as _},
-    fs, io,
+    fs::{self, File, OpenOptions, TryLockError},
+    io,
     path::{Path, PathBuf},
 };
 
 use crate::{
     ProjectStore, fsutil,
     json::{Reader, SyntaxError, Value, escape_string},
+    store::parent_directory,
 };
 
 /// Contract identifier written into every recent-projects document.
@@ -69,6 +72,10 @@ pub enum RecentProjectsError {
     DuplicatePath(PathBuf),
     /// A path cannot be represented in the document on this platform.
     UnrepresentablePath(PathBuf),
+    /// Another process holds the recent-projects lock.
+    Locked {
+        path: PathBuf,
+    },
     Io(io::Error),
 }
 
@@ -106,6 +113,11 @@ impl fmt::Display for RecentProjectsError {
                 "path `{}` cannot be stored on this platform",
                 path.display()
             ),
+            Self::Locked { path } => write!(
+                formatter,
+                "recent-projects file `{}` is locked by another process",
+                path.display()
+            ),
             Self::Io(error) => error.fmt(formatter),
         }
     }
@@ -123,6 +135,28 @@ impl Error for RecentProjectsError {
 impl From<io::Error> for RecentProjectsError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+/// An exclusive cross-process lock held while updating a recent-projects
+/// document. Dropping it releases the OS file lock.
+#[derive(Debug)]
+pub struct RecentProjectsLock {
+    file: File,
+    path: PathBuf,
+}
+
+impl RecentProjectsLock {
+    /// The recent-projects document this lock protects.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RecentProjectsLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
     }
 }
 
@@ -219,6 +253,61 @@ impl RecentProjects {
         removed
     }
 
+    /// Takes the exclusive cross-process lock for `path`, creating its
+    /// parent directory and lock file when needed. Crash-leftover temporary
+    /// siblings of the document are removed while the lock is held.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RecentProjectsError::Locked`] when another process holds the
+    /// lock, or an I/O error while creating the directory or lock file.
+    pub fn lock(path: &Path) -> Result<RecentProjectsLock, RecentProjectsError> {
+        let parent = parent_directory(path);
+        fs::create_dir_all(parent)?;
+        let lock_path = recent_lock_path(path);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                cleanup_recent_temps(path)?;
+                Ok(RecentProjectsLock {
+                    file,
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(TryLockError::WouldBlock) => Err(RecentProjectsError::Locked {
+                path: path.to_path_buf(),
+            }),
+            Err(TryLockError::Error(error)) => Err(RecentProjectsError::Io(error)),
+        }
+    }
+
+    /// Runs one locked read-modify-write transaction on `path`. Saves only
+    /// when the closure changes the list. Stale temporary siblings are cleaned
+    /// when the lock is acquired.
+    ///
+    /// # Errors
+    ///
+    /// Returns a lock, load, closure, encoding, cleanup, or save error.
+    pub fn update<T>(
+        path: &Path,
+        capacity: usize,
+        update: impl FnOnce(&mut Self) -> Result<T, RecentProjectsError>,
+    ) -> Result<T, RecentProjectsError> {
+        let _lock = Self::lock(path)?;
+        let mut recent = Self::load(path, capacity)?;
+        let before = recent.clone();
+        let value = update(&mut recent)?;
+        if recent != before {
+            recent.save_locked(path)?;
+        }
+        Ok(value)
+    }
+
     /// Loads a list from `path`, or returns an empty list when no file
     /// exists. Entries beyond `capacity` are dropped from the tail.
     ///
@@ -252,6 +341,11 @@ impl RecentProjects {
     /// Returns an error when an entry's path cannot be represented or the
     /// file cannot be written.
     pub fn save(&self, path: &Path) -> Result<(), RecentProjectsError> {
+        let _lock = Self::lock(path)?;
+        self.save_locked(path)
+    }
+
+    fn save_locked(&self, path: &Path) -> Result<(), RecentProjectsError> {
         let document = self.encode()?;
         if let Some(parent) = path
             .parent()
@@ -293,6 +387,44 @@ impl RecentProjects {
         output.push_str("]}\n");
         Ok(output)
     }
+}
+
+fn recent_lock_path(path: &Path) -> PathBuf {
+    let name = path.file_name().map_or_else(
+        || "recent-projects.json".into(),
+        |name| name.to_string_lossy(),
+    );
+    parent_directory(path).join(format!(".{name}.lock"))
+}
+
+fn cleanup_recent_temps(path: &Path) -> Result<usize, RecentProjectsError> {
+    let name = path.file_name().map_or_else(
+        || "recent-projects.json".into(),
+        |name| name.to_string_lossy(),
+    );
+    let prefix = format!(".{name}.tmp-");
+    let entries = match fs::read_dir(parent_directory(path)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut removed = 0;
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_name().to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if !file_type.is_file() && !file_type.is_symlink() {
+            continue;
+        }
+        match fs::remove_file(entry.path()) {
+            Ok(()) => removed += 1,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(removed)
 }
 
 fn status_of(path: &Path) -> RecentProjectStatus {

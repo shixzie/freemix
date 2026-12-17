@@ -314,7 +314,10 @@ fn recent_projects_dedupe_by_canonical_path_and_stay_bounded() {
 
     let file = temp.0.join("config/recent-projects.json");
     recent.save(&file).unwrap();
-    assert_eq!(file_names(file.parent().unwrap()), ["recent-projects.json"]);
+    assert_eq!(
+        file_names(file.parent().unwrap()),
+        [".recent-projects.json.lock", "recent-projects.json"]
+    );
     assert_eq!(RecentProjects::load(&file, 3).unwrap(), recent);
     // Loading with a smaller bound keeps the most recent entries.
     let shorter = RecentProjects::load(&file, 1).unwrap();
@@ -373,6 +376,54 @@ fn recent_projects_flag_and_prune_unavailable_bundles() {
     );
     assert_eq!(recent.entries().len(), 1);
     assert_eq!(recent.entries()[0].name, "Available");
+}
+
+#[test]
+fn recent_projects_lock_is_exclusive_and_cleans_stale_temps() {
+    let temp = TestDirectory::new("recent-lock");
+    let file = temp.0.join("state/recent.json");
+    let show = temp.store("show.freemix");
+    show.save(&project(1, 0, 0)).unwrap();
+
+    let lock = RecentProjects::lock(&file).unwrap();
+    assert_eq!(lock.path(), file);
+    let mut recent = RecentProjects::new(3).unwrap();
+    recent.record(&show, "Show", 1).unwrap();
+    assert!(matches!(
+        recent.save(&file),
+        Err(RecentProjectsError::Locked { path }) if path == file
+    ));
+    assert!(matches!(
+        RecentProjects::lock(&file),
+        Err(RecentProjectsError::Locked { path }) if path == file
+    ));
+    assert!(matches!(
+        RecentProjects::update::<()>(&file, 3, |_| Ok(())),
+        Err(RecentProjectsError::Locked { path }) if path == file
+    ));
+    assert!(!file.exists());
+
+    let stale = temp.0.join("state/.recent.json.tmp-999-1");
+    let also_stale = temp.0.join("state/.recent.json.tmp-999-2");
+    let keep = temp.0.join("state/keep.txt");
+    fs::write(&stale, b"partial").unwrap();
+    fs::write(&also_stale, b"partial").unwrap();
+    fs::write(&keep, b"keep").unwrap();
+    drop(lock);
+
+    let count = RecentProjects::update(&file, 3, |recent| {
+        recent.record(&show, "Show", 42)?;
+        Ok(recent.entries().len())
+    })
+    .unwrap();
+    assert_eq!(count, 1);
+    assert!(!stale.exists());
+    assert!(!also_stale.exists());
+    assert_eq!(fs::read(&keep).unwrap(), b"keep");
+    let loaded = RecentProjects::load(&file, 3).unwrap();
+    assert_eq!(loaded.entries().len(), 1);
+    assert_eq!(loaded.entries()[0].name, "Show");
+    assert_eq!(loaded.entries()[0].opened_at_unix_ms, 42);
 }
 
 #[test]

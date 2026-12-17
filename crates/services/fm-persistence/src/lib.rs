@@ -73,7 +73,7 @@ const _: () = {
 pub use recent::{
     DEFAULT_RECENT_PROJECTS, MAX_RECENT_PROJECTS, MAX_RECENT_PROJECTS_BYTES,
     RECENT_PROJECTS_CONTRACT, RecentProject, RecentProjectStatus, RecentProjects,
-    RecentProjectsError,
+    RecentProjectsError, RecentProjectsLock,
 };
 pub use recorder_track_map::{
     RECORDER_TRACK_LIMITS_FILE, RECORDER_TRACK_LOUDNESS_FILE, RECORDER_TRACK_MAP_DIRECTORY,

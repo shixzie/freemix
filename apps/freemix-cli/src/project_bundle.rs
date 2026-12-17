@@ -675,45 +675,40 @@ pub fn list_recent(file: &Path) -> AppResult<()> {
 }
 
 pub fn add_recent(file: &Path, project: &Path, capacity: usize) -> AppResult<()> {
-    let mut recent = RecentProjects::load(file, capacity)?;
     let stored = inspect_stored_project(project)?;
+    let store = ProjectStore::new(project)?;
     let opened_at = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
         .unwrap_or(u64::MAX);
-    recent.record(
-        &ProjectStore::new(project)?,
-        stored.project().name(),
-        opened_at,
-    )?;
-    recent.save(file)?;
+    let entries = RecentProjects::update(file, capacity, |recent| {
+        recent.record(&store, stored.project().name(), opened_at)?;
+        Ok(recent.entries().len())
+    })?;
     println!(
-        "recent-projects-add: recorded {:?}; {} of {} entries",
-        stored.project().name(),
-        recent.entries().len(),
-        recent.capacity()
+        "recent-projects-add: recorded {:?}; {entries} of {capacity} entries",
+        stored.project().name()
     );
     Ok(())
 }
 
 pub fn remove_recent(file: &Path, project: &Path) -> AppResult<()> {
-    let mut recent = RecentProjects::load(file, MAX_RECENT_PROJECTS)?;
-    if !recent.remove(project) {
+    let removed = RecentProjects::update(file, MAX_RECENT_PROJECTS, |recent| {
+        Ok(recent.remove(project))
+    })?;
+    if !removed {
         return Err(AppFailure(format!(
             "{} is not in the recent-projects list",
             project.display()
         ))
         .into());
     }
-    recent.save(file)?;
     println!("recent-projects-remove: removed {}", project.display());
     Ok(())
 }
 
 pub fn prune_recent(file: &Path) -> AppResult<()> {
-    let mut recent = RecentProjects::load(file, MAX_RECENT_PROJECTS)?;
-    let removed = recent.prune_unavailable();
-    if !removed.is_empty() {
-        recent.save(file)?;
-    }
+    let removed = RecentProjects::update(file, MAX_RECENT_PROJECTS, |recent| {
+        Ok(recent.prune_unavailable())
+    })?;
     for entry in &removed {
         println!("pruned {}", entry.path.display());
     }

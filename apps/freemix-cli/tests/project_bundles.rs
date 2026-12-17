@@ -10,7 +10,7 @@ use std::{
 };
 
 use fm_model::InputKind;
-use fm_persistence::{CURRENT_SCHEMA_VERSION, ProjectStore, StoredProject};
+use fm_persistence::{CURRENT_SCHEMA_VERSION, ProjectStore, RecentProjects, StoredProject};
 use fm_types::InputId;
 
 static TEST_ROOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -632,6 +632,37 @@ fn recent_projects_record_list_prune_and_remove() {
 
     fs::write(&recent, b"{\"contract\":\"other\"}").unwrap();
     assert!(!run(&["recent-projects", text(&recent)]).status.success());
+}
+
+#[test]
+fn recent_projects_cli_refuses_a_held_lock_and_cleans_stale_temps() {
+    let root = TempRoot::new();
+    let recent = root.path("state/recent.json");
+    let show = root.path("show.freemix");
+    new_project(&show, "Show");
+
+    let lock = RecentProjects::lock(&recent).unwrap();
+    assert_failure_contains(
+        &run(&["recent-projects-add", text(&recent), text(&show)]),
+        "locked by another process",
+    );
+    assert_failure_contains(
+        &run(&["recent-projects-remove", text(&recent), text(&show)]),
+        "locked by another process",
+    );
+    assert_failure_contains(
+        &run(&["recent-projects-prune", text(&recent)]),
+        "locked by another process",
+    );
+    assert!(!recent.exists());
+    drop(lock);
+
+    let stale = root.path("state/.recent.json.tmp-123-1");
+    fs::write(&stale, b"partial").unwrap();
+    assert_success(&run(&["recent-projects-add", text(&recent), text(&show)]));
+    assert!(!stale.exists());
+    let listed = assert_success(&run(&["recent-projects", text(&recent)]));
+    assert!(listed.contains("name=\"Show\""), "{listed}");
 }
 
 #[test]
