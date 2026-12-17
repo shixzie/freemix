@@ -231,6 +231,14 @@ fn coalesce_adjacent_intent(tail: &mut StudioIntent, incoming: StudioIntent) -> 
         | (StudioIntent::RequestAudioOutputDevices, StudioIntent::RequestAudioOutputDevices)
         | (StudioIntent::RequestClocks, StudioIntent::RequestClocks)
         | (
+            StudioIntent::RequestProjectRecovery {
+                operation: fm_protocol::ProjectRecoveryOperation::Status,
+            },
+            StudioIntent::RequestProjectRecovery {
+                operation: fm_protocol::ProjectRecoveryOperation::Status,
+            },
+        )
+        | (
             StudioIntent::WebAccess(fm_protocol::WebAccessAction::Status),
             StudioIntent::WebAccess(fm_protocol::WebAccessAction::Status),
         )
@@ -1513,6 +1521,7 @@ fn run_worker(
                 | StudioIntent::RequestSystemAudioDevices
                 | StudioIntent::RequestAudioOutputDevices
                 | StudioIntent::RequestClocks
+                | StudioIntent::RequestProjectRecovery { .. }
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
@@ -1593,6 +1602,10 @@ fn run_worker(
                     runtime.apply_clock_control_response(&response);
                     true
                 }
+                Ok(Some(SessionEvent::ProjectRecoveryResponse { response })) => {
+                    runtime.apply_project_recovery_response(&response);
+                    true
+                }
                 Ok(Some(SessionEvent::FrozenStillResponse { response })) => {
                     runtime.apply_frozen_still_response(&response);
                     true
@@ -1619,6 +1632,18 @@ fn run_worker(
                 }
                 Ok(Some(SessionEvent::MultiviewResponse { response })) => {
                     runtime.apply_multiview_response(&response);
+                    true
+                }
+                Ok(Some(SessionEvent::ServerError(error)))
+                    if error
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("studio-project-recovery-")) =>
+                {
+                    runtime.apply_project_recovery_error(
+                        error.request_id.as_deref().unwrap_or_default(),
+                        error.error.message.clone(),
+                    );
                     true
                 }
                 Ok(Some(SessionEvent::ServerError(error)))
@@ -1761,6 +1786,7 @@ fn run_worker(
                 | StudioIntent::RequestSystemAudioDevices
                 | StudioIntent::RequestAudioOutputDevices
                 | StudioIntent::RequestClocks
+                | StudioIntent::RequestProjectRecovery { .. }
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
@@ -2020,6 +2046,12 @@ fn handle_preview_request(
         }
         return publish_recovery_runtime(runtime, publisher, recovery);
     }
+    if let StudioIntent::RequestProjectRecovery { operation } = &request {
+        if !recovery.active() {
+            runtime.request_project_recovery(*operation);
+        }
+        return publish_recovery_runtime(runtime, publisher, recovery);
+    }
     if matches!(request, StudioIntent::RefreshRecorderTracks) {
         if !recovery.active() {
             runtime.reload_record_track_views();
@@ -2122,6 +2154,7 @@ fn handle_worker_intent(
         | StudioIntent::RequestSystemAudioDevices
         | StudioIntent::RequestAudioOutputDevices
         | StudioIntent::RequestClocks
+        | StudioIntent::RequestProjectRecovery { .. }
         | StudioIntent::RefreshRecorderTracks
         | StudioIntent::SaveRecorderTrackMap { .. }
         | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -2465,154 +2498,169 @@ fn handle_heartbeat_timeout(
                         .map_err(|error| {
                             worker_error("Heartbeat acknowledgement failed", &error)
                         })?;
-                    let publish = match &event {
-                        SessionEvent::AudioMeters { .. }
-                        | SessionEvent::InputThumbnail { .. }
-                        | SessionEvent::RuntimeEvent { .. }
-                        | SessionEvent::Event { .. }
-                        | SessionEvent::StreamStatus { .. }
-                        | SessionEvent::RecorderStatus { .. }
-                        | SessionEvent::ReplayStatus { .. }
-                        | SessionEvent::AudioPluginStatus { .. }
-                        | SessionEvent::ReelStatus { .. }
-                        | SessionEvent::TitlePhases { .. }
-                        | SessionEvent::SourceSyncStatus { .. }
-                        | SessionEvent::HealthStatus { .. }
-                        | SessionEvent::ProjectRecoveryStatus { .. }
-                        | SessionEvent::DisplayInventory { .. }
-                        | SessionEvent::CaptureDevices { .. }
-                        | SessionEvent::SystemAudioDevices { .. }
-                        | SessionEvent::AudioOutputDevices { .. }
-                        | SessionEvent::WebAccess { .. }
-                        | SessionEvent::SlideshowSlides { .. }
-                        | SessionEvent::PagedPage { .. }
-                        | SessionEvent::ScreenCaptureTargets { .. } => Some(true),
-                        SessionEvent::MonitorFrame { complete, .. }
-                        | SessionEvent::TitlePreview { complete, .. }
-                        | SessionEvent::ScenePreview { complete, .. }
-                        | SessionEvent::ReplayPreview { complete, .. }
-                        | SessionEvent::MultiviewFrame { complete, .. } => Some(*complete),
-                        SessionEvent::FrozenStillResponse { response } => {
-                            runtime.apply_frozen_still_response(response);
-                            Some(true)
-                        }
-                        SessionEvent::AliasEffectsResponse { response } => {
-                            runtime.apply_alias_effects_response(response);
-                            Some(true)
-                        }
-                        SessionEvent::TitlePreviewStateResponse { response } => {
-                            runtime.apply_title_preview_state_response(response);
-                            Some(true)
-                        }
-                        SessionEvent::TitleRowCursorResponse { response } => {
-                            runtime.apply_title_row_cursor_response(response);
-                            Some(true)
-                        }
-                        SessionEvent::ScoreboardStateResponse { response } => {
-                            runtime.apply_scoreboard_state_response(response);
-                            Some(true)
-                        }
-                        SessionEvent::CrawlStateResponse { response } => {
-                            runtime.apply_crawl_state_response(response);
-                            Some(true)
-                        }
-                        SessionEvent::MultiviewResponse { response } => {
-                            runtime.apply_multiview_response(response);
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if error
-                                .request_id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("studio-frozen-still-")) =>
-                        {
-                            runtime.apply_frozen_still_error(
-                                error.request_id.as_deref().unwrap_or_default(),
-                                error.error.message.clone(),
-                            );
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if error
-                                .request_id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("studio-alias-effects-")) =>
-                        {
-                            runtime.apply_alias_effects_error(
-                                error.request_id.as_deref().unwrap_or_default(),
-                                error.error.message.clone(),
-                            );
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if error.request_id.as_deref().is_some_and(|id| {
-                                id.starts_with("studio-title-preview-state-")
-                            }) =>
-                        {
-                            runtime.apply_title_preview_state_error(
-                                error.request_id.as_deref().unwrap_or_default(),
-                                error.error.message.clone(),
-                            );
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if error
-                                .request_id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("studio-title-row-cursor-")) =>
-                        {
-                            runtime.apply_title_row_cursor_error(
-                                error.request_id.as_deref().unwrap_or_default(),
-                                error.error.message.clone(),
-                            );
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if error
-                                .request_id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
-                        {
-                            runtime.apply_scoreboard_state_error(
-                                error.request_id.as_deref().unwrap_or_default(),
-                                error.error.message.clone(),
-                            );
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if error
-                                .request_id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("studio-crawl-")) =>
-                        {
-                            runtime.apply_crawl_state_error(
-                                error.request_id.as_deref().unwrap_or_default(),
-                                error.error.message.clone(),
-                            );
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if error
-                                .request_id
-                                .as_deref()
-                                .is_some_and(|id| id.starts_with("studio-multiview-")) =>
-                        {
-                            runtime.apply_multiview_error(
-                                error.request_id.as_deref().unwrap_or_default(),
-                                error.error.message.clone(),
-                            );
-                            Some(true)
-                        }
-                        SessionEvent::ServerError(error)
-                            if animation::preview_error_id(error).is_some() =>
-                        {
-                            runtime.note_preview_failure(
-                                animation::preview_error_id(error).unwrap_or_default(),
-                            );
-                            Some(true)
-                        }
-                        _ => None,
-                    };
+                    let publish =
+                        match &event {
+                            SessionEvent::AudioMeters { .. }
+                            | SessionEvent::InputThumbnail { .. }
+                            | SessionEvent::RuntimeEvent { .. }
+                            | SessionEvent::Event { .. }
+                            | SessionEvent::StreamStatus { .. }
+                            | SessionEvent::RecorderStatus { .. }
+                            | SessionEvent::ReplayStatus { .. }
+                            | SessionEvent::AudioPluginStatus { .. }
+                            | SessionEvent::ReelStatus { .. }
+                            | SessionEvent::TitlePhases { .. }
+                            | SessionEvent::SourceSyncStatus { .. }
+                            | SessionEvent::HealthStatus { .. }
+                            | SessionEvent::ProjectRecoveryStatus { .. }
+                            | SessionEvent::DisplayInventory { .. }
+                            | SessionEvent::CaptureDevices { .. }
+                            | SessionEvent::SystemAudioDevices { .. }
+                            | SessionEvent::AudioOutputDevices { .. }
+                            | SessionEvent::WebAccess { .. }
+                            | SessionEvent::SlideshowSlides { .. }
+                            | SessionEvent::PagedPage { .. }
+                            | SessionEvent::ScreenCaptureTargets { .. } => Some(true),
+                            SessionEvent::MonitorFrame { complete, .. }
+                            | SessionEvent::TitlePreview { complete, .. }
+                            | SessionEvent::ScenePreview { complete, .. }
+                            | SessionEvent::ReplayPreview { complete, .. }
+                            | SessionEvent::MultiviewFrame { complete, .. } => Some(*complete),
+                            SessionEvent::ProjectRecoveryResponse { response } => {
+                                runtime.apply_project_recovery_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::FrozenStillResponse { response } => {
+                                runtime.apply_frozen_still_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::AliasEffectsResponse { response } => {
+                                runtime.apply_alias_effects_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::TitlePreviewStateResponse { response } => {
+                                runtime.apply_title_preview_state_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::TitleRowCursorResponse { response } => {
+                                runtime.apply_title_row_cursor_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::ScoreboardStateResponse { response } => {
+                                runtime.apply_scoreboard_state_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::CrawlStateResponse { response } => {
+                                runtime.apply_crawl_state_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::MultiviewResponse { response } => {
+                                runtime.apply_multiview_response(response);
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error.request_id.as_deref().is_some_and(|id| {
+                                    id.starts_with("studio-project-recovery-")
+                                }) =>
+                            {
+                                runtime.apply_project_recovery_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error
+                                    .request_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("studio-frozen-still-")) =>
+                            {
+                                runtime.apply_frozen_still_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error
+                                    .request_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("studio-alias-effects-")) =>
+                            {
+                                runtime.apply_alias_effects_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error.request_id.as_deref().is_some_and(|id| {
+                                    id.starts_with("studio-title-preview-state-")
+                                }) =>
+                            {
+                                runtime.apply_title_preview_state_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error.request_id.as_deref().is_some_and(|id| {
+                                    id.starts_with("studio-title-row-cursor-")
+                                }) =>
+                            {
+                                runtime.apply_title_row_cursor_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error
+                                    .request_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
+                            {
+                                runtime.apply_scoreboard_state_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error
+                                    .request_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("studio-crawl-")) =>
+                            {
+                                runtime.apply_crawl_state_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error
+                                    .request_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("studio-multiview-")) =>
+                            {
+                                runtime.apply_multiview_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if animation::preview_error_id(error).is_some() =>
+                            {
+                                runtime.note_preview_failure(
+                                    animation::preview_error_id(error).unwrap_or_default(),
+                                );
+                                Some(true)
+                            }
+                            _ => None,
+                        };
                     if let Some(publish) = publish {
                         if publish && !publish_recovery_runtime(runtime, publisher, recovery) {
                             return Err(WorkerFailure::Fatal("Studio UI disconnected".to_owned()));
@@ -3139,6 +3187,24 @@ fn receive_command_event(
             return Err(WorkerFailure::Shutdown);
         }
         let event = result.map_err(|error| worker_error("Command response failed", &error))?;
+        if let SessionEvent::ProjectRecoveryResponse { response } = &event {
+            runtime.apply_project_recovery_response(response);
+            publication.update(runtime, *deferred_rejections)?;
+            continue;
+        }
+        if let SessionEvent::ServerError(error) = &event
+            && error
+                .request_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("studio-project-recovery-"))
+        {
+            runtime.apply_project_recovery_error(
+                error.request_id.as_deref().unwrap_or_default(),
+                error.error.message.clone(),
+            );
+            publication.update(runtime, *deferred_rejections)?;
+            continue;
+        }
         if matches!(
             event,
             SessionEvent::AudioMeters { .. }
@@ -3814,6 +3880,9 @@ fn intent_payload(
         StudioIntent::RequestClocks => {
             return Err("A clock readings request is not a command".to_owned());
         }
+        StudioIntent::RequestProjectRecovery { .. } => {
+            return Err("A project recovery request is not a command".to_owned());
+        }
         StudioIntent::CaptureFrozenStill { .. } => {
             return Err("A frozen-still capture is not a command".to_owned());
         }
@@ -4212,6 +4281,12 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
         .with_audio_permission(can_control_audio)
         .with_edit_project_permission(can_edit_project);
     state.reconnect = reconnect;
+    state.project_recovery = runtime
+        .project_recovery()
+        .cloned()
+        .or_else(|| runtime.session().latest_project_recovery().cloned());
+    state.project_recovery_error = runtime.project_recovery_error().map(str::to_owned);
+    state.project_recovery_pending = runtime.project_recovery_pending();
     if let Some(status) = runtime.session().latest_project_recovery()
         && let Some(generation) = status.startup_recovered_generation
     {
@@ -5803,6 +5878,161 @@ mod tests {
             )
         );
         assert_eq!(state.connection_status, StudioConnectionStatus::Ready);
+
+        request_sender.send(WorkerRequest::Shutdown).unwrap();
+        worker.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // three scripted operations in one worker
+    fn studio_runs_on_demand_project_recovery_operations() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = HeartbeatPeer::accept(&listener);
+            peer.handshake_request();
+            peer.send(&WireMessage::HandshakeResponse(heartbeat_handshake(
+                HandshakeOutcome::Snapshot {
+                    reason: SnapshotReason::NoCursor,
+                },
+            )));
+            peer.send(&WireMessage::Snapshot(heartbeat_snapshot()));
+            let server_identity = ServerIdentity {
+                engine_id: "e".into(),
+                project_id: "1".into(),
+                state_epoch: 1,
+                log_id: "l".into(),
+            };
+            for (operation, generations) in [
+                (fm_protocol::ProjectRecoveryOperation::Status, 1),
+                (fm_protocol::ProjectRecoveryOperation::Autosave, 2),
+                (fm_protocol::ProjectRecoveryOperation::Save, 2),
+            ] {
+                let request = loop {
+                    let Some(line) = peer.next_line() else {
+                        return;
+                    };
+                    match decode_line(&line).unwrap() {
+                        WireMessage::ProjectRecoveryRequest(request) => break request,
+                        WireMessage::Heartbeat(heartbeat) => {
+                            peer.send(&WireMessage::HeartbeatAcknowledgement(
+                                HeartbeatAcknowledgementMessage {
+                                    server: heartbeat.server,
+                                    heartbeat_sequence: heartbeat.sequence,
+                                    received_at_ms: heartbeat.sent_at_ms,
+                                },
+                            ));
+                        }
+                        other => panic!("unexpected studio message {other:?}"),
+                    }
+                };
+                assert_eq!(request.protocol, CURRENT_PROTOCOL_VERSION);
+                assert!(request.request_id.starts_with("studio-project-recovery-"));
+                assert_eq!(request.operation, operation);
+                if operation == fm_protocol::ProjectRecoveryOperation::Save {
+                    peer.send(&WireMessage::Error(fm_protocol::ErrorMessage {
+                        request_id: Some(request.request_id),
+                        current_revision: Some(4),
+                        error: fm_protocol::StructuredError {
+                            code: "save_failed".into(),
+                            message: "save store unavailable".into(),
+                            fields: Vec::new(),
+                            retryable: false,
+                        },
+                    }));
+                    continue;
+                }
+                let status = fm_protocol::ProjectRecoveryStatusMessage {
+                    server: server_identity.clone(),
+                    autosave_interval_seconds: 300,
+                    autosave_generations: generations,
+                    latest_autosave_generation: Some(u64::from(generations)),
+                    startup_recovered_generation: None,
+                    startup_recovered_revision: None,
+                    startup_rejected_generations: 0,
+                };
+                peer.send(&WireMessage::ProjectRecoveryResponse(
+                    fm_protocol::ProjectRecoveryResponse {
+                        protocol: CURRENT_PROTOCOL_VERSION,
+                        request_id: request.request_id,
+                        status,
+                        written_generation: (operation
+                            == fm_protocol::ProjectRecoveryOperation::Autosave)
+                            .then_some(u64::from(generations)),
+                        saved_revision: None,
+                    },
+                ));
+            }
+            peer.acknowledge_heartbeats_until_eof();
+        });
+        let (request_sender, updates, worker) =
+            spawn_existing_worker(address, "project-recovery-on-demand-test");
+        // Wait for the worker to be ready with the initial snapshot.
+        let _ = receive_state_where(&updates, |state| {
+            state.connection_status == StudioConnectionStatus::Ready
+        });
+
+        request_sender
+            .send(WorkerRequest::Intent(
+                StudioIntent::RequestProjectRecovery {
+                    operation: fm_protocol::ProjectRecoveryOperation::Status,
+                },
+            ))
+            .unwrap();
+        let status = receive_state_where(&updates, |state| {
+            !state.project_recovery_pending
+                && state
+                    .project_recovery
+                    .as_ref()
+                    .is_some_and(|status| status.autosave_generations == 1)
+        });
+        assert_eq!(status.project_recovery_error, None);
+        assert_eq!(
+            status
+                .project_recovery
+                .as_ref()
+                .and_then(|status| status.latest_autosave_generation),
+            Some(1)
+        );
+
+        request_sender
+            .send(WorkerRequest::Intent(
+                StudioIntent::RequestProjectRecovery {
+                    operation: fm_protocol::ProjectRecoveryOperation::Autosave,
+                },
+            ))
+            .unwrap();
+        let autosaved = receive_state_where(&updates, |state| {
+            !state.project_recovery_pending
+                && state
+                    .project_recovery
+                    .as_ref()
+                    .is_some_and(|status| status.autosave_generations == 2)
+        });
+        assert_eq!(autosaved.project_recovery_error, None);
+
+        request_sender
+            .send(WorkerRequest::Intent(
+                StudioIntent::RequestProjectRecovery {
+                    operation: fm_protocol::ProjectRecoveryOperation::Save,
+                },
+            ))
+            .unwrap();
+        let failed = receive_state_where(&updates, |state| {
+            !state.project_recovery_pending && state.project_recovery_error.is_some()
+        });
+        assert_eq!(
+            failed.project_recovery_error.as_deref(),
+            Some("save store unavailable")
+        );
+        assert_eq!(
+            failed
+                .project_recovery
+                .as_ref()
+                .and_then(|status| status.latest_autosave_generation),
+            Some(2)
+        );
 
         request_sender.send(WorkerRequest::Shutdown).unwrap();
         worker.join().unwrap();

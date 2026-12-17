@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.188 / schema 115 (2026-12-17).
+(2026-10-19); items refreshed through protocol 2.189 / schema 115 (2026-12-17).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4633,9 +4633,18 @@ hidden. Protocol 2.188 appends a `project_recovery_status` record to a non-Web
 connection's initial sync when the bundle has autosave generations or a
 startup recovery, carrying the autosave interval, generation count, newest
 generation, and startup recovery generation/revision/rejected count; Studio
-turns a startup recovery into a visible notice. The CLI,
-protocol, and Studio still do not expose remote save/open/append/export/
-relink/recent/template operations or on-demand autosave/recovery controls, so
+turns a startup recovery into a visible notice. Protocol 2.189 adds an
+on-demand `project_recovery_request`/`project_recovery_response` pair for
+status, autosave now, and save now: status requires `view_status`, while
+autosave and save require `edit_project` and capture an idle engine snapshot
+through the persistence worker, refusing retryable `project_busy` while work
+is in flight and returning the generation or checkpoint revision produced.
+`freemix-cli remote-project-recovery <address> status|autosave|save` exposes
+the operations with least-privilege Viewer/Graphics sessions; Studio's File
+menu shows the latest status and an error surface and offers status refresh,
+autosave now, and save now gated by connection, permission, and pending state.
+The CLI, protocol, and Studio still do not expose remote open/append/export/
+relink/recent/template operations or a live daemon project swap/restore, so
 `RC-012` remains planned.
 
 Current implementation boundary for item 1: `fm-titles` provides dependent,

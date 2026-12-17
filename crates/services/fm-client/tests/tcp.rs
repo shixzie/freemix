@@ -2631,6 +2631,195 @@ fn project_recovery_status_is_retained_and_identity_checked() {
     server_thread.join().unwrap();
 }
 
+/// RC-012 (Protocol 2.189): on-demand project recovery requests are answered
+/// with their request id and update the retained status; an error clears the
+/// pending request so the same operation can be asked again.
+#[test]
+#[allow(clippy::too_many_lines)] // answer, refusal, and retry in one session
+fn project_recovery_request_is_answered_and_error_clears_pending() {
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        let WireMessage::ProjectRecoveryRequest(request) = peer.receive() else {
+            panic!("expected project recovery request");
+        };
+        assert_eq!(
+            request,
+            fm_protocol::ProjectRecoveryRequest {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: "recovery-1".into(),
+                operation: fm_protocol::ProjectRecoveryOperation::Autosave,
+            }
+        );
+        let status = fm_protocol::ProjectRecoveryStatusMessage {
+            server: server(),
+            autosave_interval_seconds: 300,
+            autosave_generations: 3,
+            latest_autosave_generation: Some(3),
+            startup_recovered_generation: None,
+            startup_recovered_revision: None,
+            startup_rejected_generations: 0,
+        };
+        peer.send(&WireMessage::ProjectRecoveryResponse(
+            fm_protocol::ProjectRecoveryResponse {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: request.request_id,
+                status,
+                written_generation: Some(3),
+                saved_revision: None,
+            },
+        ));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    assert!(session.latest_project_recovery().is_none());
+    assert!(matches!(
+        session.send_project_recovery_request(fm_protocol::ProjectRecoveryRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "invalid id".into(),
+            operation: fm_protocol::ProjectRecoveryOperation::Status,
+        }),
+        Err(TcpSessionError::Client(_))
+    ));
+    session
+        .send_project_recovery_request(fm_protocol::ProjectRecoveryRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "recovery-1".into(),
+            operation: fm_protocol::ProjectRecoveryOperation::Autosave,
+        })
+        .unwrap();
+    let SessionEvent::ProjectRecoveryResponse { response } = session.receive().unwrap() else {
+        panic!("expected project recovery response");
+    };
+    assert_eq!(response.request_id, "recovery-1");
+    assert_eq!(response.written_generation, Some(3));
+    assert_eq!(response.saved_revision, None);
+    assert_eq!(response.status.autosave_generations, 3);
+    assert_eq!(session.latest_project_recovery(), Some(&response.status));
+    server_thread.join().unwrap();
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        release_rx.recv().unwrap();
+        let WireMessage::ProjectRecoveryRequest(request) = peer.receive() else {
+            panic!("expected first project recovery request");
+        };
+        peer.send(&WireMessage::Error(fm_protocol::ErrorMessage {
+            request_id: Some(request.request_id),
+            current_revision: Some(4),
+            error: fm_protocol::StructuredError {
+                code: "project_busy".into(),
+                message: "project work is in flight".into(),
+                fields: Vec::new(),
+                retryable: true,
+            },
+        }));
+        let WireMessage::ProjectRecoveryRequest(request) = peer.receive() else {
+            panic!("expected retried project recovery request");
+        };
+        assert_eq!(
+            request.operation,
+            fm_protocol::ProjectRecoveryOperation::Save
+        );
+        let status = fm_protocol::ProjectRecoveryStatusMessage {
+            server: server(),
+            autosave_interval_seconds: 0,
+            autosave_generations: 0,
+            latest_autosave_generation: None,
+            startup_recovered_generation: None,
+            startup_recovered_revision: None,
+            startup_rejected_generations: 0,
+        };
+        peer.send(&WireMessage::ProjectRecoveryResponse(
+            fm_protocol::ProjectRecoveryResponse {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: request.request_id,
+                status,
+                written_generation: None,
+                saved_revision: Some(4),
+            },
+        ));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    release_tx.send(()).unwrap();
+    session
+        .send_project_recovery_request(fm_protocol::ProjectRecoveryRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "recovery-busy".into(),
+            operation: fm_protocol::ProjectRecoveryOperation::Autosave,
+        })
+        .unwrap();
+    let SessionEvent::ServerError(error) = session.receive().unwrap() else {
+        panic!("expected project recovery error");
+    };
+    assert_eq!(error.request_id.as_deref(), Some("recovery-busy"));
+    assert_eq!(error.error.code, "project_busy");
+    assert!(error.error.retryable);
+    session
+        .send_project_recovery_request(fm_protocol::ProjectRecoveryRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "recovery-retry".into(),
+            operation: fm_protocol::ProjectRecoveryOperation::Save,
+        })
+        .unwrap();
+    let SessionEvent::ProjectRecoveryResponse { response } = session.receive().unwrap() else {
+        panic!("expected project recovery save response");
+    };
+    assert_eq!(response.saved_revision, Some(4));
+    assert_eq!(response.written_generation, None);
+    server_thread.join().unwrap();
+}
+
+/// RC-012 (Protocol 2.189): a recovery response with a foreign server
+/// identity disconnects and clears the retained recovery status.
+#[test]
+fn project_recovery_response_checks_identity() {
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        let WireMessage::ProjectRecoveryRequest(request) = peer.receive() else {
+            panic!("expected project recovery request");
+        };
+        let mut foreign = server();
+        foreign.engine_id = "engine-b".into();
+        peer.send(&WireMessage::ProjectRecoveryResponse(
+            fm_protocol::ProjectRecoveryResponse {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: request.request_id,
+                status: fm_protocol::ProjectRecoveryStatusMessage {
+                    server: foreign,
+                    autosave_interval_seconds: 0,
+                    autosave_generations: 0,
+                    latest_autosave_generation: None,
+                    startup_recovered_generation: None,
+                    startup_recovered_revision: None,
+                    startup_rejected_generations: 0,
+                },
+                written_generation: None,
+                saved_revision: None,
+            },
+        ));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    session
+        .send_project_recovery_request(fm_protocol::ProjectRecoveryRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "recovery-foreign".into(),
+            operation: fm_protocol::ProjectRecoveryOperation::Status,
+        })
+        .unwrap();
+    assert!(matches!(
+        session.receive(),
+        Err(TcpSessionError::UnexpectedMessage)
+    ));
+    assert!(session.latest_project_recovery().is_none());
+    server_thread.join().unwrap();
+}
+
 /// OR-013: `reel_status` is lossy, retained latest-wins, and a request is
 /// answered with the request id echoed.
 #[test]

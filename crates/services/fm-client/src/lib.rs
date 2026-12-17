@@ -746,6 +746,8 @@ impl Client {
             | WireMessage::SourceSyncStatus(_)
             | WireMessage::HealthStatus(_)
             | WireMessage::ProjectRecoveryStatus(_)
+            | WireMessage::ProjectRecoveryRequest(_)
+            | WireMessage::ProjectRecoveryResponse(_)
             | WireMessage::MonitorFrame(_)
             | WireMessage::AliasEffectsRequest(_)
             | WireMessage::AliasEffectsResponse(_)

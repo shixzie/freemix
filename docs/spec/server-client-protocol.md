@@ -5102,6 +5102,28 @@ that failed to load or named another project count toward
 session server's identity; Studio displays a notice for startup recovery.
 The record changes no durable state and is not replayed.
 
+Protocol 2.189 adds the on-demand `project_recovery_request` and
+`project_recovery_response` pair (RC-012). A request carries `protocol`,
+`request_id`, and `operation` (`status`, `autosave`, or `save`). `status`
+requires `view_status`; `autosave` and `save` require `edit_project`, and every
+operation counts against the session's inbound command rate. The answer echoes
+`protocol` and `request_id`, carries the same status fields as
+`project_recovery_status` (including this session's server identity), and adds
+optional `written_generation` and `saved_revision`. `status` leaves both
+optional fields absent. `autosave` captures an idle engine snapshot, writes one
+rotating generation through the persistence worker, and reports its number in
+`written_generation`; `save` captures an idle engine snapshot, checkpoints and
+compacts the durable manifest, and reports its revision in `saved_revision`.
+While project work is in flight, `autosave` and `save` refuse with the
+retryable error code `project_busy` rather than saving a torn position; store
+failures answer `autosave_failed`, `save_failed`, or `recovery_unavailable`,
+and authorization, protocol, size, or rate refusals use the session error
+codes. An error names the request in `request_id`. The pair changes no engine
+state and is never replayed; only the explicit autosave write or manifest
+checkpoint persists. `freemix-cli remote-project-recovery <address>
+status|autosave|save` exposes the operations, and Studio's File menu displays
+the latest status and offers status refresh, autosave now, and save now.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

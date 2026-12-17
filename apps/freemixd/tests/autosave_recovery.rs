@@ -21,7 +21,9 @@ use fm_model::{
 };
 use fm_persistence::{ProjectPosition, ProjectStore, RuntimeRouting, StoredProject};
 use fm_protocol::{
-    ClientType, CommandPayload, CommandResult, ProjectRecoveryStatusMessage, Role, WireInputId,
+    CURRENT_PROTOCOL_VERSION, ClientType, CommandPayload, CommandResult, ProjectRecoveryOperation,
+    ProjectRecoveryRequest, ProjectRecoveryResponse, ProjectRecoveryStatusMessage, Role,
+    WireInputId,
 };
 use fm_types::{
     AudioFormat, ChannelLayout, ColorMetadata, FrameRate, InputId, PixelFormat, ProjectId,
@@ -137,11 +139,11 @@ impl Daemon {
         ProjectId::new(NonZeroU128::new(57).unwrap())
     }
 
-    fn connect_for_status(&self) -> (TcpSession, ProjectRecoveryStatusMessage) {
+    fn connect_as(&self, role: Role) -> TcpSession {
         let client = Client::new(ClientConfig::new(
             "autosave-test",
             ClientType::Integration,
-            Role::Admin,
+            role,
             "autosave-client",
             Self::project_id(),
         ))
@@ -150,6 +152,11 @@ impl Daemon {
         session
             .connect(self.address, Duration::from_secs(10))
             .unwrap();
+        session
+    }
+
+    fn connect_for_status(&self) -> (TcpSession, ProjectRecoveryStatusMessage) {
+        let mut session = self.connect_as(Role::Admin);
         let deadline = Instant::now() + WAIT;
         loop {
             assert!(
@@ -328,5 +335,213 @@ fn startup_refuses_autosave_recovery_when_a_journal_exists() {
     assert_eq!(
         fs::read(store.manifest_path()).unwrap(),
         b"{broken manifest"
+    );
+}
+
+fn send_project_recovery(
+    session: &mut TcpSession,
+    request_id: &str,
+    operation: ProjectRecoveryOperation,
+) {
+    session
+        .send_project_recovery_request(ProjectRecoveryRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            operation,
+        })
+        .unwrap();
+}
+
+fn receive_project_recovery(
+    session: &mut TcpSession,
+    request_id: &str,
+) -> Result<ProjectRecoveryResponse, fm_protocol::ErrorMessage> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "no project recovery answer for {request_id}"
+        );
+        match session.receive().unwrap() {
+            SessionEvent::ProjectRecoveryResponse { response }
+                if response.request_id == request_id =>
+            {
+                return Ok(response);
+            }
+            SessionEvent::ServerError(error) if error.request_id.as_deref() == Some(request_id) => {
+                return Err(error);
+            }
+            SessionEvent::Event { .. }
+            | SessionEvent::RuntimeEvent { .. }
+            | SessionEvent::CommandResult { .. }
+            | SessionEvent::ProjectRecoveryStatus { .. }
+            | SessionEvent::AudioMeters { .. }
+            | SessionEvent::StreamStatus { .. }
+            | SessionEvent::RecorderStatus { .. }
+            | SessionEvent::ReplayStatus { .. }
+            | SessionEvent::TitlePhases { .. }
+            | SessionEvent::SourceSyncStatus { .. }
+            | SessionEvent::HealthStatus { .. } => {}
+            other => panic!("unexpected event while awaiting recovery answer: {other:?}"),
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // status, autosave, save, busy, and permission refusals
+fn on_demand_recovery_status_autosave_and_save_answer_and_enforce_permissions() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("on-demand.freemix");
+    save_project(&path, "On Demand Show");
+    let store = ProjectStore::new(&path).unwrap();
+    let daemon = Daemon::start(&path, &[("FREEMIXD_AUTOSAVE_SECONDS", "0")]);
+    let mut session = daemon.connect_as(Role::Admin);
+
+    // Fresh bundle: status works even with no autosave generation.
+    send_project_recovery(&mut session, "status-0", ProjectRecoveryOperation::Status);
+    let response = receive_project_recovery(&mut session, "status-0").unwrap();
+    assert_eq!(response.protocol, CURRENT_PROTOCOL_VERSION);
+    assert_eq!(response.status.autosave_interval_seconds, 0);
+    assert_eq!(response.status.autosave_generations, 0);
+    assert_eq!(response.status.latest_autosave_generation, None);
+    assert_eq!(response.status.startup_recovered_generation, None);
+    assert_eq!(response.written_generation, None);
+    assert_eq!(response.saved_revision, None);
+
+    // An edit at revision 1 gives the autosave and save operations real state.
+    let command = session
+        .queue_command(
+            CommandPayload::RenameInput {
+                input: wire_input(1),
+                name: "Renamed Tone".into(),
+            },
+            "on-demand-rename",
+            None,
+            None,
+        )
+        .unwrap();
+    session.flush().unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < deadline, "rename result did not arrive");
+        if let SessionEvent::CommandResult { result, .. } = session.receive().unwrap() {
+            assert!(
+                matches!(&result, CommandResult::Accepted { id, revision, .. } if id == &command.id && *revision == 1),
+                "unexpected rename result {result:?}"
+            );
+            break;
+        }
+    }
+
+    send_project_recovery(
+        &mut session,
+        "autosave-1",
+        ProjectRecoveryOperation::Autosave,
+    );
+    let response = receive_project_recovery(&mut session, "autosave-1").unwrap();
+    let generation = response
+        .written_generation
+        .expect("autosave reports its generation");
+    assert_eq!(response.saved_revision, None);
+    assert_eq!(response.status.autosave_interval_seconds, 0);
+    assert!(response.status.autosave_generations >= 1);
+    assert!(
+        response
+            .status
+            .latest_autosave_generation
+            .is_some_and(|latest| latest >= generation)
+    );
+    let recovery = store.recover_autosave().unwrap();
+    let (recovered_generation, snapshot) = recovery
+        .recovered
+        .expect("autosave generation is recoverable");
+    assert_eq!(recovered_generation, generation);
+    assert_eq!(snapshot.position().revision, 1);
+    assert_eq!(snapshot.project().inputs()[0].name, "Renamed Tone");
+
+    send_project_recovery(&mut session, "save-1", ProjectRecoveryOperation::Save);
+    let response = receive_project_recovery(&mut session, "save-1").unwrap();
+    assert_eq!(response.saved_revision, Some(1));
+    assert_eq!(response.written_generation, None);
+    let manifest = store.load().unwrap();
+    assert_eq!(manifest.position().revision, 1);
+    assert_eq!(manifest.project().inputs()[0].name, "Renamed Tone");
+
+    // While a transition is in flight, an autosave now refuses with the
+    // retryable project_busy code instead of saving a torn position.
+    let fade = session
+        .queue_command(
+            CommandPayload::Fade {
+                duration_frames: 100,
+            },
+            "on-demand-fade",
+            None,
+            None,
+        )
+        .unwrap();
+    session.flush().unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        assert!(Instant::now() < deadline, "fade result did not arrive");
+        if let SessionEvent::CommandResult { result, .. } = session.receive().unwrap() {
+            assert!(
+                matches!(&result, CommandResult::Accepted { id, revision, .. } if id == &fade.id && *revision == 2),
+                "unexpected fade result {result:?}"
+            );
+            break;
+        }
+    }
+    let generations_before_busy = store.list_autosaves().unwrap().len();
+    send_project_recovery(
+        &mut session,
+        "busy-autosave",
+        ProjectRecoveryOperation::Autosave,
+    );
+    let busy = receive_project_recovery(&mut session, "busy-autosave")
+        .expect_err("work in flight refuses autosave now");
+    assert_eq!(busy.error.code, "project_busy");
+    assert!(busy.error.retryable);
+    assert_eq!(
+        store.list_autosaves().unwrap().len(),
+        generations_before_busy
+    );
+
+    // A Viewer may read status (and gets the on-demand answer) but cannot
+    // write an autosave generation or checkpoint the manifest.
+    let generations_before = store.list_autosaves().unwrap().len();
+    let mut viewer = daemon.connect_as(Role::Viewer);
+    send_project_recovery(
+        &mut viewer,
+        "viewer-status",
+        ProjectRecoveryOperation::Status,
+    );
+    let status = receive_project_recovery(&mut viewer, "viewer-status").unwrap();
+    assert!(status.written_generation.is_none());
+    assert_eq!(
+        status.status.autosave_generations as usize,
+        generations_before
+    );
+    for (request_id, operation) in [
+        ("viewer-autosave", ProjectRecoveryOperation::Autosave),
+        ("viewer-save", ProjectRecoveryOperation::Save),
+    ] {
+        send_project_recovery(&mut viewer, request_id, operation);
+        let error = receive_project_recovery(&mut viewer, request_id)
+            .expect_err("a Viewer must not write autosaves or checkpoints");
+        assert_eq!(error.error.code, "permission_denied");
+        assert!(!error.error.retryable);
+    }
+    assert_eq!(store.list_autosaves().unwrap().len(), generations_before);
+
+    // The admin session still sees the updated status.
+    send_project_recovery(&mut session, "status-1", ProjectRecoveryOperation::Status);
+    let refreshed = receive_project_recovery(&mut session, "status-1").unwrap();
+    assert_eq!(
+        refreshed.status.autosave_generations as usize,
+        generations_before
+    );
+    assert_eq!(
+        refreshed.status.server.engine_id,
+        response.status.server.engine_id
     );
 }

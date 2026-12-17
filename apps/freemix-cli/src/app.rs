@@ -1910,6 +1910,9 @@ pub fn run(command: Command) -> AppResult<()> {
         )?,
         Command::RemoteStatus { address } => remote::status(address)?,
         Command::RemoteDiagnostics { address } => remote::diagnostics(address)?,
+        Command::RemoteProjectRecovery { address, operation } => {
+            remote::project_recovery(address, operation)?;
+        }
         Command::RemoteClockControl {
             address,
             name,
@@ -8735,6 +8738,11 @@ Usage:
   freemix-cli input-screen-capture-status <show.freemix>
   freemix-cli remote-status <127.0.0.1:port>
   freemix-cli remote-diagnostics <127.0.0.1:port>
+  freemix-cli remote-project-recovery <127.0.0.1:port> status|autosave|save
+      Reads the served bundle's autosave and startup-recovery status, writes
+      one rotating autosave generation now, or checkpoints and compacts the
+      durable manifest now. Autosave and save need edit_project permission and
+      refuse with retryable project_busy while project work is in flight.
   freemix-cli remote-clock-control <127.0.0.1:port> <clock> start|pause|reset | set|adjust|preset <HH:MM:SS or seconds>
     operates one of the show's production clocks and prints its reading (SW-013, Protocol 2.150)
   freemix-cli remote-alert <127.0.0.1:port> <rule> acknowledge|silence <1..1440 minutes> | unsilence

@@ -149,6 +149,19 @@ pub trait DurableStore {
         Ok(())
     }
 
+    /// Writes one rotating autosave generation now and returns its number,
+    /// retaining at most `retain` generations, or `None` when the store has no
+    /// bundle. Unlike [`Self::write_autosave`], which hands the write to a
+    /// background job for the timer, this waits for the persistence worker so
+    /// an explicit request can answer with the generation it produced.
+    fn write_autosave_now(
+        &self,
+        _project: &StoredProject,
+        _retain: usize,
+    ) -> AppResult<Option<u64>> {
+        Ok(None)
+    }
+
     /// The served bundle's autosave generation count and newest generation,
     /// or `None` when the store has no bundle.
     fn autosave_status(&self) -> AppResult<Option<AutosaveStoreStatus>> {
@@ -402,9 +415,12 @@ enum Job {
         position: ProjectPosition,
     },
     /// Writes one rotating autosave generation on the persistence worker.
+    /// A reply is present for an explicit on-demand operation; the timer's
+    /// background write reports only through [`Finished`].
     Autosave {
         project: Box<StoredProject>,
         retain: usize,
+        reply: Option<Reply<u64>>,
     },
     Stage {
         revision: u64,
@@ -779,7 +795,17 @@ impl DurableStore for DurableJournal {
         self.queue(Job::Autosave {
             project: Box::new(project.clone()),
             retain,
+            reply: None,
         })
+    }
+
+    fn write_autosave_now(&self, project: &StoredProject, retain: usize) -> AppResult<Option<u64>> {
+        self.call(|reply| Job::Autosave {
+            project: Box::new(project.clone()),
+            retain,
+            reply: Some(reply),
+        })
+        .map(Some)
     }
 
     fn autosave_status(&self) -> AppResult<Option<AutosaveStoreStatus>> {
@@ -921,23 +947,40 @@ impl Worker<'_> {
                         result,
                     });
                 }
-                Job::Autosave { project, retain } => {
-                    match self.writer.project_store().write_autosave(&project, retain) {
-                        Ok(written) => eprintln!(
-                            "FREEMIXD_AUTOSAVE\tv=1\tautosave=written\tgeneration={}\trevision={}\tpruned={}",
-                            written.generation,
-                            project.position().revision,
-                            written.pruned.len()
-                        ),
-                        Err(error) => eprintln!(
-                            "FREEMIXD_AUTOSAVE\tv=1\tautosave=failed\trevision={}\terror={error}",
-                            project.position().revision
-                        ),
+                Job::Autosave {
+                    project,
+                    retain,
+                    reply,
+                } => {
+                    let result = match self.writer.project_store().write_autosave(&project, retain)
+                    {
+                        Ok(written) => {
+                            eprintln!(
+                                "FREEMIXD_AUTOSAVE\tv=1\tautosave=written\tgeneration={}\trevision={}\tpruned={}",
+                                written.generation,
+                                project.position().revision,
+                                written.pruned.len()
+                            );
+                            Ok(written.generation)
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                "FREEMIXD_AUTOSAVE\tv=1\tautosave=failed\trevision={}\terror={error}",
+                                project.position().revision
+                            );
+                            Err(error.to_string())
+                        }
+                    };
+                    if let Some(reply) = reply {
+                        let _ = reply.send(result.map_err(|error| {
+                            WorkerError::Failure(format!("autosave failed: {error}"))
+                        }));
+                    } else {
+                        let _ = finished.send(Finished {
+                            background: Background::Autosave,
+                            result: Ok(()),
+                        });
                     }
-                    let _ = finished.send(Finished {
-                        background: Background::Autosave,
-                        result: Ok(()),
-                    });
                 }
                 Job::Stage {
                     revision,

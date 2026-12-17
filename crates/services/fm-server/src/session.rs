@@ -4,8 +4,9 @@ use fm_auth::{AuthorizationDenial, CommandClass, Policy, Principal};
 use fm_control::RequiredClasses;
 use fm_protocol::{
     ClockControlRequest, CommandMessage, DiagnosticsRequest, EngineIdentity, EventCursor,
-    MultiviewFrameRequest, MultiviewOperation, MultiviewRequest, ProtocolVersion,
-    ReplayPreviewRequest, ScenePreviewRequest, TitlePreviewRequest,
+    MultiviewFrameRequest, MultiviewOperation, MultiviewRequest, ProjectRecoveryOperation,
+    ProjectRecoveryRequest, ProtocolVersion, ReplayPreviewRequest, ScenePreviewRequest,
+    TitlePreviewRequest,
 };
 
 use crate::{RateLimit, SessionLimits};
@@ -227,6 +228,52 @@ impl Session {
         self.ensure_connected()?;
         self.policy
             .authorize(&self.principal, CommandClass::ViewStatus)?;
+        if request.protocol != self.protocol {
+            return Err(SessionError::ProtocolMismatch {
+                expected: self.protocol,
+                received: request.protocol,
+            });
+        }
+        if encoded_bytes > self.limits.max_command_bytes {
+            return Err(SessionError::CommandTooLarge {
+                size: encoded_bytes,
+                maximum: self.limits.max_command_bytes,
+            });
+        }
+        if !self
+            .inbound_window
+            .has_capacity(now_ms, self.limits.inbound_commands)
+        {
+            return Err(SessionError::InboundRateLimited);
+        }
+        self.inbound_window.record();
+        Ok(())
+    }
+
+    /// Authorizes and accounts for one on-demand project recovery operation
+    /// (RC-012, Protocol 2.189): reading the status requires
+    /// [`CommandClass::ViewStatus`], while writing an autosave generation or
+    /// checkpointing the manifest requires [`CommandClass::EditProject`].
+    /// The request counts against the inbound command rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session, authorization, protocol, size, or rate error when
+    /// the operation cannot be admitted.
+    pub fn admit_project_recovery(
+        &mut self,
+        request: &ProjectRecoveryRequest,
+        encoded_bytes: usize,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        self.ensure_connected()?;
+        let class = match request.operation {
+            ProjectRecoveryOperation::Status => CommandClass::ViewStatus,
+            ProjectRecoveryOperation::Autosave | ProjectRecoveryOperation::Save => {
+                CommandClass::EditProject
+            }
+        };
+        self.policy.authorize(&self.principal, class)?;
         if request.protocol != self.protocol {
             return Err(SessionError::ProtocolMismatch {
                 expected: self.protocol,

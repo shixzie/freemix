@@ -527,28 +527,23 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
         }
         WireMessage::ProjectRecoveryStatus(message) => {
             record.kind("project_recovery_status");
-            encode_server_identity(&mut record, &message.server)?;
-            record.field(
-                "autosave_interval_seconds",
-                message.autosave_interval_seconds,
-            )?;
-            record.field("autosave_generations", message.autosave_generations)?;
-            record.optional(
-                "latest_autosave_generation",
-                message.latest_autosave_generation,
-            )?;
-            record.optional(
-                "startup_recovered_generation",
-                message.startup_recovered_generation,
-            )?;
-            record.optional(
-                "startup_recovered_revision",
-                message.startup_recovered_revision,
-            )?;
-            record.field(
-                "startup_rejected_generations",
-                message.startup_rejected_generations,
-            )?;
+            encode_project_recovery_status(&mut record, message)?;
+        }
+        WireMessage::ProjectRecoveryRequest(message) => {
+            record.kind("project_recovery_request");
+            record.field("protocol", message.protocol)?;
+            validate_request_id(&message.request_id)?;
+            record.field_str("request_id", &message.request_id)?;
+            record.field_str("operation", message.operation.token())?;
+        }
+        WireMessage::ProjectRecoveryResponse(message) => {
+            record.kind("project_recovery_response");
+            record.field("protocol", message.protocol)?;
+            validate_request_id(&message.request_id)?;
+            record.field_str("request_id", &message.request_id)?;
+            encode_project_recovery_status(&mut record, &message.status)?;
+            record.optional("written_generation", message.written_generation)?;
+            record.optional("saved_revision", message.saved_revision)?;
         }
         WireMessage::ClockControlRequest(message) => {
             encode_clock_control_request(&mut record, message)?;
@@ -4445,6 +4440,34 @@ fn encode_capability_summary(
     record.field("capability_available", summary.available)?;
     record.field("capability_degraded", summary.degraded)?;
     record.field("capability_unavailable", summary.unavailable)
+}
+
+fn encode_project_recovery_status(
+    record: &mut Record,
+    message: &crate::ProjectRecoveryStatusMessage,
+) -> Result<(), CodecError> {
+    encode_server_identity(record, &message.server)?;
+    record.field(
+        "autosave_interval_seconds",
+        message.autosave_interval_seconds,
+    )?;
+    record.field("autosave_generations", message.autosave_generations)?;
+    record.optional(
+        "latest_autosave_generation",
+        message.latest_autosave_generation,
+    )?;
+    record.optional(
+        "startup_recovered_generation",
+        message.startup_recovered_generation,
+    )?;
+    record.optional(
+        "startup_recovered_revision",
+        message.startup_recovered_revision,
+    )?;
+    record.field(
+        "startup_rejected_generations",
+        message.startup_rejected_generations,
+    )
 }
 
 fn encode_diagnostics_request(

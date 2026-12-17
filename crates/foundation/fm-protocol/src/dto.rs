@@ -4100,6 +4100,65 @@ pub struct ProjectRecoveryStatusMessage {
     pub startup_rejected_generations: u32,
 }
 
+/// The on-demand project recovery operation (RC-012, Protocol 2.189).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ProjectRecoveryOperation {
+    /// Report the bundle's autosave generations and startup recovery.
+    Status,
+    /// Write one rotating autosave generation now.
+    Autosave,
+    /// Checkpoint the durable manifest and compact the journal now.
+    Save,
+}
+
+impl ProjectRecoveryOperation {
+    /// Every operation, in operator order.
+    pub const ALL: [Self; 3] = [Self::Status, Self::Autosave, Self::Save];
+
+    /// The wire token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Autosave => "autosave",
+            Self::Save => "save",
+        }
+    }
+
+    /// Parses [`Self::token`].
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|operation| operation.token() == token)
+    }
+}
+
+/// A client's on-demand project recovery operation (RC-012, Protocol 2.189).
+/// `status` needs `view_status`; `autosave` and `save` need `edit_project`.
+/// The answer is a [`ProjectRecoveryResponse`] with the same `request_id`, or
+/// an `error` naming it (`project_busy` is retryable when work is in flight).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectRecoveryRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: String,
+    pub operation: ProjectRecoveryOperation,
+}
+
+/// The answer to a [`ProjectRecoveryRequest`]: the current autosave and
+/// startup-recovery status, plus the generation or revision an `autosave` or
+/// `save` operation produced.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectRecoveryResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: String,
+    pub status: ProjectRecoveryStatusMessage,
+    /// New generation written by an `autosave` operation.
+    pub written_generation: Option<u64>,
+    /// Manifest revision checkpointed by a `save` operation.
+    pub saved_revision: Option<u64>,
+}
+
 // A snapshot is sent once per (re)connection, so its inline size is not worth
 // boxing every exact-contract construction site for.
 #[allow(clippy::large_enum_variant)]
@@ -4166,6 +4225,11 @@ pub enum WireMessage {
     /// The served project's autosave and startup-recovery state (RC-012,
     /// Protocol 2.188), sent once per connection after its initial sync.
     ProjectRecoveryStatus(ProjectRecoveryStatusMessage),
+    /// A client's on-demand project recovery status, autosave, or save
+    /// (RC-012, Protocol 2.189).
+    ProjectRecoveryRequest(ProjectRecoveryRequest),
+    /// The answer to a [`ProjectRecoveryRequest`].
+    ProjectRecoveryResponse(ProjectRecoveryResponse),
     /// A client's production-clock timer control (SW-013, Protocol 2.150).
     ClockControlRequest(crate::ClockControlRequest),
     /// The daemon's answer to a production-clock control request.

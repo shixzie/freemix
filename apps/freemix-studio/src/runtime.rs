@@ -158,6 +158,14 @@ pub struct StudioRuntime {
     clocks_request: Option<(String, std::time::Instant)>,
     /// The latest clock refusal or request failure the window shows.
     clocks_error: Option<String>,
+    /// The served project's latest autosave and startup-recovery status
+    /// (RC-012, Protocol 2.188/2.189), from an initial sync or on-demand answer.
+    project_recovery: Option<fm_protocol::ProjectRecoveryStatusMessage>,
+    /// The project recovery request ID awaiting an answer, and when it was
+    /// sent, if one is in flight.
+    project_recovery_request: Option<(String, std::time::Instant)>,
+    /// The latest project recovery refusal or request failure.
+    project_recovery_error: Option<String>,
     /// The latest frozen-input PNG the daemon exported (SW-016).
     frozen_still: Option<FrozenStillCapture>,
     /// The frozen-still request ID awaiting an answer, and when it was sent,
@@ -303,6 +311,9 @@ impl StudioRuntime {
             clocks: Vec::new(),
             clocks_request: None,
             clocks_error: None,
+            project_recovery: None,
+            project_recovery_request: None,
+            project_recovery_error: None,
             frozen_still: None,
             still_request: None,
             still_error: None,
@@ -809,6 +820,100 @@ impl StudioRuntime {
         }
         self.clocks.clone_from(&response.production_clocks);
         self.clocks_error = None;
+    }
+
+    /// The served project's latest autosave and startup-recovery status
+    /// (RC-012).
+    #[must_use]
+    pub(crate) const fn project_recovery(
+        &self,
+    ) -> Option<&fm_protocol::ProjectRecoveryStatusMessage> {
+        self.project_recovery.as_ref()
+    }
+
+    /// The latest project recovery refusal or request failure, if any.
+    #[must_use]
+    pub(crate) fn project_recovery_error(&self) -> Option<&str> {
+        self.project_recovery_error.as_deref()
+    }
+
+    /// Whether an on-demand project recovery request is awaiting its answer.
+    #[must_use]
+    pub(crate) fn project_recovery_pending(&self) -> bool {
+        self.project_recovery_request.is_some()
+    }
+
+    /// Asks the daemon for one on-demand project recovery operation (RC-012,
+    /// Protocol 2.189): status, an autosave generation, or a manifest
+    /// checkpoint. The answer arrives as
+    /// [`SessionEvent::ProjectRecoveryResponse`] and is applied with
+    /// [`Self::apply_project_recovery_response`].
+    pub(crate) fn request_project_recovery(
+        &mut self,
+        operation: fm_protocol::ProjectRecoveryOperation,
+    ) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !self.session.is_connected() {
+            self.project_recovery_request = None;
+            self.project_recovery_error = Some("the control connection is not ready".to_owned());
+            return false;
+        }
+        if let Some((_, sent_at)) = &self.project_recovery_request {
+            if sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            self.project_recovery_request = None;
+        }
+        let request_id = format!(
+            "studio-project-recovery-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent = self.transport == ControlTransport::Tcp
+            && self
+                .session
+                .send_project_recovery_request(fm_protocol::ProjectRecoveryRequest {
+                    protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                    request_id: request_id.clone(),
+                    operation,
+                })
+                .is_ok();
+        if sent {
+            self.project_recovery_request = Some((request_id, std::time::Instant::now()));
+            self.project_recovery_error = None;
+        } else {
+            self.project_recovery_error =
+                Some("the project recovery request could not be sent".to_owned());
+        }
+        sent
+    }
+
+    /// Applies one answered project recovery operation (RC-012): the response
+    /// carries the bundle's latest status and the generation or saved revision.
+    pub(crate) fn apply_project_recovery_response(
+        &mut self,
+        response: &fm_protocol::ProjectRecoveryResponse,
+    ) {
+        if self
+            .project_recovery_request
+            .as_ref()
+            .is_some_and(|(request_id, _)| request_id == &response.request_id)
+        {
+            self.project_recovery_request = None;
+        }
+        self.project_recovery = Some(response.status.clone());
+        self.project_recovery_error = None;
+    }
+
+    /// Records a refusal or failure for one project recovery request.
+    pub(crate) fn apply_project_recovery_error(&mut self, request_id: &str, message: String) {
+        if self
+            .project_recovery_request
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == request_id)
+        {
+            self.project_recovery_request = None;
+            self.project_recovery_error = Some(message);
+        }
     }
 
     /// Operates one production clock (SW-013, Protocol 2.150) without

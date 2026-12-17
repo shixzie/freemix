@@ -153,18 +153,43 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
             WireMessage::DiagnosticsResponse(decode_diagnostics_response(&mut fields)?)
         }
         "project_recovery_status" => {
-            WireMessage::ProjectRecoveryStatus(crate::ProjectRecoveryStatusMessage {
-                server: decode_server_identity(&mut fields)?,
-                autosave_interval_seconds: fields.canonical_u32("autosave_interval_seconds")?,
-                autosave_generations: fields.canonical_u32("autosave_generations")?,
-                latest_autosave_generation: fields
-                    .canonical_optional("latest_autosave_generation")?,
-                startup_recovered_generation: fields
-                    .canonical_optional("startup_recovered_generation")?,
-                startup_recovered_revision: fields
-                    .canonical_optional("startup_recovered_revision")?,
-                startup_rejected_generations: fields
-                    .canonical_u32("startup_rejected_generations")?,
+            WireMessage::ProjectRecoveryStatus(decode_project_recovery_status(&mut fields)?)
+        }
+        "project_recovery_request" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            let token = fields.required("operation")?;
+            let operation = crate::ProjectRecoveryOperation::from_token(&token).ok_or(
+                CodecError::InvalidField {
+                    field: "operation",
+                    value: token,
+                },
+            )?;
+            WireMessage::ProjectRecoveryRequest(crate::ProjectRecoveryRequest {
+                protocol,
+                request_id,
+                operation,
+            })
+        }
+        "project_recovery_response" => {
+            let protocol = fields.required("protocol")?;
+            let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+                field: "protocol",
+                value: protocol,
+            })?;
+            let request_id = fields.required("request_id")?;
+            validate_request_id(&request_id)?;
+            WireMessage::ProjectRecoveryResponse(crate::ProjectRecoveryResponse {
+                protocol,
+                request_id,
+                status: decode_project_recovery_status(&mut fields)?,
+                written_generation: fields.canonical_optional("written_generation")?,
+                saved_revision: fields.canonical_optional("saved_revision")?,
             })
         }
         "clock_control_request" => {
@@ -5124,6 +5149,20 @@ fn decode_health_alert_request(
                 value: action,
             },
         )?,
+    })
+}
+
+fn decode_project_recovery_status(
+    fields: &mut Fields,
+) -> Result<crate::ProjectRecoveryStatusMessage, CodecError> {
+    Ok(crate::ProjectRecoveryStatusMessage {
+        server: decode_server_identity(fields)?,
+        autosave_interval_seconds: fields.canonical_u32("autosave_interval_seconds")?,
+        autosave_generations: fields.canonical_u32("autosave_generations")?,
+        latest_autosave_generation: fields.canonical_optional("latest_autosave_generation")?,
+        startup_recovered_generation: fields.canonical_optional("startup_recovered_generation")?,
+        startup_recovered_revision: fields.canonical_optional("startup_recovered_revision")?,
+        startup_rejected_generations: fields.canonical_u32("startup_rejected_generations")?,
     })
 }
 

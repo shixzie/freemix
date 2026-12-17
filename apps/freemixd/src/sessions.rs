@@ -2269,6 +2269,12 @@ fn raw_principal(principal: &Principal, peer: u64) -> Principal {
     }
 }
 
+struct ProjectRecoveryFailure {
+    code: &'static str,
+    message: String,
+    retryable: bool,
+}
+
 enum DispatchError {
     Peer,
     Daemon(Box<dyn std::error::Error>),
@@ -2886,12 +2892,24 @@ impl Runtime<'_> {
     /// Protocol 2.188), sent at the end of each non-Web connection's initial
     /// sync.
     fn project_recovery_status(&self) -> fm_protocol::ProjectRecoveryStatusMessage {
-        let status = self
-            .store
-            .autosave_status()
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        self.project_recovery_status_result().unwrap_or_else(|_| {
+            self.recovery_status_with(fm_daemon_journal::AutosaveStoreStatus::default())
+        })
+    }
+
+    /// The status with its autosave store read propagated, for an explicit
+    /// status request (RC-012, Protocol 2.189).
+    fn project_recovery_status_result(
+        &self,
+    ) -> crate::AppResult<fm_protocol::ProjectRecoveryStatusMessage> {
+        let status = self.store.autosave_status()?.unwrap_or_default();
+        Ok(self.recovery_status_with(status))
+    }
+
+    fn recovery_status_with(
+        &self,
+        status: fm_daemon_journal::AutosaveStoreStatus,
+    ) -> fm_protocol::ProjectRecoveryStatusMessage {
         fm_protocol::ProjectRecoveryStatusMessage {
             server: self.authority.clone(),
             autosave_interval_seconds: self.autosave_interval_seconds,
@@ -2903,6 +2921,103 @@ impl Runtime<'_> {
                 .startup_recovery
                 .map_or(0, |recovery| recovery.rejected),
         }
+    }
+
+    /// Executes one admitted on-demand project recovery operation (RC-012,
+    /// Protocol 2.189). An autosave or save captures an idle engine snapshot
+    /// just as the timer and shutdown checkpoint do; work in flight refuses
+    /// with a retryable `project_busy` instead of saving a torn position.
+    fn project_recovery_response(
+        &self,
+        request: &fm_protocol::ProjectRecoveryRequest,
+        durable: &mut StoredProject,
+    ) -> Result<fm_protocol::ProjectRecoveryResponse, ProjectRecoveryFailure> {
+        let snapshot = match request.operation {
+            fm_protocol::ProjectRecoveryOperation::Status => None,
+            fm_protocol::ProjectRecoveryOperation::Autosave
+            | fm_protocol::ProjectRecoveryOperation::Save => {
+                match self.control.borrow().idle_engine_snapshot() {
+                    Ok(snapshot) => Some(snapshot),
+                    Err(fm_engine::SnapshotError::WorkInFlight) => {
+                        return Err(ProjectRecoveryFailure {
+                            code: "project_busy",
+                            message: "project work is in flight; retry the recovery operation"
+                                .into(),
+                            retryable: true,
+                        });
+                    }
+                    Err(error) => {
+                        return Err(ProjectRecoveryFailure {
+                            code: "project_unavailable",
+                            message: error.to_string(),
+                            retryable: false,
+                        });
+                    }
+                }
+            }
+        };
+        let mut written_generation = None;
+        let mut saved_revision = None;
+        match request.operation {
+            fm_protocol::ProjectRecoveryOperation::Status => {}
+            fm_protocol::ProjectRecoveryOperation::Autosave => {
+                let snapshot = snapshot.ok_or_else(|| ProjectRecoveryFailure {
+                    code: "project_unavailable",
+                    message: "no idle snapshot was captured".into(),
+                    retryable: false,
+                })?;
+                let project = crate::command_window::stored_project_checkpoint(durable, &snapshot)
+                    .map_err(|error| ProjectRecoveryFailure {
+                        code: "autosave_failed",
+                        message: error.to_string(),
+                        retryable: false,
+                    })?;
+                written_generation = self
+                    .store
+                    .write_autosave_now(&project, crate::autosave::AUTOSAVE_RETAINED_GENERATIONS)
+                    .map_err(|error| ProjectRecoveryFailure {
+                        code: "autosave_failed",
+                        message: error.to_string(),
+                        retryable: false,
+                    })?;
+            }
+            fm_protocol::ProjectRecoveryOperation::Save => {
+                let snapshot = snapshot.ok_or_else(|| ProjectRecoveryFailure {
+                    code: "project_unavailable",
+                    message: "no idle snapshot was captured".into(),
+                    retryable: false,
+                })?;
+                let project = crate::command_window::stored_project_checkpoint(durable, &snapshot)
+                    .map_err(|error| ProjectRecoveryFailure {
+                        code: "save_failed",
+                        message: error.to_string(),
+                        retryable: false,
+                    })?;
+                self.store
+                    .checkpoint(&project)
+                    .map_err(|error| ProjectRecoveryFailure {
+                        code: "save_failed",
+                        message: error.to_string(),
+                        retryable: false,
+                    })?;
+                saved_revision = Some(project.position().revision);
+                *durable = project;
+            }
+        }
+        let status =
+            self.project_recovery_status_result()
+                .map_err(|error| ProjectRecoveryFailure {
+                    code: "recovery_unavailable",
+                    message: error.to_string(),
+                    retryable: false,
+                })?;
+        Ok(fm_protocol::ProjectRecoveryResponse {
+            protocol: request.protocol,
+            request_id: request.request_id.clone(),
+            status,
+            written_generation,
+            saved_revision,
+        })
     }
 
     /// One title's data-binding preview state for a read-only status request
@@ -3382,6 +3497,39 @@ impl Runtime<'_> {
                         current_revision: Some(
                             self.control.borrow().diagnostics().current_revision,
                         ),
+                        error: structured_session_error(&error),
+                    }),
+                };
+                peer.reply(response)?;
+                Ok(())
+            }
+            WireMessage::ProjectRecoveryRequest(request) => {
+                let encoded_bytes =
+                    encode_line(&WireMessage::ProjectRecoveryRequest(request.clone()))
+                        .map_err(|_| ())?
+                        .len();
+                let current_revision = self.control.borrow().diagnostics().current_revision;
+                let admitted = peer
+                    .session_mut()
+                    .map_err(|_| DispatchError::Peer)?
+                    .admit_project_recovery(&request, encoded_bytes, now_millis().map_err(|_| ())?);
+                let response = match admitted {
+                    Ok(()) => match self.project_recovery_response(&request, durable) {
+                        Ok(answer) => WireMessage::ProjectRecoveryResponse(answer),
+                        Err(failure) => WireMessage::Error(ErrorMessage {
+                            request_id: Some(request.request_id),
+                            current_revision: Some(current_revision),
+                            error: StructuredError {
+                                code: failure.code.into(),
+                                message: failure.message,
+                                fields: Vec::new(),
+                                retryable: failure.retryable,
+                            },
+                        }),
+                    },
+                    Err(error) => WireMessage::Error(ErrorMessage {
+                        request_id: Some(request.request_id),
+                        current_revision: Some(current_revision),
                         error: structured_session_error(&error),
                     }),
                 };

@@ -94,6 +94,10 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         t("el estado actual no lo permite"),
     ),
     (
+        Msg::ReasonRecoveryPending,
+        t("espera a que termine la solicitud de recuperación"),
+    ),
+    (
         Msg::ReasonProjectLocked,
         t("el proyecto está bloqueado contra ediciones"),
     ),
@@ -600,6 +604,46 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::FileSavedByDaemon,
         t("El daemon guarda el show tras cada edición aceptada."),
+    ),
+    (Msg::FileRecoveryHeading, t("Recuperación del proyecto")),
+    (
+        Msg::FileRecoveryUnavailable,
+        t("Aún no se ha leído el estado de autoguardado ni de recuperación al inicio."),
+    ),
+    (
+        Msg::FileRecoveryDetails,
+        plural(
+            "Autoguardado cada {seconds} s · {count} generación guardada · última {latest}",
+            "Autoguardado cada {seconds} s · {count} generaciones guardadas · última {latest}",
+        ),
+    ),
+    (
+        Msg::FileRecoveryStartup,
+        t(
+            "El inicio restauró la generación de autoguardado {generation} en la revisión {revision}; se omitieron {rejected} generación(es) reciente(s) no válida(s).",
+        ),
+    ),
+    (
+        Msg::FileRecoveryRefresh,
+        t("Actualizar estado de recuperación"),
+    ),
+    (
+        Msg::FileRecoveryRefreshHover,
+        t("Leer del daemon el estado de autoguardado y recuperación inicial del paquete servido"),
+    ),
+    (Msg::FileRecoveryAutosave, t("Escribir autoguardado ahora")),
+    (
+        Msg::FileRecoveryAutosaveHover,
+        t("Pedir al daemon que escriba ahora una generación de autoguardado rotativa"),
+    ),
+    (Msg::FileRecoverySave, t("Guardar proyecto ahora")),
+    (
+        Msg::FileRecoverySaveHover,
+        t("Pedir al daemon que consolide y compacte ahora el manifiesto duradero del proyecto"),
+    ),
+    (
+        Msg::FileRecoveryPending,
+        t("Solicitud de recuperación en curso…"),
     ),
     (Msg::FileQuit, t("Salir de FreeMix Studio")),
     (

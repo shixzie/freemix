@@ -12,6 +12,7 @@ use egui::{Button, RichText, Ui, Vec2};
 use fm_protocol::{WireRecorderSlot, WireStingerSlotId, WireStreamTargetId};
 use fm_types::InputId;
 
+use crate::StudioConnectionStatus;
 use crate::dock::{
     DockLayout, LayoutPreset, NamedLayout, PanelId, PopOut, ToolWindow, WindowGeometry,
 };
@@ -480,9 +481,11 @@ impl StudioShell {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
             let l = self.locale;
-            ui.menu_button(l.text(Msg::MenuFile), |ui| self.file_menu(ui, state))
-                .response
-                .on_hover_text(l.text(Msg::MenuFileHover));
+            ui.menu_button(l.text(Msg::MenuFile), |ui| {
+                self.file_menu(ui, state, intents);
+            })
+            .response
+            .on_hover_text(l.text(Msg::MenuFileHover));
             ui.menu_button(l.text(Msg::MenuEdit), |ui| {
                 self.edit_menu(ui, state, intents);
             })
@@ -509,7 +512,7 @@ impl StudioShell {
         });
     }
 
-    fn file_menu(&mut self, ui: &mut Ui, state: &StudioUiState) {
+    fn file_menu(&mut self, ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<StudioIntent>) {
         let l = self.locale;
         ui.set_min_width(240.0);
         match &state.view {
@@ -541,6 +544,8 @@ impl StudioShell {
                 .color(muted_color()),
         );
         ui.separator();
+        self.recovery_menu(ui, state, intents);
+        ui.separator();
         if ui
             .add(
                 Button::new(l.text(Msg::MenuPreferences)).shortcut_text(
@@ -560,6 +565,133 @@ impl StudioShell {
             .clicked()
         {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one block: status lines and three operations
+    fn recovery_menu(
+        &mut self,
+        ui: &mut Ui,
+        state: &StudioUiState,
+        intents: &mut Vec<StudioIntent>,
+    ) {
+        let l = self.locale;
+        heading(ui, l.text(Msg::FileRecoveryHeading));
+        if let Some(status) = &state.project_recovery {
+            let latest = status.latest_autosave_generation.map_or_else(
+                || l.text(Msg::None).to_owned(),
+                |generation| generation.to_string(),
+            );
+            ui.label(
+                RichText::new(l.format(
+                    Msg::FileRecoveryDetails,
+                    &[
+                        (
+                            "seconds",
+                            Arg::Plain(u64::from(status.autosave_interval_seconds)),
+                        ),
+                        ("count", Arg::Count(u64::from(status.autosave_generations))),
+                        ("latest", Arg::Str(&latest)),
+                    ],
+                ))
+                .size(crate::theme::legible(10.5))
+                .color(text_color()),
+            );
+            if let Some(generation) = status.startup_recovered_generation {
+                let revision = status.startup_recovered_revision.map_or_else(
+                    || l.text(Msg::None).to_owned(),
+                    |revision| revision.to_string(),
+                );
+                ui.label(
+                    RichText::new(l.format(
+                        Msg::FileRecoveryStartup,
+                        &[
+                            ("generation", Arg::Plain(generation)),
+                            ("revision", Arg::Str(&revision)),
+                            (
+                                "rejected",
+                                Arg::Plain(u64::from(status.startup_rejected_generations)),
+                            ),
+                        ],
+                    ))
+                    .size(crate::theme::legible(10.5))
+                    .color(text_color()),
+                );
+            }
+        } else {
+            ui.label(
+                RichText::new(l.text(Msg::FileRecoveryUnavailable))
+                    .size(crate::theme::legible(10.5))
+                    .color(muted_color()),
+            );
+        }
+        if let Some(error) = &state.project_recovery_error {
+            ui.label(
+                RichText::new(error)
+                    .size(crate::theme::legible(10.5))
+                    .color(Tone::Fault.color()),
+            );
+        }
+        if state.project_recovery_pending {
+            ui.label(
+                RichText::new(l.text(Msg::FileRecoveryPending))
+                    .size(crate::theme::legible(10.5))
+                    .color(muted_color()),
+            );
+        }
+        let pending = state.project_recovery_pending;
+        let pending_reason = l.text(Msg::ReasonRecoveryPending);
+        let recovery_ready = state.connection_status == StudioConnectionStatus::Ready && !pending;
+        if item(
+            ui,
+            recovery_ready,
+            l.text(Msg::FileRecoveryRefresh),
+            None,
+            l.text(Msg::FileRecoveryRefreshHover),
+            if pending {
+                pending_reason
+            } else {
+                unavailable_reason(state, Capability::EditProject)
+            },
+        ) {
+            intents.push(StudioIntent::RequestProjectRecovery {
+                operation: fm_protocol::ProjectRecoveryOperation::Status,
+            });
+            ui.close();
+        }
+        if item(
+            ui,
+            recovery_ready && project_editing_available(state),
+            l.text(Msg::FileRecoveryAutosave),
+            None,
+            l.text(Msg::FileRecoveryAutosaveHover),
+            if pending {
+                pending_reason
+            } else {
+                unavailable_reason(state, Capability::EditProject)
+            },
+        ) {
+            intents.push(StudioIntent::RequestProjectRecovery {
+                operation: fm_protocol::ProjectRecoveryOperation::Autosave,
+            });
+            ui.close();
+        }
+        if item(
+            ui,
+            recovery_ready && project_editing_available(state),
+            l.text(Msg::FileRecoverySave),
+            None,
+            l.text(Msg::FileRecoverySaveHover),
+            if pending {
+                pending_reason
+            } else {
+                unavailable_reason(state, Capability::EditProject)
+            },
+        ) {
+            intents.push(StudioIntent::RequestProjectRecovery {
+                operation: fm_protocol::ProjectRecoveryOperation::Save,
+            });
+            ui.close();
         }
     }
 

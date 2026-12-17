@@ -405,6 +405,11 @@ pub enum StudioIntent {
     /// Asks the daemon for every production clock's reading (SW-013,
     /// Protocol 2.149); the reply updates [`StudioUiState::clocks`].
     RequestClocks,
+    /// Runs one on-demand project recovery operation (RC-012, Protocol 2.189):
+    /// status, autosave, or save.
+    RequestProjectRecovery {
+        operation: fm_protocol::ProjectRecoveryOperation,
+    },
     /// Re-reads the supervised project bundle's recorder track maps
     /// (AU-010); the result updates [`StudioUiState::recorder_track_maps`].
     RefreshRecorderTracks,
@@ -982,6 +987,14 @@ pub struct StudioUiState {
     /// The latest clock refusal or request failure the clocks window
     /// shows, if any.
     pub clocks_error: Option<String>,
+    /// The served project's latest autosave and startup-recovery status
+    /// (RC-012, Protocol 2.188/2.189), from an initial sync record or an
+    /// on-demand status/autosave/save answer.
+    pub project_recovery: Option<fm_protocol::ProjectRecoveryStatusMessage>,
+    /// The latest project recovery refusal or request failure, if any.
+    pub project_recovery_error: Option<String>,
+    /// Whether an on-demand project recovery request is awaiting its answer.
+    pub project_recovery_pending: bool,
     /// The latest frozen-input PNG the daemon exported (SW-016).
     pub frozen_still: Option<FrozenStillCapture>,
     /// The latest frozen-still request refusal, if any.
@@ -1146,6 +1159,9 @@ impl StudioUiState {
             health: None,
             clocks: Vec::new(),
             clocks_error: None,
+            project_recovery: None,
+            project_recovery_error: None,
+            project_recovery_pending: false,
             frozen_still: None,
             frozen_still_error: None,
             alias_effects: std::collections::BTreeMap::new(),

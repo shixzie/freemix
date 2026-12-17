@@ -10,9 +10,9 @@ use fm_client::{Client, ClientConfig, ConnectionState, Intake, Outbound};
 use fm_protocol::{
     CURRENT_PROTOCOL_VERSION, ClientType, CommandPayload, CommandResult, DiagnosticsRequest,
     DiagnosticsResponse, EventPayload, FadeToBlackState, FrozenStillRequest, HandshakeOutcome,
-    HandshakeRequest, HeartbeatMessage, MAX_LINE_BYTES, Role, RuntimeLifecycleEvent,
-    ServerIdentity, StreamRealizedState, StreamStatusMessage, WireMessage, decode_line,
-    encode_line,
+    HandshakeRequest, HeartbeatMessage, MAX_LINE_BYTES, ProjectRecoveryOperation,
+    ProjectRecoveryRequest, ProjectRecoveryResponse, Role, RuntimeLifecycleEvent, ServerIdentity,
+    StreamRealizedState, StreamStatusMessage, WireMessage, decode_line, encode_line,
 };
 use fm_types::{InputId, ProjectId};
 use fm_ui_model::{ManualTransitionStatus, ProjectState};
@@ -182,6 +182,89 @@ pub fn clock_control(
             _ => {}
         }
     }
+}
+
+/// Executes one on-demand project recovery operation on the daemon (RC-012,
+/// Protocol 2.189): report the served bundle's autosave and startup-recovery
+/// status, write an autosave generation now, or checkpoint the manifest now.
+pub fn project_recovery(
+    address: SocketAddr,
+    operation: ProjectRecoveryOperation,
+) -> RemoteResult<()> {
+    let role = match operation {
+        ProjectRecoveryOperation::Status => Role::Viewer,
+        ProjectRecoveryOperation::Autosave | ProjectRecoveryOperation::Save => Role::Graphics,
+    };
+    let mut remote = Remote::connect(address, role)?;
+    let request_id = format!("cli-project-recovery-{}", unique_client_id()?);
+    remote.write(&WireMessage::ProjectRecoveryRequest(
+        ProjectRecoveryRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.clone(),
+            operation,
+        },
+    ))?;
+    let deadline = Instant::now() + REMOTE_IO_TIMEOUT;
+    loop {
+        match remote.read_until(deadline)? {
+            WireMessage::ProjectRecoveryResponse(response) if response.request_id == request_id => {
+                if response.protocol != CURRENT_PROTOCOL_VERSION
+                    || response.status.server != remote.server
+                {
+                    return Err(RemoteFailure(
+                        "project recovery response does not match the request".into(),
+                    )
+                    .into());
+                }
+                validate_project_recovery_response(operation, &response)?;
+                print_project_recovery(operation, &response);
+                return Ok(());
+            }
+            WireMessage::Error(error) => return Err(protocol_error(&error.error).into()),
+            message @ (WireMessage::Event(_) | WireMessage::RuntimeEvent(_)) => {
+                remote.client.intake(message)?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_project_recovery_response(
+    operation: ProjectRecoveryOperation,
+    response: &ProjectRecoveryResponse,
+) -> RemoteResult<()> {
+    let valid = match operation {
+        ProjectRecoveryOperation::Status => {
+            response.written_generation.is_none() && response.saved_revision.is_none()
+        }
+        ProjectRecoveryOperation::Autosave => {
+            response.written_generation.is_some() && response.saved_revision.is_none()
+        }
+        ProjectRecoveryOperation::Save => {
+            response.written_generation.is_none() && response.saved_revision.is_some()
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(RemoteFailure("project recovery response does not match the operation".into()).into())
+    }
+}
+
+fn print_project_recovery(operation: ProjectRecoveryOperation, response: &ProjectRecoveryResponse) {
+    let status = &response.status;
+    println!(
+        "project-recovery: operation={} autosave_interval_seconds={} autosave_generations={} latest_autosave_generation={} startup_recovered_generation={} startup_recovered_revision={} startup_rejected_generations={} written_generation={} saved_revision={}",
+        operation.token(),
+        status.autosave_interval_seconds,
+        status.autosave_generations,
+        optional_number(status.latest_autosave_generation),
+        optional_number(status.startup_recovered_generation),
+        optional_number(status.startup_recovered_revision),
+        status.startup_rejected_generations,
+        optional_number(response.written_generation),
+        optional_number(response.saved_revision),
+    );
 }
 
 /// Prints the daemon's operator safe-area guides (SW-014, Protocol 2.173).
@@ -4255,6 +4338,16 @@ impl Remote {
                         return Ok(WireMessage::StreamStatus(status));
                     }
                     self.absorb_stream_status(status)?;
+                    line.clear();
+                    continue;
+                }
+                if let WireMessage::ProjectRecoveryStatus(status) = message {
+                    if status.server != self.server {
+                        return Err(RemoteFailure(
+                            "project recovery status identity does not match the session".into(),
+                        )
+                        .into());
+                    }
                     line.clear();
                     continue;
                 }

@@ -1570,6 +1570,14 @@ pub enum Command {
     RemoteDiagnostics {
         address: SocketAddr,
     },
+    /// `remote-project-recovery <address> status|autosave|save`: read the
+    /// served bundle's autosave and startup-recovery status, write an autosave
+    /// generation now, or checkpoint the durable manifest now (RC-012,
+    /// Protocol 2.189).
+    RemoteProjectRecovery {
+        address: SocketAddr,
+        operation: fm_protocol::ProjectRecoveryOperation,
+    },
     /// Operates one production clock on the daemon (SW-013, Protocol
     /// 2.150): start, pause, or reset it, set or adjust its value, or set
     /// its preset.
@@ -3886,6 +3894,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "ftb" => parse_local_fade_to_black(arguments),
         "remote-status" => parse_remote_status(arguments),
         "remote-diagnostics" => parse_remote_diagnostics(arguments),
+        "remote-project-recovery" => parse_remote_project_recovery(arguments),
         "remote-clock-control" => parse_remote_clock_control(arguments),
         "remote-alert" => parse_remote_alert(arguments),
         "remote-alert-rules" => {
@@ -9874,6 +9883,21 @@ fn parse_remote_diagnostics(
     let address = socket_address(&required(&mut arguments, "address")?)?;
     reject_extra(&mut arguments)?;
     Ok(Command::RemoteDiagnostics { address })
+}
+
+fn parse_remote_project_recovery(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Command, ArgsError> {
+    let address = socket_address(&required(&mut arguments, "address")?)?;
+    let token = required(&mut arguments, "recovery operation")?;
+    let operation = fm_protocol::ProjectRecoveryOperation::from_token(&token).ok_or(
+        ArgsError::InvalidChoice {
+            field: "recovery operation (status, autosave, or save)",
+            value: token,
+        },
+    )?;
+    reject_extra(&mut arguments)?;
+    Ok(Command::RemoteProjectRecovery { address, operation })
 }
 
 /// `remote-clock-control <address> <name> start|pause|reset` or

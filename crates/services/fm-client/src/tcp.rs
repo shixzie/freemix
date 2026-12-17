@@ -10,10 +10,10 @@ use fm_protocol::{
     HandshakeOutcome, HeartbeatAcknowledgementMessage, InputThumbnailImage, InputThumbnailMessage,
     LineDecoder, MonitorFrameAssembler, MonitorFrameMessage, MonitorImage, MonitorTap,
     MultiviewFrameAssembler, MultiviewFrameImage, MultiviewFrameMessage, MultiviewFrameRequest,
-    RecorderStatusMessage, ReplayPreviewImage, ReplayPreviewRequest, RuntimeEventMessage,
-    ScenePreviewImage, ScenePreviewRequest, SourceSyncStatusMessage, StreamStatusMessage,
-    TitlePreviewAssembler, TitlePreviewFrameMessage, TitlePreviewImage, TitlePreviewRequest,
-    WireInputId, WireMessage, decode_input_thumbnail, encode_line,
+    ProjectRecoveryRequest, RecorderStatusMessage, ReplayPreviewImage, ReplayPreviewRequest,
+    RuntimeEventMessage, ScenePreviewImage, ScenePreviewRequest, SourceSyncStatusMessage,
+    StreamStatusMessage, TitlePreviewAssembler, TitlePreviewFrameMessage, TitlePreviewImage,
+    TitlePreviewRequest, WireInputId, WireMessage, decode_input_thumbnail, encode_line,
 };
 
 #[cfg(feature = "std-websocket")]
@@ -408,6 +408,12 @@ pub enum SessionEvent {
     ProjectRecoveryStatus {
         status: fm_protocol::ProjectRecoveryStatusMessage,
     },
+    /// The daemon answered one on-demand project recovery operation (RC-012,
+    /// Protocol 2.189); the response carries the resulting status and
+    /// generation or saved revision.
+    ProjectRecoveryResponse {
+        response: fm_protocol::ProjectRecoveryResponse,
+    },
     /// One valid `monitor_frame` part arrived for `tap`. When `complete` is
     /// `true` it finished its group and the decoded image is available from
     /// [`TcpSession::latest_monitor_frame`]; pixels are never carried here.
@@ -634,6 +640,8 @@ pub struct TcpSession {
     pending_crawls: VecDeque<String>,
     /// The multiview state request IDs awaiting an answer.
     pending_multiviews: VecDeque<String>,
+    /// The on-demand project recovery request IDs awaiting an answer.
+    pending_project_recovery: VecDeque<String>,
     last_audio_meter_sequence: Option<u64>,
     latest_audio_meters: Option<AudioMetersMessage>,
     last_stream_status_sequence: Option<u64>,
@@ -804,6 +812,7 @@ impl TcpSession {
             pending_scoreboards: VecDeque::new(),
             pending_crawls: VecDeque::new(),
             pending_multiviews: VecDeque::new(),
+            pending_project_recovery: VecDeque::new(),
             last_audio_meter_sequence: None,
             latest_audio_meters: None,
             last_stream_status_sequence: None,
@@ -1748,6 +1757,61 @@ impl TcpSession {
         self.handle_received(message)
     }
 
+    /// Sends one on-demand project recovery operation (RC-012, Protocol
+    /// 2.189): report status, write an autosave generation, or checkpoint the
+    /// manifest. Returns at once; the answer arrives as
+    /// [`SessionEvent::ProjectRecoveryResponse`] from [`Self::receive`] or as
+    /// a [`SessionEvent::ServerError`] naming the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when not connected, the request ID is invalid or
+    /// already pending, too many requests are outstanding, the protocol is not
+    /// current, or encoding or writing the request fails.
+    pub fn send_project_recovery_request(
+        &mut self,
+        request: ProjectRecoveryRequest,
+    ) -> Result<(), TcpSessionError> {
+        if self.connection.is_none() {
+            return Err(TcpSessionError::NotConnected);
+        }
+        let request_id = request.request_id.clone();
+        if request_id.is_empty()
+            || request_id.len() > 128
+            || !request_id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "project recovery request ID must be 1-128 ASCII graphic bytes",
+            )));
+        }
+        if self
+            .pending_project_recovery
+            .iter()
+            .any(|pending| pending == &request_id)
+        {
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        if self.pending_project_recovery.len() >= 16 {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "too many pending project recovery requests",
+            )));
+        }
+        if request.protocol != CURRENT_PROTOCOL_VERSION {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "project recovery protocol must be the current version",
+            )));
+        }
+        self.pending_project_recovery.push_back(request_id.clone());
+        let result = self
+            .send_wire_wait(&WireMessage::ProjectRecoveryRequest(request), None)
+            .and_then(|()| self.flush_wire_wait(None));
+        if result.is_err() {
+            self.pending_project_recovery
+                .retain(|pending| pending != &request_id);
+        }
+        result
+    }
+
     /// Sends one diagnostics request without waiting; the validated answer
     /// arrives as [`SessionEvent::DiagnosticsResponse`] from
     /// [`Self::receive`]. It carries every production clock's reading
@@ -2461,6 +2525,21 @@ impl TcpSession {
                 self.validate_project_recovery_status(&status)?;
                 Ok(SessionEvent::ProjectRecoveryStatus { status })
             }
+            WireMessage::ProjectRecoveryResponse(response) => {
+                if response.protocol != CURRENT_PROTOCOL_VERSION
+                    || !self
+                        .pending_project_recovery
+                        .iter()
+                        .any(|pending| pending == &response.request_id)
+                {
+                    self.transition_disconnect();
+                    return Err(TcpSessionError::UnexpectedMessage);
+                }
+                self.validate_project_recovery_status(&response.status)?;
+                self.pending_project_recovery
+                    .retain(|pending| pending != &response.request_id);
+                Ok(SessionEvent::ProjectRecoveryResponse { response })
+            }
             WireMessage::DiagnosticsResponse(response) => {
                 let expected = self.pending_diagnostics.take();
                 if response.protocol != CURRENT_PROTOCOL_VERSION
@@ -2628,7 +2707,13 @@ impl TcpSession {
                     backoff,
                 })
             }
-            WireMessage::Error(error) => Ok(SessionEvent::ServerError(error)),
+            WireMessage::Error(error) => {
+                if let Some(request_id) = &error.request_id {
+                    self.pending_project_recovery
+                        .retain(|pending| pending != request_id);
+                }
+                Ok(SessionEvent::ServerError(error))
+            }
             WireMessage::DisplayInventory(message) => {
                 self.intake(WireMessage::DisplayInventory(message.clone()))?;
                 Ok(SessionEvent::DisplayInventory { message })
@@ -2684,6 +2769,7 @@ impl TcpSession {
                 Err(TcpSessionError::UnexpectedMessage)
             }
             WireMessage::Command(_)
+            | WireMessage::ProjectRecoveryRequest(_)
             | WireMessage::InputThumbnailSubscription(_)
             | WireMessage::TitlePreviewRequest(_)
             | WireMessage::ScenePreviewRequest(_)
@@ -2941,6 +3027,7 @@ impl TcpSession {
         self.pending_scoreboards.clear();
         self.pending_crawls.clear();
         self.pending_multiviews.clear();
+        self.pending_project_recovery.clear();
         self.last_audio_meter_sequence = None;
         self.latest_audio_meters = None;
         self.last_stream_status_sequence = None;

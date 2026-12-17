@@ -2679,6 +2679,131 @@ fn remote_diagnostics_reports_exact_identity_and_rejects_mismatched_log_id() {
     assert_failure_contains(&output, "diagnostics response does not match the request");
 }
 
+/// RC-012 (Protocol 2.189): `remote-project-recovery` runs status, autosave,
+/// and save on demand, uses least-privilege roles, absorbs an initial
+/// recovery status record, and prints the answered status and result.
+#[test]
+#[allow(clippy::too_many_lines)] // three scripted sessions for the three operations
+fn remote_project_recovery_prints_status_autosave_and_save() {
+    use fm_protocol::{
+        ProjectRecoveryOperation, ProjectRecoveryResponse, ProjectRecoveryStatusMessage,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let server = thread::spawn(move || {
+        let engine = EngineIdentity {
+            engine_id: "recovery-engine".into(),
+            state_epoch: 9,
+            log_id: "recovery-log".into(),
+        };
+        let cases = [
+            (
+                Role::Viewer,
+                ProjectRecoveryOperation::Status,
+                ProjectRecoveryStatusMessage {
+                    server: server_identity(&engine),
+                    autosave_interval_seconds: 0,
+                    autosave_generations: 1,
+                    latest_autosave_generation: Some(1),
+                    startup_recovered_generation: None,
+                    startup_recovered_revision: None,
+                    startup_rejected_generations: 0,
+                },
+                None,
+                None,
+            ),
+            (
+                Role::Graphics,
+                ProjectRecoveryOperation::Autosave,
+                ProjectRecoveryStatusMessage {
+                    server: server_identity(&engine),
+                    autosave_interval_seconds: 300,
+                    autosave_generations: 2,
+                    latest_autosave_generation: Some(2),
+                    startup_recovered_generation: Some(1),
+                    startup_recovered_revision: Some(4),
+                    startup_rejected_generations: 1,
+                },
+                Some(2),
+                None,
+            ),
+            (
+                Role::Graphics,
+                ProjectRecoveryOperation::Save,
+                ProjectRecoveryStatusMessage {
+                    server: server_identity(&engine),
+                    autosave_interval_seconds: 300,
+                    autosave_generations: 2,
+                    latest_autosave_generation: Some(2),
+                    startup_recovered_generation: None,
+                    startup_recovered_revision: None,
+                    startup_rejected_generations: 0,
+                },
+                None,
+                Some(5),
+            ),
+        ];
+        for (index, (role, operation, status, written_generation, saved_revision)) in
+            cases.into_iter().enumerate()
+        {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TEST_PEER_TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TEST_PEER_TIMEOUT)).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_handshake_request_role(read_message(&mut reader), role);
+            write_handshake_role(&mut writer, &engine, 0, role);
+            if index == 0 {
+                // A daemon with generations appends this after its initial
+                // sync; the CLI absorbs it before the on-demand answer.
+                write_message(
+                    &mut writer,
+                    &WireMessage::ProjectRecoveryStatus(status.clone()),
+                );
+            }
+            let WireMessage::ProjectRecoveryRequest(request) = read_message(&mut reader) else {
+                panic!("expected project recovery request");
+            };
+            assert_eq!(request.protocol, CURRENT_PROTOCOL_VERSION);
+            assert_eq!(request.operation, operation);
+            assert!(request.request_id.starts_with("cli-project-recovery-"));
+            write_message(
+                &mut writer,
+                &WireMessage::ProjectRecoveryResponse(ProjectRecoveryResponse {
+                    protocol: CURRENT_PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    status,
+                    written_generation,
+                    saved_revision,
+                }),
+            );
+        }
+    });
+
+    let status = invoke_bounded(&["remote-project-recovery", &address, "status"]);
+    assert_success(&status);
+    assert_eq!(
+        stdout(&status),
+        "project-recovery: operation=status autosave_interval_seconds=0 autosave_generations=1 latest_autosave_generation=1 startup_recovered_generation=none startup_recovered_revision=none startup_rejected_generations=0 written_generation=none saved_revision=none"
+    );
+    let autosave = invoke_bounded(&["remote-project-recovery", &address, "autosave"]);
+    assert_success(&autosave);
+    assert_eq!(
+        stdout(&autosave),
+        "project-recovery: operation=autosave autosave_interval_seconds=300 autosave_generations=2 latest_autosave_generation=2 startup_recovered_generation=1 startup_recovered_revision=4 startup_rejected_generations=1 written_generation=2 saved_revision=none"
+    );
+    let save = invoke_bounded(&["remote-project-recovery", &address, "save"]);
+    assert_success(&save);
+    assert_eq!(
+        stdout(&save),
+        "project-recovery: operation=save autosave_interval_seconds=300 autosave_generations=2 latest_autosave_generation=2 startup_recovered_generation=none startup_recovered_revision=none startup_rejected_generations=0 written_generation=none saved_revision=5"
+    );
+    server.join().unwrap();
+
+    let bad = invoke_bounded(&["remote-project-recovery", &address, "restore"]);
+    assert_failure_contains(&bad, "invalid recovery operation");
+}
+
 /// AU-004: `remote-diagnostics` lists every live source's drift loop the
 /// daemon reports, one line each.
 #[test]
