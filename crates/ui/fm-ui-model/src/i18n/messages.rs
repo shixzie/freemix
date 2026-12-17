@@ -1585,7 +1585,7 @@ messages! {
     TitlePreviewUnstaged => t("no stage"),
     TitlePreviewAdded => t("+ {field} = {value}"),
     TitlePreviewRemoved => t("− {field} = {value}"),
-    TitlePreviewChanged => t("~ {field}: {previous} → {value}"),
+    TitlePreviewChanged => t("~ {field}: {previous} -> {value}"),
     TitlePreviewError => t("Preview state unavailable: {error}"),
     TitleCursorSection => t("Data-row cursor"),
     TitleCursorHint => t("One Name=value per line; leave a blank line between rows"),

@@ -668,9 +668,6 @@ impl TitlesPanel {
                         .map(|(_, exposed)| *exposed);
                     self.draw_field(ui, l, presentation, field, web, intents);
                 }
-                self.draw_row_section(ui, l, state, presentation, intents);
-                self.draw_scoreboard_section(ui, l, state, presentation, intents);
-                self.draw_crawl_section(ui, l, state, presentation, intents);
                 if presentation.previewed
                     && let Some(preview) = self.preview.as_ref().filter(|p| p.title == title)
                 {
@@ -691,6 +688,11 @@ impl TitlesPanel {
                     ui.ctx()
                         .request_repaint_after(std::time::Duration::from_millis(100));
                 }
+                // Keep the primary actions beside the edited fields, above the data tools.
+                self.draw_row_section(ui, l, state, presentation, intents);
+                self.draw_scoreboard_section(ui, l, state, presentation, intents);
+                self.draw_crawl_section(ui, l, state, presentation, intents);
+                self.draw_cursor_section(ui, l, state, presentation, intents);
             });
     }
 
@@ -765,7 +767,6 @@ impl TitlesPanel {
             ui.label(RichText::new(preview).small().color(muted_color()));
         }
         self.draw_preview_state_section(ui, l, state, presentation, intents);
-        self.draw_cursor_section(ui, l, state, presentation, intents);
     }
 
     /// GX-005, Protocol 2.183: load a bounded row list into the title's
@@ -4193,7 +4194,7 @@ mod tests {
         for expected in [
             "Preview r2 · fields r2 · keep failed · staged",
             "Live: Name=\"Harbor\", Score=4",
-            "~ Name: \"Harbor\" → \"New\"",
+            "~ Name: \"Harbor\" -> \"New\"",
             "− Score = 4",
             "Commit preview",
             "Discard preview",

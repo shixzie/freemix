@@ -23,9 +23,9 @@ Use retained/semantic form UI where accessibility and text interaction dominate:
 - title/data-source editors;
 - browser and phone control.
 
-The native app uses `egui` behind `fm-ui-egui`. The browser client is
-Rust/Wasm with semantic DOM controls. Both consume `fm-ui-model`; neither owns
-production state.
+Studio currently uses egui/eframe. The [Rune migration](implementation-roadmap.md#whats-next)
+preserves the operator workflows below and the replicated model. The daemon
+serves separate HTML/JavaScript controls. Production state belongs to the daemon.
 
 ## 2. Main studio workspace
 

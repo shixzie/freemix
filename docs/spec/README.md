@@ -1,7 +1,8 @@
 # FreeMix product and architecture specification
 
 Status: draft baseline  
-Last updated: 2026-07-23  
+Last updated: 2026-12-17
+
 Target: vMix-class live production, not binary or UI compatibility with vMix  
 Primary implementation language: Rust
 
@@ -54,7 +55,7 @@ FreeMix shall:
 | Concern | Baseline decision |
 |---|---|
 | GPU API | `wgpu`, using D3D12 on Windows, Metal on Apple platforms, and Vulkan on Linux |
-| Native studio UI | `egui`/`eframe` immediate-mode UI over a replicated read model |
+| Native studio UI | egui/eframe today, [Rune migration](implementation-roadmap.md#whats-next) planned over the same replicated model |
 | Browser control UI | Server-rendered HTML pages from `freemixd` (operator, tally, titles, live LAN) with inline JavaScript; no Wasm client build |
 | Media interoperability | FFmpeg-backed codec/demux/mux adapter behind narrow Rust traits |
 | Real-time scheduling | Dedicated media threads; no async executor on render/audio hot paths |

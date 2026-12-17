@@ -4,14 +4,150 @@
 
 ## What's next
 
-Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.191 / schema 115 (2026-12-17).
-Every parity row is still `planned` (or `blocked`); these are
-the highest-value remaining feature items, ranked. The structural work the
-2026-10-30 architecture review found (the daemon's size and its one-thread
-frame loop) is ranked separately in [Structural work before more
-breadth](#structural-work-before-more-breadth), and the first two items
-there come before any new breadth below.
+**Active plan, 2026-12-17.** Keep one production authority and one Studio
+client. Replace Studio's egui/eframe presentation with
+[Anomaly Rune](https://github.com/anomalyco/rune) in stages. Keep the
+daemon's wgpu compositor, audio pipeline, Web pages and current project and
+wire contracts independent of the UI toolkit. The order below supersedes
+the older feature rankings and staffing estimates in this document.
+
+The next deliverable is a repeatable two-source HD production and a Rune
+console that can operate it. Switching UI frameworks alone cannot establish
+media reliability. Treat the following steps as separately reviewable changes.
+Record the commit, OS, device, driver, workload, commands, skips and results
+with each gate. A proposed test or a compiled target is insufficient evidence.
+
+### 1. Establish the baseline
+
+1. **Make acceptance commands runnable.** Extend the typed command grammar
+   in `tools/xtask` and `parity.toml` with an allowlisted feature set and
+   required capabilities. Keep validation free of arbitrary shell execution.
+   Start with IN-003. Check test discovery for the 10 native-gated daemon
+   targets referenced by 20 commands across 15 rows. Require nonzero cases
+   and fail designated native runs on missing adapters or FFmpeg. Record
+   skips explicitly on general CI. Keep the feature ledger and generated
+   matrix synchronized. Test invalid flags and empty discovery.
+2. **Capture the existing console contract.** Inventory controls from
+   `StudioIntent`, Studio's worker dispatch, keyboard profiles, MIDI/HID/OSC,
+   hover audit and [screenshots](../progress/README.md). For each workflow
+   record permission, command payload, confirmation, realized state, refusal,
+   reconnect behavior and EN/ES labels. Capture current failures separately.
+   Use identical simulated snapshots and event sequences for both renderers.
+3. **Record the baseline show.** On one named host, run two 1080p60 sources
+   with audio, Preview and Program, cuts and fades, recording and one stream
+   for 30 minutes. Measure daemon alone, then with egui attached. Record
+   frame p50/p95/p99/max, late and dropped frames, audio gaps, A/V offset,
+   command-to-realization latency, GPU readback time, memory and queue depths.
+   Save the recording and verify its decoded audio and video timeline.
+
+### 2. Simplify before porting
+
+- **Done in source** — peak hold, clip reset and sample freshness now live
+  in `fm-ui-model::meter_ballistics`. egui consumes the same public state
+  that Rune can use. Keep elapsed time explicit for deterministic replay.
+- **Next** — move toolkit-free intents, refusal reasons, permissions and
+  command coalescing into existing model modules by workflow. Start with
+  Preview, Cut and Fade. Move worker ownership and reconnect logic out of
+  `native.rs` into Studio modules. Replace toolkit-specific wakeups with a
+  narrow repaint notification. Keep one session, one pending-command queue
+  and one reducer. No generic widget framework or second command bus.
+- Keep ordered command results and revisions lossless. Coalesce only
+  replaceable values. Keep the newest monitor picture per tap, bound upload
+  buffers and invalidate stale frames on epoch or source changes. Show
+  disconnected, stale, simulated and unavailable states distinctly.
+- **Exit** — model tests run without a GUI. Identical fixtures produce
+  identical commands and authoritative state under saturation, stale
+  revisions, denial, disconnect and snapshot resumption. The daemon and
+  model dependency trees contain neither UI toolkit.
+
+### 3. Prove Rune in isolation
+
+The inspected [Rune revision](https://github.com/anomalyco/rune/tree/d72137dd89095dedbe59e677477ad34992bc52a0)
+is a research baseline. Cargo 1.97 rejected inherited default-feature
+settings in its manifests, beginning with `rune-codecs`. The runtime also
+uses unstable `Option::map_or_default`. An isolated macOS experiment
+disabled inherited defaults for seven Rune dependencies and substituted
+`map_or_else(Default::default, ...)`. A headless Rune pointer test then
+cleared a simulated Master clip through FreeMix's shared meter state.
+This proves the interaction only. The upstream changes and experiment are
+outside the shipping workspace. Resolve compatibility using
+a compatible immutable upstream revision or a reviewed minimal patch before
+adding a workspace dependency. Verify clean dependency resolution on all
+three desktop systems. Document enabled features, binary size and build cost.
+Do not change the pinned Rust toolchain just for this experiment.
+
+1. Use Rune's [headless example](https://github.com/anomalyco/rune/blob/d72137dd89095dedbe59e677477ad34992bc52a0/examples/hello/src/main.rs)
+   to exercise the shared meter with simulated samples, a latched clip and
+   pointer reset. Then prove dynamic image replacement using actual monitor
+   messages, text input and IME, focus, keyboard repeat, scale changes,
+   multiple windows, accessibility and GPU reset recovery.
+2. Add the opt-in Rune view inside `freemix-studio` once dependency
+   resolution passes. Keep egui as the default during migration. Choose
+   one shell at startup, with one worker and one daemon connection. Test
+   each build separately and keep the workspace all-features build valid.
+3. **Exit** — run headless input and element-tree assertions in CI and a
+   native window smoke test on macOS, Windows, Linux X11 and Wayland.
+   Compare upload cost and input latency with step 1. No presentation
+   callback may block on the network, a device or a durable write.
+
+### 4. Port complete operator workflows
+
+| Order | Deliverable | Required evidence before continuing |
+|---|---|---|
+| A | Connection, project identity, status, Preview/Program, input bank, Cut, Fade, FTB and T-bar | Compare exact intents, pending and realized tallies, offline inhibition, keyboard focus and reconnect |
+| B | Mixer, meters, buses, routing, monitor, recording and streaming | Prove clip reset, stale meters, permission changes, failed starts, confirmed stops and recovery |
+| C | Sources, playback, playlists, overlays, scenes, titles, animation, grading and replay | Preserve unsaved drafts, conflict resolution, undo, preview cancellation and quick source changes |
+| D | Docking, pop-outs, shortcuts, device bindings, alerts, pairing, preferences, bundle and project operations | Test scale and monitor changes, EN/ES, help, accessibility, shutdown, restore, refused switches and supervisor restart |
+
+For each row compare the rendered state and commands with step 1. Test
+headless and native paths. Replace egui-specific hover checks with equivalent
+semantic labels, help, focus and action assertions in Rune before removing
+any evidence. Track gaps against the existing feature IDs.
+
+### 5. Protect the live show
+
+Run this work independently of the UI port so regressions can be attributed
+to one change. Preserve single-writer authority, bounded queues, journal
+ordering, process isolation and deterministic simulation.
+
+- Split project operations and data polling out of `sessions.rs`. Keep
+  scheduling, fairness and admission together. Separate project planning,
+  audio and GPU responsibilities inside `fm-daemon-native`. Extract modules
+  before adding packages. Avoid duplicating runtime state.
+- Test project switches with a missing destination and interruption before
+  and after publication. Sync marker bytes before rename, preserve exclusive
+  staging, and make failed startup recoverable without a restart loop.
+- Measure time between frame submission and collection, worker waits,
+  display presentation and journal sync. Inject slow peers, disk stalls,
+  encoder restarts, lost monitors and a killed remote Studio. Move remaining
+  display work and pacing off control where traces demonstrate interference.
+  Preserve command ordering and report overload explicitly.
+- Repeat step 1 with Rune. Require zero audio gaps, zero application-caused
+  drops after warm-up, no sustained A/V offset above 20 ms and bounded memory.
+  Verify recorded output, daemon survival and reconnection without duplicate
+  commands. Then run the full four-hour [Profile A](testing-and-performance.md#profile-a-hd-studio)
+  workload on each target platform. The smaller show does not certify a profile.
+
+### 6. Cut over and remove duplication
+
+Switch the default only after A–D and the live comparison pass on the
+target platforms. Retain the previous tested build for rollback at the same
+wire and project versions. On regressions stop rollout, reconnect the old
+client to the running daemon and preserve its journal. Never run two
+supervisors for one production. Rehearse rollback before retiring egui.
+
+Remove `fm-ui-egui`, eframe, temporary selection flags and superseded tests
+together. Replace affected ledger commands and paths, update the crate map,
+regenerate the matrix and inspect Cargo trees for unwanted toolkit edges.
+Run formatting, workspace check, tests and Clippy with all targets and
+features, the three xtask gates and desktop smoke tests. Resume the feature
+backlog using measured gaps. Keep the Web and media renderers independent.
+
+## Feature backlog and implementation history
+
+The notes below describe work through protocol 2.191 / schema 115.
+The numbered feature entries retain their historical order. Use the active
+plan above for sequencing and the [matrix](capability-matrix.md) for status.
 
 1. **Web gateway on the LAN: trust and reach (`RC-007`, `RC-014`, `RC-008`).**
    `freemixd serve` serves the pages over TLS on LAN addresses with
@@ -299,27 +435,15 @@ group's disk sync still runs in front of its frame.
 
 ## Structural work before more breadth
 
-Found by the 2026-10-30 architecture review of `8497393` (907k lines of Rust,
-73 crates, 5,978 tests). The authority model, the layered crate map that
-`xtask deps check` enforces, and the deterministic simulated engine are the
-parts to keep; the risk is concentrated in `freemixd`. Ranked by risk removed
-per week of work; items 1 and 2 land before any new feature breadth.
+The 2026-10-30 review of `8497393` identified the control loop as a
+timing risk. The following measurements document the work since then.
+Use the [active plan](#whats-next) for priorities.
 
-1. **Realize native frames on a dedicated media thread.** `sessions.rs`'s
-   pass loop polls every peer, device worker, and clock, then calls
-   `tick_if_due` on the same thread, with the control service held in an
-   `Rc<RefCell<_>>`. A slow peer write, a group commit's disk sync (noted
-   under Native group commit above), a thumbnail pass, or a TLS handshake
-   on that loop delays the next frame deadline, and product contract item 9
-   (audio continuity when a client disconnects) depends on the loop never
-   stalling. Split `NativeDaemon` into a realizer thread that owns the
-   pacer, GPU context, and audio mixer, fed by a bounded channel of
-   immutable per-frame plans (`NativeProjectPlan` already exists for this),
-   returning `FrameResult`s, meters, and status records. The control loop
-   stays the only thread that ticks `fm-control`. Start by measuring with
-   the existing `pacing_trace` so the win is shown, not assumed. The
-   spec's "dedicated media threads" decision then holds for compose,
-   readback, and mix, not only for decoders, cameras, and recorder pipes.
+1. **Finish isolating frame timing.** The daemon now overlaps control work
+   with audio and video workers. The session loop still begins and finishes
+   frames, and `NativeDaemon::finish_frame` waits for worker replies.
+   Trace the remaining waits before changing scheduling. The first
+   measurement below predates this split.
 
    **Measurement (2026-10-30, 25 s run, `native_pacing`'s ignored
    measurement test with a recording, two HLS streams, and about 7.5 cuts/s
@@ -620,6 +744,23 @@ Exit:
 
 Exit: a headless simulated production can be controlled by CLI and client,
 saved, restarted, resumed, and tested deterministically.
+
+### Simulated switcher acceptance
+
+The first runnable FreeMix milestone is a deterministic headless switcher. It is
+complete when one executable can:
+
+1. create a show with two simulated color inputs;
+2. print stable project, revision, frame, Program, and Preview state;
+3. select Preview through an idempotent revisioned command;
+4. realize Cut on the next simulated frame boundary;
+5. realize Fade over an exact requested frame count;
+6. reject duplicate, stale-revision, and invalid-input commands without partial
+   state changes;
+7. save the show atomically and reload it in a new process without losing the
+   accepted revision or realized switcher state; and
+8. execute a scripted end-to-end scenario in CI without wall-clock sleeps,
+   devices, network access, or GPU access.
 
 Current Phase 1 control boundary: the daemon, protocol, and client exercise a
 versioned raw TCP session with handshake, snapshot/resume, commands, events,
@@ -7386,22 +7527,7 @@ Suggested durable teams:
 Crate ownership follows these boundaries. Cross-team APIs are reviewed through
 small executable conformance tests, not a giant shared facade.
 
-## 13. First backlog, in order
-
-1. Create capability ledger machine-readable schema.
-2. Write ADTs for frame rate, timebase, color, channel layout, memory domain.
-3. Write command/event/revision state-machine tests.
-4. Write simulated clock and frame generator.
-5. Write graph validation and bounded resource planner.
-6. Build one platform camera/file adapter behind `fm-io-api`.
-7. Build one wgpu composite-to-display path.
-8. Build one audio capture-to-output path.
-9. Connect Cut/Fade command through server to a scheduled frame.
-10. Save/restart/recover the project.
-11. Add one program recorder and process-kill recovery test.
-12. Port the vertical slice to the other two Tier-1 OSes before adding breadth.
-
-## 14. Scope control
+## 13. Scope control
 
 At each phase:
 
@@ -7413,10 +7539,10 @@ At each phase:
 - prioritize a reliable vertical path over a long list of half-integrated
   adapters.
 
-## 15. Machine-checkable traceability
+## 14. Machine-checkable traceability
 
-`feature-parity.md` is the reader-facing contract. Before Phase 1 closes,
-`parity.toml` becomes the executable ledger. Each `IN-*`, `SW-*`, `GX-*`,
+`feature-parity.md` is the reader-facing contract. `parity.toml` is the
+executable ledger. Each `IN-*`, `SW-*`, `GX-*`,
 `AU-*`, `OR-*`, and `RC-*` ID must define:
 
 ```toml
