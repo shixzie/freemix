@@ -29,6 +29,7 @@
 //! one, and the source's value is counted as skipped. Recording flags and
 //! runtime state stay behind.
 
+use core::convert::Infallible;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -37,24 +38,28 @@ use std::{
 
 use fm_grade::Grade;
 use fm_model::{
-    AnimationPresetId, AudioBus, BusSend, GradeId, GradeSource, InputCategory, InputCategoryId,
-    InputKind, InputLifecycle, LogicalAudioMap, LogicalMultiViewCell, LogicalOutputConfig,
-    LogicalOutputSlot, LogicalOutputSource, LutId, MAX_ANIMATION_PRESET_NAME_BYTES, MAX_CRAWLS,
-    MAX_GRADE_NAME_BYTES, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS,
-    MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER, MAX_PLAYLIST_ENTRIES, MAX_PREVIEW_STATES,
-    MAX_PROJECT_ANIMATION_PRESETS, MAX_SCOREBOARDS, MAX_SCRIPT_NAME_BYTES, MAX_SCRIPTS,
-    MAX_SECONDARY_MIXES, MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber,
-    PlaylistEntry, PlaylistLoop, PlaylistTransition, Project, ProjectGrade, ProjectLut, Scene,
-    Script, SecondaryMixConfig, SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber,
-    StreamTargetId, TRANSITION_FAVORITE_COUNT, TransitionEffect, TransitionFavorite,
-    TransitionFavorites, UserAnimationPreset, lut_asset_uri, lut_id_from_uri,
+    AnimationPresetId, AudioBus, BusSend, Cue, CueAction, CueList, CueRunState, GradeId,
+    GradeSource, InputCategory, InputCategoryId, InputKind, InputLifecycle, LogicalAudioMap,
+    LogicalMultiViewCell, LogicalOutputConfig, LogicalOutputSlot, LogicalOutputSource, LutId,
+    MAX_ANIMATION_PRESET_NAME_BYTES, MAX_CRAWLS, MAX_CUE_LISTS, MAX_GRADE_NAME_BYTES,
+    MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES,
+    MAX_MIX_NUMBER, MAX_PLAYLIST_ENTRIES, MAX_PREVIEW_STATES, MAX_PROJECT_ANIMATION_PRESETS,
+    MAX_SCOREBOARDS, MAX_SCRIPT_NAME_BYTES, MAX_SCRIPTS, MAX_SECONDARY_MIXES,
+    MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGETS, MixNumber, PlaylistEntry, PlaylistLoop,
+    PlaylistTransition, Project, ProjectGrade, ProjectLut, Scene, Script, SecondaryMixConfig,
+    SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId,
+    TRANSITION_FAVORITE_COUNT, TransitionEffect, TransitionFavorite, TransitionFavorites,
+    UserAnimationPreset, lut_asset_uri, lut_id_from_uri,
 };
 use fm_types::alert_rules::AlertRuleSetting;
 use fm_types::display::{DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource};
 use fm_types::live_lan::{LiveLanConfig, LiveLanSource};
 use fm_types::reel::{MAX_REELS, ReelClip, ReelSpec};
 use fm_types::replay::ReplaySettings;
-use fm_types::{BusId, InputId, MAX_INPUT_NAME_BYTES, OutputId, SceneId};
+use fm_types::{
+    BusId, InputId, MAX_INPUT_NAME_BYTES, MAX_PROJECT_CLOCK_NAME_LEN, MAX_PROJECT_CLOCKS, OutputId,
+    ProjectClock, ProjectClockKind, SceneId,
+};
 
 use crate::{
     AssetAuditIssue, AssetDisposition, BundleError, ProjectStore, StoredProject,
@@ -165,6 +170,10 @@ pub struct AppendReport {
     pub reels: Vec<(u64, u64)>,
     /// Source script id to its new target id, in source order.
     pub scripts: Vec<(u64, u64)>,
+    /// Source production clock name to its target name, in source order.
+    pub production_clocks: Vec<(String, String)>,
+    /// Source cue list id to its new target id, in source order.
+    pub cue_lists: Vec<(u64, u64)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
     pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
@@ -173,6 +182,7 @@ pub struct AppendReport {
     pub renamed_input_categories: Vec<RenamedEntity<InputCategoryId>>,
     pub renamed_animation_presets: Vec<RenamedEntity<AnimationPresetId>>,
     pub renamed_scripts: Vec<RenamedEntity<u64>>,
+    pub renamed_production_clocks: Vec<RenamedEntity<String>>,
     /// Distinct source media URIs, sorted.
     pub assets: Vec<AppendedAsset>,
     /// Source library grade id to new target id, in source library order,
@@ -242,6 +252,8 @@ impl ProjectStore {
             playlist_entries: Vec::new(),
             reels: Vec::new(),
             scripts: Vec::new(),
+            production_clocks: Vec::new(),
+            cue_lists: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
             renamed_audio_buses: Vec::new(),
@@ -250,6 +262,7 @@ impl ProjectStore {
             renamed_input_categories: Vec::new(),
             renamed_animation_presets: Vec::new(),
             renamed_scripts: Vec::new(),
+            renamed_production_clocks: Vec::new(),
             assets: Vec::new(),
             grades: Vec::new(),
             luts: Vec::new(),
@@ -351,6 +364,25 @@ impl ProjectStore {
         append_replay_settings(&mut project, incoming, &input_map, &mut report);
         append_reels(&mut project, incoming, &input_map, &mut report)?;
         append_scripts(&mut project, incoming, &mut report)?;
+        let stream_map = report
+            .stream_targets
+            .iter()
+            .copied()
+            .collect::<BTreeMap<_, _>>();
+        let script_map = report.scripts.iter().copied().collect::<BTreeMap<_, _>>();
+        let clock_map = append_production_clocks(&mut project, incoming, &input_map, &mut report)?;
+        append_cue_lists(
+            &mut project,
+            incoming,
+            &CueRemap {
+                inputs: &input_map,
+                scripts: &script_map,
+                streams: &stream_map,
+                stingers: &stinger_map,
+                clocks: &clock_map,
+            },
+            &mut report,
+        )?;
         for (input, token) in incoming.screen_capture_restore_tokens() {
             if let Some(target) = input_map.get(input) {
                 project.restore_screen_capture_restore_token(*target, token.clone());
@@ -1743,6 +1775,194 @@ fn append_scripts(
     }
     project.set_scripts(scripts);
     Ok(())
+}
+
+/// Appends the source's production clocks, suffixing names that clash with
+/// the target or with another source clock, and remapping media-remaining
+/// inputs. Returns each source clock name's target name.
+fn append_production_clocks(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    report: &mut AppendReport,
+) -> Result<BTreeMap<String, String>, BundleError> {
+    if incoming.production_clocks().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut clocks = project.production_clocks().to_vec();
+    let target_names = clocks
+        .iter()
+        .map(|clock| clock.name.clone())
+        .collect::<BTreeSet<_>>();
+    let source_names = incoming
+        .production_clocks()
+        .iter()
+        .map(|clock| clock.name.clone())
+        .collect::<BTreeSet<_>>();
+    let mut assigned = target_names.clone();
+    let mut clock_map = BTreeMap::new();
+    for clock in incoming.production_clocks() {
+        if clocks.len() >= MAX_PROJECT_CLOCKS {
+            return Err(BundleError::AppendLimit {
+                entity: "production clocks",
+                maximum: MAX_PROJECT_CLOCKS,
+            });
+        }
+        let name = if target_names.contains(&clock.name) {
+            unique_clock_name(&clock.name, &target_names, &source_names, &assigned)?
+        } else {
+            clock.name.clone()
+        };
+        if name != clock.name {
+            report.renamed_production_clocks.push(RenamedEntity {
+                source_id: clock.name.clone(),
+                from: clock.name.clone(),
+                to: name.clone(),
+            });
+        }
+        assigned.insert(name.clone());
+        clock_map.insert(clock.name.clone(), name.clone());
+        report
+            .production_clocks
+            .push((clock.name.clone(), name.clone()));
+        let mut kind = clock.kind.clone();
+        if let ProjectClockKind::MediaRemaining { input, .. } = &mut kind {
+            *input = (*input).map(|input| input_map[&input]);
+        }
+        clocks.push(ProjectClock { name, kind });
+    }
+    project.restore_production_clocks(clocks);
+    Ok(clock_map)
+}
+
+/// `name`, then `name-2`, `name-3`, ... using only production-clock name
+/// characters, avoiding target clocks, source clock names, and assigned
+/// names.
+fn unique_clock_name(
+    name: &str,
+    target_names: &BTreeSet<String>,
+    source_names: &BTreeSet<String>,
+    assigned: &BTreeSet<String>,
+) -> Result<String, BundleError> {
+    for attempt in 2..=MAX_NAME_SUFFIX {
+        let suffix = format!("-{attempt}");
+        let mut end = name
+            .len()
+            .min(MAX_PROJECT_CLOCK_NAME_LEN.saturating_sub(suffix.len()));
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        let candidate = format!("{}{suffix}", &name[..end]);
+        if !target_names.contains(&candidate)
+            && !source_names.contains(&candidate)
+            && !assigned.contains(&candidate)
+        {
+            return Ok(candidate);
+        }
+    }
+    Err(BundleError::NoAvailableKey {
+        key: name.to_owned(),
+    })
+}
+
+/// Appends the source's cue lists under fresh list ids, remapping every
+/// action's input, script, stream destination, Stinger effect, and clock
+/// name reference. Cue ids stay local to their new list; run state resets.
+struct CueRemap<'a> {
+    inputs: &'a BTreeMap<InputId, InputId>,
+    scripts: &'a BTreeMap<u64, u64>,
+    streams: &'a BTreeMap<StreamTargetId, StreamTargetId>,
+    stingers: &'a BTreeMap<StingerSlotNumber, StingerSlotNumber>,
+    clocks: &'a BTreeMap<String, String>,
+}
+
+fn append_cue_lists(
+    project: &mut Project,
+    incoming: &Project,
+    remap: &CueRemap<'_>,
+    report: &mut AppendReport,
+) -> Result<(), BundleError> {
+    if incoming.cue_lists().is_empty() {
+        return Ok(());
+    }
+    let mut lists = project.cue_lists().to_vec();
+    let mut next_list = lists
+        .iter()
+        .map(|list| list.id)
+        .max()
+        .map_or(Some(1), |max| {
+            max.checked_add(1).filter(|id| *id != u64::MAX)
+        });
+    for list in incoming.cue_lists() {
+        if lists.len() >= MAX_CUE_LISTS {
+            return Err(BundleError::AppendLimit {
+                entity: "cue lists",
+                maximum: MAX_CUE_LISTS,
+            });
+        }
+        let id = next_list.ok_or(BundleError::IdSpaceExhausted)?;
+        next_list = id.checked_add(1).filter(|id| *id != u64::MAX);
+        let mut cues = Vec::with_capacity(list.cues.len());
+        for cue in &list.cues {
+            let actions = cue
+                .actions
+                .iter()
+                .map(|action| remap_cue_action(action, remap))
+                .collect();
+            cues.push(Cue {
+                id: cue.id,
+                name: cue.name.clone(),
+                actions,
+                auto_follow: cue.auto_follow,
+            });
+        }
+        lists.push(CueList {
+            id,
+            name: list.name.clone(),
+            cues,
+            state: CueRunState::default(),
+        });
+        report.cue_lists.push((list.id, id));
+    }
+    project.set_cue_lists(lists);
+    Ok(())
+}
+
+fn remap_cue_action(action: &CueAction, remap: &CueRemap<'_>) -> CueAction {
+    let action = match action
+        .try_map_input(|target| Ok::<_, Infallible>(target.map(|input| remap.inputs[&input])))
+    {
+        Ok(action) => action,
+        Err(never) => match never {},
+    };
+    match action {
+        CueAction::Take {
+            input,
+            effect,
+            duration_frames,
+        } => CueAction::Take {
+            input,
+            effect: match effect {
+                TransitionEffect::Stinger(slot) => {
+                    TransitionEffect::Stinger(remap.stingers.get(&slot).copied().unwrap_or(slot))
+                }
+                other => other,
+            },
+            duration_frames,
+        },
+        CueAction::Stream { target, start } => CueAction::Stream {
+            target: remap.streams.get(&target).copied().unwrap_or(target),
+            start,
+        },
+        CueAction::RunScript { script } => CueAction::RunScript {
+            script: remap.scripts.get(&script).copied().unwrap_or(script),
+        },
+        CueAction::Clock { name, operation } => CueAction::Clock {
+            name: remap.clocks.get(&name).cloned().unwrap_or(name),
+            operation,
+        },
+        other => other,
+    }
 }
 
 /// Carries the source's main mix when the target has none; otherwise the

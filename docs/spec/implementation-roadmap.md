@@ -4547,11 +4547,15 @@ untouched; non-default replay settings carry when the target has defaults
 with source angles remapped; and highlight reels append under fresh ids with
 clip angles remapped. Scripts append under fresh ids with unique names while
 the target script run state stays untouched, and screen-capture restore
-tokens travel with their remapped inputs. When the target already has a main
+tokens travel with their remapped inputs. Production clocks append with
+clashing names given `-2`, `-3`, ... suffixes and their media-remaining
+inputs remapped; cue lists append under fresh ids with every action's input,
+script, stream-destination, Stinger-effect, and clock-name reference
+remapped while appended run state resets and the target's lists stay
+untouched. When the target already has a main
 mix, program grade, transition favourites, LiveLAN configuration, or replay
 settings, its own is kept and the source's is reported skipped.
-Remaining gaps: cue lists, shortcuts, production clocks,
-and PTZ presets are not appended; relink
+Remaining gaps: shortcuts and PTZ presets are not appended; relink
 matches by name only
 because assets carry no size or hash; external media references are not in
 the current schema; there is no cross-process lock on recent projects,

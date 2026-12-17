@@ -156,6 +156,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for (from, to) in &report.scripts {
         println!("script {from} -> {to}");
     }
+    for (from, to) in &report.production_clocks {
+        println!("production_clock {from} -> {to}");
+    }
+    for (from, to) in &report.cue_lists {
+        println!("cue_list {from} -> {to}");
+    }
     for renamed in &report.renamed_inputs {
         println!(
             "renamed input {}: {:?} -> {:?}",
@@ -201,6 +207,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for renamed in &report.renamed_scripts {
         println!(
             "renamed script {}: {:?} -> {:?}",
+            renamed.source_id, renamed.from, renamed.to
+        );
+    }
+    for renamed in &report.renamed_production_clocks {
+        println!(
+            "renamed production clock {:?}: {:?} -> {:?}",
             renamed.source_id, renamed.from, renamed.to
         );
     }

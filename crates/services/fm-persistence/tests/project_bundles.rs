@@ -1570,6 +1570,323 @@ fn append_remaps_scripts_and_screen_capture_restore_tokens() {
 
 #[allow(clippy::too_many_lines)]
 #[test]
+fn append_remaps_cue_lists_and_production_clocks() {
+    use fm_model::{
+        AudioBus, Cue, CueAction, CueClockOperation, CueGain, CueList, CueMute, CuePending,
+        CueRunState, Output, Script, StartupPolicy, StingerAudioPolicy, StingerConfig,
+        StingerMissingMediaFallback, StingerSlotNumber, StreamEndpoint, StreamProtocol,
+        StreamTarget, StreamTargetId, TransitionEffect,
+    };
+    use fm_types::{
+        InputTarget, ProjectClock, ProjectClockDirection, ProjectClockKind, ProjectClockOverrun,
+        ProjectDurationFormat, ProjectSessionKind,
+    };
+
+    let simulated = |id: u128, name: &str| Input {
+        id: input_id(id),
+        name: name.into(),
+        kind: InputKind::Simulated(fm_model::SimulatedInput::new(
+            fm_model::SimulatedVideo::Solid(fm_model::SolidColor::new(1, 2, 3, 255)),
+            fm_model::SimulatedAudio::Silence,
+        )),
+        required_capabilities: Vec::new(),
+    };
+    let bus_id = |value: u128| fm_types::BusId::new(nonzero(value));
+    let output_id = |value: u128| fm_types::OutputId::new(nonzero(value));
+    let stream_id = |value: u128| StreamTargetId::new(nonzero(value));
+    let slot = |value: u8| StingerSlotNumber::new(value).unwrap();
+
+    let temp = TestDirectory::new("append-cues-clocks");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.add_input(simulated(1, "Target A"));
+    target.add_input(simulated(2, "Target B"));
+    target.restore_production_clocks(vec![ProjectClock {
+        name: "Countdown".into(),
+        kind: ProjectClockKind::Session {
+            kind: ProjectSessionKind::Recording,
+            format: ProjectDurationFormat::Compact,
+        },
+    }]);
+    target.set_stinger(StingerConfig::new(
+        slot(1),
+        input_id(1),
+        false,
+        2,
+        StingerAudioPolicy::Muted,
+        StingerMissingMediaFallback::Cut,
+    ));
+    let target_list = CueList {
+        id: 1,
+        name: "Target cues".into(),
+        cues: vec![Cue {
+            id: 1,
+            name: "Open".into(),
+            actions: vec![CueAction::PlaylistStart],
+            auto_follow: false,
+        }],
+        state: CueRunState {
+            standby: Some(1),
+            ..CueRunState::default()
+        },
+    };
+    target.set_cue_lists(vec![target_list.clone()]);
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let mut source = empty_project(2, "Source");
+    source.add_input(simulated(10, "Source A"));
+    source.add_input(simulated(11, "Source B"));
+    source.add_audio_bus(AudioBus {
+        id: bus_id(50),
+        name: "Source bus".into(),
+        sends: Vec::new(),
+    });
+    source.add_scene(Scene {
+        id: scene_id(60),
+        name: "Source Main".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("cam", SourceRef::Input(input_id(10)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    source.add_output(Output {
+        id: output_id(70),
+        name: "Source output".into(),
+        video_source: scene_id(60),
+        audio_source: bus_id(50),
+        startup: StartupPolicy::Stopped,
+        required_capabilities: Vec::new(),
+    });
+    source
+        .add_stream_target_checked(
+            StreamTarget::new(
+                stream_id(80),
+                "Cue stream".into(),
+                StreamProtocol::Hls,
+                StreamEndpoint::parse_for(StreamProtocol::Hls, "/tmp/source-cue-live").unwrap(),
+                None,
+                output_id(70),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    source.set_stinger(StingerConfig::new(
+        slot(3),
+        input_id(10),
+        false,
+        2,
+        StingerAudioPolicy::Muted,
+        StingerMissingMediaFallback::Cut,
+    ));
+    source.set_scripts(vec![Script {
+        id: 5,
+        name: "Cue script".into(),
+        source: "cut\n".into(),
+    }]);
+    source.restore_production_clocks(vec![
+        ProjectClock {
+            name: "Countdown".into(),
+            kind: ProjectClockKind::Timer {
+                direction: ProjectClockDirection::CountDown,
+                preset_nanos: 300_000_000_000,
+                limit_nanos: None,
+                overrun: ProjectClockOverrun::StopAtTarget,
+                format: ProjectDurationFormat::HoursMinutesSeconds,
+            },
+        },
+        ProjectClock {
+            name: "Countdown-2".into(),
+            kind: ProjectClockKind::Session {
+                kind: ProjectSessionKind::Stream,
+                format: ProjectDurationFormat::Seconds,
+            },
+        },
+        ProjectClock {
+            name: "MediaClock".into(),
+            kind: ProjectClockKind::MediaRemaining {
+                input: Some(input_id(10)),
+                format: ProjectDurationFormat::HoursMinutesSeconds,
+            },
+        },
+    ]);
+    source.set_cue_lists(vec![
+        CueList {
+            id: 1,
+            name: "Source cues".into(),
+            cues: vec![Cue {
+                id: 1,
+                name: "Roll".into(),
+                actions: vec![
+                    CueAction::Preview {
+                        input: InputTarget::Fixed(input_id(10)),
+                    },
+                    CueAction::Take {
+                        input: Some(InputTarget::Fixed(input_id(11))),
+                        effect: TransitionEffect::Stinger(slot(3)),
+                        duration_frames: 25,
+                    },
+                    CueAction::OverlayOn {
+                        channel: 2,
+                        input: InputTarget::Fixed(input_id(10)),
+                    },
+                    CueAction::AudioGain {
+                        input: InputTarget::Preview,
+                        gain: CueGain::Set(-6_000),
+                    },
+                    CueAction::AudioMute {
+                        input: InputTarget::Fixed(input_id(11)),
+                        mute: CueMute::Set(true),
+                    },
+                    CueAction::Stream {
+                        target: stream_id(80),
+                        start: true,
+                    },
+                    CueAction::RunScript { script: 5 },
+                    CueAction::Clock {
+                        name: "Countdown".into(),
+                        operation: CueClockOperation::SetValue(5_000_000_000),
+                    },
+                    CueAction::Wait { frames: 30 },
+                    CueAction::Clock {
+                        name: "MediaClock".into(),
+                        operation: CueClockOperation::Start,
+                    },
+                ],
+                auto_follow: false,
+            }],
+            state: CueRunState {
+                standby: Some(1),
+                live: Some(1),
+                pending: Some(CuePending {
+                    cue: 1,
+                    action: 9,
+                    due_frame: 120,
+                }),
+                played: vec![1],
+                fault: None,
+                armed: None,
+                targets: None,
+            },
+        },
+        CueList {
+            id: 9,
+            name: "Spare cues".into(),
+            cues: Vec::new(),
+            state: CueRunState::default(),
+        },
+    ]);
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(
+        report.inputs,
+        [(input_id(10), input_id(3)), (input_id(11), input_id(4))]
+    );
+    assert_eq!(report.stream_targets, [(stream_id(80), stream_id(1))]);
+    assert_eq!(report.stingers, [(slot(3), slot(2))]);
+    assert_eq!(report.scripts, [(5, 1)]);
+    assert_eq!(
+        report.production_clocks,
+        [
+            ("Countdown".to_owned(), "Countdown-3".to_owned()),
+            ("Countdown-2".to_owned(), "Countdown-2".to_owned()),
+            ("MediaClock".to_owned(), "MediaClock".to_owned()),
+        ]
+    );
+    assert_eq!(
+        report.renamed_production_clocks,
+        [RenamedEntity {
+            source_id: "Countdown".into(),
+            from: "Countdown".into(),
+            to: "Countdown-3".into(),
+        }]
+    );
+    assert_eq!(report.cue_lists, [(1, 2), (9, 3)]);
+    assert_eq!(report.skipped, SkippedContent::default());
+
+    let project = appended.project();
+    let clocks = project.production_clocks();
+    assert_eq!(
+        clocks
+            .iter()
+            .map(|clock| clock.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Countdown", "Countdown-3", "Countdown-2", "MediaClock"]
+    );
+    assert_eq!(
+        clocks[0].kind,
+        ProjectClockKind::Session {
+            kind: ProjectSessionKind::Recording,
+            format: ProjectDurationFormat::Compact,
+        }
+    );
+    assert_eq!(clocks[1].kind, source.project().production_clocks()[0].kind);
+    assert_eq!(clocks[2].kind, source.project().production_clocks()[1].kind);
+    assert_eq!(
+        clocks[3].kind,
+        ProjectClockKind::MediaRemaining {
+            input: Some(input_id(3)),
+            format: ProjectDurationFormat::HoursMinutesSeconds,
+        }
+    );
+
+    let lists = project.cue_lists();
+    assert_eq!(lists.len(), 3);
+    assert_eq!(lists[0], target_list);
+    assert_eq!((lists[1].id, lists[1].name.as_str()), (2, "Source cues"));
+    assert_eq!(lists[1].state, CueRunState::default());
+    assert_eq!((lists[2].id, lists[2].name.as_str()), (3, "Spare cues"));
+    assert_eq!(lists[2].state, CueRunState::default());
+    assert_eq!(
+        lists[1].cues[0].actions,
+        [
+            CueAction::Preview {
+                input: InputTarget::Fixed(input_id(3)),
+            },
+            CueAction::Take {
+                input: Some(InputTarget::Fixed(input_id(4))),
+                effect: TransitionEffect::Stinger(slot(2)),
+                duration_frames: 25,
+            },
+            CueAction::OverlayOn {
+                channel: 2,
+                input: InputTarget::Fixed(input_id(3)),
+            },
+            CueAction::AudioGain {
+                input: InputTarget::Preview,
+                gain: CueGain::Set(-6_000),
+            },
+            CueAction::AudioMute {
+                input: InputTarget::Fixed(input_id(4)),
+                mute: CueMute::Set(true),
+            },
+            CueAction::Stream {
+                target: stream_id(1),
+                start: true,
+            },
+            CueAction::RunScript { script: 1 },
+            CueAction::Clock {
+                name: "Countdown-3".into(),
+                operation: CueClockOperation::SetValue(5_000_000_000),
+            },
+            CueAction::Wait { frames: 30 },
+            CueAction::Clock {
+                name: "MediaClock".into(),
+                operation: CueClockOperation::Start,
+            },
+        ]
+    );
+
+    assert!(project.validate().is_ok());
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
 fn append_carries_animation_presets_alert_rules_favorites_and_live_lan() {
     use fm_model::{
         AudioBus, Output, PlaylistEntry, PlaylistLoop, PlaylistTransition, PlaylistTransitionKind,
