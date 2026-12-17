@@ -546,6 +546,25 @@ impl StudioShell {
         ui.separator();
         self.recovery_menu(ui, state, intents);
         ui.separator();
+        if item(
+            ui,
+            state.connection_status == StudioConnectionStatus::Ready
+                && state.view.is_some()
+                && state.can_edit_project
+                && !state.project_switch_pending,
+            l.text(Msg::ProjectSwitchMenu),
+            None,
+            l.text(Msg::ProjectSwitchMenuHover),
+            if state.project_switch_pending {
+                Msg::ReasonProjectSwitchPending.en()
+            } else {
+                unavailable_reason(state, Capability::EditProject)
+            },
+        ) {
+            self.project_switch.open();
+            ui.close();
+        }
+        ui.separator();
         self.bundle_ops_menu(ui, state);
         ui.separator();
         if ui

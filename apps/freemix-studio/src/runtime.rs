@@ -174,6 +174,13 @@ pub struct StudioRuntime {
     project_bundle_outcome: Option<fm_protocol::ProjectBundleOutcome>,
     /// The latest project bundle refusal or request failure.
     project_bundle_error: Option<String>,
+    /// The project switch request awaiting an answer, and when it was sent.
+    project_switch_request: Option<(String, std::time::Instant)>,
+    /// The latest accepted controlled live project switch (RC-012, Protocol
+    /// 2.191).
+    project_switch: Option<fm_protocol::ProjectSwitchResponse>,
+    /// The latest project switch refusal or request failure.
+    project_switch_error: Option<String>,
     /// The latest frozen-input PNG the daemon exported (SW-016).
     frozen_still: Option<FrozenStillCapture>,
     /// The frozen-still request ID awaiting an answer, and when it was sent,
@@ -325,6 +332,9 @@ impl StudioRuntime {
             project_bundle_request: None,
             project_bundle_outcome: None,
             project_bundle_error: None,
+            project_switch_request: None,
+            project_switch: None,
+            project_switch_error: None,
             frozen_still: None,
             still_request: None,
             still_error: None,
@@ -927,15 +937,109 @@ impl StudioRuntime {
         }
     }
 
+    /// The latest accepted controlled live project switch (RC-012, Protocol
+    /// 2.191).
+    #[must_use]
+    pub(crate) const fn project_switch(&self) -> Option<&fm_protocol::ProjectSwitchResponse> {
+        self.project_switch.as_ref()
+    }
+
+    /// The latest project switch refusal or request failure, if any.
+    #[must_use]
+    pub(crate) fn project_switch_error(&self) -> Option<&str> {
+        self.project_switch_error.as_deref()
+    }
+
+    /// Whether a controlled project switch request is awaiting its answer.
+    #[must_use]
+    pub(crate) fn project_switch_pending(&self) -> bool {
+        self.project_switch_request.is_some()
+    }
+
+    /// Clears an unanswered project switch request, for example on
+    /// disconnect.
+    pub(crate) fn clear_project_switch_request(&mut self) {
+        self.project_switch_request = None;
+    }
+
+    /// Sends one controlled live project switch request (RC-012, Protocol
+    /// 2.191) on the raw TCP transport. The accepted answer arrives as
+    /// [`SessionEvent::ProjectSwitchAccepted`] and is applied with
+    /// [`Self::apply_project_switch_accepted`]; a refusal arrives as
+    /// [`SessionEvent::ServerError`] naming this request.
+    pub(crate) fn request_project_switch(
+        &mut self,
+        operation: fm_protocol::ProjectSwitchOperation,
+    ) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !self.session.is_connected() {
+            self.project_switch_request = None;
+            self.project_switch_error = Some("the control connection is not ready".to_owned());
+            return false;
+        }
+        if let Some((_, sent_at)) = &self.project_switch_request {
+            if sent_at.elapsed() < std::time::Duration::from_secs(5) {
+                return false;
+            }
+            self.project_switch_request = None;
+        }
+        if self.transport != ControlTransport::Tcp {
+            self.project_switch_error =
+                Some("project switching requires a raw TCP control connection".to_owned());
+            return false;
+        }
+        let request_id = format!(
+            "studio-project-switch-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent = self
+            .session
+            .send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                request_id: request_id.clone(),
+                operation,
+            })
+            .is_ok();
+        if sent {
+            self.project_switch_request = Some((request_id, std::time::Instant::now()));
+            self.project_switch_error = None;
+        } else {
+            self.project_switch_error =
+                Some("the project switch request could not be sent".to_owned());
+        }
+        sent
+    }
+
+    /// Records a refusal or failure for one project switch request.
+    pub(crate) fn apply_project_switch_error(&mut self, request_id: &str, message: String) {
+        if self
+            .project_switch_request
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == request_id)
+        {
+            self.project_switch_request = None;
+            self.project_switch_error = Some(message);
+        }
+    }
+
     /// Applies an accepted controlled project switch (RC-012, Protocol
-    /// 2.191): a supervised runtime adopts the returned host bundle and
-    /// target project identity so its next restart launches that bundle and
-    /// rejects any other identity; the client itself has already reset for a
-    /// fresh snapshot against the target identity.
+    /// 2.191): clears the pending request, records the target outcome, and
+    /// has a supervised runtime adopt the returned host bundle and target
+    /// project identity so its next restart launches that bundle and rejects
+    /// any other identity; the client itself has already reset for a fresh
+    /// snapshot against the target identity.
     pub(crate) fn apply_project_switch_accepted(
         &mut self,
         response: &fm_protocol::ProjectSwitchResponse,
     ) {
+        if self
+            .project_switch_request
+            .as_ref()
+            .is_some_and(|(request_id, _)| request_id == &response.request_id)
+        {
+            self.project_switch_request = None;
+        }
+        self.project_switch = Some(response.clone());
         let Some(project_id) = response
             .target_identity
             .project_id
@@ -945,6 +1049,8 @@ impl StudioRuntime {
             .map(ProjectId::new)
             .filter(|project_id| project_id.to_string() == response.target_identity.project_id)
         else {
+            self.project_switch_error =
+                Some("controlled project switch named an invalid project identity".to_owned());
             return;
         };
         if let Some(supervisor) = &mut self.supervisor {
@@ -953,6 +1059,7 @@ impl StudioRuntime {
             self.project_bundle = Some(bundle);
             self.reload_record_track_views();
         }
+        self.project_switch_error = None;
     }
 
     /// The latest remote project bundle outcome (RC-012, Protocol 2.190).

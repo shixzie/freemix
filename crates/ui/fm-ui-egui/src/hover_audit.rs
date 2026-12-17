@@ -3864,6 +3864,57 @@ fn scenes(language: Language) -> Vec<Scene> {
             clocked(operator),
         ));
     }
+    // RC-012 (Protocol 2.191): the Project switch dialog with a typed bundle,
+    // pending, refused, accepted outcome, and a viewer whose actions are off.
+    let switch_shell = &|shell: &mut StudioShell| {
+        shell.project_switch.open = true;
+        shell.project_switch.bundle = "/tmp/next.freemix".into();
+    };
+    let switch_response = fm_protocol::ProjectSwitchResponse {
+        protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+        request_id: "studio-project-switch-1".into(),
+        kind: fm_protocol::ProjectSwitchKind::Open,
+        target_bundle: "/tmp/next.freemix".into(),
+        target_identity: ServerIdentity {
+            engine_id: "project-42".into(),
+            project_id: "42".into(),
+            state_epoch: 9,
+            log_id: "project-42-log".into(),
+        },
+        target_revision: 12,
+    };
+    scenes.push(Scene::console(
+        "dialog/project-switch",
+        shell(switch_shell),
+        ready(true, Variant::default()),
+    ));
+    let mut switch_pending = ready(true, Variant::default());
+    switch_pending.project_switch_pending = true;
+    scenes.push(Scene::console(
+        "dialog/project-switch-pending",
+        shell(switch_shell),
+        switch_pending,
+    ));
+    let mut switch_refused = ready(true, Variant::default());
+    switch_refused.project_switch_error =
+        Some("project_active: stop recordings and stream destinations first".into());
+    scenes.push(Scene::console(
+        "dialog/project-switch-refused",
+        shell(switch_shell),
+        switch_refused,
+    ));
+    let mut switch_accepted = ready(true, Variant::default());
+    switch_accepted.project_switch = Some(switch_response);
+    scenes.push(Scene::console(
+        "dialog/project-switch-accepted",
+        shell(switch_shell),
+        switch_accepted,
+    ));
+    scenes.push(Scene::console(
+        "dialog/project-switch-viewer",
+        shell(switch_shell),
+        ready(false, Variant::default()),
+    ));
     // AU-010: the Recorder tracks window with a split map and with no local
     // project bundle.
     let tracked = |local: bool| {

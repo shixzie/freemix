@@ -1523,6 +1523,7 @@ fn run_worker(
                 | StudioIntent::RequestClocks
                 | StudioIntent::RequestProjectRecovery { .. }
                 | StudioIntent::ProjectBundle { .. }
+                | StudioIntent::ProjectSwitch { .. }
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
@@ -1677,6 +1678,18 @@ fn run_worker(
                     if error
                         .request_id
                         .as_deref()
+                        .is_some_and(|id| id.starts_with("studio-project-switch-")) =>
+                {
+                    runtime.apply_project_switch_error(
+                        error.request_id.as_deref().unwrap_or_default(),
+                        project_switch_refusal(&error),
+                    );
+                    true
+                }
+                Ok(Some(SessionEvent::ServerError(error)))
+                    if error
+                        .request_id
+                        .as_deref()
                         .is_some_and(|id| id.starts_with("studio-frozen-still-")) =>
                 {
                     runtime.apply_frozen_still_error(
@@ -1767,6 +1780,7 @@ fn run_worker(
                 }
                 Ok(Some(SessionEvent::Disconnected { cause, .. })) => {
                     runtime.clear_project_bundle_request();
+                    runtime.clear_project_switch_request();
                     recovery.visible_error = Some(disconnect_cause_text(cause).to_owned());
                     recovery.reconnect_wait = ReconnectWait::from_runtime(&runtime);
                     true
@@ -1816,6 +1830,7 @@ fn run_worker(
                 | StudioIntent::RequestClocks
                 | StudioIntent::RequestProjectRecovery { .. }
                 | StudioIntent::ProjectBundle { .. }
+                | StudioIntent::ProjectSwitch { .. }
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
@@ -2087,6 +2102,12 @@ fn handle_preview_request(
         }
         return publish_recovery_runtime(runtime, publisher, recovery);
     }
+    if let StudioIntent::ProjectSwitch { operation } = &request {
+        if !recovery.active() {
+            runtime.request_project_switch(operation.clone());
+        }
+        return publish_recovery_runtime(runtime, publisher, recovery);
+    }
     if matches!(request, StudioIntent::RefreshRecorderTracks) {
         if !recovery.active() {
             runtime.reload_record_track_views();
@@ -2191,6 +2212,7 @@ fn handle_worker_intent(
         | StudioIntent::RequestClocks
         | StudioIntent::RequestProjectRecovery { .. }
         | StudioIntent::ProjectBundle { .. }
+        | StudioIntent::ProjectSwitch { .. }
         | StudioIntent::RefreshRecorderTracks
         | StudioIntent::SaveRecorderTrackMap { .. }
         | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -2521,213 +2543,224 @@ fn handle_heartbeat_timeout(
         let result = heartbeat
             .map_err(|error| worker_error("Heartbeat failed", &error))
             .and_then(|heartbeat| {
-                let event = loop {
-                    let event = runtime
-                        .receive_cancellable(IO_POLL_INTERVAL, || {
-                            shutdown = cancellation_requested(
-                                requests,
-                                &mut recovery.deferred_intents,
-                                &mut recovery.deferred_rejections,
-                            );
-                            shutdown || wait_started.elapsed() >= PEER_WAIT_TIMEOUT
-                        })
-                        .map_err(|error| {
-                            worker_error("Heartbeat acknowledgement failed", &error)
-                        })?;
-                    if let SessionEvent::ProjectSwitchAccepted { response, .. } = &event {
-                        runtime.apply_project_switch_accepted(response);
-                        return Err(WorkerFailure::Transport(
-                            "Project switched; reconnecting after the daemon's clean restart"
-                                .to_owned(),
-                        ));
-                    }
-                    let publish =
-                        match &event {
-                            SessionEvent::AudioMeters { .. }
-                            | SessionEvent::InputThumbnail { .. }
-                            | SessionEvent::RuntimeEvent { .. }
-                            | SessionEvent::Event { .. }
-                            | SessionEvent::StreamStatus { .. }
-                            | SessionEvent::RecorderStatus { .. }
-                            | SessionEvent::ReplayStatus { .. }
-                            | SessionEvent::AudioPluginStatus { .. }
-                            | SessionEvent::ReelStatus { .. }
-                            | SessionEvent::TitlePhases { .. }
-                            | SessionEvent::SourceSyncStatus { .. }
-                            | SessionEvent::HealthStatus { .. }
-                            | SessionEvent::ProjectRecoveryStatus { .. }
-                            | SessionEvent::DisplayInventory { .. }
-                            | SessionEvent::CaptureDevices { .. }
-                            | SessionEvent::SystemAudioDevices { .. }
-                            | SessionEvent::AudioOutputDevices { .. }
-                            | SessionEvent::WebAccess { .. }
-                            | SessionEvent::SlideshowSlides { .. }
-                            | SessionEvent::PagedPage { .. }
-                            | SessionEvent::ScreenCaptureTargets { .. } => Some(true),
-                            SessionEvent::MonitorFrame { complete, .. }
-                            | SessionEvent::TitlePreview { complete, .. }
-                            | SessionEvent::ScenePreview { complete, .. }
-                            | SessionEvent::ReplayPreview { complete, .. }
-                            | SessionEvent::MultiviewFrame { complete, .. } => Some(*complete),
-                            SessionEvent::ProjectRecoveryResponse { response } => {
-                                runtime.apply_project_recovery_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::ProjectBundleResponse { response } => {
-                                runtime.apply_project_bundle_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::FrozenStillResponse { response } => {
-                                runtime.apply_frozen_still_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::AliasEffectsResponse { response } => {
-                                runtime.apply_alias_effects_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::TitlePreviewStateResponse { response } => {
-                                runtime.apply_title_preview_state_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::TitleRowCursorResponse { response } => {
-                                runtime.apply_title_row_cursor_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::ScoreboardStateResponse { response } => {
-                                runtime.apply_scoreboard_state_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::CrawlStateResponse { response } => {
-                                runtime.apply_crawl_state_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::MultiviewResponse { response } => {
-                                runtime.apply_multiview_response(response);
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error.request_id.as_deref().is_some_and(|id| {
-                                    id.starts_with("studio-project-recovery-")
-                                }) =>
-                            {
-                                runtime.apply_project_recovery_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
+                let event =
+                    loop {
+                        let event = runtime
+                            .receive_cancellable(IO_POLL_INTERVAL, || {
+                                shutdown = cancellation_requested(
+                                    requests,
+                                    &mut recovery.deferred_intents,
+                                    &mut recovery.deferred_rejections,
                                 );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error
-                                    .request_id
-                                    .as_deref()
-                                    .is_some_and(|id| id.starts_with("studio-project-bundle-")) =>
-                            {
-                                runtime.apply_project_bundle_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error
-                                    .request_id
-                                    .as_deref()
-                                    .is_some_and(|id| id.starts_with("studio-frozen-still-")) =>
-                            {
-                                runtime.apply_frozen_still_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error
-                                    .request_id
-                                    .as_deref()
-                                    .is_some_and(|id| id.starts_with("studio-alias-effects-")) =>
-                            {
-                                runtime.apply_alias_effects_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error.request_id.as_deref().is_some_and(|id| {
-                                    id.starts_with("studio-title-preview-state-")
-                                }) =>
-                            {
-                                runtime.apply_title_preview_state_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error.request_id.as_deref().is_some_and(|id| {
-                                    id.starts_with("studio-title-row-cursor-")
-                                }) =>
-                            {
-                                runtime.apply_title_row_cursor_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error
-                                    .request_id
-                                    .as_deref()
-                                    .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
-                            {
-                                runtime.apply_scoreboard_state_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error
-                                    .request_id
-                                    .as_deref()
-                                    .is_some_and(|id| id.starts_with("studio-crawl-")) =>
-                            {
-                                runtime.apply_crawl_state_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if error
-                                    .request_id
-                                    .as_deref()
-                                    .is_some_and(|id| id.starts_with("studio-multiview-")) =>
-                            {
-                                runtime.apply_multiview_error(
-                                    error.request_id.as_deref().unwrap_or_default(),
-                                    error.error.message.clone(),
-                                );
-                                Some(true)
-                            }
-                            SessionEvent::ServerError(error)
-                                if animation::preview_error_id(error).is_some() =>
-                            {
-                                runtime.note_preview_failure(
-                                    animation::preview_error_id(error).unwrap_or_default(),
-                                );
-                                Some(true)
-                            }
-                            _ => None,
-                        };
-                    if let Some(publish) = publish {
-                        if publish && !publish_recovery_runtime(runtime, publisher, recovery) {
-                            return Err(WorkerFailure::Fatal("Studio UI disconnected".to_owned()));
+                                shutdown || wait_started.elapsed() >= PEER_WAIT_TIMEOUT
+                            })
+                            .map_err(|error| {
+                                worker_error("Heartbeat acknowledgement failed", &error)
+                            })?;
+                        if let SessionEvent::ProjectSwitchAccepted { response, .. } = &event {
+                            runtime.apply_project_switch_accepted(response);
+                            return Err(WorkerFailure::Transport(
+                                "Project switched; reconnecting after the daemon's clean restart"
+                                    .to_owned(),
+                            ));
                         }
-                        continue;
-                    }
-                    break event;
-                };
+                        let publish =
+                            match &event {
+                                SessionEvent::AudioMeters { .. }
+                                | SessionEvent::InputThumbnail { .. }
+                                | SessionEvent::RuntimeEvent { .. }
+                                | SessionEvent::Event { .. }
+                                | SessionEvent::StreamStatus { .. }
+                                | SessionEvent::RecorderStatus { .. }
+                                | SessionEvent::ReplayStatus { .. }
+                                | SessionEvent::AudioPluginStatus { .. }
+                                | SessionEvent::ReelStatus { .. }
+                                | SessionEvent::TitlePhases { .. }
+                                | SessionEvent::SourceSyncStatus { .. }
+                                | SessionEvent::HealthStatus { .. }
+                                | SessionEvent::ProjectRecoveryStatus { .. }
+                                | SessionEvent::DisplayInventory { .. }
+                                | SessionEvent::CaptureDevices { .. }
+                                | SessionEvent::SystemAudioDevices { .. }
+                                | SessionEvent::AudioOutputDevices { .. }
+                                | SessionEvent::WebAccess { .. }
+                                | SessionEvent::SlideshowSlides { .. }
+                                | SessionEvent::PagedPage { .. }
+                                | SessionEvent::ScreenCaptureTargets { .. } => Some(true),
+                                SessionEvent::MonitorFrame { complete, .. }
+                                | SessionEvent::TitlePreview { complete, .. }
+                                | SessionEvent::ScenePreview { complete, .. }
+                                | SessionEvent::ReplayPreview { complete, .. }
+                                | SessionEvent::MultiviewFrame { complete, .. } => Some(*complete),
+                                SessionEvent::ProjectRecoveryResponse { response } => {
+                                    runtime.apply_project_recovery_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::ProjectBundleResponse { response } => {
+                                    runtime.apply_project_bundle_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::FrozenStillResponse { response } => {
+                                    runtime.apply_frozen_still_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::AliasEffectsResponse { response } => {
+                                    runtime.apply_alias_effects_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::TitlePreviewStateResponse { response } => {
+                                    runtime.apply_title_preview_state_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::TitleRowCursorResponse { response } => {
+                                    runtime.apply_title_row_cursor_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::ScoreboardStateResponse { response } => {
+                                    runtime.apply_scoreboard_state_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::CrawlStateResponse { response } => {
+                                    runtime.apply_crawl_state_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::MultiviewResponse { response } => {
+                                    runtime.apply_multiview_response(response);
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error.request_id.as_deref().is_some_and(|id| {
+                                        id.starts_with("studio-project-recovery-")
+                                    }) =>
+                                {
+                                    runtime.apply_project_recovery_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error.request_id.as_deref().is_some_and(|id| {
+                                        id.starts_with("studio-project-bundle-")
+                                    }) =>
+                                {
+                                    runtime.apply_project_bundle_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error.request_id.as_deref().is_some_and(|id| {
+                                        id.starts_with("studio-project-switch-")
+                                    }) =>
+                                {
+                                    runtime.apply_project_switch_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        project_switch_refusal(error),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error.request_id.as_deref().is_some_and(|id| {
+                                        id.starts_with("studio-frozen-still-")
+                                    }) =>
+                                {
+                                    runtime.apply_frozen_still_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error.request_id.as_deref().is_some_and(|id| {
+                                        id.starts_with("studio-alias-effects-")
+                                    }) =>
+                                {
+                                    runtime.apply_alias_effects_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error.request_id.as_deref().is_some_and(|id| {
+                                        id.starts_with("studio-title-preview-state-")
+                                    }) =>
+                                {
+                                    runtime.apply_title_preview_state_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error.request_id.as_deref().is_some_and(|id| {
+                                        id.starts_with("studio-title-row-cursor-")
+                                    }) =>
+                                {
+                                    runtime.apply_title_row_cursor_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error
+                                        .request_id
+                                        .as_deref()
+                                        .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
+                                {
+                                    runtime.apply_scoreboard_state_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error
+                                        .request_id
+                                        .as_deref()
+                                        .is_some_and(|id| id.starts_with("studio-crawl-")) =>
+                                {
+                                    runtime.apply_crawl_state_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if error
+                                        .request_id
+                                        .as_deref()
+                                        .is_some_and(|id| id.starts_with("studio-multiview-")) =>
+                                {
+                                    runtime.apply_multiview_error(
+                                        error.request_id.as_deref().unwrap_or_default(),
+                                        error.error.message.clone(),
+                                    );
+                                    Some(true)
+                                }
+                                SessionEvent::ServerError(error)
+                                    if animation::preview_error_id(error).is_some() =>
+                                {
+                                    runtime.note_preview_failure(
+                                        animation::preview_error_id(error).unwrap_or_default(),
+                                    );
+                                    Some(true)
+                                }
+                                _ => None,
+                            };
+                        if let Some(publish) = publish {
+                            if publish && !publish_recovery_runtime(runtime, publisher, recovery) {
+                                return Err(WorkerFailure::Fatal(
+                                    "Studio UI disconnected".to_owned(),
+                                ));
+                            }
+                            continue;
+                        }
+                        break event;
+                    };
                 match event {
                     SessionEvent::HeartbeatAcknowledged { acknowledgement }
                         if acknowledgement.heartbeat_sequence == heartbeat.sequence =>
@@ -3285,6 +3318,19 @@ fn receive_command_event(
             runtime.apply_project_bundle_error(
                 error.request_id.as_deref().unwrap_or_default(),
                 error.error.message.clone(),
+            );
+            publication.update(runtime, *deferred_rejections)?;
+            continue;
+        }
+        if let SessionEvent::ServerError(error) = &event
+            && error
+                .request_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("studio-project-switch-"))
+        {
+            runtime.apply_project_switch_error(
+                error.request_id.as_deref().unwrap_or_default(),
+                project_switch_refusal(error),
             );
             publication.update(runtime, *deferred_rejections)?;
             continue;
@@ -3970,6 +4016,9 @@ fn intent_payload(
         StudioIntent::ProjectBundle { .. } => {
             return Err("A project bundle request is not a command".to_owned());
         }
+        StudioIntent::ProjectSwitch { .. } => {
+            return Err("A project switch request is not a command".to_owned());
+        }
         StudioIntent::CaptureFrozenStill { .. } => {
             return Err("A frozen-still capture is not a command".to_owned());
         }
@@ -4341,6 +4390,11 @@ const fn lifecycle_reconnect(lifecycle: LifecycleState) -> Option<ReconnectStatu
 }
 
 #[allow(clippy::too_many_lines)]
+fn project_switch_refusal(error: &fm_protocol::ErrorMessage) -> String {
+    format!("{}: {}", error.error.code, error.error.message)
+}
+
+#[allow(clippy::too_many_lines)] // one state publication mapping over every runtime value
 fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUiState {
     let (connection_status, reconnect, lifecycle_error) = match runtime.lifecycle() {
         Ok(lifecycle) => (
@@ -4377,6 +4431,9 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
     state.project_bundle_outcome = runtime.project_bundle_outcome().cloned();
     state.project_bundle_error = runtime.project_bundle_error().map(str::to_owned);
     state.project_bundle_pending = runtime.project_bundle_pending();
+    state.project_switch = runtime.project_switch().cloned();
+    state.project_switch_error = runtime.project_switch_error().map(str::to_owned);
+    state.project_switch_pending = runtime.project_switch_pending();
     if let Some(status) = runtime.session().latest_project_recovery()
         && let Some(generation) = status.startup_recovered_generation
     {
@@ -6250,6 +6307,152 @@ mod tests {
         assert_eq!(
             failed.project_bundle_error.as_deref(),
             Some("recent file unreadable")
+        );
+
+        request_sender.send(WorkerRequest::Shutdown).unwrap();
+        worker.join().unwrap();
+        server.join().unwrap();
+    }
+
+    fn receive_project_switch_request(
+        peer: &mut HeartbeatPeer,
+    ) -> fm_protocol::ProjectSwitchRequest {
+        loop {
+            let Some(line) = peer.next_line() else {
+                panic!("worker closed before sending a project switch request");
+            };
+            match decode_line(&line).unwrap() {
+                WireMessage::ProjectSwitchRequest(request) => {
+                    assert_eq!(request.protocol, CURRENT_PROTOCOL_VERSION);
+                    assert!(request.request_id.starts_with("studio-project-switch-"));
+                    return request;
+                }
+                WireMessage::Heartbeat(heartbeat) => {
+                    peer.send(&WireMessage::HeartbeatAcknowledgement(
+                        HeartbeatAcknowledgementMessage {
+                            server: heartbeat.server,
+                            heartbeat_sequence: heartbeat.sequence,
+                            received_at_ms: heartbeat.sent_at_ms,
+                        },
+                    ));
+                }
+                other => panic!("unexpected studio message {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // refusal, accepted switch, and resync in one worker
+    fn studio_runs_controlled_project_switch_and_resyncs_to_target_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = HeartbeatPeer::accept(&listener);
+            peer.handshake_request();
+            peer.send(&WireMessage::HandshakeResponse(heartbeat_handshake(
+                HandshakeOutcome::Snapshot {
+                    reason: SnapshotReason::NoCursor,
+                },
+            )));
+            peer.send(&WireMessage::Snapshot(heartbeat_snapshot()));
+            let first = receive_project_switch_request(&mut peer);
+            assert_eq!(first.operation, fm_protocol::ProjectSwitchOperation::Reload);
+            peer.send(&WireMessage::Error(fm_protocol::ErrorMessage {
+                request_id: Some(first.request_id),
+                current_revision: Some(4),
+                error: fm_protocol::StructuredError {
+                    code: "project_active".into(),
+                    message: "stop recordings and stream destinations first".into(),
+                    fields: Vec::new(),
+                    retryable: false,
+                },
+            }));
+            let second = receive_project_switch_request(&mut peer);
+            assert_eq!(
+                second.operation,
+                fm_protocol::ProjectSwitchOperation::Open {
+                    bundle: "/tmp/next.freemix".into(),
+                }
+            );
+            let target_identity = ServerIdentity {
+                engine_id: "project-42".into(),
+                project_id: "42".into(),
+                state_epoch: 9,
+                log_id: "project-42-log".into(),
+            };
+            peer.send(&WireMessage::ProjectSwitchResponse(
+                fm_protocol::ProjectSwitchResponse {
+                    protocol: CURRENT_PROTOCOL_VERSION,
+                    request_id: second.request_id,
+                    kind: fm_protocol::ProjectSwitchKind::Open,
+                    target_bundle: "/tmp/next.freemix".into(),
+                    target_identity: target_identity.clone(),
+                    target_revision: 7,
+                },
+            ));
+            drop(peer);
+
+            let mut reconnected = HeartbeatPeer::accept(&listener);
+            let request = reconnected.handshake_request();
+            assert_eq!(request.resume_cursor, None);
+            let mut response = heartbeat_handshake(HandshakeOutcome::Snapshot {
+                reason: SnapshotReason::NoCursor,
+            });
+            response.server = target_identity.clone();
+            response.current_revision = 7;
+            reconnected.send(&WireMessage::HandshakeResponse(response));
+            let mut snapshot = heartbeat_snapshot();
+            snapshot.engine = EngineIdentity {
+                engine_id: target_identity.engine_id.clone(),
+                state_epoch: target_identity.state_epoch,
+                log_id: target_identity.log_id.clone(),
+            };
+            snapshot.revision = 7;
+            reconnected.send(&WireMessage::Snapshot(snapshot));
+            reconnected.acknowledge_heartbeats_until_eof();
+        });
+        let (request_sender, updates, worker) =
+            spawn_existing_worker(address, "project-switch-worker-test");
+        let _ = receive_state_where(&updates, |state| {
+            state.connection_status == StudioConnectionStatus::Ready
+        });
+
+        request_sender
+            .send(WorkerRequest::Intent(StudioIntent::ProjectSwitch {
+                operation: fm_protocol::ProjectSwitchOperation::Reload,
+            }))
+            .unwrap();
+        let refused = receive_state_where(&updates, |state| {
+            !state.project_switch_pending && state.project_switch_error.is_some()
+        });
+        assert_eq!(
+            refused.project_switch_error.as_deref(),
+            Some("project_active: stop recordings and stream destinations first")
+        );
+        assert!(refused.project_switch.is_none());
+
+        request_sender
+            .send(WorkerRequest::Intent(StudioIntent::ProjectSwitch {
+                operation: fm_protocol::ProjectSwitchOperation::Open {
+                    bundle: "/tmp/next.freemix".into(),
+                },
+            }))
+            .unwrap();
+        let accepted = receive_state_where(&updates, |state| {
+            state.connection_status == StudioConnectionStatus::Ready
+                && !state.project_switch_pending
+                && state.project_switch.is_some()
+        });
+        assert_eq!(accepted.project_switch_error, None);
+        assert_eq!(accepted.error, None);
+        let response = accepted.project_switch.as_ref().unwrap();
+        assert_eq!(response.kind, fm_protocol::ProjectSwitchKind::Open);
+        assert_eq!(response.target_bundle, "/tmp/next.freemix");
+        assert_eq!(response.target_identity.project_id, "42");
+        assert_eq!(response.target_revision, 7);
+        assert_eq!(
+            accepted.view.as_ref().map(|view| view.show_name.as_str()),
+            Some("")
         );
 
         request_sender.send(WorkerRequest::Shutdown).unwrap();

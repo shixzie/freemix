@@ -98,6 +98,14 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         t("espera a que termine la solicitud de recuperación"),
     ),
     (
+        Msg::ReasonProjectSwitchPending,
+        t("espera a que termine la solicitud de cambio de proyecto"),
+    ),
+    (
+        Msg::ReasonProjectSwitchNeedPath,
+        t("introduce primero una ruta absoluta de paquete del host"),
+    ),
+    (
         Msg::ReasonProjectLocked,
         t("el proyecto está bloqueado contra ediciones"),
     ),
@@ -730,6 +738,103 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         t("Proyectos recientes: {total} de {capacity} entradas; {removed} eliminadas"),
     ),
     (Msg::BundleOpsRecentEntry, t("{path} — {name} — {status}")),
+    (Msg::ProjectSwitchMenu, t("Cambio de proyecto…")),
+    (
+        Msg::ProjectSwitchMenuHover,
+        t(
+            "Recarga el show duradero, restaura su autoguardado más reciente o abre otro paquete del host con un reinicio limpio",
+        ),
+    ),
+    (Msg::ProjectSwitchTitle, t("Cambio de proyecto controlado")),
+    (
+        Msg::ProjectSwitchIntro,
+        t(
+            "Prepara un cambio controlado del daemon. El daemon responde con la identidad de destino, se apaga limpiamente y Studio lo reinicia en el paquete de destino antes de resincronizar.",
+        ),
+    ),
+    (
+        Msg::ProjectSwitchPending,
+        t("El cambio de proyecto está pendiente; el daemon se está reiniciando…"),
+    ),
+    (
+        Msg::ProjectSwitchIdle,
+        t("Aún no se ha solicitado ningún cambio de proyecto."),
+    ),
+    (
+        Msg::ProjectSwitchReloadHeading,
+        t("Reabrir el manifiesto duradero"),
+    ),
+    (
+        Msg::ProjectSwitchReloadDesc,
+        t("Recarga el project.json guardado del paquete servido sin cambiar la ruta del paquete."),
+    ),
+    (
+        Msg::ProjectSwitchReloadHover,
+        t(
+            "Pide al daemon que recargue el manifiesto duradero en un reinicio limpio; no es seguro mientras haya ediciones más nuevas solo en el diario",
+        ),
+    ),
+    (Msg::ProjectSwitchReloadAction, t("Recargar proyecto")),
+    (
+        Msg::ProjectSwitchRestoreHeading,
+        t("Restaurar el autoguardado más reciente"),
+    ),
+    (
+        Msg::ProjectSwitchRestoreDesc,
+        t(
+            "Sustituye el estado servido por la generación de autoguardado más reciente y descarta el diario anterior.",
+        ),
+    ),
+    (
+        Msg::ProjectSwitchRestoreHover,
+        t(
+            "Pide al daemon que restaure su autoguardado más reciente del mismo proyecto en un reinicio limpio; se rechaza si falta o es antiguo",
+        ),
+    ),
+    (Msg::ProjectSwitchRestoreAction, t("Restaurar autoguardado")),
+    (Msg::ProjectSwitchOpenHeading, t("Abrir otro paquete")),
+    (
+        Msg::ProjectSwitchOpenDesc,
+        t("Apunta el daemon supervisado a otra ruta absoluta explícita de paquete del host."),
+    ),
+    (
+        Msg::ProjectSwitchOpenHover,
+        t(
+            "Pide al daemon que cambie a un paquete absoluto explícito del host en un reinicio limpio; se rechazan destinos bloqueados, pendientes o superpuestos",
+        ),
+    ),
+    (Msg::ProjectSwitchOpenAction, t("Abrir paquete")),
+    (
+        Msg::ProjectSwitchBundleLabel,
+        t("Ruta del paquete del host a abrir"),
+    ),
+    (
+        Msg::ProjectSwitchBundleFieldHover,
+        t(
+            "Ruta absoluta de paquete del daemon de hasta 512 bytes; se rechaza el paquete servido en vivo",
+        ),
+    ),
+    (
+        Msg::ProjectSwitchOpenFieldHover,
+        t(
+            "Abre el paquete absoluto explícito del host escrito arriba tras un reinicio limpio; requiere edit_project",
+        ),
+    ),
+    (Msg::ProjectSwitchKindReload, t("recargar")),
+    (Msg::ProjectSwitchKindRestore, t("restaurar")),
+    (Msg::ProjectSwitchKindOpen, t("abrir paquete")),
+    (
+        Msg::ProjectSwitchResult,
+        t(
+            "Aceptado {operation}: el siguiente inicio sirve {bundle} como proyecto {project_id} en la revisión {revision}.",
+        ),
+    ),
+    (
+        Msg::ProjectSwitchIdentity,
+        t(
+            "Identidad de destino: {engine_id} · proyecto {project_id} · época {state_epoch} · diario {log_id}",
+        ),
+    ),
     (Msg::FileQuit, t("Salir de FreeMix Studio")),
     (
         Msg::FileQuitHover,

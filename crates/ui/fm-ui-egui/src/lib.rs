@@ -82,6 +82,7 @@ mod panels;
 mod playlist;
 mod preferences;
 mod preset_files;
+mod project_switch;
 mod recorder_tracks;
 mod replay_ui;
 pub mod safe_areas;
@@ -415,6 +416,12 @@ pub enum StudioIntent {
     /// Protocol 2.190).
     ProjectBundle {
         operation: fm_protocol::ProjectBundleOperation,
+    },
+    /// Runs one controlled live project switch (RC-012, Protocol 2.191):
+    /// reload the durable manifest, restore the newest autosave, or open
+    /// another host bundle.
+    ProjectSwitch {
+        operation: fm_protocol::ProjectSwitchOperation,
     },
     /// Re-reads the supervised project bundle's recorder track maps
     /// (AU-010); the result updates [`StudioUiState::recorder_track_maps`].
@@ -1007,6 +1014,13 @@ pub struct StudioUiState {
     pub project_bundle_error: Option<String>,
     /// Whether a remote project bundle operation is awaiting its answer.
     pub project_bundle_pending: bool,
+    /// The latest accepted controlled project switch (RC-012, Protocol
+    /// 2.191), carrying the target bundle, identity, and revision.
+    pub project_switch: Option<fm_protocol::ProjectSwitchResponse>,
+    /// The latest project switch refusal or request failure.
+    pub project_switch_error: Option<String>,
+    /// Whether a controlled project switch request is awaiting its answer.
+    pub project_switch_pending: bool,
     /// The latest frozen-input PNG the daemon exported (SW-016).
     pub frozen_still: Option<FrozenStillCapture>,
     /// The latest frozen-still request refusal, if any.
@@ -1177,6 +1191,9 @@ impl StudioUiState {
             project_bundle_outcome: None,
             project_bundle_error: None,
             project_bundle_pending: false,
+            project_switch: None,
+            project_switch_error: None,
+            project_switch_pending: false,
             frozen_still: None,
             frozen_still_error: None,
             alias_effects: std::collections::BTreeMap::new(),
@@ -2572,6 +2589,8 @@ pub struct StudioShell {
     clocks: clocks::ClocksWindow,
     /// The remote project bundle operations dialog (RC-012).
     bundle_ops: bundle_ops::BundleOpsWindow,
+    /// The controlled live project switch dialog (RC-012, Protocol 2.191).
+    project_switch: project_switch::ProjectSwitchWindow,
     /// The Recorder tracks window (AU-010).
     recorder_tracks: recorder_tracks::RecorderTracksWindow,
     scripts: scripts::ScriptsWindow,
@@ -3226,6 +3245,7 @@ impl StudioShell {
         self.draw_health_alerts_window(ui.ctx(), state, &mut intents);
         self.draw_clocks_window(ui.ctx(), state, &mut intents);
         self.draw_bundle_ops_window(ui.ctx(), state, &mut intents);
+        self.draw_project_switch_window(ui.ctx(), state, &mut intents);
         self.draw_recorder_tracks_window(ui.ctx(), state, &mut intents);
         self.draw_scripts_window(ui.ctx(), state, &mut intents);
         self.draw_user_shortcuts_window(ui.ctx(), state, &mut intents);
@@ -3405,6 +3425,7 @@ impl Default for StudioShell {
             health_alerts: health_alerts::HealthAlertsWindow::default(),
             clocks: clocks::ClocksWindow::default(),
             bundle_ops: bundle_ops::BundleOpsWindow::default(),
+            project_switch: project_switch::ProjectSwitchWindow::default(),
             recorder_tracks: recorder_tracks::RecorderTracksWindow::default(),
             scripts: scripts::ScriptsWindow::default(),
             user_shortcuts: user_shortcuts::ShortcutsWindow::default(),

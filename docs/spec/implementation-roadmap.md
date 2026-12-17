@@ -4672,9 +4672,13 @@ enforces the returned target identity and fresh snapshot on the next
 handshake, and clears a refused request; `freemix-cli remote-project-switch`
 exposes all three operations, and Studio's supervised runtime adopts the
 target bundle and identity for its next restart while still refusing
-unplanned identity changes. Remaining `RC-012` gaps are a Studio File-menu
-trigger/dialog for switches (accepted switches from CLI/protocol already
-reconfigure the supervisor), device-host path UX for remote daemons, and
+unplanned identity changes. Studio's File ▸ Project switch dialog offers
+permission-gated Reload, Restore, and Open actions with an explicit absolute
+host bundle path field, pending state, the accepted target bundle, identity,
+and revision, and typed `code: message` refusals; every control has English
+and Spanish hover help covered by the hover audit, and the worker reconnects
+and resynchronizes after acceptance. Remaining `RC-012` gaps are remote-host
+path prevalidation for daemons not sharing Studio's filesystem and
 cross-platform certification evidence, so `RC-012` remains planned.
 
 Current implementation boundary for item 1: `fm-titles` provides dependent,

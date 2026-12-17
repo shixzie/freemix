@@ -5213,7 +5213,11 @@ operation with a Graphics (edit-project) session and prints the target bundle,
 revision, and identity. Studio's supervised runtime adopts the target bundle
 and identity on acceptance so its next supervised restart launches that bundle
 and expects that identity, while an unplanned identity change still refuses
-restart.
+restart. Studio's File ▸ Project switch dialog offers permission-gated
+`reload`, `restore`, and `open` actions with an explicit host bundle path
+field, English and Spanish hover help, a pending state, the target identity
+and revision outcome, and typed `code: message` refusals; the worker sends the
+same request on raw TCP and reconnects for a fresh snapshot after acceptance.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
