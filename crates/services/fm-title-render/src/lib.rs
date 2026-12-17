@@ -12,13 +12,21 @@
 //! Image assets load on demand, at render time (in `freemixd` therefore off
 //! the session loop): every image URI a render needs (a template default or
 //! a field value, including one an operator changed at runtime) is read from
-//! the project store, or fetched from a public `http://`/`https://` URL
-//! through [`http_fetch`], bounded to [`MAX_TITLE_IMAGE_ENCODED_BYTES`]
-//! encoded and [`fm_titles::MAX_IMAGE_ASSET_BYTES`] decoded, decoded by
-//! `fm-codec-image` (PNG or JPEG), premultiplied, and kept in the template's
-//! catalog. Remote URIs use the image URI policy (http/https only, at most
-//! 2048 bytes, no whitespace or control characters) and the shared HTTP
-//! client's public-address, redirect, timeout, and body-size bounds.
+//! the project store, read from a validated host `file://` URL, or fetched
+//! from a public `http://`/`https://` URL through [`http_fetch`], bounded to
+//! [`MAX_TITLE_IMAGE_ENCODED_BYTES`] encoded and
+//! [`fm_titles::MAX_IMAGE_ASSET_BYTES`] decoded, decoded by `fm-codec-image`
+//! (PNG or JPEG), premultiplied, and kept in the template's catalog. Remote
+//! and file URIs use the image URI policy (http/https/file, at most 2048
+//! bytes, no whitespace or control characters); a `file://` path must be
+//! absolute and must not use traversal, queries, fragments, bad percent
+//! escapes, or a host other than empty/`localhost`, and is opened only when
+//! it is a regular file within the encoded size bound. Remote URIs also use
+//! the shared HTTP client's public-address, redirect, timeout, and body-size
+//! bounds, and a successfully decoded remote image is cached on disk under
+//! the project bundle's `cache/title-images` directory (bounded by entry
+//! count and total bytes), so a later render or restarted daemon draws it
+//! without fetching it again.
 //! At most [`fm_titles::MAX_IMAGE_ASSETS`] images are kept per
 //! template: a new image past that evicts the least recently drawn one a
 //! render does not need, so an operator may keep uploading new pictures.
@@ -89,6 +97,8 @@ use fm_types::{FrameRate, InputId};
 use fm_video::ImageFrame;
 
 pub mod http_fetch;
+#[cfg(feature = "images")]
+mod image_cache;
 mod mapping;
 pub use mapping::{TitleMappingError, apply_title_mapping, apply_title_mapping_to_fields};
 
@@ -101,21 +111,29 @@ pub const MAX_TITLE_IMAGE_ENCODED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TITLE_IMAGE_ATTEMPTS: usize = 4 * fm_titles::MAX_IMAGE_ASSETS;
 
 /// Normalizes one title image URI accepted by mapping and rendering:
-/// either a strict project `asset://` reference or a public `http://` /
-/// `https://` URL passing the image URI policy. Other schemes, paths,
-/// whitespace, control characters, and over-long references return `None`.
+/// either a strict project `asset://` reference, a validated host `file://`
+/// URL, or a public `http://` / `https://` URL passing the image URI policy.
+/// Other schemes, paths, whitespace, control characters, invalid file URLs,
+/// and over-long references return `None`.
 #[must_use]
 pub fn normalize_title_image_uri(uri: &str) -> Option<String> {
     if fm_persistence::validate_asset_uri(uri).is_ok() {
         return Some(uri.to_owned());
     }
     let policy = fm_data::ImageUriPolicy {
-        allowed_schemes: vec!["https".to_owned(), "http".to_owned()],
+        allowed_schemes: vec!["https".to_owned(), "http".to_owned(), "file".to_owned()],
         allow_paths: false,
         max_bytes: 2048,
     };
     let normalized = policy.check(uri).ok()?;
-    (normalized.starts_with("https://") || normalized.starts_with("http://")).then_some(normalized)
+    if normalized.starts_with("https://") || normalized.starts_with("http://") {
+        return Some(normalized);
+    }
+    if normalized.starts_with("file://") {
+        fm_data::file_image_uri_path(&normalized)?;
+        return Some(normalized);
+    }
+    None
 }
 
 /// One loaded template and the assets it renders with.
@@ -459,26 +477,45 @@ impl TitleAssets {
     }
 }
 
+/// Reads one bounded regular image file: a host `file://` target or a bundle
+/// asset. Directories, devices, pipes, and files larger than the encoded
+/// title image bound are refused before reading.
 #[cfg(feature = "images")]
-fn read_image_encoded(store: &ProjectStore, uri: &str) -> Option<Vec<u8>> {
+fn read_image_file(path: &std::path::Path) -> Option<Vec<u8>> {
     let limit = u64::try_from(MAX_TITLE_IMAGE_ENCODED_BYTES).ok()?;
-    let encoded = if fm_persistence::validate_asset_uri(uri).is_ok() {
-        let path = store.resolve_asset_uri(uri).ok()?;
-        let mut encoded = Vec::new();
-        File::open(path)
-            .ok()?
-            .take(limit.saturating_add(1))
-            .read_to_end(&mut encoded)
-            .ok()?;
-        encoded
-    } else {
-        let normalized = normalize_title_image_uri(uri)?;
-        if normalized.starts_with("asset://") {
-            return None;
-        }
-        fetch_remote_image(&normalized)?
-    };
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > limit {
+        return None;
+    }
+    let mut encoded = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut encoded)
+        .ok()?;
     (encoded.len() <= MAX_TITLE_IMAGE_ENCODED_BYTES).then_some(encoded)
+}
+
+/// Reads one image URI's encoded bytes and reports whether they were fetched
+/// from the network (and so should join the disk cache after decoding).
+#[cfg(feature = "images")]
+fn read_image_encoded(store: &ProjectStore, uri: &str) -> Option<(Vec<u8>, bool)> {
+    if fm_persistence::validate_asset_uri(uri).is_ok() {
+        let path = store.resolve_asset_uri(uri).ok()?;
+        return read_image_file(&path).map(|encoded| (encoded, false));
+    }
+    let normalized = normalize_title_image_uri(uri)?;
+    if normalized.starts_with("asset://") {
+        return None;
+    }
+    if normalized.starts_with("file://") {
+        let path = fm_data::file_image_uri_path(&normalized)?;
+        return read_image_file(&path).map(|encoded| (encoded, false));
+    }
+    if let Some(cached) = image_cache::read(store, &normalized) {
+        return Some((cached, false));
+    }
+    fetch_remote_image(&normalized).map(|encoded| (encoded, true))
 }
 
 /// Fetches one remote image URI through the shared bounded HTTP client.
@@ -495,7 +532,8 @@ fn fetch_remote_image(uri: &str) -> Option<Vec<u8>> {
 
 /// Reads and decodes one image asset into premultiplied RGBA8, or `None`
 /// when it does not resolve, read, fetch, or decode within the title image
-/// bounds.
+/// bounds. Successfully decoded remote images are written to the bounded
+/// on-disk cache.
 #[cfg(feature = "images")]
 fn decode_image_asset(store: &ProjectStore, uri: &str) -> Option<ImageFrame> {
     use fm_codec_image::{StillDecodeLimits, decode_still};
@@ -504,7 +542,7 @@ fn decode_image_asset(store: &ProjectStore, uri: &str) -> Option<ImageFrame> {
         OriginalTimestamp, SequenceNumber, TimeBase,
     };
 
-    let encoded = read_image_encoded(store, uri)?;
+    let (encoded, cache_after_decode) = read_image_encoded(store, uri)?;
     let timing = MediaTiming::new(
         OriginalTimestamp::new(
             MediaTimestamp::new(0),
@@ -535,13 +573,17 @@ fn decode_image_asset(store: &ProjectStore, uri: &str) -> Option<ImageFrame> {
             *channel = u8::try_from((u16::from(*channel) * alpha + 127) / 255).unwrap_or(u8::MAX);
         }
     }
-    ImageFrame::new(
+    let frame = ImageFrame::new(
         dimensions.width(),
         dimensions.height(),
         plane.stride(),
         pixels,
     )
-    .ok()
+    .ok()?;
+    if cache_after_decode && let Some(normalized) = normalize_title_image_uri(uri) {
+        image_cache::write(store, &normalized, &encoded);
+    }
+    Some(frame)
 }
 
 /// Builds without `fm-codec-image` decode no image: every image element
@@ -1391,6 +1433,101 @@ mod tests {
         .unwrap();
         assert_ne!(pixel(&rendered, 8, 8), [100, 50, 25, 128]);
         assert_ne!(pixel(&rendered, 8, 8), [0; 4]);
+    }
+
+    #[test]
+    fn a_file_image_uri_reads_and_decodes_a_host_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = directory.path().join("host logo.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 100, 50, 128]))
+            .save(&host)
+            .unwrap();
+        let path = host
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let uri = if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            format!("file:///{path}")
+        };
+        let store = ProjectStore::new(directory.path().join("show.freemix")).unwrap();
+        let mut assets = TitleAssets::default().with_store(store);
+        assets.insert(
+            URI,
+            LoadedTitleTemplate::new(template(), AssetCatalog::new()),
+        );
+        let input = InputId::new(NonZeroU128::MIN);
+        let rendered = render_title_at(&assets, input, &title(&uri), frame_zero(), 64, 36).unwrap();
+        for (x, y) in [(8, 8), (23, 15), (16, 12)] {
+            assert_eq!(pixel(&rendered, x, y), [100, 50, 25, 128], "({x}, {y})");
+        }
+        assert_eq!(
+            normalize_title_image_uri("FILE:///srv/logo.png"),
+            Some("file:///srv/logo.png".into())
+        );
+        for bad in [
+            "file://example.test/srv/logo.png",
+            "file:///srv/../logo.png",
+            "file:///srv/./logo.png",
+            "file:///srv/logo.png?x=1",
+            "file:///srv/logo%ZZ.png",
+            "file:logo.png",
+            "/srv/logo.png",
+        ] {
+            assert_eq!(normalize_title_image_uri(bad), None, "{bad}");
+        }
+
+        // A missing host file keeps the placeholder.
+        let missing = format!("file://{}/missing.png", directory.path().display());
+        let rendered =
+            render_title_at(&assets, input, &title(&missing), frame_zero(), 64, 36).unwrap();
+        assert_ne!(pixel(&rendered, 8, 8), [100, 50, 25, 128]);
+        assert_ne!(pixel(&rendered, 8, 8), [0; 4]);
+    }
+
+    #[test]
+    fn a_remote_image_uri_is_cached_on_disk_across_assets_instances() {
+        let directory = tempfile::tempdir().unwrap();
+        let picture = directory.path().join("remote.png");
+        image::RgbaImage::from_pixel(4, 2, image::Rgba([200, 100, 50, 128]))
+            .save(&picture)
+            .unwrap();
+        let body = std::fs::read(&picture).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+            std::io::Write::write_all(&mut stream, head.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut stream, &body).unwrap();
+        });
+        let store = ProjectStore::new(directory.path().join("show.freemix")).unwrap();
+        let uri = format!("http://{address}/cached.png");
+        let mut assets = TitleAssets::default().with_store(store.clone());
+        assets.insert(
+            URI,
+            LoadedTitleTemplate::new(template(), AssetCatalog::new()),
+        );
+        let input = InputId::new(NonZeroU128::MIN);
+        let rendered = render_title_at(&assets, input, &title(&uri), frame_zero(), 64, 36).unwrap();
+        assert_eq!(pixel(&rendered, 8, 8), [100, 50, 25, 128]);
+        server.join().unwrap();
+        drop(assets);
+        let cache = store.root().join("cache/title-images");
+        assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
+
+        // Without the server listener, a fresh assets instance reads the
+        // decoded image from the disk cache.
+        let mut assets = TitleAssets::default().with_store(store);
+        assets.insert(
+            URI,
+            LoadedTitleTemplate::new(template(), AssetCatalog::new()),
+        );
+        let rendered = render_title_at(&assets, input, &title(&uri), frame_zero(), 64, 36).unwrap();
+        assert_eq!(pixel(&rendered, 8, 8), [100, 50, 25, 128]);
     }
 
     /// An operator may keep uploading pictures: past the catalog's

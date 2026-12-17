@@ -2185,6 +2185,7 @@ dependencies = [
  "fm-video",
  "image",
  "rcgen",
+ "ring",
  "rustls",
  "tempfile",
  "webpki-roots",

@@ -8,6 +8,7 @@ use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
     fmt,
+    path::{Component, PathBuf},
 };
 
 use crate::{
@@ -246,6 +247,83 @@ impl ImageUriPolicy {
         }
         Ok(format!("{lower}:{rest}"))
     }
+}
+
+/// Parses a `file://` image URI under the bounded local-file policy: the
+/// authority must be empty or `localhost`, the path must be absolute, percent
+/// escapes must be complete valid UTF-8, and control characters, queries,
+/// fragments, current-directory, and parent-directory components are refused.
+/// The returned path is not opened or canonicalized.
+#[must_use]
+pub fn file_image_uri_path(uri: &str) -> Option<PathBuf> {
+    let normalized = ImageUriPolicy::default().check(uri).ok()?;
+    let rest = normalized.strip_prefix("file://")?;
+    let rest = if let Some(local) = rest.strip_prefix("localhost") {
+        if local.starts_with('/') {
+            local
+        } else {
+            return None;
+        }
+    } else if rest.starts_with('/') {
+        rest
+    } else {
+        return None;
+    };
+    if rest.contains(['?', '#']) {
+        return None;
+    }
+    let decoded = percent_decode_strict(rest)?;
+    if decoded.is_empty() || decoded.chars().any(char::is_control) {
+        return None;
+    }
+    #[cfg(windows)]
+    let decoded = {
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
+            decoded[1..].to_owned()
+        } else {
+            decoded
+        }
+    };
+    if decoded
+        .split(['/', '\\'])
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return None;
+    }
+    let path = PathBuf::from(decoded);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn percent_decode_strict(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = text.get(index + 1..index + 3)?;
+            if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return None;
+            }
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
 }
 
 fn valid_scheme(scheme: &str) -> bool {

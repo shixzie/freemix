@@ -8491,6 +8491,12 @@ fn title_preview_fetches_remote_image_uris_through_the_wire() {
         },
     );
     assert!(server.join().unwrap(), "the daemon did not fetch the image");
+    assert_eq!(
+        std::fs::read_dir(project_path.join("cache/title-images"))
+            .unwrap()
+            .count(),
+        1
+    );
     assert_eq!((image.width, image.height), (64, 36));
     let pixel = |x: u32, y: u32| -> [u8; 4] {
         let start = usize::try_from((y * 64 + x) * 4).unwrap();
@@ -8511,7 +8517,11 @@ fn title_preview_fetches_remote_image_uris_through_the_wire() {
     let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     refused.set_nonblocking(true).unwrap();
     let refused_address = refused.local_addr().unwrap();
-    let rejected = ProjectStore::new(&project_path).unwrap().load().unwrap();
+    let store = ProjectStore::new(&project_path).unwrap();
+    // The daemon was killed before checkpointing its journaled edit; discard
+    // that stale batch so the saved refused URL is what the next daemon loads.
+    let _ = store.abandon_unapplied_batches().unwrap();
+    let rejected = store.load().unwrap();
     let mut project = rejected.project().clone();
     project
         .set_title_fields(
@@ -8520,7 +8530,7 @@ fn title_preview_fetches_remote_image_uris_through_the_wire() {
             vec![fm_model::TitleFieldEntry {
                 id: fm_model::TitleFieldId::new(NonZeroU128::new(1).unwrap()),
                 value: fm_model::TitleFieldValue::Image {
-                    asset_uri: format!("http://{refused_address}/logo.png"),
+                    asset_uri: format!("http://{refused_address}/refused-logo.png"),
                 },
                 revision: 1,
             }],

@@ -11,7 +11,7 @@ use fm_data::{
     PreviewError, PreviewState, RowBindingError, RowCursor, RowNavigation, SignStyle, StagePolicy,
     TimeZoneDatabase, TimeZoneDatabaseError, Timestamp, TitleColor, TitleFieldBinding,
     TitleFieldKind, TitleFieldStatus, TitleFieldValue, TitleMapper, Transform, TruthyRule,
-    UtcOffset, VisibilityError, VisibilityRule, parse_json, rows_at,
+    UtcOffset, VisibilityError, VisibilityRule, file_image_uri_path, parse_json, rows_at,
 };
 
 fn path(text: &str) -> DataPath {
@@ -579,6 +579,27 @@ fn image_uris_validate_scheme_length_and_characters() {
         bad_policy.check("https://a/b"),
         Err(ImageUriError::InvalidPolicy)
     );
+    assert_eq!(
+        file_image_uri_path("FILE:///srv/my%20logo.png"),
+        Some(std::path::PathBuf::from("/srv/my logo.png"))
+    );
+    assert_eq!(
+        file_image_uri_path("file://localhost/srv/logo.png"),
+        Some(std::path::PathBuf::from("/srv/logo.png"))
+    );
+    for bad in [
+        "file://example.test/srv/logo.png",
+        "file:///srv/../logo.png",
+        "file:///srv/./logo.png",
+        "file://srv/logo.png",
+        "file:relative/logo.png",
+        "file:///srv/logo.png?x=1",
+        "file:///srv/logo%ZZ.png",
+        "file:///srv/logo%00.png",
+        "https://example.test/logo.png",
+    ] {
+        assert_eq!(file_image_uri_path(bad), None, "{bad}");
+    }
 }
 
 // ---------------------------------------------------------------- binding set

@@ -314,6 +314,58 @@ fn title_image_url_edit_maps_to_the_wire_command() {
 }
 
 #[test]
+fn title_file_image_url_edit_maps_to_the_wire_command() {
+    use fm_ui_model::title_editor::{
+        ExposedField, TitleAccess, TitleCommandBody, TitleEditor, TitleOperation, TitleSnapshot,
+    };
+
+    let field = fm_protocol::WireTitleFieldId::new(NonZeroU128::new(1).unwrap());
+    let title = model_input(9);
+    let mut editor = TitleEditor::new(TitleAccess::new(true, true, true));
+    editor
+        .observe(TitleSnapshot {
+            title,
+            name: "Logo".into(),
+            revision: 4,
+            on_air: false,
+            fields: vec![ExposedField {
+                id: field,
+                name: "Logo".into(),
+                value: fm_protocol::TitleFieldValue::Image {
+                    asset_uri: "asset://logo.png".into(),
+                },
+                revision: 0,
+            }],
+        })
+        .unwrap();
+    editor
+        .set_input(title, field, "file:///srv/logos/home.png")
+        .unwrap();
+    let command = editor.request(title, TitleOperation::Save).unwrap();
+    assert!(matches!(
+        command.body,
+        TitleCommandBody::Save {
+            base_revision: 4,
+            ..
+        }
+    ));
+    assert_eq!(
+        studio_intent_payload(StudioIntent::Title(command), None).unwrap(),
+        CommandPayload::SetTitleFields {
+            input: input(9),
+            base_revision: 4,
+            require: fm_protocol::TitleAirRequirement::OffAir,
+            fields: vec![fm_protocol::TitleFieldUpdate {
+                field,
+                value: fm_protocol::TitleFieldValue::Image {
+                    asset_uri: "file:///srv/logos/home.png".into(),
+                },
+            }],
+        }
+    );
+}
+
+#[test]
 fn scoreboard_intents_map_to_the_wire_commands() {
     assert_eq!(
         studio_intent_payload(

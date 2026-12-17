@@ -231,7 +231,7 @@ impl ProjectStore {
     }
 
     fn audit_uri(&self, uri: &str) -> Option<AssetAuditReason> {
-        if is_remote_image_uri(uri) {
+        if is_external_image_uri(uri) {
             return None;
         }
         match self.resolve_asset_uri(uri) {
@@ -284,16 +284,21 @@ pub(crate) fn folder_slideshow_uris(project: &Project) -> std::collections::BTre
         .collect()
 }
 
-/// Whether `uri` is a public `http://` or `https://` image reference validated
-/// by the image URI policy, rather than a bundle `asset://` URI.
-pub(crate) fn is_remote_image_uri(uri: &str) -> bool {
+/// Whether `uri` is a public `http://`/`https://` image reference or a
+/// validated host `file://` image URL, rather than a bundle `asset://` URI.
+/// External images are left in the project by asset audit and bundle export.
+pub(crate) fn is_external_image_uri(uri: &str) -> bool {
     let policy = fm_data::ImageUriPolicy {
-        allowed_schemes: vec!["https".to_owned(), "http".to_owned()],
+        allowed_schemes: vec!["https".to_owned(), "http".to_owned(), "file".to_owned()],
         allow_paths: false,
         max_bytes: 2048,
     };
     policy.check(uri).is_ok_and(|normalized| {
-        normalized.starts_with("http://") || normalized.starts_with("https://")
+        if normalized.starts_with("http://") || normalized.starts_with("https://") {
+            true
+        } else {
+            normalized.starts_with("file://") && fm_data::file_image_uri_path(&normalized).is_some()
+        }
     })
 }
 

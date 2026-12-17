@@ -4834,16 +4834,22 @@ so a client keeps its placeholder instead of seeing invented video:
   by `fm-codec-image`, at most 64 kept per template (a new one past that
   evicts the least recently drawn image the render does not need, which
   reloads when drawn again). A field image URI may be a bundle `asset://`
-  reference or a public `http://`/`https://` URL (validated by the image URI
-  policy: 2048 bytes, no whitespace or control characters). Remote image URIs
-  are fetched through the daemon's bounded HTTP client: three-second connect
-  and five-second read timeouts, four-megabyte response cap, at most three
-  redirects, rustls HTTPS with Mozilla roots, and refusal of non-public
-  destination addresses on every hop; failed or refused images draw the
-  placeholder. `freemixd` enables `fm-title-render`'s `images` feature in
-  both simulated and native builds; any other build, and any image that does
-  not resolve, read, fetch, or decode within those bounds, draws the
-  renderer's image placeholder. Renders are cached per title input, template, field revision, and field
+  reference, a validated host `file://` URL, or a public `http://`/`https://`
+  URL (image URI policy: 2048 bytes, no whitespace or control characters; a
+  `file://` URL allows an empty or `localhost` authority, an absolute path,
+  strict percent decoding, and rejects traversal components, queries, and
+  fragments). Local files open only as regular files within the 32 MiB
+  encoded bound. Remote image URIs are fetched through the daemon's bounded
+  HTTP client: three-second connect and five-second read timeouts,
+  four-megabyte response cap, at most three redirects, rustls HTTPS with
+  Mozilla roots, and refusal of non-public destination addresses on every
+  hop; a decoded remote image is cached on disk under the project bundle's
+  `cache/title-images` directory (SHA-256 URL key, atomic best-effort write,
+  at most 128 entries and 64 MiB) and reused by later renders or a restarted
+  daemon. Failed or refused images draw the placeholder. `freemixd` enables
+  `fm-title-render`'s `images` feature in both simulated and native builds;
+  any other build, and any image that does not resolve, read, fetch, or
+  decode within those bounds, draws the renderer's image placeholder. Renders are cached per title input, template, field revision, and field
   values; the frame cursor joins the key only for templates with clock,
   ticker, or animated elements. Title scene time is the frame cursor times
   the project frame duration, an approximation: the simulated daemon has no

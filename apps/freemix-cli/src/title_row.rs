@@ -7,8 +7,8 @@
 //! coerced with `fm-data`'s title coercion rules (the same rules the daemon's
 //! data bindings use) and written through `fm-title-render`'s mapping bridge
 //! onto the project's stored field set, so a row that names an unknown field,
-//! carries an invalid image URI (a bundle `asset://` reference or public
-//! `http(s)://` URL are accepted), or fails coercion leaves the bundle
+//! carries an invalid image URI (a bundle `asset://` reference, validated
+//! host `file://` URL, or public `http(s)://` URL are accepted), or fails coercion leaves the bundle
 //! untouched. `--keep-live` keeps the stored value of each failed field and
 //! applies the rest.
 

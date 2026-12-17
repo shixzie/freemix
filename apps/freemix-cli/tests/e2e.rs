@@ -5882,6 +5882,26 @@ fn title_render_frame_fetches_remote_image_uris_with_bounded_policy() {
     assert!(!report.contains("placeholder image"), "{report}");
     assert_eq!(fs::read(&output).unwrap(), image_golden());
     server.join().unwrap();
+    // The successfully decoded remote picture joined the project's bounded
+    // disk cache, so a fresh process draws it with no server and no
+    // loopback permission.
+    let cache = context.project.join("cache/title-images");
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 1);
+    let cached_output = context.root.join("cached.ppm");
+    let cached = invoke(&[
+        "title-render-frame",
+        context.project_path(),
+        "9",
+        "--phase",
+        "in",
+        "--frame",
+        "0",
+        cached_output.to_str().unwrap(),
+    ]);
+    assert_success(&cached);
+    let report = stdout(&cached);
+    assert!(!report.contains("placeholder image"), "{report}");
+    assert_eq!(fs::read(&cached_output).unwrap(), image_golden());
 
     // Without the test-only loopback permission the address policy refuses
     // the private destination before any connection, drawing the placeholder.
@@ -5890,7 +5910,7 @@ fn title_render_frame_fetches_remote_image_uris_with_bounded_policy() {
     let refused_address = refused_listener.local_addr().unwrap();
     fs::write(
         &row,
-        format!(r#"{{"Logo": "http://{refused_address}/logo.png"}}"#),
+        format!(r#"{{"Logo": "http://{refused_address}/refused-logo.png"}}"#),
     )
     .unwrap();
     assert_success(&invoke(&[
@@ -5914,7 +5934,7 @@ fn title_render_frame_fetches_remote_image_uris_with_bounded_policy() {
     let report = stdout(&rendered);
     assert!(
         report.contains(&format!(
-            "placeholder image: field 1 http://{refused_address}/logo.png"
+            "placeholder image: field 1 http://{refused_address}/refused-logo.png"
         )),
         "{report}"
     );
@@ -5933,7 +5953,131 @@ fn title_render_frame_fetches_remote_image_uris_with_bounded_policy() {
             "9",
             row.to_str().unwrap(),
         ]),
-        "not a project asset URI or http(s) image URL",
+        "not a project asset URI, file URL, or http(s) image URL",
+    );
+    fs::remove_dir_all(context.root).unwrap();
+}
+
+/// GX-005: a title image field may name a validated host `file://` URI; the
+/// shared title renderer reads the bounded local file without fetching, and
+/// invalid file URLs are refused when the row maps.
+#[test]
+#[allow(clippy::too_many_lines)] // read, placeholder, policy, audit, and export in one contract
+fn title_render_frame_reads_file_image_uris_with_bounded_policy() {
+    let context = ContractContext::new();
+    assert_success(&invoke(&["new", context.project_path()]));
+    let images = context.project.join("assets/images");
+    fs::create_dir_all(&images).unwrap();
+    let mut png = image::RgbaImage::new(2, 1);
+    png.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+    png.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
+    png.save(images.join("logo.png")).unwrap();
+    let source = context.root.join("logo.fmtitle");
+    fs::write(&source, IMAGE_TITLE_SOURCE).unwrap();
+    assert_success(&invoke(&[
+        "title-input-add",
+        context.project_path(),
+        "--id",
+        "9",
+        "--name",
+        "Logo",
+        "--template",
+        source.to_str().unwrap(),
+    ]));
+    let host = context.root.join("host logo.png");
+    png.save(&host).unwrap();
+    let path = host
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace(' ', "%20");
+    let uri = if path.starts_with('/') {
+        format!("file://{path}")
+    } else {
+        format!("file:///{path}")
+    };
+    let row = context.root.join("logo-row.json");
+    fs::write(&row, format!(r#"{{"Logo": "{uri}"}}"#)).unwrap();
+    assert_success(&invoke(&[
+        "title-apply-row",
+        context.project_path(),
+        "9",
+        row.to_str().unwrap(),
+    ]));
+    // A host file URL is not a missing bundle asset: audit and export leave
+    // it in the project and copy only the bundle's own assets.
+    let audit = invoke(&["asset-audit", context.project_path()]);
+    assert_success(&audit);
+    assert_eq!(stdout(&audit), "asset-audit: clean");
+    let exported = context.root.join("portable.freemix");
+    assert_success(&invoke(&[
+        "project-export-bundle",
+        context.project_path(),
+        exported.to_str().unwrap(),
+    ]));
+
+    let output = context.root.join("file.ppm");
+    let rendered = invoke(&[
+        "title-render-frame",
+        context.project_path(),
+        "9",
+        "--phase",
+        "in",
+        "--frame",
+        "0",
+        output.to_str().unwrap(),
+    ]);
+    assert_success(&rendered);
+    let report = stdout(&rendered);
+    assert!(!report.contains("placeholder image"), "{report}");
+    assert_eq!(fs::read(&output).unwrap(), image_golden());
+
+    // A missing host file keeps the placeholder and names the field.
+    let missing_path = context
+        .root
+        .join("missing.png")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let missing_uri = if missing_path.starts_with('/') {
+        format!("file://{missing_path}")
+    } else {
+        format!("file:///{missing_path}")
+    };
+    fs::write(&row, format!(r#"{{"Logo": "{missing_uri}"}}"#)).unwrap();
+    assert_success(&invoke(&[
+        "title-apply-row",
+        context.project_path(),
+        "9",
+        row.to_str().unwrap(),
+    ]));
+    let missing = context.root.join("missing.ppm");
+    let rendered = invoke(&[
+        "title-render-frame",
+        context.project_path(),
+        "9",
+        "--phase",
+        "in",
+        "--frame",
+        "0",
+        missing.to_str().unwrap(),
+    ]);
+    assert_success(&rendered);
+    let report = stdout(&rendered);
+    assert!(
+        report.contains(&format!("placeholder image: field 1 {missing_uri}")),
+        "{report}"
+    );
+    assert_ne!(fs::read(&missing).unwrap(), image_golden());
+
+    // Parent traversal in a file URL is refused when the row maps.
+    fs::write(&row, r#"{"Logo": "file:///srv/../logo.png"}"#).unwrap();
+    assert_failure_contains(
+        &invoke(&[
+            "title-apply-row",
+            context.project_path(),
+            "9",
+            row.to_str().unwrap(),
+        ]),
+        "not a project asset URI, file URL, or http(s) image URL",
     );
     fs::remove_dir_all(context.root).unwrap();
 }

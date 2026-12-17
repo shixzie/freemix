@@ -158,13 +158,35 @@ fn remote_https_images_apply_and_invalid_image_uris_are_refused_whole() {
         )))
     );
 
+    let mut file_scene = scene(&template);
+    let mut file = report();
+    file.values.insert(
+        "logo".into(),
+        TitleFieldValue::Image("file:///srv/logos/home.png".into()),
+    );
+    assert_eq!(
+        apply_title_mapping(&mut file_scene, &template, 0, &file),
+        Ok(1)
+    );
+    assert_eq!(
+        file_scene.field_value(field(4)),
+        Some(&FieldValue::Image(ImageSource::new(
+            "file:///srv/logos/home.png"
+        )))
+    );
+
     let mut scene = scene(&template);
     let before = scene.clone();
     for bad_uri in [
         "ftp://example.test/logo.png",
         "https:///logo.png",
         "https://example.test/logo logo.png",
-        "file:///etc/passwd",
+        "file://example.test/logo.png",
+        "file:///srv/../logo.png",
+        "file://srv/logo.png",
+        "file:///srv/logo.png?x=1",
+        "file:/srv/logo.png",
+        "/srv/logo.png",
     ] {
         let mut bad = report();
         bad.values

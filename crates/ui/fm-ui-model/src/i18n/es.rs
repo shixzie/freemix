@@ -3549,7 +3549,10 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (Msg::TitleTimelineIdle, t("Sin mostrar")),
     (Msg::TitleColorHint, t("#RRGGBB o #RRGGBBAA")),
     (Msg::TitleColorPickHover, t("Elegir un color")),
-    (Msg::TitleImageHint, t("URI de recurso o URL http(s)")),
+    (
+        Msg::TitleImageHint,
+        t("URI de recurso, URL de archivo o URL http(s)"),
+    ),
     (Msg::TitleMine, t("MÍO")),
     (Msg::TitleTheirs, t("SUYO")),
     (Msg::TitleFieldRemovedValue, t("eliminado del título")),
@@ -4287,7 +4290,9 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     ),
     (
         Msg::TitleImageFieldHover,
-        t("URI de recurso de imagen o URL http(s) pública que el título muestra en el campo"),
+        t(
+            "URI de recurso de imagen, URL de archivo local o URL http(s) pública que el título muestra en el campo",
+        ),
     ),
     (
         Msg::TitleChannelOptionHover,

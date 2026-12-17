@@ -5330,8 +5330,9 @@ by template field name from a flat JSON object, a CSV/TSV table, or an
 `.xlsx`/`.ods` workbook (selecting a 1-based data row with `--row`), coerces
 each value with `fm-data`'s title rules,
 refuses unknown field names, failed fields, and image URIs outside the bundle
-`asset://` syntax or public `http(s)://` policy before saving (or keeps the
-live value of a failed field with `--keep-live`), and
+`asset://` syntax, validated host `file://` policy, or public `http(s)://`
+policy before saving (or keeps the live value of a failed field with
+`--keep-live`), and
 writes the mapped values and per-field revisions into the title input's
 `project.json` fields. `freemix-cli crawl-apply-table` feeds one table column
 (CSV/TSV, `.xlsx`, or `.ods`) into a stored crawl's item texts, keeping each
@@ -5360,8 +5361,9 @@ fields. `fm-title-render` writes mapped reports onto a `TitleScene` and a
 standalone `TitleFieldSet` by template field name, and
 `freemix-cli title-apply-row` coerces one row from JSON, CSV/TSV, `.xlsx`, or
 `.ods` (refusing unknown fields, failed coercions, and image URIs outside the
-bundle `asset://` syntax or public `http(s)://` policy unless `--keep-live`
-keeps the live value of each failed field) and saves the result into the
+bundle `asset://` syntax, validated host `file://` policy, or public
+`http(s)://` policy unless `--keep-live` keeps the live value of each failed
+field) and saves the result into the
 title input's `project.json` fields with per-field revisions; `--preview`
 prints each mapped field's current and new value without saving.
 `freemix-cli remote-title-apply-row` maps the same row against the local
@@ -5429,32 +5431,43 @@ commands under the session's `EditProject` permission (`status` needs
 `ViewStatus`). Studio's title data-row section adds a multi-row
 blank-line-separated `Name=value` draft, wrap toggle, load/refresh/clear,
 exact-key selection, first/previous/next/last navigation, cursor state, and
-stage/apply selected-row actions. Image URIs are fetched on demand by the
-shared title renderer (`fm-title-render`) for `http://` and `https://` field
-values: the renderer validates them with `fm-data`'s image URI policy
-(http/https only, 2048-byte limit, no whitespace or control characters), then
-uses the existing bounded outbound HTTP client (moved into
+stage/apply selected-row actions. Image URIs are read on demand by the
+shared title renderer (`fm-title-render`) for `http://`, `https://`, and
+`file://` field values: the renderer validates them with `fm-data`'s image
+URI policy (http/https/file, 2048-byte limit, no whitespace or control
+characters). A `file://` URL is parsed by `fm-data::file_image_uri_path`
+(empty or `localhost` authority only, absolute path, strict percent
+decoding, no `.`/`..` traversal components, queries, or fragments) and read
+only when it names a regular file within the 32 MiB encoded bound; missing,
+non-regular, oversized, or refused files keep the placeholder. Remote URLs
+use the existing bounded outbound HTTP client (moved into
 `fm-title-render::http_fetch` and shared with scheduled title data sources):
 three-second connect and five-second read timeouts, a four-megabyte response
 cap, at most three redirects, no request body, rustls with Mozilla roots for
-HTTPS, and refusal of non-public destination addresses on every hop. Fetched
-bytes use the existing title image bounds (32 MiB encoded, 16 MiB decoded,
-PNG/JPEG, premultiplied, catalog eviction and failed-URI cache); a failed or
-refused fetch keeps the reference renderer's placeholder. `freemixd` now
-enables the `images` feature in both simulated and native builds, so exact
-title previews and monitor frames use the same path as `freemix-cli
-title-render-frame`. Mapping (`fm-title-render` and CLI `title-apply-row`) and
-Studio's image field accept `asset://` or public `http(s)://` URIs; asset
-audit and bundle export skip remote image URLs, and Studio's field hint names
-both forms. Wire-level process tests cover `title_preview_request` fetching a
+HTTPS, and refusal of non-public destination addresses on every hop.
+Successfully decoded remote images are cached on disk under the project
+bundle's `cache/title-images` directory, keyed by the SHA-256 of the
+normalized URL; writes are atomic best-effort and pruning keeps at most 128
+entries and 64 MiB, so a later render or restarted daemon draws the picture
+without fetching it again. Fetched bytes use the existing title image bounds
+(32 MiB encoded, 16 MiB decoded, PNG/JPEG, premultiplied, catalog eviction
+and failed-URI cache); a failed or refused fetch keeps the reference
+renderer's placeholder. `freemixd` enables the `images` feature in both
+simulated and native builds, so exact title previews and monitor frames use
+the same path as `freemix-cli title-render-frame`. Mapping (`fm-title-render`
+and CLI `title-apply-row`) and Studio's image field accept `asset://`,
+validated `file://`, or public `http(s)://` URIs; asset audit and bundle
+export skip external remote/file image URLs, and Studio's field hint names
+the forms. Wire-level process tests cover `title_preview_request` fetching a
 local test image through the debug-only loopback permission and refusing the
-same destination without it; Studio intent tests cover sending a remote image
-URL edit; CLI e2e tests cover fetching, policy refusal without connecting,
-invalid-scheme mapping refusal, audit, and portable export. Remaining
-gaps: host `file://`/path image URIs are not read by the title renderer,
-remote image bytes are fetched in memory per process rather than cached to
-disk, and loaded cursor rows are runtime state rather than persisted across a
-daemon restart. `GX-005` remains planned.
+same destination without it; Studio intent tests cover sending remote and
+file URL edits; CLI e2e tests cover fetching, disk-cache reuse from a fresh
+process, policy refusal without connecting, file URL rendering and bounded
+refusal, placeholder reporting, invalid-scheme mapping refusal, audit, and
+portable export. Remaining gaps: raw host path image URIs without a `file://`
+scheme are still rejected by the image URI policy, and loaded cursor rows are
+runtime state rather than persisted across a daemon restart. `GX-005` remains
+planned.
 
 Current implementation boundary for item 5: `fm-playback` provides a
 fixture-backed `ListPlayer` that advances once per monotonic engine frame tick
