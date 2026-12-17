@@ -485,3 +485,43 @@ fn a_secondary_mix_t_bar_scrubs_and_commits() {
         fm_switcher::MixLayer::Input(input(2))
     );
 }
+#[test]
+fn main_mix_frame_tracks_the_live_program_transition() {
+    use fm_switcher::{MixAudioSource, MixId, MixLayer, TransitionKind};
+
+    let mut engine = engine();
+    assert!(execute(
+        &mut engine,
+        "main-fade",
+        EngineCommand::Fade { duration_frames: 3 },
+    ));
+    let mut saw_transition = false;
+    for _ in 0..5 {
+        let frame = engine.tick().unwrap();
+        let main = frame
+            .secondary_mixes
+            .mix(MixId::MAIN)
+            .expect("Main is permanent");
+        assert_eq!(main.primary, MixLayer::Input(frame.program.primary));
+        assert_eq!(main.secondary, frame.program.secondary.map(MixLayer::Input));
+        assert_eq!(main.transition_kind, frame.program.transition_kind);
+        assert_eq!(main.mix_numerator, frame.program.mix_numerator);
+        assert_eq!(main.mix_denominator, frame.program.mix_denominator);
+        assert_eq!(main.mix_start_numerator, frame.program.mix_start_numerator);
+        assert_eq!(main.mix_end_numerator, frame.program.mix_end_numerator);
+        assert_eq!(
+            main.audio.primary,
+            MixAudioSource::Input(frame.program.primary)
+        );
+        assert_eq!(
+            main.audio.secondary,
+            frame.program.secondary.map(MixAudioSource::Input)
+        );
+        assert_eq!(main.audio.numerator, frame.program.mix_numerator);
+        assert_eq!(main.audio.denominator, frame.program.mix_denominator);
+        if frame.program.transition_kind == Some(TransitionKind::Fade) {
+            saw_transition = true;
+        }
+    }
+    assert!(saw_transition);
+}

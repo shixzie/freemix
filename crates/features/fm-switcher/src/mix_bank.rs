@@ -34,7 +34,7 @@ use crate::{
     FadeToBlackController, FadeToBlackCurve, FadeToBlackError, FadeToBlackFrame,
     FadeToBlackPosition, FadeToBlackRequest, FadeToBlackTarget,
     MAX_OVERLAY_TRANSITION_DURATION_FRAMES, MissingMediaFallback, OVERLAY_CHANNEL_COUNT,
-    OverlayChannelId, StingerSlotId, TBarPosition, TransitionKind,
+    OverlayChannelId, ProgramFrame, StingerSlotId, TBarPosition, TransitionKind,
 };
 
 /// Number of secondary mixes addressable beside the Main mix.
@@ -755,6 +755,9 @@ pub struct MixFrame {
     pub transition_kind: Option<TransitionKind>,
     pub mix_numerator: u32,
     pub mix_denominator: u32,
+    /// Mix at the start and end of this frame's media interval.
+    pub mix_start_numerator: u32,
+    pub mix_end_numerator: u32,
     /// Preview monitor content; `None` for output-only mixes.
     pub preview: Option<MixLayer>,
     pub overlays: [Option<MixOverlay>; OVERLAY_CHANNEL_COUNT],
@@ -783,6 +786,32 @@ impl MixBankFrame {
     #[must_use]
     pub fn mix(&self, mix: MixId) -> Option<&MixFrame> {
         self.mixes.iter().find(|frame| frame.mix == mix)
+    }
+
+    /// Reconstructs the Program frame from Main when Main is a direct input
+    /// transition. Returns `None` when Main is absent or names a non-input
+    /// layer.
+    #[must_use]
+    pub fn main_program_frame(&self) -> Option<ProgramFrame> {
+        let main = self.mix(MixId::MAIN)?;
+        let primary = match main.primary {
+            MixLayer::Input(input) => input,
+            MixLayer::Mix { .. } | MixLayer::Black => return None,
+        };
+        let secondary = match main.secondary {
+            None => None,
+            Some(MixLayer::Input(input)) => Some(input),
+            Some(MixLayer::Mix { .. } | MixLayer::Black) => return None,
+        };
+        Some(ProgramFrame {
+            primary,
+            secondary,
+            transition_kind: main.transition_kind,
+            mix_numerator: main.mix_numerator,
+            mix_denominator: main.mix_denominator,
+            mix_start_numerator: main.mix_start_numerator,
+            mix_end_numerator: main.mix_end_numerator,
+        })
     }
 }
 
@@ -1612,6 +1641,8 @@ fn compose(mix: MixId, state: &MixState, frame: u64) -> MixFrame {
             transition_kind: Some(t_bar.kind),
             mix_numerator: u32::from(t_bar.position.basis_points()),
             mix_denominator: u32::from(TBarPosition::MAX),
+            mix_start_numerator: u32::from(t_bar.position.basis_points()),
+            mix_end_numerator: u32::from(t_bar.position.basis_points()),
             preview,
             overlays: state.overlays.map(|overlay| {
                 overlay.map(|overlay| MixOverlay {
@@ -1636,6 +1667,8 @@ fn compose(mix: MixId, state: &MixState, frame: u64) -> MixFrame {
             transition_kind: Some(transition.kind),
             mix_numerator: transition.elapsed_frames,
             mix_denominator: transition.duration_frames,
+            mix_start_numerator: transition.elapsed_frames,
+            mix_end_numerator: transition.elapsed_frames,
             preview,
             overlays: state.overlays.map(|overlay| {
                 overlay.map(|overlay| MixOverlay {
@@ -1658,6 +1691,8 @@ fn compose(mix: MixId, state: &MixState, frame: u64) -> MixFrame {
             transition_kind: None,
             mix_numerator: 0,
             mix_denominator: 1,
+            mix_start_numerator: 0,
+            mix_end_numerator: 0,
             preview,
             overlays: state.overlays.map(|overlay| {
                 overlay.map(|overlay| MixOverlay {

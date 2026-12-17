@@ -536,3 +536,64 @@ fn output_audio_resolves_the_legacy_project_bus_graph() {
         }
     }
 }
+/// SW-012: Program/Main audio gains come from `MixBank`'s Main frame when
+/// present, not the separately supplied `ProgramFrame`.
+#[test]
+fn main_program_audio_follows_the_mix_bank_main_frame() {
+    use fm_switcher::{
+        FadeToBlackFrame, MixAudio, MixAudioSource, MixBankFrame, MixFrame, MixId, MixLayer,
+        OVERLAY_CHANNEL_COUNT,
+    };
+
+    let first = input(1);
+    let second = input(2);
+    let mut config = SimulatedAudioConfig::new(format(), frame_rate());
+    config.strips.push(SimulatedAudioStrip::new(
+        first,
+        SimulatedStripState::default(),
+        StripDsp::DEFAULT,
+        Some(SimulatedTone::new(440.0)),
+    ));
+    config.strips.push(SimulatedAudioStrip::new(
+        second,
+        SimulatedStripState::default(),
+        StripDsp::DEFAULT,
+        Some(SimulatedTone::new(1_000.0)),
+    ));
+    let main = MixFrame {
+        mix: MixId::MAIN,
+        primary: MixLayer::Input(second),
+        secondary: None,
+        transition_kind: None,
+        mix_numerator: 0,
+        mix_denominator: 1,
+        mix_start_numerator: 0,
+        mix_end_numerator: 0,
+        preview: Some(MixLayer::Input(first)),
+        overlays: [None; OVERLAY_CHANNEL_COUNT],
+        fade_to_black: FadeToBlackFrame::LIVE,
+        audio: MixAudio {
+            primary: MixAudioSource::Input(second),
+            secondary: None,
+            numerator: 0,
+            denominator: 1,
+        },
+    };
+    let mixes = MixBankFrame {
+        frame: 0,
+        mixes: vec![main],
+    };
+    let mut expected = plane(config.clone());
+    expected
+        .render_with_outputs(program(second), 0, &[], &[], &MixBankFrame::empty())
+        .unwrap();
+    let mut from_bank = plane(config);
+    from_bank
+        .render_with_outputs(program(first), 0, &[], &[], &mixes)
+        .unwrap();
+    let samples = from_bank.program_samples();
+    assert_eq!(
+        &from_bank.program_planes()[0][..samples],
+        &expected.program_planes()[0][..samples]
+    );
+}

@@ -3868,7 +3868,26 @@ impl Engine {
         self.title_air.retain(|_, (_, air)| air.at(next).is_some());
 
         self.sync_mix_bank_main();
-        let (secondary_mixes, _mix_events) = self.mix_bank.advance_frame();
+        let (mut secondary_mixes, _mix_events) = self.mix_bank.advance_frame();
+        if let Some(main) = secondary_mixes
+            .mixes
+            .iter_mut()
+            .find(|frame| frame.mix.is_main())
+        {
+            main.primary = fm_switcher::MixLayer::Input(program.primary);
+            main.secondary = program.secondary.map(fm_switcher::MixLayer::Input);
+            main.transition_kind = program.transition_kind;
+            main.mix_numerator = program.mix_numerator;
+            main.mix_denominator = program.mix_denominator;
+            main.mix_start_numerator = program.mix_start_numerator;
+            main.mix_end_numerator = program.mix_end_numerator;
+            main.audio = fm_switcher::MixAudio {
+                primary: fm_switcher::MixAudioSource::Input(program.primary),
+                secondary: program.secondary.map(fm_switcher::MixAudioSource::Input),
+                numerator: program.mix_numerator,
+                denominator: program.mix_denominator,
+            };
+        }
         self.last_mix_frame = secondary_mixes;
         let logical_outputs =
             crate::logical_output::frame(self.commands.state(), &self.last_mix_frame);

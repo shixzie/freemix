@@ -6414,9 +6414,13 @@ impl NativeMasterRuntime {
         if self.sink.policy() == OverflowPolicy::Reject && self.sink.len() == self.sink.capacity() {
             return Err(NativeMasterError::SinkRejected);
         }
+        let audio_program = frame
+            .secondary_mixes
+            .main_program_frame()
+            .unwrap_or(frame.program);
         let strip_plan = match project {
-            Some(project) => native_project_audio_mix_plan(project, frame.program)?,
-            None => native_audio_mix_plan(frame.program)?,
+            Some(project) => native_project_audio_mix_plan(project, audio_program)?,
+            None => native_audio_mix_plan(audio_program)?,
         };
         self.scratch.plans.clear();
         self.scratch.rendered_samples = samples;
@@ -8041,7 +8045,11 @@ fn stinger_audio_request(
     project: &NativeProjectPlan,
     frame: &FrameResult,
 ) -> Result<Option<NativeStingerAudioRequest>, NativeMasterError> {
-    let Some(SwitcherTransitionKind::Stinger(slot)) = frame.program.transition_kind else {
+    let program = frame
+        .secondary_mixes
+        .main_program_frame()
+        .unwrap_or(frame.program);
+    let Some(SwitcherTransitionKind::Stinger(slot)) = program.transition_kind else {
         return Ok(None);
     };
     // A manual Stinger scrubs its picture; its clip audio, which plays only
@@ -8053,8 +8061,8 @@ fn stinger_audio_request(
         .stinger(slot)
         .ok_or(NativeMasterError::MissingStingerConfiguration(slot))?;
     StingerFramePlan::compile(
-        frame.program.mix_numerator,
-        frame.program.mix_denominator,
+        program.mix_numerator,
+        program.mix_denominator,
         config.cut_point_frames,
     )
     .map_err(NativeMasterError::InvalidStinger)?;
@@ -8065,10 +8073,10 @@ fn stinger_audio_request(
             cadence_origin_frame: frame
                 .frame
                 .get()
-                .checked_sub(u64::from(frame.program.mix_numerator))
+                .checked_sub(u64::from(program.mix_numerator))
                 .ok_or(NativeMasterError::BoundsExceeded)?,
         },
-        frame_index: frame.program.mix_numerator,
+        frame_index: program.mix_numerator,
         policy: config.audio_policy,
     }))
 }
@@ -14302,6 +14310,8 @@ mod tests {
             transition_kind: None,
             mix_numerator: 0,
             mix_denominator: 1,
+            mix_start_numerator: 0,
+            mix_end_numerator: 0,
             preview: None,
             overlays: std::array::from_fn(|channel| {
                 (channel == 0).then_some(fm_switcher::MixOverlay {
@@ -14327,6 +14337,8 @@ mod tests {
             transition_kind: None,
             mix_numerator: 0,
             mix_denominator: 1,
+            mix_start_numerator: 0,
+            mix_end_numerator: 0,
             preview: None,
             overlays: [None; OVERLAY_CHANNEL_COUNT],
             fade_to_black: fm_switcher::FadeToBlackFrame::LIVE,
@@ -20199,6 +20211,8 @@ mod tests {
                 transition_kind: None,
                 mix_numerator: 0,
                 mix_denominator: 1,
+                mix_start_numerator: 0,
+                mix_end_numerator: 0,
                 preview: None,
                 overlays: [None; fm_switcher::OVERLAY_CHANNEL_COUNT],
                 fade_to_black: fm_switcher::FadeToBlackFrame::LIVE,
@@ -20397,6 +20411,51 @@ mod tests {
         );
         for sample in overrides[0].1.plane(0).unwrap() {
             assert_sample_exact(*sample, 0.5);
+        }
+    }
+
+    #[test]
+    fn main_program_audio_follows_the_mix_bank_main_frame() {
+        use fm_switcher::{
+            FadeToBlackFrame, MixAudio, MixAudioSource, MixBankFrame, MixFrame, MixId, MixLayer,
+            OVERLAY_CHANNEL_COUNT,
+        };
+
+        let first = input(1);
+        let second = input(2);
+        let mut project = native_plan_project(4, 2);
+        add_leaf(&mut project, first);
+        add_leaf(&mut project, second);
+        let plan = NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        let mut master = audio_test_master(&[(first, 0.25), (second, 0.75)], 1);
+        master.realize_project_audio(&plan).unwrap();
+        let mut frame = frame_result(0, first, None);
+        frame.secondary_mixes = MixBankFrame {
+            frame: 0,
+            mixes: vec![MixFrame {
+                mix: MixId::MAIN,
+                primary: MixLayer::Input(second),
+                secondary: None,
+                transition_kind: None,
+                mix_numerator: 0,
+                mix_denominator: 1,
+                mix_start_numerator: 0,
+                mix_end_numerator: 0,
+                preview: Some(MixLayer::Input(first)),
+                overlays: [None; OVERLAY_CHANNEL_COUNT],
+                fade_to_black: FadeToBlackFrame::LIVE,
+                audio: MixAudio {
+                    primary: MixAudioSource::Input(second),
+                    secondary: None,
+                    numerator: 0,
+                    denominator: 1,
+                },
+            }],
+        };
+        assert!(master.service_next_frame().unwrap());
+        let block = master.render_project_frame_audio(&frame, &plan).unwrap();
+        for sample in block.plane(0).unwrap() {
+            assert_sample_exact(*sample, 0.75);
         }
     }
 

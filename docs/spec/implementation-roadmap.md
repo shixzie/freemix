@@ -2765,8 +2765,13 @@ output, and the simulated plane renders the same maps from its tones. Project
 outputs also resolve their legacy `audio_source` bus through the same graph as
 the native capture fallback when no logical-output block or AU-002 aux-bus
 override applies, and the simulated plane exposes each project output's
-legacy route planes. Remaining gaps: the Main mix is not driven from a
-`MixBank`, and hardware acceptance is absent. `SW-012` remains planned.
+legacy route planes. MixBank's Main frame now carries exact per-frame start
+and end mix numerators, and the engine mirrors the live Program transition
+into Main; native and simulated audio renderers source Program/Main gains from
+MixBank Main when present, so secondary mixes reading Main and Program share
+one audio route. Remaining gaps: the switcher state remains the source of truth
+mirrored into MixBank Main rather than MixBank being the interactive Main state
+store, and hardware acceptance is absent. `SW-012` remains planned.
 
 
 Current implementation boundary for layer flattening (`SW-018`):

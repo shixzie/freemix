@@ -767,6 +767,7 @@ impl SimulatedAudioPlane {
         outputs: &[SimulatedOutputAudioPlan],
         mixes: &MixBankFrame,
     ) -> Result<(), SimulatedAudioError> {
+        let program = mixes.main_program_frame().unwrap_or(program);
         let (start_sample, end_sample) =
             frame_sample_span(frame, self.format.sample_rate.hertz(), self.frame_rate)
                 .ok_or(SimulatedAudioError::TimelineOverflow)?;

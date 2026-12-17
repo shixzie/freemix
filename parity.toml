@@ -197,8 +197,8 @@ commands = ["cargo test -p fm-compositor --test multiview", "cargo test -p fm-co
 [[tests]]
 id = "accept-sw-012"
 state = "present"
-paths = ["crates/features/fm-switcher/tests/logical_outputs.rs", "crates/services/fm-daemon-native/src/native_media.rs", "crates/media/fm-sim/src/audio_plane.rs", "crates/media/fm-sim/tests/audio_plane.rs", "apps/freemixd/src/sim_audio.rs"]
-commands = ["cargo test -p fm-switcher --test logical_outputs", "cargo test -p fm-sim --test audio_plane"]
+paths = ["crates/features/fm-switcher/tests/logical_outputs.rs", "crates/features/fm-switcher/src/mix_bank.rs", "crates/services/fm-engine/tests/secondary_mixes.rs", "crates/services/fm-daemon-native/src/native_media.rs", "crates/media/fm-sim/src/audio_plane.rs", "crates/media/fm-sim/tests/audio_plane.rs", "apps/freemixd/src/sim_audio.rs"]
+commands = ["cargo test -p fm-switcher --test logical_outputs", "cargo test -p fm-engine --test secondary_mixes", "cargo test -p fm-sim --test audio_plane"]
 [[tests]]
 id = "accept-sw-013"
 state = "present"
