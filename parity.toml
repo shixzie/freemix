@@ -197,7 +197,7 @@ commands = ["cargo test -p fm-compositor --test multiview", "cargo test -p fm-co
 [[tests]]
 id = "accept-sw-012"
 state = "present"
-paths = ["crates/features/fm-switcher/tests/logical_outputs.rs", "crates/services/fm-daemon-native/src/native_media.rs", "crates/media/fm-sim/src/audio_plane.rs", "crates/media/fm-sim/tests/audio_plane.rs"]
+paths = ["crates/features/fm-switcher/tests/logical_outputs.rs", "crates/services/fm-daemon-native/src/native_media.rs", "crates/media/fm-sim/src/audio_plane.rs", "crates/media/fm-sim/tests/audio_plane.rs", "apps/freemixd/src/sim_audio.rs"]
 commands = ["cargo test -p fm-switcher --test logical_outputs", "cargo test -p fm-sim --test audio_plane"]
 [[tests]]
 id = "accept-sw-013"
@@ -293,7 +293,7 @@ commands = ["cargo test -p fm-audio --test master_input_meters", "cargo test -p 
 [[tests]]
 id = "accept-au-002"
 state = "present"
-paths = ["crates/media/fm-audio/tests/bus_matrix.rs", "crates/media/fm-audio/tests/bus_matrix_allocations.rs", "crates/media/fm-audio/tests/aux_buses.rs", "crates/media/fm-sim/src/audio_plane.rs", "crates/media/fm-sim/tests/audio_plane.rs", "apps/freemixd/src/sim_audio.rs", "apps/freemixd/src/native_audio_meters.rs", "apps/freemixd/tests/sim_strip_dsp.rs"]
+paths = ["crates/media/fm-audio/tests/bus_matrix.rs", "crates/media/fm-audio/tests/bus_matrix_allocations.rs", "crates/media/fm-audio/tests/aux_buses.rs", "crates/media/fm-sim/src/audio_plane.rs", "crates/media/fm-sim/tests/audio_plane.rs", "apps/freemixd/src/sim_audio.rs", "apps/freemixd/src/native_audio_meters.rs", "apps/freemixd/tests/sim_strip_dsp.rs", "crates/services/fm-daemon-native/src/native_media.rs"]
 commands = ["cargo test -p fm-audio --test bus_matrix", "cargo test -p fm-audio --test bus_matrix_allocations", "cargo test -p fm-audio --test aux_buses", "cargo test -p fm-sim --test audio_plane", "cargo test -p freemixd --test sim_strip_dsp"]
 [[tests]]
 id = "accept-au-003"

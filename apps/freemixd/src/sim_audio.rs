@@ -22,7 +22,7 @@ use fm_model::{AudioGroupNumber, InputKind, Project, SimulatedAudio};
 use fm_sim::{
     SimulatedAudioConfig, SimulatedAudioError, SimulatedAudioMeters, SimulatedAudioPlane,
     SimulatedAudioStrip, SimulatedAuxBus, SimulatedGroupState, SimulatedOutputAudioPlan,
-    SimulatedProjectBus, SimulatedStripState, SimulatedTone,
+    SimulatedProjectBus, SimulatedProjectOutput, SimulatedStripState, SimulatedTone,
 };
 use fm_switcher::ProgramFrame;
 use fm_types::strip_dsp::StripDspTarget;
@@ -238,6 +238,14 @@ fn config_from_project(project: &Project) -> SimulatedAudioConfig {
         .map(|bus| SimulatedProjectBus {
             id: bus.id,
             sends: bus.sends.iter().map(|send| send.destination).collect(),
+        })
+        .collect();
+    config.project_outputs = project
+        .outputs()
+        .iter()
+        .map(|output| SimulatedProjectOutput {
+            output: output.id,
+            audio_source: output.audio_source,
         })
         .collect();
     config

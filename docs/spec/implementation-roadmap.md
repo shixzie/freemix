@@ -241,9 +241,9 @@ there come before any new breadth below.
     local audio output device (Protocol 2.135, schema 95), chosen in
     Studio's BUSES window and the CLI (`audio-aux-device`), with the
     device reopened on its own after a failure. Remaining: network
-    destinations are not wired, and the legacy project audio bus graph is
-    resolved only for logical-output `AudioMap::Bus` plans while each project
-    output's `audio_source` is unchanged (see the Phase 3 `AU-002` boundary).
+    destinations are not wired; the legacy project audio bus graph resolves
+    logical-output `AudioMap::Bus` maps and each project output's
+    `audio_source` capture fallback (see the Phase 3 `AU-002` boundary).
 14. **Audio plugin chains (`AU-006`).** `fm-plugin-host-api` models an
     ordered chain of up to eight bypassable, latency-reporting plugins, the
     native daemon renders the `freemix.reference.*` processors on input
@@ -2761,9 +2761,12 @@ nested delay, Silent silence, and Bus the legacy project audio bus graph (a
 root bus with no incoming send carries Program at unity and each send adds
 its source bus's signal into the destination), all with the output's own
 Fade-to-Black trajectory; the native capture path prefers that block for its
-output, and the simulated plane renders the same maps from its tones.
-Remaining gaps: the Main mix is not driven from a `MixBank`, and hardware
-acceptance is absent. `SW-012` remains planned.
+output, and the simulated plane renders the same maps from its tones. Project
+outputs also resolve their legacy `audio_source` bus through the same graph as
+the native capture fallback when no logical-output block or AU-002 aux-bus
+override applies, and the simulated plane exposes each project output's
+legacy route planes. Remaining gaps: the Main mix is not driven from a
+`MixBank`, and hardware acceptance is absent. `SW-012` remains planned.
 
 
 Current implementation boundary for layer flattening (`SW-018`):
@@ -2890,9 +2893,10 @@ through G), feeds it the rendered bus's samples at every audio-meter
 interval with the interval's start sample as the OMT timestamp, and starts
 or stops the sender from the live mixer update; Studio's BUSES window has
 the OMT toggle and the CLI has `audio-aux-omt <A-G> on|off`. Remaining gaps:
-network destinations other than OMT, and the legacy project audio bus graph
-is resolved only for logical-output `AudioMap::Bus` plans while each project
-output's `audio_source` remains unchanged. `AU-002` remains planned.
+network destinations other than OMT; the legacy project audio bus graph now
+resolves logical-output `AudioMap::Bus` maps and each project output's
+`audio_source` capture-fallback route, while live aux-bus device and OMT
+outputs remain separate. `AU-002` remains planned.
 
 Current implementation boundary for multichannel audio (`AU-003`): `fm-audio`
 provides a 1–16 channel layout catalog (1.0, 2.0, 2.1, 5.1, 7.1, and 16
@@ -3260,11 +3264,13 @@ as the Program block, Input as that input's tone, Silent as silence, and Mix
 with the same crossfade and nested one-frame delay, and exposes each output's
 planes. A `Bus` map resolves the same legacy project audio bus graph as the
 native renderer: a root bus with no incoming send carries Program at unity
-and each send adds its source bus's signal into the destination. The
-simulated session passes the realized routing and mix frame from the control
-service on every demanded meter poll. Remaining gaps: the simulated daemon
-publishes only meters and has no recorder or stream consumer for those output
-planes. `IN-023` remains planned.
+and each send adds its source bus's signal into the destination. Project
+outputs also resolve their legacy `audio_source` bus through the same graph,
+and the simulated plane exposes each project output's rendered route planes.
+The simulated session passes the realized routing and mix frame from the
+control service on every demanded meter poll. Remaining gaps: the simulated
+daemon publishes only meters and has no recorder or stream consumer for those
+output planes. `IN-023` remains planned.
 
 Current implementation boundary for keying (`SW-008`): beyond the existing
 chroma and luma keys, rectangular masks, and straight or premultiplied alpha,

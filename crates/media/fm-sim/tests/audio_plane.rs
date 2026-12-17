@@ -441,7 +441,7 @@ fn output_audio_renders_mix_crossfades_master_and_silence() {
 /// unknown bus gets silence.
 #[test]
 fn output_audio_resolves_the_legacy_project_bus_graph() {
-    use fm_sim::{SimulatedOutputAudioPlan, SimulatedProjectBus};
+    use fm_sim::{SimulatedOutputAudioPlan, SimulatedProjectBus, SimulatedProjectOutput};
     use fm_switcher::{AudioSource, MixBankFrame};
     use fm_types::{BusId, OutputId};
 
@@ -470,6 +470,20 @@ fn output_audio_resolves_the_legacy_project_bus_graph() {
         SimulatedProjectBus {
             id: leaf,
             sends: Vec::new(),
+        },
+    ];
+    config.project_outputs = vec![
+        SimulatedProjectOutput {
+            output: output(30),
+            audio_source: root,
+        },
+        SimulatedProjectOutput {
+            output: output(31),
+            audio_source: leaf,
+        },
+        SimulatedProjectOutput {
+            output: output(32),
+            audio_source: bus(99),
         },
     ];
     let mut plane = plane(config);
@@ -507,6 +521,17 @@ fn output_audio_resolves_the_legacy_project_bus_graph() {
             assert!(
                 (rendered - program * expected).abs() < 1.0e-6,
                 "output {bus_output} expected gain {expected}"
+            );
+        }
+    }
+    assert_eq!(plane.rendered_project_outputs().len(), 3);
+    for (expected, project_output) in [(1.0_f32, output(30)), (2.0, output(31)), (1.0, output(32))]
+    {
+        let planes = plane.project_output_planes(project_output).unwrap();
+        for (rendered, program) in planes[0][..samples].iter().zip(&program) {
+            assert!(
+                (rendered - program * expected).abs() < 1.0e-6,
+                "project output {project_output} expected gain {expected}"
             );
         }
     }

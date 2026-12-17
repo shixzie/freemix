@@ -67,6 +67,13 @@ pub struct SimulatedProjectBus {
     pub sends: Vec<BusId>,
 }
 
+/// One project output's legacy `audio_source` bus selection (AU-002).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SimulatedProjectOutput {
+    pub output: OutputId,
+    pub audio_source: BusId,
+}
+
 /// The protocol-neutral fader, pan, delay, and switch state of one strip.
 ///
 /// It mirrors the persisted model values without depending on the model:
@@ -231,6 +238,8 @@ pub struct SimulatedAudioConfig {
     pub aux_buses: [SimulatedAuxBus; AUX_BUS_COUNT],
     /// The legacy project audio bus graph (SW-012/IN-023).
     pub project_buses: Vec<SimulatedProjectBus>,
+    /// Each project output's legacy `audio_source` bus (AU-002).
+    pub project_outputs: Vec<SimulatedProjectOutput>,
 }
 
 impl SimulatedAudioConfig {
@@ -247,6 +256,7 @@ impl SimulatedAudioConfig {
             solo_mode: SoloMode::InPlace,
             aux_buses: [SimulatedAuxBus::DEFAULT; AUX_BUS_COUNT],
             project_buses: Vec::new(),
+            project_outputs: Vec::new(),
         }
     }
 }
@@ -494,6 +504,9 @@ pub struct SimulatedAudioPlane {
     /// Each logical output's rendered audio map for the last frame
     /// (SW-012/IN-023).
     output_planes: BTreeMap<OutputId, Vec<Vec<f32>>>,
+    /// Each project output's rendered legacy `audio_source` route for the
+    /// last frame (AU-002).
+    project_output_planes: BTreeMap<OutputId, Vec<Vec<f32>>>,
     /// The last bank frames' mix audio routes, for nested mix reads.
     mix_audio_history: VecDeque<(u64, BTreeMap<MixId, MixAudio>)>,
     frame: u64,
@@ -563,6 +576,7 @@ impl SimulatedAudioPlane {
             frozen_inputs: BTreeSet::new(),
             project_bus_gains,
             output_planes: BTreeMap::new(),
+            project_output_planes: BTreeMap::new(),
             mix_audio_history: VecDeque::new(),
             frame: 0,
             start_sample: 0,
@@ -629,6 +643,19 @@ impl SimulatedAudioPlane {
     #[must_use]
     pub const fn rendered_outputs(&self) -> &BTreeMap<OutputId, Vec<Vec<f32>>> {
         &self.output_planes
+    }
+
+    /// `output`'s rendered project-output legacy `audio_source` route for the
+    /// last frame.
+    #[must_use]
+    pub fn project_output_planes(&self, output: OutputId) -> Option<&[Vec<f32>]> {
+        self.project_output_planes.get(&output).map(Vec::as_slice)
+    }
+
+    /// Every project output the last frame rendered audio for, ascending.
+    #[must_use]
+    pub const fn rendered_project_outputs(&self) -> &BTreeMap<OutputId, Vec<Vec<f32>>> {
+        &self.project_output_planes
     }
 
     /// The last frame's absolute sample span `(start, end)`.
@@ -882,6 +909,7 @@ impl SimulatedAudioPlane {
         samples: usize,
     ) {
         self.output_planes.clear();
+        self.project_output_planes.clear();
         self.mix_audio_history.push_back((
             mixes.frame,
             mixes.mixes.iter().map(|mix| (mix.mix, mix.audio)).collect(),
@@ -917,6 +945,35 @@ impl SimulatedAudioPlane {
                 }
             }
             self.output_planes.insert(plan.output, planes);
+        }
+        let project_outputs = self
+            .config
+            .project_outputs
+            .iter()
+            .map(|output| {
+                let gain = if self
+                    .config
+                    .project_buses
+                    .iter()
+                    .any(|bus| bus.id == output.audio_source)
+                {
+                    self.project_bus_gains
+                        .get(&output.audio_source)
+                        .copied()
+                        .unwrap_or(0)
+                } else {
+                    1
+                };
+                (output.output, gain)
+            })
+            .collect::<Vec<_>>();
+        for (output, gain) in project_outputs {
+            let mut planes = vec![vec![0.0_f32; samples]; channels];
+            if gain != 0 {
+                #[allow(clippy::cast_precision_loss)]
+                add_planes(&mut planes, &self.program, samples, gain as f32);
+            }
+            self.project_output_planes.insert(output, planes);
         }
     }
 

@@ -678,6 +678,10 @@ pub struct NativeProjectPlan {
     /// (SW-012/IN-023): a root bus carries Program once and each send adds
     /// its source bus's gain into the destination.
     audio_bus_gains: BTreeMap<BusId, u64>,
+    /// Each project output's Program gain when its legacy `audio_source` bus
+    /// exists in the project bus graph. An output without an entry falls back
+    /// to Program.
+    output_audio_gains: BTreeMap<OutputId, u64>,
     /// Every aux bus's fader (millidB) and mute, bus A first (AU-002).
     aux_bus_levels: [(i32, bool); fm_model::AUX_BUS_COUNT],
     /// The outputs that hear an aux bus instead of Master (AU-002).
@@ -1158,6 +1162,16 @@ impl NativeProjectPlan {
             audio_routes.insert(input.id, route);
         }
         let audio_bus_gains = legacy_audio_bus_gains(project);
+        let output_audio_gains = project
+            .outputs()
+            .iter()
+            .filter_map(|output| {
+                audio_bus_gains
+                    .get(&output.audio_source)
+                    .copied()
+                    .map(|gain| (output.id, gain))
+            })
+            .collect();
         let stingers = project
             .stingers()
             .iter()
@@ -1206,6 +1220,7 @@ impl NativeProjectPlan {
                 .map(|group| project.audio_groups().get(group).parent),
             audio_solo_mode: project.audio_solo_mode(),
             audio_bus_gains,
+            output_audio_gains,
             aux_bus_levels: fm_model::AuxBusNumber::ALL.map(|bus| {
                 let level = project.aux_buses().get(bus);
                 (level.gain.get(), level.muted)
@@ -1313,6 +1328,13 @@ impl NativeProjectPlan {
     #[must_use]
     pub fn audio_bus_gain(&self, bus: BusId) -> u64 {
         self.audio_bus_gains.get(&bus).copied().unwrap_or(0)
+    }
+
+    /// A project output's Program gain through its legacy `audio_source` bus,
+    /// or `None` when that bus is not part of the project bus graph.
+    #[must_use]
+    pub fn output_audio_gain(&self, output: OutputId) -> Option<u64> {
+        self.output_audio_gains.get(&output).copied()
     }
 
     #[must_use]
@@ -6747,12 +6769,8 @@ impl NativeMasterRuntime {
             if project.is_some_and(|project| project.output_aux_bus(output).is_some()) {
                 continue;
             }
-            let mut planes: Vec<Vec<f32>> = self
-                .scratch
-                .mix
-                .iter()
-                .map(|plane| plane[..samples].to_vec())
-                .collect();
+            let gain = project.and_then(|project| project.output_audio_gain(output));
+            let mut planes = legacy_project_output_planes(&self.scratch.mix, samples, gain);
             apply_fade_to_black_audio(&mut planes, samples, output_fade);
             self.override_audio.push((
                 output,
@@ -6763,6 +6781,35 @@ impl NativeMasterRuntime {
                     planes,
                 )?,
             ));
+        }
+        if let Some(project) = project {
+            for &output in project.output_ids() {
+                if project.output_aux_bus(output).is_some()
+                    || frame
+                        .fade_to_black_overrides
+                        .iter()
+                        .any(|(candidate, _)| *candidate == output)
+                {
+                    continue;
+                }
+                let Some(gain) = project.output_audio_gain(output).filter(|gain| *gain != 1) else {
+                    continue;
+                };
+                let mut planes =
+                    legacy_project_output_planes(&self.scratch.mix, samples, Some(gain));
+                if !frame.fade_to_black_excluded_outputs.contains(&output) {
+                    apply_fade_to_black_audio(&mut planes, samples, frame.fade_to_black);
+                }
+                self.override_audio.push((
+                    output,
+                    AudioBlock::new(
+                        timing,
+                        self.format.sample_rate,
+                        self.format.channels.clone(),
+                        planes,
+                    )?,
+                ));
+            }
         }
         self.render_logical_output_audio(frame, timing, samples, project)?;
         apply_fade_to_black_audio(&mut self.scratch.mix, samples, frame.fade_to_black);
@@ -7674,6 +7721,26 @@ fn legacy_audio_bus_gains(project: &Project) -> BTreeMap<BusId, u64> {
         }
     }
     gains
+}
+
+/// Copies the pre-fade Program planes scaled by a project output's legacy
+/// `audio_source` bus gain. `None` or unity keeps Program unchanged.
+#[allow(clippy::cast_precision_loss)]
+fn legacy_project_output_planes(
+    program: &[Vec<f32>],
+    samples: usize,
+    gain: Option<u64>,
+) -> Vec<Vec<f32>> {
+    let gain = gain.unwrap_or(1) as f32;
+    program
+        .iter()
+        .map(|plane| {
+            plane[..samples]
+                .iter()
+                .map(|sample| sample * gain)
+                .collect()
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20226,14 +20293,16 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn logical_output_bus_maps_resolve_the_legacy_project_bus_graph() {
-        use fm_model::{AudioBus, BusSend};
+        use fm_model::{AudioBus, BusSend, Output, StartupPolicy};
 
         let program = input(1);
         let bus = |value: u128| BusId::new(NonZeroU128::new(value).unwrap());
         let root = bus(10);
         let mid = bus(11);
         let leaf = bus(12);
+        let output = |value: u128| OutputId::new(NonZeroU128::new(value).unwrap());
         let mut project = native_plan_project(4, 2);
         add_leaf(&mut project, program);
         for (id, name, destinations) in [
@@ -20250,11 +20319,24 @@ mod tests {
                     .collect(),
             });
         }
+        for (id, audio_source) in [(7, root), (8, leaf), (9, bus(99))] {
+            project.add_output(Output {
+                id: output(id),
+                name: format!("Output {id}"),
+                video_source: scene(99),
+                audio_source,
+                startup: StartupPolicy::Stopped,
+                required_capabilities: Vec::new(),
+            });
+        }
         let plan = NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
         assert_eq!(plan.audio_bus_gain(root), 1);
         assert_eq!(plan.audio_bus_gain(mid), 1);
         assert_eq!(plan.audio_bus_gain(leaf), 2);
         assert_eq!(plan.audio_bus_gain(bus(99)), 0);
+        assert_eq!(plan.output_audio_gain(output(7)), Some(1));
+        assert_eq!(plan.output_audio_gain(output(8)), Some(2));
+        assert_eq!(plan.output_audio_gain(output(9)), None);
 
         let mut master = audio_test_master(&[(program, 0.25)], 2);
         master.realize_project_audio(&plan).unwrap();
@@ -20305,6 +20387,17 @@ mod tests {
                 .iter()
                 .all(|sample| *sample == 0.0)
         );
+        let overrides = master.take_override_audio();
+        assert_eq!(
+            overrides
+                .iter()
+                .map(|(output, _)| *output)
+                .collect::<Vec<_>>(),
+            [output(8)]
+        );
+        for sample in overrides[0].1.plane(0).unwrap() {
+            assert_sample_exact(*sample, 0.5);
+        }
     }
 
     #[test]
