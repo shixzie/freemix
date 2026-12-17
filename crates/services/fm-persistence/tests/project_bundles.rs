@@ -1460,6 +1460,144 @@ fn append_remaps_outputs_buses_streams_stingers_and_keeps_target_singletons() {
     assert_eq!(target_store.load().unwrap(), appended);
 }
 
+#[test]
+#[allow(clippy::too_many_lines)]
+fn append_remaps_input_categories_and_lifecycles() {
+    use fm_model::{InputCategory, InputCategoryId, InputColorLabel, InputLifecycle};
+
+    let simulated = |id: u128, name: &str| Input {
+        id: input_id(id),
+        name: name.into(),
+        kind: InputKind::Simulated(fm_model::SimulatedInput::new(
+            fm_model::SimulatedVideo::Solid(fm_model::SolidColor::new(1, 2, 3, 255)),
+            fm_model::SimulatedAudio::Silence,
+        )),
+        required_capabilities: Vec::new(),
+    };
+    let category = |value: u32| InputCategoryId::new(value).unwrap();
+
+    let temp = TestDirectory::new("append-input-lifecycle");
+    let target_store = temp.store("target.freemix");
+    let source_store = temp.store("source.freemix");
+
+    let mut target = empty_project(1, "Target");
+    target.add_input(simulated(1, "Target input"));
+    target
+        .set_input_categories(vec![InputCategory::new(category(1), "Talent")])
+        .unwrap();
+    target
+        .set_input_lifecycle(
+            input_id(1),
+            InputLifecycle {
+                category: Some(category(1)),
+                color: Some(InputColorLabel::Blue),
+                paused: false,
+                closed: false,
+            },
+        )
+        .unwrap();
+    let target = stored(target);
+    target_store.save(&target).unwrap();
+
+    let mut source = empty_project(2, "Source");
+    for (id, name) in [(10, "Source A"), (11, "Source B"), (12, "Source C")] {
+        source.add_input(simulated(id, name));
+    }
+    source
+        .set_input_categories(vec![
+            InputCategory::new(category(1), "Talent"),
+            InputCategory::new(category(2), "Camera"),
+        ])
+        .unwrap();
+    source
+        .set_input_lifecycle(
+            input_id(10),
+            InputLifecycle {
+                category: Some(category(2)),
+                color: Some(InputColorLabel::Green),
+                paused: true,
+                closed: false,
+            },
+        )
+        .unwrap();
+    source
+        .set_input_lifecycle(
+            input_id(11),
+            InputLifecycle {
+                category: Some(category(1)),
+                color: Some(InputColorLabel::Orange),
+                paused: false,
+                closed: true,
+            },
+        )
+        .unwrap();
+    let source = stored(source);
+    source_store.save(&source).unwrap();
+
+    let (appended, report) = target_store.append_project(&target, &source_store).unwrap();
+    assert_eq!(
+        report.inputs,
+        [
+            (input_id(10), input_id(2)),
+            (input_id(11), input_id(3)),
+            (input_id(12), input_id(4)),
+        ]
+    );
+    assert_eq!(
+        report.input_categories,
+        [(category(1), category(2)), (category(2), category(3))]
+    );
+    assert_eq!(
+        report.renamed_input_categories,
+        [RenamedEntity {
+            source_id: category(1),
+            from: "Talent".into(),
+            to: "Talent (2)".into(),
+        }]
+    );
+
+    let project = appended.project();
+    assert_eq!(
+        project
+            .input_categories()
+            .iter()
+            .map(|category| (category.id.get(), category.name.as_str()))
+            .collect::<Vec<_>>(),
+        [(1, "Talent"), (2, "Talent (2)"), (3, "Camera"),]
+    );
+    assert_eq!(
+        project.input_lifecycle(input_id(1)),
+        InputLifecycle {
+            category: Some(category(1)),
+            color: Some(InputColorLabel::Blue),
+            paused: false,
+            closed: false,
+        }
+    );
+    assert_eq!(
+        project.input_lifecycle(input_id(2)),
+        InputLifecycle {
+            category: Some(category(3)),
+            color: Some(InputColorLabel::Green),
+            paused: true,
+            closed: false,
+        }
+    );
+    assert_eq!(
+        project.input_lifecycle(input_id(3)),
+        InputLifecycle {
+            category: Some(category(2)),
+            color: Some(InputColorLabel::Orange),
+            paused: false,
+            closed: true,
+        }
+    );
+    assert!(project.input_lifecycle(input_id(4)).is_default());
+    assert!(project.validate().is_ok());
+    target_store.save(&appended).unwrap();
+    assert_eq!(target_store.load().unwrap(), appended);
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn append_remaps_secondary_mixes_logical_outputs_and_display_outputs() {

@@ -4538,7 +4538,7 @@ crawl logo and preview image assets travel verbatim (export portable bundles
 copy those document assets too). When the target already has a main mix or
 program grade, its own is kept and the source's is reported skipped.
 Remaining gaps: playlists, cue lists, scripts, shortcuts, alert rules,
-LiveLAN, input categories/lifecycle, and presets are not appended; relink
+LiveLAN, and presets are not appended; relink
 matches by name only
 because assets carry no size or hash; external media references are not in
 the current schema; there is no cross-process lock on recent projects,

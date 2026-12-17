@@ -37,9 +37,10 @@ use std::{
 
 use fm_grade::Grade;
 use fm_model::{
-    AudioBus, BusSend, GradeId, GradeSource, InputKind, LogicalAudioMap, LogicalMultiViewCell,
-    LogicalOutputConfig, LogicalOutputSlot, LogicalOutputSource, LutId, MAX_CRAWLS,
-    MAX_GRADE_NAME_BYTES, MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER,
+    AudioBus, BusSend, GradeId, GradeSource, InputCategory, InputCategoryId, InputKind,
+    InputLifecycle, LogicalAudioMap, LogicalMultiViewCell, LogicalOutputConfig, LogicalOutputSlot,
+    LogicalOutputSource, LutId, MAX_CRAWLS, MAX_GRADE_NAME_BYTES, MAX_INPUT_CATEGORIES,
+    MAX_INPUT_CATEGORY_NAME_BYTES, MAX_LOGICAL_OUTPUTS, MAX_LUT_NAME_BYTES, MAX_MIX_NUMBER,
     MAX_PREVIEW_STATES, MAX_SCOREBOARDS, MAX_SECONDARY_MIXES, MAX_STREAM_TARGET_NAME_BYTES,
     MAX_STREAM_TARGETS, MixNumber, Project, ProjectGrade, ProjectLut, Scene, SecondaryMixConfig,
     SecondaryMixSource, SourceRef, StingerConfig, StingerSlotNumber, StreamTargetId, lut_asset_uri,
@@ -131,11 +132,14 @@ pub struct AppendReport {
     /// Source display output slot to its new target slot, in source slot
     /// order, for every display output the append carried.
     pub display_outputs: Vec<(DisplayOutputSlot, DisplayOutputSlot)>,
+    /// Source input category id to its new target id, in source order.
+    pub input_categories: Vec<(InputCategoryId, InputCategoryId)>,
     pub renamed_inputs: Vec<RenamedEntity<InputId>>,
     pub renamed_scenes: Vec<RenamedEntity<SceneId>>,
     pub renamed_audio_buses: Vec<RenamedEntity<BusId>>,
     pub renamed_outputs: Vec<RenamedEntity<OutputId>>,
     pub renamed_stream_targets: Vec<RenamedEntity<StreamTargetId>>,
+    pub renamed_input_categories: Vec<RenamedEntity<InputCategoryId>>,
     /// Distinct source media URIs, sorted.
     pub assets: Vec<AppendedAsset>,
     /// Source library grade id to new target id, in source library order,
@@ -200,11 +204,13 @@ impl ProjectStore {
             secondary_mixes: Vec::new(),
             logical_outputs: Vec::new(),
             display_outputs: Vec::new(),
+            input_categories: Vec::new(),
             renamed_inputs: Vec::new(),
             renamed_scenes: Vec::new(),
             renamed_audio_buses: Vec::new(),
             renamed_outputs: Vec::new(),
             renamed_stream_targets: Vec::new(),
+            renamed_input_categories: Vec::new(),
             assets: Vec::new(),
             grades: Vec::new(),
             luts: Vec::new(),
@@ -240,6 +246,7 @@ impl ProjectStore {
         report.assets = assets;
 
         append_scenes(&mut project, incoming, &input_map, &scene_map, &mut report)?;
+        let category_map = append_input_categories(&mut project, incoming, &mut report)?;
         append_inputs(
             &mut project,
             incoming,
@@ -251,6 +258,7 @@ impl ProjectStore {
             },
             &mut report,
         )?;
+        append_input_lifecycles(&mut project, incoming, &input_map, &category_map);
         append_title_documents(&mut project, incoming, &input_map)?;
         append_audio_buses(&mut project, incoming, &bus_map, &mut report)?;
         append_outputs(
@@ -866,6 +874,80 @@ fn append_inputs(
     project.set_media_lists(lists);
 
     Ok(())
+}
+
+/// Carries the source's input category list under fresh ids above the target
+/// maximum and unique case-insensitive names, returning the id map.
+fn append_input_categories(
+    project: &mut Project,
+    incoming: &Project,
+    report: &mut AppendReport,
+) -> Result<BTreeMap<InputCategoryId, InputCategoryId>, BundleError> {
+    let mut next: Option<u32> = project
+        .input_categories()
+        .iter()
+        .map(|category| category.id.get())
+        .max()
+        .map_or(Some(1), |max| max.checked_add(1));
+    let mut taken = project
+        .input_categories()
+        .iter()
+        .map(|category| category.name.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    let mut category_map = BTreeMap::new();
+    let mut categories = project.input_categories().to_vec();
+    for source in incoming.input_categories() {
+        if categories.len() >= MAX_INPUT_CATEGORIES {
+            return Err(BundleError::AppendLimit {
+                entity: "input categories",
+                maximum: MAX_INPUT_CATEGORIES,
+            });
+        }
+        let value = next.ok_or(BundleError::IdSpaceExhausted)?;
+        next = value.checked_add(1);
+        let id = InputCategoryId::new(value).ok_or(BundleError::IdSpaceExhausted)?;
+        let name = unique_ci_name(&source.name, MAX_INPUT_CATEGORY_NAME_BYTES, &mut taken)?;
+        if name != source.name {
+            report.renamed_input_categories.push(RenamedEntity {
+                source_id: source.id,
+                from: source.name.clone(),
+                to: name.clone(),
+            });
+        }
+        category_map.insert(source.id, id);
+        report.input_categories.push((source.id, id));
+        categories.push(InputCategory { id, name });
+    }
+    project.restore_input_categories(categories);
+    Ok(category_map)
+}
+
+/// Carries each appended input's persisted category, colour label, paused,
+/// and closed state, remapping its category id.
+fn append_input_lifecycles(
+    project: &mut Project,
+    incoming: &Project,
+    input_map: &BTreeMap<InputId, InputId>,
+    category_map: &BTreeMap<InputCategoryId, InputCategoryId>,
+) {
+    for input in incoming.inputs() {
+        let lifecycle = incoming.input_lifecycle(input.id);
+        if lifecycle.is_default() {
+            continue;
+        }
+        let Some(target) = input_map.get(&input.id) else {
+            continue;
+        };
+        project.restore_input_lifecycle(
+            *target,
+            InputLifecycle {
+                category: lifecycle.category.map(|category| category_map[&category]),
+                color: lifecycle.color,
+                paused: lifecycle.paused,
+                closed: lifecycle.closed,
+            },
+        );
+    }
 }
 
 /// Carries each appended title input's persisted runtime documents: its

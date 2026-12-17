@@ -141,6 +141,9 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for (from, to) in &report.display_outputs {
         println!("display_output {} -> {}", from.get(), to.get());
     }
+    for (from, to) in &report.input_categories {
+        println!("input_category {from} -> {to}");
+    }
     for renamed in &report.renamed_inputs {
         println!(
             "renamed input {}: {:?} -> {:?}",
@@ -168,6 +171,12 @@ pub fn append(target: &Path, source: &Path) -> AppResult<()> {
     for renamed in &report.renamed_stream_targets {
         println!(
             "renamed stream target {}: {:?} -> {:?}",
+            renamed.source_id, renamed.from, renamed.to
+        );
+    }
+    for renamed in &report.renamed_input_categories {
+        println!(
+            "renamed input category {}: {:?} -> {:?}",
             renamed.source_id, renamed.from, renamed.to
         );
     }
