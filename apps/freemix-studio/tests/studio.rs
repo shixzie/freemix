@@ -1867,6 +1867,9 @@ fn helper(directory: &TestDirectory, behavior: &str) -> PathBuf {
         "identity-change" => format!(
             "#!/bin/sh\nif test -e \"$2.count\"; then id=42; else id={PROJECT_VALUE}; : > \"$2.count\"; fi\nprintf 'FREEMIXD_READY\\tv=1\\taddress=127.0.0.1:32123\\tproject_id=%s\\n' \"$id\"\nIFS= read -r hold\n"
         ),
+        "switch-project" => format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$2.args\"\ncase \"$2\" in *next.freemix) id=42 ;; *) id={PROJECT_VALUE} ;; esac\nprintf 'FREEMIXD_READY\\tv=1\\taddress=127.0.0.1:32123\\tproject_id=%s\\n' \"$id\"\nIFS= read -r hold\n"
+        ),
         "exit-with-descendant" => {
             "#!/bin/sh\nsleep 30 &\nprintf '%s\\n' \"$!\" > \"$2.descendant.pid\"\nexit 7\n"
                 .to_owned()
@@ -2060,6 +2063,45 @@ fn supervisor_observes_crash_and_rejects_identity_change_on_restart() {
         supervisor.restart(),
         Err(SupervisorError::ProjectIdentityChanged { expected, received })
             if expected == project_id() && received.to_string() == "42"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn supervisor_adopts_an_accepted_project_switch_and_still_rejects_unplanned_identity_changes() {
+    let directory = TestDirectory::new("supervisor-switch");
+    let executable = helper(&directory, "switch-project");
+    let mut supervisor = DaemonSupervisor::launch(
+        supervised(&directory, &executable),
+        RestartPolicy {
+            maximum_restarts: 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(supervisor.readiness().unwrap().project_id, project_id());
+    let next = directory.path("next.freemix");
+    let target_id = ProjectId::new(NonZeroU128::new(42).unwrap());
+    supervisor.adopt_project_switch(next.clone(), target_id);
+    assert_eq!(
+        supervisor.state(),
+        SupervisorState::Ready(supervisor.readiness().unwrap())
+    );
+    let ready = supervisor.restart().unwrap();
+    assert_eq!(ready.project_id, target_id);
+    assert_eq!(supervisor.restart_count(), 1);
+    let args = fs::read_to_string(format!("{}.args", next.display())).unwrap();
+    assert_eq!(
+        args.lines().take(3).collect::<Vec<_>>(),
+        vec!["serve", next.to_string_lossy().as_ref(), "--listen"]
+    );
+
+    let other = directory.path("other.freemix");
+    let expected = ProjectId::new(NonZeroU128::new(43).unwrap());
+    supervisor.adopt_project_switch(other, expected);
+    assert!(matches!(
+        supervisor.restart(),
+        Err(SupervisorError::ProjectIdentityChanged { expected: found, received })
+            if found == expected && received == project_id()
     ));
 }
 

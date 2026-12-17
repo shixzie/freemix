@@ -11,6 +11,8 @@ use std::{
     time::Duration,
 };
 
+use std::path::PathBuf;
+
 use command_group::{CommandGroup, GroupChild};
 use fm_types::ProjectId;
 #[cfg(unix)]
@@ -344,6 +346,20 @@ impl DaemonSupervisor {
         };
         terminate_local_child(child).map_err(SupervisorError::Process)?;
         Ok(self.state)
+    }
+
+    /// Adopts the target of an accepted controlled project switch (RC-012,
+    /// Protocol 2.191): the next supervised restart launches `project_bundle`
+    /// and expects `expected_project_id` in place of the previous stable
+    /// identity. The current child is left to finish its clean daemon
+    /// shutdown; an unplanned identity change still refuses restart.
+    pub fn adopt_project_switch(
+        &mut self,
+        project_bundle: PathBuf,
+        expected_project_id: ProjectId,
+    ) {
+        self.config.project_bundle = project_bundle;
+        self.stable_project_id = Some(expected_project_id);
     }
 
     /// Terminates and reaps the current child, then performs one bounded restart.

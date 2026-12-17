@@ -4328,6 +4328,95 @@ pub struct ProjectBundleResponse {
     pub outcome: ProjectBundleOutcome,
 }
 
+/// The project switch a client asks the daemon to stage for its next clean
+/// start (RC-012, Protocol 2.191).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ProjectSwitchOperation {
+    /// Re-open the served bundle's durable manifest at its next start.
+    Reload,
+    /// Restore the newest usable autosave of the served bundle at its next
+    /// start.
+    Restore,
+    /// Open the explicit absolute daemon-host bundle `bundle` at its next
+    /// start.
+    Open { bundle: String },
+}
+
+impl ProjectSwitchOperation {
+    /// The wire operation token.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::Reload => "reload",
+            Self::Restore => "restore",
+            Self::Open { .. } => "open",
+        }
+    }
+
+    /// The operation kind echoed in a response.
+    #[must_use]
+    pub const fn kind(&self) -> ProjectSwitchKind {
+        match self {
+            Self::Reload => ProjectSwitchKind::Reload,
+            Self::Restore => ProjectSwitchKind::Restore,
+            Self::Open { .. } => ProjectSwitchKind::Open,
+        }
+    }
+}
+
+/// The kind of one staged live project switch.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ProjectSwitchKind {
+    Reload,
+    Restore,
+    Open,
+}
+
+impl ProjectSwitchKind {
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Reload => "reload",
+            Self::Restore => "restore",
+            Self::Open => "open",
+        }
+    }
+
+    #[must_use]
+    pub fn from_token(token: &str) -> Option<Self> {
+        match token {
+            "reload" => Some(Self::Reload),
+            "restore" => Some(Self::Restore),
+            "open" => Some(Self::Open),
+            _ => None,
+        }
+    }
+}
+
+/// A client's request to stage a controlled project switch and clean daemon
+/// restart (RC-012, Protocol 2.191). Requires `edit_project`, an idle project
+/// with no active recordings or streams, and a valid marker-free target.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectSwitchRequest {
+    pub protocol: ProtocolVersion,
+    pub request_id: String,
+    pub operation: ProjectSwitchOperation,
+}
+
+/// The daemon's acceptance of a [`ProjectSwitchRequest`]. The daemon writes
+/// the restart marker, sends this answer, then shuts down cleanly; clients
+/// must reconnect and resynchronize from a fresh snapshot against
+/// `target_identity`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectSwitchResponse {
+    pub protocol: ProtocolVersion,
+    pub request_id: String,
+    pub kind: ProjectSwitchKind,
+    pub target_bundle: String,
+    pub target_identity: ServerIdentity,
+    pub target_revision: u64,
+}
+
 // A snapshot is sent once per (re)connection, so its inline size is not worth
 // boxing every exact-contract construction site for.
 #[allow(clippy::large_enum_variant)]
@@ -4404,6 +4493,12 @@ pub enum WireMessage {
     ProjectBundleRequest(ProjectBundleRequest),
     /// The answer to a [`ProjectBundleRequest`].
     ProjectBundleResponse(ProjectBundleResponse),
+    /// A client's controlled project switch request (RC-012, Protocol
+    /// 2.191).
+    ProjectSwitchRequest(ProjectSwitchRequest),
+    /// The daemon's acceptance of a [`ProjectSwitchRequest`], after which it
+    /// shuts down for a clean restart.
+    ProjectSwitchResponse(ProjectSwitchResponse),
     /// A client's production-clock timer control (SW-013, Protocol 2.150).
     ClockControlRequest(crate::ClockControlRequest),
     /// The daemon's answer to a production-clock control request.

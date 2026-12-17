@@ -5,8 +5,8 @@ use fm_control::RequiredClasses;
 use fm_protocol::{
     ClockControlRequest, CommandMessage, DiagnosticsRequest, EngineIdentity, EventCursor,
     MultiviewFrameRequest, MultiviewOperation, MultiviewRequest, ProjectBundleOperation,
-    ProjectBundleRequest, ProjectRecoveryOperation, ProjectRecoveryRequest, ProtocolVersion,
-    ReplayPreviewRequest, ScenePreviewRequest, TitlePreviewRequest,
+    ProjectBundleRequest, ProjectRecoveryOperation, ProjectRecoveryRequest, ProjectSwitchRequest,
+    ProtocolVersion, ReplayPreviewRequest, ScenePreviewRequest, TitlePreviewRequest,
 };
 
 use crate::{RateLimit, SessionLimits};
@@ -326,6 +326,45 @@ impl Session {
             | ProjectBundleOperation::RecentPrune { .. } => CommandClass::EditProject,
         };
         self.policy.authorize(&self.principal, class)?;
+        if request.protocol != self.protocol {
+            return Err(SessionError::ProtocolMismatch {
+                expected: self.protocol,
+                received: request.protocol,
+            });
+        }
+        if encoded_bytes > self.limits.max_command_bytes {
+            return Err(SessionError::CommandTooLarge {
+                size: encoded_bytes,
+                maximum: self.limits.max_command_bytes,
+            });
+        }
+        if !self
+            .inbound_window
+            .has_capacity(now_ms, self.limits.inbound_commands)
+        {
+            return Err(SessionError::InboundRateLimited);
+        }
+        self.inbound_window.record();
+        Ok(())
+    }
+
+    /// Authorizes and accounts for one controlled live project switch
+    /// (RC-012, Protocol 2.191): staging a reload, autosave restore, or open
+    /// of another host bundle requires [`CommandClass::EditProject`] and
+    /// counts against the inbound command rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns a session, authorization, protocol, size, or rate error.
+    pub fn admit_project_switch(
+        &mut self,
+        request: &ProjectSwitchRequest,
+        encoded_bytes: usize,
+        now_ms: u64,
+    ) -> Result<(), SessionError> {
+        self.ensure_connected()?;
+        self.policy
+            .authorize(&self.principal, CommandClass::EditProject)?;
         if request.protocol != self.protocol {
             return Err(SessionError::ProtocolMismatch {
                 expected: self.protocol,

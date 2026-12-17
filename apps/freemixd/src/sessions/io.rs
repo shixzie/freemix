@@ -157,7 +157,7 @@ pub(super) fn write_web_peer(peer: &mut Peer) -> WriteOutcome {
             write: OutboundWrite::Web(bytes),
             accounting: Accounting::Raw,
             handshake_response: false,
-            command_result: false,
+            preserve_on_shutdown: false,
             accounted: false,
             channel_sent: false,
             feed: true,
@@ -608,10 +608,11 @@ pub(super) fn shutdown_for_reason(
     }
     match reason {
         DaemonShutdownReason::ProcessSignal => {
-            let queue = if peers
-                .iter()
-                .any(|peer| peer.outbound.iter().any(|record| record.command_result))
-            {
+            let queue = if peers.iter().any(|peer| {
+                peer.outbound
+                    .iter()
+                    .any(|record| record.preserve_on_shutdown)
+            }) {
                 ShutdownQueue::PreserveCommandResult
             } else {
                 ShutdownQueue::Replace

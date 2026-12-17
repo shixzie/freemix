@@ -126,7 +126,7 @@ struct Outbound {
     write: OutboundWrite,
     accounting: Accounting,
     handshake_response: bool,
-    command_result: bool,
+    preserve_on_shutdown: bool,
     accounted: bool,
     channel_sent: bool,
     /// A Web peer's lossy feed record (see [`WebFeed`]): never charged to the
@@ -472,7 +472,10 @@ impl Peer {
             write,
             accounting,
             handshake_response: matches!(message, WireMessage::HandshakeResponse(_)),
-            command_result: matches!(message, WireMessage::CommandResult(_)),
+            preserve_on_shutdown: matches!(
+                message,
+                WireMessage::CommandResult(_) | WireMessage::ProjectSwitchResponse(_)
+            ),
             accounted,
             channel_sent: false,
             feed: false,
@@ -794,7 +797,7 @@ impl Peer {
             .enumerate()
             .rev()
             .find_map(|(index, record)| {
-                (!record.command_result
+                (!record.preserve_on_shutdown
                     && !record.channel_sent
                     && !matches!(
                         &record.write,
@@ -3047,6 +3050,257 @@ impl Runtime<'_> {
         })
     }
 
+    /// Stages one controlled project switch (RC-012, Protocol 2.191) after
+    /// checking every safety gate: an idle engine, no background persistence
+    /// work, no desired recording or running stream destination, a valid
+    /// target bundle without unapplied journal batches, and a fresh switch
+    /// marker slot. Returns the identity the restarted daemon will publish.
+    #[allow(clippy::too_many_lines)] // one validation per switch mode and safety gate
+    fn project_switch_response(
+        &self,
+        request: &fm_protocol::ProjectSwitchRequest,
+        durable: &StoredProject,
+    ) -> Result<fm_protocol::ProjectSwitchResponse, ProjectRecoveryFailure> {
+        let failure =
+            |code: &'static str, message: String, retryable: bool| ProjectRecoveryFailure {
+                code,
+                message,
+                retryable,
+            };
+        if self.store.busy() {
+            return Err(failure(
+                "project_busy",
+                "background persistence work is still running; retry the switch".into(),
+                true,
+            ));
+        }
+        match self.control.borrow().idle_engine_snapshot() {
+            Ok(_) => {}
+            Err(fm_engine::SnapshotError::WorkInFlight) => {
+                return Err(failure(
+                    "project_busy",
+                    "project work is in flight; retry the switch".into(),
+                    true,
+                ));
+            }
+            Err(error) => {
+                return Err(failure("project_unavailable", error.to_string(), false));
+            }
+        }
+        let project = durable.project();
+        let recording = project
+            .recording_desired_slots()
+            .iter()
+            .any(|&active| active);
+        let streaming = project
+            .stream_targets()
+            .iter()
+            .any(fm_model::StreamTarget::running);
+        if recording || streaming {
+            return Err(failure(
+                "project_active",
+                "stop recordings and stream destinations before switching projects".into(),
+                false,
+            ));
+        }
+        let root_text = |root: &std::path::Path| -> Result<String, ProjectRecoveryFailure> {
+            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            canonical.to_str().map(str::to_owned).ok_or_else(|| {
+                failure(
+                    "switch_path_invalid",
+                    "bundle path is not UTF-8".into(),
+                    false,
+                )
+            })
+        };
+        let served_root = root_text(self.bundle_root)?;
+        let served_path = std::path::Path::new(&served_root);
+        let (target_bundle, target_position, target_id, plan, clear_target_markers) = match &request
+            .operation
+        {
+            fm_protocol::ProjectSwitchOperation::Reload => {
+                let store = fm_persistence::ProjectStore::new(self.bundle_root)
+                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
+                let manifest = store
+                    .load()
+                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
+                if manifest.project().id() != durable.project().id() {
+                    return Err(failure(
+                        "identity_mismatch",
+                        "durable manifest names a different project".into(),
+                        false,
+                    ));
+                }
+                if manifest.position().revision != durable.position().revision {
+                    return Err(failure(
+                        "unapplied_state",
+                        "journal has edits newer than the durable manifest; save first or restart offline".into(),
+                        false,
+                    ));
+                }
+                (
+                    served_root.clone(),
+                    manifest.position(),
+                    manifest.project().id(),
+                    crate::project_switch::SwitchPlan::Reload,
+                    Vec::new(),
+                )
+            }
+            fm_protocol::ProjectSwitchOperation::Restore => {
+                let store = fm_persistence::ProjectStore::new(self.bundle_root)
+                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
+                let recovery = store.recover_autosave().map_err(|error| {
+                    failure(
+                        "autosave_invalid",
+                        format!("autosave cannot be inspected: {error}"),
+                        false,
+                    )
+                })?;
+                let Some((_generation, snapshot)) = recovery.recovered else {
+                    return Err(failure(
+                        "not_found",
+                        "no usable autosave generation exists for this bundle".into(),
+                        false,
+                    ));
+                };
+                if snapshot.project().id() != durable.project().id() {
+                    return Err(failure(
+                        "identity_mismatch",
+                        "autosave belongs to a different project".into(),
+                        false,
+                    ));
+                }
+                if snapshot.position().revision < durable.position().revision {
+                    return Err(failure(
+                        "autosave_stale",
+                        "autosave is older than the served revision; recover offline to discard later history".into(),
+                        false,
+                    ));
+                }
+                (
+                    served_root.clone(),
+                    snapshot.position(),
+                    snapshot.project().id(),
+                    crate::project_switch::SwitchPlan::Restore,
+                    Vec::new(),
+                )
+            }
+            fm_protocol::ProjectSwitchOperation::Open { bundle } => {
+                let path = std::path::Path::new(bundle);
+                let target_store = fm_persistence::ProjectStore::new(path)
+                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
+                let manifest = target_store
+                    .load()
+                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
+                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+                let target_bundle = canonical.to_str().map(str::to_owned).ok_or_else(|| {
+                    failure(
+                        "switch_path_invalid",
+                        "target bundle path is not UTF-8".into(),
+                        false,
+                    )
+                })?;
+                if canonical == served_path {
+                    return Err(failure(
+                        "same_bundle",
+                        "target is the served bundle; use reload or restore".into(),
+                        false,
+                    ));
+                }
+                if canonical.starts_with(served_path) || served_path.starts_with(&canonical) {
+                    return Err(failure(
+                        "project_locked",
+                        "target bundle overlaps the served bundle".into(),
+                        false,
+                    ));
+                }
+                let clear_target_markers =
+                    match crate::project_switch::inspect_target_pointer(&canonical, served_path)
+                        .map_err(|error| {
+                            failure(
+                                "switch_marker_failed",
+                                format!("target switch marker: {error}"),
+                                false,
+                            )
+                        })? {
+                        crate::project_switch::TargetPointer::Clear => Vec::new(),
+                        crate::project_switch::TargetPointer::RedirectsToServed(chain) => chain,
+                        crate::project_switch::TargetPointer::Conflict => {
+                            return Err(failure(
+                            "switch_pending",
+                            "target bundle has a pending project switch; restart it before opening"
+                                .into(),
+                            false,
+                        ));
+                        }
+                    };
+                if target_store
+                    .journal_path()
+                    .try_exists()
+                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?
+                {
+                    let scan = target_store.scan_journal().map_err(|error| {
+                        if matches!(
+                            error,
+                            fm_persistence::StoreError::Journal(
+                                fm_persistence::JournalError::Locked { .. }
+                            )
+                        ) {
+                            failure(
+                                "project_locked",
+                                "target bundle is locked by another process".into(),
+                                false,
+                            )
+                        } else {
+                            failure("bundle_invalid", error.to_string(), false)
+                        }
+                    })?;
+                    if !scan.batches().is_empty() {
+                        return Err(failure(
+                            "target_unapplied",
+                            "target bundle has unapplied journal batches; recover it before opening".into(),
+                            false,
+                        ));
+                    }
+                }
+                let target_id = manifest.project().id();
+                (
+                    target_bundle,
+                    manifest.position(),
+                    target_id,
+                    crate::project_switch::SwitchPlan::Open { target: canonical },
+                    clear_target_markers,
+                )
+            }
+        };
+        crate::project_switch::write_marker(self.bundle_root, &plan).map_err(|error| {
+            let message = error.to_string();
+            if message.contains("already pending") {
+                failure("switch_pending", message, false)
+            } else {
+                failure("switch_marker_failed", message, false)
+            }
+        })?;
+        for marker_root in &clear_target_markers {
+            if let Err(error) = crate::project_switch::remove_marker(marker_root) {
+                let _ = crate::project_switch::remove_marker(self.bundle_root);
+                return Err(failure(
+                    "switch_marker_failed",
+                    format!("clearing stale target switch pointer: {error}"),
+                    false,
+                ));
+            }
+        }
+        Ok(fm_protocol::ProjectSwitchResponse {
+            protocol: request.protocol,
+            request_id: request.request_id.clone(),
+            kind: request.operation.kind(),
+            target_bundle,
+            target_identity: crate::project_switch::target_identity(target_id, target_position),
+            target_revision: target_position.revision,
+        })
+    }
+
     /// One title's data-binding preview state for a read-only status request
     /// (GX-005, Protocol 2.181).
     fn title_preview_state(
@@ -3645,6 +3899,48 @@ impl Runtime<'_> {
                         error,
                     }))?;
                 }
+                Ok(())
+            }
+            WireMessage::ProjectSwitchRequest(request) => {
+                let encoded_bytes =
+                    encode_line(&WireMessage::ProjectSwitchRequest(request.clone()))
+                        .map_err(|_| ())?
+                        .len();
+                let current_revision = self.control.borrow().diagnostics().current_revision;
+                let admitted = peer
+                    .session_mut()
+                    .map_err(|_| DispatchError::Peer)?
+                    .admit_project_switch(&request, encoded_bytes, now_millis().map_err(|_| ())?);
+                let response = match admitted {
+                    Ok(()) => match self.project_switch_response(&request, durable) {
+                        Ok(answer) => {
+                            if let Err(error) =
+                                peer.reply(WireMessage::ProjectSwitchResponse(answer))
+                            {
+                                let _ = crate::project_switch::remove_marker(self.bundle_root);
+                                return Err(error.into());
+                            }
+                            self.process_shutdown.request_project_switch();
+                            return Ok(());
+                        }
+                        Err(failure) => WireMessage::Error(ErrorMessage {
+                            request_id: Some(request.request_id),
+                            current_revision: Some(current_revision),
+                            error: StructuredError {
+                                code: failure.code.into(),
+                                message: failure.message,
+                                fields: Vec::new(),
+                                retryable: failure.retryable,
+                            },
+                        }),
+                    },
+                    Err(error) => WireMessage::Error(ErrorMessage {
+                        request_id: Some(request.request_id),
+                        current_revision: Some(current_revision),
+                        error: structured_session_error(&error),
+                    }),
+                };
+                peer.reply(response)?;
                 Ok(())
             }
             WireMessage::ClockControlRequest(request) => {

@@ -83,6 +83,11 @@ impl ProcessShutdown {
                 .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
+    /// Requests the clean shutdown that follows an accepted project switch.
+    pub(crate) fn request_project_switch(&self) {
+        self.requested.store(true, AtomicOrdering::Release);
+    }
+
     pub(crate) fn set_diagnostic_deadline(&mut self, duration: Duration) -> AppResult<()> {
         self.diagnostic_deadline = Some(
             Instant::now()

@@ -97,6 +97,7 @@ use freemixd::{ReadinessRecord, StatusReadinessRecord};
 
 mod audio_output_devices;
 mod bundle_ops;
+mod project_switch;
 // The free-space alert is constructed only by the native render loop; the
 // preflight and its constants are used in every build.
 mod clock_retry;

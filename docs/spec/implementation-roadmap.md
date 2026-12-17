@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.190 / schema 115 (2026-12-17).
+(2026-10-19); items refreshed through protocol 2.191 / schema 115 (2026-12-17).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -4659,8 +4659,23 @@ for the same eight operations with permission-gated entries and run actions,
 absolute host-path/name/search/capacity fields, hover help in both languages,
 a pending indicator, the latest typed outcome/recent entries, and refusals;
 its worker sends requests on raw TCP and surfaces responses or server errors
-through `StudioUiState`. The daemon still has no live project
-open/swap/restore contract, so `RC-012` remains planned.
+through `StudioUiState`. Protocol 2.191 adds the controlled live switch
+pair `project_switch_request`/`project_switch_response` for `reload`,
+`restore`, and `open` of an explicit host bundle under `edit_project`: the
+daemon requires an idle engine and persistence worker, no desired recorder or
+running stream destination, a valid or usable target, and no pending target
+marker, durable-stages a `.project-switch` marker before answering, flushes
+the acceptance during a clean shutdown, applies a restore after closing the
+journal, and follows a one-shot open pointer at the next start while clearing
+switch-back pointer chains. The client resets its model and pending history,
+enforces the returned target identity and fresh snapshot on the next
+handshake, and clears a refused request; `freemix-cli remote-project-switch`
+exposes all three operations, and Studio's supervised runtime adopts the
+target bundle and identity for its next restart while still refusing
+unplanned identity changes. Remaining `RC-012` gaps are a Studio File-menu
+trigger/dialog for switches (accepted switches from CLI/protocol already
+reconfigure the supervisor), device-host path UX for remote daemons, and
+cross-platform certification evidence, so `RC-012` remains planned.
 
 Current implementation boundary for item 1: `fm-titles` provides dependent,
 bounded title scenes and a deterministic CPU renderer. Templates carry typed

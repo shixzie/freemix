@@ -13,7 +13,8 @@ use fm_protocol::{
     DiagnosticsResponse, EventPayload, FadeToBlackState, FrozenStillRequest, HandshakeOutcome,
     HandshakeRequest, HeartbeatMessage, MAX_LINE_BYTES, ProjectBundleOperation,
     ProjectBundleOutcome, ProjectBundleRecentState, ProjectBundleRequest, ProjectBundleResponse,
-    ProjectRecoveryOperation, ProjectRecoveryRequest, ProjectRecoveryResponse, Role,
+    ProjectRecoveryOperation, ProjectRecoveryRequest, ProjectRecoveryResponse, ProjectSwitchKind,
+    ProjectSwitchOperation, ProjectSwitchRequest, ProjectSwitchResponse, Role,
     RuntimeLifecycleEvent, ServerIdentity, StreamRealizedState, StreamStatusMessage, WireMessage,
     decode_line, encode_line,
 };
@@ -230,6 +231,84 @@ pub fn project_recovery(
             _ => {}
         }
     }
+}
+
+/// Executes one controlled live project switch on the daemon (RC-012,
+/// Protocol 2.191): reload the served bundle's durable manifest, restore its
+/// newest usable autosave, or open another explicit daemon-host bundle. The
+/// daemon answers before shutting down for the clean restart; this command
+/// prints the target identity the restarted daemon will publish.
+pub fn project_switch(address: SocketAddr, operation: ProjectSwitchOperation) -> RemoteResult<()> {
+    let operation = match operation {
+        ProjectSwitchOperation::Open { bundle } => ProjectSwitchOperation::Open {
+            bundle: bundle_host_path(Path::new(&bundle))?,
+        },
+        other => other,
+    };
+    let mut remote = Remote::connect(address, Role::Graphics)?;
+    let request_id = format!("cli-project-switch-{}", unique_client_id()?);
+    remote.write(&WireMessage::ProjectSwitchRequest(ProjectSwitchRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: request_id.clone(),
+        operation: operation.clone(),
+    }))?;
+    let deadline = Instant::now() + REMOTE_IO_TIMEOUT;
+    loop {
+        match remote.read_until(deadline)? {
+            WireMessage::ProjectSwitchResponse(response) if response.request_id == request_id => {
+                validate_project_switch_response(operation.kind(), &response)?;
+                print_project_switch(&operation, &response);
+                return Ok(());
+            }
+            WireMessage::Error(error)
+                if error.request_id.as_deref() == Some(request_id.as_str()) =>
+            {
+                return Err(protocol_error(&error.error).into());
+            }
+            message @ (WireMessage::Event(_) | WireMessage::RuntimeEvent(_)) => {
+                remote.client.intake(message)?;
+            }
+            _ => {}
+        }
+    }
+}
+
+fn validate_project_switch_response(
+    kind: ProjectSwitchKind,
+    response: &ProjectSwitchResponse,
+) -> RemoteResult<()> {
+    if response.protocol != CURRENT_PROTOCOL_VERSION || response.kind != kind {
+        return Err(
+            RemoteFailure("project switch response does not match the request".into()).into(),
+        );
+    }
+    let expected = response.target_identity.project_id.parse::<u128>().ok();
+    let expected = expected
+        .and_then(NonZeroU128::new)
+        .map(ProjectId::new)
+        .ok_or_else(|| RemoteFailure("project switch response names an invalid project".into()))?;
+    if expected.to_string() != response.target_identity.project_id
+        || response.target_identity.engine_id.is_empty()
+        || response.target_identity.log_id.is_empty()
+    {
+        return Err(
+            RemoteFailure("project switch response names an invalid identity".into()).into(),
+        );
+    }
+    Ok(())
+}
+
+fn print_project_switch(operation: &ProjectSwitchOperation, response: &ProjectSwitchResponse) {
+    println!(
+        "project-switch: operation={} target_bundle={} project_id={} revision={} engine_id={} state_epoch={} log_id={}",
+        operation.token(),
+        response.target_bundle,
+        response.target_identity.project_id,
+        response.target_revision,
+        response.target_identity.engine_id,
+        response.target_identity.state_epoch,
+        response.target_identity.log_id,
+    );
 }
 
 fn validate_project_recovery_response(

@@ -3053,3 +3053,321 @@ fn audio_plugin_status_requests_round_trip() {
     assert_eq!(session.latest_audio_plugin_status(), Some(&status));
     server_thread.join().unwrap();
 }
+
+fn switched_identity() -> ServerIdentity {
+    ServerIdentity {
+        engine_id: "project-42".to_owned(),
+        project_id: "42".to_owned(),
+        state_epoch: 9,
+        log_id: "project-42-log".to_owned(),
+    }
+}
+
+fn switch_response(
+    kind: fm_protocol::ProjectSwitchKind,
+    target_identity: ServerIdentity,
+    target_bundle: &str,
+) -> WireMessage {
+    WireMessage::ProjectSwitchResponse(fm_protocol::ProjectSwitchResponse {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "switch-1".into(),
+        kind,
+        target_bundle: target_bundle.into(),
+        target_identity,
+        target_revision: 3,
+    })
+}
+
+/// RC-012 (Protocol 2.191): an accepted project switch enters reconnect
+/// backoff, resets the replicated model and pending history, and the next
+/// handshake must carry the returned target identity and a fresh snapshot.
+#[test]
+fn project_switch_accepted_resets_client_and_resyncs_to_target_identity() {
+    let target = switched_identity();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_target = target.clone();
+    let server_thread = thread::spawn(move || {
+        let mut first = Peer::accept(&listener);
+        accept_snapshot(&mut first, 4);
+        let WireMessage::ProjectSwitchRequest(request) = first.receive() else {
+            panic!("expected project switch request");
+        };
+        assert_eq!(request.protocol, CURRENT_PROTOCOL_VERSION);
+        assert_eq!(request.request_id, "switch-1");
+        assert_eq!(
+            request.operation,
+            fm_protocol::ProjectSwitchOperation::Open {
+                bundle: "/tmp/next.freemix".into(),
+            }
+        );
+        first.send(&switch_response(
+            fm_protocol::ProjectSwitchKind::Open,
+            server_target.clone(),
+            "/tmp/next.freemix",
+        ));
+        drop(first);
+        let mut second = Peer::accept(&listener);
+        let WireMessage::HandshakeRequest(request) = second.receive() else {
+            panic!("expected reconnect handshake request");
+        };
+        assert_eq!(request.resume_cursor, None);
+        let mut response = handshake(
+            3,
+            HandshakeOutcome::Snapshot {
+                reason: SnapshotReason::NoCursor,
+            },
+        );
+        response.server = server_target.clone();
+        second.send(&WireMessage::HandshakeResponse(response));
+        let mut fresh = snapshot(3);
+        fresh.engine = EngineIdentity {
+            engine_id: server_target.engine_id.clone(),
+            state_epoch: server_target.state_epoch,
+            log_id: server_target.log_id.clone(),
+        };
+        second.send(&WireMessage::Snapshot(fresh));
+    });
+
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    session
+        .send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "switch-1".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Open {
+                bundle: "/tmp/next.freemix".into(),
+            },
+        })
+        .unwrap();
+    let SessionEvent::ProjectSwitchAccepted { response, backoff } = session.receive().unwrap()
+    else {
+        panic!("expected project switch acceptance");
+    };
+    assert_eq!(response.kind, fm_protocol::ProjectSwitchKind::Open);
+    assert_eq!(response.target_identity, target);
+    assert_eq!(response.target_bundle, "/tmp/next.freemix");
+    assert_eq!(backoff.attempt, 1);
+    assert_eq!(backoff.delay_ms, 10);
+    assert!(!session.is_connected());
+    assert!(session.client().session().is_none());
+    assert!(matches!(
+        session.client().state(),
+        ConnectionState::Backoff(_)
+    ));
+    assert!(session.client().model().view().is_none());
+
+    assert_eq!(
+        session.connect(address, CONNECT_TIMEOUT).unwrap(),
+        SessionEvent::Connected {
+            mode: SyncMode::Snapshot
+        }
+    );
+    assert_eq!(session.client().session().unwrap().server, target);
+    assert!(session.client().model().view().is_some());
+    assert!(session.client().model().state().is_some());
+    server_thread.join().unwrap();
+}
+
+/// RC-012 (Protocol 2.191): a switch refusal names its request and clears
+/// the pending slot, while mismatched response kind, invalid target
+/// identity, or wrong handshake identity after acceptance are refused.
+#[test]
+#[allow(clippy::too_many_lines)] // refusal, retry, and three identity checks
+fn project_switch_refusals_and_identity_mismatches_are_bounded() {
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        let WireMessage::ProjectSwitchRequest(request) = peer.receive() else {
+            panic!("expected project switch request");
+        };
+        assert_eq!(request.request_id, "switch-1");
+        peer.send(&WireMessage::Error(fm_protocol::ErrorMessage {
+            request_id: Some(request.request_id),
+            current_revision: Some(4),
+            error: fm_protocol::StructuredError {
+                code: "project_active".into(),
+                message: "stop recordings and stream destinations before switching projects".into(),
+                fields: Vec::new(),
+                retryable: false,
+            },
+        }));
+        let WireMessage::ProjectSwitchRequest(retry) = peer.receive() else {
+            panic!("expected retried project switch request");
+        };
+        assert_eq!(retry.request_id, "switch-2");
+        peer.send(&WireMessage::ProjectSwitchResponse(
+            fm_protocol::ProjectSwitchResponse {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: retry.request_id,
+                kind: fm_protocol::ProjectSwitchKind::Restore,
+                target_bundle: "/tmp/show.freemix".into(),
+                target_identity: server(),
+                target_revision: 4,
+            },
+        ));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    assert!(matches!(
+        session.send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "bad id".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Reload,
+        }),
+        Err(TcpSessionError::Client(ClientError::InvalidConfig(_)))
+    ));
+    assert!(matches!(
+        session.send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: ProtocolVersion::new(2, 190),
+            request_id: "switch-old".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Reload,
+        }),
+        Err(TcpSessionError::Client(ClientError::InvalidConfig(_)))
+    ));
+    session
+        .send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "switch-1".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Reload,
+        })
+        .unwrap();
+    assert!(matches!(
+        session.send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "switch-dup".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Reload,
+        }),
+        Err(TcpSessionError::UnexpectedMessage)
+    ));
+    let SessionEvent::ServerError(error) = session.receive().unwrap() else {
+        panic!("expected project switch refusal");
+    };
+    assert_eq!(error.request_id.as_deref(), Some("switch-1"));
+    assert_eq!(error.error.code, "project_active");
+    assert!(session.is_connected());
+    session
+        .send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "switch-2".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Restore,
+        })
+        .unwrap();
+    let SessionEvent::ProjectSwitchAccepted { response, .. } = session.receive().unwrap() else {
+        panic!("expected retried switch acceptance");
+    };
+    assert_eq!(response.request_id, "switch-2");
+    server_thread.join().unwrap();
+
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        let WireMessage::ProjectSwitchRequest(_) = peer.receive() else {
+            panic!("expected project switch request");
+        };
+        peer.send(&WireMessage::ProjectSwitchResponse(
+            fm_protocol::ProjectSwitchResponse {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: "switch-kind".into(),
+                kind: fm_protocol::ProjectSwitchKind::Open,
+                target_bundle: "/tmp/next.freemix".into(),
+                target_identity: switched_identity(),
+                target_revision: 3,
+            },
+        ));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    session
+        .send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "switch-kind".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Reload,
+        })
+        .unwrap();
+    assert!(matches!(
+        session.receive(),
+        Err(TcpSessionError::UnexpectedMessage)
+    ));
+    assert!(!session.is_connected());
+    server_thread.join().unwrap();
+
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        let WireMessage::ProjectSwitchRequest(_) = peer.receive() else {
+            panic!("expected project switch request");
+        };
+        let mut bad = switched_identity();
+        bad.project_id = "042".into();
+        peer.send(&WireMessage::ProjectSwitchResponse(
+            fm_protocol::ProjectSwitchResponse {
+                protocol: CURRENT_PROTOCOL_VERSION,
+                request_id: "switch-bad".into(),
+                kind: fm_protocol::ProjectSwitchKind::Reload,
+                target_bundle: "/tmp/show.freemix".into(),
+                target_identity: bad,
+                target_revision: 3,
+            },
+        ));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    session
+        .send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "switch-bad".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Reload,
+        })
+        .unwrap();
+    assert!(matches!(
+        session.receive(),
+        Err(TcpSessionError::Client(ClientError::InvalidHandshake(_)))
+    ));
+    assert!(!session.is_connected());
+    server_thread.join().unwrap();
+
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut first = Peer::accept(&listener);
+        accept_snapshot(&mut first, 4);
+        let WireMessage::ProjectSwitchRequest(_) = first.receive() else {
+            panic!("expected project switch request");
+        };
+        first.send(&switch_response(
+            fm_protocol::ProjectSwitchKind::Reload,
+            switched_identity(),
+            "/tmp/show.freemix",
+        ));
+        drop(first);
+        let mut second = Peer::accept(&listener);
+        let WireMessage::HandshakeRequest(_) = second.receive() else {
+            panic!("expected reconnect handshake request");
+        };
+        let mut response = handshake(
+            3,
+            HandshakeOutcome::Snapshot {
+                reason: SnapshotReason::NoCursor,
+            },
+        );
+        response.server = server();
+        second.send(&WireMessage::HandshakeResponse(response));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    session
+        .send_project_switch_request(fm_protocol::ProjectSwitchRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "switch-1".into(),
+            operation: fm_protocol::ProjectSwitchOperation::Reload,
+        })
+        .unwrap();
+    assert!(matches!(
+        session.receive().unwrap(),
+        SessionEvent::ProjectSwitchAccepted { .. }
+    ));
+    assert!(matches!(
+        session.connect(address, CONNECT_TIMEOUT),
+        Err(TcpSessionError::Client(ClientError::InvalidHandshake(_)))
+    ));
+    server_thread.join().unwrap();
+}

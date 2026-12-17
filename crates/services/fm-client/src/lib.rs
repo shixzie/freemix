@@ -419,6 +419,9 @@ pub struct Client {
     /// last sequence. Runtime generations only advance, so nothing older is
     /// retained.
     runtime_sequence: Option<(u64, u64)>,
+    /// The exact server identity a planned project switch expects at the
+    /// next handshake, cleared when that snapshot handshake is accepted.
+    expected_switch: Option<ServerIdentity>,
 }
 
 impl Client {
@@ -465,6 +468,7 @@ impl Client {
             force_snapshot: false,
             runtime_server: None,
             runtime_sequence: None,
+            expected_switch: None,
         })
     }
 
@@ -750,6 +754,8 @@ impl Client {
             | WireMessage::ProjectRecoveryResponse(_)
             | WireMessage::ProjectBundleRequest(_)
             | WireMessage::ProjectBundleResponse(_)
+            | WireMessage::ProjectSwitchRequest(_)
+            | WireMessage::ProjectSwitchResponse(_)
             | WireMessage::MonitorFrame(_)
             | WireMessage::AliasEffectsRequest(_)
             | WireMessage::AliasEffectsResponse(_)
@@ -788,6 +794,51 @@ impl Client {
         }
     }
 
+    /// Resets local durable state for a staged project switch (RC-012,
+    /// Protocol 2.191): the next handshake must carry `expected` as its exact
+    /// server identity and deliver a fresh snapshot; incomplete commands and
+    /// local idempotency history from the old project are discarded.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a switch outside the Ready state or one whose target identity
+    /// does not name a valid project.
+    #[cfg(feature = "std-tcp")]
+    pub(crate) fn prepare_project_switch(
+        &mut self,
+        expected: &ServerIdentity,
+    ) -> Result<(), ClientError> {
+        if self.state != ConnectionState::Ready {
+            return Err(self.invalid_state("prepare a project switch"));
+        }
+        let value = expected.project_id.parse::<u128>().map_err(|_| {
+            ClientError::InvalidHandshake("project switch response names an invalid project")
+        })?;
+        let value = std::num::NonZeroU128::new(value).ok_or(ClientError::InvalidHandshake(
+            "project switch response names an invalid project",
+        ))?;
+        let project_id = ProjectId::new(value);
+        if expected.project_id != project_id.to_string()
+            || expected.engine_id.is_empty()
+            || expected.log_id.is_empty()
+        {
+            return Err(ClientError::InvalidHandshake(
+                "project switch response names a noncanonical server identity",
+            ));
+        }
+        self.config.project_id = project_id;
+        self.model = ClientModel::new(project_id);
+        self.commands.clear();
+        self.idempotency_keys.clear();
+        self.completed_command_ids.clear();
+        self.outbound.clear();
+        self.force_snapshot = true;
+        self.runtime_server = None;
+        self.runtime_sequence = None;
+        self.expected_switch = Some(expected.clone());
+        Ok(())
+    }
+
     /// Validates protocol and identity before choosing snapshot or resume.
     ///
     /// # Errors
@@ -808,6 +859,17 @@ impl Client {
             return Err(ClientError::InvalidHandshake(
                 "server selected a different project",
             ));
+        }
+        if let Some(expected) = &self.expected_switch
+            && (response.server != *expected
+                || !matches!(response.outcome, HandshakeOutcome::Snapshot { .. }))
+        {
+            return Err(ClientError::InvalidHandshake(
+                "server did not enter the planned project switch",
+            ));
+        }
+        if self.expected_switch.is_some() {
+            self.expected_switch = None;
         }
 
         let resume = match &response.outcome {

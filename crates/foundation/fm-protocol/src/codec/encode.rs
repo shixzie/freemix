@@ -551,6 +551,12 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
         WireMessage::ProjectBundleResponse(message) => {
             encode_project_bundle_response(&mut record, message)?;
         }
+        WireMessage::ProjectSwitchRequest(message) => {
+            encode_project_switch_request(&mut record, message)?;
+        }
+        WireMessage::ProjectSwitchResponse(message) => {
+            encode_project_switch_response(&mut record, message)?;
+        }
         WireMessage::ClockControlRequest(message) => {
             encode_clock_control_request(&mut record, message)?;
         }
@@ -4488,6 +4494,36 @@ fn encode_bundle_path_list(
         .collect::<Vec<_>>()
         .join(";");
     record.field_str(field, &joined)
+}
+
+fn encode_project_switch_request(
+    record: &mut Record,
+    message: &crate::ProjectSwitchRequest,
+) -> Result<(), CodecError> {
+    record.kind("project_switch_request");
+    record.field("protocol", message.protocol)?;
+    validate_request_id(&message.request_id)?;
+    record.field_str("request_id", &message.request_id)?;
+    record.field_str("operation", message.operation.token())?;
+    if let crate::ProjectSwitchOperation::Open { bundle } = &message.operation {
+        encode_bundle_path(record, "bundle", bundle)?;
+    }
+    Ok(())
+}
+
+fn encode_project_switch_response(
+    record: &mut Record,
+    message: &crate::ProjectSwitchResponse,
+) -> Result<(), CodecError> {
+    record.kind("project_switch_response");
+    record.field("protocol", message.protocol)?;
+    validate_request_id(&message.request_id)?;
+    record.field_str("request_id", &message.request_id)?;
+    record.field_str("operation", message.kind.token())?;
+    encode_bundle_path(record, "target_bundle", &message.target_bundle)?;
+    encode_server_identity(record, &message.target_identity)?;
+    record.field("target_revision", message.target_revision)?;
+    Ok(())
 }
 
 fn encode_project_bundle_request(

@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fmt,
     net::SocketAddr,
+    num::NonZeroU128,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -16,6 +17,7 @@ use fm_protocol::{
     ScenePreviewRequest, TitlePreviewRequest,
 };
 use fm_record_doc::{BextLoudness, RecordBus, RecorderTrackMap, TrackLimits};
+use fm_types::ProjectId;
 use fm_ui_egui::{
     DisplayOutputAnswer, FrozenStillCapture, RecorderTrackBus, RecorderTrackFileState,
     RecorderTrackFileView, RecorderTrackLayout, RecorderTrackLimitsView, RecorderTrackLoudnessView,
@@ -922,6 +924,34 @@ impl StudioRuntime {
         {
             self.project_recovery_request = None;
             self.project_recovery_error = Some(message);
+        }
+    }
+
+    /// Applies an accepted controlled project switch (RC-012, Protocol
+    /// 2.191): a supervised runtime adopts the returned host bundle and
+    /// target project identity so its next restart launches that bundle and
+    /// rejects any other identity; the client itself has already reset for a
+    /// fresh snapshot against the target identity.
+    pub(crate) fn apply_project_switch_accepted(
+        &mut self,
+        response: &fm_protocol::ProjectSwitchResponse,
+    ) {
+        let Some(project_id) = response
+            .target_identity
+            .project_id
+            .parse::<u128>()
+            .ok()
+            .and_then(NonZeroU128::new)
+            .map(ProjectId::new)
+            .filter(|project_id| project_id.to_string() == response.target_identity.project_id)
+        else {
+            return;
+        };
+        if let Some(supervisor) = &mut self.supervisor {
+            let bundle = PathBuf::from(&response.target_bundle);
+            supervisor.adopt_project_switch(bundle.clone(), project_id);
+            self.project_bundle = Some(bundle);
+            self.reload_record_track_views();
         }
     }
 

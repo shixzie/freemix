@@ -1611,6 +1611,16 @@ fn run_worker(
                     runtime.apply_project_bundle_response(&response);
                     true
                 }
+                Ok(Some(SessionEvent::ProjectSwitchAccepted { response, .. })) => {
+                    runtime.apply_project_switch_accepted(&response);
+                    recovery.realization_uncertain = true;
+                    recovery.visible_error = Some(
+                        "Project switched; reconnecting after the daemon's clean restart"
+                            .to_owned(),
+                    );
+                    recovery.reconnect_wait = ReconnectWait::from_runtime(&runtime);
+                    true
+                }
                 Ok(Some(SessionEvent::FrozenStillResponse { response })) => {
                     runtime.apply_frozen_still_response(&response);
                     true
@@ -2524,6 +2534,13 @@ fn handle_heartbeat_timeout(
                         .map_err(|error| {
                             worker_error("Heartbeat acknowledgement failed", &error)
                         })?;
+                    if let SessionEvent::ProjectSwitchAccepted { response, .. } = &event {
+                        runtime.apply_project_switch_accepted(response);
+                        return Err(WorkerFailure::Transport(
+                            "Project switched; reconnecting after the daemon's clean restart"
+                                .to_owned(),
+                        ));
+                    }
                     let publish =
                         match &event {
                             SessionEvent::AudioMeters { .. }
@@ -3230,6 +3247,12 @@ fn receive_command_event(
             return Err(WorkerFailure::Shutdown);
         }
         let event = result.map_err(|error| worker_error("Command response failed", &error))?;
+        if let SessionEvent::ProjectSwitchAccepted { response, .. } = &event {
+            runtime.apply_project_switch_accepted(response);
+            return Err(WorkerFailure::Transport(
+                "Project switched; reconnecting after the daemon's clean restart".to_owned(),
+            ));
+        }
         if let SessionEvent::ProjectRecoveryResponse { response } = &event {
             runtime.apply_project_recovery_response(response);
             publication.update(runtime, *deferred_rejections)?;

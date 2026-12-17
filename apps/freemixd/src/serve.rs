@@ -194,6 +194,8 @@ pub(crate) fn serve_inner(
     diagnostic_stop_after: Option<Duration>,
     recover_to_checkpoint: bool,
 ) -> AppResult<()> {
+    let resolved_path = crate::project_switch::resolve_startup_path(path)?;
+    let path = resolved_path.as_path();
     let ServeListeners {
         listen,
         web_listen,
@@ -748,6 +750,10 @@ pub(crate) fn serve_inner(
         // recorded and the next start has nothing to replay.
         journal.settle(&durable)?;
     }
+    // No listener or session remains; dropping the journal closes its writer
+    // so a staged restore can replace the manifest and discard its history
+    // before this process exits for the clean restart.
+    drop(journal);
     #[cfg(feature = "display-surface")]
     if fullscreen_active {
         let frames_presented = native
@@ -781,5 +787,6 @@ pub(crate) fn serve_inner(
             result?;
         }
     }
+    crate::project_switch::finish_shutdown(&store)?;
     Ok(())
 }

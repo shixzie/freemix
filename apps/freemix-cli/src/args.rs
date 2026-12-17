@@ -1578,6 +1578,12 @@ pub enum Command {
         address: SocketAddr,
         operation: fm_protocol::ProjectRecoveryOperation,
     },
+    /// `remote-project-switch <address> reload|restore|open <bundle>`
+    /// (RC-012, Protocol 2.191).
+    RemoteProjectSwitch {
+        address: SocketAddr,
+        operation: fm_protocol::ProjectSwitchOperation,
+    },
     /// `remote-project-export-bundle <address> <source> <destination>`
     /// (RC-012, Protocol 2.190).
     RemoteProjectExportBundle {
@@ -3951,6 +3957,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "remote-status" => parse_remote_status(arguments),
         "remote-diagnostics" => parse_remote_diagnostics(arguments),
         "remote-project-recovery" => parse_remote_project_recovery(arguments),
+        "remote-project-switch" => parse_remote_project_switch(arguments),
         "remote-project-export-bundle" => {
             let address = socket_address(&required(&mut arguments, "address")?)?;
             let source = required_path(&mut arguments, "source project path")?;
@@ -10052,6 +10059,38 @@ fn parse_remote_project_recovery(
     )?;
     reject_extra(&mut arguments)?;
     Ok(Command::RemoteProjectRecovery { address, operation })
+}
+
+/// `remote-project-switch <address> reload|restore|open <bundle>` (RC-012,
+/// Protocol 2.191).
+fn parse_remote_project_switch(
+    mut arguments: impl Iterator<Item = String>,
+) -> Result<Command, ArgsError> {
+    let address = socket_address(&required(&mut arguments, "address")?)?;
+    let token = required(&mut arguments, "switch operation")?;
+    let operation = match token.as_str() {
+        "reload" => fm_protocol::ProjectSwitchOperation::Reload,
+        "restore" => fm_protocol::ProjectSwitchOperation::Restore,
+        "open" => {
+            let path = required_path(&mut arguments, "target project path")?;
+            let bundle = path
+                .to_str()
+                .ok_or_else(|| ArgsError::InvalidChoice {
+                    field: "target project path (UTF-8)",
+                    value: path.display().to_string(),
+                })?
+                .to_owned();
+            fm_protocol::ProjectSwitchOperation::Open { bundle }
+        }
+        _ => {
+            return Err(ArgsError::InvalidChoice {
+                field: "switch operation (reload, restore, or open)",
+                value: token,
+            });
+        }
+    };
+    reject_extra(&mut arguments)?;
+    Ok(Command::RemoteProjectSwitch { address, operation })
 }
 
 /// `remote-clock-control <address> <name> start|pause|reset` or

@@ -1913,6 +1913,9 @@ pub fn run(command: Command) -> AppResult<()> {
         Command::RemoteProjectRecovery { address, operation } => {
             remote::project_recovery(address, operation)?;
         }
+        Command::RemoteProjectSwitch { address, operation } => {
+            remote::project_switch(address, operation)?;
+        }
         Command::RemoteProjectExportBundle {
             address,
             source,
@@ -8782,6 +8785,12 @@ Usage:
       one rotating autosave generation now, or checkpoints and compacts the
       durable manifest now. Autosave and save need edit_project permission and
       refuse with retryable project_busy while project work is in flight.
+  freemix-cli remote-project-switch <127.0.0.1:port> reload|restore|open <bundle>
+      Stages a controlled restart of the served daemon: reopen the durable
+      manifest, restore the newest usable autosave, or switch to another
+      explicit host bundle (edit_project; idle engine, no recordings or
+      streams). The daemon answers with the target identity and shuts down
+      cleanly; restart it with the target bundle printed in the answer.
   freemix-cli remote-project-export-bundle <address> <source> <destination>
   freemix-cli remote-project-from-template <address> <template> <destination> <name>
   freemix-cli remote-project-append <address> <target> <source>

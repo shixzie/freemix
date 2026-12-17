@@ -5162,6 +5162,59 @@ recent entries, and refusals, and keep the run action gated by connection,
 permission, and pending state; the remote worker never blocks the control or
 media loop.
 
+Protocol 2.191 adds the controlled live project switch pair
+`project_switch_request` and `project_switch_response` (RC-012). A request
+carries `protocol`, `request_id`, and one `operation`: `reload` (reopen the
+served bundle's durable manifest), `restore` (apply its newest usable autosave
+generation), or `open` with an absolute daemon-host `bundle` path of at most
+512 UTF-8 bytes with no control bytes. Every operation requires
+`edit_project`, counts against the session's inbound rate, and answers with
+the same `request_id` or an error naming it. The daemon accepts only an idle
+engine and idle persistence worker (`project_busy`, retryable, while work is
+in flight), a project with no desired recorder slot and no running stream
+destination (`project_active`), and a valid target: `reload` refuses a
+manifest newer or older than the durable state (`unapplied_state` or
+`identity_mismatch`), `restore` refuses a missing or unusable generation
+(`not_found`/`autosave_invalid`) and one older than the served revision
+(`autosave_stale`), and `open` refuses the served bundle itself
+(`same_bundle`), a bundle overlapping it or locked by another process
+(`project_locked`), an invalid or unreadable bundle (`bundle_invalid`), a
+target journal with unapplied batches (`target_unapplied`), or a target with
+a pending switch marker (`switch_pending`). Marker failures answer
+`switch_marker_failed`, and `switch_path_invalid` names an unbounded or
+non-UTF-8 host path. Authorization, protocol, size, and rate refusals use the
+session error codes.
+
+An acceptance answers with `protocol`, `request_id`, `operation` (the kind),
+`target_bundle`, `target_identity` carrying the `engine_id`, `project_id`,
+`state_epoch`, and `log_id` the restarted daemon will publish, and
+`target_revision`. Before answering, the daemon durably stages a versioned
+`.project-switch` marker beside the served manifest; if the reply cannot be
+queued the marker is removed and no shutdown occurs. After the accepted reply
+is queued the daemon completes a clean shutdown, flushing that response before
+the connection closes. During shutdown, after the journal writer closes, it
+applies a staged `restore` (replaces `project.json` with the newest usable
+same-project autosave generation and removes the old journal so later batches
+cannot shadow it) and consumes `reload`; a crash before shutdown leaves the
+marker to be applied at the next start. An `open` marker stays as a one-shot
+restart pointer: the next start follows and consumes each open pointer to the
+target bundle before loading it. A stale open-pointer chain on the target that
+leads back to the served bundle is cleared when switching back, while any
+other target marker is refused as `switch_pending`.
+
+After an accepted switch the client resets its replicated model, queued
+outbound work, pending command records, idempotency history, and runtime
+sequences, updates its project ID to the target, and enters reconnect backoff.
+The next handshake must carry exactly the returned target identity and a
+fresh snapshot (`resume` is refused); a refusal clears only its pending
+request ID and leaves the session connected. `freemix-cli
+remote-project-switch <address> reload|restore|open <bundle>` sends the
+operation with a Graphics (edit-project) session and prints the target bundle,
+revision, and identity. Studio's supervised runtime adopts the target bundle
+and identity on acceptance so its next supervised restart launches that bundle
+and expects that identity, while an unplanned identity change still refuses
+restart.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

@@ -198,6 +198,12 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
         "project_bundle_response" => {
             WireMessage::ProjectBundleResponse(decode_project_bundle_response(&mut fields)?)
         }
+        "project_switch_request" => {
+            WireMessage::ProjectSwitchRequest(decode_project_switch_request(&mut fields)?)
+        }
+        "project_switch_response" => {
+            WireMessage::ProjectSwitchResponse(decode_project_switch_response(&mut fields)?)
+        }
         "clock_control_request" => {
             WireMessage::ClockControlRequest(decode_clock_control_request(&mut fields)?)
         }
@@ -5230,6 +5236,67 @@ fn decode_bundle_path_list(
             Ok(path)
         })
         .collect()
+}
+
+fn decode_project_switch_request(
+    fields: &mut Fields,
+) -> Result<crate::ProjectSwitchRequest, CodecError> {
+    let protocol = fields.required("protocol")?;
+    let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+        field: "protocol",
+        value: protocol,
+    })?;
+    let request_id = fields.required("request_id")?;
+    validate_request_id(&request_id)?;
+    let operation = fields.required("operation")?;
+    let operation = match operation.as_str() {
+        "reload" => crate::ProjectSwitchOperation::Reload,
+        "restore" => crate::ProjectSwitchOperation::Restore,
+        "open" => {
+            let bundle = fields.required("bundle")?;
+            super::validate_project_bundle_path("bundle", &bundle)?;
+            crate::ProjectSwitchOperation::Open { bundle }
+        }
+        _ => {
+            return Err(CodecError::InvalidField {
+                field: "operation",
+                value: operation,
+            });
+        }
+    };
+    Ok(crate::ProjectSwitchRequest {
+        protocol,
+        request_id,
+        operation,
+    })
+}
+
+fn decode_project_switch_response(
+    fields: &mut Fields,
+) -> Result<crate::ProjectSwitchResponse, CodecError> {
+    let protocol = fields.required("protocol")?;
+    let protocol = parse_version(&protocol).ok_or(CodecError::InvalidField {
+        field: "protocol",
+        value: protocol,
+    })?;
+    let request_id = fields.required("request_id")?;
+    validate_request_id(&request_id)?;
+    let token = fields.required("operation")?;
+    let kind = crate::ProjectSwitchKind::from_token(&token).ok_or(CodecError::InvalidField {
+        field: "operation",
+        value: token,
+    })?;
+    let target_bundle = decode_bundle_path(fields, "target_bundle")?;
+    let target_identity = decode_server_identity(fields)?;
+    let target_revision = fields.canonical_required("target_revision")?;
+    Ok(crate::ProjectSwitchResponse {
+        protocol,
+        request_id,
+        kind,
+        target_bundle,
+        target_identity,
+        target_revision,
+    })
 }
 
 fn decode_project_bundle_request(

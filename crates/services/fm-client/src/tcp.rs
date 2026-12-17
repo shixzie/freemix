@@ -10,11 +10,11 @@ use fm_protocol::{
     HandshakeOutcome, HeartbeatAcknowledgementMessage, InputThumbnailImage, InputThumbnailMessage,
     LineDecoder, MonitorFrameAssembler, MonitorFrameMessage, MonitorImage, MonitorTap,
     MultiviewFrameAssembler, MultiviewFrameImage, MultiviewFrameMessage, MultiviewFrameRequest,
-    ProjectBundleRequest, ProjectRecoveryRequest, RecorderStatusMessage, ReplayPreviewImage,
-    ReplayPreviewRequest, RuntimeEventMessage, ScenePreviewImage, ScenePreviewRequest,
-    SourceSyncStatusMessage, StreamStatusMessage, TitlePreviewAssembler, TitlePreviewFrameMessage,
-    TitlePreviewImage, TitlePreviewRequest, WireInputId, WireMessage, decode_input_thumbnail,
-    encode_line,
+    ProjectBundleRequest, ProjectRecoveryRequest, ProjectSwitchKind, ProjectSwitchRequest,
+    RecorderStatusMessage, ReplayPreviewImage, ReplayPreviewRequest, RuntimeEventMessage,
+    ScenePreviewImage, ScenePreviewRequest, SourceSyncStatusMessage, StreamStatusMessage,
+    TitlePreviewAssembler, TitlePreviewFrameMessage, TitlePreviewImage, TitlePreviewRequest,
+    WireInputId, WireMessage, decode_input_thumbnail, encode_line,
 };
 
 #[cfg(feature = "std-websocket")]
@@ -420,6 +420,14 @@ pub enum SessionEvent {
     ProjectBundleResponse {
         response: fm_protocol::ProjectBundleResponse,
     },
+    /// The daemon accepted a staged project switch (RC-012, Protocol 2.191)
+    /// and will shut down cleanly; the transport entered reconnect backoff
+    /// and the next handshake expects the returned target identity and a
+    /// fresh snapshot.
+    ProjectSwitchAccepted {
+        response: fm_protocol::ProjectSwitchResponse,
+        backoff: Box<crate::ReconnectBackoff>,
+    },
     /// One valid `monitor_frame` part arrived for `tap`. When `complete` is
     /// `true` it finished its group and the decoded image is available from
     /// [`TcpSession::latest_monitor_frame`]; pixels are never carried here.
@@ -650,6 +658,8 @@ pub struct TcpSession {
     pending_project_recovery: VecDeque<String>,
     /// The remote project bundle request IDs awaiting an answer.
     pending_project_bundles: VecDeque<String>,
+    /// The project switch request IDs and kinds awaiting an answer.
+    pending_project_switches: VecDeque<(String, ProjectSwitchKind)>,
     last_audio_meter_sequence: Option<u64>,
     latest_audio_meters: Option<AudioMetersMessage>,
     last_stream_status_sequence: Option<u64>,
@@ -822,6 +832,7 @@ impl TcpSession {
             pending_multiviews: VecDeque::new(),
             pending_project_recovery: VecDeque::new(),
             pending_project_bundles: VecDeque::new(),
+            pending_project_switches: VecDeque::new(),
             last_audio_meter_sequence: None,
             latest_audio_meters: None,
             last_stream_status_sequence: None,
@@ -1876,6 +1887,53 @@ impl TcpSession {
         result
     }
 
+    /// Sends one controlled project switch request (RC-012, Protocol 2.191)
+    /// without waiting. An accepted answer arrives as
+    /// [`SessionEvent::ProjectSwitchAccepted`] and disconnects the transport
+    /// into reconnect backoff; the next handshake expects the target identity
+    /// and a fresh snapshot. A refusal arrives as
+    /// [`SessionEvent::ServerError`] naming the request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when not connected, the request ID is invalid or
+    /// already pending, another switch is pending, the protocol is not
+    /// current, or writing fails.
+    pub fn send_project_switch_request(
+        &mut self,
+        request: ProjectSwitchRequest,
+    ) -> Result<(), TcpSessionError> {
+        if self.connection.is_none() {
+            return Err(TcpSessionError::NotConnected);
+        }
+        let request_id = request.request_id.clone();
+        if request_id.is_empty()
+            || request_id.len() > 128
+            || !request_id.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "project switch request ID must be 1-128 ASCII graphic bytes",
+            )));
+        }
+        if !self.pending_project_switches.is_empty() {
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        if request.protocol != CURRENT_PROTOCOL_VERSION {
+            return Err(TcpSessionError::Client(ClientError::InvalidConfig(
+                "project switch protocol must be the current version",
+            )));
+        }
+        self.pending_project_switches
+            .push_back((request_id.clone(), request.operation.kind()));
+        let result = self
+            .send_wire_wait(&WireMessage::ProjectSwitchRequest(request), None)
+            .and_then(|()| self.flush_wire_wait(None));
+        if result.is_err() {
+            self.pending_project_switches.clear();
+        }
+        result
+    }
+
     /// Sends one diagnostics request without waiting; the validated answer
     /// arrives as [`SessionEvent::DiagnosticsResponse`] from
     /// [`Self::receive`]. It carries every production clock's reading
@@ -2618,6 +2676,29 @@ impl TcpSession {
                     .retain(|pending| pending != &response.request_id);
                 Ok(SessionEvent::ProjectBundleResponse { response })
             }
+            WireMessage::ProjectSwitchResponse(response) => {
+                if response.protocol != CURRENT_PROTOCOL_VERSION
+                    || !self.pending_project_switches.iter().any(|(pending, kind)| {
+                        pending == &response.request_id && *kind == response.kind
+                    })
+                {
+                    self.transition_disconnect();
+                    return Err(TcpSessionError::UnexpectedMessage);
+                }
+                self.pending_project_switches.clear();
+                if let Err(error) = self
+                    .client
+                    .prepare_project_switch(&response.target_identity)
+                {
+                    self.transition_disconnect();
+                    return Err(TcpSessionError::Client(error));
+                }
+                let backoff = self.transition_disconnect();
+                Ok(SessionEvent::ProjectSwitchAccepted {
+                    response,
+                    backoff: Box::new(backoff),
+                })
+            }
             WireMessage::DiagnosticsResponse(response) => {
                 let expected = self.pending_diagnostics.take();
                 if response.protocol != CURRENT_PROTOCOL_VERSION
@@ -2791,6 +2872,8 @@ impl TcpSession {
                         .retain(|pending| pending != request_id);
                     self.pending_project_bundles
                         .retain(|pending| pending != request_id);
+                    self.pending_project_switches
+                        .retain(|(pending, _)| pending != request_id);
                 }
                 Ok(SessionEvent::ServerError(error))
             }
@@ -2851,6 +2934,7 @@ impl TcpSession {
             WireMessage::Command(_)
             | WireMessage::ProjectRecoveryRequest(_)
             | WireMessage::ProjectBundleRequest(_)
+            | WireMessage::ProjectSwitchRequest(_)
             | WireMessage::InputThumbnailSubscription(_)
             | WireMessage::TitlePreviewRequest(_)
             | WireMessage::ScenePreviewRequest(_)
@@ -3110,6 +3194,7 @@ impl TcpSession {
         self.pending_multiviews.clear();
         self.pending_project_recovery.clear();
         self.pending_project_bundles.clear();
+        self.pending_project_switches.clear();
         self.last_audio_meter_sequence = None;
         self.latest_audio_meters = None;
         self.last_stream_status_sequence = None;

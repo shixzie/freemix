@@ -2804,6 +2804,139 @@ fn remote_project_recovery_prints_status_autosave_and_save() {
     assert_failure_contains(&bad, "invalid recovery operation");
 }
 
+/// RC-012 (Protocol 2.191): `remote-project-switch` stages reload, restore,
+/// and open operations with the edit-capable Graphics role, prints the target
+/// identity, and surfaces a refusal naming the request.
+#[test]
+#[allow(clippy::too_many_lines)] // four scripted sessions in one test
+fn remote_project_switch_sends_exact_operations_and_prints_target_identity() {
+    use fm_protocol::{
+        ProjectSwitchKind, ProjectSwitchOperation, ProjectSwitchResponse, StructuredError,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let target = unique_test_root().join("switch-target.freemix");
+    let target_text = target.to_string_lossy().into_owned();
+    let engine = EngineIdentity {
+        engine_id: "project-42".into(),
+        state_epoch: 7,
+        log_id: "project-42-log".into(),
+    };
+    let cases = vec![
+        (
+            ProjectSwitchOperation::Reload,
+            None,
+            "/tmp/served.freemix".to_owned(),
+        ),
+        (
+            ProjectSwitchOperation::Restore,
+            None,
+            "/tmp/served.freemix".to_owned(),
+        ),
+        (
+            ProjectSwitchOperation::Open {
+                bundle: target_text.clone(),
+            },
+            None,
+            target_text.clone(),
+        ),
+        (
+            ProjectSwitchOperation::Reload,
+            Some("project_active"),
+            "/tmp/served.freemix".to_owned(),
+        ),
+    ];
+    let server = thread::spawn(move || {
+        for (operation, refusal, target_bundle) in cases {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(TEST_PEER_TIMEOUT)).unwrap();
+            stream.set_write_timeout(Some(TEST_PEER_TIMEOUT)).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_handshake_request_role(read_message(&mut reader), Role::Graphics);
+            write_handshake_role(&mut writer, &engine, 0, Role::Graphics);
+            let WireMessage::ProjectSwitchRequest(request) = read_message(&mut reader) else {
+                panic!("expected project switch request");
+            };
+            assert_eq!(request.protocol, CURRENT_PROTOCOL_VERSION);
+            assert!(request.request_id.starts_with("cli-project-switch-"));
+            assert_eq!(request.operation, operation);
+            if let Some(code) = refusal {
+                write_message(
+                    &mut writer,
+                    &WireMessage::Error(fm_protocol::ErrorMessage {
+                        request_id: Some(request.request_id),
+                        current_revision: Some(0),
+                        error: StructuredError {
+                            code: code.into(),
+                            message:
+                                "stop recordings and stream destinations before switching projects"
+                                    .into(),
+                            fields: Vec::new(),
+                            retryable: false,
+                        },
+                    }),
+                );
+                continue;
+            }
+            write_message(
+                &mut writer,
+                &WireMessage::ProjectSwitchResponse(ProjectSwitchResponse {
+                    protocol: CURRENT_PROTOCOL_VERSION,
+                    request_id: request.request_id,
+                    kind: match operation {
+                        ProjectSwitchOperation::Reload => ProjectSwitchKind::Reload,
+                        ProjectSwitchOperation::Restore => ProjectSwitchKind::Restore,
+                        ProjectSwitchOperation::Open { .. } => ProjectSwitchKind::Open,
+                    },
+                    target_bundle,
+                    target_identity: ServerIdentity {
+                        engine_id: "project-42".into(),
+                        project_id: "42".into(),
+                        state_epoch: 9,
+                        log_id: "project-42-log".into(),
+                    },
+                    target_revision: 12,
+                }),
+            );
+        }
+    });
+
+    let reload = invoke_bounded(&["remote-project-switch", &address, "reload"]);
+    assert_success(&reload);
+    assert_eq!(
+        stdout(&reload),
+        "project-switch: operation=reload target_bundle=/tmp/served.freemix project_id=42 revision=12 engine_id=project-42 state_epoch=9 log_id=project-42-log"
+    );
+    let restore = invoke_bounded(&["remote-project-switch", &address, "restore"]);
+    assert_success(&restore);
+    assert_eq!(
+        stdout(&restore),
+        "project-switch: operation=restore target_bundle=/tmp/served.freemix project_id=42 revision=12 engine_id=project-42 state_epoch=9 log_id=project-42-log"
+    );
+    let open = invoke_bounded(&["remote-project-switch", &address, "open", &target_text]);
+    assert_success(&open);
+    assert_eq!(
+        stdout(&open),
+        format!(
+            "project-switch: operation=open target_bundle={target_text} project_id=42 revision=12 engine_id=project-42 state_epoch=9 log_id=project-42-log"
+        )
+    );
+    let refused = invoke_bounded(&["remote-project-switch", &address, "reload"]);
+    assert_failure_contains(&refused, "project_active:");
+    server.join().unwrap();
+
+    let bad = invoke_bounded(&["remote-project-switch", &address, "swap"]);
+    assert_failure_contains(&bad, "invalid switch operation");
+    let relative = invoke_bounded(&[
+        "remote-project-switch",
+        &address,
+        "open",
+        "relative.freemix",
+    ]);
+    assert_failure_contains(&relative, "absolute daemon-host paths");
+}
+
 /// RC-012 (Protocol 2.190): the remote project bundle commands send exact
 /// host-path operations with least-privilege roles and print their answers.
 #[test]
