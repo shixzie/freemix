@@ -4654,9 +4654,13 @@ journal/asset/destination/recent conflicts map to typed non-retryable errors.
 `freemix-cli` exposes these as `remote-project-export-bundle`,
 `remote-project-from-template`, `remote-project-append`, `remote-project-relink`,
 and `remote-recent-projects*` (least-privilege Viewer for previews/lists and
-Graphics for writes). Studio still has no remote bundle operation surface,
-and the daemon still has no live project open/swap/restore contract, so
-`RC-012` remains planned.
+Graphics for writes). Studio's File ▸ Project bundles submenu opens a dialog
+for the same eight operations with permission-gated entries and run actions,
+absolute host-path/name/search/capacity fields, hover help in both languages,
+a pending indicator, the latest typed outcome/recent entries, and refusals;
+its worker sends requests on raw TCP and surfaces responses or server errors
+through `StudioUiState`. The daemon still has no live project
+open/swap/restore contract, so `RC-012` remains planned.
 
 Current implementation boundary for item 1: `fm-titles` provides dependent,
 bounded title scenes and a deterministic CPU renderer. Templates carry typed

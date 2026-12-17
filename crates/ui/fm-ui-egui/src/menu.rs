@@ -546,6 +546,8 @@ impl StudioShell {
         ui.separator();
         self.recovery_menu(ui, state, intents);
         ui.separator();
+        self.bundle_ops_menu(ui, state);
+        ui.separator();
         if ui
             .add(
                 Button::new(l.text(Msg::MenuPreferences)).shortcut_text(
@@ -566,6 +568,46 @@ impl StudioShell {
         {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
+    }
+
+    fn bundle_ops_menu(&mut self, ui: &mut Ui, state: &StudioUiState) {
+        use crate::bundle_ops::BundleKind;
+        let l = self.locale;
+        let ready =
+            state.connection_status == StudioConnectionStatus::Ready && state.view.is_some();
+        let edit = project_editing_available(state);
+        let edit_reason = unavailable_reason(state, Capability::EditProject);
+        let read_reason = if ready {
+            ""
+        } else {
+            unavailable_reason(state, Capability::EditProject)
+        };
+        ui.menu_button(l.text(Msg::BundleOpsMenu), |ui| {
+            for (kind, enabled, reason) in [
+                (BundleKind::Export, edit, edit_reason),
+                (BundleKind::Template, edit, edit_reason),
+                (BundleKind::Append, edit, edit_reason),
+                (BundleKind::Relink, ready, read_reason),
+                (BundleKind::RecentList, ready, read_reason),
+                (BundleKind::RecentAdd, edit, edit_reason),
+                (BundleKind::RecentRemove, edit, edit_reason),
+                (BundleKind::RecentPrune, edit, edit_reason),
+            ] {
+                if item(
+                    ui,
+                    enabled,
+                    l.text(kind.title()),
+                    None,
+                    l.text(Msg::BundleOpsMenuHover),
+                    reason,
+                ) {
+                    self.bundle_ops.open(kind);
+                    ui.close();
+                }
+            }
+        })
+        .response
+        .on_hover_text(l.text(Msg::BundleOpsMenuHover));
     }
 
     #[allow(clippy::too_many_lines)] // one block: status lines and three operations

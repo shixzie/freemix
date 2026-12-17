@@ -645,6 +645,91 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::FileRecoveryPending,
         t("Solicitud de recuperación en curso…"),
     ),
+    (Msg::BundleOpsMenu, t("Paquetes del proyecto")),
+    (
+        Msg::BundleOpsMenuHover,
+        t(
+            "Operaciones de exportación, plantilla, anexión, revinculación y proyectos recientes sobre rutas explícitas del daemon",
+        ),
+    ),
+    (
+        Msg::BundleOpsTitle,
+        t("Operaciones de paquetes del proyecto"),
+    ),
+    (
+        Msg::BundleOpsIntro,
+        t(
+            "Ejecuta operaciones de archivos de paquetes en el daemon usando rutas absolutas explícitas; se rechaza el paquete servido en vivo.",
+        ),
+    ),
+    (
+        Msg::BundleOpsFieldHover,
+        t("Ruta absoluta del daemon de hasta 512 bytes; se rechaza el paquete servido en vivo"),
+    ),
+    (Msg::BundleOpsExport, t("Exportar paquete portátil")),
+    (Msg::BundleOpsTemplate, t("Crear desde plantilla")),
+    (Msg::BundleOpsAppend, t("Anexar proyecto")),
+    (Msg::BundleOpsRelink, t("Revincular medios")),
+    (Msg::BundleOpsRecentList, t("Listar proyectos recientes")),
+    (Msg::BundleOpsRecentAdd, t("Añadir proyecto reciente")),
+    (Msg::BundleOpsRecentRemove, t("Quitar proyecto reciente")),
+    (Msg::BundleOpsRecentPrune, t("Depurar proyectos recientes")),
+    (Msg::BundleOpsPathSource, t("Ruta del paquete de origen")),
+    (
+        Msg::BundleOpsPathTemplate,
+        t("Ruta del paquete de plantilla"),
+    ),
+    (
+        Msg::BundleOpsPathDestination,
+        t("Ruta del paquete de destino"),
+    ),
+    (Msg::BundleOpsPathTarget, t("Ruta del paquete de destino")),
+    (
+        Msg::BundleOpsPathProject,
+        t("Ruta del paquete del proyecto"),
+    ),
+    (
+        Msg::BundleOpsPathFile,
+        t("Ruta del archivo de proyectos recientes"),
+    ),
+    (
+        Msg::BundleOpsPathSearch,
+        t("Directorios de búsqueda (uno por línea o ;)"),
+    ),
+    (Msg::BundleOpsName, t("Nombre del proyecto nuevo")),
+    (Msg::BundleOpsCapacity, t("Capacidad de la lista reciente")),
+    (Msg::BundleOpsApply, t("Aplicar cambios de revinculación")),
+    (Msg::BundleOpsRun, t("Ejecutar")),
+    (Msg::BundleOpsPending, t("El daemon está trabajando…")),
+    (
+        Msg::BundleOpsIdle,
+        t("Aún no se ha ejecutado ninguna operación."),
+    ),
+    (
+        Msg::BundleOpsResultExported,
+        t("Exportado {name} (proyecto {project_id}): {assets} activo(s), {bytes} bytes"),
+    ),
+    (
+        Msg::BundleOpsResultAppended,
+        t(
+            "Anexados {inputs} entrada(s), {scenes} escena(s), {audio_buses} bus(es), {outputs} salida(s), {stream_targets} flujo(s): {assets} activo(s), {renamed} renombrado(s), {skipped} omitido(s)",
+        ),
+    ),
+    (
+        Msg::BundleOpsResultRelinkPreview,
+        t("Vista previa de revinculación: {resolved} de {total} entrada(s) se pueden revincular"),
+    ),
+    (
+        Msg::BundleOpsResultRelinkApplied,
+        t(
+            "Revincidadas {relinked} entrada(s); {unresolved} sin resolver; {imported_bytes} bytes importados",
+        ),
+    ),
+    (
+        Msg::BundleOpsResultRecent,
+        t("Proyectos recientes: {total} de {capacity} entradas; {removed} eliminadas"),
+    ),
+    (Msg::BundleOpsRecentEntry, t("{path} — {name} — {status}")),
     (Msg::FileQuit, t("Salir de FreeMix Studio")),
     (
         Msg::FileQuitHover,

@@ -5155,8 +5155,12 @@ document conflicts answer `recent_locked`/`recent_failed`. A successful
 append, relink apply, or recent mutation saves its target document; previews
 and reads leave it untouched. `freemix-cli` exposes `remote-project-export-
 bundle`, `remote-project-from-template`, `remote-project-append`,
-`remote-project-relink`, and the four `remote-recent-projects*` commands; the
-remote worker never blocks the control or media loop.
+`remote-project-relink`, and the four `remote-recent-projects*` commands.
+Studio's File ▸ Project bundles submenu and dialog send the same operations
+with edit-gated menu items and fields, show pending state, typed outcomes,
+recent entries, and refusals, and keep the run action gated by connection,
+permission, and pending state; the remote worker never blocks the control or
+media loop.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

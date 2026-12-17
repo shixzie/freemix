@@ -166,6 +166,12 @@ pub struct StudioRuntime {
     project_recovery_request: Option<(String, std::time::Instant)>,
     /// The latest project recovery refusal or request failure.
     project_recovery_error: Option<String>,
+    /// The remote project bundle request awaiting an answer, and when sent.
+    project_bundle_request: Option<(String, std::time::Instant)>,
+    /// The latest answered remote project bundle outcome (RC-012, Protocol 2.190).
+    project_bundle_outcome: Option<fm_protocol::ProjectBundleOutcome>,
+    /// The latest project bundle refusal or request failure.
+    project_bundle_error: Option<String>,
     /// The latest frozen-input PNG the daemon exported (SW-016).
     frozen_still: Option<FrozenStillCapture>,
     /// The frozen-still request ID awaiting an answer, and when it was sent,
@@ -314,6 +320,9 @@ impl StudioRuntime {
             project_recovery: None,
             project_recovery_request: None,
             project_recovery_error: None,
+            project_bundle_request: None,
+            project_bundle_outcome: None,
+            project_bundle_error: None,
             frozen_still: None,
             still_request: None,
             still_error: None,
@@ -913,6 +922,99 @@ impl StudioRuntime {
         {
             self.project_recovery_request = None;
             self.project_recovery_error = Some(message);
+        }
+    }
+
+    /// The latest remote project bundle outcome (RC-012, Protocol 2.190).
+    #[must_use]
+    pub(crate) const fn project_bundle_outcome(
+        &self,
+    ) -> Option<&fm_protocol::ProjectBundleOutcome> {
+        self.project_bundle_outcome.as_ref()
+    }
+
+    /// The latest project bundle refusal or request failure, if any.
+    #[must_use]
+    pub(crate) fn project_bundle_error(&self) -> Option<&str> {
+        self.project_bundle_error.as_deref()
+    }
+
+    /// Whether a remote project bundle operation is awaiting its answer.
+    #[must_use]
+    pub(crate) fn project_bundle_pending(&self) -> bool {
+        self.project_bundle_request.is_some()
+    }
+
+    /// Clears an unanswered project bundle request, for example on disconnect.
+    pub(crate) fn clear_project_bundle_request(&mut self) {
+        self.project_bundle_request = None;
+    }
+
+    /// Sends one remote project bundle operation (RC-012, Protocol 2.190) on
+    /// the raw TCP transport; the answer arrives as
+    /// [`SessionEvent::ProjectBundleResponse`] and is applied with
+    /// [`Self::apply_project_bundle_response`].
+    pub(crate) fn request_project_bundle(
+        &mut self,
+        operation: fm_protocol::ProjectBundleOperation,
+    ) -> bool {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if !self.session.is_connected() {
+            self.project_bundle_request = None;
+            self.project_bundle_error = Some("the control connection is not ready".to_owned());
+            return false;
+        }
+        if self.project_bundle_request.is_some() {
+            return false;
+        }
+        let request_id = format!(
+            "studio-project-bundle-{}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let sent = self.transport == ControlTransport::Tcp
+            && self
+                .session
+                .send_project_bundle_request(fm_protocol::ProjectBundleRequest {
+                    protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
+                    request_id: request_id.clone(),
+                    operation,
+                })
+                .is_ok();
+        if sent {
+            self.project_bundle_request = Some((request_id, std::time::Instant::now()));
+            self.project_bundle_error = None;
+        } else {
+            self.project_bundle_error =
+                Some("the project bundle request could not be sent".to_owned());
+        }
+        sent
+    }
+
+    /// Applies one answered remote project bundle operation.
+    pub(crate) fn apply_project_bundle_response(
+        &mut self,
+        response: &fm_protocol::ProjectBundleResponse,
+    ) {
+        if self
+            .project_bundle_request
+            .as_ref()
+            .is_some_and(|(request_id, _)| request_id == &response.request_id)
+        {
+            self.project_bundle_request = None;
+        }
+        self.project_bundle_outcome = Some(response.outcome.clone());
+        self.project_bundle_error = None;
+    }
+
+    /// Records a refusal or failure for one project bundle request.
+    pub(crate) fn apply_project_bundle_error(&mut self, request_id: &str, message: String) {
+        if self
+            .project_bundle_request
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == request_id)
+        {
+            self.project_bundle_request = None;
+            self.project_bundle_error = Some(message);
         }
     }
 

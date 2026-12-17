@@ -1522,6 +1522,7 @@ fn run_worker(
                 | StudioIntent::RequestAudioOutputDevices
                 | StudioIntent::RequestClocks
                 | StudioIntent::RequestProjectRecovery { .. }
+                | StudioIntent::ProjectBundle { .. }
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
@@ -1606,6 +1607,10 @@ fn run_worker(
                     runtime.apply_project_recovery_response(&response);
                     true
                 }
+                Ok(Some(SessionEvent::ProjectBundleResponse { response })) => {
+                    runtime.apply_project_bundle_response(&response);
+                    true
+                }
                 Ok(Some(SessionEvent::FrozenStillResponse { response })) => {
                     runtime.apply_frozen_still_response(&response);
                     true
@@ -1641,6 +1646,18 @@ fn run_worker(
                         .is_some_and(|id| id.starts_with("studio-project-recovery-")) =>
                 {
                     runtime.apply_project_recovery_error(
+                        error.request_id.as_deref().unwrap_or_default(),
+                        error.error.message.clone(),
+                    );
+                    true
+                }
+                Ok(Some(SessionEvent::ServerError(error)))
+                    if error
+                        .request_id
+                        .as_deref()
+                        .is_some_and(|id| id.starts_with("studio-project-bundle-")) =>
+                {
+                    runtime.apply_project_bundle_error(
                         error.request_id.as_deref().unwrap_or_default(),
                         error.error.message.clone(),
                     );
@@ -1739,6 +1756,7 @@ fn run_worker(
                     true
                 }
                 Ok(Some(SessionEvent::Disconnected { cause, .. })) => {
+                    runtime.clear_project_bundle_request();
                     recovery.visible_error = Some(disconnect_cause_text(cause).to_owned());
                     recovery.reconnect_wait = ReconnectWait::from_runtime(&runtime);
                     true
@@ -1787,6 +1805,7 @@ fn run_worker(
                 | StudioIntent::RequestAudioOutputDevices
                 | StudioIntent::RequestClocks
                 | StudioIntent::RequestProjectRecovery { .. }
+                | StudioIntent::ProjectBundle { .. }
                 | StudioIntent::CaptureFrozenStill { .. }
                 | StudioIntent::RequestAliasEffects { .. }
                 | StudioIntent::RequestTitlePreviewState { .. }
@@ -2052,6 +2071,12 @@ fn handle_preview_request(
         }
         return publish_recovery_runtime(runtime, publisher, recovery);
     }
+    if let StudioIntent::ProjectBundle { operation } = &request {
+        if !recovery.active() {
+            runtime.request_project_bundle(operation.clone());
+        }
+        return publish_recovery_runtime(runtime, publisher, recovery);
+    }
     if matches!(request, StudioIntent::RefreshRecorderTracks) {
         if !recovery.active() {
             runtime.reload_record_track_views();
@@ -2155,6 +2180,7 @@ fn handle_worker_intent(
         | StudioIntent::RequestAudioOutputDevices
         | StudioIntent::RequestClocks
         | StudioIntent::RequestProjectRecovery { .. }
+        | StudioIntent::ProjectBundle { .. }
         | StudioIntent::RefreshRecorderTracks
         | StudioIntent::SaveRecorderTrackMap { .. }
         | StudioIntent::SaveRecorderTrackLimits { .. }
@@ -2530,6 +2556,10 @@ fn handle_heartbeat_timeout(
                                 runtime.apply_project_recovery_response(response);
                                 Some(true)
                             }
+                            SessionEvent::ProjectBundleResponse { response } => {
+                                runtime.apply_project_bundle_response(response);
+                                Some(true)
+                            }
                             SessionEvent::FrozenStillResponse { response } => {
                                 runtime.apply_frozen_still_response(response);
                                 Some(true)
@@ -2564,6 +2594,18 @@ fn handle_heartbeat_timeout(
                                 }) =>
                             {
                                 runtime.apply_project_recovery_error(
+                                    error.request_id.as_deref().unwrap_or_default(),
+                                    error.error.message.clone(),
+                                );
+                                Some(true)
+                            }
+                            SessionEvent::ServerError(error)
+                                if error
+                                    .request_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.starts_with("studio-project-bundle-")) =>
+                            {
+                                runtime.apply_project_bundle_error(
                                     error.request_id.as_deref().unwrap_or_default(),
                                     error.error.message.clone(),
                                 );
@@ -3168,6 +3210,7 @@ fn count_record(consumed: &mut usize) -> Result<(), WorkerFailure> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one branch per command-wait event kind
 fn receive_command_event(
     runtime: &mut StudioRuntime,
     publication: CommandPublication<'_>,
@@ -3192,6 +3235,11 @@ fn receive_command_event(
             publication.update(runtime, *deferred_rejections)?;
             continue;
         }
+        if let SessionEvent::ProjectBundleResponse { response } = &event {
+            runtime.apply_project_bundle_response(response);
+            publication.update(runtime, *deferred_rejections)?;
+            continue;
+        }
         if let SessionEvent::ServerError(error) = &event
             && error
                 .request_id
@@ -3199,6 +3247,19 @@ fn receive_command_event(
                 .is_some_and(|id| id.starts_with("studio-project-recovery-"))
         {
             runtime.apply_project_recovery_error(
+                error.request_id.as_deref().unwrap_or_default(),
+                error.error.message.clone(),
+            );
+            publication.update(runtime, *deferred_rejections)?;
+            continue;
+        }
+        if let SessionEvent::ServerError(error) = &event
+            && error
+                .request_id
+                .as_deref()
+                .is_some_and(|id| id.starts_with("studio-project-bundle-"))
+        {
+            runtime.apply_project_bundle_error(
                 error.request_id.as_deref().unwrap_or_default(),
                 error.error.message.clone(),
             );
@@ -3883,6 +3944,9 @@ fn intent_payload(
         StudioIntent::RequestProjectRecovery { .. } => {
             return Err("A project recovery request is not a command".to_owned());
         }
+        StudioIntent::ProjectBundle { .. } => {
+            return Err("A project bundle request is not a command".to_owned());
+        }
         StudioIntent::CaptureFrozenStill { .. } => {
             return Err("A frozen-still capture is not a command".to_owned());
         }
@@ -4287,6 +4351,9 @@ fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUi
         .or_else(|| runtime.session().latest_project_recovery().cloned());
     state.project_recovery_error = runtime.project_recovery_error().map(str::to_owned);
     state.project_recovery_pending = runtime.project_recovery_pending();
+    state.project_bundle_outcome = runtime.project_bundle_outcome().cloned();
+    state.project_bundle_error = runtime.project_bundle_error().map(str::to_owned);
+    state.project_bundle_pending = runtime.project_bundle_pending();
     if let Some(status) = runtime.session().latest_project_recovery()
         && let Some(generation) = status.startup_recovered_generation
     {
@@ -6032,6 +6099,134 @@ mod tests {
                 .as_ref()
                 .and_then(|status| status.latest_autosave_generation),
             Some(2)
+        );
+
+        request_sender.send(WorkerRequest::Shutdown).unwrap();
+        worker.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // two scripted bundle answers in one worker
+    fn studio_runs_remote_project_bundle_operations() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let mut peer = HeartbeatPeer::accept(&listener);
+            peer.handshake_request();
+            peer.send(&WireMessage::HandshakeResponse(heartbeat_handshake(
+                HandshakeOutcome::Snapshot {
+                    reason: SnapshotReason::NoCursor,
+                },
+            )));
+            peer.send(&WireMessage::Snapshot(heartbeat_snapshot()));
+            for (expected, answer) in [
+                (
+                    fm_protocol::ProjectBundleOperation::Export {
+                        source: "/tmp/source.freemix".into(),
+                        destination: "/tmp/dest.freemix".into(),
+                    },
+                    Ok(fm_protocol::ProjectBundleOutcome::Exported {
+                        project_id: "77".into(),
+                        name: "Export Show".into(),
+                        assets: 2,
+                        bytes: 1234,
+                    }),
+                ),
+                (
+                    fm_protocol::ProjectBundleOperation::RecentList {
+                        file: "/tmp/recent.json".into(),
+                    },
+                    Err(fm_protocol::StructuredError {
+                        code: "bundle_failed".into(),
+                        message: "recent file unreadable".into(),
+                        fields: Vec::new(),
+                        retryable: false,
+                    }),
+                ),
+            ] {
+                let request = loop {
+                    let Some(line) = peer.next_line() else {
+                        return;
+                    };
+                    match decode_line(&line).unwrap() {
+                        WireMessage::ProjectBundleRequest(request) => break request,
+                        WireMessage::Heartbeat(heartbeat) => {
+                            peer.send(&WireMessage::HeartbeatAcknowledgement(
+                                HeartbeatAcknowledgementMessage {
+                                    server: heartbeat.server,
+                                    heartbeat_sequence: heartbeat.sequence,
+                                    received_at_ms: heartbeat.sent_at_ms,
+                                },
+                            ));
+                        }
+                        other => panic!("unexpected studio message {other:?}"),
+                    }
+                };
+                assert_eq!(request.protocol, CURRENT_PROTOCOL_VERSION);
+                assert!(request.request_id.starts_with("studio-project-bundle-"));
+                assert_eq!(request.operation, expected);
+                match answer {
+                    Ok(outcome) => peer.send(&WireMessage::ProjectBundleResponse(
+                        fm_protocol::ProjectBundleResponse {
+                            protocol: CURRENT_PROTOCOL_VERSION,
+                            request_id: request.request_id,
+                            outcome,
+                        },
+                    )),
+                    Err(error) => peer.send(&WireMessage::Error(fm_protocol::ErrorMessage {
+                        request_id: Some(request.request_id),
+                        current_revision: Some(4),
+                        error,
+                    })),
+                }
+            }
+            peer.acknowledge_heartbeats_until_eof();
+        });
+        let (request_sender, updates, worker) =
+            spawn_existing_worker(address, "project-bundle-on-demand-test");
+        let _ = receive_state_where(&updates, |state| {
+            state.connection_status == StudioConnectionStatus::Ready
+        });
+
+        request_sender
+            .send(WorkerRequest::Intent(StudioIntent::ProjectBundle {
+                operation: fm_protocol::ProjectBundleOperation::Export {
+                    source: "/tmp/source.freemix".into(),
+                    destination: "/tmp/dest.freemix".into(),
+                },
+            }))
+            .unwrap();
+        let exported = receive_state_where(&updates, |state| {
+            !state.project_bundle_pending
+                && matches!(
+                    state.project_bundle_outcome,
+                    Some(fm_protocol::ProjectBundleOutcome::Exported { .. })
+                )
+        });
+        assert_eq!(exported.project_bundle_error, None);
+        assert!(matches!(
+            exported.project_bundle_outcome,
+            Some(fm_protocol::ProjectBundleOutcome::Exported {
+                assets: 2,
+                bytes: 1234,
+                ..
+            })
+        ));
+
+        request_sender
+            .send(WorkerRequest::Intent(StudioIntent::ProjectBundle {
+                operation: fm_protocol::ProjectBundleOperation::RecentList {
+                    file: "/tmp/recent.json".into(),
+                },
+            }))
+            .unwrap();
+        let failed = receive_state_where(&updates, |state| {
+            !state.project_bundle_pending && state.project_bundle_error.is_some()
+        });
+        assert_eq!(
+            failed.project_bundle_error.as_deref(),
+            Some("recent file unreadable")
         );
 
         request_sender.send(WorkerRequest::Shutdown).unwrap();

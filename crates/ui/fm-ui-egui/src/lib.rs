@@ -35,6 +35,7 @@ use fm_ui_model::title_editor::{TitleAccess, TitleCommand};
 use fm_ui_model::{ClientView, ManualTransitionStatus, ProjectState, StreamStatus, SwitcherState};
 
 pub mod animation_timeline;
+mod bundle_ops;
 mod capture_input_ui;
 mod chrome;
 mod clocks;
@@ -409,6 +410,11 @@ pub enum StudioIntent {
     /// status, autosave, or save.
     RequestProjectRecovery {
         operation: fm_protocol::ProjectRecoveryOperation,
+    },
+    /// Runs one remote host-side project bundle file operation (RC-012,
+    /// Protocol 2.190).
+    ProjectBundle {
+        operation: fm_protocol::ProjectBundleOperation,
     },
     /// Re-reads the supervised project bundle's recorder track maps
     /// (AU-010); the result updates [`StudioUiState::recorder_track_maps`].
@@ -995,6 +1001,12 @@ pub struct StudioUiState {
     pub project_recovery_error: Option<String>,
     /// Whether an on-demand project recovery request is awaiting its answer.
     pub project_recovery_pending: bool,
+    /// The latest remote project bundle outcome (RC-012, Protocol 2.190).
+    pub project_bundle_outcome: Option<fm_protocol::ProjectBundleOutcome>,
+    /// The latest remote project bundle refusal or request failure.
+    pub project_bundle_error: Option<String>,
+    /// Whether a remote project bundle operation is awaiting its answer.
+    pub project_bundle_pending: bool,
     /// The latest frozen-input PNG the daemon exported (SW-016).
     pub frozen_still: Option<FrozenStillCapture>,
     /// The latest frozen-still request refusal, if any.
@@ -1162,6 +1174,9 @@ impl StudioUiState {
             project_recovery: None,
             project_recovery_error: None,
             project_recovery_pending: false,
+            project_bundle_outcome: None,
+            project_bundle_error: None,
+            project_bundle_pending: false,
             frozen_still: None,
             frozen_still_error: None,
             alias_effects: std::collections::BTreeMap::new(),
@@ -2555,6 +2570,8 @@ pub struct StudioShell {
     health_alerts: health_alerts::HealthAlertsWindow,
     /// The Production clocks window and its value drafts (SW-013).
     clocks: clocks::ClocksWindow,
+    /// The remote project bundle operations dialog (RC-012).
+    bundle_ops: bundle_ops::BundleOpsWindow,
     /// The Recorder tracks window (AU-010).
     recorder_tracks: recorder_tracks::RecorderTracksWindow,
     scripts: scripts::ScriptsWindow,
@@ -3111,6 +3128,7 @@ impl StudioShell {
     ///
     /// The UI must belong to an active `egui` pass, as is customary for
     /// immediate-mode drawing.
+    #[allow(clippy::too_many_lines)]
     pub fn draw(&mut self, ui: &mut Ui, state: &StudioUiState) -> Vec<StudioIntent> {
         self.handle_preference_keys(ui);
         theme::apply_console_visuals(ui.ctx(), self.appearance.high_contrast);
@@ -3207,6 +3225,7 @@ impl StudioShell {
         self.draw_web_access_window(ui.ctx(), state, &mut intents);
         self.draw_health_alerts_window(ui.ctx(), state, &mut intents);
         self.draw_clocks_window(ui.ctx(), state, &mut intents);
+        self.draw_bundle_ops_window(ui.ctx(), state, &mut intents);
         self.draw_recorder_tracks_window(ui.ctx(), state, &mut intents);
         self.draw_scripts_window(ui.ctx(), state, &mut intents);
         self.draw_user_shortcuts_window(ui.ctx(), state, &mut intents);
@@ -3385,6 +3404,7 @@ impl Default for StudioShell {
             web_access: web_access::WebAccessWindow::default(),
             health_alerts: health_alerts::HealthAlertsWindow::default(),
             clocks: clocks::ClocksWindow::default(),
+            bundle_ops: bundle_ops::BundleOpsWindow::default(),
             recorder_tracks: recorder_tracks::RecorderTracksWindow::default(),
             scripts: scripts::ScriptsWindow::default(),
             user_shortcuts: user_shortcuts::ShortcutsWindow::default(),
