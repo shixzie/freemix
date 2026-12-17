@@ -105,6 +105,7 @@ pub(crate) fn draw_multiview_overlays(
     cells: &[GridCell],
     sources: &[MultiviewSource],
     flags: MultiviewOverlays,
+    meter_sources: &[MultiviewSource],
     state: &MultiviewOverlayState,
 ) -> Result<ImageFrame, FrameError> {
     let mut pixels = frame.pixels().to_vec();
@@ -126,7 +127,7 @@ pub(crate) fn draw_multiview_overlays(
             {
                 draw_label(&mut drawing, cell, clip, &label);
             }
-            if flags.meters {
+            if flags.meters && meter_sources.contains(source) {
                 let meter = state.meters.get(source).copied().unwrap_or_default();
                 draw_meter(&mut drawing, cell, clip, meter);
             }

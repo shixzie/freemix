@@ -3,8 +3,8 @@
 use crate::{
     CodecError, MAX_WIRE_MULTIVIEW_CELLS, MAX_WIRE_MULTIVIEW_COLUMNS, MAX_WIRE_MULTIVIEW_MIX,
     MAX_WIRE_MULTIVIEW_NAME_BYTES, MAX_WIRE_MULTIVIEW_ROWS, MAX_WIRE_MULTIVIEWS,
-    WireMultiviewConfidence, WireMultiviewDefinition, WireMultiviewOverlays, WireMultiviewSlot,
-    WireMultiviewSource,
+    WireMultiviewConfidence, WireMultiviewConfidenceDisplay, WireMultiviewDefinition,
+    WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource, WireMultiviewView,
 };
 
 use super::value::{escape_bounded, parse_canonical_input, unescape};
@@ -37,6 +37,66 @@ pub(super) fn decode_coordinate(value: &str) -> Result<u16, CodecError> {
     super::value::parse_canonical_u64(value)
         .and_then(|value| u16::try_from(value).ok())
         .ok_or_else(|| invalid("coordinate", value))
+}
+
+pub(super) fn confidence_display_token(display: WireMultiviewConfidenceDisplay) -> &'static str {
+    match display {
+        WireMultiviewConfidenceDisplay::Inline => "inline",
+        WireMultiviewConfidenceDisplay::Separate => "separate",
+    }
+}
+
+pub(super) fn parse_confidence_display(
+    value: &str,
+) -> Result<WireMultiviewConfidenceDisplay, CodecError> {
+    match value {
+        "inline" => Ok(WireMultiviewConfidenceDisplay::Inline),
+        "separate" => Ok(WireMultiviewConfidenceDisplay::Separate),
+        _ => Err(invalid("confidence_display", value)),
+    }
+}
+
+pub(super) fn view_token(view: WireMultiviewView) -> &'static str {
+    match view {
+        WireMultiviewView::Multiview => "multiview",
+        WireMultiviewView::Confidence => "confidence",
+    }
+}
+
+pub(super) fn parse_view(value: &str) -> Result<WireMultiviewView, CodecError> {
+    match value {
+        "multiview" => Ok(WireMultiviewView::Multiview),
+        "confidence" => Ok(WireMultiviewView::Confidence),
+        _ => Err(invalid("view", value)),
+    }
+}
+
+pub(super) fn encode_audio_meters(meters: &[WireMultiviewSource]) -> String {
+    if meters.is_empty() {
+        return "-".to_owned();
+    }
+    meters
+        .iter()
+        .map(|source| source_token(*source))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(super) fn decode_audio_meters(value: &str) -> Result<Vec<WireMultiviewSource>, CodecError> {
+    if value == "-" {
+        return Ok(Vec::new());
+    }
+    if value.is_empty() {
+        return Err(invalid("audio_meters", value));
+    }
+    let meters = value
+        .split(',')
+        .map(parse_source)
+        .collect::<Result<Vec<_>, _>>()?;
+    if meters.len() > MAX_WIRE_MULTIVIEW_CELLS {
+        return Err(CodecError::TooManyItems("audio_meters"));
+    }
+    Ok(meters)
 }
 
 pub(super) fn source_token(source: WireMultiviewSource) -> String {
@@ -148,6 +208,24 @@ pub(super) fn validate_definition(definition: &WireMultiviewDefinition) -> Resul
             confidence_token(definition.confidence),
         ));
     }
+    if definition.overlays.meters {
+        if definition.audio_meters.is_empty() {
+            return Err(invalid("audio_meters", "-"));
+        }
+        for (index, meter) in definition.audio_meters.iter().enumerate() {
+            if !definition.sources.contains(meter) {
+                return Err(invalid("audio_meters", source_token(*meter)));
+            }
+            if definition.audio_meters[..index].contains(meter) {
+                return Err(invalid("audio_meters", source_token(*meter)));
+            }
+        }
+    } else if !definition.audio_meters.is_empty() {
+        return Err(invalid(
+            "audio_meters",
+            encode_audio_meters(&definition.audio_meters),
+        ));
+    }
     Ok(())
 }
 
@@ -166,7 +244,7 @@ pub(super) fn encode_slots(slots: &[WireMultiviewSlot]) -> Result<String, CodecE
         validate_definition(&slot.definition)?;
         let definition = &slot.definition;
         entries.push(format!(
-            "{}~{}~{}~{}~{}~{}~{}",
+            "{}~{}~{}~{}~{}~{}~{}~{}~{}",
             parsed,
             escape_bounded(&definition.name)?,
             definition.columns,
@@ -174,6 +252,8 @@ pub(super) fn encode_slots(slots: &[WireMultiviewSlot]) -> Result<String, CodecE
             encode_sources(&definition.sources)?,
             confidence_token(definition.confidence),
             definition.overlays.bits(),
+            confidence_display_token(definition.confidence_display),
+            encode_audio_meters(&definition.audio_meters),
         ));
     }
     Ok(entries.join(";"))
@@ -187,7 +267,7 @@ pub(super) fn decode_slots(value: &str) -> Result<Vec<WireMultiviewSlot>, CodecE
     let mut previous = 0_u8;
     for entry in value.split(';') {
         let parts: Vec<&str> = entry.split('~').collect();
-        if parts.len() != 7 {
+        if parts.len() != 9 {
             return Err(invalid("slots", entry.to_owned()));
         }
         let slot = parse_slot(parts[0])?;
@@ -212,13 +292,17 @@ pub(super) fn decode_slots(value: &str) -> Result<Vec<WireMultiviewSlot>, CodecE
             .ok()
             .and_then(WireMultiviewOverlays::from_bits)
             .ok_or_else(|| invalid("overlays", parts[6]))?;
+        let confidence_display = parse_confidence_display(parts[7])?;
+        let audio_meters = decode_audio_meters(parts[8])?;
         let definition = WireMultiviewDefinition {
             name,
             columns,
             rows,
             sources,
             confidence,
+            confidence_display,
             overlays,
+            audio_meters,
         };
         validate_definition(&definition)?;
         slots.push(WireMultiviewSlot { slot, definition });

@@ -1948,6 +1948,7 @@ fn handle_preview_request(
     }
     if let StudioIntent::MultiviewPreview {
         slot,
+        view,
         x,
         y,
         width,
@@ -1957,6 +1958,7 @@ fn handle_preview_request(
         if !recovery.active() {
             runtime.request_multiview(fm_protocol::MultiviewOperation::Preview {
                 slot: *slot,
+                view: *view,
                 x: *x,
                 y: *y,
                 width: *width,
@@ -9878,8 +9880,9 @@ mod tests {
             // A live multiview output frame is latest-wins too.
             let frame = fm_protocol::MultiviewFrameRequest {
                 protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
-                request_id: "studio-multiview-frame-1-5".to_owned(),
+                request_id: "studio-multiview-frame-1-multiview-5".to_owned(),
                 slot: 1,
+                view: fm_protocol::WireMultiviewView::Multiview,
                 width: 320,
                 height: 180,
             };
@@ -9893,6 +9896,7 @@ mod tests {
                 intent_payload(
                     StudioIntent::MultiviewPreview {
                         slot: 1,
+                        view: fm_protocol::WireMultiviewView::Multiview,
                         x: 12,
                         y: 7,
                         width: 64,

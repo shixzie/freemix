@@ -6257,18 +6257,18 @@ fn title_render_frame_draws_a_persisted_crawl_over_the_title() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
-/// SW-011: `multiview-render` renders a persisted multiview slot from the
-/// bundle's `multiviews.v1` through the multiview plan/compile path,
-/// including its confidence mode.
+/// SW-011: `multiview-render` renders a persisted multiview slot and routed
+/// view from the bundle's `multiviews.v2` through the multiview plan/compile
+/// path, including its confidence mode and chosen audio meters.
 #[test]
 #[allow(clippy::too_many_lines)] // confidence modes and overlay flags in one contract
 fn multiview_render_draws_persisted_slots_and_confidence_modes() {
     let context = ContractContext::new();
     assert_success(&invoke(&["new", context.project_path()]));
-    let multiviews = context.project.join("multiviews.v1");
+    let multiviews = context.project.join("multiviews.v2");
     std::fs::write(
         &multiviews,
-        "version=1\n1\tx47726964\t2\t2\tprogram,preview,input:1,input:2\tnone\t0\n",
+        "version=2\n1\tx47726964\t2\t2\tprogram,preview,input:1,input:2\tnone\t0\tinline\t-\n",
     )
     .unwrap();
     let output = context.root.join("grid.ppm");
@@ -6299,7 +6299,7 @@ fn multiview_render_draws_persisted_slots_and_confidence_modes() {
 
     std::fs::write(
         &multiviews,
-        "version=1\n1\tx47726964\t2\t2\tprogram,input:2\tinputs_only\t0\n",
+        "version=2\n1\tx47726964\t2\t2\tprogram,input:2\tinputs_only\t0\tinline\t-\n",
     )
     .unwrap();
     let inputs = context.root.join("inputs.ppm");
@@ -6319,14 +6319,36 @@ fn multiview_render_draws_persisted_slots_and_confidence_modes() {
 
     std::fs::write(
         &multiviews,
-        "version=1\n1\tx47726964\t2\t2\tprogram,input:2\tsingle_input:2\t0\n",
+        "version=2\n1\tx47726964\t2\t2\tprogram,input:2\tsingle_input:2\t0\tseparate\t-\n",
     )
     .unwrap();
+    // Separate confidence routing keeps the slot frame as the full grid:
+    // Program's cell shows the Program source, and only the input reaches
+    // the confidence view.
+    let separated = context.root.join("separated.ppm");
+    assert_success(&invoke(&[
+        "multiview-render",
+        context.project_path(),
+        "1",
+        "--width",
+        "4",
+        "--height",
+        "4",
+        separated.to_str().unwrap(),
+    ]));
+    assert_eq!(ppm_pixel(&separated, 4, 4, 0, 0), [73, 151, 199]);
+    assert_eq!(ppm_pixel(&separated, 4, 4, 1, 1), [73, 151, 199]);
+    assert_eq!(ppm_pixel(&separated, 4, 4, 2, 0), [146, 46, 142]);
+    assert_eq!(ppm_pixel(&separated, 4, 4, 3, 1), [146, 46, 142]);
+    assert_eq!(ppm_pixel(&separated, 4, 4, 2, 2), [0, 0, 0]);
+    assert_eq!(ppm_pixel(&separated, 4, 4, 3, 3), [0, 0, 0]);
     let single = context.root.join("single.ppm");
     assert_success(&invoke(&[
         "multiview-render",
         context.project_path(),
         "1",
+        "--view",
+        "confidence",
         "--width",
         "4",
         "--height",
@@ -6339,7 +6361,7 @@ fn multiview_render_draws_persisted_slots_and_confidence_modes() {
 
     std::fs::write(
         &multiviews,
-        "version=1\n1\tx47726964\t2\t2\tprogram,preview,input:1,input:2\tnone\t15\n",
+        "version=2\n1\tx47726964\t2\t2\tprogram,preview,input:1,input:2\tnone\t15\tinline\tprogram\n",
     )
     .unwrap();
     let overlays = context.root.join("overlays.ppm");
@@ -6360,6 +6382,9 @@ fn multiview_render_draws_persisted_slots_and_confidence_modes() {
     assert_eq!(ppm_pixel(&overlays, 128, 72, 0, 36), [255, 0, 0]);
     assert_eq!(ppm_pixel(&overlays, 128, 72, 64, 36), [0, 255, 0]);
     assert_eq!(ppm_pixel(&overlays, 128, 72, 54, 31), [0, 220, 0]);
+    // Only the chosen Program source draws meter bars: the Preview cell's
+    // meter column stays its picture rather than green bars.
+    assert_ne!(ppm_pixel(&overlays, 128, 72, 118, 31), [0, 220, 0]);
     let mut white_pixels = 0_u32;
     for y in 0..72 {
         for x in 0..128 {

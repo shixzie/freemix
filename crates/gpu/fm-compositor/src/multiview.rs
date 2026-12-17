@@ -202,6 +202,26 @@ pub enum ConfidenceMode {
     SingleInput(InputId),
 }
 
+/// Where a multiview's confidence view is routed (SW-011).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfidenceDisplay {
+    /// The confidence mode applies to the slot's multiview output frame.
+    Inline,
+    /// The slot's multiview output stays the full grid; the confidence view
+    /// is rendered as a separate routed view.
+    Separate,
+}
+
+/// Which routable view of a multiview is requested (SW-011).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MultiviewView {
+    /// The configured multiview output frame.
+    Multiview,
+    /// The dedicated confidence view selected by the definition's confidence
+    /// mode.
+    Confidence,
+}
+
 /// Overlay flags for one multiview.
 ///
 /// [`render_multiview_frame_with_overlays`] draws each enabled overlay:
@@ -282,7 +302,10 @@ pub struct MultiviewDefinition {
     pub layout: GridLayout,
     pub sources: Vec<MultiviewSource>,
     pub confidence: ConfidenceMode,
+    pub confidence_display: ConfidenceDisplay,
     pub overlays: MultiviewOverlays,
+    /// Chosen audio-meter cell sources when `overlays.meters` is enabled.
+    pub audio_meters: Vec<MultiviewSource>,
 }
 
 impl MultiviewDefinition {
@@ -299,15 +322,37 @@ impl MultiviewDefinition {
         confidence: ConfidenceMode,
         overlays: MultiviewOverlays,
     ) -> Result<Self, MultiviewError> {
+        let audio_meters = if overlays.meters {
+            sources.clone()
+        } else {
+            Vec::new()
+        };
         let definition = Self {
             name: name.into(),
             layout,
             sources,
             confidence,
+            confidence_display: ConfidenceDisplay::Inline,
             overlays,
+            audio_meters,
         };
         definition.validate()?;
         Ok(definition)
+    }
+
+    /// Routes the confidence view inline in the slot frame or separately.
+    #[must_use]
+    pub const fn with_confidence_display(mut self, display: ConfidenceDisplay) -> Self {
+        self.confidence_display = display;
+        self
+    }
+
+    /// Chooses which cell sources show audio meters when the meter overlay is
+    /// enabled.
+    #[must_use]
+    pub fn with_audio_meters(mut self, audio_meters: Vec<MultiviewSource>) -> Self {
+        self.audio_meters = audio_meters;
+        self
     }
 
     /// Re-validates this definition.
@@ -352,6 +397,21 @@ impl MultiviewDefinition {
             && !self.sources.contains(&MultiviewSource::Input(input))
         {
             return Err(MultiviewError::SingleInputNotPresent { input });
+        }
+        if self.overlays.meters {
+            if self.audio_meters.is_empty() {
+                return Err(MultiviewError::NoAudioMeters);
+            }
+            for (index, meter) in self.audio_meters.iter().enumerate() {
+                if !self.sources.contains(meter) {
+                    return Err(MultiviewError::AudioMeterNotASource { source: *meter });
+                }
+                if self.audio_meters[..index].contains(meter) {
+                    return Err(MultiviewError::DuplicateAudioMeter { source: *meter });
+                }
+            }
+        } else if !self.audio_meters.is_empty() {
+            return Err(MultiviewError::AudioMetersWithoutOverlay);
         }
         Ok(())
     }
@@ -644,8 +704,35 @@ pub fn hit_test_multiview(
     x: u32,
     y: u32,
 ) -> Result<Option<MultiviewSource>, MultiviewError> {
-    definition.validate()?;
-    match definition.confidence {
+    hit_test_multiview_view(
+        definition,
+        MultiviewView::Multiview,
+        canvas_width,
+        canvas_height,
+        x,
+        y,
+    )
+}
+
+/// [`hit_test_multiview`] for one explicitly routed view. The confidence view
+/// uses the confidence-mode geometry; the multiview view uses the grid unless
+/// the definition routes confidence inline.
+///
+/// # Errors
+///
+/// Returns [`MultiviewError::NoConfidenceView`] for a confidence-view request
+/// when the definition's confidence mode is `None`, or the same definition and
+/// canvas errors as [`hit_test_multiview`].
+pub fn hit_test_multiview_view(
+    definition: &MultiviewDefinition,
+    view: MultiviewView,
+    canvas_width: u32,
+    canvas_height: u32,
+    x: u32,
+    y: u32,
+) -> Result<Option<MultiviewSource>, MultiviewError> {
+    let confidence = view_confidence(definition, view)?;
+    match confidence {
         ConfidenceMode::SingleInput(input) => {
             let plan = plan_grid(canvas_width, canvas_height, GridLayout::one_by_one(), 1)?;
             Ok(plan
@@ -667,6 +754,23 @@ pub fn hit_test_multiview(
                 })
                 .map(|cell| cell.source))
         }
+    }
+}
+
+fn view_confidence(
+    definition: &MultiviewDefinition,
+    view: MultiviewView,
+) -> Result<ConfidenceMode, MultiviewError> {
+    definition.validate()?;
+    match view {
+        MultiviewView::Multiview => Ok(match definition.confidence_display {
+            ConfidenceDisplay::Inline => definition.confidence,
+            ConfidenceDisplay::Separate => ConfidenceMode::None,
+        }),
+        MultiviewView::Confidence => match definition.confidence {
+            ConfidenceMode::None => Err(MultiviewError::NoConfidenceView),
+            mode => Ok(mode),
+        },
     }
 }
 
@@ -997,8 +1101,41 @@ pub fn render_multiview_frame_with_overlays<'a>(
     overlays: &crate::MultiviewOverlayState,
     resolve: impl Fn(MultiviewSource) -> Option<&'a ImageFrame>,
 ) -> Result<ImageFrame, MultiviewRenderError> {
-    definition.validate()?;
-    let (cells, sources) = match definition.confidence {
+    render_multiview_frame_view_with_overlays(
+        definition,
+        canvas_width,
+        canvas_height,
+        background,
+        border_width,
+        policy,
+        MultiviewView::Multiview,
+        overlays,
+        resolve,
+    )
+}
+
+/// [`render_multiview_frame_with_overlays`] for one explicitly routed view.
+///
+/// # Errors
+///
+/// Returns the same errors as [`render_multiview_frame_with_overlays`], plus
+/// [`MultiviewRenderError::Multiview`] carrying
+/// [`MultiviewError::NoConfidenceView`] when `Confidence` is requested but the
+/// definition has no confidence mode.
+#[allow(clippy::too_many_arguments)] // definition, canvas, policy, view, overlay state, and resolver
+pub fn render_multiview_frame_view_with_overlays<'a>(
+    definition: &MultiviewDefinition,
+    canvas_width: u32,
+    canvas_height: u32,
+    background: Rgba8,
+    border_width: u32,
+    policy: FitPolicy,
+    view: MultiviewView,
+    overlays: &crate::MultiviewOverlayState,
+    resolve: impl Fn(MultiviewSource) -> Option<&'a ImageFrame>,
+) -> Result<ImageFrame, MultiviewRenderError> {
+    let confidence = view_confidence(definition, view)?;
+    let (cells, sources) = match confidence {
         ConfidenceMode::SingleInput(input) => {
             let plan = plan_grid(canvas_width, canvas_height, GridLayout::one_by_one(), 1)?;
             let cell = *plan.cell(0).ok_or(MultiviewError::EmptyPlan)?;
@@ -1009,7 +1146,7 @@ pub fn render_multiview_frame_with_overlays<'a>(
             let mut cells = Vec::new();
             let mut sources = Vec::new();
             for cell in plan.cells() {
-                if matches!(definition.confidence, ConfidenceMode::InputsOnly)
+                if matches!(confidence, ConfidenceMode::InputsOnly)
                     && !matches!(cell.source, MultiviewSource::Input(_))
                 {
                     continue;
@@ -1075,6 +1212,7 @@ pub fn render_multiview_frame_with_overlays<'a>(
         &cells,
         &sources,
         definition.overlays,
+        &definition.audio_meters,
         overlays,
     )
     .map_err(|error| MultiviewRenderError::Execution(error.to_string()))
@@ -1123,6 +1261,15 @@ pub enum MultiviewError {
     SingleInputNotPresent {
         input: InputId,
     },
+    NoConfidenceView,
+    NoAudioMeters,
+    AudioMetersWithoutOverlay,
+    AudioMeterNotASource {
+        source: MultiviewSource,
+    },
+    DuplicateAudioMeter {
+        source: MultiviewSource,
+    },
     ZeroCanvasWidth,
     ZeroCanvasHeight,
     CanvasSmallerThanGrid {
@@ -1156,6 +1303,7 @@ pub enum MultiviewError {
 }
 
 impl fmt::Display for MultiviewError {
+    #[allow(clippy::too_many_lines)] // one message per validated error variant
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::ZeroGridColumns => formatter.write_str("multiview grid columns must be nonzero"),
@@ -1203,6 +1351,23 @@ impl fmt::Display for MultiviewError {
             Self::SingleInputNotPresent { input } => write!(
                 formatter,
                 "confidence input {input} is not a multiview cell source"
+            ),
+            Self::NoConfidenceView => {
+                formatter.write_str("multiview has no confidence view configured")
+            }
+            Self::NoAudioMeters => {
+                formatter.write_str("audio-meter overlay needs at least one chosen meter source")
+            }
+            Self::AudioMetersWithoutOverlay => {
+                formatter.write_str("audio-meter sources require the audio-meter overlay enabled")
+            }
+            Self::AudioMeterNotASource { source } => write!(
+                formatter,
+                "audio-meter source {source:?} is not a multiview cell source"
+            ),
+            Self::DuplicateAudioMeter { source } => write!(
+                formatter,
+                "audio-meter source {source:?} appears more than once"
             ),
             Self::ZeroCanvasWidth => formatter.write_str("multiview canvas width must be nonzero"),
             Self::ZeroCanvasHeight => {

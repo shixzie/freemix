@@ -1875,7 +1875,9 @@ fn replay_previews_are_requested_assembled_and_atomic() {
 /// and its QOI parts assemble into the slot's decoded image.
 #[test]
 fn multiview_frames_are_requested_assembled_and_atomic() {
-    use fm_protocol::{MultiviewFrameRequest, encode_qoi_rgb, multiview_frame_parts};
+    use fm_protocol::{
+        MultiviewFrameRequest, WireMultiviewView, encode_qoi_rgb, multiview_frame_parts,
+    };
 
     let width = 320_u16;
     let height = 180_u16;
@@ -1886,15 +1888,24 @@ fn multiview_frames_are_requested_assembled_and_atomic() {
         })
         .collect();
     let qoi = encode_qoi_rgb(width, height, &rgb, usize::from(width) * 3, 3).unwrap();
-    let parts: Vec<WireMessage> =
-        multiview_frame_parts(&server(), "mv-frame-4", 2, 9, width, height, &qoi)
-            .into_iter()
-            .map(WireMessage::MultiviewFrame)
-            .collect();
+    let parts: Vec<WireMessage> = multiview_frame_parts(
+        &server(),
+        "mv-frame-4",
+        2,
+        WireMultiviewView::Confidence,
+        9,
+        width,
+        height,
+        &qoi,
+    )
+    .into_iter()
+    .map(WireMessage::MultiviewFrame)
+    .collect();
     let request = MultiviewFrameRequest {
         protocol: CURRENT_PROTOCOL_VERSION,
         request_id: "mv-frame-4".into(),
         slot: 2,
+        view: WireMultiviewView::Confidence,
         width,
         height,
     };
@@ -1926,7 +1937,10 @@ fn multiview_frames_are_requested_assembled_and_atomic() {
         assert_eq!(session.latest_multiview_frame(2).is_some(), complete);
     }
     let (image, _) = session.latest_multiview_frame(2).unwrap();
-    assert_eq!((image.slot, image.frame), (2, 9));
+    assert_eq!(
+        (image.slot, image.view, image.frame),
+        (2, WireMultiviewView::Confidence, 9)
+    );
     assert_eq!((image.width, image.height), (width, height));
     let expected: Vec<u8> = rgb
         .chunks_exact(3)

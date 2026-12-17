@@ -999,6 +999,7 @@ fn multiview_requests_split_read_edit_and_preview_authority() {
     let clear = request(MultiviewOperation::Clear { slot: 1 });
     let preview = request(MultiviewOperation::Preview {
         slot: 1,
+        view: fm_protocol::WireMultiviewView::Multiview,
         x: 12,
         y: 7,
         width: 64,

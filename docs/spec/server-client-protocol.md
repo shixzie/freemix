@@ -4961,7 +4961,7 @@ labels, tally, clocks, and meters). `multiview_response` carries the configured
 `multiviews` entries in ascending slot order, each as
 `<slot>~<escaped name>~<columns>~<rows>~<sources>~<confidence>~<overlays>`,
 or an `error` while leaving the stored slots unchanged. The daemon persists
-the definitions in the bundle's `multiviews.v1` file and Studio's Outputs
+the definitions in the bundle's `multiviews.v2` file and Studio's Outputs
 panel plus `freemix-cli remote-multiview` read and edit them.
 `freemix-cli multiview-render` rasterizes the enabled overlay flags on its
 offline preview with a built-in 5x7 bitmap font: source/input labels, red
@@ -5035,6 +5035,31 @@ Preview, and Mix cells, empty positions, and unconfigured slots return an
 live frames, paints them, maps click or touch positions to frame pixels, and
 sends preview requests, and `freemix-cli remote-multiview <address> preview
 <slot> <x> <y> [--width] [--height]` performs the same dispatch at the CLI.
+
+Protocol 2.186 adds explicit multiview confidence-view routing and chosen
+audio-meter sources (SW-011), and moves the persisted sidecar to
+`multiviews.v2`. `multiview_request action=set` gains `confidence_display`
+(`inline` or `separate`) and `audio_meters` (comma-separated cell sources or
+`-`); `multiview_response` config entries append those two fields, each entry
+now `<slot>~<escaped name>~<columns>~<rows>~<sources>~<confidence>~<overlays>~<confidence_display>~<audio_meters>`.
+`inline` applies the confidence mode to the slot's multiview output frame;
+`separate` keeps the slot output as the full grid and exposes the confidence
+view through `view=confidence` on `multiview_frame_request` and
+`multiview_request action=preview`. `multiview_frame_request` and
+`multiview_frame` carry `view=multiview|confidence`, and every live frame part
+repeats that view in its header. When the audio-meter overlay is enabled,
+`audio_meters` must list one or more distinct cell sources and is the exact set
+that draws meter bars; without the overlay it must be empty (`-`). The daemon
+uses its newest measured `audio_meters` peaks for those cells when available
+(Program and Mix 1 use Master, Preview and inputs use their own metered
+channels) and falls back to persisted strip gain, mute, and balance before the
+first measured interval. A confidence-view request for a slot with no
+confidence mode is refused with `not_found`. Studio's Outputs panel edits both
+fields and switches each slot's live preview between the Multiview and
+Confidence views; `freemix-cli remote-multiview-status` prints them, while
+`multiview-render` and `remote-multiview-frame` accept `--view` and
+`remote-multiview set` accepts `--confidence-display` and `--meters`. The
+daemon loads and saves only the current strict version-2 sidecar format.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

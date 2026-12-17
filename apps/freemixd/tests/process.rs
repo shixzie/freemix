@@ -8453,16 +8453,26 @@ fn live_multiview_frame_request_routes_realized_show_and_overlays() {
         .unwrap();
     graphics.handshake_as(Role::Admin, None);
 
-    let definition = |overlays: WireMultiviewOverlays| WireMultiviewDefinition {
-        name: "Live".into(),
-        columns: 2,
-        rows: 1,
-        sources: vec![
+    let definition = |overlays: WireMultiviewOverlays| {
+        let sources = vec![
             WireMultiviewSource::Program,
             WireMultiviewSource::Input(input(3)),
-        ],
-        confidence: WireMultiviewConfidence::None,
-        overlays,
+        ];
+        let audio_meters = if overlays.meters {
+            sources.clone()
+        } else {
+            Vec::new()
+        };
+        WireMultiviewDefinition {
+            name: "Live".into(),
+            columns: 2,
+            rows: 1,
+            sources,
+            confidence: WireMultiviewConfidence::None,
+            confidence_display: fm_protocol::WireMultiviewConfidenceDisplay::Inline,
+            overlays,
+            audio_meters,
+        }
     };
     let configure = |client: &mut Client, request_id: &str, overlays| {
         client.send(&WireMessage::MultiviewRequest(MultiviewRequest {
@@ -8495,6 +8505,7 @@ fn live_multiview_frame_request_routes_realized_show_and_overlays() {
             protocol: CURRENT_PROTOCOL_VERSION,
             request_id: request_id.into(),
             slot,
+            view: fm_protocol::WireMultiviewView::Multiview,
             width,
             height,
         }));
@@ -8575,6 +8586,7 @@ fn live_multiview_frame_request_routes_realized_show_and_overlays() {
         protocol: CURRENT_PROTOCOL_VERSION,
         request_id: "live-mv-missing".into(),
         slot: 2,
+        view: fm_protocol::WireMultiviewView::Multiview,
         width: 64,
         height: 36,
     }));
@@ -8670,7 +8682,9 @@ fn live_multiview_preview_click_selects_preview_cell_and_checks_authority() {
                     rows,
                     sources,
                     confidence,
+                    confidence_display: fm_protocol::WireMultiviewConfidenceDisplay::Inline,
                     overlays: WireMultiviewOverlays::NONE,
+                    audio_meters: Vec::new(),
                 },
             },
             request_id,
@@ -8688,6 +8702,7 @@ fn live_multiview_preview_click_selects_preview_cell_and_checks_authority() {
             client,
             MultiviewOperation::Preview {
                 slot,
+                view: fm_protocol::WireMultiviewView::Multiview,
                 x,
                 y,
                 width,
@@ -8706,6 +8721,7 @@ fn live_multiview_preview_click_selects_preview_cell_and_checks_authority() {
             protocol: CURRENT_PROTOCOL_VERSION,
             request_id: request_id.into(),
             slot,
+            view: fm_protocol::WireMultiviewView::Multiview,
             width,
             height,
         }));
@@ -8876,6 +8892,182 @@ fn live_multiview_preview_click_selects_preview_cell_and_checks_authority() {
     let selected = click(&mut operator, 1, 48, 20, 64, 36, "mvp-operator-click").unwrap();
     assert_eq!(selected.selected, Some(input(3)));
     drop(operator);
+
+    drop(admin);
+    daemon.stop();
+}
+
+/// SW-011, Protocol 2.186: a multiview routes its confidence view separately
+/// from the full grid and draws meters only for the chosen meter sources.
+#[test]
+#[allow(clippy::too_many_lines)] // configure, two routed frames, chosen meters, and refusal
+fn live_multiview_routes_confidence_view_and_chosen_meters() {
+    use fm_protocol::{
+        MultiviewFrameAssembler, MultiviewFrameImage, MultiviewFrameRequest, MultiviewOperation,
+        MultiviewRequest, WireMultiviewConfidence, WireMultiviewConfidenceDisplay,
+        WireMultiviewDefinition, WireMultiviewOverlays, WireMultiviewSource, WireMultiviewView,
+    };
+
+    let directory = TestDirectory::new("multiview-routing");
+    let project_path = directory.project_path();
+    create_project(&project_path);
+    let daemon = Daemon::start_without_once(&project_path);
+    let mut admin = daemon.connect();
+    admin
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    admin.handshake_as(Role::Admin, None);
+
+    admin.send(&WireMessage::MultiviewRequest(MultiviewRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "route-set".into(),
+        operation: MultiviewOperation::Set {
+            slot: 1,
+            definition: WireMultiviewDefinition {
+                name: "Routed".into(),
+                columns: 2,
+                rows: 1,
+                sources: vec![
+                    WireMultiviewSource::Program,
+                    WireMultiviewSource::Input(input(3)),
+                ],
+                confidence: WireMultiviewConfidence::SingleInput(input(3)),
+                confidence_display: WireMultiviewConfidenceDisplay::Separate,
+                overlays: WireMultiviewOverlays {
+                    labels: false,
+                    tally: false,
+                    clocks: false,
+                    meters: true,
+                },
+                audio_meters: vec![WireMultiviewSource::Input(input(3))],
+            },
+        },
+    }));
+    let set = receive_within(
+        &mut admin,
+        Duration::from_secs(5),
+        "multiview routed set",
+        |message| match message {
+            WireMessage::MultiviewResponse(response) if response.request_id == "route-set" => {
+                Some(response)
+            }
+            _ => None,
+        },
+    );
+    assert!(set.error.is_none(), "{set:?}");
+
+    let request_frame = |client: &mut Client,
+                         request_id: &str,
+                         view: WireMultiviewView,
+                         width: u16,
+                         height: u16|
+     -> MultiviewFrameImage {
+        client.send(&WireMessage::MultiviewFrameRequest(MultiviewFrameRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: request_id.into(),
+            slot: 1,
+            view,
+            width,
+            height,
+        }));
+        let mut assembler = MultiviewFrameAssembler::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            match client.receive() {
+                WireMessage::MultiviewFrame(part) if part.request_id == request_id => {
+                    if let Some(image) = assembler.push(&part).expect("valid frame part") {
+                        return image;
+                    }
+                }
+                WireMessage::Error(error) if error.request_id.as_deref() == Some(request_id) => {
+                    panic!("multiview frame refused: {:?}", error.error);
+                }
+                _ => {}
+            }
+        }
+        panic!("timed out waiting for multiview frame {request_id}");
+    };
+    let pixel = |image: &MultiviewFrameImage, x: u32, y: u32| -> [u8; 4] {
+        let start = usize::try_from((y * u32::from(image.width) + x) * 4).unwrap();
+        let slice = &image.rgba[start..start + 4];
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+
+    // Separate routing keeps the slot frame as the full grid.
+    let grid = request_frame(
+        &mut admin,
+        "route-grid",
+        WireMultiviewView::Multiview,
+        64,
+        36,
+    );
+    assert_eq!(grid.view, WireMultiviewView::Multiview);
+    assert_eq!(pixel(&grid, 8, 18), [12, 34, 56, 255]);
+    assert_eq!(pixel(&grid, 48, 18), [210, 90, 30, 255]);
+    // Only the chosen Input 3 cell draws a meter bar; the Program cell's
+    // right edge stays its picture.
+    assert_eq!(pixel(&grid, 53, 31), [0, 220, 0, 255]);
+    assert_eq!(pixel(&grid, 21, 18), [12, 34, 56, 255]);
+
+    // The confidence view renders the selected input full-canvas.
+    let confidence = request_frame(
+        &mut admin,
+        "route-confidence",
+        WireMultiviewView::Confidence,
+        64,
+        36,
+    );
+    assert_eq!(confidence.view, WireMultiviewView::Confidence);
+    for (x, y) in [(0, 0), (63, 0), (0, 35), (63, 35), (32, 18)] {
+        assert_eq!(pixel(&confidence, x, y), [210, 90, 30, 255], "({x}, {y})");
+    }
+
+    // A slot with no confidence mode refuses a confidence-view request.
+    admin.send(&WireMessage::MultiviewRequest(MultiviewRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "route-no-conf".into(),
+        operation: MultiviewOperation::Set {
+            slot: 2,
+            definition: WireMultiviewDefinition {
+                name: "Grid only".into(),
+                columns: 1,
+                rows: 1,
+                sources: vec![WireMultiviewSource::Program],
+                confidence: WireMultiviewConfidence::None,
+                confidence_display: WireMultiviewConfidenceDisplay::Separate,
+                overlays: WireMultiviewOverlays::NONE,
+                audio_meters: Vec::new(),
+            },
+        },
+    }));
+    assert!(matches!(
+        admin.receive(),
+        WireMessage::MultiviewResponse(response) if response.request_id == "route-no-conf"
+    ));
+    admin.send(&WireMessage::MultiviewFrameRequest(MultiviewFrameRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: "route-no-conf-frame".into(),
+        slot: 2,
+        view: WireMultiviewView::Confidence,
+        width: 64,
+        height: 36,
+    }));
+    let refusal = receive_within(
+        &mut admin,
+        Duration::from_secs(5),
+        "multiview confidence refusal",
+        |message| match message {
+            WireMessage::Error(error)
+                if error.request_id.as_deref() == Some("route-no-conf-frame") =>
+            {
+                Some(error)
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(refusal.error.code, "not_found", "{refusal:?}");
 
     drop(admin);
     daemon.stop();

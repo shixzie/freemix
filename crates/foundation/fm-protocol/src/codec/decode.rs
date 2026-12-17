@@ -216,6 +216,9 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                     let sources = super::multiview::decode_sources(&fields.required("sources")?)?;
                     let confidence =
                         super::multiview::parse_confidence(&fields.required("confidence")?)?;
+                    let confidence_display = super::multiview::parse_confidence_display(
+                        &fields.required("confidence_display")?,
+                    )?;
                     let overlays_value = fields.required("overlays")?;
                     let overlays = overlays_value
                         .parse::<u8>()
@@ -225,19 +228,24 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                             field: "overlays",
                             value: overlays_value,
                         })?;
+                    let audio_meters =
+                        super::multiview::decode_audio_meters(&fields.required("audio_meters")?)?;
                     let definition = crate::WireMultiviewDefinition {
                         name,
                         columns,
                         rows,
                         sources,
                         confidence,
+                        confidence_display,
                         overlays,
+                        audio_meters,
                     };
                     super::multiview::validate_definition(&definition)?;
                     crate::MultiviewOperation::Set { slot, definition }
                 }
                 "preview" => {
                     let slot = super::multiview::parse_slot(&fields.required("slot")?)?;
+                    let view = super::multiview::parse_view(&fields.required("view")?)?;
                     let x = super::multiview::decode_coordinate(&fields.required("x")?)?;
                     let y = super::multiview::decode_coordinate(&fields.required("y")?)?;
                     let width = super::multiview::decode_coordinate(&fields.required("width")?)?;
@@ -257,6 +265,7 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                     }
                     crate::MultiviewOperation::Preview {
                         slot,
+                        view,
                         x,
                         y,
                         width,
@@ -311,6 +320,7 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
             let request_id = fields.required("request_id")?;
             validate_request_id(&request_id)?;
             let slot = super::multiview::parse_slot(&fields.required("slot")?)?;
+            let view = super::multiview::parse_view(&fields.required("view")?)?;
             let width = decode_preview_dimension(&mut fields, "width")?;
             let height = decode_preview_dimension(&mut fields, "height")?;
             validate_preview_size(width, height)?;
@@ -318,6 +328,7 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
                 protocol,
                 request_id,
                 slot,
+                view,
                 width,
                 height,
             })
@@ -2312,6 +2323,7 @@ fn decode_multiview_frame(fields: &mut Fields) -> Result<crate::MultiviewFrameMe
     let request_id = fields.required("request_id")?;
     validate_request_id(&request_id)?;
     let slot = super::multiview::parse_slot(&fields.required("slot")?)?;
+    let view = super::multiview::parse_view(&fields.required("view")?)?;
     let frame = fields.canonical_required("frame")?;
     let width = decode_preview_dimension(fields, "width")?;
     let height = decode_preview_dimension(fields, "height")?;
@@ -2333,6 +2345,7 @@ fn decode_multiview_frame(fields: &mut Fields) -> Result<crate::MultiviewFrameMe
         server,
         request_id,
         slot,
+        view,
         frame,
         width,
         height,

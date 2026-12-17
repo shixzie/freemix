@@ -39,6 +39,23 @@ pub enum WireMultiviewConfidence {
     SingleInput(WireInputId),
 }
 
+/// Where a multiview's confidence view is routed (SW-011, Protocol 2.186).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireMultiviewConfidenceDisplay {
+    /// Apply the confidence mode to the slot's multiview output frame.
+    Inline,
+    /// Keep the slot output as the full grid and route the confidence view
+    /// separately.
+    Separate,
+}
+
+/// Which routable multiview view a client requests (SW-011, Protocol 2.186).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WireMultiviewView {
+    Multiview,
+    Confidence,
+}
+
 /// Overlay intent flags of one multiview.
 #[allow(clippy::struct_excessive_bools)] // one independent operator flag per overlay
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -87,7 +104,10 @@ pub struct WireMultiviewDefinition {
     pub rows: u8,
     pub sources: Vec<WireMultiviewSource>,
     pub confidence: WireMultiviewConfidence,
+    pub confidence_display: WireMultiviewConfidenceDisplay,
     pub overlays: WireMultiviewOverlays,
+    /// Chosen audio-meter cell sources when the meter overlay is enabled.
+    pub audio_meters: Vec<WireMultiviewSource>,
 }
 
 /// One configured multiview slot (1 or 2).
@@ -105,6 +125,7 @@ pub struct MultiviewFrameRequest {
     pub protocol: crate::ProtocolVersion,
     pub request_id: String,
     pub slot: u8,
+    pub view: WireMultiviewView,
     pub width: u16,
     pub height: u16,
 }
@@ -120,6 +141,8 @@ pub struct MultiviewFrameMessage {
     pub server: ServerIdentity,
     pub request_id: String,
     pub slot: u8,
+    /// Which routable view of the slot the picture depicts.
+    pub view: WireMultiviewView,
     /// The engine frame the live picture depicts.
     pub frame: u64,
     pub width: u16,
@@ -135,6 +158,7 @@ pub struct MultiviewFrameMessage {
 pub struct MultiviewFrameImage {
     pub request_id: String,
     pub slot: u8,
+    pub view: WireMultiviewView,
     pub frame: u64,
     pub width: u16,
     pub height: u16,
@@ -159,6 +183,7 @@ pub enum MultiviewOperation {
     /// cells return a refusal without changing Preview.
     Preview {
         slot: u8,
+        view: WireMultiviewView,
         x: u16,
         y: u16,
         width: u16,

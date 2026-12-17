@@ -240,10 +240,19 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                         "confidence",
                         &super::multiview::confidence_token(definition.confidence),
                     )?;
+                    record.field_str(
+                        "confidence_display",
+                        super::multiview::confidence_display_token(definition.confidence_display),
+                    )?;
                     record.field("overlays", definition.overlays.bits())?;
+                    record.field_string(
+                        "audio_meters",
+                        super::multiview::encode_audio_meters(&definition.audio_meters),
+                    )?;
                 }
                 crate::MultiviewOperation::Preview {
                     slot,
+                    view,
                     x,
                     y,
                     width,
@@ -265,6 +274,7 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
                     }
                     record.field("action", "preview")?;
                     record.field("slot", slot)?;
+                    record.field("view", super::multiview::view_token(*view))?;
                     record.field("x", x)?;
                     record.field("y", y)?;
                     record.field("width", width)?;
@@ -296,6 +306,7 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
             record.field("protocol", message.protocol)?;
             record.field_str("request_id", &message.request_id)?;
             record.field("slot", slot)?;
+            record.field("view", super::multiview::view_token(message.view))?;
             record.field("width", message.width)?;
             record.field("height", message.height)?;
         }
@@ -2116,6 +2127,7 @@ fn encode_multiview_frame(
     encode_server_identity(record, &message.server)?;
     record.field_str("request_id", &message.request_id)?;
     record.field("slot", slot)?;
+    record.field("view", super::multiview::view_token(message.view))?;
     record.field("frame", message.frame)?;
     record.field("width", message.width)?;
     record.field("height", message.height)?;

@@ -457,6 +457,7 @@ pub enum Command {
     MultiviewRender {
         path: PathBuf,
         slot: u8,
+        view: fm_protocol::WireMultiviewView,
         output: PathBuf,
         width: u32,
         height: u32,
@@ -836,6 +837,7 @@ pub enum Command {
     RemoteMultiviewFrame {
         address: SocketAddr,
         slot: u8,
+        view: fm_protocol::WireMultiviewView,
         output: PathBuf,
         width: u16,
         height: u16,
@@ -3359,6 +3361,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                     let y: u16 = number(&required(&mut arguments, "multiview y")?, "multiview y")?;
                     let mut width = 320_u16;
                     let mut height = 180_u16;
+                    let mut view = fm_protocol::WireMultiviewView::Multiview;
                     while let Some(option) = arguments.next() {
                         match option.as_str() {
                             "--width" => {
@@ -3374,6 +3377,12 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                                     "height",
                                     360,
                                 )?;
+                            }
+                            "--view" => {
+                                view = parse_multiview_view(&required(
+                                    &mut arguments,
+                                    "multiview view",
+                                )?)?;
                             }
                             _ => return Err(ArgsError::UnknownOption(option)),
                         }
@@ -3396,6 +3405,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                     }
                     fm_protocol::MultiviewOperation::Preview {
                         slot,
+                        view,
                         x,
                         y,
                         width,
@@ -3409,7 +3419,10 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                     let mut rows = 2_u8;
                     let mut sources = None;
                     let mut confidence = fm_protocol::WireMultiviewConfidence::None;
+                    let mut confidence_display =
+                        fm_protocol::WireMultiviewConfidenceDisplay::Inline;
                     let mut overlays = fm_protocol::WireMultiviewOverlays::NONE;
+                    let mut audio_meters = None;
                     while let Some(option) = arguments.next() {
                         match option.as_str() {
                             "--name" => name = Some(nonblank(&mut arguments, "multiview name")?),
@@ -3437,14 +3450,39 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                                 confidence =
                                     parse_confidence(&required(&mut arguments, "confidence")?)?;
                             }
+                            "--confidence-display" => {
+                                confidence_display = parse_multiview_confidence_display(
+                                    &required(&mut arguments, "confidence display")?,
+                                )?;
+                            }
                             "--overlays" => {
                                 overlays = parse_overlays(&required(&mut arguments, "overlays")?)?;
+                            }
+                            "--meters" => {
+                                let value = required(&mut arguments, "meters")?;
+                                let list = if value == "none" || value.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    value
+                                        .split(',')
+                                        .filter(|token| !token.is_empty())
+                                        .map(parse_source)
+                                        .collect::<Result<Vec<_>, _>>()?
+                                };
+                                audio_meters = Some(list);
                             }
                             _ => return Err(ArgsError::UnknownOption(option)),
                         }
                     }
                     let name = name.ok_or(ArgsError::MissingValue("--name"))?;
                     let sources = sources.ok_or(ArgsError::MissingValue("--sources"))?;
+                    let audio_meters = audio_meters.unwrap_or_else(|| {
+                        if overlays.meters {
+                            sources.clone()
+                        } else {
+                            Vec::new()
+                        }
+                    });
                     fm_protocol::MultiviewOperation::Set {
                         slot,
                         definition: fm_protocol::WireMultiviewDefinition {
@@ -3453,7 +3491,9 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                             rows,
                             sources,
                             confidence,
+                            confidence_display,
                             overlays,
+                            audio_meters,
                         },
                     }
                 }
@@ -6562,10 +6602,14 @@ fn parse_multiview_render(
     let mut output = None;
     let mut width = 640;
     let mut height = 360;
+    let mut view = fm_protocol::WireMultiviewView::Multiview;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--width" => width = number(&required(&mut arguments, "width")?, "width")?,
             "--height" => height = number(&required(&mut arguments, "height")?, "height")?,
+            "--view" => {
+                view = parse_multiview_view(&required(&mut arguments, "multiview view")?)?;
+            }
             option if option.starts_with("--") => {
                 return Err(ArgsError::UnknownOption(argument));
             }
@@ -6576,6 +6620,7 @@ fn parse_multiview_render(
     Ok(Command::MultiviewRender {
         path,
         slot,
+        view,
         output: output.ok_or(ArgsError::MissingValue("output path"))?,
         width,
         height,
@@ -7767,6 +7812,30 @@ fn parse_remote_replay_multiview(
     })
 }
 
+fn parse_multiview_view(value: &str) -> Result<fm_protocol::WireMultiviewView, ArgsError> {
+    match value {
+        "multiview" => Ok(fm_protocol::WireMultiviewView::Multiview),
+        "confidence" => Ok(fm_protocol::WireMultiviewView::Confidence),
+        other => Err(ArgsError::InvalidChoice {
+            field: "multiview view",
+            value: other.to_owned(),
+        }),
+    }
+}
+
+fn parse_multiview_confidence_display(
+    value: &str,
+) -> Result<fm_protocol::WireMultiviewConfidenceDisplay, ArgsError> {
+    match value {
+        "inline" => Ok(fm_protocol::WireMultiviewConfidenceDisplay::Inline),
+        "separate" => Ok(fm_protocol::WireMultiviewConfidenceDisplay::Separate),
+        other => Err(ArgsError::InvalidChoice {
+            field: "multiview confidence display",
+            value: other.to_owned(),
+        }),
+    }
+}
+
 /// `remote-multiview-frame <address> <slot 1|2> --output <file> [--width
 /// <16..=640>] [--height <16..=360>]` (SW-011): the configured slot's live
 /// frame from the daemon rendered over its realized Program/Preview/Input/Mix
@@ -7788,6 +7857,7 @@ fn parse_remote_multiview_frame(
     let mut output = None;
     let mut width = 320_u16;
     let mut height = 180_u16;
+    let mut view = fm_protocol::WireMultiviewView::Multiview;
     while let Some(argument) = arguments.next() {
         match argument.as_str() {
             "--output" => output = Some(PathBuf::from(required(&mut arguments, "output file")?)),
@@ -7797,12 +7867,14 @@ fn parse_remote_multiview_frame(
             "--height" => {
                 height = preview_dimension(&required(&mut arguments, "height")?, "height", 360)?;
             }
+            "--view" => view = parse_multiview_view(&required(&mut arguments, "multiview view")?)?,
             other => return Err(ArgsError::UnknownOption(other.to_owned())),
         }
     }
     Ok(Command::RemoteMultiviewFrame {
         address,
         slot,
+        view,
         output: output.ok_or(ArgsError::MissingValue("--output <file>"))?,
         width,
         height,
@@ -15489,6 +15561,7 @@ mod tests {
             Ok(Command::RemoteMultiviewFrame {
                 address: "127.0.0.1:9123".parse().unwrap(),
                 slot: 1,
+                view: fm_protocol::WireMultiviewView::Multiview,
                 output: PathBuf::from("/tmp/live.png"),
                 width: 640,
                 height: 360,
@@ -15523,6 +15596,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // status, clear, set, and preview parser cases
     fn parses_remote_multiview_status_clear_and_set() {
         assert_eq!(
             parse(strings(&["remote-multiview", "127.0.0.1:9123", "status"])),
@@ -15560,8 +15634,12 @@ mod tests {
                 "program,preview,input:7,mix:2",
                 "--confidence",
                 "single_input:7",
+                "--confidence-display",
+                "separate",
                 "--overlays",
                 "labels,tally,meters",
+                "--meters",
+                "program,input:7",
             ])),
             Ok(Command::RemoteMultiview {
                 address: "127.0.0.1:9123".parse().unwrap(),
@@ -15578,12 +15656,17 @@ mod tests {
                             fm_protocol::WireMultiviewSource::Mix(2),
                         ],
                         confidence: fm_protocol::WireMultiviewConfidence::SingleInput(input),
+                        confidence_display: fm_protocol::WireMultiviewConfidenceDisplay::Separate,
                         overlays: fm_protocol::WireMultiviewOverlays {
                             labels: true,
                             tally: true,
                             clocks: false,
                             meters: true,
                         },
+                        audio_meters: vec![
+                            fm_protocol::WireMultiviewSource::Program,
+                            fm_protocol::WireMultiviewSource::Input(input),
+                        ],
                     },
                 },
             })
@@ -15601,11 +15684,14 @@ mod tests {
                 "160",
                 "--height",
                 "90",
+                "--view",
+                "confidence",
             ])),
             Ok(Command::RemoteMultiview {
                 address: "127.0.0.1:9123".parse().unwrap(),
                 operation: fm_protocol::MultiviewOperation::Preview {
                     slot: 2,
+                    view: fm_protocol::WireMultiviewView::Confidence,
                     x: 12,
                     y: 7,
                     width: 160,

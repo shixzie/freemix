@@ -16,8 +16,8 @@ use std::{
 use egui::{RichText, Sense, TextureHandle, TextureOptions, Ui};
 use fm_protocol::{
     CURRENT_PROTOCOL_VERSION, MultiviewFrameImage, MultiviewFrameRequest, WireInputId,
-    WireMultiviewConfidence, WireMultiviewDefinition, WireMultiviewOverlays, WireMultiviewSlot,
-    WireMultiviewSource,
+    WireMultiviewConfidence, WireMultiviewConfidenceDisplay, WireMultiviewDefinition,
+    WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource, WireMultiviewView,
 };
 use fm_ui_model::i18n::{Arg, Msg};
 
@@ -44,7 +44,9 @@ struct MultiviewDraft {
     rows: u8,
     sources: String,
     confidence: String,
+    confidence_display: String,
     overlays: WireMultiviewOverlays,
+    meters: String,
     local_error: Option<&'static str>,
 }
 
@@ -56,7 +58,9 @@ impl Default for MultiviewDraft {
             rows: 2,
             sources: "program,preview".into(),
             confidence: "none".into(),
+            confidence_display: "inline".into(),
             overlays: WireMultiviewOverlays::NONE,
+            meters: String::new(),
             local_error: None,
         }
     }
@@ -70,6 +74,8 @@ pub(crate) struct MultiviewEditor {
     seen: Vec<WireMultiviewSlot>,
     frame_requested_at: Option<Instant>,
     next_frame_slot: u8,
+    /// Per-slot live-preview view selection (slot order).
+    confidence_views: [bool; 2],
 }
 
 impl MultiviewEditor {
@@ -104,7 +110,17 @@ impl MultiviewEditor {
                             format!("single_input:{input}")
                         }
                     },
+                    confidence_display: match definition.confidence_display {
+                        WireMultiviewConfidenceDisplay::Inline => "inline".to_owned(),
+                        WireMultiviewConfidenceDisplay::Separate => "separate".to_owned(),
+                    },
                     overlays: definition.overlays,
+                    meters: definition
+                        .audio_meters
+                        .iter()
+                        .map(|source| source_summary(*source))
+                        .collect::<Vec<_>>()
+                        .join(","),
                     local_error: None,
                 };
             } else if self.drafts[index].name.is_empty() {
@@ -155,6 +171,45 @@ fn parse_confidence(value: &str) -> Option<WireMultiviewConfidence> {
             .strip_prefix("single_input:")
             .and_then(|input| input.parse::<core::num::NonZeroU128>().ok())
             .map(|input| WireMultiviewConfidence::SingleInput(WireInputId::new(input))),
+    }
+}
+
+fn parse_confidence_display(value: &str) -> Option<WireMultiviewConfidenceDisplay> {
+    match value.trim() {
+        "inline" => Some(WireMultiviewConfidenceDisplay::Inline),
+        "separate" => Some(WireMultiviewConfidenceDisplay::Separate),
+        _ => None,
+    }
+}
+
+fn parse_meters(value: &str) -> Option<Vec<WireMultiviewSource>> {
+    let value = value.trim();
+    if value.is_empty() || value == "none" {
+        return Some(Vec::new());
+    }
+    value
+        .split(',')
+        .filter(|token| !token.trim().is_empty())
+        .map(parse_source)
+        .collect()
+}
+
+fn view_token(view: WireMultiviewView) -> &'static str {
+    match view {
+        WireMultiviewView::Multiview => "multiview",
+        WireMultiviewView::Confidence => "confidence",
+    }
+}
+
+fn live_view(state: &StudioUiState, editor: &MultiviewEditor, index: usize) -> WireMultiviewView {
+    let confidence_available = state.multiviews.iter().any(|entry| {
+        entry.slot == u8::try_from(index + 1).unwrap_or(1)
+            && !matches!(entry.definition.confidence, WireMultiviewConfidence::None)
+    });
+    if editor.confidence_views[index] && confidence_available {
+        WireMultiviewView::Confidence
+    } else {
+        WireMultiviewView::Multiview
     }
 }
 
@@ -220,7 +275,27 @@ fn summary_line(l: Locale, slot: &WireMultiviewSlot) -> String {
                 "confidence",
                 Arg::Str(&confidence_summary(definition.confidence)),
             ),
+            (
+                "confidence_display",
+                Arg::Str(match definition.confidence_display {
+                    WireMultiviewConfidenceDisplay::Inline => "inline",
+                    WireMultiviewConfidenceDisplay::Separate => "separate",
+                }),
+            ),
             ("overlays", Arg::Str(&overlays_summary(definition.overlays))),
+            (
+                "meters",
+                Arg::Str(&if definition.audio_meters.is_empty() {
+                    "-".to_owned()
+                } else {
+                    definition
+                        .audio_meters
+                        .iter()
+                        .map(|source| source_summary(*source))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                }),
+            ),
         ],
     )
 }
@@ -255,10 +330,15 @@ fn request_live_frame(
         return;
     };
     let sequence = NEXT_FRAME_REQUEST.fetch_add(1, Ordering::Relaxed);
+    let view = live_view(state, editor, usize::from(slot - 1));
     intents.push(StudioIntent::MultiviewFrame(MultiviewFrameRequest {
         protocol: CURRENT_PROTOCOL_VERSION,
-        request_id: format!("studio-multiview-frame-{slot}-{sequence}"),
+        request_id: format!(
+            "studio-multiview-frame-{slot}-{}-{sequence}",
+            view_token(view)
+        ),
         slot,
+        view,
         width: MULTIVIEW_FRAME_WIDTH,
         height: MULTIVIEW_FRAME_HEIGHT,
     }));
@@ -404,6 +484,18 @@ pub(crate) fn draw_multiviews(
                 );
             });
             ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.confidence_display)
+                        .desired_width(100.0)
+                        .hint_text(l.text(Msg::MultiviewConfidenceDisplayHint)),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.meters)
+                        .desired_width(220.0)
+                        .hint_text(l.text(Msg::MultiviewMetersHint)),
+                );
+            });
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut draft.overlays.labels, l.text(Msg::MultiviewLabels));
                 ui.checkbox(&mut draft.overlays.tally, l.text(Msg::MultiviewTally));
                 ui.checkbox(&mut draft.overlays.clocks, l.text(Msg::MultiviewClocks));
@@ -421,8 +513,26 @@ pub(crate) fn draw_multiviews(
             {
                 let sources = parse_sources(&draft.sources);
                 let confidence = parse_confidence(&draft.confidence);
-                match (sources, confidence) {
-                    (Some(sources), Some(confidence)) if !draft.name.trim().is_empty() => {
+                let confidence_display = parse_confidence_display(&draft.confidence_display);
+                let meters = parse_meters(&draft.meters);
+                match (sources, confidence, confidence_display, meters) {
+                    (Some(sources), Some(confidence), Some(confidence_display), Some(meters))
+                        if !draft.name.trim().is_empty() =>
+                    {
+                        let audio_meters = if draft.overlays.meters {
+                            if meters.is_empty() {
+                                sources.clone()
+                            } else {
+                                meters
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        draft.meters = audio_meters
+                            .iter()
+                            .map(|source| source_summary(*source))
+                            .collect::<Vec<_>>()
+                            .join(",");
                         draft.local_error = None;
                         intents.push(StudioIntent::SetMultiview {
                             slot,
@@ -432,26 +542,76 @@ pub(crate) fn draw_multiviews(
                                 rows: draft.rows,
                                 sources,
                                 confidence,
+                                confidence_display,
                                 overlays: draft.overlays,
+                                audio_meters,
                             },
                         });
                     }
-                    (None, _) => draft.local_error = Some("Invalid multiview sources"),
-                    (_, None) => draft.local_error = Some("Invalid multiview confidence"),
+                    (None, ..) => draft.local_error = Some("Invalid multiview sources"),
+                    (_, None, ..) => draft.local_error = Some("Invalid multiview confidence"),
+                    (_, _, None, _) => {
+                        draft.local_error = Some("Invalid multiview confidence display");
+                    }
+                    (_, _, _, None) => draft.local_error = Some("Invalid multiview meters"),
                     _ => draft.local_error = Some("Enter a multiview name"),
                 }
             }
         }
-        let configured = state.multiviews.iter().any(|entry| entry.slot == slot);
-        if configured
+        let configured_definition = state
+            .multiviews
+            .iter()
+            .find(|entry| entry.slot == slot)
+            .map(|entry| &entry.definition);
+        let confidence_available = configured_definition.is_some_and(|definition| {
+            !matches!(definition.confidence, WireMultiviewConfidence::None)
+        });
+        if confidence_available {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(l.text(Msg::MultiviewLiveFrame))
+                        .small()
+                        .color(muted_color()),
+                );
+                for (selected, view, label) in [
+                    (
+                        !editor.confidence_views[index],
+                        WireMultiviewView::Multiview,
+                        Msg::MultiviewViewMultiview,
+                    ),
+                    (
+                        editor.confidence_views[index],
+                        WireMultiviewView::Confidence,
+                        Msg::MultiviewViewConfidence,
+                    ),
+                ] {
+                    if ui
+                        .selectable_label(selected, l.text(label))
+                        .on_hover_text(l.text(Msg::MultiviewViewHover))
+                        .clicked()
+                    {
+                        let confidence = view == WireMultiviewView::Confidence;
+                        if editor.confidence_views[index] != confidence {
+                            editor.confidence_views[index] = confidence;
+                            editor.frame_requested_at = None;
+                        }
+                    }
+                }
+            });
+        }
+        let selected_view = live_view(state, editor, index);
+        if configured_definition.is_some()
             && let Some(image) = state.multiview_frames[index].as_ref()
+            && image.view == selected_view
             && let Some(texture) = upload_frame_texture(ui, slot, image)
         {
-            ui.label(
-                RichText::new(l.text(Msg::MultiviewLiveFrame))
-                    .small()
-                    .color(muted_color()),
-            );
+            if !confidence_available {
+                ui.label(
+                    RichText::new(l.text(Msg::MultiviewLiveFrame))
+                        .small()
+                        .color(muted_color()),
+                );
+            }
             let width = ui.available_width().min(240.0);
             let height = width * f32::from(image.height) / f32::from(image.width.max(1));
             let image_response = ui.add_enabled(
@@ -473,6 +633,7 @@ pub(crate) fn draw_multiviews(
             {
                 intents.push(StudioIntent::MultiviewPreview {
                     slot,
+                    view: image.view,
                     x,
                     y,
                     width: image.width,
@@ -540,12 +701,14 @@ mod tests {
                     )),
                 ],
                 confidence: WireMultiviewConfidence::InputsOnly,
+                confidence_display: WireMultiviewConfidenceDisplay::Separate,
                 overlays: WireMultiviewOverlays {
                     labels: true,
                     tally: true,
                     clocks: false,
                     meters: false,
                 },
+                audio_meters: Vec::new(),
             },
         });
         let mut editor = MultiviewEditor::default();
@@ -553,6 +716,7 @@ mod tests {
         assert_eq!(editor.drafts[0].name, "Studio A");
         assert_eq!(editor.drafts[0].sources, "program,input:7");
         assert_eq!(editor.drafts[0].confidence, "inputs_only");
+        assert_eq!(editor.drafts[0].confidence_display, "separate");
         assert!(editor.drafts[0].overlays.labels);
         assert_eq!(editor.drafts[1].name, "Multiview 2");
     }

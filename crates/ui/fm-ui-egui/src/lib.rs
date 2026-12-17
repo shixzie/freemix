@@ -685,6 +685,7 @@ pub enum StudioIntent {
     /// 2.185). Not a command: the answer updates the multiview error state.
     MultiviewPreview {
         slot: u8,
+        view: fm_protocol::WireMultiviewView,
         x: u16,
         y: u16,
         width: u16,

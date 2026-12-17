@@ -43,12 +43,13 @@ pub use keying::{
     MAX_EDGE_SOFTNESS, MAX_LIGHT_WRAP_WIDTH, chroma_cb_cr, chroma_distance, sample_auto_key,
 };
 pub use multiview::{
-    ConfidenceMode, GridCell, GridLayout, GridPlan, MAX_MULTIVIEW_CELLS, MAX_MULTIVIEW_COLUMNS,
-    MAX_MULTIVIEW_MIX_NUMBER, MAX_MULTIVIEW_NAME_BYTES, MAX_MULTIVIEW_ROWS, MultiviewCell,
-    MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan, MultiviewRenderError,
-    MultiviewSource, MultiviewSourceFrame, compile_grid_scene_fitted, compile_multiview_scene,
-    compile_multiview_scene_fitted, hit_test_multiview, plan_grid, plan_multiview,
-    render_multiview_frame, render_multiview_frame_with_overlays,
+    ConfidenceDisplay, ConfidenceMode, GridCell, GridLayout, GridPlan, MAX_MULTIVIEW_CELLS,
+    MAX_MULTIVIEW_COLUMNS, MAX_MULTIVIEW_MIX_NUMBER, MAX_MULTIVIEW_NAME_BYTES, MAX_MULTIVIEW_ROWS,
+    MultiviewCell, MultiviewDefinition, MultiviewError, MultiviewOverlays, MultiviewPlan,
+    MultiviewRenderError, MultiviewSource, MultiviewSourceFrame, MultiviewView,
+    compile_grid_scene_fitted, compile_multiview_scene, compile_multiview_scene_fitted,
+    hit_test_multiview, hit_test_multiview_view, plan_grid, plan_multiview, render_multiview_frame,
+    render_multiview_frame_view_with_overlays, render_multiview_frame_with_overlays,
 };
 pub use multiview_overlay::{
     MAX_MULTIVIEW_CLOCK_CHARS, MAX_MULTIVIEW_LABEL_CHARS, MultiviewAudioMeter,

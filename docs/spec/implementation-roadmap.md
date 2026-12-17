@@ -5,7 +5,7 @@
 ## What's next
 
 Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
-(2026-10-19); items refreshed through protocol 2.185 / schema 114 (2026-12-16).
+(2026-10-19); items refreshed through protocol 2.186 / schema 114 (2026-12-16).
 Every parity row is still `planned` (or `blocked`); these are
 the highest-value remaining feature items, ranked. The structural work the
 2026-10-30 architecture review found (the daemon's size and its one-thread
@@ -1640,7 +1640,7 @@ source (`mix:1..=16`) beside Program, Preview, and inputs; Protocol 2.182 adds
 `multiview_request`/`multiview_response` with status, set, and clear actions
 and strict codec validation; the daemon validates definitions against the
 project's inputs and `fm-compositor`'s bounds, persists them canonically in the
-bundle's `multiviews.v1` file, and restores them on restart; `freemix-cli
+bundle's `multiviews.v2` file, and restores them on restart; `freemix-cli
 remote-multiview` reads and edits both slots; `freemix-cli multiview-render`
 loads a bundle's persisted slot, renders it from the project's simulated
 sources (Program/Preview, Input, and Mix resolution) through the same
@@ -1682,9 +1682,25 @@ panel plus `freemix-cli remote-multiview ... preview` map click/touch or
 coordinates back to the engine; `fm-client` assembles per-slot live frames.
 Tests cover role refusals, all three confidence hit-test geometries, live
 client frame assembly, pointer-to-pixel mapping, and the daemon click changing
-Preview. Remaining gap: dedicated confidence-view display/output routing
-options beyond the configured multiview frame remain absent, so item 7 and
-`SW-011` remain planned.
+Preview. Protocol 2.186 adds explicit confidence-view routing and chosen
+audio-meter sources: `confidence_display` (`inline` or `separate`) keeps the
+slot output either as the confidence-inline frame or as the full grid while
+exposing the confidence view through `view=confidence` on
+`multiview_frame_request` and `action=preview`; `audio_meters` chooses exactly
+which cell sources draw meter bars and validates nonempty distinct sources when
+the meter overlay is on (empty otherwise). Live daemon frames use the newest
+measured `AudioMetersMessage` peaks for Program/Mix 1, Preview, and inputs when
+available, falling back to persisted strip gain, mute, and balance before the
+first measured interval; offline CLI rendering uses persisted strip state.
+Studio's Outputs panel edits both fields and switches each slot's live preview
+between Multiview and Confidence views, the CLI passes `--view`,
+`--confidence-display`, and `--meters`, and the bundle persists the strict
+version-2 `multiviews.v2` sidecar. Tests cover separate confidence rendering
+and hit testing, chosen-meter validation and rasterization, live meter mapping,
+daemon confidence/meter frames and refusals, client frame assembly, and CLI
+output. Remaining gap: two-slot output is consumed as live frames rather than
+via the fullscreen display-output presenter or logical-output textures, so item
+7 and `SW-011` remain planned.
 `fm-compositor` also generates exact integer safe-area guides: centered 93%
 action and 90% title presets, an SMPTE preset that emits both, aspect-ratio
 center cuts, and caller-positioned custom guides in basis points, all with

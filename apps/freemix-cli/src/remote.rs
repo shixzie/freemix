@@ -602,6 +602,7 @@ pub(crate) fn replay_multiview(
 pub(crate) fn multiview_frame(
     address: SocketAddr,
     slot: u8,
+    view: fm_protocol::WireMultiviewView,
     output: &std::path::Path,
     width: u16,
     height: u16,
@@ -613,6 +614,7 @@ pub(crate) fn multiview_frame(
             protocol: CURRENT_PROTOCOL_VERSION,
             request_id: request_id.clone(),
             slot,
+            view,
             width,
             height,
         },
@@ -639,8 +641,12 @@ pub(crate) fn multiview_frame(
                         RemoteFailure(format!("multiview frame output: {error}"))
                     })?;
                     println!(
-                        "multiview-frame: slot={} frame={} {}x{} to {}",
+                        "multiview-frame: slot={} view={} frame={} {}x{} to {}",
                         image.slot,
+                        match image.view {
+                            fm_protocol::WireMultiviewView::Multiview => "multiview",
+                            fm_protocol::WireMultiviewView::Confidence => "confidence",
+                        },
                         image.frame,
                         image.width,
                         image.height,
@@ -1338,8 +1344,10 @@ pub fn script(
 }
 
 /// Reads, edits, or click-previews the daemon's two independent multiview
-/// definitions (SW-011). Reading needs a Viewer, editing needs an Admin, and
-/// click-to-Preview needs an Operator's `select_preview` permission.
+/// definitions (SW-011). Reading needs a Viewer, editing needs a Graphics
+/// peer's `edit_project`, and click-to-Preview needs an Operator's
+/// `select_preview` permission.
+#[allow(clippy::too_many_lines)] // status, set, clear, and preview reporting in one command
 pub fn multiview(
     address: SocketAddr,
     operation: fm_protocol::MultiviewOperation,
@@ -1399,15 +1407,38 @@ pub fn multiview(
                         }
                     };
                     let overlays = definition.overlays.bits();
+                    let confidence_display = match definition.confidence_display {
+                        fm_protocol::WireMultiviewConfidenceDisplay::Inline => "inline",
+                        fm_protocol::WireMultiviewConfidenceDisplay::Separate => "separate",
+                    };
+                    let meters = if definition.audio_meters.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        definition
+                            .audio_meters
+                            .iter()
+                            .map(|source| match source {
+                                fm_protocol::WireMultiviewSource::Program => "program".to_owned(),
+                                fm_protocol::WireMultiviewSource::Preview => "preview".to_owned(),
+                                fm_protocol::WireMultiviewSource::Input(input) => {
+                                    format!("input:{input}")
+                                }
+                                fm_protocol::WireMultiviewSource::Mix(mix) => format!("mix:{mix}"),
+                            })
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    };
                     println!(
-                        "multiview: slot={} name={:?} grid={}x{} sources={} confidence={} overlays={}",
+                        "multiview: slot={} name={:?} grid={}x{} sources={} confidence={} confidence_display={} overlays={} meters={}",
                         slot.slot,
                         definition.name,
                         definition.columns,
                         definition.rows,
                         sources,
                         confidence,
-                        overlays
+                        confidence_display,
+                        overlays,
+                        meters
                     );
                 }
                 if let Some(selected) = response.selected {

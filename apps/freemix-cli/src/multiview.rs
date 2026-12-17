@@ -1,19 +1,19 @@
 //! Offline multiview preview rendering (`multiview-render`, SW-011).
 //!
-//! Reads a project bundle's persisted `multiviews.v1` slots, renders the
-//! selected slot through `fm-compositor`'s multiview plan/compile CPU path
-//! from the project's simulated sources, rasterizes enabled labels, tally
-//! borders, clock, and stereo audio meters from project state, and writes the
-//! resulting frame as PPM or PNG.
+//! Reads a project bundle's persisted `multiviews.v2` slots, renders the
+//! selected slot and routed view through `fm-compositor`'s multiview
+//! plan/compile CPU path from the project's simulated sources, rasterizes
+//! enabled labels, tally borders, clock, and chosen stereo audio meters from
+//! project state, and writes the resulting frame as PPM or PNG.
 
 use core::num::NonZeroU128;
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use fm_compositor::{
-    ConfidenceMode, FitPolicy, GridLayout, ImageFrame, MultiviewAudioMeter, MultiviewDefinition,
-    MultiviewOverlayState, MultiviewOverlays, MultiviewSource, MultiviewTally, Rgba8,
-    render_multiview_frame_with_overlays,
+    ConfidenceDisplay, ConfidenceMode, FitPolicy, GridLayout, ImageFrame, MultiviewAudioMeter,
+    MultiviewDefinition, MultiviewOverlayState, MultiviewOverlays, MultiviewSource, MultiviewTally,
+    MultiviewView, Rgba8, render_multiview_frame_view_with_overlays,
 };
 use fm_model::{InputKind, MixNumber, Project, SecondaryMixSource};
 use fm_sim::SimulatedPipeline;
@@ -23,11 +23,12 @@ use crate::app::{
     AppFailure, AppResult, inspect_stored_project, simulated_pipeline, write_title_frame,
 };
 
-const MULTIVIEWS_FILE: &str = "multiviews.v1";
+const MULTIVIEWS_FILE: &str = "multiviews.v2";
 
 pub(crate) fn render(
     path: &Path,
     slot: u8,
+    view: MultiviewView,
     output: &Path,
     width: u32,
     height: u32,
@@ -49,13 +50,14 @@ pub(crate) fn render(
         frames.insert(*source, source_frame(project, &pipeline, *source, 0, 0)?);
     }
     let overlays = overlay_state(project, definition, stored.position().clock_time_nanos);
-    let frame = render_multiview_frame_with_overlays(
+    let frame = render_multiview_frame_view_with_overlays(
         definition,
         width,
         height,
         Rgba8::new(0, 0, 0, 255),
         0,
         FitPolicy::Fit,
+        view,
         &overlays,
         |source| frames.get(&source),
     )
@@ -269,8 +271,8 @@ fn mix_frame(
 
 fn parse_multiviews(document: &str) -> Result<[Option<MultiviewDefinition>; 2], String> {
     let mut lines = document.lines();
-    if lines.next() != Some("version=1") {
-        return Err("multiviews document version is not 1".to_owned());
+    if lines.next() != Some("version=2") {
+        return Err("multiviews document version is not 2".to_owned());
     }
     let mut slots: [Option<MultiviewDefinition>; 2] = [None, None];
     let mut previous = 0_u8;
@@ -279,8 +281,8 @@ fn parse_multiviews(document: &str) -> Result<[Option<MultiviewDefinition>; 2], 
             continue;
         }
         let parts: Vec<&str> = line.split('\t').collect();
-        if parts.len() != 7 {
-            return Err("multiview line needs seven tab-separated fields".to_owned());
+        if parts.len() != 9 {
+            return Err("multiview line needs nine tab-separated fields".to_owned());
         }
         let slot = match parts[0] {
             "1" => 1,
@@ -325,9 +327,27 @@ fn parse_multiviews(document: &str) -> Result<[Option<MultiviewDefinition>; 2], 
             clocks: bits & 4 != 0,
             meters: bits & 8 != 0,
         };
+        let confidence_display = match parts[7] {
+            "inline" => ConfidenceDisplay::Inline,
+            "separate" => ConfidenceDisplay::Separate,
+            value => return Err(format!("invalid multiview confidence display {value:?}")),
+        };
+        let audio_meters = if parts[8] == "-" {
+            Vec::new()
+        } else if parts[8].is_empty() {
+            return Err("multiview audio meters are empty".to_owned());
+        } else {
+            parts[8]
+                .split(',')
+                .map(parse_source)
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let layout = GridLayout::new(columns, rows).map_err(|error| error.to_string())?;
         let definition = MultiviewDefinition::new(name, layout, sources, confidence, overlays)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| error.to_string())?
+            .with_confidence_display(confidence_display)
+            .with_audio_meters(audio_meters);
+        definition.validate().map_err(|error| error.to_string())?;
         slots[usize::from(slot - 1)] = Some(definition);
     }
     Ok(slots)

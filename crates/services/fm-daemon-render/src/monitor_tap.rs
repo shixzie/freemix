@@ -57,8 +57,8 @@ use std::time::{Duration, Instant};
 use fm_auth::Policy;
 use fm_compositor::{
     AlphaMode, CpuSourceFrame, FitPolicy, MultiviewDefinition, MultiviewOverlayState,
-    MultiviewSource, OutputTarget, Rotation, Scene, SourceId, SourceLayer, Transform,
-    compile_scene, execute_cpu, render_multiview_frame_with_overlays,
+    MultiviewSource, MultiviewView, OutputTarget, Rotation, Scene, SourceId, SourceLayer,
+    Transform, compile_scene, execute_cpu, render_multiview_frame_view_with_overlays,
 };
 use fm_control::ControlService;
 use fm_engine::CompiledProjectGrades;
@@ -664,7 +664,7 @@ impl SimulatedMonitorTap {
     ///
     /// Returns a message when the definition cannot be rendered at the
     /// requested size or a cell source has no renderable picture.
-    #[allow(clippy::too_many_arguments)] // state, project, grades, definition, overlays, and size
+    #[allow(clippy::too_many_arguments)] // state, project, grades, definition, view, overlays, and size
     pub fn render_multiview_frame(
         &mut self,
         state: &RealizedMonitorState,
@@ -672,6 +672,7 @@ impl SimulatedMonitorTap {
         grades: Arc<CompiledProjectGrades>,
         mix_frame: &fm_switcher::MixBankFrame,
         definition: &MultiviewDefinition,
+        view: MultiviewView,
         overlays: &MultiviewOverlayState,
         width: u16,
         height: u16,
@@ -695,13 +696,14 @@ impl SimulatedMonitorTap {
                 })?;
             frames.insert(source, image);
         }
-        render_multiview_frame_with_overlays(
+        render_multiview_frame_view_with_overlays(
             definition,
             u32::from(width),
             u32::from(height),
             fm_video::Rgba8::new(0, 0, 0, 255),
             0,
             FitPolicy::Fit,
+            view,
             overlays,
             |source| frames.get(&source).map(Arc::as_ref),
         )

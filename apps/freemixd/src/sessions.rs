@@ -184,6 +184,9 @@ struct Peer {
     initial_sync: VecDeque<WireMessage>,
     outbound: VecDeque<Outbound>,
     audio_meters: bool,
+    /// A raw peer asked for a multiview frame whose selected meters need the
+    /// daemon's audio plane; it does not receive `audio_meters` itself.
+    multiview_meters: bool,
     stream_status: bool,
     /// Raw Studio peers take `recorder_status` like `stream_status` (2.66).
     recorder_status: bool,
@@ -427,6 +430,7 @@ impl Peer {
             initial_sync: VecDeque::new(),
             outbound: VecDeque::new(),
             audio_meters: false,
+            multiview_meters: false,
             stream_status: false,
             recorder_status: false,
             monitor_frames: false,
@@ -910,6 +914,7 @@ pub(super) fn run(
             as_run_root,
         )),
         multiviews: std::cell::RefCell::new(crate::multiviews::Multiviews::load(as_run_root)),
+        latest_audio_meters: std::cell::RefCell::new(None),
     };
     let mut native = native;
     // Only the native pacer realizes idle frames between commands, so only
@@ -1599,6 +1604,7 @@ pub(super) fn run(
             }
             native.advance_recordings();
             if let Some(meters) = native.take_audio_meters() {
+                runtime.latest_audio_meters.replace(Some(meters.clone()));
                 publish_audio_meters(&mut peers, meters);
             }
             if let Some(status) = native.take_stream_status() {
@@ -1615,7 +1621,10 @@ pub(super) fn run(
         // peer demands meters; the engine is never ticked for it (AU-005).
         if native.is_none()
             && let Some(audio) = simulated_audio.as_mut()
-            && peers.iter().any(Peer::wants_audio_meters)
+            && (peers.iter().any(Peer::wants_audio_meters)
+                || peers
+                    .iter()
+                    .any(|peer| peer.phase == Phase::Active && peer.multiview_meters))
         {
             let mut control = control.borrow_mut();
             let program = control.realized_program_frame();
@@ -1656,6 +1665,7 @@ pub(super) fn run(
                     &view,
                     fm_protocol::AudioMonitorOutputState::Off,
                 );
+                runtime.latest_audio_meters.replace(Some(message.clone()));
                 publish_audio_meters(&mut peers, message);
             }
         }
@@ -2826,6 +2836,8 @@ struct Runtime<'a> {
     title_row_cursors: std::cell::RefCell<crate::title_row_cursor::TitleRowCursors>,
     /// Two independent multiview definitions (SW-011), persisted in the bundle.
     multiviews: std::cell::RefCell<crate::multiviews::Multiviews>,
+    /// The newest measured audio meters (AU-005) for live multiview overlays.
+    latest_audio_meters: std::cell::RefCell<Option<AudioMetersMessage>>,
 }
 
 impl Runtime<'_> {
@@ -4230,6 +4242,7 @@ impl Runtime<'_> {
         }
         let fm_protocol::MultiviewOperation::Preview {
             slot,
+            view,
             x,
             y,
             width,
@@ -4241,8 +4254,17 @@ impl Runtime<'_> {
         let definition = self.multiviews.borrow().definition(slot);
         let mut selected = None;
         let error = if let Some(definition) = definition {
-            match fm_compositor::hit_test_multiview(
+            let compositor_view = match view {
+                fm_protocol::WireMultiviewView::Multiview => {
+                    fm_compositor::MultiviewView::Multiview
+                }
+                fm_protocol::WireMultiviewView::Confidence => {
+                    fm_compositor::MultiviewView::Confidence
+                }
+            };
+            match fm_compositor::hit_test_multiview_view(
                 &definition,
+                compositor_view,
                 u32::from(width),
                 u32::from(height),
                 u32::from(x),
@@ -4317,6 +4339,7 @@ impl Runtime<'_> {
     /// Protocol 2.184) and hands it to the multiview worker. The frame is
     /// rendered from the current realized show state and persisted slot
     /// definition, with enabled overlays, off the session loop.
+    #[allow(clippy::too_many_lines)] // admission, definition, view, meters, and job setup
     fn live_multiview_frame(
         &self,
         peer: &mut Peer,
@@ -4379,6 +4402,18 @@ impl Runtime<'_> {
                             format!("multiview slot {} is not configured", request.slot),
                         )
                     })?;
+                if request.view == fm_protocol::WireMultiviewView::Confidence
+                    && definition.confidence == fm_compositor::ConfidenceMode::None
+                {
+                    return Err(crate::title_preview::refusal(
+                        "not_found",
+                        format!(
+                            "multiview slot {} has no confidence view configured",
+                            request.slot
+                        ),
+                    ));
+                }
+                let meters = definition.overlays.meters;
                 let control = self.control.borrow();
                 let state = crate::monitor_tap::RealizedMonitorState::from_control(&control);
                 let grades = self.grade_cache.borrow_mut().at(&control);
@@ -4394,21 +4429,31 @@ impl Runtime<'_> {
                         false,
                     ),
                 };
-                Ok(crate::multiview_output::prepare_job(
-                    &control,
-                    durable.project(),
-                    &server,
-                    request,
-                    definition,
-                    grades,
-                    &state,
-                    live,
-                    feed_frames,
-                    is_native,
+                let live_meters = self.latest_audio_meters.borrow();
+                Ok((
+                    crate::multiview_output::prepare_job(
+                        &control,
+                        durable.project(),
+                        &server,
+                        request,
+                        definition,
+                        grades,
+                        &state,
+                        live,
+                        feed_frames,
+                        is_native,
+                        live_meters.as_ref(),
+                    ),
+                    meters,
                 ))
             });
         match prepared {
-            Ok(job) => self.multiview_frames.submit(peer.id, job),
+            Ok((job, meters)) => {
+                if meters {
+                    peer.multiview_meters = true;
+                }
+                self.multiview_frames.submit(peer.id, job);
+            }
             Err(error) => peer.reply(WireMessage::Error(ErrorMessage {
                 request_id: Some(request_id),
                 current_revision: Some(self.control.borrow().diagnostics().current_revision),

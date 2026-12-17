@@ -1,13 +1,14 @@
 use core::num::NonZeroU128;
 
 use fm_compositor::{
-    ConfidenceMode, CpuSourceFrame, FitPolicy, GridLayout, MAX_MULTIVIEW_CELLS,
+    ConfidenceDisplay, ConfidenceMode, CpuSourceFrame, FitPolicy, GridLayout, MAX_MULTIVIEW_CELLS,
     MAX_MULTIVIEW_COLUMNS, MAX_MULTIVIEW_NAME_BYTES, MAX_MULTIVIEW_ROWS, MultiviewAudioMeter,
     MultiviewCell, MultiviewDefinition, MultiviewError, MultiviewOverlayState, MultiviewOverlays,
     MultiviewPlan, MultiviewRenderError, MultiviewSource, MultiviewSourceFrame, MultiviewTally,
-    OutputTarget, Rgba8, Scene, SceneError, SourceId, SourceLayer, compile_grid_scene_fitted,
-    compile_multiview_scene, compile_scene, execute_cpu, hit_test_multiview, plan_grid,
-    plan_multiview, render_multiview_frame, render_multiview_frame_with_overlays,
+    MultiviewView, OutputTarget, Rgba8, Scene, SceneError, SourceId, SourceLayer,
+    compile_grid_scene_fitted, compile_multiview_scene, compile_scene, execute_cpu,
+    hit_test_multiview, hit_test_multiview_view, plan_grid, plan_multiview, render_multiview_frame,
+    render_multiview_frame_view_with_overlays, render_multiview_frame_with_overlays,
 };
 use fm_types::InputId;
 use fm_video::ImageFrame;
@@ -374,7 +375,9 @@ fn definitions_reject_empty_oversized_and_duplicate_sources() {
         layout: GridLayout::four_by_four(),
         sources: seventeen,
         confidence: ConfidenceMode::None,
+        confidence_display: ConfidenceDisplay::Inline,
         overlays: MultiviewOverlays::none(),
+        audio_meters: Vec::new(),
     };
     assert_eq!(
         oversized.validate(),
@@ -469,7 +472,9 @@ fn planning_revalidates_hand_built_definitions() {
         layout: GridLayout::two_by_two(),
         sources: vec![MultiviewSource::Program, MultiviewSource::Program],
         confidence: ConfidenceMode::None,
+        confidence_display: ConfidenceDisplay::Inline,
         overlays: MultiviewOverlays::none(),
+        audio_meters: Vec::new(),
     };
     assert_eq!(
         duplicate.validate(),
@@ -489,7 +494,9 @@ fn planning_revalidates_hand_built_definitions() {
         layout: GridLayout::one_by_one(),
         sources: vec![MultiviewSource::Program, MultiviewSource::Preview],
         confidence: ConfidenceMode::None,
+        confidence_display: ConfidenceDisplay::Inline,
         overlays: MultiviewOverlays::none(),
+        audio_meters: Vec::new(),
     };
     assert_eq!(
         plan_multiview(4, 4, &oversized),
@@ -504,7 +511,9 @@ fn planning_revalidates_hand_built_definitions() {
         layout: GridLayout::one_by_one(),
         sources: vec![MultiviewSource::Program],
         confidence: ConfidenceMode::None,
+        confidence_display: ConfidenceDisplay::Inline,
         overlays: MultiviewOverlays::none(),
+        audio_meters: Vec::new(),
     };
     assert_eq!(
         plan_multiview(4, 4, &unnamed),
@@ -1404,4 +1413,180 @@ fn hit_testing_honors_confidence_views_and_grid_bounds() {
             rows: 1,
         })
     );
+}
+
+#[test]
+fn confidence_display_routes_the_confidence_view_inline_or_separately() {
+    let definition = MultiviewDefinition::new(
+        "routing",
+        GridLayout::new(2, 1).unwrap(),
+        vec![MultiviewSource::Program, MultiviewSource::Input(input(7))],
+        ConfidenceMode::SingleInput(input(7)),
+        MultiviewOverlays::none(),
+    )
+    .unwrap();
+    let separate = definition
+        .clone()
+        .with_confidence_display(ConfidenceDisplay::Separate);
+    assert_eq!(definition.confidence_display, ConfidenceDisplay::Inline);
+    assert_eq!(separate.confidence_display, ConfidenceDisplay::Separate);
+
+    let program = solid_image(8, 4, Rgba8::new(10, 20, 30, 255));
+    let input7 = solid_image(16, 4, Rgba8::new(210, 90, 30, 255));
+    let resolve = |source: MultiviewSource| match source {
+        MultiviewSource::Program => Some(&program),
+        MultiviewSource::Input(id) if id == input(7) => Some(&input7),
+        _ => None,
+    };
+    let render = |definition: &MultiviewDefinition, view| {
+        render_multiview_frame_view_with_overlays(
+            definition,
+            16,
+            4,
+            Rgba8::new(0, 0, 0, 255),
+            0,
+            FitPolicy::Fit,
+            view,
+            &MultiviewOverlayState::default(),
+            resolve,
+        )
+        .unwrap()
+    };
+
+    // Inline keeps the confidence view in the slot frame.
+    let inline = render(&definition, MultiviewView::Multiview);
+    assert!(
+        pixels(&inline)
+            .iter()
+            .all(|pixel| *pixel == Rgba8::new(210, 90, 30, 255))
+    );
+
+    // Separate leaves the slot frame as the full grid; the confidence view is
+    // still available as its own routed frame.
+    let grid = render(&separate, MultiviewView::Multiview);
+    assert_eq!(grid.pixel(0, 0), Some(Rgba8::new(10, 20, 30, 255)));
+    assert_eq!(grid.pixel(12, 2), Some(Rgba8::new(210, 90, 30, 255)));
+    let confidence = render(&separate, MultiviewView::Confidence);
+    assert!(
+        pixels(&confidence)
+            .iter()
+            .all(|pixel| *pixel == Rgba8::new(210, 90, 30, 255))
+    );
+
+    // Hit testing follows the same routing.
+    assert_eq!(
+        hit_test_multiview_view(&separate, MultiviewView::Multiview, 16, 4, 1, 1),
+        Ok(Some(MultiviewSource::Program))
+    );
+    assert_eq!(
+        hit_test_multiview_view(&separate, MultiviewView::Confidence, 16, 4, 1, 1),
+        Ok(Some(MultiviewSource::Input(input(7))))
+    );
+
+    // A confidence view request without a confidence mode is refused.
+    let none = MultiviewDefinition::new(
+        "none",
+        GridLayout::one_by_one(),
+        vec![MultiviewSource::Program],
+        ConfidenceMode::None,
+        MultiviewOverlays::none(),
+    )
+    .unwrap();
+    assert_eq!(
+        render_multiview_frame_view_with_overlays(
+            &none,
+            16,
+            4,
+            Rgba8::new(0, 0, 0, 255),
+            0,
+            FitPolicy::Fit,
+            MultiviewView::Confidence,
+            &MultiviewOverlayState::default(),
+            resolve,
+        ),
+        Err(MultiviewRenderError::Multiview(
+            MultiviewError::NoConfidenceView
+        ))
+    );
+    assert_eq!(
+        hit_test_multiview_view(&none, MultiviewView::Confidence, 16, 4, 1, 1),
+        Err(MultiviewError::NoConfidenceView)
+    );
+}
+
+#[test]
+fn chosen_audio_meters_validate_and_restrict_meter_overlays() {
+    let overlays = MultiviewOverlays::none().with_meters(true);
+    let base = MultiviewDefinition::new(
+        "meters",
+        GridLayout::new(2, 1).unwrap(),
+        vec![MultiviewSource::Program, MultiviewSource::Input(input(7))],
+        ConfidenceMode::None,
+        overlays,
+    )
+    .unwrap();
+    assert_eq!(base.audio_meters, base.sources);
+    assert_eq!(
+        base.clone()
+            .with_audio_meters(vec![MultiviewSource::Input(input(9))])
+            .validate(),
+        Err(MultiviewError::AudioMeterNotASource {
+            source: MultiviewSource::Input(input(9)),
+        })
+    );
+    assert_eq!(
+        base.clone()
+            .with_audio_meters(vec![MultiviewSource::Program, MultiviewSource::Program])
+            .validate(),
+        Err(MultiviewError::DuplicateAudioMeter {
+            source: MultiviewSource::Program,
+        })
+    );
+    assert_eq!(
+        base.clone().with_audio_meters(Vec::new()).validate(),
+        Err(MultiviewError::NoAudioMeters)
+    );
+    assert_eq!(
+        MultiviewDefinition::new(
+            "no overlay",
+            GridLayout::one_by_one(),
+            vec![MultiviewSource::Program],
+            ConfidenceMode::None,
+            MultiviewOverlays::none(),
+        )
+        .unwrap()
+        .with_audio_meters(vec![MultiviewSource::Program])
+        .validate(),
+        Err(MultiviewError::AudioMetersWithoutOverlay)
+    );
+
+    let chosen = base.with_audio_meters(vec![MultiviewSource::Input(input(7))]);
+    let program = solid_image(64, 72, Rgba8::new(20, 30, 40, 255));
+    let input7 = solid_image(64, 72, Rgba8::new(50, 60, 70, 255));
+    let resolve = |source: MultiviewSource| match source {
+        MultiviewSource::Program => Some(&program),
+        MultiviewSource::Input(id) if id == input(7) => Some(&input7),
+        _ => None,
+    };
+    let state = MultiviewOverlayState::new()
+        .with_meter(MultiviewSource::Program, MultiviewAudioMeter::new(255, 255))
+        .with_meter(
+            MultiviewSource::Input(input(7)),
+            MultiviewAudioMeter::new(255, 255),
+        );
+    let frame = render_multiview_frame_with_overlays(
+        &chosen,
+        128,
+        72,
+        Rgba8::new(0, 0, 0, 255),
+        0,
+        FitPolicy::Fit,
+        &state,
+        resolve,
+    )
+    .unwrap();
+    // The meter bars sit at the right edge of each cell; only the chosen
+    // input cell draws green bars, while the Program cell keeps its picture.
+    assert_eq!(frame.pixel(117, 51), Some(Rgba8::new(0, 220, 0, 255)));
+    assert_eq!(frame.pixel(53, 51), Some(Rgba8::new(20, 30, 40, 255)));
 }

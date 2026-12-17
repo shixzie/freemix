@@ -3834,7 +3834,7 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::MultiviewConfigured,
         t(
-            "Multivista {slot}: {name} ({columns}x{rows}) {sources} · {confidence} · superposiciones {overlays}",
+            "Multivista {slot}: {name} ({columns}x{rows}) {sources} · {confidence}/{confidence_display} · superposiciones {overlays} · medidores {meters}",
         ),
     ),
     (
@@ -3845,6 +3845,20 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::MultiviewLiveFrameHover,
         t("Haz clic o toca un mosaico de entrada para seleccionarlo en Previo"),
+    ),
+    (
+        Msg::MultiviewConfidenceDisplayHint,
+        t("Display de confianza: inline o separate"),
+    ),
+    (
+        Msg::MultiviewMetersHint,
+        t("Medidores: program, preview, input:N, mix:N o none"),
+    ),
+    (Msg::MultiviewViewMultiview, t("Multivista")),
+    (Msg::MultiviewViewConfidence, t("Confianza")),
+    (
+        Msg::MultiviewViewHover,
+        t("Elige qué vista enrutada muestra la vista previa en vivo"),
     ),
     (
         Msg::TitleConflictBanner,

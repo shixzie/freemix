@@ -17,7 +17,7 @@ use std::sync::Arc;
 use fm_auth::Policy;
 use fm_compositor::{
     FitPolicy, MultiviewAudioMeter, MultiviewDefinition, MultiviewOverlayState, MultiviewSource,
-    MultiviewTally, render_multiview_frame_with_overlays,
+    MultiviewTally, MultiviewView, render_multiview_frame_view_with_overlays,
 };
 use fm_control::ControlService;
 use fm_daemon_journal::documents::DocumentPages;
@@ -26,7 +26,8 @@ use fm_daemon_render::scene_render::{self, SceneSources};
 use fm_engine::CompiledProjectGrades;
 use fm_model::{MixFeed, Project};
 use fm_protocol::{
-    MultiviewFrameMessage, MultiviewFrameRequest, ServerIdentity, StructuredError, encode_qoi_rgb,
+    AUDIO_METER_LEVEL_SCALE, AudioMeterChannel, AudioMetersMessage, MultiviewFrameMessage,
+    MultiviewFrameRequest, ServerIdentity, StructuredError, WireMultiviewView, encode_qoi_rgb,
     multiview_frame_parts,
 };
 use fm_title_render::TitleAssets;
@@ -41,6 +42,7 @@ pub(crate) struct MultiviewFrameJob {
     server: ServerIdentity,
     pub(crate) request_id: String,
     slot: u8,
+    view: WireMultiviewView,
     frame: u64,
     width: u16,
     height: u16,
@@ -84,6 +86,7 @@ impl MultiviewFrameJob {
                 Arc::clone(&self.grades),
                 &self.mix_frame,
                 &self.definition,
+                compositor_view(self.view),
                 &self.overlays,
                 self.width,
                 self.height,
@@ -96,6 +99,7 @@ impl MultiviewFrameJob {
             &self.server,
             &self.request_id,
             self.slot,
+            self.view,
             self.frame,
             self.width,
             self.height,
@@ -130,13 +134,14 @@ impl MultiviewFrameJob {
             })?;
             frames.insert(source, image);
         }
-        render_multiview_frame_with_overlays(
+        render_multiview_frame_view_with_overlays(
             &self.definition,
             width,
             height,
             Rgba8::new(0, 0, 0, 255),
             0,
             FitPolicy::Fit,
+            compositor_view(self.view),
             &self.overlays,
             |source| frames.get(&source),
         )
@@ -227,6 +232,7 @@ pub(crate) fn overlay_state(
     state: &RealizedMonitorState,
     definition: &MultiviewDefinition,
     clock_time_nanos: u64,
+    live_meters: Option<&AudioMetersMessage>,
 ) -> MultiviewOverlayState {
     let mut overlays = MultiviewOverlayState::new().with_clock(clock_text(clock_time_nanos));
     for &source in &definition.sources {
@@ -235,13 +241,22 @@ pub(crate) fn overlay_state(
                 source,
                 source_label(project, source, state.program, state.preview),
             )
-            .with_tally(source, source_tally(source, state.program, state.preview))
-            .with_meter(
-                source,
-                source_meter(project, source, state.program, state.preview),
-            );
+            .with_tally(source, source_tally(source, state.program, state.preview));
+    }
+    for &source in &definition.audio_meters {
+        overlays = overlays.with_meter(
+            source,
+            source_meter(project, source, state.program, state.preview, live_meters),
+        );
     }
     overlays
+}
+
+fn compositor_view(view: WireMultiviewView) -> MultiviewView {
+    match view {
+        WireMultiviewView::Multiview => MultiviewView::Multiview,
+        WireMultiviewView::Confidence => MultiviewView::Confidence,
+    }
 }
 
 fn project_input_name(project: &Project, input: InputId) -> Option<&str> {
@@ -285,7 +300,11 @@ fn source_meter(
     source: MultiviewSource,
     program: InputId,
     preview: InputId,
+    live_meters: Option<&AudioMetersMessage>,
 ) -> MultiviewAudioMeter {
+    if let Some(meters) = live_meters {
+        return live_source_meter(meters, source, preview);
+    }
     let input = match source {
         MultiviewSource::Program => program,
         MultiviewSource::Preview => preview,
@@ -316,6 +335,48 @@ fn source_meter(
     MultiviewAudioMeter::new(level(left_scale), level(right_scale))
 }
 
+fn meter_level(millionths: u32) -> u8 {
+    let scale = u64::from(AUDIO_METER_LEVEL_SCALE);
+    let scaled = u64::from(millionths.min(AUDIO_METER_LEVEL_SCALE)).saturating_mul(255);
+    u8::try_from((scaled + scale / 2) / scale).unwrap_or(u8::MAX)
+}
+
+fn channel_pair(channels: &[AudioMeterChannel]) -> MultiviewAudioMeter {
+    let Some(left) = channels.first() else {
+        return MultiviewAudioMeter::SILENT;
+    };
+    let right = channels.get(1).unwrap_or(left);
+    MultiviewAudioMeter::new(
+        meter_level(left.peak_millionths),
+        meter_level(right.peak_millionths),
+    )
+}
+
+fn live_source_meter(
+    meters: &AudioMetersMessage,
+    source: MultiviewSource,
+    preview: InputId,
+) -> MultiviewAudioMeter {
+    match source {
+        MultiviewSource::Program | MultiviewSource::Mix(1) => channel_pair(&meters.master),
+        MultiviewSource::Preview => meters
+            .inputs
+            .iter()
+            .find(|entry| entry.input.to_domain() == preview)
+            .map_or(MultiviewAudioMeter::SILENT, |entry| {
+                channel_pair(&entry.channels)
+            }),
+        MultiviewSource::Input(input) => meters
+            .inputs
+            .iter()
+            .find(|entry| entry.input.to_domain() == input)
+            .map_or(MultiviewAudioMeter::SILENT, |entry| {
+                channel_pair(&entry.channels)
+            }),
+        MultiviewSource::Mix(_) => MultiviewAudioMeter::SILENT,
+    }
+}
+
 fn clock_text(clock_time_nanos: u64) -> String {
     let seconds = clock_time_nanos / 1_000_000_000;
     let hours = (seconds / 3600) % 24;
@@ -337,16 +398,18 @@ pub(crate) fn prepare_job(
     live: LiveSourceFrames,
     feed_frames: BTreeMap<MixFeed, Arc<ImageFrame>>,
     native: bool,
+    live_meters: Option<&AudioMetersMessage>,
 ) -> MultiviewFrameJob {
     let clock = crate::transport::wall_now()
         .unix_seconds()
         .rem_euclid(86_400);
     let clock_time_nanos = u64::try_from(clock).unwrap_or(0) * 1_000_000_000;
-    let overlays = overlay_state(project, state, &definition, clock_time_nanos);
+    let overlays = overlay_state(project, state, &definition, clock_time_nanos, live_meters);
     MultiviewFrameJob {
         server: server.clone(),
         request_id: request.request_id.clone(),
         slot: request.slot,
+        view: request.view,
         frame: control.frame_cursor(),
         width: request.width,
         height: request.height,
@@ -359,5 +422,99 @@ pub(crate) fn prepare_job(
         live,
         feed_frames,
         native,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fm_types::ProjectId;
+
+    fn meters(sequence: u64) -> AudioMetersMessage {
+        AudioMetersMessage {
+            server: ServerIdentity {
+                engine_id: "engine".into(),
+                project_id: ProjectId::new(core::num::NonZeroU128::MIN).to_string(),
+                state_epoch: 1,
+                log_id: "log".into(),
+            },
+            sequence,
+            frame: 4,
+            start_sample: 0,
+            end_sample: 480,
+            master: vec![
+                AudioMeterChannel {
+                    peak_millionths: 1_000_000,
+                    rms_millionths: 500_000,
+                },
+                AudioMeterChannel {
+                    peak_millionths: 500_000,
+                    rms_millionths: 250_000,
+                },
+            ],
+            inputs: vec![fm_protocol::InputAudioMeters {
+                input: fm_protocol::WireInputId::from_domain(InputId::new(
+                    core::num::NonZeroU128::new(3).unwrap(),
+                )),
+                channels: vec![AudioMeterChannel {
+                    peak_millionths: 250_000,
+                    rms_millionths: 100_000,
+                }],
+            }],
+            monitor: None,
+            dynamics: Vec::new(),
+            loudness: Vec::new(),
+            aux: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn chosen_live_meters_read_master_and_input_peaks() {
+        let message = meters(1);
+        assert_eq!(
+            live_source_meter(
+                &message,
+                MultiviewSource::Program,
+                InputId::new(core::num::NonZeroU128::new(2).unwrap())
+            ),
+            MultiviewAudioMeter::new(255, 128)
+        );
+        assert_eq!(
+            live_source_meter(
+                &message,
+                MultiviewSource::Mix(1),
+                InputId::new(core::num::NonZeroU128::new(2).unwrap())
+            ),
+            MultiviewAudioMeter::new(255, 128)
+        );
+        // A mono input duplicates its channel to both stereo bars.
+        assert_eq!(
+            live_source_meter(
+                &message,
+                MultiviewSource::Input(InputId::new(core::num::NonZeroU128::new(3).unwrap())),
+                InputId::new(core::num::NonZeroU128::new(2).unwrap())
+            ),
+            MultiviewAudioMeter::new(64, 64)
+        );
+        // Missing inputs and secondary mixes stay silent.
+        assert_eq!(
+            live_source_meter(
+                &message,
+                MultiviewSource::Input(InputId::new(core::num::NonZeroU128::new(9).unwrap())),
+                InputId::new(core::num::NonZeroU128::new(2).unwrap())
+            ),
+            MultiviewAudioMeter::SILENT
+        );
+        assert_eq!(
+            live_source_meter(
+                &message,
+                MultiviewSource::Mix(2),
+                InputId::new(core::num::NonZeroU128::new(2).unwrap())
+            ),
+            MultiviewAudioMeter::SILENT
+        );
+        assert_eq!(meter_level(0), 0);
+        assert_eq!(meter_level(1_000_000), 255);
+        assert_eq!(meter_level(2_000_000), 255);
     }
 }

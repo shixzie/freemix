@@ -2,25 +2,27 @@
 //!
 //! The definitions are validated with `fm-compositor`'s bounded multiview
 //! model (1x1 through 4x4 grids, Program/Preview/Input/Mix cell sources,
-//! confidence mode, and overlay intent flags) and persisted beside the
-//! bundle in `multiviews.v1`. The file is strict and canonical: version 1,
-//! slots in ascending order, one tab-separated line per configured slot.
+//! confidence mode, confidence-view routing, chosen audio meters, and
+//! overlay intent flags) and persisted beside the bundle in `multiviews.v2`.
+//! The file is strict and canonical: version 2, slots in ascending order,
+//! one tab-separated line per configured slot.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use fm_compositor::{
-    ConfidenceMode, FitPolicy, GridLayout, ImageFrame, MultiviewDefinition, MultiviewOverlays,
-    MultiviewSource, Rgba8,
+    ConfidenceDisplay, ConfidenceMode, FitPolicy, GridLayout, ImageFrame, MultiviewDefinition,
+    MultiviewOverlays, MultiviewSource, Rgba8,
 };
 use fm_protocol::{
     MultiviewOperation, MultiviewRequest, MultiviewResponse, WireInputId, WireMultiviewConfidence,
-    WireMultiviewDefinition, WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource,
+    WireMultiviewConfidenceDisplay, WireMultiviewDefinition, WireMultiviewOverlays,
+    WireMultiviewSlot, WireMultiviewSource,
 };
 use fm_types::InputId;
 
-pub(crate) const MULTIVIEWS_FILE: &str = "multiviews.v1";
-const VERSION: &str = "1";
+pub(crate) const MULTIVIEWS_FILE: &str = "multiviews.v2";
+const VERSION: &str = "2";
 
 /// The daemon's two multiview slots, index 0 for slot 1 and 1 for slot 2.
 #[derive(Default)]
@@ -42,7 +44,7 @@ impl Multiviews {
             }
         };
         let mut lines = text.lines();
-        if lines.next() != Some("version=1") {
+        if lines.next() != Some("version=2") {
             eprintln!("FREEMIXD_MULTIVIEWS\tstate=bad_version");
             return Self::default();
         }
@@ -80,7 +82,7 @@ impl Multiviews {
             let definition = to_wire(definition);
             let _ = writeln!(
                 text,
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 index + 1,
                 encode_hex(&definition.name),
                 definition.columns,
@@ -88,6 +90,8 @@ impl Multiviews {
                 encode_sources(&definition.sources),
                 confidence_token(definition.confidence),
                 definition.overlays.bits(),
+                confidence_display_token(definition.confidence_display),
+                encode_meters(&definition.audio_meters),
             );
         }
         let path = bundle_root.join(MULTIVIEWS_FILE);
@@ -282,20 +286,40 @@ fn from_wire(definition: &WireMultiviewDefinition) -> Result<MultiviewDefinition
             ConfidenceMode::SingleInput(input.to_domain())
         }
     };
+    let confidence_display = match definition.confidence_display {
+        WireMultiviewConfidenceDisplay::Inline => ConfidenceDisplay::Inline,
+        WireMultiviewConfidenceDisplay::Separate => ConfidenceDisplay::Separate,
+    };
+    let audio_meters = definition
+        .audio_meters
+        .iter()
+        .map(|source| match source {
+            WireMultiviewSource::Program => MultiviewSource::Program,
+            WireMultiviewSource::Preview => MultiviewSource::Preview,
+            WireMultiviewSource::Input(input) => MultiviewSource::Input(input.to_domain()),
+            WireMultiviewSource::Mix(mix) => MultiviewSource::Mix(*mix),
+        })
+        .collect();
     let overlays = MultiviewOverlays {
         labels: definition.overlays.labels,
         tally: definition.overlays.tally,
         clocks: definition.overlays.clocks,
         meters: definition.overlays.meters,
     };
-    MultiviewDefinition::new(
+    let definition = MultiviewDefinition::new(
         definition.name.clone(),
         layout,
         sources,
         confidence,
         overlays,
     )
-    .map_err(|error| format!("multiview definition: {error}"))
+    .map_err(|error| format!("multiview definition: {error}"))?
+    .with_confidence_display(confidence_display)
+    .with_audio_meters(audio_meters);
+    definition
+        .validate()
+        .map_err(|error| format!("multiview definition: {error}"))?;
+    Ok(definition)
 }
 
 fn to_wire(definition: &MultiviewDefinition) -> WireMultiviewDefinition {
@@ -318,6 +342,22 @@ fn to_wire(definition: &MultiviewDefinition) -> WireMultiviewDefinition {
             WireMultiviewConfidence::SingleInput(WireInputId::from_domain(input))
         }
     };
+    let confidence_display = match definition.confidence_display {
+        ConfidenceDisplay::Inline => WireMultiviewConfidenceDisplay::Inline,
+        ConfidenceDisplay::Separate => WireMultiviewConfidenceDisplay::Separate,
+    };
+    let audio_meters = definition
+        .audio_meters
+        .iter()
+        .map(|source| match source {
+            MultiviewSource::Program => WireMultiviewSource::Program,
+            MultiviewSource::Preview => WireMultiviewSource::Preview,
+            MultiviewSource::Input(input) => {
+                WireMultiviewSource::Input(WireInputId::from_domain(*input))
+            }
+            MultiviewSource::Mix(mix) => WireMultiviewSource::Mix(*mix),
+        })
+        .collect();
     let overlays = WireMultiviewOverlays {
         labels: definition.overlays.labels,
         tally: definition.overlays.tally,
@@ -330,7 +370,9 @@ fn to_wire(definition: &MultiviewDefinition) -> WireMultiviewDefinition {
         rows: definition.layout.rows(),
         sources,
         confidence,
+        confidence_display,
         overlays,
+        audio_meters,
     }
 }
 
@@ -423,10 +465,43 @@ fn parse_confidence(value: &str) -> Result<WireMultiviewConfidence, String> {
     }
 }
 
+fn confidence_display_token(display: WireMultiviewConfidenceDisplay) -> &'static str {
+    match display {
+        WireMultiviewConfidenceDisplay::Inline => "inline",
+        WireMultiviewConfidenceDisplay::Separate => "separate",
+    }
+}
+
+fn parse_confidence_display(value: &str) -> Result<WireMultiviewConfidenceDisplay, String> {
+    match value {
+        "inline" => Ok(WireMultiviewConfidenceDisplay::Inline),
+        "separate" => Ok(WireMultiviewConfidenceDisplay::Separate),
+        other => Err(format!("invalid confidence display {other:?}")),
+    }
+}
+
+fn encode_meters(meters: &[WireMultiviewSource]) -> String {
+    if meters.is_empty() {
+        "-".to_owned()
+    } else {
+        encode_sources(meters)
+    }
+}
+
+fn parse_meters(value: &str) -> Result<Vec<WireMultiviewSource>, String> {
+    if value == "-" {
+        return Ok(Vec::new());
+    }
+    if value.is_empty() {
+        return Err("audio meters are empty".to_owned());
+    }
+    parse_sources(value)
+}
+
 fn parse_line(line: &str) -> Result<(u8, MultiviewDefinition), String> {
     let parts: Vec<&str> = line.split('\t').collect();
-    if parts.len() != 7 {
-        return Err("line needs seven tab-separated fields".to_owned());
+    if parts.len() != 9 {
+        return Err("line needs nine tab-separated fields".to_owned());
     }
     let slot = match parts[0] {
         "1" => 1,
@@ -443,11 +518,13 @@ fn parse_line(line: &str) -> Result<(u8, MultiviewDefinition), String> {
             .map_err(|_| "rows is not a u8".to_owned())?,
         sources: parse_sources(parts[4])?,
         confidence: parse_confidence(parts[5])?,
+        confidence_display: parse_confidence_display(parts[7])?,
         overlays: parts[6]
             .parse::<u8>()
             .ok()
             .and_then(WireMultiviewOverlays::from_bits)
             .ok_or_else(|| "overlays is not a four-bit mask".to_owned())?,
+        audio_meters: parse_meters(parts[8])?,
     };
     Ok((slot, from_wire(&definition)?))
 }
@@ -469,13 +546,20 @@ mod tests {
         confidence: WireMultiviewConfidence,
         overlays: WireMultiviewOverlays,
     ) -> WireMultiviewDefinition {
+        let audio_meters = if overlays.meters {
+            sources.clone()
+        } else {
+            Vec::new()
+        };
         WireMultiviewDefinition {
             name: name.into(),
             columns,
             rows,
             sources,
             confidence,
+            confidence_display: WireMultiviewConfidenceDisplay::Inline,
             overlays,
+            audio_meters,
         }
     }
 
@@ -505,7 +589,7 @@ mod tests {
         assert!(status.slots.is_empty());
         assert!(status.error.is_none());
 
-        let first = definition(
+        let mut first = definition(
             "Studio A",
             2,
             2,
@@ -522,6 +606,11 @@ mod tests {
                 meters: true,
             },
         );
+        first.confidence_display = WireMultiviewConfidenceDisplay::Separate;
+        first.audio_meters = vec![
+            WireMultiviewSource::Program,
+            WireMultiviewSource::Input(WireInputId::from_domain(input(7))),
+        ];
         let second = definition(
             "Studio B",
             1,
@@ -562,14 +651,17 @@ mod tests {
         assert_eq!(response.slots[1].slot, 2);
 
         let document = std::fs::read_to_string(root.join(MULTIVIEWS_FILE)).unwrap();
-        assert!(document.starts_with("version=1\n"), "{document}");
+        assert!(document.starts_with("version=2\n"), "{document}");
         assert!(
-            document
-                .contains("1\tx53747564696f2041\t2\t2\tprogram,input:7,mix:2\tinputs_only\t11\n"),
+            document.contains(
+                "1\tx53747564696f2041\t2\t2\tprogram,input:7,mix:2\tinputs_only\t11\tseparate\tprogram,input:7\n"
+            ),
             "{document}"
         );
         assert!(
-            document.contains("2\tx53747564696f2042\t1\t2\tpreview,input:9\tsingle_input:9\t6\n"),
+            document.contains(
+                "2\tx53747564696f2042\t1\t2\tpreview,input:9\tsingle_input:9\t6\tinline\t-\n"
+            ),
             "{document}"
         );
 

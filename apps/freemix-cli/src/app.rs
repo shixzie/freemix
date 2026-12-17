@@ -1271,10 +1271,11 @@ pub fn run(command: Command) -> AppResult<()> {
         Command::RemoteMultiviewFrame {
             address,
             slot,
+            view,
             output,
             width,
             height,
-        } => remote::multiview_frame(address, slot, &output, width, height)?,
+        } => remote::multiview_frame(address, slot, view, &output, width, height)?,
         Command::RemoteTitleRow {
             address,
             input,
@@ -3648,10 +3649,25 @@ pub fn run(command: Command) -> AppResult<()> {
         Command::MultiviewRender {
             path,
             slot,
+            view,
             output,
             width,
             height,
-        } => crate::multiview::render(&path, slot, &output, width, height)?,
+        } => crate::multiview::render(
+            &path,
+            slot,
+            match view {
+                fm_protocol::WireMultiviewView::Multiview => {
+                    fm_compositor::MultiviewView::Multiview
+                }
+                fm_protocol::WireMultiviewView::Confidence => {
+                    fm_compositor::MultiviewView::Confidence
+                }
+            },
+            &output,
+            width,
+            height,
+        )?,
         Command::GradeSet {
             path,
             target,
@@ -8417,10 +8433,11 @@ Usage:
       Renders the scene posed at frame f of the In or Out phase (or held
       at the In end, which takes no --frame) from the simulated sources,
       composed at the project canvas and scaled like render.
-  freemix-cli multiview-render <show.freemix> <slot 1|2> [--width <px>] [--height <px>] <out.ppm|out.png>
-      Renders a persisted multiview slot from the bundle's multiviews.v1
-      through fm-compositor's plan/compile CPU path using the project's
-      simulated sources, including its confidence mode and fit policy.
+  freemix-cli multiview-render <show.freemix> <slot 1|2> [--view <multiview|confidence>] [--width <px>] [--height <px>] <out.ppm|out.png>
+      Renders a persisted multiview slot and routed view from the bundle's
+      multiviews.v2 through fm-compositor's plan/compile CPU path using the
+      project's simulated sources, including its confidence mode and fit
+      policy.
   freemix-cli grade-set <show.freemix> <input-id|layer <scene-id> <layer-id>|program> [--preset <id>] [--exposure <millistops>] [--temperature <t>] [--tint <t>] [--contrast <amount>] [--saturation <permille>] [--lut <lut-id> [--lut-strength <permille>]] [--save-as <name>]
   freemix-cli grade-set <show.freemix> <input-id|layer <scene-id> <layer-id>|program> --grade <grade-id>
       Grades an input (before its scene-layer transform) or the program
@@ -8592,8 +8609,8 @@ Usage:
   freemix-cli title-apply-row <show.freemix> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--preview]
   freemix-cli remote-title-source <address> <input-id> start <bundle-relative.json|csv|xlsx|ods|html|rss|atom> [--every <ms>] [--keep-live] | stop | status
   freemix-cli remote-title-row <address> <input-id> <row.(json|csv|tsv|xlsx|ods|html|htm|rss|atom)> [--row <n>] [--keep-live] [--key <idempotency-key>] [--expect <revision>]
-  freemix-cli remote-multiview <address> status | clear <slot> | set <slot> --name <name> --grid <cols>x<rows> --sources <program,preview,input:N,mix:N> [--confidence <none|inputs_only|single_input:N>] [--overlays <labels,tally,clocks,meters|none>] | preview <slot> <x> <y> [--width <16..=640>] [--height <16..=360>]
-  freemix-cli remote-multiview-frame <address> <slot 1|2> --output <file> [--width <16..=640>] [--height <16..=360>]
+  freemix-cli remote-multiview <address> status | clear <slot> | set <slot> --name <name> --grid <cols>x<rows> --sources <program,preview,input:N,mix:N> [--confidence <none|inputs_only|single_input:N>] [--confidence-display <inline|separate>] [--overlays <labels,tally,clocks,meters|none>] [--meters <program,preview,input:N,mix:N|none>] | preview <slot> <x> <y> [--view <multiview|confidence>] [--width <16..=640>] [--height <16..=360>]
+  freemix-cli remote-multiview-frame <address> <slot 1|2> [--view <multiview|confidence>] --output <file> [--width <16..=640>] [--height <16..=360>]
   freemix-cli remote-crawl <address> <input-id> status
   freemix-cli remote-crawl-document <address> <input-id> <crawl-document> [--key <idempotency-key>] [--expect <revision>]
   freemix-cli remote-crawl-apply-table <address> <input-id> <table> --field <column> [--key <idempotency-key>] [--expect <revision>]

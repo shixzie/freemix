@@ -766,6 +766,7 @@ pub fn multiview_frame_parts(
     server: &ServerIdentity,
     request_id: &str,
     slot: u8,
+    view: crate::WireMultiviewView,
     frame: u64,
     width: u16,
     height: u16,
@@ -779,6 +780,7 @@ pub fn multiview_frame_parts(
             server: server.clone(),
             request_id: request_id.to_owned(),
             slot,
+            view,
             frame,
             width,
             height,
@@ -973,6 +975,7 @@ impl MultiviewFrameAssembler {
             let same = header.server == message.server
                 && header.request_id == message.request_id
                 && header.slot == message.slot
+                && header.view == message.view
                 && header.frame == message.frame
                 && header.width == message.width
                 && header.height == message.height
@@ -999,6 +1002,7 @@ impl MultiviewFrameAssembler {
         Ok(Some(crate::MultiviewFrameImage {
             request_id: header.request_id,
             slot: header.slot,
+            view: header.view,
             frame: header.frame,
             width: header.width,
             height: header.height,
