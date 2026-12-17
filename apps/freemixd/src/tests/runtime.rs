@@ -705,6 +705,82 @@ fn a_paced_out_preview_tap_frame_renders_no_preview_composite() {
     assert!(!super::preview_composite_due(true, false, false));
 }
 
+/// A deferred Preview composite is admitted when the loop has slack before
+/// its next Program deadline, and once the loop is behind it runs on the
+/// Preview pacing cadence rather than starving forever.
+#[cfg(feature = "native-media")]
+#[test]
+fn deferred_preview_waits_for_slack_then_stays_paced_when_behind() {
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut pacing = display_outputs::PresentationPacing::default();
+
+    // While the loop keeps up, enough slack starts the composite; less than
+    // the slack margin holds it without counting a paced-out frame.
+    assert!(crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(0),
+        at(10),
+    ));
+    assert!(!crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(9),
+        at(10),
+    ));
+    assert_eq!(pacing.dropped(), 0);
+    // One render in flight at a time.
+    assert!(!crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        true,
+        at(0),
+        at(10),
+    ));
+
+    // Once the Program deadline has passed, the first Preview render is
+    // admitted, then its cost yields five frame slots before the next one.
+    assert!(crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(20),
+        at(10),
+    ));
+    pacing.presented(at(20), at(40));
+    assert!(!crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(60),
+        at(50),
+    ));
+    assert!(!crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(119),
+        at(50),
+    ));
+    assert!(crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(120),
+        at(50),
+    ));
+
+    // Catching back up restores per-frame Preview admission.
+    assert!(crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(130),
+        at(160),
+    ));
+    assert!(!crate::native_daemon::deferred_preview_ready(
+        &mut pacing,
+        false,
+        at(159),
+        at(160),
+    ));
+}
+
 /// A command dispatches while more of the frame interval is left than
 /// recent journal appends took (half an interval before any was timed);
 /// with less it waits for that frame, and once the frame was realized it

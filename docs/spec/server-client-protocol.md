@@ -4881,9 +4881,10 @@ Preview does, and its `input` names that source. Each tap targets about ten
 frames a second, Preview half an interval out of phase with Program; a due
 frame is skipped while the tap's previous readback is still in flight, a
 frame loop behind its deadlines paces the Preview composite as it paces
-display outputs (lowering the Preview rate, never the Program rate), and
-nothing is composed or read back for either tap while no eligible peer is
-connected.
+display outputs (admitting the first late composite, then waiting four times
+its measured cost before the next, lowering the Preview rate without starving
+it and never lowering the Program rate), and nothing is composed or read
+back for either tap while no eligible peer is connected.
 
 Native daemons (`--native-media`) realize every title input as a live
 source frame at the project video size: the template is rendered as above

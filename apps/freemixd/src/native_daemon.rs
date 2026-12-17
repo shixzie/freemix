@@ -75,9 +75,9 @@ pub(crate) struct NativeDaemon {
     /// A frame submitted to the audio and video realizers, waiting for the
     /// pass's peer work to finish before its consumers run.
     pub(crate) pending_frame: Option<PendingFrame>,
-    /// A Preview composite submitted to the video realizer, collected at the
-    /// next pass's start.
-    pub(crate) pending_preview_render: bool,
+    /// When the Preview composite submitted to the video realizer was started,
+    /// collected at the next pass's start to pace the next composite.
+    pub(crate) pending_preview_render: Option<Instant>,
     pub(crate) projected_frame: Option<FrameResult>,
     pub(crate) runtime: Arc<NativeMediaRuntime>,
     pub(crate) resolved_sources: Arc<Vec<NativeResolvedSource>>,
@@ -217,8 +217,8 @@ pub(crate) struct NativeDaemon {
     /// Each monitor tap's latest composed readback, for feed-input
     /// thumbnails (IN-025).
     pub(crate) feed_taps: std::sync::Arc<std::sync::Mutex<[Option<crate::NativeTapImage>; 2]>>,
-    /// Which due Preview tap frames a late loop still composites, mirroring
-    /// the realizer's own capture pacing.
+    /// Which due Preview composites a late loop still runs, mirroring the
+    /// realizer's own capture pacing.
     pub(crate) preview_pacing: display_outputs::PresentationPacing,
     /// Due Preview frames the control loop paced out before the realizer saw
     /// them; added to the realizer's snapshots so telemetry stays truthful.
@@ -328,6 +328,28 @@ fn set_aux_bus_omt_sender(
             );
         }
     }
+}
+
+/// Whether a queued deferred Preview composite may start at `now`: never
+/// while another Preview render is in flight, only with
+/// [`NativeDaemon::PREVIEW_SLACK`] before `deadline` while the loop keeps up,
+/// and on the pacing cadence once the next Program deadline has already
+/// passed so a late loop still makes Preview progress instead of starving it.
+#[cfg(feature = "native-media")]
+pub(crate) fn deferred_preview_ready(
+    pacing: &mut display_outputs::PresentationPacing,
+    pending: bool,
+    now: Instant,
+    deadline: Instant,
+) -> bool {
+    if pending {
+        return false;
+    }
+    let behind = now >= deadline;
+    if !behind && now + NativeDaemon::PREVIEW_SLACK >= deadline {
+        return false;
+    }
+    pacing.due(now, behind)
 }
 
 #[cfg(feature = "native-media")]
@@ -529,7 +551,7 @@ impl NativeDaemon {
             applied_frozen_inputs: std::collections::BTreeSet::new(),
             applied_audio_strips: std::collections::BTreeMap::new(),
             pending_frame: None,
-            pending_preview_render: false,
+            pending_preview_render: None,
             projected_frame: None,
             runtime,
             resolved_sources: Arc::new(resolved_sources),
@@ -843,12 +865,20 @@ impl NativeDaemon {
         let Ok(deadline) = self.next_deadline() else {
             return Ok(());
         };
+        let now = Instant::now();
         // A composite that would not finish a comfortable margin before the
-        // next frame waits instead; Program's deadline wins.
-        if Instant::now() + Self::PREVIEW_SLACK >= deadline || self.pending_preview_render {
+        // next frame waits while the loop keeps up; once the loop is behind,
+        // the paced Preview cadence lets it run again instead of starving.
+        if !deferred_preview_ready(
+            &mut self.preview_pacing,
+            self.pending_preview_render.is_some(),
+            now,
+            deadline,
+        ) {
             self.pending_preview.requeue(job);
             return Ok(());
         }
+        let submitted = Instant::now();
         self.video
             .submit_preview(native_video_realizer::VideoRenderJob {
                 frame: preview_frame(job.frame, job.preview),
@@ -865,19 +895,21 @@ impl NativeDaemon {
                 },
             })
             .map_err(|error| AppFailure(format!("Preview realizer: {error}")))?;
-        self.pending_preview_render = true;
+        self.pending_preview_render = Some(submitted);
         Ok(())
     }
 
     /// Collects a Preview composite submitted at the end of the last pass.
     pub(crate) fn poll_deferred_preview(&mut self) -> AppResult<()> {
-        if !std::mem::take(&mut self.pending_preview_render) {
+        let Some(submitted) = self.pending_preview_render.take() else {
             return Ok(());
-        }
+        };
         let outcome = self
             .video
             .collect_preview()
             .map_err(|error| AppFailure(format!("Preview realizer: {error}")))?;
+        let finished = Instant::now();
+        self.preview_pacing.presented(submitted, finished);
         self.apply_monitor_outcome(outcome.monitor_frames, outcome.monitor_counters);
         match outcome.result {
             Ok(texture) => {
@@ -3620,9 +3652,6 @@ impl NativeDaemon {
         } else if !shows_preview {
             self.latest_preview = None;
             self.pending_preview.clear();
-        }
-        if preview_tap_frame.is_some() {
-            self.preview_pacing.presented(started, Instant::now());
         }
         if display_due {
             self.present_display_outputs(control)?;

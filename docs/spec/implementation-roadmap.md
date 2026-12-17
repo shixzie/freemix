@@ -409,8 +409,12 @@ per week of work; items 1 and 2 land before any new feature breadth.
    to the video realizer at the end of the pass, and is collected at the
    start of the next pass before any command or ingestion
    (`poll_deferred_preview`), so its composite and monitor tap are fully off
-   the Program deadline. The native pacing, transition, Preview-tap, display
-   (macOS), strip-DSP, replay, audio-only, media-file, and media-list suites
+   the Program deadline. When the loop falls behind, the Preview pacing still
+   admits the first late composite and then waits four times its measured
+   render cost before the next, so Preview display outputs and taps keep
+   making progress instead of starving. The native pacing, transition,
+   Preview-tap, display (macOS and the Linux `llvmpipe` display-output health
+   suite), strip-DSP, replay, audio-only, media-file, and media-list suites
    stay green; the Linux pacing gate passes. Source ingestion,
    monitor/display/stream/recorder consumers, and single-owner
    `NativeMediaRuntime` remain.
@@ -1354,8 +1358,10 @@ rather than driving HDR; window placement happens on one event-loop thread
 polled every 500 ms rather than on platform hot-plug notifications; the
 Preview composite now runs after the pass's peer work in the slack before the
 next Program deadline (a one-slot latest-wins job, at most one frame late)
-rather than between Program and that deadline, though it still runs on the
-realization thread until the media-thread split lands; Protocol 2.187 adds
+rather than between Program and that deadline, and when the loop stays behind
+it runs on the paced Preview cadence after the four-times-cost yield instead
+of starving, though it still runs on the realization thread until the
+media-thread split lands; Protocol 2.187 adds
 display-output sources `multiview:<1|2>` and `confidence:<1|2>`, and the native
 presenter renders and uploads the configured slot's routed view from the
 persisted `multiviews.v2` definition plus live source and meter frames before
