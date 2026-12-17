@@ -5802,6 +5802,142 @@ fn title_render_frame_draws_decoded_images() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
+/// GX-005: a title image field may name a public http(s) URI; the shared
+/// title renderer fetches it through the bounded HTTP client, while the
+/// default policy refuses loopback destinations without connecting.
+#[test]
+#[allow(clippy::too_many_lines)] // fetch, refusal, policy, audit, and export in one contract
+fn title_render_frame_fetches_remote_image_uris_with_bounded_policy() {
+    let context = ContractContext::new();
+    assert_success(&invoke(&["new", context.project_path()]));
+    let images = context.project.join("assets/images");
+    fs::create_dir_all(&images).unwrap();
+    let mut png = image::RgbaImage::new(2, 1);
+    png.put_pixel(0, 0, image::Rgba([255, 0, 0, 255]));
+    png.put_pixel(1, 0, image::Rgba([0, 0, 255, 255]));
+    png.save(images.join("logo.png")).unwrap();
+    let source = context.root.join("logo.fmtitle");
+    fs::write(&source, IMAGE_TITLE_SOURCE).unwrap();
+    assert_success(&invoke(&[
+        "title-input-add",
+        context.project_path(),
+        "--id",
+        "9",
+        "--name",
+        "Logo",
+        "--template",
+        source.to_str().unwrap(),
+    ]));
+
+    let picture = context.root.join("remote.png");
+    png.save(&picture).unwrap();
+    let body = fs::read(&picture).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request);
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+    });
+
+    let row = context.root.join("logo-row.json");
+    fs::write(&row, format!(r#"{{"Logo": "http://{address}/logo.png"}}"#)).unwrap();
+    assert_success(&invoke(&[
+        "title-apply-row",
+        context.project_path(),
+        "9",
+        row.to_str().unwrap(),
+    ]));
+    // A remote image URI is not a missing bundle asset: audit and export
+    // leave the URL in the project and copy only the bundle's own assets.
+    let audit = invoke(&["asset-audit", context.project_path()]);
+    assert_success(&audit);
+    assert_eq!(stdout(&audit), "asset-audit: clean");
+    let exported = context.root.join("portable.freemix");
+    assert_success(&invoke(&[
+        "project-export-bundle",
+        context.project_path(),
+        exported.to_str().unwrap(),
+    ]));
+
+    let output = context.root.join("remote.ppm");
+    let rendered = invoke_with_env(
+        &[
+            "title-render-frame",
+            context.project_path(),
+            "9",
+            "--phase",
+            "in",
+            "--frame",
+            "0",
+            output.to_str().unwrap(),
+        ],
+        &[("FREEMIX_TEST_ALLOW_PRIVATE_HTTP", "1")],
+    );
+    assert_success(&rendered);
+    let report = stdout(&rendered);
+    assert!(!report.contains("placeholder image"), "{report}");
+    assert_eq!(fs::read(&output).unwrap(), image_golden());
+    server.join().unwrap();
+
+    // Without the test-only loopback permission the address policy refuses
+    // the private destination before any connection, drawing the placeholder.
+    let refused_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    refused_listener.set_nonblocking(true).unwrap();
+    let refused_address = refused_listener.local_addr().unwrap();
+    fs::write(
+        &row,
+        format!(r#"{{"Logo": "http://{refused_address}/logo.png"}}"#),
+    )
+    .unwrap();
+    assert_success(&invoke(&[
+        "title-apply-row",
+        context.project_path(),
+        "9",
+        row.to_str().unwrap(),
+    ]));
+    let refused = context.root.join("refused.ppm");
+    let rendered = invoke(&[
+        "title-render-frame",
+        context.project_path(),
+        "9",
+        "--phase",
+        "in",
+        "--frame",
+        "0",
+        refused.to_str().unwrap(),
+    ]);
+    assert_success(&rendered);
+    let report = stdout(&rendered);
+    assert!(
+        report.contains(&format!(
+            "placeholder image: field 1 http://{refused_address}/logo.png"
+        )),
+        "{report}"
+    );
+    assert!(matches!(
+        refused_listener.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    assert_ne!(fs::read(&refused).unwrap(), image_golden());
+
+    // A scheme outside the image URI policy is refused when the row maps.
+    fs::write(&row, r#"{"Logo": "ftp://example.test/logo.png"}"#).unwrap();
+    assert_failure_contains(
+        &invoke(&[
+            "title-apply-row",
+            context.project_path(),
+            "9",
+            row.to_str().unwrap(),
+        ]),
+        "not a project asset URI or http(s) image URL",
+    );
+    fs::remove_dir_all(context.root).unwrap();
+}
+
 /// GX-003: `title-render-frame` draws a title's persisted crawl document
 /// over the template at the requested frame.
 #[test]
@@ -14806,6 +14942,14 @@ fn record_track_map_commands_store_and_print_the_bundle_document() {
 fn invoke(arguments: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_freemix-cli"))
         .args(arguments)
+        .output()
+        .unwrap()
+}
+
+fn invoke_with_env(arguments: &[&str], env: &[(&str, &str)]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_freemix-cli"))
+        .args(arguments)
+        .envs(env.iter().copied())
         .output()
         .unwrap()
 }

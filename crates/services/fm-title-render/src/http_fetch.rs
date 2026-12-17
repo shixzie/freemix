@@ -1,9 +1,11 @@
-//! Bounded HTTP title-data fetching (GX-005).
+//! Bounded outbound HTTP fetching (GX-005).
 //!
-//! One `GET` with connect/read timeouts, a response-size cap, at most three
-//! redirects, and no request body. `http://` and `https://` are supported;
-//! HTTPS uses rustls with the Mozilla root store from `webpki-roots`. The
-//! caller parses the bytes; this module only owns the network bounds.
+//! Shared by scheduled title data sources and on-demand title image URI
+//! fetching: one `GET` with connect/read timeouts, a response-size cap, at most
+//! three redirects, no request body, and a refusal of non-public destination
+//! addresses. `http://` and `https://` are supported; HTTPS uses rustls with
+//! the Mozilla root store from `webpki-roots`. The caller parses the bytes;
+//! this module only owns the network bounds.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -24,13 +26,26 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 ///
 /// Returns a message naming the URL parse, non-public address, connection,
 /// TLS, timeout, status, redirect, or size bound failure.
-pub(crate) fn fetch(url: &str) -> Result<Vec<u8>, String> {
-    fetch_with(url, None, false)
+pub fn fetch(url: &str) -> Result<Vec<u8>, String> {
+    fetch_with(url, None, allow_private_for_tests())
+}
+
+/// Whether a debug-build integration test asked to reach a loopback HTTP
+/// server. Release builds always enforce the public-address policy.
+#[cfg(debug_assertions)]
+fn allow_private_for_tests() -> bool {
+    std::env::var_os("FREEMIX_TEST_ALLOW_PRIVATE_HTTP")
+        .is_some_and(|value| value == std::ffi::OsStr::new("1"))
+}
+
+#[cfg(not(debug_assertions))]
+const fn allow_private_for_tests() -> bool {
+    false
 }
 
 /// [`fetch`] with an optional TLS client configuration and a test-only
 /// permission for private addresses. Production callers use [`fetch`].
-fn fetch_with(
+pub(crate) fn fetch_with(
     url: &str,
     tls: Option<&Arc<rustls::ClientConfig>>,
     allow_private: bool,
@@ -150,7 +165,7 @@ fn get(
         Box::new(stream)
     };
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json, text/csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.oasis.opendocument.spreadsheet, */*\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: application/json, text/csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.oasis.opendocument.spreadsheet, image/png, image/jpeg, */*\r\n\r\n",
         url.path, url.host
     );
     stream

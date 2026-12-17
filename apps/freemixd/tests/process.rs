@@ -6905,6 +6905,107 @@ fn create_title_project_with(path: &Path, template: fm_titles::TitleTemplate) {
     store.save(&project).unwrap();
 }
 
+const IMAGE_TITLE_TEMPLATE_KEY: &str = "titles/process-image.fmtitle";
+
+fn process_image_title_template() -> fm_titles::TitleTemplate {
+    use fm_titles::{
+        Bounds, Color, Element, ElementId, ElementKind, FieldDefinition, FieldId, FieldValue,
+        ImageFilter, ImageFit, Style, TemplateId, TitleTemplate,
+    };
+
+    let field = FieldId::new(NonZeroU128::new(1).unwrap());
+    TitleTemplate {
+        id: TemplateId::new(NonZeroU128::new(1).unwrap()),
+        name: "Image title".into(),
+        width: 64,
+        height: 36,
+        background: Color::TRANSPARENT,
+        fields: vec![FieldDefinition {
+            id: field,
+            name: "Logo".into(),
+            default: FieldValue::Image(fm_titles::ImageSource::new("asset://images/default.png")),
+            exposed: true,
+        }],
+        elements: vec![Element {
+            id: ElementId::new(NonZeroU128::new(1).unwrap()),
+            name: "Logo".into(),
+            bounds: Bounds {
+                x: 8,
+                y: 8,
+                width: 16,
+                height: 8,
+            },
+            z_index: 0,
+            visible: true,
+            style: Style::default(),
+            color_field: None,
+            kind: ElementKind::Image {
+                field,
+                fit: ImageFit::Stretch,
+                filter: ImageFilter::Nearest,
+            },
+        }],
+        animation: fm_titles::TitleAnimation::default(),
+    }
+}
+
+fn create_image_title_project(path: &Path) {
+    let store = ProjectStore::new(path).unwrap();
+    let images = store.assets_root().join("images");
+    fs::create_dir_all(&images).unwrap();
+    image::RgbaImage::from_pixel(2, 1, image::Rgba([1, 2, 3, 255]))
+        .save(images.join("default.png"))
+        .unwrap();
+    let document = fm_persistence::encode_title_template(&fm_persistence::StoredTitleTemplate {
+        template: process_image_title_template(),
+        fonts: Vec::new(),
+        clocks: Vec::new(),
+    })
+    .unwrap();
+    let template_path = store.assets_root().join(IMAGE_TITLE_TEMPLATE_KEY);
+    fs::create_dir_all(template_path.parent().unwrap()).unwrap();
+    fs::write(&template_path, document).unwrap();
+
+    let mut project = canonical_project();
+    project.add_input(Input {
+        id: domain_input(4),
+        name: "Logo".into(),
+        kind: InputKind::Title(fm_model::TitleInput {
+            template_uri: format!("asset://{IMAGE_TITLE_TEMPLATE_KEY}"),
+            field_revision: 1,
+            fields: vec![fm_model::TitleFieldEntry {
+                id: fm_model::TitleFieldId::new(NonZeroU128::new(1).unwrap()),
+                value: fm_model::TitleFieldValue::Image {
+                    asset_uri: "asset://images/default.png".into(),
+                },
+                revision: 0,
+            }],
+        }),
+        required_capabilities: Vec::new(),
+    });
+    project.set_main_mix(MainMix::new(domain_input(1), domain_input(4)));
+    let project = StoredProject::from_project(
+        project,
+        RuntimeRouting {
+            desired_program_id: Some(domain_input(1)),
+            realized_program_id: Some(domain_input(1)),
+            desired_preview_id: Some(domain_input(4)),
+            realized_preview_id: Some(domain_input(4)),
+        },
+        ProjectPosition {
+            revision: 0,
+            state_epoch: 1,
+            event_sequence: 0,
+            frames_rendered: 0,
+            runtime_generation: 0,
+            clock_time_nanos: 0,
+        },
+        Vec::new(),
+    )
+    .unwrap();
+    store.save(&project).unwrap();
+}
+
 /// Whether `image` is `inside` exactly on `x0..x1` x `y0..y1` and `outside`
 /// everywhere else.
 fn shows_rectangle(
@@ -8303,6 +8404,165 @@ fn title_row_cursor_navigates_selects_stages_and_binds_through_the_daemon() {
     );
     drop(recovered);
     recovered_daemon.stop();
+}
+
+/// GX-005: the daemon's title preview fetches a remote http(s) image URI
+/// through the shared bounded HTTP client and renders the decoded picture.
+#[test]
+#[allow(clippy::too_many_lines)] // fetch and refusal paths in one daemon contract
+fn title_preview_fetches_remote_image_uris_through_the_wire() {
+    use fm_protocol::{TitlePreviewRequest, TitlePreviewSample};
+    let directory = TestDirectory::new("title-remote-image");
+    let project_path = directory.project_path();
+    create_image_title_project(&project_path);
+
+    let mut body = Vec::new();
+    image::RgbaImage::from_pixel(4, 2, image::Rgba([10, 200, 30, 255]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut body),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let server = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut request = [0_u8; 2048];
+                    let _ = stream.read(&mut request);
+                    let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+                    stream.write_all(head.as_bytes()).unwrap();
+                    stream.write_all(&body).unwrap();
+                    return true;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        }
+    });
+    let daemon = Daemon::start_with_env(
+        &project_path,
+        false,
+        &[("FREEMIX_TEST_ALLOW_PRIVATE_HTTP", "1")],
+    );
+    let mut graphics = daemon.connect();
+    graphics
+        .reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    graphics.handshake_as(Role::Graphics, None);
+    let _ = title_sync(&mut graphics);
+    graphics.send(&command(
+        "logo",
+        "logo-key",
+        CommandPayload::SetTitleFields {
+            input: input(4),
+            base_revision: 1,
+            require: fm_protocol::TitleAirRequirement::OffAir,
+            fields: vec![fm_protocol::TitleFieldUpdate {
+                field: fm_protocol::WireTitleFieldId::new(NonZeroU128::new(1).unwrap()),
+                value: fm_protocol::TitleFieldValue::Image {
+                    asset_uri: format!("http://{address}/logo.png"),
+                },
+            }],
+        },
+    ));
+    assert_eq!(accepted_revision(&mut graphics, "logo"), 1);
+    let image = title_preview(
+        &mut graphics,
+        TitlePreviewRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "remote-logo".into(),
+            input: input(4),
+            sample: TitlePreviewSample::Hold,
+            width: 64,
+            height: 36,
+            clip: None,
+            fields: Vec::new(),
+        },
+    );
+    assert!(server.join().unwrap(), "the daemon did not fetch the image");
+    assert_eq!((image.width, image.height), (64, 36));
+    let pixel = |x: u32, y: u32| -> [u8; 4] {
+        let start = usize::try_from((y * 64 + x) * 4).unwrap();
+        let slice = &image.rgba[start..start + 4];
+        [slice[0], slice[1], slice[2], slice[3]]
+    };
+    for (x, y) in [(8, 8), (23, 15), (16, 12)] {
+        assert_eq!(pixel(x, y), [10, 200, 30, 255], "({x}, {y})");
+    }
+    for (x, y) in [(0, 0), (7, 8), (24, 8), (8, 16)] {
+        assert_eq!(pixel(x, y)[3], 0, "({x}, {y})");
+    }
+    drop(graphics);
+    daemon.stop();
+
+    // The same URI without the debug-build loopback permission keeps the
+    // placeholder and never connects to the destination.
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    refused.set_nonblocking(true).unwrap();
+    let refused_address = refused.local_addr().unwrap();
+    let rejected = ProjectStore::new(&project_path).unwrap().load().unwrap();
+    let mut project = rejected.project().clone();
+    project
+        .set_title_fields(
+            domain_input(4),
+            2,
+            vec![fm_model::TitleFieldEntry {
+                id: fm_model::TitleFieldId::new(NonZeroU128::new(1).unwrap()),
+                value: fm_model::TitleFieldValue::Image {
+                    asset_uri: format!("http://{refused_address}/logo.png"),
+                },
+                revision: 1,
+            }],
+        )
+        .unwrap();
+    let configured = StoredProject::from_project(
+        project,
+        rejected.runtime_routing(),
+        rejected.position(),
+        Vec::new(),
+    )
+    .unwrap();
+    ProjectStore::new(&project_path)
+        .unwrap()
+        .save(&configured)
+        .unwrap();
+    let daemon = Daemon::start_without_once(&project_path);
+    let mut graphics = daemon.connect();
+    graphics.handshake_as(Role::Graphics, None);
+    let _ = title_sync(&mut graphics);
+    let image = title_preview(
+        &mut graphics,
+        TitlePreviewRequest {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            request_id: "refused-logo".into(),
+            input: input(4),
+            sample: TitlePreviewSample::Hold,
+            width: 64,
+            height: 36,
+            clip: None,
+            fields: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        refused.accept(),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+    ));
+    let start = usize::try_from((8 * 64 + 8) * 4).unwrap();
+    assert_ne!(&image.rgba[start..start + 4], &[10, 200, 30, 255]);
+    assert_ne!(&image.rgba[start..start + 4], &[0, 0, 0, 0]);
+    drop(graphics);
+    daemon.stop();
 }
 
 /// Protocol 2.24 titles end to end through the daemon: snapshots are

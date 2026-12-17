@@ -90,7 +90,7 @@ use fm_types::{FrameRate, InputId};
 use crate::{
     AssetAuditIssue, AssetAuditReason, AssetDisposition, AssetResolveError, BundleError,
     CURRENT_SCHEMA_VERSION, ProjectStore, StoredProject,
-    asset::validate_asset_uri,
+    asset::{is_remote_image_uri, validate_asset_uri},
     fsutil,
     json::{
         self, DecodeError, Object, Value, escape_string, parse_array, parse_hex_color,
@@ -890,7 +890,9 @@ fn title_value_uris(fields: &[TitleFieldEntry]) -> BTreeSet<String> {
     fields
         .iter()
         .filter_map(|entry| match &entry.value {
-            TitleFieldValue::Image { asset_uri } => Some(asset_uri.clone()),
+            TitleFieldValue::Image { asset_uri } if !is_remote_image_uri(asset_uri) => {
+                Some(asset_uri.clone())
+            }
             _ => None,
         })
         .collect()

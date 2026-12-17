@@ -2862,7 +2862,7 @@ impl Runtime<'_> {
             }
             source.next_poll = now + source.interval;
             let event = if let Some(url) = &source.url {
-                let bytes = match crate::http_fetch::fetch(url) {
+                let bytes = match fm_title_render::http_fetch::fetch(url) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         source.error = Some(error);

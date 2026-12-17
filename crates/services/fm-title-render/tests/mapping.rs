@@ -139,21 +139,44 @@ fn the_mapped_input_id_is_not_required() {
 }
 
 #[test]
-fn a_non_asset_image_is_refused_whole() {
+fn remote_https_images_apply_and_invalid_image_uris_are_refused_whole() {
     let template = template();
-    let mut scene = scene(&template);
-    let before = scene.clone();
-    let mut bad = report();
-    bad.values.insert(
+    let mut remote_scene = scene(&template);
+    let mut remote = report();
+    remote.values.insert(
         "logo".into(),
         TitleFieldValue::Image("https://example.test/logo.png".into()),
     );
     assert_eq!(
-        apply_title_mapping(&mut scene, &template, 0, &bad),
-        Err(TitleMappingError::InvalidAsset {
-            field: "logo".into(),
-            asset: "https://example.test/logo.png".into(),
-        })
+        apply_title_mapping(&mut remote_scene, &template, 0, &remote),
+        Ok(1)
     );
-    assert_eq!(scene, before);
+    assert_eq!(
+        remote_scene.field_value(field(4)),
+        Some(&FieldValue::Image(ImageSource::new(
+            "https://example.test/logo.png"
+        )))
+    );
+
+    let mut scene = scene(&template);
+    let before = scene.clone();
+    for bad_uri in [
+        "ftp://example.test/logo.png",
+        "https:///logo.png",
+        "https://example.test/logo logo.png",
+        "file:///etc/passwd",
+    ] {
+        let mut bad = report();
+        bad.values
+            .insert("logo".into(), TitleFieldValue::Image(bad_uri.into()));
+        assert_eq!(
+            apply_title_mapping(&mut scene, &template, 0, &bad),
+            Err(TitleMappingError::InvalidAsset {
+                field: "logo".into(),
+                asset: bad_uri.into(),
+            }),
+            "{bad_uri}"
+        );
+        assert_eq!(scene, before);
+    }
 }

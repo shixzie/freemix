@@ -231,6 +231,9 @@ impl ProjectStore {
     }
 
     fn audit_uri(&self, uri: &str) -> Option<AssetAuditReason> {
+        if is_remote_image_uri(uri) {
+            return None;
+        }
         match self.resolve_asset_uri(uri) {
             Ok(_) => None,
             Err(AssetResolveError::InvalidUri) => Some(AssetAuditReason::InvalidUri),
@@ -279,6 +282,19 @@ pub(crate) fn folder_slideshow_uris(project: &Project) -> std::collections::BTre
             _ => None,
         })
         .collect()
+}
+
+/// Whether `uri` is a public `http://` or `https://` image reference validated
+/// by the image URI policy, rather than a bundle `asset://` URI.
+pub(crate) fn is_remote_image_uri(uri: &str) -> bool {
+    let policy = fm_data::ImageUriPolicy {
+        allowed_schemes: vec!["https".to_owned(), "http".to_owned()],
+        allow_paths: false,
+        max_bytes: 2048,
+    };
+    policy.check(uri).is_ok_and(|normalized| {
+        normalized.starts_with("http://") || normalized.starts_with("https://")
+    })
 }
 
 /// Validates the strict syntax of a project `asset://` URI without filesystem access.

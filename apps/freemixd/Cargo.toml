@@ -28,7 +28,6 @@ native-media = [
     "fm-daemon-statistics/native-media",
     "fm-compositor/native-wgpu",
     "fm-gpu/native-wgpu",
-    "fm-title-render/images",
 ]
 
 [dependencies]
@@ -73,7 +72,7 @@ fm-protocol = { path = "../../crates/foundation/fm-protocol" }
 fm-server = { path = "../../crates/services/fm-server" }
 fm-switcher = { path = "../../crates/features/fm-switcher" }
 fm-titles = { path = "../../crates/features/fm-titles" }
-fm-title-render = { path = "../../crates/services/fm-title-render" }
+fm-title-render = { path = "../../crates/services/fm-title-render", features = ["images"] }
 fm-types = { path = "../../crates/foundation/fm-types" }
 fm-video = { path = "../../crates/media/fm-video" }
 fm-vmix-compat = { path = "../../crates/services/fm-vmix-compat" }

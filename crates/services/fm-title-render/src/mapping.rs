@@ -16,7 +16,8 @@ use fm_titles::{
 pub enum TitleMappingError {
     /// The report names a field the template does not define.
     UnknownField { field: String },
-    /// An image value is not a project `asset://` reference.
+    /// An image value is neither a project `asset://` reference nor a
+    /// public `http://`/`https://` URL.
     InvalidAsset { field: String, asset: String },
     /// The scene refused the update (a stale revision, a duplicate field, or
     /// a value of the wrong type).
@@ -31,7 +32,7 @@ impl fmt::Display for TitleMappingError {
             }
             Self::InvalidAsset { field, asset } => write!(
                 formatter,
-                "title field {field:?} names {asset:?}, which is not a project asset URI"
+                "title field {field:?} names {asset:?}, which is not a project asset URI or http(s) image URL"
             ),
             Self::Update(error) => error.fmt(formatter),
         }
@@ -101,13 +102,13 @@ fn mapping_updates(
             .ok_or_else(|| TitleMappingError::UnknownField {
                 field: name.clone(),
             })?;
-        if let TitleFieldValue::Image(asset) = value {
-            fm_persistence::validate_asset_uri(asset).map_err(|_| {
-                TitleMappingError::InvalidAsset {
-                    field: name.clone(),
-                    asset: asset.clone(),
-                }
-            })?;
+        if let TitleFieldValue::Image(asset) = value
+            && crate::normalize_title_image_uri(asset).is_none()
+        {
+            return Err(TitleMappingError::InvalidAsset {
+                field: name.clone(),
+                asset: asset.clone(),
+            });
         }
         updates.push((field.id, field_value(value)));
     }

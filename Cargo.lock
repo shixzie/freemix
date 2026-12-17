@@ -2184,7 +2184,10 @@ dependencies = [
  "fm-types",
  "fm-video",
  "image",
+ "rcgen",
+ "rustls",
  "tempfile",
+ "webpki-roots",
 ]
 
 [[package]]
