@@ -4,7 +4,87 @@
 //! by the host as `layout.*` preference lines. The dock model itself lives in
 //! [`crate::dock`]; shells draw the arrangement.
 
-use crate::dock::{DockLayout, NamedLayout, PopOut, ToolWindow, WindowGeometry};
+use crate::dock::{
+    DockLayout, LayoutNameProblem, MAX_SAVED_LAYOUTS, NamedLayout, PopOut, ToolWindow,
+    WindowGeometry, check_layout_name,
+};
+use crate::i18n::Msg;
+
+/// The Save layout / Rename layout dialog state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LayoutNameDialog {
+    /// The saved layout being renamed; `None` saves the current layout.
+    pub rename: Option<usize>,
+    pub name: String,
+    pub focus_pending: bool,
+}
+
+impl LayoutNameDialog {
+    /// A dialog seeded from the saved layout being renamed, or an empty name
+    /// when saving the current layout.
+    #[must_use]
+    pub fn new(rename: Option<usize>, saved: &[NamedLayout]) -> Self {
+        let name = rename
+            .and_then(|index| saved.get(index))
+            .map(|saved| saved.name.clone())
+            .unwrap_or_default();
+        Self {
+            rename,
+            name,
+            focus_pending: true,
+        }
+    }
+
+    /// The dialog title.
+    #[must_use]
+    pub const fn title(&self) -> Msg {
+        if self.rename.is_some() {
+            Msg::LayoutRenameTitle
+        } else {
+            Msg::LayoutSaveTitle
+        }
+    }
+
+    /// Whether saving a new layout is blocked by the saved-layout limit.
+    #[must_use]
+    pub fn too_many(&self, saved: &[NamedLayout]) -> bool {
+        self.rename.is_none() && saved.len() >= MAX_SAVED_LAYOUTS
+    }
+
+    /// Why the trimmed name cannot be saved, or `None` when it can.
+    #[must_use]
+    pub fn problem(&self, saved: &[NamedLayout]) -> Option<Msg> {
+        if self.too_many(saved) {
+            return Some(Msg::LayoutTooMany);
+        }
+        check_layout_name(self.name.trim(), saved, self.rename)
+            .err()
+            .map(LayoutNameProblem::message)
+    }
+
+    /// Applies the valid dialog: renames the saved layout or appends the
+    /// current dock under the trimmed name. Returns whether it applied.
+    pub fn apply(&self, saved: &mut Vec<NamedLayout>, dock: &DockLayout) -> bool {
+        if self.problem(saved).is_some() {
+            return false;
+        }
+        let name = self.name.trim().to_owned();
+        if let Some(index) = self.rename {
+            if let Some(saved) = saved.get_mut(index) {
+                saved.name = name;
+                true
+            } else {
+                false
+            }
+        } else {
+            saved.push(NamedLayout {
+                name,
+                layout: dock.clone(),
+            });
+            true
+        }
+    }
+}
 
 /// The console's panel arrangement and progressive-disclosure toggles;
 /// stored in the shell between frames and, by the host, between sessions.
@@ -343,5 +423,62 @@ impl ConsoleLayout {
         if let Some(popout) = self.tool_windows.iter_mut().find(|p| p.key == tool) {
             popout.geometry = Some(geometry);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved_layout(name: &str) -> NamedLayout {
+        NamedLayout {
+            name: name.to_owned(),
+            layout: DockLayout::default(),
+        }
+    }
+
+    #[test]
+    fn layout_name_dialog_validates_trims_and_applies_save_and_rename() {
+        let saved = vec![saved_layout("Show"), saved_layout("Studio")];
+        let mut dialog = LayoutNameDialog::new(None, &saved);
+        assert_eq!(dialog.rename, None);
+        assert!(dialog.name.is_empty());
+        assert!(dialog.focus_pending);
+        assert_eq!(dialog.title(), Msg::LayoutSaveTitle);
+        assert_eq!(dialog.problem(&saved), Some(Msg::ReasonNameEmpty));
+        assert!(!dialog.too_many(&saved));
+
+        dialog.name = " Tour ".into();
+        assert_eq!(dialog.problem(&saved), None);
+        let mut layouts = saved.clone();
+        assert!(dialog.apply(&mut layouts, &DockLayout::default()));
+        assert_eq!(layouts.last().unwrap().name, "Tour");
+
+        let mut rename = LayoutNameDialog::new(Some(0), &layouts);
+        assert_eq!(rename.name, "Show");
+        assert_eq!(rename.title(), Msg::LayoutRenameTitle);
+        rename.name = "Renamed".into();
+        assert_eq!(rename.problem(&layouts), None);
+        assert!(rename.apply(&mut layouts, &DockLayout::default()));
+        assert_eq!(layouts[0].name, "Renamed");
+
+        rename.name = "studio".into();
+        assert_eq!(rename.problem(&layouts), Some(Msg::LayoutNameTaken));
+        rename.name = "Bad|name".into();
+        assert_eq!(rename.problem(&layouts), Some(Msg::LayoutNameBadCharacter));
+        rename.name = "x".repeat(crate::dock::MAX_LAYOUT_NAME_CHARS + 1);
+        assert_eq!(rename.problem(&layouts), Some(Msg::LayoutNameTooLong));
+        assert!(!rename.apply(&mut layouts, &DockLayout::default()));
+
+        let full: Vec<NamedLayout> = (0..MAX_SAVED_LAYOUTS)
+            .map(|index| saved_layout(&format!("L{index}")))
+            .collect();
+        let mut new = LayoutNameDialog::new(None, &full);
+        new.name = "New".into();
+        assert!(new.too_many(&full));
+        assert_eq!(new.problem(&full), Some(Msg::LayoutTooMany));
+        let mut unchanged = full.clone();
+        assert!(!new.apply(&mut unchanged, &DockLayout::default()));
+        assert_eq!(unchanged.len(), MAX_SAVED_LAYOUTS);
     }
 }

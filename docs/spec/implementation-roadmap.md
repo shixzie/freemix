@@ -415,8 +415,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   Workspace split extents, drop-zone hit testing/no-op drops, group/zone
   titles, tab fitting, and monitor-well fit/offset/meter-strip geometry and
   monitor header/meter constants are `fm_ui_model::workspace_presentation::*`
-  and `fm_ui_model::monitor_presentation::*`, re-exported through the egui
-  workspace/monitor modules. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
+  and `fm_ui_model::monitor_presentation::*`; the Save/Rename layout dialog
+  state, trimmed-name validation and save/rename application live in
+  `fm_ui_model::console_layout::LayoutNameDialog`, re-exported through the
+  egui workspace module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
   discovery and thread plumbing, and remaining panel/form presentation
   helpers and mixer state adapters; there is still one session, one
   pending-command queue and one reducer.
@@ -444,7 +446,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 654 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 655 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

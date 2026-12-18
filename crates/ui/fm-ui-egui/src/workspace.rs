@@ -18,6 +18,7 @@ use egui::{
     ViewportId, WidgetInfo, WidgetType, pos2, vec2,
 };
 use fm_protocol::MonitorTap;
+use fm_ui_model::console_layout::LayoutNameDialog;
 use fm_ui_model::i18n::{Arg, Msg};
 pub(crate) use fm_ui_model::workspace_presentation::{
     DragSource, GAP, TAB_BAR_HEIGHT, first_extent, fit_tabs, group_title, zone_title,
@@ -28,9 +29,11 @@ use fm_ui_model::workspace_presentation::{
     monitor_offset as model_monitor_offset,
 };
 
+#[cfg(test)]
+use crate::dock::NamedLayout;
 use crate::dock::{
-    Axis, DockLayout, DockNode, DropZone, LayoutPreset, MAX_RATIO, MIN_RATIO, NamedLayout,
-    NodePath, PanelId, ScreenRect, ToolWindow, WindowGeometry, check_layout_name,
+    Axis, DockLayout, DockNode, DropZone, LayoutPreset, MAX_RATIO, MIN_RATIO, NodePath, PanelId,
+    ScreenRect, ToolWindow, WindowGeometry,
 };
 use crate::l10n::Locale;
 use crate::monitors::{self, MonitorPicture};
@@ -107,15 +110,6 @@ impl PopKey {
             Self::Tool(tool) => ViewportId::from_hash_of(("freemix-tool", tool.key())),
         }
     }
-}
-
-/// The Save layout / Rename layout dialog.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LayoutNameDialog {
-    /// The saved layout being renamed; `None` saves the current layout.
-    pub(crate) rename: Option<usize>,
-    pub(crate) name: String,
-    pub(crate) focus_pending: bool,
 }
 
 /// Docking state that lives only in this session.
@@ -1798,15 +1792,7 @@ impl StudioShell {
 
     /// Opens the Save layout dialog, or the Rename dialog for `rename`.
     pub(crate) fn open_layout_name_dialog(&mut self, rename: Option<usize>) {
-        let name = rename
-            .and_then(|index| self.layout.saved_layouts.get(index))
-            .map(|saved| saved.name.clone())
-            .unwrap_or_default();
-        self.dock_ui.name_dialog = Some(LayoutNameDialog {
-            rename,
-            name,
-            focus_pending: true,
-        });
+        self.dock_ui.name_dialog = Some(LayoutNameDialog::new(rename, &self.layout.saved_layouts));
     }
 
     /// Draws the Save / Rename layout dialog when open.
@@ -1815,15 +1801,8 @@ impl StudioShell {
             return;
         };
         let l = self.locale;
-        let title = if dialog.rename.is_some() {
-            Msg::LayoutRenameTitle
-        } else {
-            Msg::LayoutSaveTitle
-        };
-        let full = dialog.rename.is_none()
-            && self.layout.saved_layouts.len() >= crate::dock::MAX_SAVED_LAYOUTS;
+        let title = dialog.title();
         let saved_layouts = &self.layout.saved_layouts;
-        let mut name = String::new();
         let mut submit = false;
         let mut cancel = false;
         let close =
@@ -1842,13 +1821,8 @@ impl StudioShell {
                 }
                 // Checked as edited this frame, so Enter right after the
                 // last key saves the name as typed.
-                dialog.name.trim().clone_into(&mut name);
-                let problem = check_layout_name(&name, saved_layouts, dialog.rename).err();
-                let reason = if full {
-                    Some(Msg::LayoutTooMany)
-                } else {
-                    problem.map(crate::dock::LayoutNameProblem::message)
-                };
+                let full = dialog.too_many(saved_layouts);
+                let reason = dialog.problem(saved_layouts);
                 if let Some(reason) = reason.filter(|_| !dialog.name.is_empty() || full) {
                     ui.label(
                         egui::RichText::new(l.text(reason))
@@ -1885,17 +1859,7 @@ impl StudioShell {
                 });
             });
         if submit {
-            match dialog.rename {
-                Some(index) => {
-                    if let Some(saved) = self.layout.saved_layouts.get_mut(index) {
-                        saved.name = name;
-                    }
-                }
-                None => self.layout.saved_layouts.push(NamedLayout {
-                    name,
-                    layout: self.layout.dock.clone(),
-                }),
-            }
+            dialog.apply(&mut self.layout.saved_layouts, &self.layout.dock);
         } else if !(close || cancel) {
             self.dock_ui.name_dialog = Some(dialog);
         }
