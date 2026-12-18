@@ -182,7 +182,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   pairing codes, timestamp and refusal/trust/problem/role wording,
   playlist entry forms with duration/timecode parsing and add/update intents,
   row roles/countdowns, transport availability, list edits and transition
-  wording, health-alert threshold unit conversion/bounds, severity labels and
+  wording, playlist panel selection/form/countdown-anchor state, health-alert threshold unit conversion/bounds, severity labels and
   refused-setting wording, strip-FX preset/band/plugin naming, stage summaries,
   plugin-status request ids, saved trim/softclip state and gain-reduction
   readouts, display-output source/display/inventory labels, transition
@@ -355,9 +355,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   pairing-code/timestamp wording and refusal/trust/problem/role messages are
   `fm_ui_model::web_access_workflow::*`, re-exported through the egui web
   access module. Playlist entry forms, timecode/duration parsing, row roles
-  and countdowns, transport/list edits and transition wording are
-  `fm_ui_model::playlist_workflow::*`, re-exported through the egui playlist
-  module. Health-alert unit conversion/bounds, severity labels and
+  and countdowns, transport/list edits, transition wording and selected-row/
+  form/countdown-anchor panel state are
+  `fm_ui_model::playlist_workflow::*` and re-exported through the egui
+  playlist module while drawing stays in egui. Health-alert unit conversion/bounds, severity labels and
   refused-setting wording are `fm_ui_model::health_alert_workflow::*`,
   re-exported through the egui health-alerts module. Strip-FX preset/band/
   plugin naming, stage summaries, plugin-status ids, saved trim/softclip
@@ -419,7 +420,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 636 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 637 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

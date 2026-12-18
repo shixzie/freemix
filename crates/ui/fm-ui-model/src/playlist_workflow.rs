@@ -5,6 +5,7 @@
 //! live here so any shell can produce identical playlist intents.
 
 use core::time::Duration;
+use std::time::Instant;
 
 use fm_protocol::{
     MAX_PLAYLIST_ENTRIES, MAX_PLAYLIST_ENTRY_FRAMES, MAX_PLAYLIST_TRANSITION_FRAMES,
@@ -529,6 +530,74 @@ impl EntryForm {
     }
 }
 
+/// When Studio first saw a playlist status, for the countdown.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PlaylistAnchor {
+    frame: u64,
+    state: PlaylistRunState,
+    at: Instant,
+}
+
+/// The Playlist tab's local state: the selected row, the entry form, the
+/// countdown anchor and pending form focus.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PlaylistPanelState {
+    /// The selected entry id, if any.
+    pub selected: Option<u64>,
+    /// The entry form currently shown.
+    pub form: Option<EntryForm>,
+    anchor: Option<PlaylistAnchor>,
+    /// Move keyboard focus to the form's first field on the next draw.
+    pub focus_form: bool,
+}
+
+impl PlaylistPanelState {
+    /// Re-anchors the countdown whenever the replicated status changes and
+    /// drops a selection whose entry is gone.
+    pub fn sync(&mut self, playlist: Option<&PlaylistStatus>, now: Instant) {
+        let Some(playlist) = playlist else {
+            self.anchor = None;
+            return;
+        };
+        if self
+            .anchor
+            .as_ref()
+            .is_none_or(|anchor| anchor.frame != playlist.frame || anchor.state != playlist.state)
+        {
+            self.anchor = Some(PlaylistAnchor {
+                frame: playlist.frame,
+                state: playlist.state,
+                at: now,
+            });
+        }
+        if self
+            .selected
+            .is_some_and(|selected| index_of(playlist, selected).is_none())
+        {
+            self.selected = None;
+            if let Some(form) = &mut self.form {
+                form.editing = None;
+            }
+        }
+    }
+
+    /// Selects `entry`, loads it into the form, and moves keyboard focus to
+    /// the form's first field so the operator can edit it from the keyboard.
+    pub fn select(&mut self, entry: &PlaylistEntrySpec, rate: FrameRate) {
+        self.selected = Some(entry.id);
+        self.form = Some(EntryForm::load(entry, rate));
+        self.focus_form = true;
+    }
+
+    /// The engine frame now, extrapolated from the anchor.
+    #[must_use]
+    pub fn now_frame(&self, rate: FrameRate, now: Instant) -> Option<u64> {
+        self.anchor.as_ref().map(|anchor| {
+            estimated_frame(anchor.frame, now.saturating_duration_since(anchor.at), rate)
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU128;
@@ -977,5 +1046,38 @@ mod tests {
             format!("-{}", timecode(250, rate()))
         );
         assert!(!timecode(250, rate()).starts_with('-'));
+    }
+
+    #[test]
+    fn playlist_panel_state_anchors_countdown_and_selection() {
+        let stopped = list(PlaylistLoopMode::Off, PlaylistRunState::Stopped);
+        let start = Instant::now();
+        let mut panel = PlaylistPanelState::default();
+        panel.sync(Some(&stopped), start);
+        assert_eq!(panel.now_frame(rate(), start), Some(100));
+        assert_eq!(
+            panel.now_frame(rate(), start + Duration::from_millis(400)),
+            Some(110)
+        );
+
+        panel.select(&stopped.entries[1], rate());
+        assert_eq!(panel.selected, Some(2));
+        assert!(panel.focus_form);
+        assert_eq!(panel.form.as_ref().and_then(|form| form.editing), Some(2));
+
+        let mut changed = stopped.clone();
+        changed.frame = 200;
+        let later = start + Duration::from_secs(1);
+        panel.sync(Some(&changed), later);
+        assert_eq!(panel.now_frame(rate(), later), Some(200));
+
+        let mut removed = changed;
+        removed.entries.retain(|entry| entry.id != 2);
+        panel.sync(Some(&removed), later);
+        assert_eq!(panel.selected, None);
+        assert_eq!(panel.form.as_ref().and_then(|form| form.editing), None);
+
+        panel.sync(None, later);
+        assert_eq!(panel.now_frame(rate(), later), None);
     }
 }

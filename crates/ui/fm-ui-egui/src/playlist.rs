@@ -17,6 +17,7 @@
 //! observed at (its `frame`), anchored to when Studio first saw it, at the
 //! snapshot's frame rate.
 
+use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 use std::time::Instant;
 
@@ -141,14 +142,6 @@ pub fn edit_block(
     model_playlist_edit_block(playback_gate(state), state.view.as_ref(), playlist)
 }
 
-/// When Studio first saw a playlist status, for the countdown.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Anchor {
-    frame: u64,
-    state: PlaylistRunState,
-    at: Instant,
-}
-
 /// One frame's playback gate and context for resolving playlist intents.
 #[derive(Clone, Copy)]
 struct PlaybackScope<'a> {
@@ -175,13 +168,20 @@ impl<'a> PlaybackScope<'a> {
 /// The Playlist tab's local state: the selected row, the entry form, and
 /// the countdown anchor.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct PlaylistPanel {
-    selected: Option<u64>,
-    form: Option<EntryForm>,
-    anchor: Option<Anchor>,
-    /// Move keyboard focus to the form's first field (the input picker) on
-    /// the next draw, after a row was selected.
-    focus_form: bool,
+pub(crate) struct PlaylistPanel(fm_ui_model::playlist_workflow::PlaylistPanelState);
+
+impl Deref for PlaylistPanel {
+    type Target = fm_ui_model::playlist_workflow::PlaylistPanelState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for PlaylistPanel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl PlaylistPanel {
@@ -189,49 +189,24 @@ impl PlaylistPanel {
     /// drops a selection whose entry is gone. Called every frame, whichever
     /// tab is shown, so the anchor is the moment the status arrived.
     pub(crate) fn sync(&mut self, state: &StudioUiState, now: Instant) {
-        let Some(playlist) = state
-            .project_state
-            .as_ref()
-            .and_then(fm_ui_model::ProjectState::playlist)
-        else {
-            self.anchor = None;
-            return;
-        };
-        if self
-            .anchor
-            .as_ref()
-            .is_none_or(|anchor| anchor.frame != playlist.frame || anchor.state != playlist.state)
-        {
-            self.anchor = Some(Anchor {
-                frame: playlist.frame,
-                state: playlist.state,
-                at: now,
-            });
-        }
-        if self
-            .selected
-            .is_some_and(|selected| index_of(playlist, selected).is_none())
-        {
-            self.selected = None;
-            if let Some(form) = &mut self.form {
-                form.editing = None;
-            }
-        }
+        self.0.sync(
+            state
+                .project_state
+                .as_ref()
+                .and_then(fm_ui_model::ProjectState::playlist),
+            now,
+        );
     }
 
     /// Selects `entry`, loads it into the form, and moves keyboard focus to
     /// the form's first field so the operator can edit it from the keyboard.
     pub(crate) fn select(&mut self, entry: &PlaylistEntrySpec, rate: FrameRate) {
-        self.selected = Some(entry.id);
-        self.form = Some(EntryForm::load(entry, rate));
-        self.focus_form = true;
+        self.0.select(entry, rate);
     }
 
     /// The engine frame now, extrapolated from the anchor.
     fn now_frame(&self, rate: FrameRate, now: Instant) -> Option<u64> {
-        self.anchor.as_ref().map(|anchor| {
-            estimated_frame(anchor.frame, now.saturating_duration_since(anchor.at), rate)
-        })
+        self.0.now_frame(rate, now)
     }
 
     #[allow(clippy::too_many_lines)] // one immediate-mode tab
@@ -341,15 +316,15 @@ impl PlaylistPanel {
             }
         }
         ui.add_space(6.0);
-        let form = self.form.get_or_insert_with(|| EntryForm::new(rate));
-        if form.editing.is_some() && self.selected.is_none() {
+        let form = self.0.form.get_or_insert_with(|| EntryForm::new(rate));
+        if form.editing.is_some() && self.0.selected.is_none() {
             form.editing = None;
         }
-        let focus = std::mem::take(&mut self.focus_form);
+        let focus = std::mem::take(&mut self.0.focus_form);
         if draw_entry_form(
             ui, form, playlist, rate, &names, edit, focus, scope, intents,
         ) {
-            self.selected = None;
+            self.0.selected = None;
             *form = EntryForm {
                 editing: None,
                 ..form.clone()
