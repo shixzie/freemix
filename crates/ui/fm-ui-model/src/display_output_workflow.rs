@@ -8,10 +8,12 @@
 
 use fm_protocol::{
     DisplayInventory, DisplayInventoryEntry, DisplayMode, DisplayOutputConfig, DisplayOutputSlot,
-    DisplaySelector, HdrCapability, HdrState, WaitReason, WireDisplayOutputState,
+    DisplayOutputSource, DisplaySelector, HdrCapability, HdrState, WaitReason,
+    WireDisplayOutputState,
 };
 use fm_types::OutputScaling;
 
+use crate::ClientView;
 use crate::health_presentation::HealthTone;
 use crate::i18n::{Arg, Locale, Msg};
 use crate::switching::StudioConnectionStatus;
@@ -392,6 +394,64 @@ pub fn slot_status(
     }
 }
 
+/// The operator label of one display-output source.
+#[must_use]
+pub fn source_label(l: Locale, view: &ClientView, source: DisplayOutputSource) -> String {
+    match source {
+        DisplayOutputSource::Program => l.text(Msg::DisplaySourceProgram).to_owned(),
+        DisplayOutputSource::Preview => l.text(Msg::DisplaySourcePreview).to_owned(),
+        DisplayOutputSource::Output(output) => view
+            .outputs
+            .iter()
+            .find(|status| status.output == output)
+            .map_or_else(|| output.to_string(), |status| status.name.clone()),
+        DisplayOutputSource::Multiview(slot) => l.format(
+            Msg::DisplaySourceMultiview,
+            &[("slot", Arg::Count(u64::from(slot)))],
+        ),
+        DisplayOutputSource::Confidence(slot) => l.format(
+            Msg::DisplaySourceConfidence,
+            &[("slot", Arg::Count(u64::from(slot)))],
+        ),
+    }
+}
+
+/// The listing label of one inventoried display, with its current mode.
+#[must_use]
+pub fn display_label(l: Locale, display: &DisplayInventoryEntry) -> String {
+    l.format(
+        Msg::DisplayEntry,
+        &[
+            ("name", Arg::Str(&display.name)),
+            ("mode", Arg::Str(&mode_text(display.current_mode))),
+        ],
+    )
+}
+
+/// The inventory summary line: unknown, no presenter, or the display count
+/// and any enumeration error.
+#[must_use]
+pub fn inventory_line(l: Locale, inventory: Option<&DisplayInventory>) -> String {
+    match inventory {
+        None => l.text(Msg::DisplayInventoryUnknown).to_owned(),
+        Some(inventory) if !inventory.presenter => {
+            l.text(Msg::DisplayInventoryNoPresenter).to_owned()
+        }
+        Some(inventory) => {
+            #[allow(clippy::cast_possible_truncation)] // at most 16 displays
+            let mut line = l.format(
+                Msg::DisplayInventoryCount,
+                &[("count", Arg::from(inventory.displays.len() as u32))],
+            );
+            if let Some(error) = &inventory.error {
+                line.push_str(". ");
+                line.push_str(&l.format(Msg::DisplayInventoryError, &[("error", Arg::Str(error))]));
+            }
+            line
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fm_protocol::{DisplayId, WireActiveDisplay};
@@ -647,5 +707,31 @@ mod tests {
             "Pantalla 2 por posición en el escritorio"
         );
         assert_eq!(hdr_capability_text(HdrCapability::Hdr), Msg::HdrCapHdr);
+    }
+
+    #[test]
+    fn inventory_lines_and_display_labels_word_each_state() {
+        let l = Locale::ENGLISH;
+        assert_eq!(
+            inventory_line(l, None),
+            l.text(Msg::DisplayInventoryUnknown)
+        );
+        let mut inventory = inventory();
+        assert_eq!(
+            display_label(l, &inventory.displays[2]),
+            "Wall · 1920×1080 @ 60 Hz"
+        );
+        assert_eq!(inventory_line(l, Some(&inventory)), "3 displays connected");
+        inventory.error = Some("permission denied".into());
+        let line = inventory_line(l, Some(&inventory));
+        assert!(line.starts_with("3 displays connected. "), "{line}");
+        assert!(line.contains("permission denied"), "{line}");
+        inventory.presenter = false;
+        assert_eq!(
+            inventory_line(l, Some(&inventory)),
+            l.text(Msg::DisplayInventoryNoPresenter)
+        );
+        let spanish = Locale::new(Language::Spanish);
+        assert_ne!(inventory_line(spanish, None), inventory_line(l, None));
     }
 }

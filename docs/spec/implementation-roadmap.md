@@ -174,7 +174,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   wording, health-alert threshold unit conversion/bounds, severity labels and
   refused-setting wording, strip-FX preset/band/plugin naming, stage summaries,
   plugin-status request ids, saved trim/softclip state and gain-reduction
-  readouts, and coalescing policies with headless tests.
+  readouts, display-output source/display/inventory labels, and coalescing
+  policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -261,10 +262,12 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   plugin naming, stage summaries, plugin-status ids, saved trim/softclip
   state and gain-reduction readouts are
   `fm_ui_model::strip_fx_workflow::*`, re-exported through the egui strip-FX
-  module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
-  discovery and thread plumbing, and remaining panel/form presentation
-  helpers; there is still one session, one pending-command queue and one
-  reducer.
+  module. Display-output source/display/inventory labels are part of
+  `fm_ui_model::display_output_workflow::*`, re-exported through the egui
+  display-outputs module. Remaining direct glue is keyboard/OSC drawing, OS
+  MIDI/HID port discovery and thread plumbing, and remaining panel/form
+  presentation helpers; there is still one session, one pending-command queue
+  and one reducer.
   Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
   so Program/Preview feed scenes start; `InputKind::Alias` and
   `InputKind::Color` remain refused.
@@ -287,7 +290,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 526 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 527 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,

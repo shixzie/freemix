@@ -17,13 +17,14 @@
 //! draft anyway).
 
 use egui::{Button, ComboBox, RichText, Ui, Vec2};
+#[cfg(test)]
+use fm_protocol::{DisplayInventory, DisplayInventoryEntry};
 use fm_protocol::{
-    DisplayInventory, DisplayInventoryEntry, DisplayMode, DisplayOutputConfig, DisplayOutputSlot,
-    DisplayOutputSource, DisplaySelector, HdrCapability, HdrRequest, ModeRequest,
-    WireDisplayOutputState,
+    DisplayMode, DisplayOutputConfig, DisplayOutputSlot, DisplayOutputSource, DisplaySelector,
+    HdrCapability, HdrRequest, ModeRequest, WireDisplayOutputState,
 };
 use fm_types::OutputScaling;
-use fm_ui_model::{ClientView, ControlPermission, InputGate};
+use fm_ui_model::{ControlPermission, InputGate};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::{self, Arg, Locale, Msg};
@@ -37,7 +38,8 @@ const DIALOG_WIDTH: f32 = 600.0;
 pub use fm_ui_model::display_output_workflow::DisplayOutputAnswer;
 pub(crate) use fm_ui_model::display_output_workflow::{Awaiting, DisplayOutputsDialog, SlotDraft};
 use fm_ui_model::display_output_workflow::{
-    hdr_capability_text, mode_text, resolve_display, scaling_text, selector_label,
+    display_label, hdr_capability_text, inventory_line, mode_text, resolve_display, scaling_text,
+    selector_label, source_label,
 };
 
 /// Applies `slot`'s draft through the shared dialog state machine, returning
@@ -138,57 +140,6 @@ fn slot_status(
     let (chip, tone, detail) =
         fm_ui_model::display_output_workflow::slot_status(l, connection, configured, state);
     (chip, tone.into(), detail)
-}
-
-fn source_label(l: Locale, view: &ClientView, source: DisplayOutputSource) -> String {
-    match source {
-        DisplayOutputSource::Program => l.text(Msg::DisplaySourceProgram).to_owned(),
-        DisplayOutputSource::Preview => l.text(Msg::DisplaySourcePreview).to_owned(),
-        DisplayOutputSource::Output(output) => view
-            .outputs
-            .iter()
-            .find(|status| status.output == output)
-            .map_or_else(|| output.to_string(), |status| status.name.clone()),
-        DisplayOutputSource::Multiview(slot) => l.format(
-            Msg::DisplaySourceMultiview,
-            &[("slot", Arg::Count(u64::from(slot)))],
-        ),
-        DisplayOutputSource::Confidence(slot) => l.format(
-            Msg::DisplaySourceConfidence,
-            &[("slot", Arg::Count(u64::from(slot)))],
-        ),
-    }
-}
-
-fn display_label(l: Locale, display: &DisplayInventoryEntry) -> String {
-    l.format(
-        Msg::DisplayEntry,
-        &[
-            ("name", Arg::Str(&display.name)),
-            ("mode", Arg::Str(&mode_text(display.current_mode))),
-        ],
-    )
-}
-
-fn inventory_line(l: Locale, inventory: Option<&DisplayInventory>) -> String {
-    match inventory {
-        None => l.text(Msg::DisplayInventoryUnknown).to_owned(),
-        Some(inventory) if !inventory.presenter => {
-            l.text(Msg::DisplayInventoryNoPresenter).to_owned()
-        }
-        Some(inventory) => {
-            #[allow(clippy::cast_possible_truncation)] // at most 16 displays
-            let mut line = l.format(
-                Msg::DisplayInventoryCount,
-                &[("count", Arg::from(inventory.displays.len() as u32))],
-            );
-            if let Some(error) = &inventory.error {
-                line.push_str(". ");
-                line.push_str(&l.format(Msg::DisplayInventoryError, &[("error", Arg::Str(error))]));
-            }
-            line
-        }
-    }
 }
 
 impl StudioShell {
