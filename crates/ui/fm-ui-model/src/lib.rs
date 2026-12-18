@@ -87,6 +87,7 @@ pub mod selection;
 pub mod shortcut_keys;
 pub mod shortcut_workflow;
 pub mod shortcuts;
+pub mod still_input_workflow;
 pub mod strip_dsp;
 pub mod switching;
 pub mod title_animation;
