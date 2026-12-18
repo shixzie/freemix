@@ -8,11 +8,12 @@
 
 use std::collections::BTreeSet;
 
-use fm_protocol::{ScriptFailureKind, ScriptStatus};
+use fm_protocol::{CueListStatus, ScriptFailureKind, ScriptRunStatus, ScriptStatus, WireCueAction};
 
+use crate::ProjectState;
 use crate::ScriptRunReport;
 use crate::i18n::{Arg, Locale, Msg};
-use crate::script_workflow::ScriptDraft;
+use crate::script_workflow::{ScriptDraft, ScriptRunTable};
 
 /// Refusal identifiers remembered so each is read once.
 const SEEN_REFUSALS: usize = 32;
@@ -208,6 +209,49 @@ pub fn last_run(
         .or_else(|| ran.map(LastRun::Ran))
 }
 
+/// Script `script`'s replicated run state (Protocol 2.62).
+#[must_use]
+pub fn run_status(project: Option<&ProjectState>, script: u64) -> ScriptRunStatus {
+    project.map_or(ScriptRunStatus::Idle, |project| {
+        project.script_run_status(script)
+    })
+}
+
+/// Every script run that waits or failed, in run order (Protocol 2.69).
+#[must_use]
+pub fn active_runs(table: &ScriptRunTable) -> Vec<(u64, ScriptRunStatus)> {
+    table.active_runs()
+}
+
+/// Whether script `script`'s run is paused at a wait.
+#[must_use]
+pub fn paused(table: &ScriptRunTable, script: u64) -> bool {
+    matches!(table.status(script), ScriptRunStatus::Waiting { .. })
+}
+
+/// How many script runs are paused at a wait.
+#[must_use]
+pub fn paused_count(table: &ScriptRunTable) -> usize {
+    table.waiting_count()
+}
+
+/// The replicated scripts, empty before a snapshot.
+#[must_use]
+pub fn replicated_scripts(project: Option<&ProjectState>) -> &[ScriptStatus] {
+    project.map_or(&[][..], ProjectState::scripts)
+}
+
+/// Whether a cue list runs script `script` (Protocol 2.60): the authority
+/// refuses to remove it.
+#[must_use]
+pub fn run_by_cue(cue_lists: &[CueListStatus], script: u64) -> bool {
+    cue_lists
+        .iter()
+        .flat_map(|list| &list.spec.cues)
+        .flat_map(|cue| &cue.actions)
+        .any(|action| matches!(action, WireCueAction::RunScript { script: run } if *run == script))
+}
+
 #[cfg(test)]
 mod tests {
     use fm_protocol::ScriptSpec;
@@ -397,5 +441,61 @@ mod tests {
         // The oldest identifier fell out, so a repeat is new again.
         assert!(window.note_refusal("c1"));
         assert!(!window.note_refusal("c1"));
+    }
+    #[test]
+    fn run_state_queries_reduce_run_tables_and_cue_lists() {
+        let table = ScriptRunTable::from_entries([
+            (
+                7,
+                ScriptRunStatus::Waiting {
+                    run: 7,
+                    started_frame: 10,
+                    due_frame: 20,
+                    waits: 1,
+                    wait_frames: 10,
+                    line: 1,
+                },
+            ),
+            (
+                8,
+                ScriptRunStatus::Faulted {
+                    run: 8,
+                    frame: 30,
+                    failure: ScriptFailureKind::Refused,
+                    line: 2,
+                    column: 1,
+                    detail: fm_protocol::FaultDetail {
+                        reason: None,
+                        message: "refused".into(),
+                    },
+                },
+            ),
+        ]);
+        let active = active_runs(&table);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].0, 7);
+        assert_eq!(active[1].0, 8);
+        assert!(paused(&table, 7));
+        assert!(!paused(&table, 8));
+        assert!(!paused(&table, 9));
+        assert_eq!(paused_count(&table), 1);
+        assert_eq!(run_status(None, 1), ScriptRunStatus::Idle);
+        assert!(replicated_scripts(None).is_empty());
+        let cue_lists = [CueListStatus {
+            id: 1,
+            spec: fm_protocol::CueListSpec {
+                name: "List".into(),
+                cues: vec![fm_protocol::WireCue {
+                    id: 1,
+                    name: "Run".into(),
+                    auto_follow: false,
+                    actions: vec![WireCueAction::RunScript { script: 5 }],
+                }],
+            },
+            state: fm_protocol::CueRunStatus::default(),
+        }];
+        assert!(run_by_cue(&cue_lists, 5));
+        assert!(!run_by_cue(&cue_lists, 6));
+        assert!(!run_by_cue(&[], 5));
     }
 }

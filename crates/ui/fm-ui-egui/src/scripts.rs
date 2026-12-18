@@ -45,6 +45,11 @@ use fm_ui_model::script_window::last_run as model_last_run;
 pub(crate) use fm_ui_model::script_window::{
     LastRun, RunFailure, ScriptWindowState as ScriptsWindow,
 };
+use fm_ui_model::script_window::{
+    active_runs as model_active_runs, paused as model_paused, paused_count as model_paused_count,
+    replicated_scripts as model_replicated_scripts, run_by_cue as model_run_by_cue,
+    run_status as model_run_status,
+};
 use fm_ui_model::script_workflow::{
     ScriptContext, ScriptDraft, ScriptGate, ScriptIntent as ScriptWorkflowIntent, ScriptRefusal,
     ScriptRunTable, remove_block as model_remove_block,
@@ -252,51 +257,39 @@ fn forget_superseded_failure(window: &mut ScriptsWindow, state: &StudioUiState) 
 /// Script `script`'s replicated run state (Protocol 2.62).
 #[must_use]
 pub fn run_status(state: &StudioUiState, script: u64) -> ScriptRunStatus {
-    state
-        .project_state
-        .as_ref()
-        .map_or(ScriptRunStatus::Idle, |project| {
-            project.script_run_status(script)
-        })
+    model_run_status(state.project_state.as_ref(), script)
 }
 
 /// Every script run that waits or failed, in run order (Protocol 2.69).
 fn active_runs(state: &StudioUiState) -> Vec<(u64, ScriptRunStatus)> {
-    run_table(state).active_runs()
+    model_active_runs(&run_table(state))
 }
 
 /// Whether script `script`'s run is paused at a wait.
 fn paused(state: &StudioUiState, script: u64) -> bool {
-    matches!(
-        run_table(state).status(script),
-        ScriptRunStatus::Waiting { .. }
-    )
+    model_paused(&run_table(state), script)
 }
 
 /// How many script runs are paused at a wait.
 fn paused_count(state: &StudioUiState) -> usize {
-    run_table(state).waiting_count()
+    model_paused_count(&run_table(state))
 }
 
 fn replicated(state: &StudioUiState) -> &[ScriptStatus] {
-    state
-        .project_state
-        .as_ref()
-        .map_or(&[][..], fm_ui_model::ProjectState::scripts)
+    model_replicated_scripts(state.project_state.as_ref())
 }
 
 /// Whether a cue list runs script `script` (Protocol 2.60): the authority
 /// refuses to remove it.
 #[must_use]
 pub fn run_by_cue(state: &StudioUiState, script: u64) -> bool {
-    state.project_state.as_ref().is_some_and(|project| {
-        project
-            .cue_lists()
-            .iter()
-            .flat_map(|list| &list.spec.cues)
-            .flat_map(|cue| &cue.actions)
-            .any(|action| matches!(action, fm_protocol::WireCueAction::RunScript { script: run } if *run == script))
-    })
+    model_run_by_cue(
+        state
+            .project_state
+            .as_ref()
+            .map_or(&[][..], fm_ui_model::ProjectState::cue_lists),
+        script,
+    )
 }
 
 /// Why the draft cannot be saved, if it cannot.

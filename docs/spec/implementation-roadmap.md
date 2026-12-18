@@ -198,7 +198,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   row clause trimming and extras layout geometry, script run failure-detail
   extraction and localized fault-detail wording, script save/remove/run gate
   decisions and run validation, Scripts window draft/echo/failure/last-run
-  state, cue control/edit/chain/GO/remove blocks and
+  state and run-state/cue-usage queries, cue control/edit/chain/GO/remove
+  blocks and
   cue-list presentation, document page strip/request deduplication, state
   chips and sentence casing, Stinger slot readiness/card click and tooltip
   wording, editor media choice, replicated/default slot summaries and
@@ -369,7 +370,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 603 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 604 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,
