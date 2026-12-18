@@ -371,9 +371,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   and countdowns, transport/list edits, transition wording and selected-row/
   form/countdown-anchor panel state are
   `fm_ui_model::playlist_workflow::*` and re-exported through the egui
-  playlist module while drawing stays in egui. Health-alert unit conversion/bounds, severity labels and
-  refused-setting wording are `fm_ui_model::health_alert_workflow::*`,
-  re-exported through the egui health-alerts module. Strip-FX preset/band/
+  playlist module while drawing stays in egui. Health-alert unit
+  conversion/bounds, severity labels and refused-setting wording, the
+  window state, alert/rule-edit gating and acknowledge/silence action
+  timing are `fm_ui_model::health_alert_workflow::*`, re-exported through
+  the egui health-alerts module. Strip-FX preset/band/
   plugin naming, stage summaries, plugin-status ids, saved trim/softclip
   state and gain-reduction readouts are
   `fm_ui_model::strip_fx_workflow::*`, re-exported through the egui strip-FX
@@ -435,7 +437,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 648 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 649 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

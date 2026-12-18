@@ -20,10 +20,11 @@ use fm_protocol::{
     AlertReading, AlertRuleSetting, AlertSeverity, DaemonHealth, HealthAlertAction,
     HealthAlertRule, MAX_ALERT_HOLD_MS,
 };
+pub(crate) use fm_ui_model::health_alert_workflow::HealthAlertsWindow;
 use fm_ui_model::health_alert_workflow::{
-    display_value, hold_ms, milli_value, rule_error_text, severity_label, unit,
+    acknowledge_action, alert_block_reason as model_alert_block_reason, display_value, hold_ms,
+    milli_value, rule_edit_block_reason, rule_error_text, severity_label, silence_action, unit,
 };
-use fm_ui_model::{ControlPermission, InputGate};
 
 use crate::daemon_health_ui::{alert_text, rule_word};
 use crate::gating::Hint;
@@ -32,29 +33,11 @@ use crate::theme::{Tone, card, muted_color, status_chip};
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 620.0;
-/// How long the Acknowledge key acknowledges a firing alert.
-pub(crate) const ACKNOWLEDGE_MINUTES: u64 = 15;
-/// How long the Silence key silences a rule.
-pub(crate) const SILENCE_MINUTES: u64 = 60;
-
-/// Whether the window is open.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct HealthAlertsWindow {
-    pub(crate) open: bool,
-}
 
 /// Why no alert key works now, in English (see [`l10n::disabled_text`]):
 /// the session gates for transition authority, then a missing health report.
 pub(crate) fn alert_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if let Some(refusal) = InputGate::from_control(state.control_gate())
-        .permission_refusal(ControlPermission::Transition)
-    {
-        return Some(refusal.english());
-    }
-    state
-        .health
-        .is_none()
-        .then_some(Msg::HealthAlertsReasonNoReport.en())
+    model_alert_block_reason(state.control_gate(), state.health.is_some())
 }
 
 /// The intent one setting change sends.
@@ -87,7 +70,7 @@ impl StudioShell {
             |ui| draw_contents(ui, state, intents),
         );
         if close {
-            self.health_alerts.open = false;
+            self.health_alerts.close();
         }
     }
 }
@@ -102,10 +85,7 @@ fn draw_contents(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<StudioInt
     );
     ui.add_space(6.0);
     let blocked = alert_block_reason(state);
-    let edit = InputGate::from_control(state.control_gate())
-        .permission_refusal(ControlPermission::EditProject)
-        .map(fm_ui_model::Refusal::english)
-        .or_else(|| crate::stinger_edit_lock_reason(state));
+    let edit = rule_edit_block_reason(state.control_gate(), state.view.as_ref());
     let health = state.health.as_ref().map(|status| &status.health);
     let settings = state
         .view
@@ -375,12 +355,7 @@ fn draw_rule(
             )
             .clicked()
         {
-            intents.push(alert_intent(
-                rule,
-                HealthAlertAction::Acknowledge {
-                    duration_ms: ACKNOWLEDGE_MINUTES * 60_000,
-                },
-            ));
+            intents.push(alert_intent(rule, acknowledge_action()));
         }
         if ui
             .add_enabled(
@@ -393,12 +368,7 @@ fn draw_rule(
             )
             .clicked()
         {
-            intents.push(alert_intent(
-                rule,
-                HealthAlertAction::Silence {
-                    duration_ms: SILENCE_MINUTES * 60_000,
-                },
-            ));
+            intents.push(alert_intent(rule, silence_action()));
         }
         let unsilence = blocked.or_else(|| {
             silence

@@ -6,10 +6,76 @@
 //! identical bounds and wording.
 
 use fm_protocol::{
-    AlertReading, AlertRuleError, AlertSeverity, HealthAlertRule, MAX_ALERT_HOLD_MS,
+    AlertReading, AlertRuleError, AlertSeverity, HealthAlertAction, HealthAlertRule,
+    MAX_ALERT_HOLD_MS,
 };
 
+use crate::ClientView;
+use crate::edit_history::stinger_edit_lock_reason;
 use crate::i18n::Msg;
+use crate::input_workflow::InputGate;
+use crate::switching::{ControlGate, ControlPermission};
+
+/// How long the Acknowledge key acknowledges a firing alert.
+pub const ACKNOWLEDGE_MINUTES: u64 = 15;
+/// How long the Silence key silences a rule.
+pub const SILENCE_MINUTES: u64 = 60;
+
+/// Whether the Health alerts window is open.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HealthAlertsWindow {
+    pub open: bool,
+}
+
+impl HealthAlertsWindow {
+    /// Closes the Health alerts window.
+    pub fn close(&mut self) {
+        self.open = false;
+    }
+}
+
+/// Why no alert key works now: the session gates for transition authority,
+/// then a missing health report.
+#[must_use]
+pub fn alert_block_reason(gate: ControlGate, has_report: bool) -> Option<&'static str> {
+    if let Some(refusal) =
+        InputGate::from_control(gate).permission_refusal(ControlPermission::Transition)
+    {
+        return Some(refusal.english());
+    }
+    (!has_report).then_some(Msg::HealthAlertsReasonNoReport.en())
+}
+
+/// Why alert-rule setting fields are unavailable: the project-edit permission
+/// gate, then the project padlock.
+#[must_use]
+pub fn rule_edit_block_reason(
+    gate: ControlGate,
+    view: Option<&ClientView>,
+) -> Option<&'static str> {
+    if let Some(refusal) =
+        InputGate::from_control(gate).permission_refusal(ControlPermission::EditProject)
+    {
+        return Some(refusal.english());
+    }
+    stinger_edit_lock_reason(view)
+}
+
+/// The Acknowledge request for a firing alert.
+#[must_use]
+pub const fn acknowledge_action() -> HealthAlertAction {
+    HealthAlertAction::Acknowledge {
+        duration_ms: ACKNOWLEDGE_MINUTES * 60_000,
+    }
+}
+
+/// The Silence request for a rule.
+#[must_use]
+pub const fn silence_action() -> HealthAlertAction {
+    HealthAlertAction::Silence {
+        duration_ms: SILENCE_MINUTES * 60_000,
+    }
+}
 
 /// A threshold (the reading times 1000) in the unit the window shows it.
 #[must_use]
@@ -124,6 +190,53 @@ mod tests {
             rule_error_text(HealthAlertRule::OutputFailed, AlertRuleError::Hold),
             Msg::HealthRuleRefusedRange
         );
+    }
+
+    #[test]
+    fn window_gating_and_actions_use_the_shared_rules() {
+        let ready = ControlGate::new(
+            crate::StudioConnectionStatus::Ready,
+            true,
+            crate::SessionPermissions::all(),
+        );
+        let disconnected = ControlGate::new(
+            crate::StudioConnectionStatus::Disconnected,
+            false,
+            crate::SessionPermissions::all(),
+        );
+        assert!(alert_block_reason(disconnected, true).is_some());
+        assert_eq!(
+            alert_block_reason(ready, false),
+            Some(Msg::HealthAlertsReasonNoReport.en())
+        );
+        assert_eq!(alert_block_reason(ready, true), None);
+        assert_eq!(rule_edit_block_reason(ready, None), None);
+        let no_edit = ControlGate::new(
+            crate::StudioConnectionStatus::Ready,
+            true,
+            crate::SessionPermissions::none(),
+        );
+        assert_eq!(
+            rule_edit_block_reason(no_edit, None),
+            Some(crate::Refusal::PermissionDenied(ControlPermission::EditProject).english())
+        );
+        assert_eq!(
+            acknowledge_action(),
+            HealthAlertAction::Acknowledge {
+                duration_ms: ACKNOWLEDGE_MINUTES * 60_000,
+            }
+        );
+        assert_eq!(
+            silence_action(),
+            HealthAlertAction::Silence {
+                duration_ms: SILENCE_MINUTES * 60_000,
+            }
+        );
+        let mut window = HealthAlertsWindow::default();
+        assert!(!window.open);
+        window.open = true;
+        window.close();
+        assert!(!window.open);
     }
 
     #[test]
