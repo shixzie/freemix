@@ -372,7 +372,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   plugin naming, stage summaries, plugin-status ids, saved trim/softclip
   state and gain-reduction readouts are
   `fm_ui_model::strip_fx_workflow::*`, re-exported through the egui strip-FX
-  module. Display-output source/display/inventory labels are part of
+  module; the FX window's binding/clipboard state and throttled plugin-status
+  requests live in `fm_ui_model::strip_dsp::StripFxPanel`. Display-output
+  source/display/inventory labels are part of
   `fm_ui_model::display_output_workflow::*`, re-exported through the egui
   display-outputs module. Transition mix/overlay naming, manual effect/kind
   helpers, T-bar summaries and labels are
@@ -428,7 +430,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 644 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 645 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

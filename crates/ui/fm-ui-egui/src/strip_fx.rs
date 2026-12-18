@@ -15,7 +15,7 @@
 //! into one undo step, and the window shows the draft until the authority
 //! reports it.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use egui::{
     Align2, Color32, CornerRadius, DragValue, FontFamily, FontId, Rect, RichText, Sense, Stroke,
@@ -36,7 +36,8 @@ use fm_types::strip_dsp::{
 use fm_ui_model::mixer::{
     MAX_GAIN_MILLIDB, MIN_GAIN_MILLIDB, MixerGate, MixerIntent, mixer_availability,
 };
-use fm_ui_model::strip_dsp::{DRAG_SEND_INTERVAL, StripDspBinding, response_db};
+pub(crate) use fm_ui_model::strip_dsp::StripFxPanel;
+use fm_ui_model::strip_dsp::{DRAG_SEND_INTERVAL, response_db};
 pub(crate) use fm_ui_model::strip_fx_workflow::{
     PRESETS, gr_readout, kind_name, plugin_status_request_id, preset_name, short_plugin,
     softclip_millidb, stage_summary, trim_millidb,
@@ -73,73 +74,6 @@ const BAND_COLORS: [Color32; 5] = [
     Color32::from_rgb(82, 168, 232),
     Color32::from_rgb(178, 124, 232),
 ];
-/// The FX window's local state: the chain it edits, the copied chain, and
-/// when its plugin status was last asked for.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StripFxPanel {
-    binding: Option<StripDspBinding>,
-    clipboard: Option<StripDsp>,
-    /// The target and time of the last plugin status request, so a repaint
-    /// does not flood the server.
-    plugin_status: Option<(StripDspTarget, Instant)>,
-}
-
-impl StripFxPanel {
-    /// Opens the window on `target`'s chain (keeping a draft of the same
-    /// chain).
-    pub(crate) fn open(&mut self, target: StripDspTarget) {
-        if self
-            .binding
-            .as_ref()
-            .is_none_or(|binding| binding.target() != target)
-        {
-            self.binding = Some(StripDspBinding::new(target));
-        }
-    }
-
-    /// The chain the window edits, while open.
-    #[must_use]
-    pub(crate) fn target(&self) -> Option<StripDspTarget> {
-        self.binding.as_ref().map(StripDspBinding::target)
-    }
-
-    /// Asks for `target`'s plugin status when the panel opens or after an
-    /// edit; a two-second throttle refreshes an open panel without flooding
-    /// the server.
-    pub(crate) fn request_plugin_status(
-        &mut self,
-        target: StripDspTarget,
-        intents: &mut Vec<StudioIntent>,
-    ) {
-        let now = Instant::now();
-        let due = self.plugin_status.is_none_or(|(sent_target, sent_at)| {
-            sent_target != target || now.duration_since(sent_at) >= Duration::from_secs(2)
-        });
-        if !due {
-            return;
-        }
-        self.plugin_status = Some((target, now));
-        intents.push(StudioIntent::AudioPluginStatus(
-            fm_protocol::AudioPluginStatusRequest {
-                request_id: plugin_status_request_id(target),
-                target: fm_ui_model::strip_dsp::wire_target(target),
-            },
-        ));
-    }
-
-    /// Copies `chain` for a later paste.
-    pub(crate) const fn copy(&mut self, chain: StripDsp) {
-        self.clipboard = Some(chain);
-    }
-
-    /// The copied chain, if any.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn clipboard(&self) -> Option<&StripDsp> {
-        self.clipboard.as_ref()
-    }
-}
-
 fn target_name(l: Locale, state: &StudioUiState, target: StripDspTarget) -> String {
     match target {
         StripDspTarget::Master => l.text(Msg::FxMasterName).to_owned(),
@@ -228,7 +162,9 @@ impl StudioShell {
             Msg::FxWindowTitle,
             &[("strip", Arg::Str(&target_name(l, state, target)))],
         );
-        self.strip_fx.request_plugin_status(target, intents);
+        if let Some(request) = self.strip_fx.plugin_status_request(target, Instant::now()) {
+            intents.push(StudioIntent::AudioPluginStatus(request));
+        }
         let gr = reductions(state, target);
         let loudness = crate::mixer::loudness_for(state, target);
         let clipboard = self.strip_fx.clipboard;
