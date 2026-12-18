@@ -118,6 +118,7 @@ pub mod title_draft_workflow;
 pub mod title_editor;
 pub mod title_presentation;
 pub mod title_workflow;
+pub mod toast_queue;
 pub mod transition_workflow;
 pub mod web_access_workflow;
 

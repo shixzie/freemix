@@ -1081,12 +1081,7 @@ pub enum ExternalStudioAction {
     CancelManualTransition,
 }
 
-/// Owned render input for a terminally uncertain command.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TerminalUncertaintyNotice {
-    pub command_id: String,
-    pub received_command_id: String,
-}
+pub use fm_ui_model::toast_queue::TerminalUncertaintyNotice;
 
 pub use fm_ui_model::recorder_track_workflow::{
     RecorderTrackBus, RecorderTrackFileState, RecorderTrackFileView, RecorderTrackLayout,
@@ -3387,7 +3382,7 @@ impl StudioShell {
             }) {
                 self.toasts.acknowledge_refusal(command_id);
             } else {
-                self.toasts.acknowledge_error(state.error.as_ref());
+                self.toasts.acknowledge_error(state.error.as_deref());
             }
         }
         self.toasts.observe(state);
