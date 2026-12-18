@@ -136,8 +136,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `script_window.rs`,
   `media_list_workflow.rs`, `media_presentation.rs`, `title_draft_workflow.rs`,
   `title_presentation.rs`, `script_presentation.rs`,
-  `replay_workflow.rs`, `web_access_workflow.rs`, `playlist_workflow.rs` and
-  `toast_queue.rs`, `transition_workflow.rs` provide typed intents, gates/refusals, exact
+  `replay_workflow.rs`, `web_access_workflow.rs`, `playlist_workflow.rs`,
+  `toast_queue.rs`, `transition_workflow.rs` and `workspace_presentation.rs` provide typed intents, gates/refusals, exact
   payload mapping and validation, pending/preview/draft/run/feedback state,
   secondary-mix draft defaults/validation/source and live-summary helpers,
   display-scale/contrast preferences and preference entries, safe-area guide
@@ -365,7 +365,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   selection over error/refusal remainder, uncertainties, notices and
   connection state is `fm_ui_model::chrome_presentation::status_message`
   (`StatusInput`/`StatusTone`), with egui mapping the tone to its palette.
-  Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
+  Workspace split extents, drop-zone hit testing/no-op drops, group/zone
+  titles, tab fitting, and monitor-well fit/offset/meter-strip geometry and
+  monitor header/meter constants are `fm_ui_model::workspace_presentation::*`
+  and `fm_ui_model::monitor_presentation::*`, re-exported through the egui
+  workspace/monitor modules. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
   discovery and thread plumbing, and remaining panel/form presentation
   helpers and mixer state adapters; there is still one session, one
   pending-command queue and one reducer.
@@ -393,7 +397,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 624 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 627 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
@@ -410,7 +414,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `script_presentation`, `script_window`, `replay_workflow`, `web_access_workflow`,
   `playlist_workflow`, `health_alert_workflow`,
   `strip_fx_workflow`, `transition_workflow`, `cue_note_workflow`, `mixer`,
-  `mixer_presentation`, `output_workflow`, `toast_queue`,
+  `mixer_presentation`, `output_workflow`, `toast_queue`, `workspace_presentation`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
   and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 544

@@ -17,9 +17,11 @@ use egui::{
 };
 use fm_protocol::{MonitorFrameOrigin, MonitorImage, MonitorTap, WireInputId};
 pub(crate) use fm_ui_model::monitor_frames::MonitorTapStatus;
+#[cfg(test)]
+pub(crate) use fm_ui_model::monitor_presentation::monitor_video_height;
 pub(crate) use fm_ui_model::monitor_presentation::{
-    Bus, DEFAULT_CANVAS, FrameFacts, PictureMode, fallback_input_name, input_name, label_for_input,
-    monitor_caption_for_state, monitor_video_height,
+    Bus, DEFAULT_CANVAS, FrameFacts, MONITOR_HEADER_HEIGHT, MONITOR_METER_HEIGHT, PictureMode,
+    fallback_input_name, input_name, label_for_input, monitor_caption_for_state,
 };
 #[cfg(test)]
 pub(crate) use fm_ui_model::monitor_presentation::{
@@ -44,9 +46,6 @@ pub(crate) const MONITOR_STALE_AFTER: Duration = Duration::from_millis(MONITOR_S
 /// Repaint cadence while any monitor shows a frame, so staleness is noticed
 /// even when no new state arrives.
 pub(crate) const MONITOR_REPAINT_INTERVAL: Duration = Duration::from_millis(250);
-
-/// Height of the tally-colored header strip above each monitor.
-pub(crate) const MONITOR_HEADER_HEIGHT: f32 = 26.0;
 
 /// The tally colour of a monitor well's bus.
 fn bus_color(bus: Bus) -> Color32 {
@@ -788,10 +787,6 @@ pub(crate) fn draw_monitor(
     };
     response.on_hover_text(tooltip);
 }
-
-/// Height of the audio level strip under a monitor in a tile taller than
-/// the picture needs.
-pub(crate) const MONITOR_METER_HEIGHT: f32 = 34.0;
 
 /// The dB marks along a monitor's level strip.
 const METER_MARKS: [i32; 6] = [-50, -40, -30, -20, -10, 0];

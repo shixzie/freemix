@@ -19,6 +19,14 @@ use egui::{
 };
 use fm_protocol::MonitorTap;
 use fm_ui_model::i18n::{Arg, Msg};
+pub(crate) use fm_ui_model::workspace_presentation::{
+    DragSource, GAP, TAB_BAR_HEIGHT, first_extent, fit_tabs, group_title, zone_title,
+};
+use fm_ui_model::workspace_presentation::{
+    drop_is_noop as model_drop_is_noop, drop_zone as model_drop_zone,
+    monitor_fit as model_monitor_fit, monitor_meters_fit as model_monitor_meters_fit,
+    monitor_offset as model_monitor_offset,
+};
 
 use crate::dock::{
     Axis, DockLayout, DockNode, DropZone, LayoutPreset, MAX_RATIO, MIN_RATIO, NamedLayout,
@@ -36,10 +44,6 @@ use crate::{
     mixer, overlays, panels, stinger_config, transitions,
 };
 
-/// Height of a tile's tab bar.
-pub(crate) const TAB_BAR_HEIGHT: f32 = 26.0;
-/// Width of the gap between tiles, which is also the splitter handle.
-pub(crate) const GAP: f32 = 8.0;
 /// Inner margin of a tile's body.
 const TILE_PADDING: f32 = 8.0;
 /// Side of a tab bar icon key.
@@ -57,15 +61,6 @@ const DOCK_ZONES: [DropZone; 5] = [
     DropZone::Bottom,
 ];
 
-/// What a drag in the workspace carries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DragSource {
-    /// One panel, dragged by its tab.
-    Tab(PanelId),
-    /// The whole tab group holding this panel, dragged by its grip.
-    Group(PanelId),
-}
-
 /// Where a popped-out panel would dock, previewed in the main window
 /// while its window's grip is dragged over it or a Dock back to… place
 /// is hovered.
@@ -76,35 +71,11 @@ pub(crate) struct RemoteDrop {
     pub(crate) zone: DropZone,
 }
 
-/// The menu name of a docked tab group: its panels' titles.
-fn group_title(l: Locale, panels: &[PanelId]) -> String {
-    panels
-        .iter()
-        .map(|panel| l.text(panel.title()))
-        .collect::<Vec<_>>()
-        .join(" · ")
-}
-
-const fn zone_title(zone: DropZone) -> Msg {
-    match zone {
-        DropZone::Center => Msg::DockZoneCenter,
-        DropZone::Left => Msg::DockZoneLeft,
-        DropZone::Right => Msg::DockZoneRight,
-        DropZone::Top => Msg::DockZoneTop,
-        DropZone::Bottom => Msg::DockZoneBottom,
-    }
-}
-
 /// Whether dropping `source` at `zone` of `tile` would change nothing:
 /// a group onto itself, or a lone tab onto its own tile or a tab into its
 /// own group.
 pub(crate) fn drop_is_noop(source: DragSource, tile: &Tile, zone: DropZone) -> bool {
-    match source {
-        DragSource::Tab(panel) => {
-            tile.panels.contains(&panel) && (tile.panels.len() == 1 || zone == DropZone::Center)
-        }
-        DragSource::Group(panel) => tile.panels.contains(&panel),
-    }
+    model_drop_is_noop(source, &tile.panels, zone)
 }
 
 /// `pos` in a popped-out window's points as a position in the main
@@ -281,22 +252,6 @@ pub(crate) fn min_size(node: &DockNode) -> Vec2 {
     }
 }
 
-/// The first child's extent of a split `extent` long: its ratio, kept
-/// within both children's minimums when they fit, else shared in
-/// proportion to them.
-pub(crate) fn first_extent(extent: f32, ratio: u16, min_first: f32, min_second: f32) -> f32 {
-    let available = (extent - GAP).max(0.0);
-    if min_first + min_second <= available {
-        (available * f32::from(ratio) / 1_000.0)
-            .clamp(min_first, available - min_second)
-            .round()
-    } else if min_first + min_second > 0.0 {
-        (available * min_first / (min_first + min_second)).round()
-    } else {
-        (available / 2.0).round()
-    }
-}
-
 /// Lays `node` out over `rect`: every tab group's rect and every split's
 /// handle.
 pub(crate) fn layout_tiles(node: &DockNode, rect: Rect) -> (Vec<Tile>, Vec<Splitter>) {
@@ -376,24 +331,14 @@ pub(crate) fn layout_tiles(node: &DockNode, rect: Rect) -> (Vec<Tile>, Vec<Split
 /// Where a tab dropped at `pos` over `rect` lands: the middle (or the tab
 /// bar) tabs it in, else the nearest edge splits beside it.
 pub(crate) fn drop_zone(rect: Rect, pos: Pos2) -> DropZone {
-    if pos.y < rect.top() + TAB_BAR_HEIGHT {
-        return DropZone::Center;
-    }
-    let u = (pos.x - rect.left()) / rect.width().max(1.0);
-    let v = (pos.y - rect.top()) / rect.height().max(1.0);
-    if (0.3..=0.7).contains(&u) && (0.3..=0.7).contains(&v) {
-        return DropZone::Center;
-    }
-    let edges = [
-        (u, DropZone::Left),
-        (1.0 - u, DropZone::Right),
-        (v, DropZone::Top),
-        (1.0 - v, DropZone::Bottom),
-    ];
-    edges
-        .into_iter()
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map_or(DropZone::Center, |(_, zone)| zone)
+    model_drop_zone(
+        rect.left(),
+        rect.top(),
+        rect.width(),
+        rect.height(),
+        pos.x,
+        pos.y,
+    )
 }
 
 /// The part of `rect` a drop at `zone` would give the panel.
@@ -412,34 +357,19 @@ pub(crate) fn zone_preview(rect: Rect, zone: DropZone) -> Rect {
 /// (header included): the canvas shape is kept, so a 16:9 canvas shows
 /// 16:9 whatever the tile's shape, letterboxed in the spare room.
 pub(crate) fn monitor_fit(size: Vec2, canvas: (u16, u16)) -> (f32, f32) {
-    let (canvas_width, canvas_height) = if canvas.0 == 0 || canvas.1 == 0 {
-        monitors::DEFAULT_CANVAS
-    } else {
-        canvas
-    };
-    let aspect = f32::from(canvas_width) / f32::from(canvas_height);
-    let video_budget = (size.y - monitors::MONITOR_HEADER_HEIGHT).max(40.0);
-    let width = size.x.min(video_budget * aspect).floor().max(80.0);
-    (
-        width,
-        monitors::monitor_video_height(width, canvas, video_budget),
-    )
+    model_monitor_fit(size.x, size.y, canvas)
 }
 
 /// Where a monitor well `(width, video_height)` sits in a body `size`:
 /// its left and top offsets, centring it both ways.
 pub(crate) fn monitor_offset(size: Vec2, (width, video_height): (f32, f32)) -> (f32, f32) {
-    let height = video_height + monitors::MONITOR_HEADER_HEIGHT;
-    (
-        ((size.x - width) / 2.0).max(0.0).floor(),
-        ((size.y - height) / 2.0).max(0.0).floor(),
-    )
+    model_monitor_offset(size.x, size.y, width, video_height)
 }
 
 /// Whether a monitor body `size` has room under a well `video_height`
 /// tall for the level strip, with some band left over.
 pub(crate) fn monitor_meters_fit(size: Vec2, video_height: f32) -> bool {
-    size.y - monitors::MONITOR_HEADER_HEIGHT - video_height >= monitors::MONITOR_METER_HEIGHT + 24.0
+    model_monitor_meters_fit(size.y, video_height)
 }
 
 /// The meter channels a monitor's level strip shows: Program's master mix,
@@ -497,52 +427,6 @@ fn transition_column(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
         ui.add_space((spare / 2.0).floor());
         fixed_width_column(ui, width, add);
     });
-}
-
-/// The tabs a group's tab bar shows: each tab's width, or `None` for a tab
-/// with no room (listed under More tabs).
-#[derive(Clone, Debug, PartialEq)]
-struct TabFit {
-    widths: Vec<Option<f32>>,
-    /// Whether some tab has no room, so the More tabs key shows.
-    overflow: bool,
-}
-
-/// Fits tabs of `natural` widths into `room`: every tab at its natural
-/// width when they all fit; otherwise the active tab and, in order, as
-/// many others as fit whole beside it and a `more`-wide More tabs key.
-/// A label is never cut to a few letters; only an active tab wider than
-/// the whole room is narrowed.
-fn fit_tabs(natural: &[f32], active: usize, room: f32, more: f32) -> TabFit {
-    const TAB_GAP: f32 = 2.0;
-    let total: f32 = natural.iter().map(|width| width + TAB_GAP).sum();
-    if total <= room {
-        return TabFit {
-            widths: natural.iter().copied().map(Some).collect(),
-            overflow: false,
-        };
-    }
-    let room = (room - more - TAB_GAP).max(0.0);
-    let mut widths = vec![None; natural.len()];
-    let Some(active_width) = natural.get(active) else {
-        return TabFit {
-            widths,
-            overflow: !natural.is_empty(),
-        };
-    };
-    let active_width = active_width.min(room).max(24.0);
-    widths[active] = Some(active_width);
-    let mut left = room - active_width - TAB_GAP;
-    for (index, width) in natural.iter().enumerate() {
-        if index != active && width + TAB_GAP <= left {
-            widths[index] = Some(*width);
-            left -= width + TAB_GAP;
-        }
-    }
-    TabFit {
-        widths,
-        overflow: true,
-    }
 }
 
 /// A painted icon key's glyph.

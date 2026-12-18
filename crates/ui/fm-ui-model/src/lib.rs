@@ -121,6 +121,7 @@ pub mod title_workflow;
 pub mod toast_queue;
 pub mod transition_workflow;
 pub mod web_access_workflow;
+pub mod workspace_presentation;
 
 pub use device_workflow::{
     ValueIntent, midi_to_monitor_gain_millidb, monitor_gain_to_midi_value, resolve_midi_value,

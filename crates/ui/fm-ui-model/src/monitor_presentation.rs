@@ -165,6 +165,13 @@ pub struct MonitorCaption {
 /// Canvas shape assumed until the first monitor frame arrives.
 pub const DEFAULT_CANVAS: (u16, u16) = (16, 9);
 
+/// Height of the tally-colored header strip above each monitor.
+pub const MONITOR_HEADER_HEIGHT: f32 = 26.0;
+
+/// Height of the audio level strip under a monitor in a tile taller than
+/// the picture needs.
+pub const MONITOR_METER_HEIGHT: f32 = 34.0;
+
 /// Height of a monitor well `width` points wide for a `canvas` shape.
 ///
 /// A 16:9 canvas fills the width exactly. Taller canvases (4:3, square,
