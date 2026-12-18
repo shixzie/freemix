@@ -284,9 +284,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   screen-capture form module. Capture-input draft/format filtering/validation,
   inventory wording, suggested names, capture badges and tooltip details are
   `fm_ui_model::capture_input_workflow::*`, re-exported through the egui
-  capture form module. Stream-destination form drafts, secret edits and
-  validation are `fm_ui_model::stream_target_workflow::*`, re-exported through
-  the egui stream-targets module. Recorder-track drafts, document generation,
+  capture form module. Stream-destination form drafts, secret edits,
+  validation, add/edit/remove dialog state and reconciliation, gated
+  submission resolution and colliding-add id moves are
+  `fm_ui_model::stream_target_workflow::*`, re-exported through the egui
+  stream-targets module. Recorder-track drafts, document generation,
   limits/loudness drafts and labels/tones are
   `fm_ui_model::recorder_track_workflow::*`, with the recorder view types
   re-exported from `fm_ui_egui` at their existing public paths. Media-list form
@@ -426,7 +428,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 643 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 644 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

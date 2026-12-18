@@ -7,6 +7,7 @@
 //! typed key.
 
 use core::fmt;
+use core::num::NonZeroU128;
 
 use fm_protocol::{
     DEFAULT_STREAM_TARGET_SRT_LATENCY_MS, MAX_STREAM_TARGET_BITRATE_KBPS,
@@ -16,9 +17,15 @@ use fm_protocol::{
     srt_passphrase_is_valid,
 };
 
+use crate::ClientView;
+use crate::StreamStatus;
 use crate::i18n::{Locale, Msg};
 use crate::network_stream_workflow::FieldProblem;
-use crate::output_workflow::{StreamKeyProblem, stream_endpoint_problem, stream_key_problem};
+use crate::output_workflow::{
+    OutputGate, OutputRefusal, StreamKeyProblem, StreamWorkflowState, known_stream_target_ids,
+    next_stream_target_id, other_stream_target_names, stream_endpoint_problem, stream_key_problem,
+    stream_target_id_is_known, stream_target_is_unchanged,
+};
 
 /// Default video bitrate of a new destination, in kilobits per second.
 const DEFAULT_BITRATE_KBPS: u32 = 6_000;
@@ -410,22 +417,384 @@ impl Blocked {
     }
 }
 
+/// Replicated state and gates for opening, reconciling and submitting stream
+/// destination dialogs.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamTargetContext<'a> {
+    pub gate: OutputGate,
+    pub view: Option<&'a ClientView>,
+    pub roster: &'a [StreamStatus],
+    pub workflow: &'a StreamWorkflowState,
+}
+
+impl StreamTargetContext<'_> {
+    /// Every destination id the console knows: the roster, configured entries
+    /// and targets of commands still in flight.
+    #[must_use]
+    pub fn known_ids(&self) -> Vec<NonZeroU128> {
+        known_stream_target_ids(self.roster, self.view, &self.workflow.pending_targets)
+    }
+
+    /// Why Add destination is unavailable, if it is.
+    #[must_use]
+    pub fn add_block(&self) -> Option<&'static str> {
+        self.gate
+            .resolve_stream_target_add(self.view, self.roster, self.workflow)
+            .err()
+            .map(OutputRefusal::english)
+    }
+
+    /// Why destination `target` cannot be edited, if it cannot.
+    #[must_use]
+    pub fn edit_block(&self, target: WireStreamTargetId) -> Option<&'static str> {
+        self.gate
+            .resolve_stream_target_edit(self.view, self.roster, self.workflow, target)
+            .err()
+            .map(OutputRefusal::english)
+    }
+
+    /// Why destination `target` cannot be removed, if it cannot.
+    #[must_use]
+    pub fn remove_block(&self, target: WireStreamTargetId) -> Option<&'static str> {
+        self.gate
+            .resolve_stream_target_remove(self.view, self.roster, self.workflow, target)
+            .err()
+            .map(OutputRefusal::english)
+    }
+
+    /// The id a new destination takes.
+    #[must_use]
+    pub fn next_target_id(&self) -> Option<WireStreamTargetId> {
+        next_stream_target_id(self.roster, self.view, &self.workflow.pending_targets)
+    }
+
+    /// The show's output ids.
+    #[must_use]
+    pub fn output_ids(&self) -> Vec<WireOutputId> {
+        self.view.map_or_else(Vec::new, |view| {
+            view.outputs
+                .iter()
+                .map(|status| WireOutputId::from_domain(status.output))
+                .collect()
+        })
+    }
+
+    /// The names of every destination but `target`.
+    #[must_use]
+    pub fn other_names(&self, target: WireStreamTargetId) -> Vec<String> {
+        other_stream_target_names(self.roster, self.view, target)
+    }
+}
+
+/// A validated destination submission ready for the protocol intent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetSubmission {
+    pub target: WireStreamTargetId,
+    pub config: StreamTargetConfig,
+    pub stream_key: SecretEdit,
+    pub srt_passphrase: SecretEdit,
+}
+
+impl TargetDraft {
+    /// The intent submission for this form, or why it cannot be sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the gate, field or unchanged refusal blocking submission.
+    pub fn submission(
+        &self,
+        context: StreamTargetContext<'_>,
+    ) -> Result<TargetSubmission, Blocked> {
+        let gate = if self.editing() {
+            context.edit_block(self.target)
+        } else {
+            context.add_block()
+        };
+        if let Some(reason) = gate {
+            return Err(Blocked::Gate(reason));
+        }
+        // An add whose id another console took meanwhile would reconfigure
+        // that destination; [`StreamTargetsUi::reconcile`] moves the draft to
+        // a free id before it can submit.
+        if !self.editing()
+            && stream_target_id_is_known(
+                context.roster,
+                context.view,
+                &context.workflow.pending_targets,
+                self.target,
+            )
+        {
+            return Err(Blocked::Gate(Msg::ReasonStreamPending.en()));
+        }
+        let names = context.other_names(self.target);
+        let taken: Vec<&str> = names.iter().map(String::as_str).collect();
+        let outputs = context.output_ids();
+        let (config, stream_key) = self.checked(&taken, &outputs).map_err(Blocked::Field)?;
+        let srt_passphrase = self.passphrase_edit().map_err(Blocked::Field)?;
+        if stream_target_is_unchanged(
+            self.original.as_ref(),
+            &config,
+            &stream_key,
+            &srt_passphrase,
+        ) {
+            return Err(Blocked::Unchanged);
+        }
+        Ok(TargetSubmission {
+            target: self.target,
+            config,
+            stream_key,
+            srt_passphrase,
+        })
+    }
+}
+
+/// A Remove confirmation for one destination.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoveConfirm {
+    pub target: WireStreamTargetId,
+    pub name: String,
+    /// The destination's URL without its key.
+    pub url: String,
+}
+
+/// The destination dialogs open in the console.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StreamTargetsUi {
+    pub dialog: Option<TargetDraft>,
+    pub remove: Option<RemoveConfirm>,
+}
+
+impl StreamTargetsUi {
+    /// Opens the Add destination dialog when adding is available.
+    pub fn open_add(&mut self, l: Locale, context: StreamTargetContext<'_>) {
+        if context.add_block().is_some() {
+            return;
+        }
+        let Some(target) = context.next_target_id() else {
+            return;
+        };
+        let output = context.output_ids().first().copied();
+        let names = context.other_names(target);
+        let known = context.known_ids().len();
+        let mut draft = TargetDraft::new(l, target, output, known + 1);
+        // The first default name no other destination uses.
+        for position in known + 1.. {
+            draft.name = format!("{} {position}", l.text(Msg::StreamSectionDestination));
+            if !names
+                .iter()
+                .any(|name| name.trim().eq_ignore_ascii_case(draft.name.trim()))
+            {
+                break;
+            }
+        }
+        self.dialog = Some(draft);
+    }
+
+    /// Opens the Edit dialog for `target` when editing is available.
+    pub fn open_edit(&mut self, context: StreamTargetContext<'_>, target: WireStreamTargetId) {
+        if context.edit_block(target).is_some() {
+            return;
+        }
+        if let Some(entry) = context
+            .view
+            .and_then(|view| view.stream_target(target.get()))
+        {
+            self.dialog = Some(TargetDraft::edit(entry));
+        }
+    }
+
+    /// Opens the Remove confirmation for `target`.
+    pub fn open_remove(&mut self, context: StreamTargetContext<'_>, target: WireStreamTargetId) {
+        let Some(view) = context.view else {
+            return;
+        };
+        let name = context
+            .roster
+            .iter()
+            .find(|stream| stream.target == target.get())
+            .map(|stream| stream.name.clone());
+        let entry = view.stream_target(target.get());
+        let Some(name) = name.or_else(|| entry.map(|entry| entry.config.name.clone())) else {
+            return;
+        };
+        self.remove = Some(RemoveConfirm {
+            target,
+            name,
+            url: entry.map_or_else(String::new, |entry| entry.config.display_url()),
+        });
+    }
+
+    /// Closes dialogs whose destination is gone, and moves a colliding add to
+    /// the next free id.
+    pub fn reconcile(&mut self, context: StreamTargetContext<'_>) {
+        let Some(view) = context.view else {
+            return;
+        };
+        let gone = |target: WireStreamTargetId| {
+            view.stream_target(target.get()).is_none()
+                && !context
+                    .roster
+                    .iter()
+                    .any(|stream| stream.target == target.get())
+        };
+        if self
+            .dialog
+            .as_ref()
+            .is_some_and(|draft| draft.editing() && gone(draft.target))
+        {
+            self.dialog = None;
+        }
+        // Another console added a destination under this add's id: the add
+        // moves to the next free id instead of reconfiguring that one.
+        if let Some(draft) = self.dialog.as_mut()
+            && !draft.editing()
+            && context.known_ids().contains(&draft.target.get())
+        {
+            match context.next_target_id() {
+                Some(next) => draft.target = next,
+                None => self.dialog = None,
+            }
+        }
+        if self
+            .remove
+            .as_ref()
+            .is_some_and(|confirm| gone(confirm.target))
+        {
+            self.remove = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use core::num::NonZeroU128;
-    use fm_protocol::{MAX_STREAM_TARGET_NAME_BYTES as NAME_LIMIT, SecretEdit};
+    use std::collections::BTreeMap;
+
+    use fm_command::Revision;
+    use fm_protocol::{
+        EditHistoryStatus, EngineIdentity, FadeToBlackCurve, FadeToBlackPosition, FadeToBlackState,
+        MAX_STREAM_TARGET_NAME_BYTES as NAME_LIMIT, SecretEdit,
+        StreamRealizedState as ProtocolStreamRealizedState, TransitionFavoriteStatus,
+    };
+    use fm_types::{InputId, OutputId, ProjectId};
 
     use super::*;
+    use crate::{
+        BusSelection, EditLocks, InputLifecycleStatus, ManualTransitionStatus, OutputStatus,
+        ProjectCursor, SwitcherState,
+    };
 
     const SECRET: &str = "sk_live_secret_key";
     const PASSPHRASE: &str = "this-is-a-long-passphrase";
+
+    fn input(value: u128) -> InputId {
+        InputId::new(NonZeroU128::new(value).unwrap())
+    }
 
     fn target(value: u128) -> WireStreamTargetId {
         WireStreamTargetId::new(NonZeroU128::new(value).unwrap())
     }
 
     fn output(value: u128) -> WireOutputId {
-        WireOutputId::from_domain(fm_types::OutputId::new(NonZeroU128::new(value).unwrap()))
+        WireOutputId::from_domain(OutputId::new(NonZeroU128::new(value).unwrap()))
+    }
+
+    fn gate() -> OutputGate {
+        OutputGate {
+            connection_status: crate::StudioConnectionStatus::Ready,
+            has_view: true,
+            can_transition: true,
+            can_edit_project: true,
+            project_locked: false,
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one complete replicated view fixture
+    fn fixture_view(entries: &[StreamTargetEntry]) -> ClientView {
+        let selection = BusSelection::new(input(1), input(2));
+        let live = FadeToBlackState {
+            target_active: false,
+            position: FadeToBlackPosition::LIVE,
+        };
+        ClientView {
+            cursor: ProjectCursor {
+                project_id: ProjectId::new(NonZeroU128::new(1).unwrap()),
+                engine: EngineIdentity {
+                    engine_id: "e".into(),
+                    state_epoch: 1,
+                    log_id: "l".into(),
+                },
+                revision: Revision::new(1),
+            },
+            show_name: "Show".into(),
+            inputs: vec![input(1), input(2)],
+            input_names: vec!["One".into(), "Two".into()],
+            outputs: vec![OutputStatus {
+                output: OutputId::new(NonZeroU128::new(1).unwrap()),
+                name: "Program".into(),
+                aux_bus: None,
+                mix_minus: None,
+            }],
+            input_audio_strips: Vec::new(),
+            stingers: Vec::new(),
+            streams: entries
+                .iter()
+                .map(|entry| StreamStatus {
+                    target: entry.target.get(),
+                    name: entry.config.name.clone(),
+                    desired_running: false,
+                    realized: ProtocolStreamRealizedState::Stopped,
+                    detail: None,
+                })
+                .collect(),
+            recordings: Vec::new(),
+            desired_overlays: Vec::new(),
+            realized_overlays: Vec::new(),
+            switcher: SwitcherState {
+                desired: selection,
+                realized: selection,
+                desired_manual_transition: ManualTransitionStatus::Inactive,
+                realized_manual_transition: ManualTransitionStatus::Inactive,
+                desired_fade_to_black: live,
+                realized_fade_to_black: live,
+                runtime_generation: Some(1),
+            },
+            edit_locks: EditLocks::default(),
+            edit_history: EditHistoryStatus::EMPTY,
+            transition_favorites: TransitionFavoriteStatus::defaults(),
+            input_lifecycle: vec![
+                InputLifecycleStatus::default(),
+                InputLifecycleStatus::default(),
+            ],
+            input_categories: Vec::new(),
+            audio_mixer: fm_protocol::AudioMixerStatus::default(),
+            fade_to_black_excluded_outputs: Vec::new(),
+            fade_to_black_output_durations: Vec::new(),
+            fade_to_black_curve: FadeToBlackCurve::default(),
+            safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            logical_outputs: Vec::new(),
+            secondary_mixes: Vec::new(),
+            secondary_mix_states: Vec::new(),
+            input_video_delays: Vec::new(),
+            frozen_inputs: Vec::new(),
+            display_outputs: Vec::new(),
+            display_output_states: Vec::new(),
+            display_inventory: None,
+            network_streams: Vec::new(),
+            capture_inputs: Vec::new(),
+            capture_inventory: None,
+            system_audio_inputs: Vec::new(),
+            system_audio_inventory: None,
+            audio_output_inventory: None,
+            web_access: None,
+            still_inputs: BTreeMap::new(),
+            paged: BTreeMap::new(),
+            screen_capture_inputs: Vec::new(),
+            screen_capture_inventory: None,
+            stream_targets: entries.to_vec(),
+            live_lan: fm_protocol::LiveLanEntry::default(),
+            live_lan_status: fm_protocol::LiveLanStatus::default(),
+            alert_rules: Vec::new(),
+        }
     }
 
     fn entry(value: u128, name: &str, protocol: StreamTargetProtocol) -> StreamTargetEntry {
@@ -642,5 +1011,106 @@ mod tests {
         assert_eq!(draft.passphrase, "");
         assert_eq!(check(&draft).unwrap().0.srt_latency_ms, None);
         assert_eq!(Blocked::Unchanged.reason(), Msg::ReasonStreamUnchanged.en());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one dialog lifecycle scenario
+    fn dialog_state_and_submission_share_gates_and_move_colliding_adds() {
+        let mut stored = entry(1, "Twitch", StreamTargetProtocol::Rtmp);
+        stored.has_key = true;
+        let mut view = fixture_view(core::slice::from_ref(&stored));
+        let roster = view.streams.clone();
+        let workflow = StreamWorkflowState::new(Vec::new(), false, Vec::new());
+        let context = StreamTargetContext {
+            gate: gate(),
+            view: Some(&view),
+            roster: &roster,
+            workflow: &workflow,
+        };
+
+        let mut ui = StreamTargetsUi::default();
+        ui.open_add(Locale::ENGLISH, context);
+        let draft = ui.dialog.as_ref().unwrap();
+        assert_eq!(draft.target, target(2));
+        assert_eq!(draft.output, Some(output(1)));
+        assert_eq!(draft.name, "Destination 2");
+        ui.open_remove(context, target(1));
+        let confirm = ui.remove.as_ref().unwrap();
+        assert_eq!(confirm.name, "Twitch");
+        assert_eq!(confirm.url, "rtmp://ingest.example/live");
+
+        let mut draft = ui.dialog.clone().unwrap();
+        draft.endpoint = "ingest.example/live".into();
+        draft.key = SECRET.into();
+        let submission = draft.submission(context).unwrap();
+        assert_eq!(submission.target, target(2));
+        assert_eq!(submission.config.output, output(1));
+        assert_eq!(submission.stream_key, SecretEdit::Set(SECRET.into()));
+        assert_eq!(submission.srt_passphrase, SecretEdit::Keep);
+
+        let theirs = entry(2, "Theirs", StreamTargetProtocol::Rtmp);
+        view.stream_targets.push(theirs);
+        view.streams.push(StreamStatus {
+            target: target(2).get(),
+            name: "Theirs".into(),
+            desired_running: false,
+            realized: ProtocolStreamRealizedState::Stopped,
+            detail: None,
+        });
+        let roster2 = view.streams.clone();
+        let context2 = StreamTargetContext {
+            gate: gate(),
+            view: Some(&view),
+            roster: &roster2,
+            workflow: &workflow,
+        };
+        assert_eq!(
+            draft.submission(context2),
+            Err(Blocked::Gate(Msg::ReasonStreamPending.en()))
+        );
+        ui.dialog = Some(draft);
+        ui.reconcile(context2);
+        assert_eq!(ui.dialog.as_ref().unwrap().target, target(3));
+        assert_eq!(ui.dialog.as_ref().unwrap().key, SECRET);
+
+        ui.open_edit(context2, target(1));
+        let mut edit = ui.dialog.clone().unwrap();
+        assert_eq!(edit.name, "Twitch");
+        assert_eq!(edit.submission(context2), Err(Blocked::Unchanged));
+        edit.bitrate_kbps = 8_000;
+        assert_eq!(
+            edit.submission(context2).unwrap().config.video_bitrate_kbps,
+            8_000
+        );
+
+        let locked = StreamTargetContext {
+            gate: OutputGate {
+                project_locked: true,
+                ..gate()
+            },
+            ..context2
+        };
+        let mut locked_ui = StreamTargetsUi::default();
+        locked_ui.open_add(Locale::ENGLISH, locked);
+        assert!(locked_ui.dialog.is_none());
+        locked_ui.open_edit(locked, target(1));
+        assert!(locked_ui.dialog.is_none());
+        assert_eq!(
+            edit.submission(locked),
+            Err(Blocked::Gate(Msg::ReasonProjectLocked.en()))
+        );
+
+        ui.reconcile(context2);
+        view.stream_targets.clear();
+        view.streams.clear();
+        let gone_roster: Vec<StreamStatus> = Vec::new();
+        let gone = StreamTargetContext {
+            gate: gate(),
+            view: Some(&view),
+            roster: &gone_roster,
+            workflow: &workflow,
+        };
+        ui.reconcile(gone);
+        assert!(ui.remove.is_none());
     }
 }

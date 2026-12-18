@@ -16,7 +16,9 @@
 //! daemon accepts; a refusal the console cannot foresee (a name taken by an
 //! edit that has not arrived yet) comes back as a refusal toast.
 
+#[cfg(test)]
 use core::num::NonZeroU128;
+use core::ops::{Deref, DerefMut};
 
 use egui::{Button, DragValue, RichText, Sense, Stroke, Ui, Vec2};
 use fm_protocol::{
@@ -25,10 +27,6 @@ use fm_protocol::{
     MAX_STREAM_TARGET_PASSPHRASE_BYTES, MAX_STREAM_TARGET_SRT_LATENCY_MS, MAX_STREAM_TARGETS,
     MIN_STREAM_RECONNECT_DELAY_MS, MIN_STREAM_TARGET_BITRATE_KBPS,
     MIN_STREAM_TARGET_SRT_LATENCY_MS, StreamTargetProtocol, WireOutputId, WireStreamTargetId,
-};
-use fm_ui_model::output_workflow::{
-    OutputRefusal, known_stream_target_ids, next_stream_target_id, other_stream_target_names,
-    stream_target_id_is_known, stream_target_is_unchanged,
 };
 
 use crate::gating::Hint;
@@ -54,19 +52,23 @@ const DIALOG_WIDTH: f32 = 480.0;
 // Gating
 // ---------------------------------------------------------------------------
 
-/// Every destination id the console knows: the roster, the configured
-/// entries, and targets of commands still in flight (a new destination's
-/// add is pending before it is in the roster).
-fn known_targets(state: &StudioUiState) -> Vec<NonZeroU128> {
-    known_stream_target_ids(&state.streams, state.view.as_ref(), &state.stream_pending)
+/// Builds the toolkit-free stream-target context for this frame.
+fn with_target_context<R>(
+    state: &StudioUiState,
+    f: impl FnOnce(fm_ui_model::stream_target_workflow::StreamTargetContext<'_>) -> R,
+) -> R {
+    let workflow = stream_workflow(state);
+    f(fm_ui_model::stream_target_workflow::StreamTargetContext {
+        gate: output_gate(state),
+        view: state.view.as_ref(),
+        roster: &state.streams,
+        workflow: &workflow,
+    })
 }
 
 /// Why Add destination is unavailable, if it is.
 pub(crate) fn add_block(state: &StudioUiState) -> Option<&'static str> {
-    output_gate(state)
-        .resolve_stream_target_add(state.view.as_ref(), &state.streams, &stream_workflow(state))
-        .err()
-        .map(OutputRefusal::english)
+    with_target_context(state, |context| context.add_block())
 }
 
 /// Why destination `target` cannot be edited, if it cannot: a session gate,
@@ -77,15 +79,7 @@ pub(crate) fn edit_block(
     state: &StudioUiState,
     target: WireStreamTargetId,
 ) -> Option<&'static str> {
-    output_gate(state)
-        .resolve_stream_target_edit(
-            state.view.as_ref(),
-            &state.streams,
-            &stream_workflow(state),
-            target,
-        )
-        .err()
-        .map(OutputRefusal::english)
+    with_target_context(state, |context| context.edit_block(target))
 }
 
 /// Why destination `target` cannot be removed, if it cannot: as for an
@@ -94,21 +88,14 @@ pub(crate) fn remove_block(
     state: &StudioUiState,
     target: WireStreamTargetId,
 ) -> Option<&'static str> {
-    output_gate(state)
-        .resolve_stream_target_remove(
-            state.view.as_ref(),
-            &state.streams,
-            &stream_workflow(state),
-            target,
-        )
-        .err()
-        .map(OutputRefusal::english)
+    with_target_context(state, |context| context.remove_block(target))
 }
 
 /// The id a new destination takes: one past the highest id the console
 /// knows, so it never collides with a destination or an add in flight.
+#[cfg(test)]
 pub(crate) fn next_target_id(state: &StudioUiState) -> Option<WireStreamTargetId> {
-    next_stream_target_id(&state.streams, state.view.as_ref(), &state.stream_pending)
+    with_target_context(state, |context| context.next_target_id())
 }
 
 // ---------------------------------------------------------------------------
@@ -117,17 +104,12 @@ pub(crate) fn next_target_id(state: &StudioUiState) -> Option<WireStreamTargetId
 
 /// The names of every destination but `target`.
 fn other_names(state: &StudioUiState, target: WireStreamTargetId) -> Vec<String> {
-    other_stream_target_names(&state.streams, state.view.as_ref(), target)
+    with_target_context(state, |context| context.other_names(target))
 }
 
 /// The show's output ids.
 fn output_ids(state: &StudioUiState) -> Vec<WireOutputId> {
-    state.view.as_ref().map_or_else(Vec::new, |view| {
-        view.outputs
-            .iter()
-            .map(|status| WireOutputId::from_domain(status.output))
-            .collect()
-    })
+    with_target_context(state, |context| context.output_ids())
 }
 
 pub(crate) use fm_ui_model::stream_target_workflow::{Blocked, TargetDraft, TargetField};
@@ -137,46 +119,12 @@ pub(crate) fn submission(
     draft: &TargetDraft,
     state: &StudioUiState,
 ) -> Result<StudioIntent, Blocked> {
-    let gate = if draft.editing() {
-        edit_block(state, draft.target)
-    } else {
-        add_block(state)
-    };
-    if let Some(reason) = gate {
-        return Err(Blocked::Gate(reason));
-    }
-    // An add whose id another console took meanwhile would reconfigure
-    // that destination; [`StreamTargetsUi::reconcile`] moves the draft to a
-    // free id before it can submit.
-    if !draft.editing()
-        && stream_target_id_is_known(
-            &state.streams,
-            state.view.as_ref(),
-            &state.stream_pending,
-            draft.target,
-        )
-    {
-        return Err(Blocked::Gate(Msg::ReasonStreamPending.en()));
-    }
-    let names = other_names(state, draft.target);
-    let taken: Vec<&str> = names.iter().map(String::as_str).collect();
-    let (config, stream_key) = draft
-        .checked(&taken, &output_ids(state))
-        .map_err(Blocked::Field)?;
-    let srt_passphrase = draft.passphrase_edit().map_err(Blocked::Field)?;
-    if stream_target_is_unchanged(
-        draft.original.as_ref(),
-        &config,
-        &stream_key,
-        &srt_passphrase,
-    ) {
-        return Err(Blocked::Unchanged);
-    }
+    let submission = with_target_context(state, |context| draft.submission(context))?;
     Ok(StudioIntent::SetStreamTarget {
-        target: draft.target,
-        config: Box::new(config),
-        stream_key,
-        srt_passphrase,
+        target: submission.target,
+        config: Box::new(submission.config),
+        stream_key: submission.stream_key,
+        srt_passphrase: submission.srt_passphrase,
     })
 }
 
@@ -184,119 +132,43 @@ pub(crate) fn submission(
 // Console state
 // ---------------------------------------------------------------------------
 
-/// A Remove confirmation for one destination.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RemoveConfirm {
-    pub(crate) target: WireStreamTargetId,
-    pub(crate) name: String,
-    /// The destination's URL without its key.
-    pub(crate) url: String,
-}
-
 /// The destination dialogs open in the console.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StreamTargetsUi {
-    pub(crate) dialog: Option<TargetDraft>,
-    pub(crate) remove: Option<RemoveConfirm>,
+pub(crate) struct StreamTargetsUi(pub(crate) fm_ui_model::stream_target_workflow::StreamTargetsUi);
+
+impl Deref for StreamTargetsUi {
+    type Target = fm_ui_model::stream_target_workflow::StreamTargetsUi;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for StreamTargetsUi {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl StreamTargetsUi {
     /// Opens the Add destination dialog when adding is available.
     pub(crate) fn open_add(&mut self, l: Locale, state: &StudioUiState) {
-        if add_block(state).is_some() {
-            return;
-        }
-        let Some(target) = next_target_id(state) else {
-            return;
-        };
-        let output = output_ids(state).first().copied();
-        let names = other_names(state, target);
-        let mut draft = TargetDraft::new(l, target, output, known_targets(state).len() + 1);
-        // The first default name no other destination uses.
-        for position in known_targets(state).len() + 1.. {
-            draft.name = format!("{} {position}", l.text(Msg::StreamSectionDestination));
-            if !names
-                .iter()
-                .any(|name| name.trim().eq_ignore_ascii_case(draft.name.trim()))
-            {
-                break;
-            }
-        }
-        self.dialog = Some(draft);
+        with_target_context(state, |context| self.0.open_add(l, context));
     }
 
     /// Opens the Edit dialog for `target` when editing is available.
     pub(crate) fn open_edit(&mut self, state: &StudioUiState, target: WireStreamTargetId) {
-        if edit_block(state, target).is_some() {
-            return;
-        }
-        if let Some(entry) = state
-            .view
-            .as_ref()
-            .and_then(|view| view.stream_target(target.get()))
-        {
-            self.dialog = Some(TargetDraft::edit(entry));
-        }
+        with_target_context(state, |context| self.0.open_edit(context, target));
     }
 
     /// Opens the Remove confirmation for `target`.
     pub(crate) fn open_remove(&mut self, state: &StudioUiState, target: WireStreamTargetId) {
-        let Some(view) = state.view.as_ref() else {
-            return;
-        };
-        let name = state
-            .streams
-            .iter()
-            .find(|stream| stream.target == target.get())
-            .map(|stream| stream.name.clone());
-        let entry = view.stream_target(target.get());
-        let Some(name) = name.or_else(|| entry.map(|entry| entry.config.name.clone())) else {
-            return;
-        };
-        self.remove = Some(RemoveConfirm {
-            target,
-            name,
-            url: entry.map_or_else(String::new, |entry| entry.config.display_url()),
-        });
+        with_target_context(state, |context| self.0.open_remove(context, target));
     }
 
-    /// Closes dialogs whose destination is gone.
+    /// Closes dialogs whose destination is gone and moves colliding adds.
     fn reconcile(&mut self, state: &StudioUiState) {
-        let Some(view) = state.view.as_ref() else {
-            return;
-        };
-        let gone = |target: WireStreamTargetId| {
-            view.stream_target(target.get()).is_none()
-                && !state
-                    .streams
-                    .iter()
-                    .any(|stream| stream.target == target.get())
-        };
-        if self
-            .dialog
-            .as_ref()
-            .is_some_and(|draft| draft.editing() && gone(draft.target))
-        {
-            self.dialog = None;
-        }
-        // Another console added a destination under this add's id: the add
-        // moves to the next free id instead of reconfiguring that one.
-        if let Some(draft) = self.dialog.as_mut()
-            && !draft.editing()
-            && known_targets(state).contains(&draft.target.get())
-        {
-            match next_target_id(state) {
-                Some(next) => draft.target = next,
-                None => self.dialog = None,
-            }
-        }
-        if self
-            .remove
-            .as_ref()
-            .is_some_and(|confirm| gone(confirm.target))
-        {
-            self.remove = None;
-        }
+        with_target_context(state, |context| self.0.reconcile(context));
     }
 }
 
@@ -1419,7 +1291,7 @@ pub(crate) mod tests {
         ui.open_add(Locale::ENGLISH, &full);
         assert!(ui.dialog.is_none());
         ui.open_add(Locale::ENGLISH, &state);
-        let draft = ui.dialog.unwrap();
+        let draft = ui.dialog.clone().unwrap();
         assert_eq!(draft.target, target(5));
         assert_eq!(draft.output, Some(output(1)));
         let mut no_outputs = fixture(&[]);
@@ -1624,7 +1496,7 @@ pub(crate) mod tests {
         ]);
         let mut ui = StreamTargetsUi::default();
         ui.open_add(Locale::ENGLISH, &state);
-        let mut draft = ui.dialog.unwrap();
+        let mut draft = ui.dialog.clone().unwrap();
         assert_eq!(draft.name, "Destination 4");
         draft.endpoint = "ingest.example/live".into();
         draft.key = SECRET.into();
