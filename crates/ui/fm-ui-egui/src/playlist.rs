@@ -40,11 +40,11 @@ pub use fm_ui_model::playback_workflow::{PlaylistEdit as ListEdit, PlaylistInten
 pub use fm_ui_model::playlist_workflow::{
     Countdown, EntryForm, EntryRole, TRANSITIONS, TransportAvailability, countdown,
     countdown_timecode, entry_role, entry_transition_text, estimated_frame, index_of, list_edit,
-    next_entry, nominal_fps, on_air_entry, parse_duration, row_take, timecode, transition_label,
+    next_entry, on_air_entry, parse_duration, row_take, timecode, transition_label,
     transport_availability,
 };
 #[cfg(test)]
-use fm_ui_model::playlist_workflow::{new_entry_id, transition_frames_for};
+use fm_ui_model::playlist_workflow::{new_entry_id, nominal_fps, transition_frames_for};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};

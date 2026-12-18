@@ -6,6 +6,7 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 use fm_protocol::StreamRealizedState;
+use fm_ui_model::production_clock_workflow::{format_utc_clock, utc_clock_hover};
 
 use crate::health::HealthItem;
 use crate::l10n::{self, Arg, Locale, Msg, trailing_layout};
@@ -43,18 +44,6 @@ pub(crate) fn on_air(state: &StudioUiState) -> OnAir {
         stream_live: state.streams.iter().any(live),
         stream_desired: state.streams.iter().any(|stream| stream.desired_running),
     }
-}
-
-/// Formats seconds since the Unix epoch as the UTC wall clock in the
-/// locale's hour cycle (`HH:MM:SS` on the default 24-hour clock).
-pub(crate) fn format_utc_clock(locale: Locale, seconds_since_epoch: u64) -> String {
-    locale.time_of_day(seconds_since_epoch)
-}
-
-/// The clock tooltip: what the clock shows and today's UTC date.
-pub(crate) fn utc_clock_hover(locale: Locale, seconds_since_epoch: u64) -> String {
-    let days = i64::try_from(seconds_since_epoch / 86_400).unwrap_or(i64::MAX);
-    locale.format(Msg::ClockHover, &[("date", Arg::Str(&locale.date(days)))])
 }
 
 pub(crate) fn utc_now_seconds() -> u64 {

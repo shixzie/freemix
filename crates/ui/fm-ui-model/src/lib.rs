@@ -52,6 +52,7 @@ pub mod command_queue;
 pub mod connection_card;
 pub mod console_layout;
 pub mod cue_lists;
+pub mod cue_note_workflow;
 pub mod cue_workflow;
 pub mod device_io;
 pub mod device_workflow;

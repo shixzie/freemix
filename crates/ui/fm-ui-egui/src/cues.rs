@@ -48,6 +48,8 @@ use fm_protocol::{
     WireStingerSlotId, WireStreamTargetId, WireTargetBindings, WireTitleFieldId,
 };
 use fm_types::{FrameRate, InputId};
+use fm_ui_model::cue_note_workflow::{armed_note, count_label};
+pub(crate) use fm_ui_model::cue_note_workflow::{target_hover, target_name};
 use fm_ui_model::cue_workflow::{
     CueContext, CueGate, CueListDraft, CueRefusal, cue_chain_permissions,
 };
@@ -63,7 +65,7 @@ use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::keymap;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::input_name;
-use crate::playlist::{estimated_frame, key_button, nominal_fps};
+use crate::playlist::{estimated_frame, key_button};
 use crate::theme::{
     AMBER, ERROR, KeyIcon, PREVIEW, PROGRAM, Tone, add_icon_button, border_color, caption,
     empty_state, field_label, legible, paint_key_icon, raised_color, small_button, status_chip,
@@ -101,80 +103,6 @@ pub(crate) fn fault_note(
     text.push(' ');
     text.push_str(&crate::scripts::fault_detail_text(l, state, &fault.detail));
     text
-}
-
-/// Whole seconds in `frames` at `rate`, rounded up, so a countdown reads
-/// 0:00 only once the frame is due.
-fn whole_seconds(frames: u64, rate: FrameRate) -> u64 {
-    let numerator = u128::from(rate.numerator()).max(1);
-    let seconds = (u128::from(frames) * u128::from(rate.denominator())).div_ceil(numerator);
-    u64::try_from(seconds).unwrap_or(u64::MAX)
-}
-
-/// A countdown or lateness as `M:SS`, or `H:MM:SS` from an hour.
-fn clock_span(seconds: u64) -> String {
-    if seconds >= 3_600 {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3_600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
-/// The armed GO's note, and whether it is late. Before the due frame it
-/// counts down to the UTC wall-clock time the cue fires at; once due it
-/// says the cue waits for the server; more than a second past due (this
-/// console's estimate runs ahead of the server's clock, or the server
-/// stalled) it says how late. It never counts below zero. `now_frame`
-/// is the estimated engine frame (`None` before a cue frame arrived: the
-/// due frame is all there is), `wall_now` UTC seconds since the epoch.
-fn armed_note(
-    l: Locale,
-    name: &str,
-    due_frame: u64,
-    now_frame: Option<u64>,
-    rate: FrameRate,
-    wall_now: u64,
-) -> (String, bool) {
-    let Some(now_frame) = now_frame else {
-        let frame = due_frame.to_string();
-        let note = l.format(
-            Msg::CueArmedFrameNote,
-            &[("name", Arg::Str(name)), ("frame", Arg::Str(&frame))],
-        );
-        return (note, false);
-    };
-    if now_frame < due_frame {
-        let seconds = whole_seconds(due_frame - now_frame, rate);
-        let time = clock_span(seconds);
-        let clock = crate::chrome::format_utc_clock(l, wall_now.saturating_add(seconds));
-        let note = l.format(
-            Msg::CueArmedNote,
-            &[
-                ("name", Arg::Str(name)),
-                ("time", Arg::Str(&time)),
-                ("clock", Arg::Str(&clock)),
-            ],
-        );
-        return (note, false);
-    }
-    let late = now_frame - due_frame;
-    if late <= nominal_fps(rate) {
-        let note = l.format(Msg::CueArmedDueNote, &[("name", Arg::Str(name))]);
-        return (note, false);
-    }
-    let late_seconds =
-        u128::from(late) * u128::from(rate.denominator()) / u128::from(rate.numerator()).max(1);
-    let time = clock_span(u64::try_from(late_seconds).unwrap_or(u64::MAX));
-    let note = l.format(
-        Msg::CueArmedOverdueNote,
-        &[("name", Arg::Str(name)), ("time", Arg::Str(&time))],
-    );
-    (note, true)
 }
 
 /// The session gate for cue workflow controls: connection, view and
@@ -1493,28 +1421,6 @@ pub(crate) fn bound_note(
     )
 }
 
-/// A dynamic target's name (RC-004): the input on Preview, on Program,
-/// or selected on this console.
-#[must_use]
-pub(crate) fn target_name(l: Locale, target: WireInputTarget) -> String {
-    match target {
-        WireInputTarget::Preview => l.text(Msg::CueTargetPreview).to_owned(),
-        WireInputTarget::Program => l.text(Msg::CueTargetProgram).to_owned(),
-        WireInputTarget::Selected => l.text(Msg::CueTargetSelected).to_owned(),
-        WireInputTarget::Fixed(input) => input.to_string(),
-    }
-}
-
-/// The hover help of a dynamic target's choice (RC-004).
-const fn target_hover(target: WireInputTarget) -> Option<Msg> {
-    match target {
-        WireInputTarget::Preview => Some(Msg::CueTargetPreviewHover),
-        WireInputTarget::Program => Some(Msg::CueTargetProgramHover),
-        WireInputTarget::Selected => Some(Msg::CueTargetSelectedHover),
-        WireInputTarget::Fixed(_) => None,
-    }
-}
-
 enum RowEdit {
     Expand(u64),
     Change(Change),
@@ -1728,19 +1634,6 @@ fn chip_hover(ui: &mut Ui, names: &Names<'_>, list: &CueListStatus, id: u64) {
     } else {
         ui.label(l.text(Msg::CueStateHover));
     }
-}
-
-/// The action-count key's label: "16 actions", after room for the
-/// disclosure triangle the key paints.
-fn count_label(l: Locale, count: usize) -> String {
-    let count = l.format(
-        Msg::ScriptActionCount,
-        &[(
-            "count",
-            Arg::Count(u64::try_from(count).unwrap_or(u64::MAX)),
-        )],
-    );
-    format!("    {count}")
 }
 
 /// The action-count key's width: its `label`, at least

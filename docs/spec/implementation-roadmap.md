@@ -122,6 +122,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
   `health_presentation.rs`, `strip_fx_workflow.rs`,
   `connection_card.rs`, `display_output_workflow.rs`, `output_presentation.rs`,
+  `cue_note_workflow.rs`,
   `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
   `still_input_workflow.rs`, `system_audio_workflow.rs`,
@@ -176,8 +177,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   plugin-status request ids, saved trim/softclip state and gain-reduction
   readouts, display-output source/display/inventory labels, transition
   mix/overlay names, manual effect/kind conversion, route/travel summaries,
-  T-bar position mapping and manual status labels, and coalescing policies
-  with headless tests.
+  T-bar position mapping and manual status labels, UTC clock/tooltip
+  formatting, armed cue countdown/late notes, dynamic target labels/hovers and
+  action-count labels, and coalescing policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -269,10 +271,14 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   display-outputs module. Transition mix/overlay naming, manual effect/kind
   helpers, T-bar summaries and labels are
   `fm_ui_model::transition_workflow::*`, re-exported through the egui
-  transitions module. Remaining direct glue is keyboard/OSC drawing, OS
-  MIDI/HID port discovery and thread plumbing, and remaining panel/form
-  presentation helpers; there is still one session, one pending-command queue
-  and one reducer.
+  transitions module. UTC clock/timestamp formatting is part of
+  `fm_ui_model::production_clock_workflow::*`, re-exported through egui chrome;
+  armed cue notes, target labels/hovers and action-count labels are
+  `fm_ui_model::cue_note_workflow::*`, re-exported through the egui cues
+  module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
+  discovery and thread plumbing, and remaining panel/form presentation
+  helpers; there is still one session, one pending-command queue and one
+  reducer.
   Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
   so Program/Preview feed scenes start; `InputKind::Alias` and
   `InputKind::Color` remain refused.
@@ -295,7 +301,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 530 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 533 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
@@ -307,8 +313,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
   `title_draft_workflow`, `replay_workflow`, `web_access_workflow`,
   `playlist_workflow`, `health_alert_workflow`, `strip_fx_workflow`,
-  `transition_workflow`, `mixer`, `output_workflow`, `monitor_frames`,
-  `switching`, `fade_to_black`, `manual_transition`, plus
+  `transition_workflow`, `cue_note_workflow`, `mixer`, `output_workflow`,
+  `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
   and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 593
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`

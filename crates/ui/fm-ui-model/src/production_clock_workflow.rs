@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use fm_protocol::{ProductionClockKind, ProductionClockState};
 
 use crate::health_presentation::HealthTone;
-use crate::i18n::Msg;
+use crate::i18n::{Arg, Locale, Msg};
 
 /// How often the open Production clocks window asks for fresh readings.
 pub const CLOCKS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
@@ -117,6 +117,20 @@ pub const fn clock_state_tone(state: ProductionClockState) -> HealthTone {
     }
 }
 
+/// Formats seconds since the Unix epoch as the UTC wall clock in the
+/// locale's hour cycle (`HH:MM:SS` on the default 24-hour clock).
+#[must_use]
+pub fn format_utc_clock(locale: Locale, seconds_since_epoch: u64) -> String {
+    locale.time_of_day(seconds_since_epoch)
+}
+
+/// The clock tooltip: what the clock shows and today's UTC date.
+#[must_use]
+pub fn utc_clock_hover(locale: Locale, seconds_since_epoch: u64) -> String {
+    let days = i64::try_from(seconds_since_epoch / 86_400).unwrap_or(i64::MAX);
+    locale.format(Msg::ClockHover, &[("date", Arg::Str(&locale.date(days)))])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +195,29 @@ mod tests {
         assert_eq!(
             clock_state_tone(ProductionClockState::Paused),
             HealthTone::Idle
+        );
+    }
+
+    #[test]
+    fn utc_clock_and_hover_word_the_clock_in_the_locale() {
+        assert_eq!(format_utc_clock(Locale::ENGLISH, 0), "00:00:00");
+        assert_eq!(format_utc_clock(Locale::ENGLISH, 86_399), "23:59:59");
+        assert_eq!(
+            format_utc_clock(Locale::ENGLISH, 86_400 + 3_661),
+            "01:01:01"
+        );
+        let twelve = Locale::ENGLISH.with_hour_cycle(crate::i18n::HourCycle::H12);
+        assert_eq!(format_utc_clock(twelve, 13 * 3_600 + 5), "1:00:05\u{a0}PM");
+        let spanish = Locale::new(crate::i18n::Language::Spanish);
+        // 2026-10-14T12:00:00Z
+        let now = 1_791_979_200;
+        assert_eq!(
+            utc_clock_hover(Locale::ENGLISH, now),
+            "Wall clock (UTC) · Oct 14, 2026"
+        );
+        assert_eq!(
+            utc_clock_hover(spanish, now),
+            "Reloj de pared (UTC) · 14 oct 2026"
         );
     }
 }
