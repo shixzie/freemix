@@ -33,16 +33,19 @@ use fm_protocol::{
     MAX_INPUT_SOURCE_BYTES, MAX_LIST_ITEMS, MAX_PAGED_PAGES, MAX_SCENE_LAYER_EFFECTS,
     MAX_SOURCE_CROP_SIDE, MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES, MediaListOperation,
     MonitorFrameOrigin, MonitorTap, NetworkStreamConfig, PagedNavigation, ScreenCaptureConfig,
-    SlideshowConfig, SystemAudioConfig, WireInputId, WireInputSource, WireLayerCrop,
-    WireLayerEffect, WireLayerMask,
+    SlideshowConfig, SystemAudioConfig, WireGeneratorVideo, WireInputId, WireInputSource,
+    WireLayerCrop, WireLayerEffect, WireLayerMask,
 };
 use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
 
 use crate::i18n::{Arg, Locale, Msg};
+use crate::input_catalogue::{DEFAULT_SOLID_COLOUR, InputColour};
 use crate::monitor_presentation::{FrameFacts, picture_visible};
+use crate::screen_capture_workflow::ScreenCaptureDraft;
 use crate::switching::{
     ControlGate, ControlPermission, Refusal, SessionPermissions, StudioConnectionStatus,
 };
+use crate::system_audio_workflow::SystemAudioDraft;
 use crate::{ClientView, EditLocks, ManualTransitionStatus, SwitcherState};
 
 /// Most inputs one show may hold.
@@ -1687,6 +1690,78 @@ impl SourceKind {
             Self::Device => Some(Msg::LcSourceDeviceFieldHover),
             Self::Network => Some(Msg::LcSourceNetworkFieldHover),
         }
+    }
+}
+
+/// The open Replace source dialog.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReplaceDraft {
+    pub input: InputId,
+    pub name: String,
+    pub kind: SourceKind,
+    pub color: InputColour,
+    /// The media path, device key, or network endpoint.
+    pub text: String,
+    /// The system audio device form.
+    pub system_audio: SystemAudioDraft,
+    /// The screen or window capture form.
+    pub screen_capture: ScreenCaptureDraft,
+}
+
+impl ReplaceDraft {
+    /// A fresh replacement draft for `input` starting on a solid colour.
+    #[must_use]
+    pub fn new(input: InputId, name: &str) -> Self {
+        Self {
+            input,
+            name: name.to_owned(),
+            kind: SourceKind::Solid,
+            color: DEFAULT_SOLID_COLOUR,
+            text: String::new(),
+            system_audio: SystemAudioDraft::default(),
+            screen_capture: ScreenCaptureDraft::default(),
+        }
+    }
+
+    /// The replacement source, or why it cannot be sent.
+    ///
+    /// # Errors
+    ///
+    /// Returns the English catalog reason of the first invalid field.
+    pub fn source(&self) -> Result<WireInputSource, &'static str> {
+        let text = self.text.trim();
+        let checked = || {
+            if text.is_empty() {
+                Err(Msg::LcReasonSourceEmpty.en())
+            } else if text.len() > MAX_INPUT_SOURCE_BYTES {
+                Err(Msg::LcReasonSourceTooLong.en())
+            } else {
+                Ok(text.to_owned())
+            }
+        };
+        Ok(match self.kind {
+            SourceKind::Solid => WireInputSource::Generator {
+                video: WireGeneratorVideo::Solid {
+                    rgba: [self.color.red, self.color.green, self.color.blue, 255],
+                },
+                tone_hz: None,
+            },
+            SourceKind::Bars => WireInputSource::Generator {
+                video: WireGeneratorVideo::Bars,
+                tone_hz: None,
+            },
+            SourceKind::Media => WireInputSource::Media { uri: checked()? },
+            SourceKind::Device => WireInputSource::Device {
+                stable_key: checked()?,
+            },
+            SourceKind::Network => WireInputSource::Network {
+                endpoint: checked()?,
+            },
+            SourceKind::SystemAudio => WireInputSource::SystemAudio(self.system_audio.config()?),
+            SourceKind::ScreenCapture => {
+                WireInputSource::ScreenCapture(self.screen_capture.config()?)
+            }
+        })
     }
 }
 
@@ -4480,6 +4555,74 @@ mod tests {
         assert_eq!(categories.new_name, "Cams");
         let import = ImportDraft::default();
         assert!(import.text.is_empty() && !import.focus_pending);
+    }
+
+    #[test]
+    fn replacement_drafts_build_each_source_kind() {
+        let mut draft = ReplaceDraft::new(input(1), "Camera 1");
+        assert_eq!(draft.name, "Camera 1");
+        assert_eq!(draft.kind, SourceKind::Solid);
+        assert_eq!(draft.color, DEFAULT_SOLID_COLOUR);
+        assert_eq!(
+            draft.source(),
+            Ok(WireInputSource::Generator {
+                video: fm_protocol::WireGeneratorVideo::Solid {
+                    rgba: [20, 60, 140, 255],
+                },
+                tone_hz: None,
+            })
+        );
+        draft.color = InputColour::new(1, 2, 3);
+        assert_eq!(
+            draft.source(),
+            Ok(WireInputSource::Generator {
+                video: fm_protocol::WireGeneratorVideo::Solid {
+                    rgba: [1, 2, 3, 255],
+                },
+                tone_hz: None,
+            })
+        );
+        draft.kind = SourceKind::Bars;
+        assert_eq!(
+            draft.source(),
+            Ok(WireInputSource::Generator {
+                video: fm_protocol::WireGeneratorVideo::Bars,
+                tone_hz: None,
+            })
+        );
+        draft.kind = SourceKind::Media;
+        assert_eq!(draft.source(), Err(Msg::LcReasonSourceEmpty.en()));
+        draft.text = "  /media/clip.mov ".into();
+        assert_eq!(
+            draft.source(),
+            Ok(WireInputSource::Media {
+                uri: "/media/clip.mov".into(),
+            })
+        );
+        draft.kind = SourceKind::Device;
+        assert_eq!(
+            draft.source(),
+            Ok(WireInputSource::Device {
+                stable_key: "/media/clip.mov".into(),
+            })
+        );
+        draft.kind = SourceKind::Network;
+        draft.text = "x".repeat(MAX_INPUT_SOURCE_BYTES + 1);
+        assert_eq!(draft.source(), Err(Msg::LcReasonSourceTooLong.en()));
+        draft.kind = SourceKind::SystemAudio;
+        assert!(matches!(
+            draft.source(),
+            Ok(WireInputSource::SystemAudio(_))
+        ));
+        draft.kind = SourceKind::ScreenCapture;
+        draft.screen_capture.config =
+            ScreenCaptureConfig::new(fm_protocol::ScreenCaptureTarget::Screen { index: 0 });
+        assert!(matches!(
+            draft.source(),
+            Ok(WireInputSource::ScreenCapture(_))
+        ));
+        draft.screen_capture.config.audio = fm_protocol::ScreenCaptureAudio::Application;
+        assert_eq!(draft.source(), Err(Msg::ScReasonAudio.en()));
     }
 
     fn frame(input_value: u128, origin: MonitorFrameOrigin, age_ms: u64) -> FrameFacts {

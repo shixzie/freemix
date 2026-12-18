@@ -14,25 +14,25 @@
 use egui::{Button, Color32, RichText, Sense, Stroke, Ui, Vec2};
 use fm_protocol::{
     ImportItemSpec, InputCategoryStatus, InputColorLabel, InputLifecycleOperation,
-    MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_INPUT_SOURCE_BYTES,
-    WireGeneratorVideo, WireInputId, WireInputSource,
+    MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_INPUT_SOURCE_BYTES, WireInputId,
 };
 #[cfg(test)]
-use fm_protocol::{InputLifecycleStatus, InputOfflineReason};
+use fm_protocol::{InputLifecycleStatus, InputOfflineReason, WireGeneratorVideo, WireInputSource};
 use fm_types::InputId;
 use fm_ui_model::ClientView;
 pub(crate) use fm_ui_model::input_workflow::{
-    BankFilter, CategoriesDraft, ImportDraft, LifecycleBadge, SourceKind, allocate_input_ids,
-    categories_problem, category_in_use, category_name_problem, import_problem, lifecycle_badges,
-    next_category_id, parse_import_paths, tile_status_line, trimmed_categories, visible_inputs,
+    BankFilter, CategoriesDraft, ImportDraft, LifecycleBadge, ReplaceDraft, SourceKind,
+    allocate_input_ids, categories_problem, category_in_use, category_name_problem, import_problem,
+    lifecycle_badges, next_category_id, parse_import_paths, tile_status_line, trimmed_categories,
+    visible_inputs,
 };
 use fm_ui_model::input_workflow::{InputIntent, InputRefusal, InputUsage, input_usage};
 
 use crate::gating::Hint;
 use crate::input_bank::{edit_project_refusal, input_edit_refusal};
 use crate::input_catalogue::{
-    COLOUR_PRESETS, CatalogueAvailability, ON_PROGRAM_REASON, capitalized, colour_swatch,
-    hex_colour, kind_key,
+    COLOUR_PRESETS, CatalogueAvailability, ON_PROGRAM_REASON, capitalized, colour_swatch, colour32,
+    hex_colour, input_colour, kind_key,
 };
 #[cfg(test)]
 use crate::l10n::Locale;
@@ -94,72 +94,6 @@ pub(crate) fn project_edit_reason(state: &StudioUiState) -> Option<&'static str>
         .as_ref()
         .filter(|view| view.edit_locks.project)
         .map(|_| InputRefusal::ProjectLocked.english())
-}
-
-/// The open Replace source dialog.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ReplaceDraft {
-    pub(crate) input: InputId,
-    pub(crate) name: String,
-    pub(crate) kind: SourceKind,
-    pub(crate) color: Color32,
-    /// The media path, device key, or network endpoint.
-    pub(crate) text: String,
-    /// The system audio device form.
-    pub(crate) system_audio: crate::system_audio_ui::SystemAudioDraft,
-    /// The screen or window capture form.
-    pub(crate) screen_capture: crate::screen_capture_ui::ScreenCaptureDraft,
-}
-
-impl ReplaceDraft {
-    pub(crate) fn new(input: InputId, name: &str) -> Self {
-        Self {
-            input,
-            name: name.to_owned(),
-            kind: SourceKind::Solid,
-            color: COLOUR_PRESETS[5].1,
-            text: String::new(),
-            system_audio: crate::system_audio_ui::SystemAudioDraft::default(),
-            screen_capture: crate::screen_capture_ui::ScreenCaptureDraft::default(),
-        }
-    }
-
-    /// The replacement source, or why it cannot be sent.
-    pub(crate) fn source(&self) -> Result<WireInputSource, &'static str> {
-        let text = self.text.trim();
-        let checked = || {
-            if text.is_empty() {
-                Err(Msg::LcReasonSourceEmpty.en())
-            } else if text.len() > MAX_INPUT_SOURCE_BYTES {
-                Err(Msg::LcReasonSourceTooLong.en())
-            } else {
-                Ok(text.to_owned())
-            }
-        };
-        Ok(match self.kind {
-            SourceKind::Solid => WireInputSource::Generator {
-                video: WireGeneratorVideo::Solid {
-                    rgba: [self.color.r(), self.color.g(), self.color.b(), 255],
-                },
-                tone_hz: None,
-            },
-            SourceKind::Bars => WireInputSource::Generator {
-                video: WireGeneratorVideo::Bars,
-                tone_hz: None,
-            },
-            SourceKind::Media => WireInputSource::Media { uri: checked()? },
-            SourceKind::Device => WireInputSource::Device {
-                stable_key: checked()?,
-            },
-            SourceKind::Network => WireInputSource::Network {
-                endpoint: checked()?,
-            },
-            SourceKind::SystemAudio => WireInputSource::SystemAudio(self.system_audio.config()?),
-            SourceKind::ScreenCapture => {
-                WireInputSource::ScreenCapture(self.screen_capture.config()?)
-            }
-        })
-    }
 }
 
 /// Console-local lifecycle state: the bank filter and the open dialogs.
@@ -738,7 +672,7 @@ impl StudioShell {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                             for (label, color) in COLOUR_PRESETS {
-                                if colour_swatch(ui, color, draft.color == color)
+                                if colour_swatch(ui, color, draft.color == input_colour(color))
                                     .on_hover_text(l.format(
                                         Msg::ColourSwatchHover,
                                         &[
@@ -748,15 +682,17 @@ impl StudioShell {
                                     ))
                                     .clicked()
                                 {
-                                    draft.color = color;
+                                    draft.color = input_colour(color);
                                 }
                             }
+                            let mut colour = colour32(draft.color);
                             egui::color_picker::color_edit_button_srgba(
                                 ui,
-                                &mut draft.color,
+                                &mut colour,
                                 egui::color_picker::Alpha::Opaque,
                             )
                             .on_hover_text(l.text(Msg::ColourPickHover));
+                            draft.color = input_colour(colour);
                         });
                     }
                     None if draft.kind == SourceKind::SystemAudio => {
@@ -1393,7 +1329,7 @@ mod tests {
     #[test]
     fn replacement_sources_follow_the_chosen_kind() {
         let mut draft = ReplaceDraft::new(id(1), "Camera 1");
-        draft.color = Color32::from_rgb(1, 2, 3);
+        draft.color = crate::input_catalogue::input_colour(Color32::from_rgb(1, 2, 3));
         assert_eq!(
             draft.source(),
             Ok(WireInputSource::Generator {
