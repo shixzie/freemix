@@ -48,6 +48,17 @@ pub fn unavailable(locale: Locale, reason: &str) -> String {
     locale.format(Msg::Unavailable, &[("reason", Arg::Str(locale.tr(reason)))])
 }
 
+/// `text` cut to at most `max_chars` characters, ending in an ellipsis when
+/// cut. Multi-byte text is cut on character boundaries.
+#[must_use]
+pub fn ellipsize(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{}…", kept.trim_end())
+}
+
 /// A language with a Studio message catalog.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Language {

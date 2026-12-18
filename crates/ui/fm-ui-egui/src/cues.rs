@@ -64,7 +64,7 @@ pub use fm_ui_model::cue_workflow::{
     CueIntent, CueKey, CueRole, cue_remove_block, go_intent, new_cue_id, new_list_id,
     parse_arm_delay, take_conflicts,
 };
-use fm_ui_model::{ClientView, ProjectState, ScriptVerb};
+use fm_ui_model::{ClientView, ProjectState};
 
 #[cfg(test)]
 use crate::StudioConnectionStatus;
@@ -174,34 +174,6 @@ pub fn list_edit_block(state: &StudioUiState, list: &CueListStatus) -> Option<&'
         .as_ref()
         .is_some_and(|view| view.edit_locks.project);
     model_list_edit_block(cue_gate(state), project_locked, list)
-}
-
-/// The permission an action needs beyond the `transition` every cue
-/// control needs: the permission of the equivalent direct command. A
-/// script step needs those of its script's verbs ([`verb_capability`]).
-pub(crate) const fn action_capability(action: &WireCueAction) -> Option<Capability> {
-    match action {
-        WireCueAction::Preview { .. } => Some(Capability::SelectPreview),
-        WireCueAction::AudioGain { .. } | WireCueAction::AudioMute { .. } => {
-            Some(Capability::Audio)
-        }
-        WireCueAction::TitleText { .. } | WireCueAction::TitleNumber { .. } => {
-            Some(Capability::EditProject)
-        }
-        _ => None,
-    }
-}
-
-/// The permission a script action of `verb` needs beyond `transition`.
-pub(crate) const fn verb_capability(verb: ScriptVerb) -> Option<Capability> {
-    match verb {
-        ScriptVerb::Preview => Some(Capability::SelectPreview),
-        ScriptVerb::Gain | ScriptVerb::Mute | ScriptVerb::Unmute => Some(Capability::Audio),
-        ScriptVerb::TitleText | ScriptVerb::TitleNumber | ScriptVerb::TitleAdd => {
-            Some(Capability::EditProject)
-        }
-        _ => None,
-    }
 }
 
 /// Why this session may not fire cue `cue` of `list`, if it may not.
@@ -747,7 +719,7 @@ impl CuePanel {
             )))
             .on_hover_text(l.text(Msg::CueRunBoundHover));
         }
-        let show = Show::of(state).map(|mut show| {
+        let show = cue_preview::show_of(state).map(|mut show| {
             show.selected = crate::selection::selected_input(ui.ctx());
             show
         });
@@ -3126,7 +3098,7 @@ mod tests {
     #[test]
     fn preview_on_pvw_selects_the_standby_cues_shot() {
         let state = crate::hover_audit::bank_fixture();
-        let show = Show::of(&state).unwrap();
+        let show = cue_preview::show_of(&state).unwrap();
         let project = state.project_state.as_ref().unwrap();
         let list = &project.cue_lists()[0];
         // Cue 20 "Guest" cuts to input 4.

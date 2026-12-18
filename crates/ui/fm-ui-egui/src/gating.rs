@@ -13,7 +13,6 @@ use crate::{ControlPermission, StudioUiState};
 pub(crate) enum Capability {
     SelectPreview,
     Transition,
-    Audio,
     EditProject,
 }
 
@@ -22,7 +21,6 @@ impl Capability {
         match self {
             Self::SelectPreview => ControlPermission::SelectPreview,
             Self::Transition => ControlPermission::Transition,
-            Self::Audio => ControlPermission::ControlAudio,
             Self::EditProject => ControlPermission::EditProject,
         }
     }
@@ -81,7 +79,7 @@ mod tests {
             "the control connection is not ready yet"
         );
         let state = StudioUiState::new(StudioConnectionStatus::ProtocolMismatch);
-        assert!(unavailable_reason(&state, Capability::Audio).contains("protocol"));
+        assert!(unavailable_reason(&state, Capability::EditProject).contains("protocol"));
         let state = StudioUiState::new(StudioConnectionStatus::Ready);
         assert_eq!(
             unavailable_reason(&state, Capability::EditProject),

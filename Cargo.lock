@@ -2228,6 +2228,7 @@ dependencies = [
  "fm-animation",
  "fm-command",
  "fm-grade",
+ "fm-model",
  "fm-protocol",
  "fm-script",
  "fm-types",

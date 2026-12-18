@@ -120,7 +120,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
 - **Done in source, workflow slices wired into egui and worker** — toolkit-free
   model modules `input_workflow.rs`, `overlay_workflow.rs`,
   `playback_workflow.rs`, `title_workflow.rs`, `cue_action_workflow.rs`,
-  `cue_workflow.rs`, `script_workflow.rs`, `device_workflow.rs`,
+  `cue_preview.rs`, `cue_workflow.rs`, `script_workflow.rs`, `device_workflow.rs`,
   `secondary_mix_workflow.rs`,
   `appearance.rs`, `safe_areas.rs`, `shortcut_keys.rs`, `shortcut_workflow.rs`,
   `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
@@ -187,7 +187,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   T-bar position mapping and manual status labels, UTC clock/tooltip
   formatting, armed cue countdown/late notes, dynamic target labels/hovers,
   action-count and run-role labels, bound/fault notes, gain/mute mode labels,
-  cue action-kind round-tripping/labels and fresh action defaults, input-bank
+  cue action-kind round-tripping/labels and fresh action defaults, cue preview
+  GO-chain simulation with titles, overlays, mixers, recording/streams,
+  dynamic targets, permission/no-change/refusal marks and localized wording,
+  input-bank
   grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
   tile menu notes, health-strip throughput tracking, complete lamp assembly
   and feed/meter/stream/disk/sync/daemon wording, media transport/settings,
@@ -296,7 +299,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   Cue action kinds and fresh-action construction live in
   `fm_ui_model::cue_action_workflow`, re-exported through the egui cues
   module; cue control/edit/chain/GO/remove gate decisions live in
-  `fm_ui_model::cue_workflow`, and cue notes, role chips, target labels and
+  `fm_ui_model::cue_workflow`, and cue preview GO-chain simulation and wording
+  live in `fm_ui_model::cue_preview`, re-exported through the egui cue-preview
+  drawing module. Cue notes, role chips, target labels and
   gain/mute mode labels live in `fm_ui_model::cue_note_workflow`, re-exported
   through the egui cues module. Document thumbnail strips, page-request
   deduplication, state
@@ -375,10 +380,12 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   base `fdec54d9` plus this working tree):** `cargo fmt --all -- --check`,
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
-  `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 610 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  `xtask` gates pass (`parity` 106 features, `deps` 370 local path
+  dependencies, `matrix` 8 profiles/106 features).
+  `cargo test -p fm-ui-model --all-targets --all-features`
+  passed 620 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
-  `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
+  `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
   `shortcut_workflow`, `selection`, `dock`, `console_layout`,
@@ -396,9 +403,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `mixer_presentation`, `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 554
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 544
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
-  passed its 554 lib, 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
+  passed its 544 lib, 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
   freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
   --test-threads=1` passed 138 tests (2 ignored), `virtual_inputs` passed 5,
   and `cargo test -p freemixd --bin freemixd --features native-media --

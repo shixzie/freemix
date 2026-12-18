@@ -900,7 +900,7 @@ impl CueChainPermissions {
     }
 }
 
-const fn action_permission(action: &WireCueAction) -> Option<ControlPermission> {
+pub(crate) const fn action_permission(action: &WireCueAction) -> Option<ControlPermission> {
     match action {
         WireCueAction::Preview { .. } => Some(ControlPermission::SelectPreview),
         WireCueAction::AudioGain { .. } | WireCueAction::AudioMute { .. } => {
@@ -913,7 +913,7 @@ const fn action_permission(action: &WireCueAction) -> Option<ControlPermission> 
     }
 }
 
-const fn script_verb_permission(verb: ScriptVerb) -> Option<ControlPermission> {
+pub(crate) const fn script_verb_permission(verb: ScriptVerb) -> Option<ControlPermission> {
     match verb {
         ScriptVerb::Preview => Some(ControlPermission::SelectPreview),
         ScriptVerb::Gain | ScriptVerb::Mute | ScriptVerb::Unmute => {
