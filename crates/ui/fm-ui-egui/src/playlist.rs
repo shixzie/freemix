@@ -32,7 +32,9 @@ use fm_protocol::{
 };
 use fm_types::{FrameRate, InputId};
 use fm_ui_model::playback_workflow::{
-    PlaybackContext, PlaybackGate, PlaybackRefusal, PlaylistPhase as ModelPlaylistPhase,
+    PlaybackContext, PlaybackGate, PlaylistPhase as ModelPlaylistPhase,
+    playback_control_block as model_playback_control_block,
+    playlist_edit_block as model_playlist_edit_block,
 };
 use fm_ui_model::{ClientView, PlaylistStatus};
 
@@ -126,9 +128,7 @@ impl PlaylistPhase {
 /// Why playlist transport is unavailable for the session, if it is.
 #[must_use]
 pub fn control_block(state: &StudioUiState) -> Option<&'static str> {
-    playback_gate(state)
-        .transition_refusal()
-        .map(|refusal| PlaybackRefusal::Session(refusal).english())
+    model_playback_control_block(playback_gate(state))
 }
 
 /// Why the list cannot be edited, if it cannot: the session gates, the
@@ -138,23 +138,7 @@ pub fn edit_block(
     state: &StudioUiState,
     playlist: Option<&PlaylistStatus>,
 ) -> Option<&'static str> {
-    let gate = playback_gate(state);
-    if let Some(refusal) = gate.edit_refusal() {
-        return Some(PlaybackRefusal::Session(refusal).english());
-    }
-    let view = state.view.as_ref()?;
-    let context = match playlist {
-        Some(playlist) => PlaybackContext::from_view(view).with_playlist(playlist),
-        None => PlaybackContext::from_view(view),
-    };
-    let intent = PlaylistIntent::Set {
-        loop_mode: playlist.map_or(PlaylistLoopMode::Off, |playlist| playlist.loop_mode),
-        entries: Vec::new(),
-    };
-    if let Some(refusal) = gate.resolve_playlist(context, intent).err() {
-        return Some(PlaybackRefusal::english(refusal));
-    }
-    playlist.is_none().then_some(Msg::PlaylistWaiting.en())
+    model_playlist_edit_block(playback_gate(state), state.view.as_ref(), playlist)
 }
 
 /// When Studio first saw a playlist status, for the countdown.

@@ -21,10 +21,11 @@ use fm_types::{FrameRate, InputId};
 pub use fm_ui_model::media_presentation::{MEDIA_SPEEDS, speed_label};
 use fm_ui_model::media_presentation::{state_chip as model_state_chip, track_label};
 use fm_ui_model::playback_workflow::{
-    MediaIntent, PlaybackContext, PlaybackGate, PlaybackRefusal, SlideshowWindowIntent,
+    MediaIntent, PlaybackContext, PlaybackGate, SlideshowWindowIntent,
+    media_settings_block as model_media_settings_block,
+    media_transport_block as model_media_transport_block, playback_control_block,
 };
 
-use crate::edit_history::input_edit_lock_reason;
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::input_name;
@@ -68,20 +69,14 @@ pub(crate) fn playback_context(state: &StudioUiState) -> PlaybackContext<'_> {
 /// session gates (operator control), then a source that is not open.
 #[must_use]
 pub fn media_transport_block(state: &StudioUiState, status: &MediaStatus) -> Option<&'static str> {
-    if let Some(refusal) = playback_gate(state).transition_refusal() {
-        return Some(PlaybackRefusal::Session(refusal).english());
-    }
-    (!status.transport.available).then_some(PlaybackRefusal::MediaUnavailable.english())
+    model_media_transport_block(playback_gate(state), status)
 }
 
 /// Why one media input's playback settings cannot be edited, if they
 /// cannot: the session gates (project edit), then a padlock.
 #[must_use]
 pub fn media_settings_block(state: &StudioUiState, input: InputId) -> Option<&'static str> {
-    if let Some(refusal) = playback_gate(state).edit_refusal() {
-        return Some(PlaybackRefusal::Session(refusal).english());
-    }
-    input_edit_lock_reason(state, input)
+    model_media_settings_block(playback_gate(state), state.view.as_ref(), input)
 }
 
 /// The Media tab body.
@@ -196,9 +191,7 @@ pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<S
 /// Why slideshow slides cannot be stepped, if they cannot: the session
 /// gates of an operator control.
 fn slideshow_block(state: &StudioUiState) -> Option<&'static str> {
-    playback_gate(state)
-        .transition_refusal()
-        .map(|refusal| PlaybackRefusal::Session(refusal).english())
+    playback_control_block(playback_gate(state))
 }
 
 fn state_chip(state: MediaTransportState) -> (Msg, Tone) {
@@ -534,31 +527,6 @@ const fn end_action_label(action: MediaEndAction) -> (Msg, Msg) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StudioConnectionStatus;
-
-    #[test]
-    fn transport_and_settings_name_their_first_blocking_gate() {
-        let input = InputId::new(core::num::NonZeroU128::new(5).unwrap());
-        let status = MediaStatus {
-            input: fm_protocol::WireInputId::from_domain(input),
-            settings: fm_protocol::MediaSettingsStatus::default(),
-            transport: fm_protocol::MediaTransportStatus::default(),
-        };
-        let disconnected = StudioUiState::new(StudioConnectionStatus::Disconnected);
-        assert_eq!(
-            media_transport_block(&disconnected, &status),
-            Some(Msg::ReasonNoConnection.en())
-        );
-        assert_eq!(
-            media_settings_block(&disconnected, input),
-            Some(Msg::ReasonNoConnection.en())
-        );
-        let unsynchronized = StudioUiState::new(StudioConnectionStatus::Ready);
-        assert_eq!(
-            media_transport_block(&unsynchronized, &status),
-            Some(Msg::ReasonNotSynchronized.en())
-        );
-    }
 
     #[test]
     fn speeds_read_as_exact_multipliers() {

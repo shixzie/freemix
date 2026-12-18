@@ -189,8 +189,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   action-count and run-role labels, bound/fault notes, gain/mute mode labels,
   cue action-kind round-tripping/labels and fresh action defaults, input-bank
   grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
-  tile menu notes, health-strip throughput tracking, lamp assembly and feed/meter/stream/disk
-  lamp wording, title
+  tile menu notes, health-strip throughput tracking, lamp assembly and
+  feed/meter/stream/disk lamp wording, media transport/settings and playlist
+  blocked gate adapters, title
   locations/display names, operation/rejection
   wording, field validation text, title air-state/empty-state/access decisions
   and blocked-operation reasons, media speed/state/track labels, output
@@ -368,7 +369,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 598 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 600 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,
@@ -388,7 +389,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `mixer_presentation`, `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 561
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 560
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
   passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
   freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --

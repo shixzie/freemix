@@ -1860,6 +1860,71 @@ fn previous_command_target(playlist: &PlaylistStatus, on_air: u64) -> Option<u64
         .map(|entry| entry.id)
 }
 
+/// Why one media input's transport keys are unavailable, if they are: the
+/// session gates (operator control), then a source that is not open.
+#[must_use]
+pub fn media_transport_block(gate: PlaybackGate, status: &MediaStatus) -> Option<&'static str> {
+    if let Some(refusal) = gate.transition_refusal() {
+        return Some(PlaybackRefusal::Session(refusal).english());
+    }
+    (!status.transport.available).then_some(PlaybackRefusal::MediaUnavailable.english())
+}
+
+/// Why one media input's playback settings cannot be edited, if they cannot:
+/// the session gates (project edit), then a padlock.
+#[must_use]
+pub fn media_settings_block(
+    gate: PlaybackGate,
+    view: Option<&ClientView>,
+    input: InputId,
+) -> Option<&'static str> {
+    if let Some(refusal) = gate.edit_refusal() {
+        return Some(PlaybackRefusal::Session(refusal).english());
+    }
+    let locks = &view?.edit_locks;
+    if locks.project {
+        Some(Msg::ReasonProjectLocked.en())
+    } else if locks.is_input_locked(input) {
+        Some(Msg::ReasonInputLocked.en())
+    } else {
+        None
+    }
+}
+
+/// Why playlist or slideshow transport controls are unavailable for the
+/// session, if they are: the session gates of an operator control.
+#[must_use]
+pub fn playback_control_block(gate: PlaybackGate) -> Option<&'static str> {
+    gate.transition_refusal()
+        .map(|refusal| PlaybackRefusal::Session(refusal).english())
+}
+
+/// Why a playlist cannot be edited, if it cannot: the session gates, the
+/// project padlock, then a running playlist.
+#[must_use]
+pub fn playlist_edit_block(
+    gate: PlaybackGate,
+    view: Option<&ClientView>,
+    playlist: Option<&PlaylistStatus>,
+) -> Option<&'static str> {
+    if let Some(refusal) = gate.edit_refusal() {
+        return Some(PlaybackRefusal::Session(refusal).english());
+    }
+    let view = view?;
+    let context = match playlist {
+        Some(playlist) => PlaybackContext::from_view(view).with_playlist(playlist),
+        None => PlaybackContext::from_view(view),
+    };
+    let intent = PlaylistIntent::Set {
+        loop_mode: playlist.map_or(PlaylistLoopMode::Off, |playlist| playlist.loop_mode),
+        entries: Vec::new(),
+    };
+    if let Some(refusal) = gate.resolve_playlist(context, intent).err() {
+        return Some(PlaybackRefusal::english(refusal));
+    }
+    playlist.is_none().then_some(Msg::PlaylistWaiting.en())
+}
+
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU128;
@@ -3887,5 +3952,87 @@ mod tests {
             out
         };
         assert_eq!(run(), run());
+    }
+    #[test]
+    fn media_blocks_follow_transition_permission_and_locks() {
+        let view = base_view();
+        let status = MediaStatus {
+            input: WireInputId::from_domain(input(1)),
+            settings: MediaSettingsStatus::default(),
+            transport: MediaTransportStatus {
+                available: true,
+                ..MediaTransportStatus::default()
+            },
+        };
+        let disconnected =
+            PlaybackGate::new(StudioConnectionStatus::Disconnected, false, false, false);
+        assert_eq!(
+            media_transport_block(disconnected, &status),
+            Some(Msg::ReasonNoConnection.en())
+        );
+        assert_eq!(
+            media_settings_block(disconnected, Some(&view), input(1)),
+            Some(Msg::ReasonNoConnection.en())
+        );
+        let ready = available_gate();
+        assert_eq!(media_transport_block(ready, &status), None);
+        assert_eq!(media_settings_block(ready, Some(&view), input(1)), None);
+        assert_eq!(media_settings_block(ready, None, input(1)), None);
+        let unavailable = MediaStatus {
+            input: status.input,
+            settings: MediaSettingsStatus::default(),
+            transport: MediaTransportStatus {
+                available: false,
+                ..MediaTransportStatus::default()
+            },
+        };
+        assert_eq!(
+            media_transport_block(ready, &unavailable),
+            Some(PlaybackRefusal::MediaUnavailable.english())
+        );
+        let mut project_locked = base_view();
+        project_locked.edit_locks.project = true;
+        assert_eq!(
+            media_settings_block(ready, Some(&project_locked), input(1)),
+            Some(Msg::ReasonProjectLocked.en())
+        );
+        let mut input_locked = base_view();
+        input_locked.edit_locks.inputs.push(input(1));
+        assert_eq!(
+            media_settings_block(ready, Some(&input_locked), input(1)),
+            Some(Msg::ReasonInputLocked.en())
+        );
+    }
+
+    #[test]
+    fn playlist_blocks_follow_session_and_run_state() {
+        let view = base_view();
+        let stopped = playlist_status(PlaylistLoopMode::Off, PlaylistRunState::Stopped);
+        assert_eq!(playback_control_block(available_gate()), None);
+        assert_eq!(
+            playlist_edit_block(available_gate(), Some(&view), Some(&stopped)),
+            None
+        );
+        let playing_playlist = playlist_status(PlaylistLoopMode::Off, playing(1, 0));
+        assert_eq!(
+            playlist_edit_block(available_gate(), Some(&view), Some(&playing_playlist)),
+            Some(Msg::PlaylistReasonRunning.en())
+        );
+        assert_eq!(
+            playlist_edit_block(available_gate(), Some(&view), None),
+            Some(Msg::PlaylistWaiting.en())
+        );
+        let viewer = PlaybackGate::new(StudioConnectionStatus::Ready, true, false, false);
+        assert_eq!(
+            playback_control_block(viewer),
+            Some(Msg::ReasonNoTransition.en())
+        );
+        assert_eq!(
+            playlist_edit_block(viewer, Some(&view), Some(&stopped)),
+            Some(Msg::ReasonNoEditProject.en())
+        );
+        let connecting = PlaybackGate::new(StudioConnectionStatus::Connecting, false, true, true);
+        assert!(playback_control_block(connecting).is_some());
+        assert!(playlist_edit_block(connecting, Some(&view), Some(&stopped)).is_some());
     }
 }
