@@ -348,10 +348,13 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::input_workflow`, reused by the egui input-bank module.
   `fm_ui_model::input_catalogue::*` provides live input catalogue
   request/refusal types and wording, new-input kinds/names/name problems,
-  alias-effect parsing/formatting, add/remove availability reasons and
+  alias-effect parsing/formatting, add/remove availability reasons, the
+  Add input dialog draft with its scalar colour, nested forms, kind/name
+  re-suggestion, alias/source validation and footer summaries, plus
   pending-to-success/refusal/timeout request tracking with in-flight
   names/ids/pending-input state, re-exported through the egui
-  input-catalogue module while dialogs and intent extraction stay in egui.
+  input-catalogue module while dialogs, drawing and intent extraction stay
+  in egui.
   Web-access window polling, reach URL selection,
   pairing-code/timestamp wording and refusal/trust/problem/role messages are
   `fm_ui_model::web_access_workflow::*`, re-exported through the egui web
@@ -421,7 +424,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 640 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 641 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

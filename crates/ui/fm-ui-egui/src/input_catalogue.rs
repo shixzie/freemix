@@ -15,6 +15,7 @@ use egui::{
     Align2, Button, Color32, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2,
 };
+#[cfg(test)]
 use fm_protocol::LiveInputSource;
 #[cfg(test)]
 use fm_protocol::RefusalReason;
@@ -25,7 +26,6 @@ pub use fm_ui_model::input_workflow::{MAX_LIVE_INPUTS, next_free_input_id};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
-use crate::network_stream_ui::FieldProblem;
 use crate::theme::{
     ACCENT_FILL, AMBER, MONITOR_BLACK, PROGRAM, PROGRAM_FILL, Tone, accent_color,
     border_strong_color, mono, muted_color, paint_lamp, section_label, text_color, text_dim_color,
@@ -39,7 +39,7 @@ use crate::{StudioIntent, StudioShell, StudioUiState};
 pub(crate) use fm_ui_model::input_catalogue::{
     CATALOGUE_TIMEOUT_MS, INPUT_LIMIT_REASON, INPUT_LOCKED_REASON, ON_PREVIEW_REASON,
     OVERLAY_ON_AIR_REASON, OVERLAY_QUEUED_REASON, PROJECT_LOCKED_REASON, REMOVAL_PENDING_REASON,
-    STINGER_MEDIA_REASON,
+    STINGER_MEDIA_REASON, localized_input_name,
 };
 pub use fm_ui_model::input_catalogue::{
     CatalogueAvailability, CatalogueRefusal, CatalogueRequest, NewInputKind,
@@ -47,13 +47,12 @@ pub use fm_ui_model::input_catalogue::{
     suggested_input_name,
 };
 use fm_ui_model::input_catalogue::{
-    CatalogueObservation, add_input_availability as model_add_input_availability,
+    CatalogueObservation, InputColour, add_input_availability as model_add_input_availability,
     remove_input_availability as model_remove_input_availability,
 };
-pub(crate) use fm_ui_model::input_catalogue::{CatalogueOutcomes, CatalogueToast};
 pub(crate) use fm_ui_model::input_catalogue::{
-    ON_PROGRAM_REASON, UNKNOWN_INPUT_REASON, format_alias_effects, localized_input_name,
-    parse_alias_effects,
+    CatalogueOutcomes, CatalogueToast, ON_PROGRAM_REASON, UNKNOWN_INPUT_REASON, add_input_summary,
+    format_alias_effects, parse_alias_effects,
 };
 
 /// Add input availability, from the session gate, view padlocks and limit.
@@ -120,51 +119,20 @@ pub(crate) fn add_input_intent(
 
 /// Add input dialog state.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // independent form options and focus flags
-pub(crate) struct AddInputDraft {
-    pub(crate) kind: NewInputKind,
-    pub(crate) name: String,
-    /// The operator typed a name; kind changes no longer re-suggest one.
-    pub(crate) name_edited: bool,
-    pub(crate) color: Color32,
-    /// The stream form of a network stream input (IN-015).
-    pub(crate) stream: crate::network_stream_ui::NetworkStreamDraft,
-    /// The capture form of a camera or capture card input (IN-001).
-    pub(crate) capture: crate::capture_input_ui::CaptureDraft,
-    /// The system audio form (AU-011).
-    pub(crate) system_audio: crate::system_audio_ui::SystemAudioDraft,
-    /// The image form (IN-008).
-    pub(crate) image: crate::still_input_ui::ImageDraft,
-    /// The slideshow form (IN-009).
-    pub(crate) slideshow: crate::still_input_ui::SlideshowDraft,
-    /// The media list form (IN-006).
-    pub(crate) media_list: crate::media_list_ui::MediaListDraft,
-    /// The screen and window capture form (IN-011).
-    pub(crate) screen_capture: crate::screen_capture_ui::ScreenCaptureDraft,
-    /// The input an alias shows (IN-024).
-    pub(crate) alias_target: Option<fm_types::InputId>,
-    /// Whether the alias crops its target, and the project-pixel crop.
-    pub(crate) alias_crop: bool,
-    pub(crate) alias_crop_x: u32,
-    pub(crate) alias_crop_y: u32,
-    pub(crate) alias_crop_width: u32,
-    pub(crate) alias_crop_height: u32,
-    /// Space-separated alias effect tokens (IN-024).
-    pub(crate) alias_effects: String,
-    /// Alias-local opacity and optional mask (IN-024).
-    pub(crate) alias_opacity: u8,
-    pub(crate) alias_mask: bool,
-    pub(crate) alias_mask_x: u32,
-    pub(crate) alias_mask_y: u32,
-    pub(crate) alias_mask_width: u32,
-    pub(crate) alias_mask_height: u32,
-    pub(crate) alias_mask_invert: bool,
-    /// Whether a feed shows Program (`true`) or Preview (IN-025).
-    pub(crate) feed_program: bool,
-    /// The name field takes keyboard focus once, when the dialog opens.
-    focus_pending: bool,
-    /// Language of the suggested name.
-    locale: Locale,
+pub(crate) struct AddInputDraft(pub(crate) fm_ui_model::input_catalogue::AddInputDraft);
+
+impl Deref for AddInputDraft {
+    type Target = fm_ui_model::input_catalogue::AddInputDraft;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for AddInputDraft {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 /// Colour presets offered beside the picker.
@@ -179,255 +147,38 @@ pub(crate) const COLOUR_PRESETS: [(Msg, Color32); 8] = [
     (Msg::ColourMagenta, Color32::from_rgb(170, 40, 150)),
 ];
 
+/// A shared input colour as an egui paint colour.
+pub(crate) const fn colour32(colour: InputColour) -> Color32 {
+    Color32::from_rgb(colour.red, colour.green, colour.blue)
+}
+
+/// An egui paint colour as a shared input colour.
+pub(crate) const fn input_colour(colour: Color32) -> InputColour {
+    InputColour::new(colour.r(), colour.g(), colour.b())
+}
+
 impl AddInputDraft {
     pub(crate) fn new(state: &StudioUiState, tracker: &CatalogueTracker) -> Self {
-        let kind = NewInputKind::Solid;
-        Self {
-            kind,
-            name: localized_input_name(tracker.locale, kind, &tracker.taken_names(state)),
-            name_edited: false,
-            color: COLOUR_PRESETS[5].1,
-            stream: crate::network_stream_ui::NetworkStreamDraft::default(),
-            capture: crate::capture_input_ui::CaptureDraft::default(),
-            system_audio: crate::system_audio_ui::SystemAudioDraft::default(),
-            image: crate::still_input_ui::ImageDraft::default(),
-            slideshow: crate::still_input_ui::SlideshowDraft::new(
-                state.project_state.as_ref().map_or_else(
-                    || fm_types::FrameRate::new(30, 1).expect("30 fps is a valid rate"),
-                    fm_ui_model::ProjectState::frame_rate,
-                ),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(1, |elapsed| {
-                        u64::try_from(elapsed.as_nanos() & u128::from(u64::MAX)).unwrap_or(1)
-                    }),
-            ),
-            media_list: crate::media_list_ui::MediaListDraft::default(),
-            screen_capture: crate::screen_capture_ui::ScreenCaptureDraft::default(),
-            alias_target: state
+        let rate = state.project_state.as_ref().map_or_else(
+            || fm_types::FrameRate::new(30, 1).expect("30 fps is a valid rate"),
+            fm_ui_model::ProjectState::frame_rate,
+        );
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |elapsed| {
+                u64::try_from(elapsed.as_nanos() & u128::from(u64::MAX)).unwrap_or(1)
+            });
+        Self(fm_ui_model::input_catalogue::AddInputDraft::new(
+            tracker.locale,
+            rate,
+            seed,
+            state
                 .view
                 .as_ref()
                 .and_then(|view| view.inputs.first().copied()),
-            alias_crop: false,
-            alias_crop_x: 0,
-            alias_crop_y: 0,
-            alias_crop_width: 1_920,
-            alias_crop_height: 1_080,
-            alias_effects: String::new(),
-            alias_opacity: u8::MAX,
-            alias_mask: false,
-            alias_mask_x: 0,
-            alias_mask_y: 0,
-            alias_mask_width: 1_920,
-            alias_mask_height: 1_080,
-            alias_mask_invert: false,
-            feed_program: true,
-            focus_pending: true,
-            locale: tracker.locale,
-        }
+            &tracker.taken_names(state),
+        ))
     }
-
-    /// Switches the kind, re-suggesting the name unless the operator typed one.
-    pub(crate) fn set_kind(&mut self, kind: NewInputKind, taken: &[&str]) {
-        self.kind = kind;
-        if !self.name_edited {
-            self.name = localized_input_name(self.locale, kind, taken);
-        }
-    }
-
-    /// The new input's source, or why the stream or capture form is
-    /// unusable.
-    pub(crate) fn source(&self) -> Result<LiveInputSource, &'static str> {
-        Ok(match self.kind {
-            NewInputKind::Solid => LiveInputSource::Solid {
-                red: self.color.r(),
-                green: self.color.g(),
-                blue: self.color.b(),
-                alpha: 255,
-            },
-            NewInputKind::Bars => LiveInputSource::Bars,
-            NewInputKind::Network => {
-                LiveInputSource::NetworkStream(Box::new(self.stream.config()?))
-            }
-            NewInputKind::Capture => LiveInputSource::Capture(Box::new(self.capture.config()?)),
-            NewInputKind::SystemAudio => {
-                LiveInputSource::SystemAudio(Box::new(self.system_audio.config()?))
-            }
-            NewInputKind::Image => LiveInputSource::Image(Box::new(self.image.config()?)),
-            NewInputKind::Slideshow => {
-                LiveInputSource::Slideshow(Box::new(self.slideshow.config()?))
-            }
-            // Created by `media_list create`, never `input_add`.
-            NewInputKind::MediaList => return Err(self.media_list.items().err().unwrap_or("")),
-            NewInputKind::ScreenCapture => {
-                LiveInputSource::ScreenCapture(Box::new(self.screen_capture.config()?))
-            }
-            NewInputKind::Replay => LiveInputSource::Replay,
-            NewInputKind::Alias => {
-                let crop = self.alias_crop.then_some(fm_protocol::WireLayerCrop {
-                    x: self.alias_crop_x,
-                    y: self.alias_crop_y,
-                    width: self.alias_crop_width,
-                    height: self.alias_crop_height,
-                });
-                if crop.is_some_and(|crop| !crop.fits_source()) {
-                    return Err(Msg::AddInputAliasCropInvalid.en());
-                }
-                if self.alias_mask && !self.alias_mask_fits() {
-                    return Err(Msg::AddInputAliasMaskInvalid.en());
-                }
-                LiveInputSource::Alias {
-                    target: fm_protocol::WireInputId::from_domain(
-                        self.alias_target.ok_or(Msg::AddInputAliasRequired.en())?,
-                    ),
-                    crop,
-                    effects: parse_alias_effects(&self.alias_effects).map_err(Msg::en)?,
-                    opacity: self.alias_opacity,
-                    mask: self.alias_mask.then_some(fm_protocol::WireLayerMask {
-                        x: self.alias_mask_x,
-                        y: self.alias_mask_y,
-                        width: self.alias_mask_width,
-                        height: self.alias_mask_height,
-                        invert: self.alias_mask_invert,
-                    }),
-                }
-            }
-            NewInputKind::MixFeed if self.feed_program => LiveInputSource::ProgramFeed,
-            NewInputKind::MixFeed => LiveInputSource::PreviewFeed,
-        })
-    }
-
-    /// Whether the draft mask is nonempty and inside the alias picture (its
-    /// crop when it has one, the source bound otherwise).
-    fn alias_mask_fits(&self) -> bool {
-        let (width, height) = if self.alias_crop {
-            (self.alias_crop_width, self.alias_crop_height)
-        } else {
-            (
-                fm_protocol::MAX_SOURCE_CROP_SIDE,
-                fm_protocol::MAX_SOURCE_CROP_SIDE,
-            )
-        };
-        self.alias_mask_width > 0
-            && self.alias_mask_height > 0
-            && self
-                .alias_mask_x
-                .checked_add(self.alias_mask_width)
-                .is_some_and(|right| right <= width)
-            && self
-                .alias_mask_y
-                .checked_add(self.alias_mask_height)
-                .is_some_and(|bottom| bottom <= height)
-    }
-
-    /// The stream or capture form field the source fails on: its label,
-    /// the reason, and whether it is only still to be filled in.
-    pub(crate) fn source_problem(&self) -> Option<FieldProblem<Msg>> {
-        let problem = match self.kind {
-            NewInputKind::Solid
-            | NewInputKind::Bars
-            | NewInputKind::Replay
-            | NewInputKind::MixFeed => return None,
-            NewInputKind::Alias => {
-                if self.alias_target.is_none() {
-                    return Some(FieldProblem {
-                        field: Msg::AddInputAliasTarget,
-                        reason: Msg::AddInputAliasRequired.en(),
-                        prompt: true,
-                    });
-                }
-                if self.alias_crop {
-                    let crop = fm_protocol::WireLayerCrop {
-                        x: self.alias_crop_x,
-                        y: self.alias_crop_y,
-                        width: self.alias_crop_width,
-                        height: self.alias_crop_height,
-                    };
-                    if !crop.fits_source() {
-                        return Some(FieldProblem {
-                            field: Msg::AddInputAliasCropWidth,
-                            reason: Msg::AddInputAliasCropInvalid.en(),
-                            prompt: false,
-                        });
-                    }
-                }
-                if parse_alias_effects(&self.alias_effects).is_err() {
-                    return Some(FieldProblem {
-                        field: Msg::AddInputAliasEffects,
-                        reason: Msg::AddInputAliasEffectsInvalid.en(),
-                        prompt: false,
-                    });
-                }
-                if self.alias_mask && !self.alias_mask_fits() {
-                    return Some(FieldProblem {
-                        field: Msg::AddInputAliasMask,
-                        reason: Msg::AddInputAliasMaskInvalid.en(),
-                        prompt: false,
-                    });
-                }
-                return None;
-            }
-            NewInputKind::Network => {
-                let problem = self.stream.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::Capture => {
-                let problem = self.capture.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::SystemAudio => {
-                let problem = self.system_audio.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::Image => {
-                let problem = self.image.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::Slideshow => {
-                let problem = self.slideshow.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::MediaList => {
-                let reason = self.media_list.items().err()?;
-                (Msg::MlFiles, reason, self.media_list.text.trim().is_empty())
-            }
-            NewInputKind::ScreenCapture => {
-                let problem = self.screen_capture.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-        };
-        Some(FieldProblem {
-            field: problem.0,
-            reason: problem.1,
-            prompt: problem.2,
-        })
-    }
-}
-
-/// The footer line of the Add input dialog for a blocked add: a short
-/// pointer to the field to fix when the reason belongs to one (the reason
-/// itself shows under that field), else the reason; and the full
-/// `Unavailable: …` line for its hover.
-pub(crate) fn add_input_summary(
-    l: Locale,
-    draft: &AddInputDraft,
-    taken: &[&str],
-    reason: &str,
-) -> (String, String) {
-    let full = l10n::unavailable(l, reason);
-    let field = if input_name_problem(&draft.name, taken) == Some(reason) {
-        Some(Msg::AddInputName)
-    } else {
-        draft
-            .source_problem()
-            .filter(|problem| problem.reason == reason && !problem.prompt)
-            .map(|problem| problem.field)
-    };
-    let short = field.map_or_else(
-        || full.clone(),
-        |field| l.format(Msg::AddInputFixField, &[("field", Arg::Str(l.text(field)))]),
-    );
-    (short, full)
 }
 
 /// Where the Add input dialog's top edge sits: a fixed distance from the
@@ -1071,29 +822,35 @@ impl StudioShell {
                                         ui.set_max_width(220.0);
                                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                         for (label, color) in COLOUR_PRESETS {
-                                            if colour_swatch(ui, color, draft.color == color)
-                                                .on_hover_text(l.format(
-                                                    Msg::ColourSwatchHover,
-                                                    &[
-                                                        ("colour", Arg::Str(l.text(label))),
-                                                        ("hex", Arg::Str(&hex_colour(color))),
-                                                    ],
-                                                ))
-                                                .clicked()
+                                            if colour_swatch(
+                                                ui,
+                                                color,
+                                                draft.color == input_colour(color),
+                                            )
+                                            .on_hover_text(l.format(
+                                                Msg::ColourSwatchHover,
+                                                &[
+                                                    ("colour", Arg::Str(l.text(label))),
+                                                    ("hex", Arg::Str(&hex_colour(color))),
+                                                ],
+                                            ))
+                                            .clicked()
                                             {
-                                                draft.color = color;
+                                                draft.color = input_colour(color);
                                             }
                                         }
                                     });
                                     ui.horizontal(|ui| {
+                                        let mut color = colour32(draft.color);
                                         egui::color_picker::color_edit_button_srgba(
                                             ui,
-                                            &mut draft.color,
+                                            &mut color,
                                             egui::color_picker::Alpha::Opaque,
                                         )
                                         .on_hover_text(l.text(Msg::ColourPickHover));
+                                        draft.color = input_colour(color);
                                         ui.label(
-                                            mono(hex_colour(draft.color))
+                                            mono(hex_colour(color))
                                                 .size(crate::theme::legible(11.5))
                                                 .color(text_color()),
                                         );
@@ -1450,7 +1207,7 @@ fn paint_source_preview(ui: &mut Ui, draft: &AddInputDraft, next_id: Option<Inpu
     painter.rect_filled(rect, CornerRadius::same(3), MONITOR_BLACK);
     match draft.kind {
         NewInputKind::Solid => {
-            painter.rect_filled(rect, CornerRadius::same(3), draft.color);
+            painter.rect_filled(rect, CornerRadius::same(3), colour32(draft.color));
         }
         NewInputKind::Bars => {
             #[allow(clippy::cast_precision_loss)] // eight bars
@@ -1919,7 +1676,7 @@ mod tests {
         let mut draft = AddInputDraft::new(&state, &tracker);
         // `Solid Colour 1` is taken by input 3.
         assert_eq!(draft.name, "Solid Colour 2");
-        draft.color = Color32::from_rgb(1, 2, 3);
+        draft.color = InputColour::new(1, 2, 3);
         assert_eq!(
             add_input_intent(&draft, &state, &tracker),
             Ok(StudioIntent::AddInput {
@@ -2497,7 +2254,7 @@ mod tests {
     fn solid_sources_are_opaque_and_hex_is_lowercase() {
         let state = state();
         let mut draft = AddInputDraft::new(&state, &CatalogueTracker::default());
-        draft.color = Color32::from_rgb(0xAB, 0x0C, 0xFF);
+        draft.color = InputColour::new(0xAB, 0x0C, 0xFF);
         assert_eq!(
             draft.source().unwrap(),
             LiveInputSource::Solid {
@@ -2507,7 +2264,7 @@ mod tests {
                 alpha: 255,
             }
         );
-        assert_eq!(hex_colour(draft.color), "#ab0cff");
+        assert_eq!(hex_colour(colour32(draft.color)), "#ab0cff");
         assert_eq!(capitalized("the name is empty"), "The name is empty");
     }
 
@@ -2706,7 +2463,9 @@ mod tests {
                     // The console is up before the dialog opens over it, as
                     // in the app, so the dialog's layer is on top.
                     textures.apply(&draw_dialog(&context, &mut shell, &state, size));
-                    shell.add_input = Some(AddInputDraft { locale, ..draft });
+                    let mut draft = draft;
+                    draft.locale = locale;
+                    shell.add_input = Some(draft);
                     let mut output = None;
                     // Enough passes for the dialog to finish fading in.
                     for _ in 0..6 {

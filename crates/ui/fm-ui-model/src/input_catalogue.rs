@@ -1,20 +1,27 @@
 //! Toolkit-free live input add/remove catalogue state and presentation.
 //!
 //! Pure helpers pick the new input's identifier and suggested name, gate
-//! add/remove actions with an operator reason, word refusals, and parse or
-//! format alias effect tokens. Drawing and request tracking stay in the
-//! shell.
+//! add/remove actions with an operator reason, word refusals, parse or
+//! format alias effect tokens, keep the Add input dialog draft and summary,
+//! and track sent requests to success, refusal or timeout. Drawing stays in
+//! the shell.
 
-use fm_protocol::{RefusalReason, WireLayerEffect};
-use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
+use fm_protocol::{LiveInputSource, RefusalReason, WireLayerEffect};
+use fm_types::{FrameRate, InputId, MAX_INPUT_NAME_BYTES};
 
+use crate::capture_input_workflow::CaptureDraft;
 use crate::i18n::{Arg, Locale, Msg};
 use crate::input_workflow::{
     InputGate, InputIntent, InputRefusal, InputUsage, InputWorkflowState, MAX_LIVE_INPUTS,
     input_usage,
 };
+use crate::media_list_workflow::MediaListDraft;
 use crate::monitor_presentation::fallback_input_name;
+use crate::network_stream_workflow::{FieldProblem, NetworkStreamDraft};
+use crate::screen_capture_workflow::ScreenCaptureDraft;
+use crate::still_input_workflow::{ImageDraft, SlideshowDraft};
 use crate::switching::{ControlGate, ControlPermission};
+use crate::system_audio_workflow::SystemAudioDraft;
 use crate::toast_queue::ToastKind;
 use crate::{ClientView, Refusal};
 
@@ -521,6 +528,328 @@ impl NewInputKind {
             Self::MixFeed => Msg::KindMixFeedHover,
         }
     }
+}
+
+/// An opaque sRGB colour chosen for a solid-colour input.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InputColour {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+impl InputColour {
+    /// A colour from its red, green and blue channels.
+    #[must_use]
+    pub const fn new(red: u8, green: u8, blue: u8) -> Self {
+        Self { red, green, blue }
+    }
+}
+
+/// The colour a fresh solid-colour draft starts on (the blue preset).
+pub const DEFAULT_SOLID_COLOUR: InputColour = InputColour::new(20, 60, 140);
+
+/// Add input dialog state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[allow(clippy::struct_excessive_bools)] // independent form options and focus flags
+pub struct AddInputDraft {
+    pub kind: NewInputKind,
+    pub name: String,
+    /// The operator typed a name; kind changes no longer re-suggest one.
+    pub name_edited: bool,
+    pub color: InputColour,
+    /// The stream form of a network stream input (IN-015).
+    pub stream: NetworkStreamDraft,
+    /// The capture form of a camera or capture card input (IN-001).
+    pub capture: CaptureDraft,
+    /// The system audio form (AU-011).
+    pub system_audio: SystemAudioDraft,
+    /// The image form (IN-008).
+    pub image: ImageDraft,
+    /// The slideshow form (IN-009).
+    pub slideshow: SlideshowDraft,
+    /// The media list form (IN-006).
+    pub media_list: MediaListDraft,
+    /// The screen and window capture form (IN-011).
+    pub screen_capture: ScreenCaptureDraft,
+    /// The input an alias shows (IN-024).
+    pub alias_target: Option<InputId>,
+    /// Whether the alias crops its target, and the project-pixel crop.
+    pub alias_crop: bool,
+    pub alias_crop_x: u32,
+    pub alias_crop_y: u32,
+    pub alias_crop_width: u32,
+    pub alias_crop_height: u32,
+    /// Space-separated alias effect tokens (IN-024).
+    pub alias_effects: String,
+    /// Alias-local opacity and optional mask (IN-024).
+    pub alias_opacity: u8,
+    pub alias_mask: bool,
+    pub alias_mask_x: u32,
+    pub alias_mask_y: u32,
+    pub alias_mask_width: u32,
+    pub alias_mask_height: u32,
+    pub alias_mask_invert: bool,
+    /// Whether a feed shows Program (`true`) or Preview (IN-025).
+    pub feed_program: bool,
+    /// The name field takes keyboard focus once, when the dialog opens.
+    pub focus_pending: bool,
+    /// Language of the suggested name.
+    pub locale: Locale,
+}
+
+impl AddInputDraft {
+    /// A fresh dialog draft: the Solid kind, its suggested name, the default
+    /// blue, the show's frame rate and random seed for a slideshow, and the
+    /// first input preselected as an alias target.
+    #[must_use]
+    pub fn new(
+        locale: Locale,
+        rate: FrameRate,
+        seed: u64,
+        first_input: Option<InputId>,
+        taken: &[&str],
+    ) -> Self {
+        let kind = NewInputKind::Solid;
+        Self {
+            kind,
+            name: localized_input_name(locale, kind, taken),
+            name_edited: false,
+            color: DEFAULT_SOLID_COLOUR,
+            stream: NetworkStreamDraft::default(),
+            capture: CaptureDraft::default(),
+            system_audio: SystemAudioDraft::default(),
+            image: ImageDraft::default(),
+            slideshow: SlideshowDraft::new(rate, seed),
+            media_list: MediaListDraft::default(),
+            screen_capture: ScreenCaptureDraft::default(),
+            alias_target: first_input,
+            alias_crop: false,
+            alias_crop_x: 0,
+            alias_crop_y: 0,
+            alias_crop_width: 1_920,
+            alias_crop_height: 1_080,
+            alias_effects: String::new(),
+            alias_opacity: u8::MAX,
+            alias_mask: false,
+            alias_mask_x: 0,
+            alias_mask_y: 0,
+            alias_mask_width: 1_920,
+            alias_mask_height: 1_080,
+            alias_mask_invert: false,
+            feed_program: true,
+            focus_pending: true,
+            locale,
+        }
+    }
+
+    /// Switches the kind, re-suggesting the name unless the operator typed one.
+    pub fn set_kind(&mut self, kind: NewInputKind, taken: &[&str]) {
+        self.kind = kind;
+        if !self.name_edited {
+            self.name = localized_input_name(self.locale, kind, taken);
+        }
+    }
+
+    /// The new input's source, or why the stream or capture form is
+    /// unusable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the English catalog reason of the first invalid form field.
+    pub fn source(&self) -> Result<LiveInputSource, &'static str> {
+        Ok(match self.kind {
+            NewInputKind::Solid => LiveInputSource::Solid {
+                red: self.color.red,
+                green: self.color.green,
+                blue: self.color.blue,
+                alpha: 255,
+            },
+            NewInputKind::Bars => LiveInputSource::Bars,
+            NewInputKind::Network => {
+                LiveInputSource::NetworkStream(Box::new(self.stream.config()?))
+            }
+            NewInputKind::Capture => LiveInputSource::Capture(Box::new(self.capture.config()?)),
+            NewInputKind::SystemAudio => {
+                LiveInputSource::SystemAudio(Box::new(self.system_audio.config()?))
+            }
+            NewInputKind::Image => LiveInputSource::Image(Box::new(self.image.config()?)),
+            NewInputKind::Slideshow => {
+                LiveInputSource::Slideshow(Box::new(self.slideshow.config()?))
+            }
+            // Created by `media_list create`, never `input_add`.
+            NewInputKind::MediaList => return Err(self.media_list.items().err().unwrap_or("")),
+            NewInputKind::ScreenCapture => {
+                LiveInputSource::ScreenCapture(Box::new(self.screen_capture.config()?))
+            }
+            NewInputKind::Replay => LiveInputSource::Replay,
+            NewInputKind::Alias => {
+                let crop = self.alias_crop.then_some(fm_protocol::WireLayerCrop {
+                    x: self.alias_crop_x,
+                    y: self.alias_crop_y,
+                    width: self.alias_crop_width,
+                    height: self.alias_crop_height,
+                });
+                if crop.is_some_and(|crop| !crop.fits_source()) {
+                    return Err(Msg::AddInputAliasCropInvalid.en());
+                }
+                if self.alias_mask && !self.alias_mask_fits() {
+                    return Err(Msg::AddInputAliasMaskInvalid.en());
+                }
+                LiveInputSource::Alias {
+                    target: fm_protocol::WireInputId::from_domain(
+                        self.alias_target.ok_or(Msg::AddInputAliasRequired.en())?,
+                    ),
+                    crop,
+                    effects: parse_alias_effects(&self.alias_effects).map_err(Msg::en)?,
+                    opacity: self.alias_opacity,
+                    mask: self.alias_mask.then_some(fm_protocol::WireLayerMask {
+                        x: self.alias_mask_x,
+                        y: self.alias_mask_y,
+                        width: self.alias_mask_width,
+                        height: self.alias_mask_height,
+                        invert: self.alias_mask_invert,
+                    }),
+                }
+            }
+            NewInputKind::MixFeed if self.feed_program => LiveInputSource::ProgramFeed,
+            NewInputKind::MixFeed => LiveInputSource::PreviewFeed,
+        })
+    }
+
+    /// Whether the draft mask is nonempty and inside the alias picture (its
+    /// crop when it has one, the source bound otherwise).
+    fn alias_mask_fits(&self) -> bool {
+        let (width, height) = if self.alias_crop {
+            (self.alias_crop_width, self.alias_crop_height)
+        } else {
+            (
+                fm_protocol::MAX_SOURCE_CROP_SIDE,
+                fm_protocol::MAX_SOURCE_CROP_SIDE,
+            )
+        };
+        self.alias_mask_width > 0
+            && self.alias_mask_height > 0
+            && self
+                .alias_mask_x
+                .checked_add(self.alias_mask_width)
+                .is_some_and(|right| right <= width)
+            && self
+                .alias_mask_y
+                .checked_add(self.alias_mask_height)
+                .is_some_and(|bottom| bottom <= height)
+    }
+
+    /// The stream or capture form field the source fails on: its label,
+    /// the reason, and whether it is only still to be filled in.
+    #[must_use]
+    pub fn source_problem(&self) -> Option<FieldProblem<Msg>> {
+        let problem = match self.kind {
+            NewInputKind::Solid
+            | NewInputKind::Bars
+            | NewInputKind::Replay
+            | NewInputKind::MixFeed => return None,
+            NewInputKind::Alias => {
+                if self.alias_target.is_none() {
+                    return Some(FieldProblem {
+                        field: Msg::AddInputAliasTarget,
+                        reason: Msg::AddInputAliasRequired.en(),
+                        prompt: true,
+                    });
+                }
+                if self.alias_crop {
+                    let crop = fm_protocol::WireLayerCrop {
+                        x: self.alias_crop_x,
+                        y: self.alias_crop_y,
+                        width: self.alias_crop_width,
+                        height: self.alias_crop_height,
+                    };
+                    if !crop.fits_source() {
+                        return Some(FieldProblem {
+                            field: Msg::AddInputAliasCropWidth,
+                            reason: Msg::AddInputAliasCropInvalid.en(),
+                            prompt: false,
+                        });
+                    }
+                }
+                if parse_alias_effects(&self.alias_effects).is_err() {
+                    return Some(FieldProblem {
+                        field: Msg::AddInputAliasEffects,
+                        reason: Msg::AddInputAliasEffectsInvalid.en(),
+                        prompt: false,
+                    });
+                }
+                if self.alias_mask && !self.alias_mask_fits() {
+                    return Some(FieldProblem {
+                        field: Msg::AddInputAliasMask,
+                        reason: Msg::AddInputAliasMaskInvalid.en(),
+                        prompt: false,
+                    });
+                }
+                return None;
+            }
+            NewInputKind::Network => {
+                let problem = self.stream.checked().err()?;
+                (problem.field.label(), problem.reason, problem.prompt)
+            }
+            NewInputKind::Capture => {
+                let problem = self.capture.checked().err()?;
+                (problem.field.label(), problem.reason, problem.prompt)
+            }
+            NewInputKind::SystemAudio => {
+                let problem = self.system_audio.checked().err()?;
+                (problem.field.label(), problem.reason, problem.prompt)
+            }
+            NewInputKind::Image => {
+                let problem = self.image.checked().err()?;
+                (problem.field.label(), problem.reason, problem.prompt)
+            }
+            NewInputKind::Slideshow => {
+                let problem = self.slideshow.checked().err()?;
+                (problem.field.label(), problem.reason, problem.prompt)
+            }
+            NewInputKind::MediaList => {
+                let reason = self.media_list.items().err()?;
+                (Msg::MlFiles, reason, self.media_list.text.trim().is_empty())
+            }
+            NewInputKind::ScreenCapture => {
+                let problem = self.screen_capture.checked().err()?;
+                (problem.field.label(), problem.reason, problem.prompt)
+            }
+        };
+        Some(FieldProblem {
+            field: problem.0,
+            reason: problem.1,
+            prompt: problem.2,
+        })
+    }
+}
+
+/// The footer line of the Add input dialog for a blocked add: a short
+/// pointer to the field to fix when the reason belongs to one (the reason
+/// itself shows under that field), else the reason; and the full
+/// `Unavailable: …` line for its hover.
+#[must_use]
+pub fn add_input_summary(
+    l: Locale,
+    draft: &AddInputDraft,
+    taken: &[&str],
+    reason: &str,
+) -> (String, String) {
+    let full = crate::i18n::unavailable(l, reason);
+    let field = if input_name_problem(&draft.name, taken) == Some(reason) {
+        Some(Msg::AddInputName)
+    } else {
+        draft
+            .source_problem()
+            .filter(|problem| problem.reason == reason && !problem.prompt)
+            .map(|problem| problem.field)
+    };
+    let short = field.map_or_else(
+        || full.clone(),
+        |field| l.format(Msg::AddInputFixField, &[("field", Arg::Str(l.text(field)))]),
+    );
+    (short, full)
 }
 
 /// Suggests a unique name: the kind's base name and the lowest number not
@@ -1214,6 +1543,102 @@ mod tests {
         assert_eq!(
             outcomes.toasts[0].message,
             "Add refused: Another input is already named \"Cam\"; pick another."
+        );
+    }
+
+    #[test]
+    fn add_input_drafts_suggest_validate_and_summarize_sources() {
+        let rate = FrameRate::new(25, 1).unwrap();
+        let mut draft = AddInputDraft::new(
+            Locale::ENGLISH,
+            rate,
+            7,
+            Some(input(1)),
+            &["Solid Colour 1"],
+        );
+        assert_eq!(draft.name, "Solid Colour 2");
+        assert!(draft.focus_pending);
+        assert_eq!(draft.alias_target, Some(input(1)));
+        assert_eq!(draft.color, DEFAULT_SOLID_COLOUR);
+        assert_eq!(draft.slideshow.rate, rate);
+        assert_eq!(draft.slideshow.seed, 7);
+        draft.color = InputColour::new(1, 2, 3);
+        assert_eq!(
+            draft.source(),
+            Ok(LiveInputSource::Solid {
+                red: 1,
+                green: 2,
+                blue: 3,
+                alpha: 255,
+            })
+        );
+
+        draft.set_kind(NewInputKind::Bars, &[]);
+        assert_eq!(draft.name, "Colour Bars 1");
+        assert_eq!(draft.source(), Ok(LiveInputSource::Bars));
+        draft.name = "  Test Card ".into();
+        draft.name_edited = true;
+        draft.set_kind(NewInputKind::Solid, &["Solid Colour 1"]);
+        assert_eq!(draft.name, "  Test Card ");
+
+        let (short, full) = add_input_summary(
+            Locale::ENGLISH,
+            &draft,
+            &["Test Card"],
+            InputRefusal::NameTaken.english(),
+        );
+        assert_eq!(short, "Fix the field marked in red: Name");
+        assert_eq!(full, "Unavailable: another input already uses this name");
+
+        draft.set_kind(NewInputKind::MediaList, &[]);
+        assert_eq!(draft.source(), Err("add at least one file"));
+        assert!(
+            draft
+                .source_problem()
+                .is_some_and(|problem| problem.prompt && problem.field == Msg::MlFiles)
+        );
+
+        draft.set_kind(NewInputKind::Alias, &[]);
+        draft.alias_target = None;
+        assert_eq!(draft.source(), Err(Msg::AddInputAliasRequired.en()));
+        draft.alias_target = Some(input(1));
+        draft.alias_effects = "saturation:10".into();
+        draft.alias_crop = true;
+        draft.alias_crop_width = 100;
+        draft.alias_crop_height = 100;
+        draft.alias_mask = true;
+        draft.alias_mask_width = 150;
+        draft.alias_mask_height = 100;
+        assert_eq!(draft.source(), Err(Msg::AddInputAliasMaskInvalid.en()));
+        assert_eq!(
+            draft.source_problem().map(|problem| problem.field),
+            Some(Msg::AddInputAliasMask)
+        );
+        draft.alias_mask_width = 100;
+        draft.alias_opacity = 128;
+        assert_eq!(
+            draft.source(),
+            Ok(LiveInputSource::Alias {
+                target: fm_protocol::WireInputId::from_domain(input(1)),
+                crop: Some(fm_protocol::WireLayerCrop {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                }),
+                effects: vec![WireLayerEffect {
+                    name: "saturation".into(),
+                    parameters: vec![10],
+                }],
+                opacity: 128,
+                mask: Some(fm_protocol::WireLayerMask {
+                    x: 0,
+                    y: 0,
+                    width: 100,
+                    height: 100,
+                    invert: false,
+                }),
+            })
         );
     }
 }
