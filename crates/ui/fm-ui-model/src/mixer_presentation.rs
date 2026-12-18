@@ -90,6 +90,169 @@ pub const FADER_KEY_STEP_MDB: i32 = 500;
 /// Least vertical distance between two Master scale labels.
 pub const METER_LABEL_SPACING: f32 = 10.0;
 
+/// Width of the narrowest (compact) channel strip.
+pub const STRIP_WIDTH: f32 = 82.0;
+/// Width of the widest channel strip: wider strips would only add empty
+/// space between the meter and the fader.
+pub const MAX_STRIP_WIDTH: f32 = 150.0;
+/// Horizontal inner margins of a strip frame.
+pub const STRIP_FRAME_WIDTH: f32 = 10.0;
+/// Horizontal gap between adjacent strips.
+pub const STRIP_GAP: f32 = 6.0;
+/// Narrowest meter and fader height.
+pub const MIN_FADER_HEIGHT: f32 = 120.0;
+/// Tallest meter and fader height.
+pub const MAX_FADER_HEIGHT: f32 = 1_000.0;
+/// From this meter and fader height up, the scales carry the fine marks.
+pub const FINE_SCALE_HEIGHT: f32 = 360.0;
+/// Room kept free beside the strips for the rule before the pinned
+/// Monitor and Master strips and for rounding.
+pub const MIXER_SIDE_RESERVE: f32 = 8.0;
+/// Room kept free under the strips, so a panel that fits them never
+/// scrolls.
+pub const MIXER_BOTTOM_RESERVE: f32 = 16.0;
+/// Vertical space a strip needs besides its fader and meters.
+pub const STRIP_CHROME_HEIGHT: f32 = 322.0;
+/// Height of the label, group, gain, balance, and delay entry rows inside
+/// the chrome.
+pub const ENTRY_ROWS_HEIGHT: f32 = 124.0;
+/// The fader cap of a compact strip; wider strips get a larger cap.
+const FADER_CAP: (f32, f32) = (26.0, 14.0);
+
+/// Total width the mixer wants for `strips` input strips plus Master.
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // strip counts are tiny
+pub fn mixer_width(strips: usize) -> f32 {
+    (strips as f32 + 1.0) * strip_pitch(STRIP_WIDTH) + 34.0
+}
+
+/// Distance from one strip's left edge to the next one's, for strips
+/// `width` wide (the frame's stroke adds 2 points).
+const fn strip_pitch(width: f32) -> f32 {
+    width + 2.0 + STRIP_GAP
+}
+
+/// The size of every strip in a mixer panel: the strips share the panel's
+/// width (wider up to [`MAX_STRIP_WIDTH`], never narrower than the compact
+/// [`STRIP_WIDTH`]) and their meters and faders take its height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StripLayout {
+    /// Outer width of each input, group, Monitor, and Master strip.
+    pub width: f32,
+    /// Height of each strip's meter and fader.
+    pub fader_height: f32,
+}
+
+impl StripLayout {
+    /// Content width inside a strip frame.
+    #[must_use]
+    pub const fn inner_width(self) -> f32 {
+        self.width - STRIP_FRAME_WIDTH
+    }
+
+    /// Distance from one strip's left edge to the next one's.
+    #[must_use]
+    pub const fn pitch(self) -> f32 {
+        strip_pitch(self.width)
+    }
+
+    /// How far the strip has grown from compact (0) to the widest (1).
+    fn growth(self) -> f32 {
+        ((self.width - STRIP_WIDTH) / (MAX_STRIP_WIDTH - STRIP_WIDTH)).clamp(0.0, 1.0)
+    }
+
+    /// Width of one meter bar: 5 points on a compact strip, up to 10 on
+    /// the widest.
+    #[must_use]
+    pub fn bar_width(self) -> f32 {
+        5.0f32.mul_add(self.growth(), 5.0).round()
+    }
+
+    /// The fader cap: 26x14 on a compact strip, up to 40x18 on the widest.
+    #[must_use]
+    pub fn fader_cap(self) -> (f32, f32) {
+        let growth = self.growth();
+        (
+            14.0f32.mul_add(growth, FADER_CAP.0).round(),
+            4.0f32.mul_add(growth, FADER_CAP.1).round(),
+        )
+    }
+
+    /// Whether the meter and fader are tall enough for the fine scales.
+    #[must_use]
+    pub fn fine_scale(self) -> bool {
+        self.fader_height >= FINE_SCALE_HEIGHT
+    }
+
+    /// The meter's scale marks.
+    #[must_use]
+    pub fn meter_ticks(self) -> &'static [f32] {
+        if self.fine_scale() {
+            &FINE_METER_TICKS_DB
+        } else {
+            &METER_TICKS_DB
+        }
+    }
+
+    /// The fader's scale marks.
+    #[must_use]
+    pub fn fader_ticks(self) -> &'static [(i32, &'static str)] {
+        if self.fine_scale() {
+            &FINE_FADER_TICKS
+        } else {
+            &FADER_TICKS
+        }
+    }
+}
+
+/// Lays out `strips` input and group strips plus the pinned Monitor and
+/// Master strips in a mixer panel `panel_width` wide and `panel_height`
+/// tall (the mixer's whole area, header included). `details`: the typed
+/// entries show and take height from the faders.
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // strip counts are tiny
+pub fn strip_layout(
+    panel_width: f32,
+    panel_height: f32,
+    strips: usize,
+    details: bool,
+) -> StripLayout {
+    let chrome = if details {
+        STRIP_CHROME_HEIGHT
+    } else {
+        STRIP_CHROME_HEIGHT - ENTRY_ROWS_HEIGHT
+    };
+    let fader_height = (panel_height - chrome - MIXER_BOTTOM_RESERVE)
+        .clamp(MIN_FADER_HEIGHT, MAX_FADER_HEIGHT)
+        .floor();
+    // `n` strips at pitch `p` take `n * p - gap`; with the two pinned
+    // strips beside the rule that is `(strips + 2) * p`.
+    let count = strips as f32 + 2.0;
+    let pitch = (panel_width - MIXER_SIDE_RESERVE) / count;
+    let width = (pitch - 2.0 - STRIP_GAP)
+        .floor()
+        .clamp(STRIP_WIDTH, MAX_STRIP_WIDTH);
+    StripLayout {
+        width,
+        fader_height,
+    }
+}
+
+/// Width of the scrolling strip area inside `room` for `strips` strips at
+/// `pitch`: all the room when every strip fits, else only as many whole
+/// strips as fit, so the pinned Monitor and Master strips never sit beside
+/// a sliver.
+#[must_use]
+#[allow(clippy::cast_precision_loss)] // strip counts are tiny
+pub fn whole_strips_width(room: f32, strips: usize, pitch: f32) -> f32 {
+    let content = strips as f32 * pitch - STRIP_GAP;
+    if content <= room {
+        return room;
+    }
+    let whole = ((room + STRIP_GAP) / pitch).floor().max(1.0);
+    (whole * pitch - STRIP_GAP).min(room)
+}
+
 /// The groups that have member strips, directly or through a nested
 /// group, ascending, with those members.
 #[must_use]
@@ -741,5 +904,72 @@ mod tests {
             stale_meter_label(spanish, 2_400),
             "MEDIDORES OBSOLETOS · 2,4 s"
         );
+    }
+
+    #[test]
+    fn strips_share_the_panel_width_up_to_the_widest_strip() {
+        // A maximised mixer: six strips grow to the widest strip, with tall
+        // faders, fine scales, and wide meter bars.
+        let big = strip_layout(1_900.0, 1_000.0, 6, false);
+        assert!((big.width - MAX_STRIP_WIDTH).abs() < f32::EPSILON);
+        assert!((big.fader_height - 786.0).abs() < f32::EPSILON);
+        assert!(big.fine_scale());
+        assert!((big.bar_width() - 10.0).abs() < f32::EPSILON);
+        assert_eq!(big.fader_cap(), (40.0, 18.0));
+        assert_eq!(big.meter_ticks(), &FINE_METER_TICKS_DB);
+        assert_eq!(big.fader_ticks(), &FINE_FADER_TICKS);
+        // A mid-sized dock: the strips widen to fill it exactly.
+        let mid = strip_layout(1_100.0, 600.0, 6, false);
+        assert!((mid.width - 128.0).abs() < f32::EPSILON);
+        assert!((mid.inner_width() - 118.0).abs() < f32::EPSILON);
+        assert!((mid.fader_height - 386.0).abs() < f32::EPSILON);
+        // A narrow dock: compact strips with the coarse scales.
+        let compact = strip_layout(600.0, 250.0, 6, false);
+        assert!((compact.width - STRIP_WIDTH).abs() < f32::EPSILON);
+        assert!((compact.fader_height - MIN_FADER_HEIGHT).abs() < f32::EPSILON);
+        assert!(!compact.fine_scale());
+        assert!((compact.bar_width() - 5.0).abs() < f32::EPSILON);
+        assert_eq!(compact.fader_cap(), FADER_CAP);
+        assert_eq!(compact.meter_ticks(), &METER_TICKS_DB);
+        assert_eq!(compact.fader_ticks(), &FADER_TICKS);
+        // The typed entries take their rows from the faders; a very tall
+        // panel stops the faders at the longest travel.
+        let details = strip_layout(1_100.0, 600.0, 6, true);
+        assert!((mid.fader_height - details.fader_height - ENTRY_ROWS_HEIGHT).abs() < 1.0);
+        assert!((details.width - mid.width).abs() < f32::EPSILON);
+        let tall = strip_layout(1_100.0, 3_000.0, 6, false);
+        assert!((tall.fader_height - MAX_FADER_HEIGHT).abs() < f32::EPSILON);
+        // The minimum dock width keeps one input strip beside Master.
+        assert!((mixer_width(1) - 214.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn strips_scroll_only_when_compact_strips_do_not_fit() {
+        for panel_width in [400.0_f32, 700.0, 1_000.0, 1_366.0, 1_920.0, 2_560.0] {
+            for strips in 0..=24 {
+                let layout = strip_layout(panel_width, 700.0, strips, false);
+                assert!(layout.width >= STRIP_WIDTH && layout.width <= MAX_STRIP_WIDTH);
+                // The pinned Monitor and Master strips sit at the right.
+                let room = (panel_width - 2.0 * layout.pitch()).max(layout.width);
+                let viewport = whole_strips_width(room, strips, layout.pitch());
+                #[allow(clippy::cast_precision_loss)] // tiny counts
+                let content = strips as f32 * layout.pitch() - STRIP_GAP;
+                let scrolls = content > viewport;
+                // Strips wider than compact always fit without scrolling.
+                if layout.width > STRIP_WIDTH {
+                    assert!(!scrolls, "{panel_width} px, {strips} strips");
+                }
+                // Scrolling shows only whole strips.
+                if scrolls {
+                    let whole = (viewport + STRIP_GAP) / layout.pitch();
+                    assert!((whole - whole.round()).abs() < 1e-3, "{whole}");
+                }
+            }
+        }
+        // Twenty strips in a 1100 px dock: compact strips, eleven visible.
+        let layout = strip_layout(1_100.0, 600.0, 20, false);
+        assert!((layout.width - STRIP_WIDTH).abs() < f32::EPSILON);
+        let room = 1_100.0 - 2.0 * layout.pitch();
+        assert!((whole_strips_width(room, 20, layout.pitch()) - (10.0 * 90.0 - 6.0)).abs() < 0.01);
     }
 }
