@@ -16,13 +16,18 @@ use egui::{
     TextureHandle, TextureId, TextureOptions, Ui, Vec2, pos2,
 };
 use fm_protocol::{MonitorFrameOrigin, MonitorImage, MonitorTap, WireInputId};
-use fm_types::InputId;
+pub(crate) use fm_ui_model::monitor_presentation::{
+    Bus, DEFAULT_CANVAS, FrameFacts, PictureMode, fallback_input_name, input_name, label_for_input,
+    monitor_caption_for_state, monitor_video_height, picture_visible,
+};
+#[cfg(test)]
+pub(crate) use fm_ui_model::monitor_presentation::{monitor_caption, monitor_routing};
 use fm_ui_model::{
-    BusSelection, ClientView, FramePicture, FrameRejection, FrameState, FrameStatus,
-    MONITOR_STALE_AFTER_MS, MonitorFrames, StoredFrame, SwitcherState,
+    ClientView, FramePicture, FrameRejection, FrameState, FrameStatus, MONITOR_STALE_AFTER_MS,
+    MonitorFrames, StoredFrame,
 };
 
-use crate::l10n::{self, Arg, Locale, Msg};
+use crate::l10n::{self, Arg, Msg};
 use crate::theme::{
     AMBER, MONITOR_BLACK, PREVIEW, PROGRAM, border_color, muted_color, raised_color, routing_color,
     text_color, text_dim_color,
@@ -40,125 +45,11 @@ pub(crate) const MONITOR_REPAINT_INTERVAL: Duration = Duration::from_millis(250)
 /// Height of the tally-colored header strip above each monitor.
 pub(crate) const MONITOR_HEADER_HEIGHT: f32 = 26.0;
 
-pub(crate) struct MonitorRouting {
-    pub(crate) desired: (InputId, String),
-    pub(crate) realized: (InputId, String),
-}
-
-pub(crate) fn monitor_routing(
-    l: Locale,
-    switcher: SwitcherState,
-    inputs: &[InputId],
-    input_names: &[String],
-    select: fn(BusSelection) -> InputId,
-) -> MonitorRouting {
-    let desired = select(switcher.desired);
-    let realized = select(switcher.realized);
-    MonitorRouting {
-        desired: (desired, input_name(l, inputs, input_names, desired)),
-        realized: (realized, input_name(l, inputs, input_names, realized)),
-    }
-}
-
-pub(crate) fn label_for_input(l: Locale, view: &ClientView, input: InputId) -> String {
-    input_name(l, &view.inputs, &view.input_names, input)
-}
-
-/// `Input {id}` in the console language, for an input the view does not
-/// name.
-pub(crate) fn fallback_input_name(l: Locale, input: InputId) -> String {
-    l.format(
-        Msg::InputFallbackName,
-        &[("input", Arg::Str(&input.to_string()))],
-    )
-}
-
-pub(crate) fn input_name(
-    l: Locale,
-    inputs: &[InputId],
-    input_names: &[String],
-    input: InputId,
-) -> String {
-    inputs
-        .iter()
-        .position(|candidate| *candidate == input)
-        .and_then(|index| input_names.get(index).cloned())
-        .unwrap_or_else(|| fallback_input_name(l, input))
-}
-
-/// Which bus a monitor well shows.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Bus {
-    Preview,
-    Program,
-}
-
-impl Bus {
-    pub(crate) const fn tap(self) -> MonitorTap {
-        match self {
-            Self::Preview => MonitorTap::Preview,
-            Self::Program => MonitorTap::Program,
-        }
-    }
-
-    /// The well's header label in the console language.
-    fn label(self, l: Locale) -> &'static str {
-        l.text(match self {
-            Self::Preview => Msg::TallyPreview,
-            Self::Program => Msg::TallyProgram,
-        })
-    }
-
-    /// The bus named inside a sentence (`preview`, `program`).
-    fn lowercase_label(self, l: Locale) -> &'static str {
-        l.text(match self {
-            Self::Preview => Msg::BusPreviewLower,
-            Self::Program => Msg::BusProgramLower,
-        })
-    }
-
-    const fn color(self) -> Color32 {
-        match self {
-            Self::Preview => PREVIEW,
-            Self::Program => PROGRAM,
-        }
-    }
-
-    fn routing(self, l: Locale, view: &ClientView) -> MonitorRouting {
-        monitor_routing(
-            l,
-            view.switcher,
-            &view.inputs,
-            &view.input_names,
-            match self {
-                Self::Preview => |selection: BusSelection| selection.preview,
-                Self::Program => |selection: BusSelection| selection.program,
-            },
-        )
-    }
-}
-
-/// Facts about one delivered monitor frame that drive its caption.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FrameFacts {
-    pub(crate) origin: MonitorFrameOrigin,
-    pub(crate) input: WireInputId,
-    pub(crate) width: u16,
-    pub(crate) height: u16,
-    /// Time since the client finished assembling the frame.
-    pub(crate) age: Duration,
-}
-
-impl FrameFacts {
-    #[allow(dead_code)] // retained for tests and callers holding a MonitorImage
-    pub(crate) fn of(image: &MonitorImage, received_at: Instant, now: Instant) -> Self {
-        Self {
-            origin: image.origin,
-            input: image.input,
-            width: image.width,
-            height: image.height,
-            age: now.saturating_duration_since(received_at),
-        }
+/// The tally colour of a monitor well's bus.
+fn bus_color(bus: Bus) -> Color32 {
+    match bus {
+        Bus::Preview => PREVIEW,
+        Bus::Program => PROGRAM,
     }
 }
 
@@ -168,28 +59,6 @@ pub(crate) struct MonitorPicture {
     pub(crate) texture: TextureId,
     pub(crate) facts: FrameFacts,
     pub(crate) state: FrameState,
-}
-
-/// How a well paints its delivered frame, if any.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PictureMode {
-    /// No frame: routing placeholder only.
-    Hidden,
-    /// A current frame, painted at full brightness.
-    Live,
-    /// A frame that is too old or no longer matches routing, painted dimmed.
-    Stale,
-}
-
-/// Operator-facing caption, badges, and tooltip note for one well.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct MonitorCaption {
-    pub(crate) picture: PictureMode,
-    /// Badge words as catalog English; worded in the console language when
-    /// painted.
-    pub(crate) badges: Vec<&'static str>,
-    pub(crate) text: String,
-    pub(crate) note: String,
 }
 
 /// Largest rectangle with the image's aspect ratio centered inside `video`.
@@ -205,9 +74,6 @@ pub(crate) fn letterbox(video: Rect, width: u16, height: u16) -> Rect {
 /// Fill of the well outside the canvas (pillar- or letterbox bars), a shade
 /// apart from the canvas black so the canvas edge stays visible.
 const PILLAR_BLACK: Color32 = Color32::from_rgb(13, 14, 17);
-
-/// Canvas shape assumed until the first monitor frame arrives.
-pub(crate) const DEFAULT_CANVAS: (u16, u16) = (16, 9);
 
 /// The canvas shape the monitor wells follow: the latest Program frame's
 /// dimensions, else the latest Preview frame's, else the previous shape. The
@@ -225,126 +91,6 @@ pub(crate) fn canvas_shape(
         .map(|(image, _)| (image.width, image.height))
         .find(|(width, height)| *width > 0 && *height > 0)
         .unwrap_or(previous)
-}
-
-/// Height of a monitor well `width` points wide for a `canvas` shape.
-///
-/// A 16:9 canvas fills the width exactly. Taller canvases (4:3, square,
-/// portrait) may grow beyond the 16:9 height up to `height_budget`, so a
-/// portrait program is pillarboxed in a tall well instead of shrunk into a
-/// 16:9 box; wider canvases get a shorter well.
-pub(crate) fn monitor_video_height(width: f32, canvas: (u16, u16), height_budget: f32) -> f32 {
-    let (canvas_width, canvas_height) = if canvas.0 == 0 || canvas.1 == 0 {
-        DEFAULT_CANVAS
-    } else {
-        canvas
-    };
-    let natural = width * f32::from(canvas_height) / f32::from(canvas_width);
-    let widescreen = width * 9.0 / 16.0;
-    natural.min(widescreen.max(height_budget)).max(1.0).round()
-}
-
-/// Whether a delivered frame may be shown as current: it must be fresh, and
-/// a simulated frame must show the currently realized source. Native frames
-/// are read back from the compositor's own output, so they carry the
-/// realized source by construction.
-pub(crate) fn picture_visible(
-    origin: MonitorFrameOrigin,
-    frame_input: WireInputId,
-    realized_input: Option<WireInputId>,
-    age: Duration,
-) -> bool {
-    FrameState::from_picture(origin, frame_input, realized_input, duration_ms(age)).is_live()
-}
-
-/// Caption semantics for one well. `native_runtime` is true when the server
-/// is known to deliver native frames (any tap carries a native frame).
-#[cfg(test)]
-pub(crate) fn monitor_caption(
-    l: Locale,
-    bus: Bus,
-    frame: Option<FrameFacts>,
-    realized_input: Option<WireInputId>,
-    native_runtime: bool,
-) -> MonitorCaption {
-    let state = frame.map(|frame| {
-        FrameState::from_picture(
-            frame.origin,
-            frame.input,
-            realized_input,
-            duration_ms(frame.age),
-        )
-    });
-    monitor_caption_for_state(l, bus, frame, state, native_runtime)
-}
-
-fn monitor_caption_for_state(
-    l: Locale,
-    bus: Bus,
-    frame: Option<FrameFacts>,
-    state: Option<FrameState>,
-    native_runtime: bool,
-) -> MonitorCaption {
-    let Some(frame) = frame else {
-        return if bus == Bus::Preview && native_runtime {
-            MonitorCaption {
-                picture: PictureMode::Hidden,
-                badges: Vec::new(),
-                text: l.text(Msg::MonitorNoPreviewTap).to_owned(),
-                note: l.text(Msg::MonitorNoPreviewTapNote).to_owned(),
-            }
-        } else {
-            MonitorCaption {
-                picture: PictureMode::Hidden,
-                badges: Vec::new(),
-                text: l.text(Msg::MonitorNoFeed).to_owned(),
-                note: l.format(
-                    Msg::MonitorNoFeedNote,
-                    &[("bus", Arg::Str(bus.lowercase_label(l)))],
-                ),
-            }
-        };
-    };
-    let simulated = frame.origin == MonitorFrameOrigin::Simulated;
-    let (width, height) = (frame.width, frame.height);
-    let size = [
-        ("width", Arg::Plain(u64::from(width))),
-        ("height", Arg::Plain(u64::from(height))),
-    ];
-    if state.is_some_and(FrameState::is_live) {
-        return if simulated {
-            MonitorCaption {
-                picture: PictureMode::Live,
-                badges: vec![Msg::BadgeSimulated.en()],
-                text: l.format(Msg::MonitorSimulated, &size),
-                note: l.text(Msg::MonitorSimulatedNote).to_owned(),
-            }
-        } else {
-            MonitorCaption {
-                picture: PictureMode::Live,
-                badges: Vec::new(),
-                text: l.format(Msg::MonitorEncoded, &size),
-                note: l.format(Msg::MonitorEncodedNote, &size),
-            }
-        };
-    }
-    let text = if FrameState::age_is_stale(duration_ms(frame.age)) {
-        #[allow(clippy::cast_possible_truncation)] // ages are far below u64::MAX ms
-        let age = l.seconds_tenths(frame.age.as_millis() as u64);
-        l.format(Msg::MonitorStaleAge, &[("age", Arg::Str(&age))])
-    } else {
-        l.text(Msg::MonitorStaleMismatch).to_owned()
-    };
-    MonitorCaption {
-        picture: PictureMode::Stale,
-        badges: if simulated {
-            vec![Msg::BadgeSimulated.en(), Msg::BadgeStale.en()]
-        } else {
-            vec![Msg::BadgeStale.en()]
-        },
-        text,
-        note: l.text(Msg::MonitorStaleNote).to_owned(),
-    }
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -782,7 +528,7 @@ pub(crate) fn draw_monitor(
     }
     let l = l10n::locale(ui.ctx());
     let painter = ui.painter_at(rect.expand(1.0));
-    let color = bus.color();
+    let color = bus_color(bus);
     let header = Rect::from_min_size(rect.min, Vec2::new(width, MONITOR_HEADER_HEIGHT));
     let video = Rect::from_min_max(pos2(rect.min.x, header.max.y), rect.max);
 

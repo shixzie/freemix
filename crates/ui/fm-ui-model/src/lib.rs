@@ -75,6 +75,7 @@ pub mod media_presentation;
 pub mod meter_ballistics;
 pub mod mixer;
 pub mod monitor_frames;
+pub mod monitor_presentation;
 pub mod multiview_workflow;
 pub mod network_stream_workflow;
 pub mod output_presentation;
