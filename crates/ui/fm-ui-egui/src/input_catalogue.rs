@@ -9,6 +9,8 @@
 //! solid colour and colour bars, both with silent audio. Every other input
 //! kind is added offline.
 
+use core::ops::{Deref, DerefMut};
+
 use egui::{
     Align2, Button, Color32, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2,
@@ -18,7 +20,7 @@ use fm_protocol::LiveInputSource;
 use fm_protocol::RefusalReason;
 use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
 use fm_ui_model::ClientView;
-use fm_ui_model::input_workflow::{InputIntent, InputRefusal, InputWorkflowState};
+use fm_ui_model::input_workflow::{InputIntent, InputRefusal};
 pub use fm_ui_model::input_workflow::{MAX_LIVE_INPUTS, next_free_input_id};
 
 use crate::gating::Hint;
@@ -29,26 +31,29 @@ use crate::theme::{
     border_strong_color, mono, muted_color, paint_lamp, section_label, text_color, text_dim_color,
     widget_color,
 };
+#[cfg(test)]
 use crate::toasts::ToastKind;
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
+#[cfg(test)]
 pub(crate) use fm_ui_model::input_catalogue::{
-    CATALOGUE_TIMEOUT_MS, ON_PROGRAM_REASON, UNKNOWN_INPUT_REASON, format_alias_effects,
-    localized_input_name, parse_alias_effects,
+    CATALOGUE_TIMEOUT_MS, INPUT_LIMIT_REASON, INPUT_LOCKED_REASON, ON_PREVIEW_REASON,
+    OVERLAY_ON_AIR_REASON, OVERLAY_QUEUED_REASON, PROJECT_LOCKED_REASON, REMOVAL_PENDING_REASON,
+    STINGER_MEDIA_REASON,
 };
 pub use fm_ui_model::input_catalogue::{
     CatalogueAvailability, CatalogueRefusal, CatalogueRequest, NewInputKind,
     catalogue_refusal_code, catalogue_refusal_message, input_name_problem, input_usage_reason,
     suggested_input_name,
 };
-#[cfg(test)]
-pub(crate) use fm_ui_model::input_catalogue::{
-    INPUT_LIMIT_REASON, INPUT_LOCKED_REASON, ON_PREVIEW_REASON, OVERLAY_ON_AIR_REASON,
-    OVERLAY_QUEUED_REASON, PROJECT_LOCKED_REASON, REMOVAL_PENDING_REASON, STINGER_MEDIA_REASON,
-};
 use fm_ui_model::input_catalogue::{
-    add_input_availability as model_add_input_availability,
+    CatalogueObservation, add_input_availability as model_add_input_availability,
     remove_input_availability as model_remove_input_availability,
+};
+pub(crate) use fm_ui_model::input_catalogue::{CatalogueOutcomes, CatalogueToast};
+pub(crate) use fm_ui_model::input_catalogue::{
+    ON_PROGRAM_REASON, UNKNOWN_INPUT_REASON, format_alias_effects, localized_input_name,
+    parse_alias_effects,
 };
 
 /// Add input availability, from the session gate, view padlocks and limit.
@@ -506,84 +511,25 @@ pub(crate) struct RemoveConfirm {
     pub(crate) name: String,
 }
 
-/// One sent add or remove awaiting its outcome.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Outstanding {
-    request: CatalogueRequest,
-    /// Display name: the new name, or the removed input's name at send time.
-    name: String,
-    key: String,
-    age_ms: u32,
-    /// The request was seen among the client's pending commands.
-    seen_pending: bool,
-}
-
-/// A toast the tracker raises or replaces, keyed per request.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CatalogueToast {
-    pub(crate) key: String,
-    pub(crate) kind: ToastKind,
-    pub(crate) message: String,
-    /// Hover detail: a refusal's stable reason code.
-    pub(crate) detail: Option<String>,
-}
-
-/// What one frame of tracking resolved.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CatalogueOutcomes {
-    pub(crate) toasts: Vec<CatalogueToast>,
-    /// A refusal was announced here, so the generic error toast for the same
-    /// rejection is redundant.
-    pub(crate) refusal_announced: bool,
-}
-
 /// Tracks sent adds and removes from pending to success or refusal.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CatalogueTracker {
-    outstanding: Vec<Outstanding>,
-    seen_refusal: Option<String>,
-    next_key: u64,
-    /// Language of the pending and outcome toasts this tracker words.
-    pub(crate) locale: Locale,
+pub(crate) struct CatalogueTracker(pub(crate) fm_ui_model::input_catalogue::CatalogueTracker);
+
+impl Deref for CatalogueTracker {
+    type Target = fm_ui_model::input_catalogue::CatalogueTracker;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for CatalogueTracker {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl CatalogueTracker {
-    /// Records a sent request and returns its pending toast.
-    pub(crate) fn submit(&mut self, request: CatalogueRequest, name: String) -> CatalogueToast {
-        let key = format!("input-catalogue-{}", self.next_key);
-        self.next_key = self.next_key.wrapping_add(1);
-        let l = self.locale;
-        let message = match &request {
-            CatalogueRequest::Add { input, .. } => l.format(
-                Msg::ToastAdding,
-                &[
-                    ("name", Arg::Str(&name)),
-                    ("input", Arg::Str(&input.to_string())),
-                ],
-            ),
-            CatalogueRequest::Remove { input } => l.format(
-                Msg::ToastRemoving,
-                &[
-                    ("name", Arg::Str(&name)),
-                    ("input", Arg::Str(&input.to_string())),
-                ],
-            ),
-        };
-        self.outstanding.push(Outstanding {
-            request,
-            name,
-            key: key.clone(),
-            age_ms: 0,
-            seen_pending: false,
-        });
-        CatalogueToast {
-            key,
-            kind: ToastKind::Pending,
-            message,
-            detail: None,
-        }
-    }
-
     /// Records every add or remove among this frame's intents, naming a
     /// removed input from the current view.
     pub(crate) fn submit_intents(
@@ -598,7 +544,7 @@ impl CatalogueTracker {
                 | StudioIntent::MediaList {
                     input,
                     operation: fm_protocol::MediaListOperation::Create { name, .. },
-                } => Some(self.submit(
+                } => Some(self.0.submit(
                     CatalogueRequest::Add {
                         input: *input,
                         name: name.clone(),
@@ -607,162 +553,57 @@ impl CatalogueTracker {
                 )),
                 StudioIntent::RemoveInput { input } => {
                     let name = view.and_then(|view| input_name(view, *input)).map_or_else(
-                        || crate::monitors::fallback_input_name(self.locale, *input),
+                        || {
+                            fm_ui_model::monitor_presentation::fallback_input_name(
+                                self.locale,
+                                *input,
+                            )
+                        },
                         str::to_owned,
                     );
-                    Some(self.submit(CatalogueRequest::Remove { input: *input }, name))
+                    Some(
+                        self.0
+                            .submit(CatalogueRequest::Remove { input: *input }, name),
+                    )
                 }
                 _ => None,
             })
             .collect()
     }
 
-    /// Resolves requests against this frame's state: the replicated catalogue
-    /// shows success, a matching refusal or a request that left the pending
-    /// set without effect shows a refusal, and a request never seen pending
-    /// times out.
+    /// Resolves requests against this frame's state.
     pub(crate) fn observe(&mut self, state: &StudioUiState, dt_ms: u32) -> CatalogueOutcomes {
-        let mut outcomes = CatalogueOutcomes::default();
-        let fresh_refusal = state
-            .catalogue_refusal
-            .as_ref()
-            .filter(|refusal| self.seen_refusal.as_deref() != Some(refusal.command_id.as_str()));
-        if let Some(refusal) = fresh_refusal {
-            self.seen_refusal = Some(refusal.command_id.clone());
-        }
-        let ready = state.connection_status.controls_enabled();
-        let locale = self.locale;
-        self.outstanding.retain_mut(|outstanding| {
-            outstanding.age_ms = outstanding.age_ms.saturating_add(dt_ms);
-            let pending = state.catalogue_pending.contains(&outstanding.request);
-            outstanding.seen_pending |= pending;
-            let resolved = resolve(locale, outstanding, state, pending, ready, fresh_refusal);
-            if let Some((kind, message)) = resolved {
-                let refused = fresh_refusal
-                    .filter(|refusal| refusal.request == outstanding.request)
-                    .filter(|_| kind == ToastKind::Error);
-                if refused.is_some() {
-                    outcomes.refusal_announced = true;
-                }
-                outcomes.toasts.push(CatalogueToast {
-                    key: outstanding.key.clone(),
-                    kind,
-                    message,
-                    detail: refused.map(|refusal| {
-                        fm_ui_model::i18n::refusal_code_detail(
-                            locale,
-                            catalogue_refusal_code(refusal),
-                        )
-                    }),
-                });
-                return false;
-            }
-            true
-        });
-        // A refusal of a request this console did not track (sent before a
-        // restart, say) is still worded for the operator.
-        if let Some(refusal) = fresh_refusal
-            && !outcomes.refusal_announced
-        {
-            let name = match &refusal.request {
-                CatalogueRequest::Add { name, .. } => name.clone(),
-                CatalogueRequest::Remove { input } => state
-                    .view
-                    .as_ref()
-                    .and_then(|view| input_name(view, *input))
-                    .map_or_else(
-                        || crate::monitors::fallback_input_name(locale, *input),
-                        str::to_owned,
-                    ),
-            };
-            outcomes.toasts.push(CatalogueToast {
-                key: format!("input-catalogue-refusal-{}", refusal.command_id),
-                kind: ToastKind::Error,
-                message: catalogue_refusal_message(locale, refusal, &name),
-                detail: Some(fm_ui_model::i18n::refusal_code_detail(
-                    locale,
-                    catalogue_refusal_code(refusal),
-                )),
-            });
-            outcomes.refusal_announced = true;
-        }
-        outcomes
-    }
-
-    /// The toolkit-free pending-input state: adds and removals still in
-    /// flight, from this console and the client's pending catalogue.
-    pub(crate) fn workflow_state(&self, state: &StudioUiState) -> InputWorkflowState {
-        let pending_adds = self
-            .add_requests(state)
-            .map(|(input, name)| (input, name.to_owned()))
-            .collect();
-        let pending_removals = self
-            .outstanding
-            .iter()
-            .map(|outstanding| &outstanding.request)
-            .chain(&state.catalogue_pending)
-            .filter_map(|request| match request {
-                CatalogueRequest::Remove { input } => Some(*input),
-                CatalogueRequest::Add { .. } => None,
-            })
-            .collect();
-        InputWorkflowState {
-            pending_adds,
-            pending_removals,
-            alias_inputs: None,
-        }
+        self.0.observe(
+            CatalogueObservation {
+                view: state.view.as_ref(),
+                pending: &state.catalogue_pending,
+                refusal: state.catalogue_refusal.as_ref(),
+                error: state.error.as_deref(),
+                ready: state.connection_status.controls_enabled(),
+            },
+            dt_ms,
+        )
     }
 
     /// Adds still in flight, by this console or seen pending in the client.
     pub(crate) fn adds_in_flight(&self, state: &StudioUiState) -> usize {
-        self.workflow_state(state).adds_in_flight()
+        self.0.adds_in_flight(&state.catalogue_pending)
     }
 
     /// Whether a removal of `input` is in flight.
     pub(crate) fn removal_in_flight(&self, state: &StudioUiState, input: InputId) -> bool {
-        self.workflow_state(state).is_removal_pending(input)
+        self.0.removal_in_flight(&state.catalogue_pending, input)
     }
 
     /// Names in use by inputs and by adds in flight.
     pub(crate) fn taken_names<'a>(&'a self, state: &'a StudioUiState) -> Vec<&'a str> {
-        let mut names: Vec<&str> = state
-            .view
-            .as_ref()
-            .map(|view| view.input_names.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        names.extend(self.add_requests(state).map(|(_, name)| name));
-        names
+        self.0
+            .taken_names(state.view.as_ref(), &state.catalogue_pending)
     }
 
     /// Identifiers in use by inputs and by adds in flight.
     pub(crate) fn taken_ids(&self, view: &ClientView, state: &StudioUiState) -> Vec<InputId> {
-        self.workflow_state(state).taken_ids(view)
-    }
-
-    /// Display name of the first add in flight, for the bank's add tile.
-    pub(crate) fn first_add_name(&self) -> Option<&str> {
-        self.outstanding
-            .iter()
-            .find(|outstanding| outstanding.request.is_add())
-            .map(|outstanding| outstanding.name.as_str())
-    }
-
-    fn add_requests<'a>(
-        &'a self,
-        state: &'a StudioUiState,
-    ) -> impl Iterator<Item = (InputId, &'a str)> + 'a {
-        let mut seen: Vec<InputId> = Vec::new();
-        self.outstanding
-            .iter()
-            .map(|outstanding| &outstanding.request)
-            .chain(&state.catalogue_pending)
-            .filter_map(move |request| match request {
-                CatalogueRequest::Add { input, name } if !seen.contains(input) => {
-                    seen.push(*input);
-                    Some((*input, name.as_str()))
-                }
-                _ => None,
-            })
+        self.0.taken_ids(view, &state.catalogue_pending)
     }
 }
 
@@ -771,96 +612,6 @@ fn input_name(view: &ClientView, input: InputId) -> Option<&str> {
         .iter()
         .position(|candidate| *candidate == input)
         .map(|index| view.input_names[index].as_str())
-}
-
-/// The toast that resolves one request this frame, if it resolves.
-fn resolve(
-    l: Locale,
-    outstanding: &Outstanding,
-    state: &StudioUiState,
-    pending: bool,
-    ready: bool,
-    fresh_refusal: Option<&CatalogueRefusal>,
-) -> Option<(ToastKind, String)> {
-    let name = outstanding.name.as_str();
-    let add = outstanding.request.is_add();
-    if let Some(view) = state.view.as_ref().filter(|_| ready) {
-        match &outstanding.request {
-            CatalogueRequest::Add { input, .. } => {
-                if let Some(index) = view.inputs.iter().position(|candidate| candidate == input) {
-                    return Some((
-                        ToastKind::Success,
-                        l.format(
-                            Msg::ToastAdded,
-                            &[
-                                ("name", Arg::Str(&view.input_names[index])),
-                                ("input", Arg::Str(&input.to_string())),
-                                ("position", Arg::from(index + 1)),
-                            ],
-                        ),
-                    ));
-                }
-            }
-            CatalogueRequest::Remove { input } => {
-                if !pending && !view.inputs.contains(input) {
-                    return Some((
-                        ToastKind::Success,
-                        l.format(
-                            Msg::ToastRemoved,
-                            &[
-                                ("name", Arg::Str(name)),
-                                ("input", Arg::Str(&input.to_string())),
-                            ],
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    if let Some(refusal) = fresh_refusal.filter(|refusal| refusal.request == outstanding.request) {
-        return Some((
-            ToastKind::Error,
-            catalogue_refusal_message(l, refusal, name),
-        ));
-    }
-    if !ready || pending {
-        return None;
-    }
-    let detail = state
-        .error
-        .as_deref()
-        .unwrap_or_else(|| l.text(Msg::NoDaemonResult));
-    let args = [("name", Arg::Str(name)), ("detail", Arg::Str(detail))];
-    if outstanding.seen_pending {
-        return Some((
-            ToastKind::Error,
-            l.format(
-                if add {
-                    Msg::ToastAddNotApplied
-                } else {
-                    Msg::ToastRemovalNotApplied
-                },
-                &args,
-            ),
-        ));
-    }
-    (outstanding.age_ms >= CATALOGUE_TIMEOUT_MS).then(|| {
-        (
-            ToastKind::Error,
-            l.format(
-                if add {
-                    Msg::ToastAddNotConfirmed
-                } else {
-                    Msg::ToastRemovalNotConfirmed
-                },
-                &[
-                    args[0],
-                    args[1],
-                    ("seconds", Arg::from(CATALOGUE_TIMEOUT_MS / 1_000)),
-                ],
-            ),
-        )
-    })
 }
 
 impl StudioShell {

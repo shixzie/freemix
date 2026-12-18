@@ -13,7 +13,9 @@ use crate::input_workflow::{
     InputGate, InputIntent, InputRefusal, InputUsage, InputWorkflowState, MAX_LIVE_INPUTS,
     input_usage,
 };
+use crate::monitor_presentation::fallback_input_name;
 use crate::switching::{ControlGate, ControlPermission};
+use crate::toast_queue::ToastKind;
 use crate::{ClientView, Refusal};
 
 /// The project padlock blocks a live input add/remove.
@@ -83,6 +85,350 @@ pub struct CatalogueRefusal {
     /// The typed refusal reason (Protocol 2.45), worded in the console
     /// language; `None` falls back to `reason` and `message`.
     pub typed_reason: Option<RefusalReason>,
+}
+
+/// One frame's replicated catalogue state as the tracker observes it.
+#[derive(Clone, Copy, Debug)]
+pub struct CatalogueObservation<'a> {
+    pub view: Option<&'a ClientView>,
+    pub pending: &'a [CatalogueRequest],
+    pub refusal: Option<&'a CatalogueRefusal>,
+    pub error: Option<&'a str>,
+    pub ready: bool,
+}
+
+/// One sent add or remove awaiting its outcome.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Outstanding {
+    request: CatalogueRequest,
+    /// Display name: the new name, or the removed input's name at send time.
+    name: String,
+    key: String,
+    age_ms: u32,
+    /// The request was seen among the client's pending commands.
+    seen_pending: bool,
+}
+
+/// A toast the tracker raises or replaces, keyed per request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogueToast {
+    pub key: String,
+    pub kind: ToastKind,
+    pub message: String,
+    /// Hover detail: a refusal's stable reason code.
+    pub detail: Option<String>,
+}
+
+/// What one frame of tracking resolved.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CatalogueOutcomes {
+    pub toasts: Vec<CatalogueToast>,
+    /// A refusal was announced here, so the generic error toast for the same
+    /// rejection is redundant.
+    pub refusal_announced: bool,
+}
+
+/// Tracks sent adds and removes from pending to success or refusal.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CatalogueTracker {
+    outstanding: Vec<Outstanding>,
+    seen_refusal: Option<String>,
+    next_key: u64,
+    /// Language of the pending and outcome toasts this tracker words.
+    pub locale: Locale,
+}
+
+impl CatalogueTracker {
+    /// Records a sent request and returns its pending toast.
+    pub fn submit(&mut self, request: CatalogueRequest, name: String) -> CatalogueToast {
+        let key = format!("input-catalogue-{}", self.next_key);
+        self.next_key = self.next_key.wrapping_add(1);
+        let l = self.locale;
+        let message = match &request {
+            CatalogueRequest::Add { input, .. } => l.format(
+                Msg::ToastAdding,
+                &[
+                    ("name", Arg::Str(&name)),
+                    ("input", Arg::Str(&input.to_string())),
+                ],
+            ),
+            CatalogueRequest::Remove { input } => l.format(
+                Msg::ToastRemoving,
+                &[
+                    ("name", Arg::Str(&name)),
+                    ("input", Arg::Str(&input.to_string())),
+                ],
+            ),
+        };
+        self.outstanding.push(Outstanding {
+            request,
+            name,
+            key: key.clone(),
+            age_ms: 0,
+            seen_pending: false,
+        });
+        CatalogueToast {
+            key,
+            kind: ToastKind::Pending,
+            message,
+            detail: None,
+        }
+    }
+
+    /// Resolves requests against this frame's state: the replicated catalogue
+    /// shows success, a matching refusal or a request that left the pending
+    /// set without effect shows a refusal, and a request never seen pending
+    /// times out.
+    pub fn observe(
+        &mut self,
+        observation: CatalogueObservation<'_>,
+        dt_ms: u32,
+    ) -> CatalogueOutcomes {
+        let mut outcomes = CatalogueOutcomes::default();
+        let fresh_refusal = observation
+            .refusal
+            .filter(|refusal| self.seen_refusal.as_deref() != Some(refusal.command_id.as_str()));
+        if let Some(refusal) = fresh_refusal {
+            self.seen_refusal = Some(refusal.command_id.clone());
+        }
+        let ready = observation.ready;
+        let locale = self.locale;
+        self.outstanding.retain_mut(|outstanding| {
+            outstanding.age_ms = outstanding.age_ms.saturating_add(dt_ms);
+            let pending = observation.pending.contains(&outstanding.request);
+            outstanding.seen_pending |= pending;
+            let resolved = resolve(
+                locale,
+                outstanding,
+                observation.view,
+                observation.error,
+                pending,
+                ready,
+                fresh_refusal,
+            );
+            if let Some((kind, message)) = resolved {
+                let refused = fresh_refusal
+                    .filter(|refusal| refusal.request == outstanding.request)
+                    .filter(|_| kind == ToastKind::Error);
+                if refused.is_some() {
+                    outcomes.refusal_announced = true;
+                }
+                outcomes.toasts.push(CatalogueToast {
+                    key: outstanding.key.clone(),
+                    kind,
+                    message,
+                    detail: refused.map(|refusal| {
+                        crate::i18n::refusal_code_detail(locale, catalogue_refusal_code(refusal))
+                    }),
+                });
+                return false;
+            }
+            true
+        });
+        // A refusal of a request this console did not track (sent before a
+        // restart, say) is still worded for the operator.
+        if let Some(refusal) = fresh_refusal
+            && !outcomes.refusal_announced
+        {
+            let name = match &refusal.request {
+                CatalogueRequest::Add { name, .. } => name.clone(),
+                CatalogueRequest::Remove { input } => observation
+                    .view
+                    .and_then(|view| input_name(view, *input))
+                    .map_or_else(|| fallback_input_name(locale, *input), str::to_owned),
+            };
+            outcomes.toasts.push(CatalogueToast {
+                key: format!("input-catalogue-refusal-{}", refusal.command_id),
+                kind: ToastKind::Error,
+                message: catalogue_refusal_message(locale, refusal, &name),
+                detail: Some(crate::i18n::refusal_code_detail(
+                    locale,
+                    catalogue_refusal_code(refusal),
+                )),
+            });
+            outcomes.refusal_announced = true;
+        }
+        outcomes
+    }
+
+    /// The toolkit-free pending-input state: adds and removals still in
+    /// flight, from this console and the client's pending catalogue.
+    #[must_use]
+    pub fn workflow_state(&self, pending: &[CatalogueRequest]) -> InputWorkflowState {
+        let pending_adds = self
+            .add_requests(pending)
+            .map(|(input, name)| (input, name.to_owned()))
+            .collect();
+        let pending_removals = self
+            .outstanding
+            .iter()
+            .map(|outstanding| &outstanding.request)
+            .chain(pending)
+            .filter_map(|request| match request {
+                CatalogueRequest::Remove { input } => Some(*input),
+                CatalogueRequest::Add { .. } => None,
+            })
+            .collect();
+        InputWorkflowState {
+            pending_adds,
+            pending_removals,
+            alias_inputs: None,
+        }
+    }
+
+    /// Adds still in flight, by this console or seen pending in the client.
+    #[must_use]
+    pub fn adds_in_flight(&self, pending: &[CatalogueRequest]) -> usize {
+        self.workflow_state(pending).adds_in_flight()
+    }
+
+    /// Whether a removal of `input` is in flight.
+    #[must_use]
+    pub fn removal_in_flight(&self, pending: &[CatalogueRequest], input: InputId) -> bool {
+        self.workflow_state(pending).is_removal_pending(input)
+    }
+
+    /// Names in use by inputs and by adds in flight.
+    #[must_use]
+    pub fn taken_names<'a>(
+        &'a self,
+        view: Option<&'a ClientView>,
+        pending: &'a [CatalogueRequest],
+    ) -> Vec<&'a str> {
+        let mut names: Vec<&str> = view
+            .map(|view| view.input_names.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        names.extend(self.add_requests(pending).map(|(_, name)| name));
+        names
+    }
+
+    /// Identifiers in use by inputs and by adds in flight.
+    #[must_use]
+    pub fn taken_ids(&self, view: &ClientView, pending: &[CatalogueRequest]) -> Vec<InputId> {
+        self.workflow_state(pending).taken_ids(view)
+    }
+
+    /// Display name of the first add in flight, for the bank's add tile.
+    #[must_use]
+    pub fn first_add_name(&self) -> Option<&str> {
+        self.outstanding
+            .iter()
+            .find(|outstanding| outstanding.request.is_add())
+            .map(|outstanding| outstanding.name.as_str())
+    }
+
+    fn add_requests<'a>(
+        &'a self,
+        pending: &'a [CatalogueRequest],
+    ) -> impl Iterator<Item = (InputId, &'a str)> + 'a {
+        let mut seen: Vec<InputId> = Vec::new();
+        self.outstanding
+            .iter()
+            .map(|outstanding| &outstanding.request)
+            .chain(pending)
+            .filter_map(move |request| match request {
+                CatalogueRequest::Add { input, name } if !seen.contains(input) => {
+                    seen.push(*input);
+                    Some((*input, name.as_str()))
+                }
+                _ => None,
+            })
+    }
+}
+
+fn input_name(view: &ClientView, input: InputId) -> Option<&str> {
+    view.inputs
+        .iter()
+        .position(|candidate| *candidate == input)
+        .map(|index| view.input_names[index].as_str())
+}
+
+/// The toast that resolves one request this frame, if it resolves.
+fn resolve(
+    l: Locale,
+    outstanding: &Outstanding,
+    view: Option<&ClientView>,
+    error: Option<&str>,
+    pending: bool,
+    ready: bool,
+    fresh_refusal: Option<&CatalogueRefusal>,
+) -> Option<(ToastKind, String)> {
+    let name = outstanding.name.as_str();
+    let add = outstanding.request.is_add();
+    if let Some(view) = view.filter(|_| ready) {
+        match &outstanding.request {
+            CatalogueRequest::Add { input, .. } => {
+                if let Some(index) = view.inputs.iter().position(|candidate| candidate == input) {
+                    return Some((
+                        ToastKind::Success,
+                        l.format(
+                            Msg::ToastAdded,
+                            &[
+                                ("name", Arg::Str(&view.input_names[index])),
+                                ("input", Arg::Str(&input.to_string())),
+                                ("position", Arg::from(index + 1)),
+                            ],
+                        ),
+                    ));
+                }
+            }
+            CatalogueRequest::Remove { input } => {
+                if !pending && !view.inputs.contains(input) {
+                    return Some((
+                        ToastKind::Success,
+                        l.format(
+                            Msg::ToastRemoved,
+                            &[
+                                ("name", Arg::Str(name)),
+                                ("input", Arg::Str(&input.to_string())),
+                            ],
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(refusal) = fresh_refusal.filter(|refusal| refusal.request == outstanding.request) {
+        return Some((
+            ToastKind::Error,
+            catalogue_refusal_message(l, refusal, name),
+        ));
+    }
+    if !ready || pending {
+        return None;
+    }
+    let detail = error.unwrap_or_else(|| l.text(Msg::NoDaemonResult));
+    let args = [("name", Arg::Str(name)), ("detail", Arg::Str(detail))];
+    if outstanding.seen_pending {
+        return Some((
+            ToastKind::Error,
+            l.format(
+                if add {
+                    Msg::ToastAddNotApplied
+                } else {
+                    Msg::ToastRemovalNotApplied
+                },
+                &args,
+            ),
+        ));
+    }
+    (outstanding.age_ms >= CATALOGUE_TIMEOUT_MS).then(|| {
+        (
+            ToastKind::Error,
+            l.format(
+                if add {
+                    Msg::ToastAddNotConfirmed
+                } else {
+                    Msg::ToastRemovalNotConfirmed
+                },
+                &[
+                    args[0],
+                    args[1],
+                    ("seconds", Arg::from(CATALOGUE_TIMEOUT_MS / 1_000)),
+                ],
+            ),
+        )
+    })
 }
 
 /// The generator a new input is added with.
@@ -466,7 +812,21 @@ pub fn format_alias_effects(effects: &[WireLayerEffect]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use core::num::NonZeroU128;
+    use std::collections::BTreeMap;
+
+    use fm_command::Revision;
+    use fm_protocol::{
+        EditHistoryStatus, EngineIdentity, FadeToBlackCurve, FadeToBlackPosition, FadeToBlackState,
+        StreamRealizedState, TransitionFavoriteStatus,
+    };
+    use fm_types::ProjectId;
+
     use super::*;
+    use crate::{
+        BusSelection, EditLocks, InputLifecycleStatus, ManualTransitionStatus, ProjectCursor,
+        StreamStatus, SwitcherState,
+    };
 
     #[test]
     fn suggested_names_and_name_problems_follow_the_console_language() {
@@ -559,6 +919,301 @@ mod tests {
         assert_eq!(catalogue_refusal_code(&refusal), "duplicate_name");
         assert!(
             catalogue_refusal_message(Locale::ENGLISH, &refusal, "Cam").starts_with("Add refused:")
+        );
+    }
+
+    fn input(value: u128) -> InputId {
+        InputId::new(NonZeroU128::new(value).unwrap())
+    }
+
+    #[allow(clippy::too_many_lines)] // one complete deterministic replicated view
+    fn fixture_view() -> ClientView {
+        let inputs = vec![input(1), input(2), input(3)];
+        let input_names = vec!["One".into(), "Two".into(), "Three".into()];
+        let selection = BusSelection::new(input(1), input(2));
+        let live = FadeToBlackState {
+            target_active: false,
+            position: FadeToBlackPosition::LIVE,
+        };
+        ClientView {
+            cursor: ProjectCursor {
+                project_id: ProjectId::new(NonZeroU128::new(1).unwrap()),
+                engine: EngineIdentity {
+                    engine_id: "e".into(),
+                    state_epoch: 1,
+                    log_id: "l".into(),
+                },
+                revision: Revision::new(1),
+            },
+            show_name: "Show".into(),
+            inputs: inputs.clone(),
+            input_names,
+            outputs: Vec::new(),
+            input_audio_strips: Vec::new(),
+            stingers: Vec::new(),
+            streams: vec![StreamStatus {
+                target: NonZeroU128::new(9).unwrap(),
+                name: "Main".into(),
+                desired_running: false,
+                realized: StreamRealizedState::Stopped,
+                detail: None,
+            }],
+            recordings: Vec::new(),
+            desired_overlays: Vec::new(),
+            realized_overlays: Vec::new(),
+            switcher: SwitcherState {
+                desired: selection,
+                realized: selection,
+                desired_manual_transition: ManualTransitionStatus::Inactive,
+                realized_manual_transition: ManualTransitionStatus::Inactive,
+                desired_fade_to_black: live,
+                realized_fade_to_black: live,
+                runtime_generation: Some(1),
+            },
+            edit_locks: EditLocks::default(),
+            edit_history: EditHistoryStatus::EMPTY,
+            transition_favorites: TransitionFavoriteStatus::defaults(),
+            input_lifecycle: inputs
+                .iter()
+                .map(|_| InputLifecycleStatus::default())
+                .collect(),
+            input_categories: Vec::new(),
+            audio_mixer: fm_protocol::AudioMixerStatus::default(),
+            fade_to_black_excluded_outputs: Vec::new(),
+            fade_to_black_output_durations: Vec::new(),
+            fade_to_black_curve: FadeToBlackCurve::default(),
+            safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            logical_outputs: Vec::new(),
+            secondary_mixes: Vec::new(),
+            secondary_mix_states: Vec::new(),
+            input_video_delays: Vec::new(),
+            frozen_inputs: Vec::new(),
+            display_outputs: Vec::new(),
+            display_output_states: Vec::new(),
+            display_inventory: None,
+            network_streams: Vec::new(),
+            capture_inputs: Vec::new(),
+            capture_inventory: None,
+            system_audio_inputs: Vec::new(),
+            system_audio_inventory: None,
+            audio_output_inventory: None,
+            web_access: None,
+            still_inputs: BTreeMap::new(),
+            paged: BTreeMap::new(),
+            screen_capture_inputs: Vec::new(),
+            screen_capture_inventory: None,
+            stream_targets: Vec::new(),
+            live_lan: fm_protocol::LiveLanEntry::default(),
+            live_lan_status: fm_protocol::LiveLanStatus::default(),
+            alert_rules: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn tracker_submits_names_ids_and_resolves_success() {
+        let view = fixture_view();
+        let mut tracker = CatalogueTracker::default();
+        let pending = tracker.submit(
+            CatalogueRequest::Add {
+                input: input(5),
+                name: "Colour Bars 1".into(),
+            },
+            "Colour Bars 1".into(),
+        );
+        assert_eq!(pending.key, "input-catalogue-0");
+        assert_eq!(pending.kind, ToastKind::Pending);
+        assert_eq!(pending.message, "Adding \"Colour Bars 1\" as input 5…");
+        assert_eq!(tracker.first_add_name(), Some("Colour Bars 1"));
+        assert_eq!(tracker.adds_in_flight(&[]), 1);
+        let client_pending = vec![CatalogueRequest::Add {
+            input: input(6),
+            name: "Bars".into(),
+        }];
+        let names = tracker.taken_names(Some(&view), &client_pending);
+        assert!(names.contains(&"Colour Bars 1"));
+        assert!(names.contains(&"Bars"));
+        assert!(names.contains(&"One"));
+        let ids = tracker.taken_ids(&view, &client_pending);
+        assert!(ids.contains(&input(1)));
+        assert!(ids.contains(&input(5)));
+        assert!(ids.contains(&input(6)));
+        assert_eq!(tracker.adds_in_flight(&client_pending), 2);
+
+        let mut added = view;
+        added.inputs.push(input(5));
+        added.input_names.push("Colour Bars 1".into());
+        let outcomes = tracker.observe(
+            CatalogueObservation {
+                view: Some(&added),
+                pending: &[],
+                refusal: None,
+                error: None,
+                ready: true,
+            },
+            16,
+        );
+        assert_eq!(
+            outcomes,
+            CatalogueOutcomes {
+                toasts: vec![CatalogueToast {
+                    key: pending.key,
+                    kind: ToastKind::Success,
+                    message:
+                        "Added \"Colour Bars 1\" as input 5 at position 4. Undo removes it again."
+                            .into(),
+                    detail: None,
+                }],
+                refusal_announced: false,
+            }
+        );
+        assert_eq!(tracker.adds_in_flight(&[]), 0);
+    }
+
+    #[test]
+    fn tracker_words_removal_refusals_and_resolves_them_once() {
+        let view = fixture_view();
+        let mut tracker = CatalogueTracker::default();
+        tracker.submit(
+            CatalogueRequest::Remove { input: input(3) },
+            "Solid Colour 1".into(),
+        );
+        assert!(tracker.removal_in_flight(&[], input(3)));
+        let refusal = CatalogueRefusal {
+            command_id: "c-1".into(),
+            request: CatalogueRequest::Remove { input: input(3) },
+            code: "conflict".into(),
+            reason: Some("input_in_use".into()),
+            message: "input 3 cannot be removed: it is the source of overlay 2".into(),
+            typed_reason: Some(RefusalReason::InputInUse {
+                input: 3,
+                usage: fm_protocol::InputUse::Overlay { channel: 2 },
+            }),
+        };
+        let observation = CatalogueObservation {
+            view: Some(&view),
+            pending: &[],
+            refusal: Some(&refusal),
+            error: None,
+            ready: true,
+        };
+        let outcomes = tracker.observe(observation, 16);
+        assert!(outcomes.refusal_announced);
+        assert_eq!(outcomes.toasts.len(), 1);
+        assert_eq!(outcomes.toasts[0].kind, ToastKind::Error);
+        assert_eq!(
+            outcomes.toasts[0].message,
+            "Remove refused: \"Solid Colour 1\" is the source of overlay 2. \
+             Take the overlay off or clear its queue first."
+        );
+        assert_eq!(
+            outcomes.toasts[0].detail.as_deref(),
+            Some("Reason code: input_in_use")
+        );
+        assert!(!tracker.removal_in_flight(&[], input(3)));
+        assert_eq!(
+            tracker.observe(observation, 16),
+            CatalogueOutcomes::default()
+        );
+    }
+
+    #[test]
+    fn tracker_times_out_unconfirmed_requests_and_words_untracked_refusals() {
+        let view = fixture_view();
+        let base = CatalogueObservation {
+            view: Some(&view),
+            pending: &[],
+            refusal: None,
+            error: None,
+            ready: true,
+        };
+        let mut timed = CatalogueTracker::default();
+        timed.submit(CatalogueRequest::Remove { input: input(3) }, "Solid".into());
+        assert!(
+            timed
+                .observe(base, CATALOGUE_TIMEOUT_MS - 1)
+                .toasts
+                .is_empty()
+        );
+        assert!(
+            timed
+                .observe(
+                    CatalogueObservation {
+                        ready: false,
+                        ..base
+                    },
+                    10,
+                )
+                .toasts
+                .is_empty()
+        );
+        let outcomes = timed.observe(base, 1);
+        assert_eq!(outcomes.toasts[0].kind, ToastKind::Error);
+        assert!(outcomes.toasts[0].message.starts_with(
+            "Removal of \"Solid\" was not confirmed after 15 s: no result from the daemon"
+        ));
+
+        let mut applied = CatalogueTracker::default();
+        applied.submit(
+            CatalogueRequest::Add {
+                input: input(5),
+                name: "Bars".into(),
+            },
+            "Bars".into(),
+        );
+        let pending = vec![CatalogueRequest::Add {
+            input: input(5),
+            name: "Bars".into(),
+        }];
+        assert!(
+            applied
+                .observe(
+                    CatalogueObservation {
+                        pending: &pending,
+                        ..base
+                    },
+                    16,
+                )
+                .toasts
+                .is_empty()
+        );
+        let outcomes = applied.observe(
+            CatalogueObservation {
+                error: Some("Command rejected (conflict): busy"),
+                ..base
+            },
+            16,
+        );
+        assert_eq!(
+            outcomes.toasts[0].message,
+            "Add of \"Bars\" was not applied: Command rejected (conflict): busy"
+        );
+
+        let mut untracked = CatalogueTracker::default();
+        let refusal = CatalogueRefusal {
+            command_id: "c-9".into(),
+            request: CatalogueRequest::Add {
+                input: input(5),
+                name: "Cam".into(),
+            },
+            code: "conflict".into(),
+            reason: Some("duplicate_name".into()),
+            message: "input name is already in use".into(),
+            typed_reason: None,
+        };
+        let outcomes = untracked.observe(
+            CatalogueObservation {
+                view: None,
+                pending: &[],
+                refusal: Some(&refusal),
+                error: None,
+                ready: true,
+            },
+            16,
+        );
+        assert!(outcomes.refusal_announced);
+        assert_eq!(
+            outcomes.toasts[0].message,
+            "Add refused: Another input is already named \"Cam\"; pick another."
         );
     }
 }
