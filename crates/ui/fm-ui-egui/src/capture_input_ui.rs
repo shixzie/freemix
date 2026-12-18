@@ -16,19 +16,12 @@
 //! tooltip carries the device node, negotiated format, audio, loss,
 //! recovery, and renegotiation counts, and the last error.
 
-use std::collections::BTreeSet;
-
 use egui::{
     Color32, ComboBox, CornerRadius, FontFamily, FontId, Painter, Rect, RichText, ScrollArea,
     Stroke, StrokeKind, Ui, Vec2, pos2,
 };
-use fm_protocol::{
-    CaptureAudio, CaptureDevice, CaptureError, CaptureFormat, CaptureInputConfig,
-    CaptureInputEntry, CaptureInventory, CaptureLossReason, CaptureLossSlate, CapturePixelFormat,
-    CaptureScan, CaptureSettings, CaptureSignalState, CaptureStatus, validate_stable_key,
-};
-use fm_types::MAX_INPUT_NAME_BYTES;
-use fm_types::capture::{MAX_ALSA_DEVICE_BYTES, ResolutionClass};
+use fm_protocol::{CaptureDevice, CaptureLossSlate, CaptureSignalState, CaptureStatus};
+use fm_types::capture::MAX_ALSA_DEVICE_BYTES;
 
 use crate::StudioUiState;
 use crate::gating::Hint;
@@ -40,226 +33,15 @@ use crate::network_stream_ui::{
 };
 use crate::theme::{AMBER, ERROR, mono, muted_color, text_dim_color};
 
-/// The audio a new capture input hears, as the form offers it.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum AudioChoice {
-    None,
-    #[default]
-    Paired,
-    /// The ALSA device typed in [`CaptureDraft::alsa_device`].
-    Alsa,
-}
-
-/// The format list's filters; `None` shows every value.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct FormatFilter {
-    pub(crate) size: Option<(u32, u32)>,
-    /// Frames per second, in millihertz.
-    pub(crate) rate: Option<u64>,
-    pub(crate) pixel: Option<CapturePixelFormat>,
-}
-
-impl FormatFilter {
-    fn admits(self, format: &CaptureFormat) -> bool {
-        self.size
-            .is_none_or(|size| size == (format.width, format.height))
-            && self.rate.is_none_or(|rate| rate == format.millihertz())
-            && self.pixel.is_none_or(|pixel| pixel == format.pixel_format)
-    }
-}
-
-/// The capture form of the Add input dialog.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CaptureDraft {
-    /// The chosen device's stable key.
-    pub(crate) device: Option<String>,
-    /// The requested format; `None` is Automatic.
-    pub(crate) format: Option<CaptureFormat>,
-    pub(crate) audio: AudioChoice,
-    pub(crate) alsa_device: String,
-    pub(crate) loss: CaptureLossSlate,
-    pub(crate) filter: FormatFilter,
-    /// The format filters show (the Format section's Advanced group).
-    pub(crate) advanced: bool,
-}
-
-/// The capture form field a validation problem belongs to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CaptureField {
-    Device,
-    Format,
-    Alsa,
-}
-
-impl CaptureField {
-    /// The field's label, as the form shows it.
-    pub(crate) const fn label(self) -> Msg {
-        match self {
-            Self::Device => Msg::CapDevice,
-            Self::Format => Msg::CapFormat,
-            Self::Alsa => Msg::CapAlsaDevice,
-        }
-    }
-}
-
-impl CaptureDraft {
-    /// The configuration the form describes, or why the daemon would refuse
-    /// it (an English catalog reason).
-    pub(crate) fn config(&self) -> Result<CaptureInputConfig, &'static str> {
-        self.checked().map_err(|problem| problem.reason)
-    }
-
-    /// [`Self::config`], with the field each problem belongs to.
-    pub(crate) fn checked(&self) -> Result<CaptureInputConfig, FieldProblem<CaptureField>> {
-        let stable_key = self
-            .device
-            .as_deref()
-            .filter(|key| validate_stable_key(key).is_ok())
-            .ok_or(FieldProblem::prompt(
-                CaptureField::Device,
-                Msg::CapReasonNoDevice.en(),
-            ))?;
-        let audio = match self.audio {
-            AudioChoice::None => CaptureAudio::None,
-            AudioChoice::Paired => CaptureAudio::Paired,
-            AudioChoice::Alsa => CaptureAudio::Alsa(self.alsa_device.trim().to_owned()),
-        };
-        let config = CaptureInputConfig {
-            stable_key: stable_key.to_owned(),
-            settings: CaptureSettings {
-                format: self.format,
-                audio,
-                loss: self.loss,
-            },
-        };
-        config.validate().map_err(|error| match error {
-            // An empty name is still to be typed, not wrong.
-            CaptureError::AlsaDevice if self.alsa_device.trim().is_empty() => {
-                FieldProblem::prompt(CaptureField::Alsa, Msg::CapReasonAlsa.en())
-            }
-            CaptureError::AlsaDevice => {
-                FieldProblem::error(CaptureField::Alsa, Msg::CapReasonAlsa.en())
-            }
-            CaptureError::StableKey => {
-                FieldProblem::prompt(CaptureField::Device, Msg::CapReasonNoDevice.en())
-            }
-            CaptureError::Dimensions
-            | CaptureError::Rate
-            | CaptureError::FormatToken
-            | CaptureError::Token => {
-                FieldProblem::error(CaptureField::Format, Msg::CapReasonSettings.en())
-            }
-        })?;
-        Ok(config)
-    }
-
-    /// Chooses `device`: a requested format it does not offer reverts to
-    /// Automatic, and the filters reset.
-    pub(crate) fn select_device(&mut self, device: &CaptureDevice) {
-        if self.device.as_deref() != Some(device.stable_key.as_str()) {
-            self.filter = FormatFilter::default();
-        }
-        self.device = Some(device.stable_key.clone());
-        if self
-            .format
-            .is_some_and(|format| !device.formats.contains(&format))
-        {
-            self.format = None;
-        }
-    }
-}
-
-/// What the operator did in the capture form this frame.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CaptureFormOutcome {
-    /// Rescan was pressed: ask the daemon for its devices again.
-    pub(crate) rescan: bool,
-    /// A device was chosen: its name, to suggest as the input name.
-    pub(crate) picked: Option<String>,
-}
-
-/// A unique input name for a device: its name, else its name numbered.
-pub(crate) fn suggested_name(device: &str, taken: &[&str]) -> Option<String> {
-    let mut base = device.trim().to_owned();
-    // Room for a ` NN` suffix within the name limit.
-    let limit = MAX_INPUT_NAME_BYTES - 4;
-    if base.len() > limit {
-        let mut end = limit;
-        while !base.is_char_boundary(end) {
-            end -= 1;
-        }
-        base.truncate(end);
-        let trimmed = base.trim_end().len();
-        base.truncate(trimmed);
-    }
-    if base.is_empty() {
-        return None;
-    }
-    if !taken.contains(&base.as_str()) {
-        return Some(base);
-    }
-    (2..=taken.len() + 2)
-        .map(|number| format!("{base} {number}"))
-        .find(|name| !taken.contains(&name.as_str()))
-}
-
-/// The inventory status line: unknown, no backend, a failed scan, none
-/// found, or how many were found.
-pub(crate) fn inventory_line(l: Locale, inventory: Option<&CaptureInventory>) -> (String, bool) {
-    let Some(inventory) = inventory else {
-        return (l.text(Msg::CapInventoryUnknown).to_owned(), false);
-    };
-    let Some(backend) = inventory.backend.as_deref() else {
-        return (l.text(Msg::CapInventoryNoBackend).to_owned(), true);
-    };
-    let mut line = if inventory.devices.is_empty() {
-        l.format(Msg::CapInventoryEmpty, &[("backend", Arg::Str(backend))])
-    } else {
-        l.format(
-            Msg::CapInventoryCount,
-            &[
-                ("count", Arg::from(inventory.devices.len() as u64)),
-                ("backend", Arg::Str(backend)),
-            ],
-        )
-    };
-    if let Some(error) = &inventory.error {
-        line.push_str(". ");
-        line.push_str(&l.format(Msg::CapInventoryError, &[("error", Arg::Str(error))]));
-        return (line, true);
-    }
-    (line, inventory.devices.is_empty())
-}
-
-/// A frame rate in frames per second: `30`, `29.97`.
-fn rate_text(millihertz: u64) -> String {
-    if millihertz.is_multiple_of(1_000) {
-        (millihertz / 1_000).to_string()
-    } else {
-        let hundredths = (millihertz + 5) / 10;
-        format!("{}.{:02}", hundredths / 100, hundredths % 100)
-    }
-}
-
-const fn scan_text(scan: CaptureScan) -> Msg {
-    match scan {
-        CaptureScan::Progressive => Msg::CapScanProgressive,
-        CaptureScan::InterlacedTff => Msg::CapScanTff,
-        CaptureScan::InterlacedBff => Msg::CapScanBff,
-    }
-}
-
-/// The help of one format in the picker.
-pub(crate) fn format_hover(l: Locale, format: &CaptureFormat) -> String {
-    l.format(
-        Msg::CapFormatOptionHover,
-        &[
-            ("format", Arg::Str(&format.label())),
-            ("class", Arg::Str(format.class().label())),
-            ("scan", Arg::Str(l.text(scan_text(format.scan)))),
-        ],
-    )
-}
+pub(crate) use fm_ui_model::capture_input_workflow::{
+    AudioChoice, CaptureDraft, CaptureField, CaptureFormOutcome, FormatFilter, capture_details,
+    format_hover, inventory_line, rate_text, suggested_name,
+};
+use fm_ui_model::capture_input_workflow::{
+    FORMAT_CLASSES, capture_badge as capture_badge_presentation, filter_pixels, filter_rates,
+    filter_sizes, filtered_formats,
+};
+use fm_ui_model::network_stream_workflow::StreamBadgeTone;
 
 /// Draws the capture form: the device list, then for the chosen device its
 /// format picker and audio, and the loss slate, each with its help.
@@ -441,29 +223,9 @@ fn filter_combo<T: Copy + PartialEq>(
 
 /// The size, rate, and pixel format filters over `device`'s formats.
 fn draw_filters(ui: &mut Ui, l: Locale, device: &CaptureDevice, filter: &mut FormatFilter) {
-    let mut sizes: Vec<(u32, u32)> = device
-        .formats
-        .iter()
-        .map(|format| (format.width, format.height))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
-    sizes.sort_by_key(|&(width, height)| std::cmp::Reverse(u64::from(width) * u64::from(height)));
-    let rates: Vec<u64> = device
-        .formats
-        .iter()
-        .map(CaptureFormat::millihertz)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    let pixels: Vec<CapturePixelFormat> = device
-        .formats
-        .iter()
-        .map(|format| format.pixel_format)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let sizes = filter_sizes(device);
+    let rates = filter_rates(device);
+    let pixels = filter_pixels(device);
     egui::Grid::new("studio-add-input-capture-filters")
         .num_columns(3)
         .spacing(Vec2::new(8.0, 2.0))
@@ -533,20 +295,7 @@ fn draw_format_picker(
         // Hidden filters would hide formats without saying so.
         draft.filter = FormatFilter::default();
     }
-    let mut formats: Vec<CaptureFormat> = device
-        .formats
-        .iter()
-        .copied()
-        .filter(|format| draft.filter.admits(format))
-        .collect();
-    formats.sort_by_key(|format| {
-        (
-            std::cmp::Reverse(u64::from(format.width) * u64::from(format.height)),
-            std::cmp::Reverse(format.millihertz()),
-            format.pixel_format,
-            format.scan,
-        )
-    });
+    let formats = filtered_formats(device, draft.filter);
     let list = ScrollArea::vertical()
         .id_salt("studio-add-input-capture-formats")
         .max_height(150.0)
@@ -566,11 +315,7 @@ fn draw_format_picker(
                         .color(muted_color()),
                 );
             }
-            for class in [
-                ResolutionClass::Uhd,
-                ResolutionClass::Hd,
-                ResolutionClass::Sd,
-            ] {
+            for class in FORMAT_CLASSES {
                 let mut group = formats
                     .iter()
                     .filter(|format| format.class() == class)
@@ -676,87 +421,19 @@ fn draw_audio(
     }
 }
 
-const fn loss_reason(reason: CaptureLossReason) -> Msg {
-    match reason {
-        CaptureLossReason::Unplugged => Msg::CapLostUnplugged,
-        CaptureLossReason::Stalled => Msg::CapLostStalled,
-        CaptureLossReason::NoSignal => Msg::CapLostNoSignal,
-        CaptureLossReason::Error => Msg::CapLostError,
-    }
-}
-
 /// The tile badge for a capture status: its text and colour, or `None`
 /// while nothing acquires the device (idle).
 pub(crate) fn capture_badge(l: Locale, status: &CaptureStatus) -> Option<(String, Color32)> {
-    Some(match status.state {
-        CaptureSignalState::Idle => return None,
-        CaptureSignalState::Starting => (l.text(Msg::StreamStarting).to_owned(), AMBER),
-        CaptureSignalState::Live => (l.text(Msg::Live).to_owned(), Color32::from_rgb(30, 150, 70)),
-        CaptureSignalState::SignalLost => (l.text(Msg::CapBadgeSignalLost).to_owned(), ERROR),
-        CaptureSignalState::Failed => (l.text(Msg::ConnFailed).to_owned(), ERROR),
-    })
-}
-
-/// The tile tooltip line for a capture input: the tile help stays within
-/// its four lines, so the details share one.
-pub(crate) fn capture_details(l: Locale, entry: &CaptureInputEntry) -> String {
-    let status = &entry.status;
-    let mut state = capture_badge(l, status)
-        .map_or_else(|| l.text(Msg::NsBadgeIdle).to_owned(), |(text, _)| text);
-    if status.state == CaptureSignalState::SignalLost
-        && let Some(reason) = status.reason
-    {
-        state = l.format(
-            Msg::CapDetailLost,
-            &[
-                ("state", Arg::Str(&state)),
-                ("reason", Arg::Str(l.text(loss_reason(reason)))),
-            ],
-        );
-    }
-    let device = status
-        .device
-        .as_deref()
-        .unwrap_or(entry.config.stable_key.as_str());
-    let format = status.format.map_or_else(
-        || l.text(Msg::CapDetailNoFormat).to_owned(),
-        |format| format.label(),
-    );
-    let mut lines = vec![
-        l.format(
-            Msg::CapDetailDevice,
-            &[("device", Arg::Str(device)), ("state", Arg::Str(&state))],
-        ),
-        l.format(
-            Msg::CapDetailFormat,
-            &[
-                ("format", Arg::Str(&format)),
-                (
-                    "audio",
-                    Arg::Str(l.text(if status.audio {
-                        Msg::CapDetailAudioOn
-                    } else {
-                        Msg::CapDetailAudioOff
-                    })),
-                ),
-            ],
-        ),
-        l.format(
-            Msg::CapDetailCounters,
-            &[
-                ("losses", Arg::from(u64::from(status.losses))),
-                ("recoveries", Arg::from(u64::from(status.recoveries))),
-                (
-                    "renegotiations",
-                    Arg::from(u64::from(status.renegotiations)),
-                ),
-            ],
-        ),
-    ];
-    if let Some(error) = &status.last_error {
-        lines.push(l.format(Msg::CardLastError, &[("error", Arg::Str(error))]));
-    }
-    lines.join(" · ")
+    let (text, tone) = capture_badge_presentation(l, status)?;
+    Some((
+        text,
+        match tone {
+            StreamBadgeTone::Muted => muted_color(),
+            StreamBadgeTone::Live => Color32::from_rgb(30, 150, 70),
+            StreamBadgeTone::Pending => AMBER,
+            StreamBadgeTone::Fault => ERROR,
+        },
+    ))
 }
 
 /// Paints the capture badge on the picture: SIGNAL LOST as a banner across
@@ -817,7 +494,11 @@ pub(crate) fn paint_capture_badge(
 
 #[cfg(test)]
 mod tests {
-    use fm_types::FrameRate;
+    use fm_protocol::{
+        CaptureAudio, CaptureFormat, CaptureInputConfig, CaptureInputEntry, CaptureInventory,
+        CaptureLossReason, CapturePixelFormat, CaptureScan, CaptureSettings,
+    };
+    use fm_types::{FrameRate, MAX_INPUT_NAME_BYTES};
     use fm_ui_model::i18n::Language;
 
     use super::*;
