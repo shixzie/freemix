@@ -33,6 +33,8 @@ pub use fm_protocol::{
 use fm_types::{FrameRate, InputId, MAX_INPUT_NAME_BYTES, OutputId, ProjectId, SceneId};
 
 pub use animation_presets::AnimationPresetsStatus;
+pub use appearance::Appearance;
+pub use console_layout::ConsoleLayout;
 pub use cue_lists::CueRunUpdate;
 pub use grading::{GradeLutStatus, GradingStatus, LibraryGradeStatus};
 pub use scripts::{
@@ -43,22 +45,127 @@ pub use title_animation::{SceneAnimationStatus, TitleAnimationStatus};
 
 pub mod animation_editor;
 mod animation_presets;
+pub mod appearance;
 pub mod auto_key;
+pub mod command_queue;
+pub mod connection_card;
+pub mod console_layout;
 pub mod cue_lists;
+pub mod cue_workflow;
+pub mod device_io;
+pub mod device_workflow;
+pub mod display_output_workflow;
+pub mod dock;
+pub mod fade_to_black;
 pub mod grade_editor;
 mod grading;
+pub mod health_presentation;
 pub mod i18n;
 mod input_lifecycle;
+pub mod input_workflow;
+pub mod key_profiles;
+pub mod manual_transition;
 mod media_lists;
 pub mod meter_ballistics;
+pub mod mixer;
+pub mod monitor_frames;
+pub mod multiview_workflow;
+pub mod network_stream_workflow;
+pub mod output_presentation;
+pub mod output_workflow;
+pub mod overlay_workflow;
 
 mod paged;
+pub mod playback_workflow;
+pub mod production_clock_workflow;
+pub mod safe_areas;
 pub mod scene_designer;
+pub mod script_workflow;
 pub mod scripts;
+pub mod secondary_mix_workflow;
+pub mod selection;
+pub mod shortcut_keys;
+pub mod shortcut_workflow;
 pub mod shortcuts;
 pub mod strip_dsp;
+pub mod switching;
 pub mod title_animation;
 pub mod title_editor;
+pub mod title_workflow;
+
+pub use device_workflow::{
+    ValueIntent, midi_to_monitor_gain_millidb, monitor_gain_to_midi_value, resolve_midi_value,
+};
+pub use fade_to_black::{
+    FadeToBlackAvailability, FadeToBlackGate, FadeToBlackIntent, fade_to_black_availability,
+};
+pub use input_workflow::{
+    InputGate, InputIntent, InputMoveDirection, InputRefusal, InputUsage, InputWorkflowState,
+    MAX_LIVE_INPUTS, allocate_input_ids, check_input_lifecycle,
+    coalesce_adjacent as coalesce_adjacent_input, input_move_payload, input_usage,
+    next_free_input_id,
+};
+pub use manual_transition::{
+    ManualTransitionAvailability, ManualTransitionGate, ManualTransitionIntent, TBarGesture,
+    desired_manual_position, manual_transition_availability, t_bar_intents,
+};
+pub use mixer::{
+    InputAudioStripUpdate, MixerAvailability, MixerGate, MixerIntent, mixer_availability,
+};
+pub use monitor_frames::{
+    DEFAULT_UPLOAD_BYTE_BUDGET, FrameIdentity, FramePicture, FrameRejection, FrameState,
+    FrameStatus, FrameStore, IngestOutcome, MAX_MONITOR_FRAME_RGBA_BYTES, MONITOR_STALE_AFTER_MS,
+    MonitorFrames, StoredFrame,
+};
+pub use output_workflow::{
+    OutputGate, OutputIntent, OutputRefusal, RecorderSlotState, RecordingAction,
+    RecordingAvailability, RecordingSlotAvailability, RecordingState, StreamAction,
+    StreamGroupAction, StreamRowAvailability, StreamTargetIntent, StreamWorkflowState,
+    StreamingAvailability, coalesce_adjacent as coalesce_adjacent_output, recording_availability,
+    streaming_availability,
+};
+pub use overlay_workflow::{
+    MAX_OVERLAY_QUEUE_DEPTH, MAX_OVERLAY_TRANSITION_DURATION_FRAMES,
+    MIN_OVERLAY_TRANSITION_DURATION_FRAMES, OVERLAY_CHANNEL_COUNT, OverlayChannelAvailability,
+    OverlayGate, OverlayIntent, OverlayRefusal, coalesce_adjacent as coalesce_adjacent_overlay,
+    desired_overlay, desired_overlay_output_included, next_overlay_border, next_overlay_position,
+    next_overlay_transition, overlay_channel_availability, overlay_queue_depth_valid,
+    overlay_queue_has_room, preview_source, queue_depth, queued_sources, realized_overlay,
+    toggle_intent,
+};
+pub use playback_workflow::{
+    MAX_PLAYLIST_SCHEDULE_FRAMES, MediaAction, MediaIntent, MediaListIntent, PageIntent,
+    PlaybackAvailability, PlaybackContext, PlaybackGate, PlaybackIntent, PlaybackRefusal,
+    PlaylistEdit, PlaylistIntent, PlaylistPhase, SlideshowWindowIntent,
+    coalesce_adjacent as coalesce_adjacent_playback,
+};
+pub use safe_areas::{SafeAreaGuides, SafeAreaKind};
+pub use secondary_mix_workflow::SecondaryMixDraft;
+pub use selection::{
+    bind_cue_selection, bind_shortcut_selection, bind_target_selection, set_cue_selection,
+    set_shortcut_selection, set_target_selection,
+};
+pub use shortcut_keys::{MAX_KEY_OVERRIDES, ShortcutKeyOverrides};
+pub use shortcut_workflow::ShortcutIntent;
+pub use switching::{
+    ControlGate, ControlPermission, ReconnectStatus, Refusal, SessionPermissions,
+    StudioConnectionStatus, SwitchingAvailability, SwitchingIntent, switching_availability,
+};
+pub use title_workflow::{
+    CrawlValidationError, MAX_CRAWL_DOCUMENT_BYTES, MAX_CRAWL_TEXT_CHARS, MAX_CRAWL_TEXTS,
+    MAX_REQUEST_ID_BYTES, MAX_SCOREBOARD_ENTRIES, MAX_SCOREBOARD_KEY_BYTES,
+    MAX_SCOREBOARD_TEXT_CHARS, MAX_SCOREBOARD_VALUE_BYTES, MAX_SUPERSEDED_PREVIEWS,
+    MAX_TITLE_ROW_BYTES, MAX_TITLE_ROW_CURSOR_BYTES, MAX_TITLE_ROW_CURSOR_ROWS,
+    MAX_TITLE_ROW_FIELD_BYTES, MAX_TITLE_ROW_VALUE_BYTES, MAX_TITLE_ROW_VALUES, ObservedTitle,
+    ObservedTitleField, PendingTitleRead, ScoreboardEntryError, ScoreboardInitError,
+    ScoreboardTeamField, TitleAvailability, TitleCommandKind, TitleCursorError, TitleGate,
+    TitleIntent, TitlePreviewAnswer, TitlePreviewError, TitlePreviewTicket, TitleRefusal,
+    TitleRequest, TitleRequestKind, TitleRowError, TitleState,
+    coalesce_adjacent as coalesce_adjacent_title, request_id_is_valid, title_on_air,
+    validate_crawl_document, validate_crawl_texts, validate_scoreboard_entries,
+    validate_scoreboard_team_texts, validate_title_cursor_rows, validate_title_preview_request,
+    validate_title_row, validate_title_row_cursor_operation,
+};
 
 /// Maximum number of replicated stream statuses accepted in one snapshot.
 pub const MAX_STREAM_STATUSES: usize = 64;

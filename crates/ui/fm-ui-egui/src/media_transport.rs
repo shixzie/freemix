@@ -19,16 +19,19 @@ use fm_protocol::{
     MediaTransportState,
 };
 use fm_types::{FrameRate, InputId};
+use fm_ui_model::playback_workflow::{
+    MediaIntent, PlaybackContext, PlaybackGate, PlaybackRefusal, SlideshowWindowIntent,
+};
 
 use crate::edit_history::input_edit_lock_reason;
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::input_name;
 use crate::playlist::{key_button, timecode};
 use crate::theme::{
     AMBER, PREVIEW, Tone, caption, card, empty_state, mono, status_chip, text_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
+use crate::{StudioIntent, StudioUiState};
 
 /// The speed menu, in basis points: 0.25× to 4×.
 pub const MEDIA_SPEEDS: [u32; 9] = [
@@ -55,33 +58,51 @@ pub fn speed_label(speed_basis_points: u32) -> String {
     }
 }
 
+/// Projects the UI state's session fields into the toolkit-free playback
+/// gate.
+#[must_use]
+pub(crate) fn playback_gate(state: &StudioUiState) -> PlaybackGate {
+    PlaybackGate::from_control(state.control_gate())
+}
+
+/// Projects the UI state's view and replicated playback tables into the
+/// toolkit-free playback context.
+#[must_use]
+pub(crate) fn playback_context(state: &StudioUiState) -> PlaybackContext<'_> {
+    if let Some(project) = state.project_state.as_ref() {
+        PlaybackContext::from_project(state.view.as_ref(), project)
+    } else {
+        PlaybackContext {
+            view: state.view.as_ref(),
+            media: None,
+            media_lists: None,
+            playlist: None,
+        }
+    }
+}
+
 /// Why one media input's transport keys are unavailable, if they are: the
 /// session gates (operator control), then a source that is not open.
 #[must_use]
 pub fn media_transport_block(state: &StudioUiState, status: &MediaStatus) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::Transition));
+    if let Some(refusal) = playback_gate(state).transition_refusal() {
+        return Some(PlaybackRefusal::Session(refusal).english());
     }
-    (!status.transport.available).then_some(Msg::MediaReasonUnavailable.en())
+    (!status.transport.available).then_some(PlaybackRefusal::MediaUnavailable.english())
 }
 
 /// Why one media input's playback settings cannot be edited, if they
 /// cannot: the session gates (project edit), then a padlock.
 #[must_use]
 pub fn media_settings_block(state: &StudioUiState, input: InputId) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_edit_project;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::EditProject));
+    if let Some(refusal) = playback_gate(state).edit_refusal() {
+        return Some(PlaybackRefusal::Session(refusal).english());
     }
     input_edit_lock_reason(state, input)
 }
 
 /// The Media tab body.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<StudioIntent>) {
     let l = l10n::locale(ui.ctx());
     ui.add(egui::Label::new(caption(l.text(Msg::MediaIntro))).wrap());
@@ -148,6 +169,8 @@ pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<S
         );
     }
     ui.data_mut(|data| data.insert_temp(asked_id, std::sync::Arc::new(asked)));
+    let gate = playback_gate(state);
+    let context = PlaybackContext::from_project(Some(view), project);
     for (input, still) in slideshows {
         let name = input_name(l, &view.inputs, &view.input_names, input);
         card().show(ui, |ui| {
@@ -172,9 +195,15 @@ pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<S
                 .ctx()
                 .data(|data| data.get_temp::<((u64, u32), f64)>(id))
                 .is_some_and(|(asked, at)| asked == key && now - at < 2.0);
-            if !asked {
+            if !asked
+                && let Ok(window) = gate
+                    .resolve_slideshow_window(context, SlideshowWindowIntent::page(input, offset))
+            {
                 ui.ctx().data_mut(|data| data.insert_temp(id, (key, now)));
-                intents.push(StudioIntent::RequestSlideshowSlides { input, offset });
+                intents.push(StudioIntent::RequestSlideshowSlides {
+                    input: window.input,
+                    offset: window.offset,
+                });
             }
         }
     }
@@ -184,10 +213,9 @@ pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<S
 /// Why slideshow slides cannot be stepped, if they cannot: the session
 /// gates of an operator control.
 fn slideshow_block(state: &StudioUiState) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    (!ready).then(|| unavailable_reason(state, Capability::Transition))
+    playback_gate(state)
+        .transition_refusal()
+        .map(|refusal| PlaybackRefusal::Session(refusal).english())
 }
 
 fn state_chip(state: MediaTransportState) -> (Msg, Tone) {
@@ -244,7 +272,21 @@ fn draw_bar(
     let rate = transport.source_rate.unwrap_or(project_rate);
     let transport_block = media_transport_block(state, status);
     let settings_block = media_settings_block(state, input);
-    let mut push = |operation| intents.push(StudioIntent::Media { input, operation });
+    let gate = playback_gate(state);
+    let context = playback_context(state);
+    let mut push = |operation: MediaOperation| {
+        let intent = MediaIntent::from_operation(input, operation);
+        if let Ok(MediaIntent {
+            input: resolved_input,
+            action,
+        }) = gate.resolve_media(context, intent)
+        {
+            intents.push(StudioIntent::Media {
+                input: resolved_input,
+                operation: action.operation(),
+            });
+        }
+    };
 
     // Name, state, and the live / waiting / offline badges.
     ui.horizontal(|ui| {
@@ -543,6 +585,7 @@ const fn end_action_label(action: MediaEndAction) -> (Msg, Msg) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StudioConnectionStatus;
 
     #[test]
     fn transport_and_settings_name_their_first_blocking_gate() {

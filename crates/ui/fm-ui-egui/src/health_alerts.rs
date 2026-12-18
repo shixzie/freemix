@@ -20,6 +20,7 @@ use fm_protocol::{
     AlertReading, AlertRuleSetting, AlertSeverity, DaemonHealth, HealthAlertAction,
     HealthAlertRule, MAX_ALERT_HOLD_MS,
 };
+use fm_ui_model::{ControlPermission, InputGate};
 
 use crate::daemon_health_ui::{alert_text, rule_word};
 use crate::gating::Hint;
@@ -42,12 +43,10 @@ pub(crate) struct HealthAlertsWindow {
 /// Why no alert key works now, in English (see [`l10n::disabled_text`]):
 /// the session gates for transition authority, then a missing health report.
 pub(crate) fn alert_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled() || state.view.is_none() || !state.can_transition
+    if let Some(refusal) = InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::Transition)
     {
-        return Some(crate::gating::unavailable_reason(
-            state,
-            crate::gating::Capability::Transition,
-        ));
+        return Some(refusal.english());
     }
     state
         .health
@@ -120,7 +119,10 @@ fn draw_contents(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<StudioInt
     );
     ui.add_space(6.0);
     let blocked = alert_block_reason(state);
-    let edit = crate::cues::edit_block(state);
+    let edit = InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::EditProject)
+        .map(fm_ui_model::Refusal::english)
+        .or_else(|| crate::stinger_edit_lock_reason(state));
     let health = state.health.as_ref().map(|status| &status.health);
     let settings = state
         .view

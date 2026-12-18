@@ -31,7 +31,8 @@ use fm_types::MAX_INPUT_NAME_BYTES;
 use fm_types::capture::{MAX_ALSA_DEVICE_BYTES, ResolutionClass};
 
 use crate::StudioUiState;
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
+use crate::input_bank::edit_project_refusal;
 use crate::input_catalogue::kind_key;
 use crate::l10n::{Arg, Locale, Msg};
 use crate::network_stream_ui::{
@@ -283,17 +284,18 @@ pub(crate) fn draw_capture_form(
         draft.device = None;
         draft.format = None;
     }
+    let refresh_refusal = edit_project_refusal(state);
     section_heading_with(ui, l, Msg::CapDevice, |ui| {
         if ui
             .add_enabled(
-                state.connection_status.controls_enabled(),
+                refresh_refusal.is_none(),
                 egui::Button::new(
                     RichText::new(l.text(Msg::CapRefresh)).size(crate::theme::legible(11.0)),
                 ),
             )
             .hint(
                 l.text(Msg::CapRefreshHover),
-                unavailable_reason(state, Capability::EditProject),
+                refresh_refusal.map_or("", fm_ui_model::input_workflow::InputRefusal::english),
             )
             .clicked()
         {

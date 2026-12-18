@@ -567,12 +567,10 @@ pub(crate) fn with_source(
 #[must_use]
 pub(crate) fn take(input: InputId, transition: ReplayTransition) -> [StudioIntent; 2] {
     [
-        StudioIntent::SelectPreview(input),
+        StudioIntent::select_preview(input),
         match transition.kind {
-            ReplayTransitionKind::Cut => StudioIntent::Cut,
-            ReplayTransitionKind::Fade => StudioIntent::Fade {
-                duration_frames: transition.duration_frames,
-            },
+            ReplayTransitionKind::Cut => StudioIntent::cut(),
+            ReplayTransitionKind::Fade => StudioIntent::fade(transition.duration_frames),
         },
     ]
 }
@@ -2929,7 +2927,7 @@ mod tests {
     fn take_uses_the_configured_replay_transition() {
         assert_eq!(
             take(input(9), ReplayTransition::CUT),
-            [StudioIntent::SelectPreview(input(9)), StudioIntent::Cut]
+            [StudioIntent::select_preview(input(9)), StudioIntent::cut()]
         );
         assert_eq!(
             take(
@@ -2937,10 +2935,8 @@ mod tests {
                 ReplayTransition::new(ReplayTransitionKind::Fade, 30).unwrap()
             ),
             [
-                StudioIntent::SelectPreview(input(9)),
-                StudioIntent::Fade {
-                    duration_frames: 30
-                }
+                StudioIntent::select_preview(input(9)),
+                StudioIntent::fade(30)
             ]
         );
     }

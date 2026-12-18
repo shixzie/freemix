@@ -12,10 +12,7 @@ use egui::{Button, RichText, Ui, Vec2};
 use fm_protocol::{WireRecorderSlot, WireStingerSlotId, WireStreamTargetId};
 use fm_types::InputId;
 
-use crate::StudioConnectionStatus;
-use crate::dock::{
-    DockLayout, LayoutPreset, NamedLayout, PanelId, PopOut, ToolWindow, WindowGeometry,
-};
+use crate::dock::{LayoutPreset, PanelId, ToolWindow};
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::input_bank::{neighbour_move_lock_reason, project_editing_available};
 use crate::keymap::{
@@ -42,350 +39,11 @@ use crate::{
     InputMoveDirection, ManualTransitionAvailability, RECORDER_SLOT_COUNT, RecordingAction,
     RenameDraft, STUDIO_SHORTCUTS, ShortcutGroup, StreamAction, StudioIntent, StudioShell,
     StudioUiState, TransitionGate, fade_to_black, preview_selection_available, recording_action,
-    stinger_assign_intent, stinger_remove_intent, stinger_setup_block_reason, stream_action,
-    stream_command_pending, transition_availability,
+    recording_unavailable_reason, stinger_assign_intent, stinger_remove_intent,
+    stinger_setup_block_reason, stream_action, stream_command_pending, transition_availability,
 };
 use fm_ui_model::i18n::{HourCycle, Language, Locale};
-
-/// The console's panel arrangement and progressive-disclosure toggles;
-/// stored in the shell between frames and, by the host, between sessions.
-#[allow(clippy::struct_excessive_bools)] // each flag is one independent toggle
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ConsoleLayout {
-    /// The docked panels and the panels popped out into their own windows.
-    pub dock: DockLayout,
-    /// The tool windows (Colour, Animation, layer designer) shown in their
-    /// own native windows instead of floating over the console.
-    pub tool_windows: Vec<PopOut<ToolWindow>>,
-    /// The operator's saved layouts, kept across Reset layout.
-    pub saved_layouts: Vec<NamedLayout>,
-    pub show_status_bar: bool,
-    /// Progressive disclosure: the mixer strips' typed gain, balance, and
-    /// delay entries. Hidden by default; the fader, Mute, Solo, and AFV
-    /// keys always show.
-    pub show_mixer_details: bool,
-    /// Progressive disclosure: the manual T-bar's exact position, Commit
-    /// and Cancel keys, and status card while no manual transition is
-    /// active. Hidden by default; they always show during a transition.
-    pub show_manual_details: bool,
-    /// Whether the Animation window is docked along the bottom of the
-    /// console instead of floating over it.
-    pub animation_docked: bool,
-    /// The floating Animation window's size the operator resized it to, in
-    /// points; `None` uses the default size. Clamped to the window when
-    /// drawn.
-    pub animation_size: Option<(u16, u16)>,
-    /// The docked Animation panel's height the operator dragged to, in
-    /// points; `None` uses the default height.
-    pub animation_dock_height: Option<u16>,
-    /// Set when a persisted layout entry could not be used and the default
-    /// was put in its place; the shell announces it once and clears it.
-    /// Never written to preferences.
-    pub rejected: bool,
-}
-
-impl Default for ConsoleLayout {
-    fn default() -> Self {
-        Self {
-            dock: DockLayout::default(),
-            tool_windows: Vec::new(),
-            saved_layouts: Vec::new(),
-            show_status_bar: true,
-            show_mixer_details: false,
-            show_manual_details: false,
-            animation_docked: false,
-            animation_size: None,
-            animation_dock_height: None,
-            rejected: false,
-        }
-    }
-}
-
-impl ConsoleLayout {
-    /// Smallest floating Animation window side kept, in points.
-    pub const MIN_ANIMATION_SIDE: u16 = 360;
-    /// Largest floating Animation window side kept, in points.
-    pub const MAX_ANIMATION_SIDE: u16 = 4_000;
-    /// Lowest docked Animation panel kept, in points.
-    pub const MIN_ANIMATION_DOCK_HEIGHT: u16 = 240;
-    /// Tallest docked Animation panel kept, in points.
-    pub const MAX_ANIMATION_DOCK_HEIGHT: u16 = 2_000;
-
-    /// Preference keys, in the order [`Self::preference_entries`] writes
-    /// them; `layout.saved` is written once per saved layout.
-    pub const PREFERENCE_KEYS: [&'static str; 10] = [
-        "layout.dock",
-        "layout.popouts",
-        "layout.tool_windows",
-        "layout.status_bar",
-        "layout.mixer_details",
-        "layout.manual_details",
-        "layout.animation",
-        "layout.animation_size",
-        "layout.animation_dock_height",
-        "layout.saved",
-    ];
-
-    /// Whether this is the default arrangement; saved layouts do not count.
-    #[must_use]
-    pub fn is_default_arrangement(&self) -> bool {
-        Self {
-            saved_layouts: Vec::new(),
-            ..self.clone()
-        } == Self::default()
-    }
-
-    /// `key = value` pairs that reproduce this layout in a preferences file.
-    /// The dock tree and pop-outs use the [`DockLayout`] text forms; an
-    /// automatic size or height is written as `auto`; the Animation window
-    /// as `docked` or `floating`, its size as `<width>x<height>`; each
-    /// saved layout as `name | tree | popouts`.
-    #[must_use]
-    pub fn preference_entries(&self) -> Vec<(&'static str, String)> {
-        let shown = |shown: bool| if shown { "shown" } else { "hidden" }.to_owned();
-        let points =
-            |value: Option<u16>| value.map_or_else(|| "auto".to_owned(), |value| value.to_string());
-        let [
-            dock,
-            popouts,
-            tools,
-            status,
-            mixer_details,
-            manual_details,
-            animation,
-            animation_size,
-            animation_dock_height,
-            saved,
-        ] = Self::PREFERENCE_KEYS;
-        let mut entries = vec![
-            (dock, self.dock.encode_tree()),
-            (popouts, self.dock.encode_popouts()),
-            (tools, crate::dock::encode_popouts(&self.tool_windows)),
-            (status, shown(self.show_status_bar)),
-            (mixer_details, shown(self.show_mixer_details)),
-            (manual_details, shown(self.show_manual_details)),
-            (
-                animation,
-                if self.animation_docked {
-                    "docked"
-                } else {
-                    "floating"
-                }
-                .to_owned(),
-            ),
-            (
-                animation_size,
-                self.animation_size.map_or_else(
-                    || "auto".to_owned(),
-                    |(width, height)| format!("{width}x{height}"),
-                ),
-            ),
-            (animation_dock_height, points(self.animation_dock_height)),
-        ];
-        entries.extend(
-            self.saved_layouts
-                .iter()
-                .map(|layout| (saved, layout.encode())),
-        );
-        entries
-    }
-
-    /// `value` as points within `range`.
-    fn parse_points(value: &str, range: &core::ops::RangeInclusive<u16>) -> Option<u16> {
-        value
-            .parse::<u16>()
-            .ok()
-            .filter(|points| range.contains(points))
-    }
-
-    /// Stores `value`, `auto` (`None`) or points within `range`, in `slot`.
-    /// Returns `false`, leaving `slot` unchanged, for any other value.
-    fn apply_points(
-        slot: &mut Option<u16>,
-        value: &str,
-        range: &core::ops::RangeInclusive<u16>,
-    ) -> bool {
-        if value == "auto" {
-            *slot = None;
-            return true;
-        }
-        Self::parse_points(value, range)
-            .map(|points| *slot = Some(points))
-            .is_some()
-    }
-
-    /// Applies one dock entry's outcome: a value this version does not
-    /// write puts the default dock in place and flags [`Self::rejected`].
-    fn apply_dock_entry(&mut self, result: Result<(), crate::dock::DockError>) {
-        if result.is_err() {
-            self.dock = DockLayout::default();
-            self.rejected = true;
-        }
-    }
-
-    /// Adds (or replaces, by name, ignoring case as the name check does)
-    /// one saved layout.
-    fn apply_saved_layout(&mut self, value: &str) {
-        let Some(layout) = NamedLayout::decode(value) else {
-            self.rejected = true;
-            return;
-        };
-        if let Some(existing) = self
-            .saved_layouts
-            .iter_mut()
-            .find(|saved| saved.name.to_lowercase() == layout.name.to_lowercase())
-        {
-            *existing = layout;
-        } else if self.saved_layouts.len() < crate::dock::MAX_SAVED_LAYOUTS {
-            self.saved_layouts.push(layout);
-        }
-    }
-
-    /// Applies one preference entry. Returns `false`, leaving the layout
-    /// unchanged, for an unknown key or a value it cannot use. A dock,
-    /// pop-out, tool window, or saved layout entry it cannot use is
-    /// answered with the default in its place and [`Self::rejected`] set,
-    /// so the operator is told.
-    pub fn apply_preference(&mut self, key: &str, value: &str) -> bool {
-        let shown = match value {
-            "shown" | "true" | "on" => Some(true),
-            "hidden" | "false" | "off" => Some(false),
-            _ => None,
-        };
-        let [
-            dock,
-            popouts,
-            tools,
-            status,
-            mixer_details,
-            manual_details,
-            animation,
-            animation_size,
-            animation_dock_height,
-            saved,
-        ] = Self::PREFERENCE_KEYS;
-        let flag = match key {
-            key if key == status => &mut self.show_status_bar,
-            key if key == mixer_details => &mut self.show_mixer_details,
-            key if key == manual_details => &mut self.show_manual_details,
-            key if key == dock => {
-                let result = self.dock.set_tree(value);
-                self.apply_dock_entry(result);
-                return true;
-            }
-            key if key == popouts => {
-                let result = self.dock.set_popouts(value);
-                self.apply_dock_entry(result);
-                return true;
-            }
-            key if key == tools => {
-                if let Some(windows) = crate::dock::decode_popouts(value) {
-                    self.tool_windows = windows;
-                } else {
-                    self.tool_windows.clear();
-                    self.rejected = true;
-                }
-                return true;
-            }
-            key if key == saved => {
-                self.apply_saved_layout(value);
-                return true;
-            }
-            key if key == animation => {
-                self.animation_docked = match value {
-                    "docked" => true,
-                    "floating" => false,
-                    _ => return false,
-                };
-                return true;
-            }
-            key if key == animation_size => {
-                if value == "auto" {
-                    self.animation_size = None;
-                    return true;
-                }
-                let range = Self::MIN_ANIMATION_SIDE..=Self::MAX_ANIMATION_SIDE;
-                let parsed = value.split_once('x').and_then(|(width, height)| {
-                    Some((
-                        Self::parse_points(width, &range)?,
-                        Self::parse_points(height, &range)?,
-                    ))
-                });
-                return parsed
-                    .map(|sides| self.animation_size = Some(sides))
-                    .is_some();
-            }
-            key if key == animation_dock_height => {
-                return Self::apply_points(
-                    &mut self.animation_dock_height,
-                    value,
-                    &(Self::MIN_ANIMATION_DOCK_HEIGHT..=Self::MAX_ANIMATION_DOCK_HEIGHT),
-                );
-            }
-            _ => return false,
-        };
-        match shown {
-            Some(shown) => {
-                *flag = shown;
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Records a floating Animation window size the operator resized to,
-    /// clamped to the kept range.
-    pub fn record_animation_size(&mut self, size: egui::Vec2) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped first
-        let clamped = |value: f32| {
-            value.round().clamp(
-                f32::from(Self::MIN_ANIMATION_SIDE),
-                f32::from(Self::MAX_ANIMATION_SIDE),
-            ) as u16
-        };
-        self.animation_size = Some((clamped(size.x), clamped(size.y)));
-    }
-
-    /// Records a docked Animation panel height the operator dragged to,
-    /// clamped to the kept range.
-    pub fn record_animation_dock_height(&mut self, height: f32) {
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped first
-        let points = height.round().clamp(
-            f32::from(Self::MIN_ANIMATION_DOCK_HEIGHT),
-            f32::from(Self::MAX_ANIMATION_DOCK_HEIGHT),
-        ) as u16;
-        self.animation_dock_height = Some(points);
-    }
-
-    /// `Some` (with its last place, if known) when `tool` is in its own
-    /// native window.
-    #[must_use]
-    pub fn tool_popped(&self, tool: ToolWindow) -> Option<Option<WindowGeometry>> {
-        self.tool_windows
-            .iter()
-            .find(|popout| popout.key == tool)
-            .map(|popout| popout.geometry)
-    }
-
-    /// Moves `tool` into its own window, or back over the console.
-    pub fn set_tool_popped(&mut self, tool: ToolWindow, popped: bool) {
-        if !popped {
-            self.tool_windows.retain(|popout| popout.key != tool);
-        } else if self.tool_popped(tool).is_none() {
-            self.tool_windows.push(PopOut {
-                key: tool,
-                geometry: None,
-            });
-        }
-    }
-
-    /// Records where popped-out `tool`'s window is.
-    pub fn set_tool_geometry(&mut self, tool: ToolWindow, geometry: WindowGeometry) {
-        if let Some(popout) = self.tool_windows.iter_mut().find(|p| p.key == tool) {
-            popout.geometry = Some(geometry);
-        }
-    }
-}
+use fm_ui_model::{ControlPermission, InputGate, Refusal};
 
 /// One menu entry: label, optional shortcut, what it does (`hover`), and
 /// the reason shown while it is disabled.
@@ -546,19 +204,18 @@ impl StudioShell {
         ui.separator();
         self.recovery_menu(ui, state, intents);
         ui.separator();
+        let edit_refusal = InputGate::from_control(state.control_gate())
+            .permission_refusal(ControlPermission::EditProject);
         if item(
             ui,
-            state.connection_status == StudioConnectionStatus::Ready
-                && state.view.is_some()
-                && state.can_edit_project
-                && !state.project_switch_pending,
+            edit_refusal.is_none() && !state.project_switch_pending,
             l.text(Msg::ProjectSwitchMenu),
             None,
             l.text(Msg::ProjectSwitchMenuHover),
             if state.project_switch_pending {
                 Msg::ReasonProjectSwitchPending.en()
             } else {
-                unavailable_reason(state, Capability::EditProject)
+                edit_refusal.map_or(Msg::ReasonStateDisallows.en(), Refusal::english)
             },
         ) {
             self.project_switch.open();
@@ -592,15 +249,13 @@ impl StudioShell {
     fn bundle_ops_menu(&mut self, ui: &mut Ui, state: &StudioUiState) {
         use crate::bundle_ops::BundleKind;
         let l = self.locale;
-        let ready =
-            state.connection_status == StudioConnectionStatus::Ready && state.view.is_some();
-        let edit = project_editing_available(state);
-        let edit_reason = unavailable_reason(state, Capability::EditProject);
-        let read_reason = if ready {
-            ""
-        } else {
-            unavailable_reason(state, Capability::EditProject)
-        };
+        let gate = InputGate::from_control(state.control_gate());
+        let session_refusal = gate.session_refusal();
+        let ready = session_refusal.is_none();
+        let read_reason = session_refusal.map_or("", Refusal::english);
+        let edit_refusal = gate.permission_refusal(ControlPermission::EditProject);
+        let edit = edit_refusal.is_none();
+        let edit_reason = edit_refusal.map_or(Msg::ReasonStateDisallows.en(), Refusal::english);
         ui.menu_button(l.text(Msg::BundleOpsMenu), |ui| {
             for (kind, enabled, reason) in [
                 (BundleKind::Export, edit, edit_reason),
@@ -702,7 +357,7 @@ impl StudioShell {
         }
         let pending = state.project_recovery_pending;
         let pending_reason = l.text(Msg::ReasonRecoveryPending);
-        let recovery_ready = state.connection_status == StudioConnectionStatus::Ready && !pending;
+        let recovery_ready = state.control_gate().connection.controls_enabled() && !pending;
         if item(
             ui,
             recovery_ready,
@@ -1360,7 +1015,7 @@ impl StudioShell {
                 &l.format(Msg::SelectNamedOnPreviewHover, &[("name", Arg::Str(name))]),
                 preview_reason,
             ) {
-                intents.push(StudioIntent::SelectPreview(*input));
+                intents.push(StudioIntent::select_preview(*input));
             }
         }
         ui.separator();
@@ -1376,8 +1031,8 @@ impl StudioShell {
                         &l.format(Msg::CutNamedToProgramHover, &[("name", Arg::Str(name))]),
                         cut_reason,
                     ) {
-                        intents.push(StudioIntent::SelectPreview(*input));
-                        intents.push(StudioIntent::Cut);
+                        intents.push(StudioIntent::select_preview(*input));
+                        intents.push(StudioIntent::cut());
                     }
                 }
             })
@@ -1474,14 +1129,14 @@ impl StudioShell {
                 Some("C"),
                 Msg::ShortcutCut,
                 availability.basic(),
-                StudioIntent::Cut,
+                StudioIntent::cut(),
             ),
             (
                 Msg::TransitionFade,
                 Some("F"),
                 Msg::AutoFadeHover,
                 availability.basic(),
-                StudioIntent::Fade { duration_frames },
+                StudioIntent::fade(duration_frames),
             ),
             (
                 Msg::TransitionWipe,
@@ -1523,10 +1178,7 @@ impl StudioShell {
             .view
             .as_ref()
             .map(|view| view.switcher.desired_fade_to_black);
-        let ftb = fade_to_black::fade_to_black_availability(
-            fade_to_black::FadeToBlackGate::from_state(state),
-            desired,
-        );
+        let ftb = crate::fade_to_black_availability(state.fade_to_black_gate(), desired);
         let in_flight = TransitionGate::from_state(state).manual_transition_in_flight;
         let black = desired.is_some_and(|desired| desired.target_active);
         let (label, hover, enabled) = if black {
@@ -1543,10 +1195,10 @@ impl StudioShell {
             )
         };
         if item(ui, enabled, label, Some("B"), hover, reason) {
-            intents.push(StudioIntent::FadeToBlack {
-                active: !black,
-                duration_frames: self.fade_to_black_duration_frames,
-            });
+            intents.push(StudioIntent::fade_to_black(
+                !black,
+                self.fade_to_black_duration_frames,
+            ));
         }
         if state
             .view
@@ -1561,14 +1213,10 @@ impl StudioShell {
         }
         ui.separator();
         heading(ui, l.text(Msg::ManualTBarHeading));
-        let session_ok = state.connection_status.controls_enabled()
-            && state.view.is_some()
-            && state.can_transition;
-        let manual_reason = if session_ok {
-            Msg::ReasonNoManualActive.en()
-        } else {
-            reason
-        };
+        let manual_reason = state
+            .manual_transition_gate()
+            .base_refusal()
+            .map_or(Msg::ReasonNoManualActive.en(), Refusal::english);
         if item(
             ui,
             manual.active_controls,
@@ -1577,7 +1225,7 @@ impl StudioShell {
             l.text(Msg::CommitHover),
             manual_reason,
         ) {
-            intents.push(StudioIntent::CommitManualTransition);
+            intents.push(StudioIntent::commit_manual_transition());
         }
         if item(
             ui,
@@ -1587,7 +1235,7 @@ impl StudioShell {
             l.text(Msg::ShortcutCancelManual),
             manual_reason,
         ) {
-            intents.push(StudioIntent::CancelManualTransition);
+            intents.push(StudioIntent::cancel_manual_transition());
         }
         ui.separator();
         heading(ui, l.text(Msg::RecordingHeading));
@@ -1611,15 +1259,7 @@ impl StudioShell {
                 &[("slot", Arg::from(index + 1))],
             );
             let pending = index < RECORDER_SLOT_COUNT && state.recording_pending[index];
-            let slot_reason = if !session_ok {
-                reason
-            } else if pending {
-                Msg::ReasonRecordingPending.en()
-            } else if !desired && crate::recorder_unconfigured(state, index) {
-                Msg::ReasonRecorderNotConfigured.en()
-            } else {
-                Msg::ReasonStateDisallows.en()
-            };
+            let slot_reason = recording_unavailable_reason(state, requested);
             let row = recorder_row(
                 l,
                 state.view.is_some(),
@@ -2319,7 +1959,10 @@ pub(crate) fn key_cap(ui: &mut Ui, keys: &str, column: f32) -> egui::Response {
 
 /// Whether the global keys currently act, and why not when they do not.
 pub(crate) fn shortcut_status(l: Locale, state: &StudioUiState) -> (String, Tone) {
-    if state.connection_status.controls_enabled() && state.view.is_some() {
+    if InputGate::from_control(state.control_gate())
+        .session_refusal()
+        .is_none()
+    {
         (l.text(Msg::KeysActive).to_owned(), Tone::Ready)
     } else {
         (

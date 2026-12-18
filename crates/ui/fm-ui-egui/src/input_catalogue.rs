@@ -15,11 +15,14 @@ use egui::{
 };
 use fm_protocol::{IdKind, LiveInputSource, RefusalReason};
 use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
-use fm_ui_model::{ClientView, ManualTransitionStatus};
+use fm_ui_model::ClientView;
+use fm_ui_model::input_workflow::{
+    InputGate, InputIntent, InputRefusal, InputUsage, InputWorkflowState, input_usage,
+};
+pub use fm_ui_model::input_workflow::{MAX_LIVE_INPUTS, next_free_input_id};
 
-use crate::edit_history::{INPUT_LOCKED_REASON, PROJECT_LOCKED_REASON};
-use crate::gating::{Capability, Hint, unavailable_reason};
-use crate::input_bank::project_editing_available;
+use crate::gating::Hint;
+use crate::input_bank::edit_project_refusal;
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
 use crate::network_stream_ui::FieldProblem;
 use crate::theme::{
@@ -30,19 +33,22 @@ use crate::theme::{
 use crate::toasts::ToastKind;
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
-/// Most inputs a show may hold; equals the protocol list bound, which the
-/// engine also enforces (`too_many_inputs`).
-pub const MAX_LIVE_INPUTS: usize = fm_protocol::MAX_LIST_ITEMS;
+const PROJECT_LOCKED_REASON: &str = InputRefusal::ProjectLocked.english();
+const INPUT_LOCKED_REASON: &str = InputRefusal::InputLocked.english();
 
-pub(crate) const INPUT_LIMIT_REASON: &str = Msg::ReasonInputLimit.en();
+pub(crate) const INPUT_LIMIT_REASON: &str = InputRefusal::InputLimit.english();
 pub(crate) const UNKNOWN_INPUT_REASON: &str = Msg::ReasonUnknownInput.en();
-pub(crate) const REMOVAL_PENDING_REASON: &str = Msg::ReasonRemovalPending.en();
-pub(crate) const ON_PROGRAM_REASON: &str = Msg::ReasonOnProgram.en();
-pub(crate) const ON_PREVIEW_REASON: &str = Msg::ReasonOnPreview.en();
-pub(crate) const IN_TRANSITION_REASON: &str = Msg::ReasonInTransition.en();
-pub(crate) const STINGER_MEDIA_REASON: &str = Msg::ReasonStingerMedia.en();
-pub(crate) const OVERLAY_ON_AIR_REASON: &str = Msg::ReasonOverlayOnAir.en();
-pub(crate) const OVERLAY_QUEUED_REASON: &str = Msg::ReasonOverlayQueued.en();
+pub(crate) const REMOVAL_PENDING_REASON: &str = InputRefusal::RemovalPending.english();
+pub(crate) const ON_PROGRAM_REASON: &str = InputRefusal::InUse(InputUsage::OnProgram).english();
+pub(crate) const ON_PREVIEW_REASON: &str = InputRefusal::InUse(InputUsage::OnPreview).english();
+pub(crate) const IN_TRANSITION_REASON: &str =
+    InputRefusal::InUse(InputUsage::InTransition).english();
+pub(crate) const STINGER_MEDIA_REASON: &str =
+    InputRefusal::InUse(InputUsage::StingerMedia).english();
+pub(crate) const OVERLAY_ON_AIR_REASON: &str =
+    InputRefusal::InUse(InputUsage::OverlayOnAir).english();
+pub(crate) const OVERLAY_QUEUED_REASON: &str =
+    InputRefusal::InUse(InputUsage::OverlayQueued).english();
 
 /// An outcome is assumed lost when a request was never seen pending after
 /// this long (for example the queue was full or the payload was refused
@@ -174,28 +180,6 @@ impl NewInputKind {
     }
 }
 
-/// Picks the next free input identifier: one past the largest identifier in
-/// use (current inputs and adds still in flight), so a new input never reuses
-/// an identifier another editor just saw. Falls back to the smallest free
-/// identifier when the largest is exhausted.
-#[must_use]
-pub fn next_free_input_id(taken: &[InputId]) -> Option<InputId> {
-    let largest = taken
-        .iter()
-        .map(|input| input.get().get())
-        .max()
-        .unwrap_or(0);
-    largest
-        .checked_add(1)
-        .and_then(core::num::NonZeroU128::new)
-        .or_else(|| {
-            (1..=u128::MAX)
-                .filter_map(core::num::NonZeroU128::new)
-                .find(|candidate| !taken.iter().any(|input| input.get() == *candidate))
-        })
-        .map(InputId::new)
-}
-
 /// Suggests a unique name: the kind's base name and the lowest number not
 /// already used by an input or an add in flight.
 #[must_use]
@@ -220,11 +204,11 @@ pub(crate) fn localized_input_name(l: Locale, kind: NewInputKind, taken: &[&str]
 pub fn input_name_problem(name: &str, taken: &[&str]) -> Option<&'static str> {
     let name = name.trim();
     if name.is_empty() {
-        Some(Msg::ReasonNameEmpty.en())
+        Some(InputRefusal::NameEmpty.english())
     } else if name.len() > MAX_INPUT_NAME_BYTES {
-        Some(Msg::ReasonNameTooLongBytes.en())
+        Some(InputRefusal::NameTooLong.english())
     } else if taken.contains(&name) {
-        Some(Msg::ReasonNameTaken.en())
+        Some(InputRefusal::NameTaken.english())
     } else {
         None
     }
@@ -270,15 +254,12 @@ pub fn add_input_availability(
     state: &StudioUiState,
     adds_in_flight: usize,
 ) -> CatalogueAvailability {
-    if !project_editing_available(state) {
-        return CatalogueAvailability::blocked(
-            unavailable_reason(state, Capability::EditProject),
-            None,
-        );
+    if let Some(refusal) = edit_project_refusal(state) {
+        return CatalogueAvailability::blocked(refusal.english(), None);
     }
-    let Some(view) = &state.view else {
+    let Some(view) = state.view.as_ref() else {
         return CatalogueAvailability::blocked(
-            unavailable_reason(state, Capability::EditProject),
+            InputRefusal::Session(crate::Refusal::NotSynchronized).english(),
             None,
         );
     };
@@ -296,37 +277,14 @@ pub fn add_input_availability(
 /// endpoint, a Stinger slot's media, an overlay on air, or an overlay queue.
 #[must_use]
 pub fn input_usage_reason(view: &ClientView, input: InputId) -> Option<&'static str> {
-    let switcher = view.switcher;
-    let in_manual = |status: ManualTransitionStatus| match status {
-        ManualTransitionStatus::Active(transition) => {
-            transition.from == input || transition.to == input
-        }
-        ManualTransitionStatus::Inactive => false,
-    };
-    let overlays = || view.desired_overlays.iter().chain(&view.realized_overlays);
-    if switcher.desired.program == input || switcher.realized.program == input {
-        Some(ON_PROGRAM_REASON)
-    } else if switcher.desired.preview == input || switcher.realized.preview == input {
-        Some(ON_PREVIEW_REASON)
-    } else if in_manual(switcher.desired_manual_transition)
-        || in_manual(switcher.realized_manual_transition)
-    {
-        Some(IN_TRANSITION_REASON)
-    } else if view
-        .stingers
-        .iter()
-        .any(|stinger| stinger.media_input == input)
-    {
-        Some(STINGER_MEDIA_REASON)
-    } else if overlays()
-        .any(|overlay| overlay.source == Some(input) && (overlay.active || overlay.opacity > 0))
-    {
-        Some(OVERLAY_ON_AIR_REASON)
-    } else if overlays().any(|overlay| overlay.queued_sources.contains(&input)) {
-        Some(OVERLAY_QUEUED_REASON)
-    } else {
-        None
-    }
+    input_usage(view, input).map(|usage| match usage {
+        InputUsage::OnProgram => ON_PROGRAM_REASON,
+        InputUsage::OnPreview => ON_PREVIEW_REASON,
+        InputUsage::InTransition => IN_TRANSITION_REASON,
+        InputUsage::StingerMedia => STINGER_MEDIA_REASON,
+        InputUsage::OverlayOnAir => OVERLAY_ON_AIR_REASON,
+        InputUsage::OverlayQueued => OVERLAY_QUEUED_REASON,
+    })
 }
 
 /// Remove availability for one input: session gates, the padlocks, a removal
@@ -337,39 +295,41 @@ pub fn remove_input_availability(
     input: InputId,
     removal_in_flight: bool,
 ) -> CatalogueAvailability {
-    let Some(view) = state
-        .view
-        .as_ref()
-        .filter(|_| project_editing_available(state))
-    else {
-        return CatalogueAvailability::blocked(
-            unavailable_reason(state, Capability::EditProject),
-            None,
-        );
+    let gate = InputGate::from_control(state.control_gate());
+    let workflow = InputWorkflowState {
+        pending_removals: removal_in_flight.then_some(input).into_iter().collect(),
+        ..InputWorkflowState::new()
     };
-    if view.edit_locks.project {
-        return CatalogueAvailability::blocked(PROJECT_LOCKED_REASON, Some(Msg::Locked.en()));
-    }
-    if !view.inputs.contains(&input) {
-        return CatalogueAvailability::blocked(UNKNOWN_INPUT_REASON, None);
-    }
-    if view.edit_locks.is_input_locked(input) {
-        return CatalogueAvailability::blocked(INPUT_LOCKED_REASON, Some(Msg::Locked.en()));
-    }
-    if removal_in_flight {
-        return CatalogueAvailability::blocked(REMOVAL_PENDING_REASON, Some(Msg::Pending.en()));
-    }
-    match input_usage_reason(view, input) {
-        Some(reason) => CatalogueAvailability::blocked(
-            reason,
-            Some(match reason {
-                ON_PROGRAM_REASON => "PGM",
-                ON_PREVIEW_REASON => "PVW",
-                _ => Msg::InUse.en(),
-            }),
-        ),
-        None => CatalogueAvailability::AVAILABLE,
-    }
+    let Err(refusal) = gate.resolve(
+        state.view.as_ref(),
+        &workflow,
+        InputIntent::Remove { input },
+    ) else {
+        return CatalogueAvailability::AVAILABLE;
+    };
+    let mark = match refusal {
+        InputRefusal::ProjectLocked | InputRefusal::InputLocked => Some(Msg::Locked.en()),
+        InputRefusal::RemovalPending => Some(Msg::Pending.en()),
+        InputRefusal::InUse(InputUsage::OnProgram) => Some("PGM"),
+        InputRefusal::InUse(InputUsage::OnPreview) => Some("PVW"),
+        InputRefusal::InUse(_) => Some(Msg::InUse.en()),
+        _ => None,
+    };
+    let reason = match refusal {
+        InputRefusal::ProjectLocked => PROJECT_LOCKED_REASON,
+        InputRefusal::InputLocked => INPUT_LOCKED_REASON,
+        InputRefusal::RemovalPending => REMOVAL_PENDING_REASON,
+        InputRefusal::InUse(usage) => match usage {
+            InputUsage::OnProgram => ON_PROGRAM_REASON,
+            InputUsage::OnPreview => ON_PREVIEW_REASON,
+            InputUsage::InTransition => IN_TRANSITION_REASON,
+            InputUsage::StingerMedia => STINGER_MEDIA_REASON,
+            InputUsage::OverlayOnAir => OVERLAY_ON_AIR_REASON,
+            InputUsage::OverlayQueued => OVERLAY_QUEUED_REASON,
+        },
+        other => other.english(),
+    };
+    CatalogueAvailability::blocked(reason, mark)
 }
 
 /// The stable reason code of a refused add or remove (`input_in_use`): the
@@ -459,26 +419,26 @@ pub(crate) fn add_input_intent(
     if let Some(problem) = input_name_problem(&draft.name, &taken) {
         return Err(problem);
     }
-    let input =
-        next_free_input_id(&tracker.taken_ids(view, state)).ok_or(Msg::ReasonNoFreeId.en())?;
+    let input = next_free_input_id(&tracker.taken_ids(view, state))
+        .ok_or(InputRefusal::NoFreeId.english())?;
     // A media list is created by its own command, with its files (IN-006).
     if draft.kind == NewInputKind::MediaList {
         let items = draft.media_list.items()?;
         let options = draft.media_list.options(&items);
-        return Ok(StudioIntent::MediaList {
+        return Ok(StudioIntent::from(InputIntent::MediaList {
             input,
             operation: fm_protocol::MediaListOperation::Create {
                 name: draft.name.trim().to_owned(),
                 items,
                 options,
             },
-        });
+        }));
     }
-    Ok(StudioIntent::AddInput {
+    Ok(StudioIntent::from(InputIntent::Add {
         input,
         name: draft.name.trim().to_owned(),
         source: draft.source()?,
-    })
+    }))
 }
 
 /// Add input dialog state.
@@ -1113,18 +1073,38 @@ impl CatalogueTracker {
         outcomes
     }
 
+    /// The toolkit-free pending-input state: adds and removals still in
+    /// flight, from this console and the client's pending catalogue.
+    pub(crate) fn workflow_state(&self, state: &StudioUiState) -> InputWorkflowState {
+        let pending_adds = self
+            .add_requests(state)
+            .map(|(input, name)| (input, name.to_owned()))
+            .collect();
+        let pending_removals = self
+            .outstanding
+            .iter()
+            .map(|outstanding| &outstanding.request)
+            .chain(&state.catalogue_pending)
+            .filter_map(|request| match request {
+                CatalogueRequest::Remove { input } => Some(*input),
+                CatalogueRequest::Add { .. } => None,
+            })
+            .collect();
+        InputWorkflowState {
+            pending_adds,
+            pending_removals,
+            alias_inputs: None,
+        }
+    }
+
     /// Adds still in flight, by this console or seen pending in the client.
     pub(crate) fn adds_in_flight(&self, state: &StudioUiState) -> usize {
-        self.add_requests(state).count()
+        self.workflow_state(state).adds_in_flight()
     }
 
     /// Whether a removal of `input` is in flight.
     pub(crate) fn removal_in_flight(&self, state: &StudioUiState, input: InputId) -> bool {
-        let removal = CatalogueRequest::Remove { input };
-        self.outstanding
-            .iter()
-            .any(|outstanding| outstanding.request == removal)
-            || state.catalogue_pending.contains(&removal)
+        self.workflow_state(state).is_removal_pending(input)
     }
 
     /// Names in use by inputs and by adds in flight.
@@ -1140,9 +1120,7 @@ impl CatalogueTracker {
 
     /// Identifiers in use by inputs and by adds in flight.
     pub(crate) fn taken_ids(&self, view: &ClientView, state: &StudioUiState) -> Vec<InputId> {
-        let mut ids = view.inputs.clone();
-        ids.extend(self.add_requests(state).map(|(input, _)| input));
-        ids
+        self.workflow_state(state).taken_ids(view)
     }
 
     /// Display name of the first add in flight, for the bank's add tile.
@@ -1414,13 +1392,17 @@ impl StudioShell {
                                         // The capture and system audio forms list
                                         // the server's devices.
                                         if kind == NewInputKind::Capture {
-                                            intents.push(StudioIntent::RequestCaptureDevices);
+                                            intents.push(InputIntent::RequestCaptureDevices.into());
                                         }
                                         if kind == NewInputKind::SystemAudio {
-                                            intents.push(StudioIntent::RequestSystemAudioDevices);
+                                            intents.push(
+                                                InputIntent::RequestSystemAudioDevices.into(),
+                                            );
                                         }
                                         if kind == NewInputKind::ScreenCapture {
-                                            intents.push(StudioIntent::RequestScreenCaptureTargets);
+                                            intents.push(
+                                                InputIntent::RequestScreenCaptureTargets.into(),
+                                            );
                                         }
                                     }
                                 }
@@ -1480,7 +1462,7 @@ impl StudioShell {
                                 "studio-add-input",
                                 &mut draft.system_audio,
                             ) {
-                                intents.push(StudioIntent::RequestSystemAudioDevices);
+                                intents.push(InputIntent::RequestSystemAudioDevices.into());
                             }
                         }
                         if draft.kind == NewInputKind::Image {
@@ -1505,7 +1487,7 @@ impl StudioShell {
                                 &mut draft.screen_capture,
                             );
                             if outcome.rescan {
-                                intents.push(StudioIntent::RequestScreenCaptureTargets);
+                                intents.push(InputIntent::RequestScreenCaptureTargets.into());
                             }
                             // The window's application is the suggested name.
                             if outcome.picked.is_some() && !draft.name_edited {
@@ -1677,7 +1659,7 @@ impl StudioShell {
                                 &mut draft.capture,
                             );
                             if outcome.rescan {
-                                intents.push(StudioIntent::RequestCaptureDevices);
+                                intents.push(InputIntent::RequestCaptureDevices.into());
                             }
                             // The device name is the suggested input name.
                             if let Some(device) = outcome.picked
@@ -1961,9 +1943,12 @@ impl StudioShell {
             },
         );
         if remove && availability.enabled {
-            intents.push(StudioIntent::RemoveInput {
-                input: confirm.input,
-            });
+            intents.push(
+                InputIntent::Remove {
+                    input: confirm.input,
+                }
+                .into(),
+            );
             self.remove_input = None;
         } else if closed || cancel {
             self.remove_input = None;
@@ -2698,7 +2683,7 @@ mod tests {
         let mut tracker = CatalogueTracker::default();
         let pending = tracker.submit_intents(
             &[
-                StudioIntent::Cut,
+                StudioIntent::cut(),
                 StudioIntent::AddInput {
                     input: input(5),
                     name: "Colour Bars 1".to_owned(),

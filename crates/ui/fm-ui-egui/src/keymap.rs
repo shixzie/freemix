@@ -731,10 +731,7 @@ mod tests {
         );
         shell.handle_preference_keys(&mut ui);
         shell.toggle_windows_on_keys(&mut ui, state);
-        let manual = crate::manual_transition_availability(
-            crate::ManualTransitionGate::from_state(state),
-            false,
-        );
+        let manual = crate::manual_transition_availability(state.manual_transition_gate(), false);
         let intents = shell.keyboard_intents(&mut ui, state, manual);
         drop(ui);
         let _ = context.end_pass();
@@ -860,10 +857,7 @@ mod tests {
         let state = crate::hover_audit::cue_ran_script_fixture();
         let shell = StudioShell::default();
         let context = egui::Context::default();
-        let manual = crate::manual_transition_availability(
-            crate::ManualTransitionGate::from_state(&state),
-            false,
-        );
+        let manual = crate::manual_transition_availability(state.manual_transition_gate(), false);
         let mut sent = Vec::new();
         for (key, modifiers) in [
             (Key::G, Modifiers::NONE),
@@ -1130,13 +1124,13 @@ mod tests {
         assert_eq!(
             intents,
             vec![
-                StudioIntent::Cut,
-                StudioIntent::Fade { duration_frames },
-                StudioIntent::SelectPreview(first),
-                StudioIntent::Cut,
-                StudioIntent::SelectPreview(first),
-                StudioIntent::Fade { duration_frames },
-                StudioIntent::SelectPreview(first),
+                StudioIntent::cut(),
+                StudioIntent::fade(duration_frames),
+                StudioIntent::select_preview(first),
+                StudioIntent::cut(),
+                StudioIntent::select_preview(first),
+                StudioIntent::fade(duration_frames),
+                StudioIntent::select_preview(first),
             ]
         );
         let intents = run_keys(
@@ -1149,7 +1143,13 @@ mod tests {
             false,
         );
         assert!(
-            matches!(&intents[..], [StudioIntent::ToggleFadeToBlack { .. }, _]),
+            matches!(
+                &intents[..],
+                [
+                    StudioIntent::FadeToBlack(crate::FadeToBlackIntent::Toggle { .. }),
+                    _
+                ]
+            ),
             "{intents:?}"
         );
         // F9 puts Preview on overlay 1, and takes it off once it is on;
@@ -1267,7 +1267,7 @@ mod tests {
         );
         assert_eq!(
             intents,
-            vec![StudioIntent::Cut, StudioIntent::SelectPreview(first)]
+            vec![StudioIntent::cut(), StudioIntent::select_preview(first)]
         );
     }
 

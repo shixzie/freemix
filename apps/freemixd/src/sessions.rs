@@ -55,6 +55,7 @@ use crate::input_thumbnails::{ThumbnailKey, ThumbnailOutbox, ThumbnailWork, Thum
 use crate::journal::DurableStore;
 use crate::latest_record::LatestRecord;
 use crate::monitor_tap::SimulatedMonitorWorker;
+use crate::native_audio_meters::PublishedAudioMeters;
 use crate::title_render::TitleAssets;
 use crate::web_feed::{WEB_FEED_MAX_QUEUED, WebFeed, web_meters};
 use fm_daemon_web::{ClientSlot, MAX_WEB_CLIENTS, WebEvent, WebGateway};
@@ -67,6 +68,10 @@ use io::{
     publish_source_sync_status, publish_stream_status, publish_title_phases, reel_status_reply,
     shutdown_for_reason, shutdown_peers, write_peer_pass,
 };
+mod project_ops;
+use project_ops::{ProjectContext, ProjectOperations};
+mod data_sources;
+use data_sources::TitleDataSources;
 
 /// The most raw TCP control sessions served at once, by the simulated and
 /// the native daemon alike (Studio, CLI and automation peers). A further raw
@@ -887,7 +892,12 @@ pub(super) fn run(
         crate::screen_capture_targets::REUSE_FOR,
     )?;
     let mut autosave = crate::autosave::DaemonAutosave::from_env(Instant::now());
-    let (bundle_reply_sender, bundle_replies) = std::sync::mpsc::channel();
+    // The native daemon's display multiview pass reads the same published
+    // Master-meter slot the session loop publishes to peers.
+    let published_audio_meters = native.as_deref().map_or_else(
+        PublishedAudioMeters::new,
+        NativeDaemon::published_audio_meters,
+    );
     let runtime = Runtime {
         server,
         authority,
@@ -918,15 +928,13 @@ pub(super) fn run(
         reel_pacer: std::cell::RefCell::new(ReelStatusPacer::default()),
         as_run: std::cell::RefCell::new(crate::as_run::AsRunLog::new(as_run_root)),
         bundle_root: as_run_root,
-        title_row_sources: std::cell::RefCell::new(TitleRowSources::load(as_run_root)),
+        data_sources: TitleDataSources::load(as_run_root),
         title_row_cursors: std::cell::RefCell::new(crate::title_row_cursor::TitleRowCursors::load(
             as_run_root,
         )),
         multiviews: std::cell::RefCell::new(crate::multiviews::Multiviews::load(as_run_root)),
-        latest_audio_meters: std::cell::RefCell::new(None),
-        bundle_reply_sender,
-        bundle_replies: std::cell::RefCell::new(bundle_replies),
-        bundle_in_flight: std::cell::Cell::new(0),
+        published_audio_meters,
+        project_ops: ProjectOperations::new(),
     };
     let mut native = native;
     // Only the native pacer realizes idle frames between commands, so only
@@ -1347,14 +1355,7 @@ pub(super) fn run(
                 }
             }
         }
-        loop {
-            let result = runtime.bundle_replies.borrow_mut().try_recv();
-            let Ok((peer_id, message)) = result else {
-                break;
-            };
-            runtime
-                .bundle_in_flight
-                .set(runtime.bundle_in_flight.get().saturating_sub(1));
+        for (peer_id, message) in runtime.project_ops.poll_bundle_replies() {
             if let Some(index) = peers.iter().position(|peer| peer.id == peer_id)
                 && !close[index]
                 && peers[index].reply(message).is_err()
@@ -1524,7 +1525,10 @@ pub(super) fn run(
         // Scheduled title data sources apply each refreshed row as an
         // authority command (GX-005).
         if !settling
-            && let Err(error) = runtime.poll_title_row_sources(
+            && let Err(error) = runtime.data_sources.poll(
+                control,
+                store,
+                authority,
                 durable,
                 native.as_deref_mut(),
                 Some(process_shutdown),
@@ -1605,7 +1609,6 @@ pub(super) fn run(
             native.sync_display_outputs(
                 &mut control.borrow_mut(),
                 authority,
-                durable.project(),
                 &multiview_definitions,
             )?;
             // Network stream receive status flows back the same way
@@ -1641,7 +1644,7 @@ pub(super) fn run(
             }
             native.advance_recordings();
             if let Some(meters) = native.take_audio_meters() {
-                runtime.latest_audio_meters.replace(Some(meters.clone()));
+                runtime.published_audio_meters.publish(meters.clone());
                 publish_audio_meters(&mut peers, meters);
             }
             if let Some(status) = native.take_stream_status() {
@@ -1726,7 +1729,7 @@ pub(super) fn run(
                     &view,
                     fm_protocol::AudioMonitorOutputState::Off,
                 );
-                runtime.latest_audio_meters.replace(Some(message.clone()));
+                runtime.published_audio_meters.publish(message.clone());
                 publish_audio_meters(&mut peers, message);
             }
         }
@@ -2293,12 +2296,6 @@ fn raw_principal(principal: &Principal, peer: u64) -> Principal {
     }
 }
 
-struct ProjectRecoveryFailure {
-    code: &'static str,
-    message: String,
-    retryable: bool,
-}
-
 enum DispatchError {
     Peer,
     Daemon(Box<dyn std::error::Error>),
@@ -2340,366 +2337,6 @@ impl PreviewRequest {
             Self::Replay(request) => WireMessage::ReplayPreviewRequest(request.clone()),
         }
     }
-}
-
-/// The extension of an HTTP source URL's path, lowercased.
-fn url_path_extension(url: &str) -> Option<String> {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    std::path::Path::new(path)
-        .extension()
-        .and_then(std::ffi::OsStr::to_str)
-        .map(str::to_ascii_lowercase)
-}
-
-/// The bounded data format for `extension`.
-fn source_format(extension: Option<&str>) -> Option<fm_data::FileFormat> {
-    Some(match extension? {
-        "json" => fm_data::FileFormat::Json(fm_data::ParseLimits::default()),
-        "csv" => fm_data::FileFormat::Csv(fm_data::CsvOptions::default()),
-        "xlsx" => fm_data::FileFormat::Xlsx { sheet: None },
-        "ods" => fm_data::FileFormat::Ods { sheet: None },
-        "html" | "htm" => fm_data::FileFormat::HtmlTable(fm_data::ParseLimits::default()),
-        "rss" | "atom" => fm_data::FileFormat::Feed(fm_data::ParseLimits::default()),
-        _ => return None,
-    })
-}
-
-/// One scheduled title data source (GX-005).
-struct TitleRowSource {
-    input: fm_types::InputId,
-    path: String,
-    interval: Duration,
-    keep_live: bool,
-    source: fm_data::FilePollingSource,
-    /// The HTTP URL this source fetches, when it is not a bundle file.
-    url: Option<String>,
-    /// The last HTTP body, so an unchanged response emits nothing.
-    last_http: Option<Vec<u8>>,
-    next_poll: Instant,
-    applied_rows: u64,
-    error: Option<String>,
-}
-
-/// Every scheduled title data source, keyed by title input.
-#[derive(Default)]
-struct TitleRowSources {
-    sources: std::collections::BTreeMap<fm_types::InputId, TitleRowSource>,
-}
-
-/// The bundle document holding every scheduled title data source.
-const TITLE_ROW_SOURCES_FILE: &str = "title-data-sources.v1";
-/// Version of [`TITLE_ROW_SOURCES_FILE`].
-const TITLE_ROW_SOURCES_VERSION: &str = "1";
-/// Most sources one project may store.
-const MAX_TITLE_ROW_SOURCES: usize = 128;
-
-impl TitleRowSources {
-    /// Loads the persisted sources from the bundle, starting their pollers.
-    /// A missing document is empty; a malformed one is reported and ignored
-    /// rather than preventing the daemon from starting.
-    #[allow(clippy::too_many_lines)] // one strict parse per document field
-    fn load(bundle_root: &std::path::Path) -> Self {
-        let path = bundle_root.join(TITLE_ROW_SOURCES_FILE);
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Self::default();
-            }
-            Err(error) => {
-                eprintln!("FREEMIXD_TITLE_SOURCES\tstate=read_failed\terror={error}");
-                return Self::default();
-            }
-        };
-        let mut sources = Self::default();
-        let mut lines = text.lines();
-        if lines.next() != Some(&format!("version={TITLE_ROW_SOURCES_VERSION}")) {
-            eprintln!("FREEMIXD_TITLE_SOURCES\tstate=bad_version");
-            return sources;
-        }
-        for line in lines {
-            if line.is_empty() {
-                continue;
-            }
-            if sources.sources.len() == MAX_TITLE_ROW_SOURCES {
-                eprintln!("FREEMIXD_TITLE_SOURCES\tstate=too_many");
-                return sources;
-            }
-            let Some((input, rest)) = line.split_once('\t') else {
-                eprintln!("FREEMIXD_TITLE_SOURCES\tstate=malformed\tline={line}");
-                return sources;
-            };
-            let rest: Vec<&str> = rest.splitn(3, '\t').collect();
-            let [interval, keep_live, source_path] = rest.as_slice() else {
-                eprintln!("FREEMIXD_TITLE_SOURCES\tstate=malformed\tline={line}");
-                return sources;
-            };
-            let Ok(input) = input.parse::<u128>() else {
-                eprintln!("FREEMIXD_TITLE_SOURCES\tstate=malformed\tline={line}");
-                return sources;
-            };
-            let Some(input) = std::num::NonZeroU128::new(input).map(fm_types::InputId::new) else {
-                continue;
-            };
-            let Ok(interval_ms) = interval.parse::<u32>() else {
-                eprintln!("FREEMIXD_TITLE_SOURCES\tstate=malformed\tline={line}");
-                return sources;
-            };
-            let is_url = source_path.starts_with("http://") || source_path.starts_with("https://");
-            let (resolved, format, url) = if is_url {
-                let extension = url_path_extension(source_path);
-                let Some(format) = source_format(extension.as_deref()) else {
-                    continue;
-                };
-                let cache = std::env::temp_dir().join(format!(
-                    "freemix-title-source-{}-{}.{}",
-                    std::process::id(),
-                    input.get().get(),
-                    extension.as_deref().unwrap_or("data")
-                ));
-                (cache, format, Some((*source_path).to_owned()))
-            } else {
-                let relative = std::path::Path::new(source_path);
-                if relative.is_absolute()
-                    || relative
-                        .components()
-                        .any(|component| !matches!(component, std::path::Component::Normal(_)))
-                {
-                    eprintln!("FREEMIXD_TITLE_SOURCES\tstate=bad_path\tpath={source_path}");
-                    continue;
-                }
-                let extension = relative
-                    .extension()
-                    .and_then(std::ffi::OsStr::to_str)
-                    .map(str::to_ascii_lowercase);
-                let Some(format) = source_format(extension.as_deref()) else {
-                    continue;
-                };
-                (bundle_root.join(relative), format, None)
-            };
-            let interval = Duration::from_millis(u64::from(interval_ms));
-            let mut source = fm_data::FilePollingSource::new(
-                format!("title-row-{input}"),
-                resolved,
-                format,
-                interval,
-            );
-            if fm_data::DataSource::start(&mut source).is_err() {
-                continue;
-            }
-            sources.sources.insert(
-                input,
-                TitleRowSource {
-                    input,
-                    path: (*source_path).to_owned(),
-                    interval,
-                    keep_live: *keep_live == "1",
-                    source,
-                    url,
-                    last_http: None,
-                    next_poll: Instant::now(),
-                    applied_rows: 0,
-                    error: None,
-                },
-            );
-        }
-        sources
-    }
-
-    /// Writes the current source specs into the bundle atomically enough for
-    /// a daemon restart to resume them.
-    fn save(&self, bundle_root: &std::path::Path) -> std::io::Result<()> {
-        use std::fmt::Write as _;
-        let mut text = format!("version={TITLE_ROW_SOURCES_VERSION}\n");
-        for source in self.sources.values() {
-            let interval_ms = u32::try_from(source.interval.as_millis()).unwrap_or(u32::MAX);
-            let _ = writeln!(
-                text,
-                "{}\t{interval_ms}\t{}\t{}",
-                source.input.get().get(),
-                u8::from(source.keep_live),
-                source.path
-            );
-        }
-        let path = bundle_root.join(TITLE_ROW_SOURCES_FILE);
-        let temporary = bundle_root.join(format!("{TITLE_ROW_SOURCES_FILE}.tmp"));
-        std::fs::write(&temporary, text)?;
-        std::fs::rename(temporary, path)
-    }
-
-    /// Configures one source from a request and returns its status.
-    #[allow(clippy::too_many_lines)] // one arm per source operation
-    fn configure(
-        &mut self,
-        request: fm_protocol::TitleRowSourceRequest,
-        bundle_root: &std::path::Path,
-    ) -> fm_protocol::TitleRowSourceResponse {
-        let input = request.input.to_domain();
-        let response = |active, path, interval_ms, keep_live, applied_rows, error| {
-            fm_protocol::TitleRowSourceResponse {
-                protocol: request.protocol,
-                request_id: request.request_id.clone(),
-                input: request.input,
-                active,
-                path,
-                interval_ms,
-                keep_live,
-                applied_rows,
-                error,
-            }
-        };
-        match request.operation {
-            fm_protocol::TitleRowSourceOperation::Start {
-                path,
-                interval_ms,
-                keep_live,
-            } => {
-                let is_url = path.starts_with("http://") || path.starts_with("https://");
-                let (resolved, format, url) = if is_url {
-                    let extension = url_path_extension(&path);
-                    let Some(format) = source_format(extension.as_deref()) else {
-                        return response(
-                            false,
-                            Some(path),
-                            Some(interval_ms),
-                            keep_live,
-                            0,
-                            Some("URL source must end in .json, .csv, .xlsx, .ods, .html, .htm, .rss, or .atom".to_owned()),
-                        );
-                    };
-                    let cache = std::env::temp_dir().join(format!(
-                        "freemix-title-source-{}-{}.{}",
-                        std::process::id(),
-                        input.get().get(),
-                        extension.as_deref().unwrap_or("data")
-                    ));
-                    (cache, format, Some(path.clone()))
-                } else {
-                    let relative = std::path::Path::new(&path);
-                    if relative.is_absolute()
-                        || relative
-                            .components()
-                            .any(|component| !matches!(component, std::path::Component::Normal(_)))
-                    {
-                        return response(
-                            false,
-                            Some(path),
-                            Some(interval_ms),
-                            keep_live,
-                            0,
-                            Some("source path must be relative to the project bundle".to_owned()),
-                        );
-                    }
-                    let extension = relative
-                        .extension()
-                        .and_then(std::ffi::OsStr::to_str)
-                        .map(str::to_ascii_lowercase);
-                    let Some(format) = source_format(extension.as_deref()) else {
-                        return response(
-                            false,
-                            Some(path),
-                            Some(interval_ms),
-                            keep_live,
-                            0,
-                            Some("source must be .json, .csv, .xlsx, .ods, .html, .htm, .rss, or .atom".to_owned()),
-                        );
-                    };
-                    (bundle_root.join(relative), format, None)
-                };
-                let interval = Duration::from_millis(u64::from(interval_ms));
-                let mut source = fm_data::FilePollingSource::new(
-                    format!("title-row-{input}"),
-                    resolved,
-                    format,
-                    interval,
-                );
-                if let Err(error) = fm_data::DataSource::start(&mut source) {
-                    return response(
-                        false,
-                        Some(path),
-                        Some(interval_ms),
-                        keep_live,
-                        0,
-                        Some(error.to_string()),
-                    );
-                }
-                self.sources.insert(
-                    input,
-                    TitleRowSource {
-                        input,
-                        path: path.clone(),
-                        interval,
-                        keep_live,
-                        source,
-                        url,
-                        last_http: None,
-                        next_poll: Instant::now(),
-                        applied_rows: 0,
-                        error: None,
-                    },
-                );
-                if let Err(error) = self.save(bundle_root) {
-                    self.sources.remove(&input);
-                    return response(
-                        false,
-                        Some(path),
-                        Some(interval_ms),
-                        keep_live,
-                        0,
-                        Some(format!("source could not be persisted: {error}")),
-                    );
-                }
-                response(true, Some(path), Some(interval_ms), keep_live, 0, None)
-            }
-            fm_protocol::TitleRowSourceOperation::Stop => {
-                self.sources.remove(&input);
-                if let Err(error) = self.save(bundle_root) {
-                    return response(
-                        false,
-                        None,
-                        None,
-                        false,
-                        0,
-                        Some(format!("source could not be persisted: {error}")),
-                    );
-                }
-                response(false, None, None, false, 0, None)
-            }
-            fm_protocol::TitleRowSourceOperation::Status => match self.sources.get(&input) {
-                Some(source) => response(
-                    true,
-                    Some(source.path.clone()),
-                    Some(u32::try_from(source.interval.as_millis()).unwrap_or(u32::MAX)),
-                    source.keep_live,
-                    source.applied_rows,
-                    source.error.clone(),
-                ),
-                None => response(false, None, None, false, 0, None),
-            },
-        }
-    }
-}
-
-/// A flat row of scalar strings from a polled data value.
-fn title_row_values(value: &fm_data::DataValue) -> Result<Vec<fm_protocol::TitleRowValue>, String> {
-    let row = match value {
-        fm_data::DataValue::Object(row) => row,
-        fm_data::DataValue::List(rows) => match rows.first() {
-            Some(fm_data::DataValue::Object(row)) => row,
-            _ => return Err("source does not contain an object row".to_owned()),
-        },
-        _ => return Err("source does not contain an object row".to_owned()),
-    };
-    row.iter()
-        .map(|(field, value)| {
-            value
-                .scalar_text()
-                .map(|text| fm_protocol::TitleRowValue {
-                    field: field.clone(),
-                    value: text,
-                })
-                .ok_or_else(|| format!("field {field:?} is not a scalar value"))
-        })
-        .collect()
 }
 
 /// Folds tick-derived scoreboard fields and state into the simulated
@@ -2902,403 +2539,30 @@ struct Runtime<'a> {
     /// and scheduled title data sources (GX-005).
     bundle_root: &'a std::path::Path,
     /// Scheduled title data sources (GX-005), runtime state.
-    title_row_sources: std::cell::RefCell<TitleRowSources>,
+    data_sources: TitleDataSources,
     /// Per-title data-row cursors (GX-005), persisted in the bundle.
     title_row_cursors: std::cell::RefCell<crate::title_row_cursor::TitleRowCursors>,
     /// Two independent multiview definitions (SW-011), persisted in the bundle.
     multiviews: std::cell::RefCell<crate::multiviews::Multiviews>,
-    /// The newest measured audio meters (AU-005) for live multiview overlays.
-    latest_audio_meters: std::cell::RefCell<Option<AudioMetersMessage>>,
-    /// Sends asynchronous project bundle operation answers back to the loop.
-    bundle_reply_sender: std::sync::mpsc::Sender<(u64, WireMessage)>,
-    /// Answers from completed project bundle operations, keyed by peer id.
-    bundle_replies: std::cell::RefCell<std::sync::mpsc::Receiver<(u64, WireMessage)>>,
-    /// Project bundle operations still running.
-    bundle_in_flight: std::cell::Cell<usize>,
+    /// The newest published Master meters (AU-005) for live multiview
+    /// overlays, shared with the native daemon's display multiview pass.
+    published_audio_meters: PublishedAudioMeters,
+    /// Project recovery/status/switch operations and asynchronous project
+    /// bundle operation replies.
+    project_ops: ProjectOperations,
 }
 
 impl Runtime<'_> {
-    /// The served project's autosave and startup-recovery status (RC-012,
-    /// Protocol 2.188), sent at the end of each non-Web connection's initial
-    /// sync.
-    fn project_recovery_status(&self) -> fm_protocol::ProjectRecoveryStatusMessage {
-        self.project_recovery_status_result().unwrap_or_else(|_| {
-            self.recovery_status_with(fm_daemon_journal::AutosaveStoreStatus::default())
-        })
-    }
-
-    /// The status with its autosave store read propagated, for an explicit
-    /// status request (RC-012, Protocol 2.189).
-    fn project_recovery_status_result(
-        &self,
-    ) -> crate::AppResult<fm_protocol::ProjectRecoveryStatusMessage> {
-        let status = self.store.autosave_status()?.unwrap_or_default();
-        Ok(self.recovery_status_with(status))
-    }
-
-    fn recovery_status_with(
-        &self,
-        status: fm_daemon_journal::AutosaveStoreStatus,
-    ) -> fm_protocol::ProjectRecoveryStatusMessage {
-        fm_protocol::ProjectRecoveryStatusMessage {
-            server: self.authority.clone(),
+    /// The borrowed daemon context project operations run against.
+    fn project_context(&self) -> ProjectContext<'_> {
+        ProjectContext {
+            authority: self.authority,
+            control: self.control,
+            store: self.store,
+            bundle_root: self.bundle_root,
             autosave_interval_seconds: self.autosave_interval_seconds,
-            autosave_generations: status.generations,
-            latest_autosave_generation: status.latest_generation,
-            startup_recovered_generation: self.startup_recovery.map(|recovery| recovery.generation),
-            startup_recovered_revision: self.startup_recovery.map(|recovery| recovery.revision),
-            startup_rejected_generations: self
-                .startup_recovery
-                .map_or(0, |recovery| recovery.rejected),
+            startup_recovery: self.startup_recovery,
         }
-    }
-
-    /// Executes one admitted on-demand project recovery operation (RC-012,
-    /// Protocol 2.189). An autosave or save captures an idle engine snapshot
-    /// just as the timer and shutdown checkpoint do; work in flight refuses
-    /// with a retryable `project_busy` instead of saving a torn position.
-    fn project_recovery_response(
-        &self,
-        request: &fm_protocol::ProjectRecoveryRequest,
-        durable: &mut StoredProject,
-    ) -> Result<fm_protocol::ProjectRecoveryResponse, ProjectRecoveryFailure> {
-        let snapshot = match request.operation {
-            fm_protocol::ProjectRecoveryOperation::Status => None,
-            fm_protocol::ProjectRecoveryOperation::Autosave
-            | fm_protocol::ProjectRecoveryOperation::Save => {
-                match self.control.borrow().idle_engine_snapshot() {
-                    Ok(snapshot) => Some(snapshot),
-                    Err(fm_engine::SnapshotError::WorkInFlight) => {
-                        return Err(ProjectRecoveryFailure {
-                            code: "project_busy",
-                            message: "project work is in flight; retry the recovery operation"
-                                .into(),
-                            retryable: true,
-                        });
-                    }
-                    Err(error) => {
-                        return Err(ProjectRecoveryFailure {
-                            code: "project_unavailable",
-                            message: error.to_string(),
-                            retryable: false,
-                        });
-                    }
-                }
-            }
-        };
-        let mut written_generation = None;
-        let mut saved_revision = None;
-        match request.operation {
-            fm_protocol::ProjectRecoveryOperation::Status => {}
-            fm_protocol::ProjectRecoveryOperation::Autosave => {
-                let snapshot = snapshot.ok_or_else(|| ProjectRecoveryFailure {
-                    code: "project_unavailable",
-                    message: "no idle snapshot was captured".into(),
-                    retryable: false,
-                })?;
-                let project = crate::command_window::stored_project_checkpoint(durable, &snapshot)
-                    .map_err(|error| ProjectRecoveryFailure {
-                        code: "autosave_failed",
-                        message: error.to_string(),
-                        retryable: false,
-                    })?;
-                written_generation = self
-                    .store
-                    .write_autosave_now(&project, crate::autosave::AUTOSAVE_RETAINED_GENERATIONS)
-                    .map_err(|error| ProjectRecoveryFailure {
-                        code: "autosave_failed",
-                        message: error.to_string(),
-                        retryable: false,
-                    })?;
-            }
-            fm_protocol::ProjectRecoveryOperation::Save => {
-                let snapshot = snapshot.ok_or_else(|| ProjectRecoveryFailure {
-                    code: "project_unavailable",
-                    message: "no idle snapshot was captured".into(),
-                    retryable: false,
-                })?;
-                let project = crate::command_window::stored_project_checkpoint(durable, &snapshot)
-                    .map_err(|error| ProjectRecoveryFailure {
-                        code: "save_failed",
-                        message: error.to_string(),
-                        retryable: false,
-                    })?;
-                self.store
-                    .checkpoint(&project)
-                    .map_err(|error| ProjectRecoveryFailure {
-                        code: "save_failed",
-                        message: error.to_string(),
-                        retryable: false,
-                    })?;
-                saved_revision = Some(project.position().revision);
-                *durable = project;
-            }
-        }
-        let status =
-            self.project_recovery_status_result()
-                .map_err(|error| ProjectRecoveryFailure {
-                    code: "recovery_unavailable",
-                    message: error.to_string(),
-                    retryable: false,
-                })?;
-        Ok(fm_protocol::ProjectRecoveryResponse {
-            protocol: request.protocol,
-            request_id: request.request_id.clone(),
-            status,
-            written_generation,
-            saved_revision,
-        })
-    }
-
-    /// Stages one controlled project switch (RC-012, Protocol 2.191) after
-    /// checking every safety gate: an idle engine, no background persistence
-    /// work, no desired recording or running stream destination, a valid
-    /// target bundle without unapplied journal batches, and a fresh switch
-    /// marker slot. Returns the identity the restarted daemon will publish.
-    #[allow(clippy::too_many_lines)] // one validation per switch mode and safety gate
-    fn project_switch_response(
-        &self,
-        request: &fm_protocol::ProjectSwitchRequest,
-        durable: &StoredProject,
-    ) -> Result<fm_protocol::ProjectSwitchResponse, ProjectRecoveryFailure> {
-        let failure =
-            |code: &'static str, message: String, retryable: bool| ProjectRecoveryFailure {
-                code,
-                message,
-                retryable,
-            };
-        if self.store.busy() {
-            return Err(failure(
-                "project_busy",
-                "background persistence work is still running; retry the switch".into(),
-                true,
-            ));
-        }
-        match self.control.borrow().idle_engine_snapshot() {
-            Ok(_) => {}
-            Err(fm_engine::SnapshotError::WorkInFlight) => {
-                return Err(failure(
-                    "project_busy",
-                    "project work is in flight; retry the switch".into(),
-                    true,
-                ));
-            }
-            Err(error) => {
-                return Err(failure("project_unavailable", error.to_string(), false));
-            }
-        }
-        let project = durable.project();
-        let recording = project
-            .recording_desired_slots()
-            .iter()
-            .any(|&active| active);
-        let streaming = project
-            .stream_targets()
-            .iter()
-            .any(fm_model::StreamTarget::running);
-        if recording || streaming {
-            return Err(failure(
-                "project_active",
-                "stop recordings and stream destinations before switching projects".into(),
-                false,
-            ));
-        }
-        let root_text = |root: &std::path::Path| -> Result<String, ProjectRecoveryFailure> {
-            let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-            canonical.to_str().map(str::to_owned).ok_or_else(|| {
-                failure(
-                    "switch_path_invalid",
-                    "bundle path is not UTF-8".into(),
-                    false,
-                )
-            })
-        };
-        let served_root = root_text(self.bundle_root)?;
-        let served_path = std::path::Path::new(&served_root);
-        let (target_bundle, target_position, target_id, plan, clear_target_markers) = match &request
-            .operation
-        {
-            fm_protocol::ProjectSwitchOperation::Reload => {
-                let store = fm_persistence::ProjectStore::new(self.bundle_root)
-                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
-                let manifest = store
-                    .load()
-                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
-                if manifest.project().id() != durable.project().id() {
-                    return Err(failure(
-                        "identity_mismatch",
-                        "durable manifest names a different project".into(),
-                        false,
-                    ));
-                }
-                if manifest.position().revision != durable.position().revision {
-                    return Err(failure(
-                        "unapplied_state",
-                        "journal has edits newer than the durable manifest; save first or restart offline".into(),
-                        false,
-                    ));
-                }
-                (
-                    served_root.clone(),
-                    manifest.position(),
-                    manifest.project().id(),
-                    crate::project_switch::SwitchPlan::Reload,
-                    Vec::new(),
-                )
-            }
-            fm_protocol::ProjectSwitchOperation::Restore => {
-                let store = fm_persistence::ProjectStore::new(self.bundle_root)
-                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
-                let recovery = store.recover_autosave().map_err(|error| {
-                    failure(
-                        "autosave_invalid",
-                        format!("autosave cannot be inspected: {error}"),
-                        false,
-                    )
-                })?;
-                let Some((_generation, snapshot)) = recovery.recovered else {
-                    return Err(failure(
-                        "not_found",
-                        "no usable autosave generation exists for this bundle".into(),
-                        false,
-                    ));
-                };
-                if snapshot.project().id() != durable.project().id() {
-                    return Err(failure(
-                        "identity_mismatch",
-                        "autosave belongs to a different project".into(),
-                        false,
-                    ));
-                }
-                if snapshot.position().revision < durable.position().revision {
-                    return Err(failure(
-                        "autosave_stale",
-                        "autosave is older than the served revision; recover offline to discard later history".into(),
-                        false,
-                    ));
-                }
-                (
-                    served_root.clone(),
-                    snapshot.position(),
-                    snapshot.project().id(),
-                    crate::project_switch::SwitchPlan::Restore,
-                    Vec::new(),
-                )
-            }
-            fm_protocol::ProjectSwitchOperation::Open { bundle } => {
-                let path = std::path::Path::new(bundle);
-                let target_store = fm_persistence::ProjectStore::new(path)
-                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
-                let manifest = target_store
-                    .load()
-                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?;
-                let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-                let target_bundle = canonical.to_str().map(str::to_owned).ok_or_else(|| {
-                    failure(
-                        "switch_path_invalid",
-                        "target bundle path is not UTF-8".into(),
-                        false,
-                    )
-                })?;
-                if canonical == served_path {
-                    return Err(failure(
-                        "same_bundle",
-                        "target is the served bundle; use reload or restore".into(),
-                        false,
-                    ));
-                }
-                if canonical.starts_with(served_path) || served_path.starts_with(&canonical) {
-                    return Err(failure(
-                        "project_locked",
-                        "target bundle overlaps the served bundle".into(),
-                        false,
-                    ));
-                }
-                let clear_target_markers =
-                    match crate::project_switch::inspect_target_pointer(&canonical, served_path)
-                        .map_err(|error| {
-                            failure(
-                                "switch_marker_failed",
-                                format!("target switch marker: {error}"),
-                                false,
-                            )
-                        })? {
-                        crate::project_switch::TargetPointer::Clear => Vec::new(),
-                        crate::project_switch::TargetPointer::RedirectsToServed(chain) => chain,
-                        crate::project_switch::TargetPointer::Conflict => {
-                            return Err(failure(
-                            "switch_pending",
-                            "target bundle has a pending project switch; restart it before opening"
-                                .into(),
-                            false,
-                        ));
-                        }
-                    };
-                if target_store
-                    .journal_path()
-                    .try_exists()
-                    .map_err(|error| failure("bundle_invalid", error.to_string(), false))?
-                {
-                    let scan = target_store.scan_journal().map_err(|error| {
-                        if matches!(
-                            error,
-                            fm_persistence::StoreError::Journal(
-                                fm_persistence::JournalError::Locked { .. }
-                            )
-                        ) {
-                            failure(
-                                "project_locked",
-                                "target bundle is locked by another process".into(),
-                                false,
-                            )
-                        } else {
-                            failure("bundle_invalid", error.to_string(), false)
-                        }
-                    })?;
-                    if !scan.batches().is_empty() {
-                        return Err(failure(
-                            "target_unapplied",
-                            "target bundle has unapplied journal batches; recover it before opening".into(),
-                            false,
-                        ));
-                    }
-                }
-                let target_id = manifest.project().id();
-                (
-                    target_bundle,
-                    manifest.position(),
-                    target_id,
-                    crate::project_switch::SwitchPlan::Open { target: canonical },
-                    clear_target_markers,
-                )
-            }
-        };
-        crate::project_switch::write_marker(self.bundle_root, &plan).map_err(|error| {
-            let message = error.to_string();
-            if message.contains("already pending") {
-                failure("switch_pending", message, false)
-            } else {
-                failure("switch_marker_failed", message, false)
-            }
-        })?;
-        for marker_root in &clear_target_markers {
-            if let Err(error) = crate::project_switch::remove_marker(marker_root) {
-                let _ = crate::project_switch::remove_marker(self.bundle_root);
-                return Err(failure(
-                    "switch_marker_failed",
-                    format!("clearing stale target switch pointer: {error}"),
-                    false,
-                ));
-            }
-        }
-        Ok(fm_protocol::ProjectSwitchResponse {
-            protocol: request.protocol,
-            request_id: request.request_id.clone(),
-            kind: request.operation.kind(),
-            target_bundle,
-            target_identity: crate::project_switch::target_identity(target_id, target_position),
-            target_revision: target_position.revision,
-        })
     }
 
     /// One title's data-binding preview state for a read-only status request
@@ -3370,122 +2634,6 @@ impl Runtime<'_> {
                 .as_ref()
                 .map(|board| scoreboard_wire_state(board, frame)),
         })
-    }
-
-    /// Polls every scheduled title data source and applies each refreshed row
-    /// as one authority `set_title_row` command (GX-005).
-    #[allow(clippy::too_many_lines)] // one source's fetch and apply path
-    fn poll_title_row_sources(
-        &self,
-        durable: &mut StoredProject,
-        mut native: Option<&mut NativeDaemon>,
-        process_shutdown: Option<&ProcessShutdown>,
-    ) -> AppResult<()> {
-        let now = Instant::now();
-        let mut sources = self.title_row_sources.borrow_mut();
-        for source in sources.sources.values_mut() {
-            if now < source.next_poll {
-                continue;
-            }
-            source.next_poll = now + source.interval;
-            let event = if let Some(url) = &source.url {
-                let bytes = match fm_title_render::http_fetch::fetch(url) {
-                    Ok(bytes) => bytes,
-                    Err(error) => {
-                        source.error = Some(error);
-                        continue;
-                    }
-                };
-                if source.last_http.as_deref() == Some(bytes.as_slice()) {
-                    continue;
-                }
-                if let Err(error) = std::fs::write(source.source.path(), &bytes) {
-                    source.error = Some(error.to_string());
-                    continue;
-                }
-                source.source.invalidate();
-                match fm_data::PollingSource::poll(&mut source.source) {
-                    Ok(event) => {
-                        source.last_http = Some(bytes);
-                        event
-                    }
-                    Err(error) => {
-                        source.error = Some(error.to_string());
-                        continue;
-                    }
-                }
-            } else {
-                match fm_data::PollingSource::poll(&mut source.source) {
-                    Ok(event) => event,
-                    Err(error) => {
-                        source.error = Some(error.to_string());
-                        continue;
-                    }
-                }
-            };
-            let Some(event) = event else { continue };
-            let values = match title_row_values(&event.value) {
-                Ok(values) if !values.is_empty() => values,
-                Ok(_) => continue,
-                Err(error) => {
-                    source.error = Some(error);
-                    continue;
-                }
-            };
-            let control = self.control.borrow();
-            let Some(title) = control.show().title(source.input) else {
-                source.error = Some("source input is no longer a title".to_owned());
-                continue;
-            };
-            let base_revision = title.fields.revision();
-            let on_air = control
-                .show()
-                .desired_switcher()
-                .on_air_usage(source.input)
-                .is_some();
-            drop(control);
-            let sequence = source.applied_rows.saturating_add(1);
-            let command = fm_protocol::CommandMessage {
-                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
-                id: format!("title-row-source-{}-{sequence}", source.input.get().get()),
-                idempotency_key: format!(
-                    "title-row-source-{}-{}-{sequence}",
-                    source.input.get().get(),
-                    now_millis()?
-                ),
-                expected_revision: None,
-                deadline_ms: None,
-                payload: fm_protocol::CommandPayload::SetTitleRow {
-                    input: fm_protocol::WireInputId::from_domain(source.input),
-                    base_revision,
-                    require: if on_air {
-                        fm_protocol::TitleAirRequirement::OnAir
-                    } else {
-                        fm_protocol::TitleAirRequirement::OffAir
-                    },
-                    values,
-                    keep_live: source.keep_live,
-                },
-            };
-            let delivery = crate::command_window::execute_authority_command(
-                self.control,
-                self.store,
-                durable,
-                &crate::development_principal()?,
-                self.authority,
-                &command,
-                now_millis()?,
-                native.as_deref_mut(),
-                process_shutdown,
-            )?;
-            if matches!(delivery.result, fm_protocol::CommandResult::Accepted { .. }) {
-                source.applied_rows = sequence;
-                source.error = None;
-            } else if let fm_protocol::CommandResult::Rejected { message, .. } = &delivery.result {
-                source.error = Some(message.clone());
-            }
-        }
-        Ok(())
     }
 
     /// A simulated daemon's pass that waits for the frame loop to settle:
@@ -3795,7 +2943,11 @@ impl Runtime<'_> {
                     .map_err(|_| DispatchError::Peer)?
                     .admit_project_recovery(&request, encoded_bytes, now_millis().map_err(|_| ())?);
                 let response = match admitted {
-                    Ok(()) => match self.project_recovery_response(&request, durable) {
+                    Ok(()) => match self.project_ops.project_recovery_response(
+                        &self.project_context(),
+                        &request,
+                        durable,
+                    ) {
                         Ok(answer) => WireMessage::ProjectRecoveryResponse(answer),
                         Err(failure) => WireMessage::Error(ErrorMessage {
                             request_id: Some(request.request_id),
@@ -3831,66 +2983,15 @@ impl Runtime<'_> {
                     Err(error) => {
                         Some((structured_session_error(&error), request.request_id.clone()))
                     }
-                    Ok(()) if self.bundle_in_flight.get() >= MAX_BUNDLE_OPS_IN_FLIGHT => Some((
-                        StructuredError {
-                            code: "resource_exhausted".into(),
-                            message: "too many project bundle operations are already running"
-                                .into(),
-                            fields: Vec::new(),
-                            retryable: true,
-                        },
-                        request.request_id.clone(),
-                    )),
-                    Ok(()) => {
-                        let sender = self.bundle_reply_sender.clone();
-                        let peer_id = peer.id;
-                        let request_id = request.request_id.clone();
-                        let protocol = request.protocol;
-                        let work_request = request.clone();
-                        let served_root = self.bundle_root.to_path_buf();
-                        self.bundle_in_flight
-                            .set(self.bundle_in_flight.get().saturating_add(1));
-                        let spawned = std::thread::Builder::new()
-                            .name("freemixd-bundle-ops".into())
-                            .spawn(move || {
-                                let message =
-                                    match crate::bundle_ops::execute(&work_request, &served_root) {
-                                        Ok(outcome) => WireMessage::ProjectBundleResponse(
-                                            fm_protocol::ProjectBundleResponse {
-                                                protocol,
-                                                request_id,
-                                                outcome,
-                                            },
-                                        ),
-                                        Err(failure) => WireMessage::Error(ErrorMessage {
-                                            request_id: Some(request_id),
-                                            current_revision: Some(current_revision),
-                                            error: StructuredError {
-                                                code: failure.code.into(),
-                                                message: failure.message,
-                                                fields: Vec::new(),
-                                                retryable: failure.retryable,
-                                            },
-                                        }),
-                                    };
-                                let _ = sender.send((peer_id, message));
-                            });
-                        if spawned.is_err() {
-                            self.bundle_in_flight
-                                .set(self.bundle_in_flight.get().saturating_sub(1));
-                            Some((
-                                StructuredError {
-                                    code: "bundle_worker_unavailable".into(),
-                                    message: "the project bundle worker could not start".into(),
-                                    fields: Vec::new(),
-                                    retryable: true,
-                                },
-                                request.request_id,
-                            ))
-                        } else {
-                            None
-                        }
-                    }
+                    Ok(()) => match self.project_ops.begin_bundle_request(
+                        self.bundle_root,
+                        peer.id,
+                        &request,
+                        current_revision,
+                    ) {
+                        Ok(()) => None,
+                        Err(error) => Some((error, request.request_id.clone())),
+                    },
                 };
                 if let Some((error, request_id)) = immediate_error {
                     peer.reply(WireMessage::Error(ErrorMessage {
@@ -3912,12 +3013,16 @@ impl Runtime<'_> {
                     .map_err(|_| DispatchError::Peer)?
                     .admit_project_switch(&request, encoded_bytes, now_millis().map_err(|_| ())?);
                 let response = match admitted {
-                    Ok(()) => match self.project_switch_response(&request, durable) {
+                    Ok(()) => match self.project_ops.project_switch_response(
+                        &self.project_context(),
+                        &request,
+                        durable,
+                    ) {
                         Ok(answer) => {
                             if let Err(error) =
                                 peer.reply(WireMessage::ProjectSwitchResponse(answer))
                             {
-                                let _ = crate::project_switch::remove_marker(self.bundle_root);
+                                self.project_ops.remove_switch_marker(self.bundle_root);
                                 return Err(error.into());
                             }
                             self.process_shutdown.request_project_switch();
@@ -4150,10 +3255,7 @@ impl Runtime<'_> {
                 Ok(())
             }
             WireMessage::TitleRowSourceRequest(request) => {
-                let response = self
-                    .title_row_sources
-                    .borrow_mut()
-                    .configure(request, self.bundle_root);
+                let response = self.data_sources.configure(request, self.bundle_root);
                 peer.reply(WireMessage::TitleRowSourceResponse(response))?;
                 Ok(())
             }
@@ -5048,8 +4150,7 @@ impl Runtime<'_> {
                         false,
                     ),
                 };
-                let live_meters = self.latest_audio_meters.borrow();
-                Ok((
+                let job = self.published_audio_meters.with_latest(|live_meters| {
                     crate::multiview_output::prepare_job(
                         &control,
                         durable.project(),
@@ -5061,10 +4162,10 @@ impl Runtime<'_> {
                         live,
                         feed_frames,
                         is_native,
-                        live_meters.as_ref(),
-                    ),
-                    meters,
-                ))
+                        live_meters,
+                    )
+                });
+                Ok((job, meters))
             });
         match prepared {
             Ok((job, meters)) => {
@@ -5371,7 +4472,9 @@ impl Runtime<'_> {
         }
         self.complete_snapshot(peer);
         if request.client_type != ClientType::Web {
-            let status = self.project_recovery_status();
+            let status = self
+                .project_ops
+                .project_recovery_status(&self.project_context());
             if status.autosave_generations > 0 || status.startup_recovered_generation.is_some() {
                 peer.initial_sync
                     .push_back(WireMessage::ProjectRecoveryStatus(status));
@@ -5529,47 +4632,6 @@ mod tests {
 
     use super::io::{discard_unstarted_lossy_records, write_peer};
     use super::*;
-
-    #[test]
-    fn title_row_sources_persist_and_resume() {
-        let root = std::env::temp_dir().join(format!(
-            "freemix-title-sources-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
-        let input = fm_types::InputId::new(core::num::NonZeroU128::new(7).unwrap());
-        let mut sources = TitleRowSources::default();
-        let response = sources.configure(
-            fm_protocol::TitleRowSourceRequest {
-                protocol: fm_protocol::CURRENT_PROTOCOL_VERSION,
-                request_id: "source-7".into(),
-                input: fm_protocol::WireInputId::from_domain(input),
-                operation: fm_protocol::TitleRowSourceOperation::Start {
-                    path: "data/scores.json".into(),
-                    interval_ms: 1_500,
-                    keep_live: true,
-                },
-            },
-            &root,
-        );
-        assert!(response.active, "{response:?}");
-        let document = std::fs::read_to_string(root.join("title-data-sources.v1")).unwrap();
-        assert!(
-            document.starts_with("version=1\n7\t1500\t1\tdata/scores.json"),
-            "{document}"
-        );
-
-        let restored = TitleRowSources::load(&root);
-        let source = restored.sources.get(&input).expect("the source resumes");
-        assert_eq!(source.path, "data/scores.json");
-        assert_eq!(source.interval, Duration::from_millis(1_500));
-        assert!(source.keep_live);
-        std::fs::remove_dir_all(root).unwrap();
-    }
 
     fn identity() -> ServerIdentity {
         ServerIdentity {

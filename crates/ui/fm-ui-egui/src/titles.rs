@@ -21,14 +21,15 @@ use egui::{
 };
 use fm_protocol::{TitleFieldValue, WireTitleFieldId};
 use fm_types::InputId;
-use fm_ui_model::ClientView;
 use fm_ui_model::title_editor::{
     FieldError, FieldPresentation, FieldType, PreviewSource, TitleAccess, TitleBlocked,
     TitleEditor, TitleEditorPresentation, TitleListEntry, TitleNotice, TitleOperation,
     TitlePreview, TitleRejection, TitleReply, format_field_value, parse_field_input,
 };
+use fm_ui_model::title_workflow::{TitleGate, TitleIntent, TitleRefusal, TitleState};
+use fm_ui_model::{ClientView, ControlPermission};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::label_for_input;
 use crate::theme::{
@@ -37,7 +38,7 @@ use crate::theme::{
     graphite_color, mono, muted_color, paint_lamp, raised_color, status_chip_painted, text_color,
     text_dim_color, widget_hover_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
+use crate::{StudioIntent, StudioUiState};
 
 /// A title-editor outcome the Studio worker relays to the UI-owned editor.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -455,13 +456,166 @@ fn field_edit_id(title: InputId, field: WireTitleFieldId) -> egui::Id {
     egui::Id::new(("studio-title-field", title.get().get(), field.get().get()))
 }
 
+/// Projects the UI state's connection, view and session permissions into
+/// the toolkit-free title workflow gate.
+#[must_use]
+pub(crate) fn title_gate(state: &StudioUiState) -> TitleGate {
+    TitleGate::from_control(state.control_gate())
+}
+
+/// Projects the UI state's replicated project and title workflow answers
+/// into the toolkit-free title workflow state.
+#[must_use]
+pub(crate) fn title_workflow_state(state: &StudioUiState) -> TitleState {
+    let mut workflow = TitleState::new();
+    for response in state.title_preview_states.values() {
+        workflow.apply_preview_state_response(response.clone());
+    }
+    for response in state.title_row_cursors.values() {
+        workflow.apply_cursor_response(response.clone());
+    }
+    for response in state.scoreboard_states.values() {
+        workflow.apply_scoreboard_state_response(response.clone());
+    }
+    for response in state.crawl_states.values() {
+        workflow.apply_crawl_state_response(response.clone());
+    }
+    if let Some(project) = &state.project_state {
+        workflow.sync_project(project);
+    }
+    workflow
+}
+
+/// Resolves one title workflow intent against the session gates and the
+/// observed title state, returning the accepted intent or refusal.
+///
+/// # Errors
+///
+/// Returns the session, permission, validation, stale-revision or missing
+/// workflow state refusal that blocks `intent`.
+pub(crate) fn resolve_title_intent(
+    state: &StudioUiState,
+    intent: TitleIntent,
+) -> Result<TitleIntent, TitleRefusal> {
+    let workflow = title_workflow_state(state);
+    title_gate(state).resolve_with_state(state.view.as_ref(), &workflow, intent)
+}
+
+/// Converts one accepted toolkit-free title workflow intent into the shell's
+/// operator intent.
+#[must_use]
+pub(crate) fn title_studio_intent(intent: TitleIntent) -> StudioIntent {
+    match intent {
+        TitleIntent::SetTitleRow {
+            input,
+            base_revision,
+            require,
+            values,
+            keep_live,
+        } => StudioIntent::SetTitleRow {
+            input,
+            base_revision,
+            require,
+            values,
+            keep_live,
+        },
+        TitleIntent::RequestTitlePreviewState { input } => {
+            StudioIntent::RequestTitlePreviewState { input }
+        }
+        TitleIntent::StageTitlePreview {
+            input,
+            values,
+            policy,
+        } => StudioIntent::StageTitlePreview {
+            input,
+            values,
+            policy,
+        },
+        TitleIntent::CommitTitlePreview {
+            input,
+            base_revision,
+            require,
+        } => StudioIntent::CommitTitlePreview {
+            input,
+            base_revision,
+            require,
+        },
+        TitleIntent::DiscardTitlePreview { input } => StudioIntent::DiscardTitlePreview { input },
+        TitleIntent::TitleRowCursor { input, operation } => {
+            StudioIntent::TitleRowCursor { input, operation }
+        }
+        TitleIntent::RequestScoreboardState { input } => {
+            StudioIntent::RequestScoreboardState { input }
+        }
+        TitleIntent::InitScoreboard {
+            input,
+            preset,
+            home_name,
+            home_abbreviation,
+            away_name,
+            away_abbreviation,
+        } => StudioIntent::InitScoreboard {
+            input,
+            preset,
+            home_name,
+            home_abbreviation,
+            away_name,
+            away_abbreviation,
+        },
+        TitleIntent::ScoreboardAction {
+            input,
+            expected_revision,
+            entries,
+        } => StudioIntent::ScoreboardAction {
+            input,
+            expected_revision,
+            entries,
+        },
+        TitleIntent::RequestCrawlState { input } => StudioIntent::RequestCrawlState { input },
+        TitleIntent::SetCrawlTexts { input, texts } => StudioIntent::SetCrawlTexts { input, texts },
+        TitleIntent::SetCrawlDocument { input, document } => {
+            StudioIntent::SetCrawlDocument { input, document }
+        }
+        TitleIntent::SetTitleFieldExposure {
+            input,
+            field,
+            exposed,
+        } => StudioIntent::SetTitleFieldExposure {
+            input,
+            field,
+            exposed,
+        },
+        TitleIntent::TitlePreview(request) => StudioIntent::TitlePreview(request),
+        TitleIntent::TitleAnimation(payload) => StudioIntent::TitleAnimation(payload),
+    }
+}
+
+/// Resolves and converts one title workflow intent, returning the shell
+/// intent only when the gates and observed state accept it.
+fn title_studio_action(
+    state: &StudioUiState,
+    intent: TitleIntent,
+) -> Result<StudioIntent, TitleRefusal> {
+    resolve_title_intent(state, intent).map(title_studio_intent)
+}
+
+/// Resolves one title workflow intent and queues its shell intent when
+/// accepted.
+fn push_title_intent(
+    state: &StudioUiState,
+    intents: &mut Vec<StudioIntent>,
+    intent: TitleIntent,
+) -> Result<(), TitleRefusal> {
+    let accepted = title_studio_action(state, intent)?;
+    intents.push(accepted);
+    Ok(())
+}
+
 /// The editor access for `state`. Commands need a ready connection with
 /// synchronized state; the edit and air permissions survive a disconnect
 /// (`previous`) so the operator can keep typing while Studio reconnects.
 pub(crate) fn title_access(state: &StudioUiState, previous: TitleAccess) -> TitleAccess {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.project_state.is_some()
-        && state.view.is_some();
+    let ready = title_gate(state).base_refusal().is_none() && state.project_state.is_some();
     if ready {
         TitleAccess::new(
             true,
@@ -666,7 +820,7 @@ impl TitlesPanel {
                         .iter()
                         .find(|(id, _)| *id == field.id)
                         .map(|(_, exposed)| *exposed);
-                    self.draw_field(ui, l, presentation, field, web, intents);
+                    self.draw_field(ui, l, state, presentation, field, web, intents);
                 }
                 if presentation.previewed
                     && let Some(preview) = self.preview.as_ref().filter(|p| p.title == title)
@@ -745,7 +899,7 @@ impl TitlesPanel {
             {
                 match parse_title_row_draft(&self.row_draft) {
                     Ok(values) if !values.is_empty() => {
-                        intents.push(StudioIntent::SetTitleRow {
+                        let intent = TitleIntent::SetTitleRow {
                             input: presentation.title,
                             base_revision: presentation.live_revision,
                             require: if presentation.on_air {
@@ -755,7 +909,10 @@ impl TitlesPanel {
                             },
                             values,
                             keep_live: self.row_keep_live,
-                        });
+                        };
+                        if let Err(refusal) = push_title_intent(state, intents, intent) {
+                            self.row_preview = Some(refusal.text(l).to_owned());
+                        }
                     }
                     Ok(_) | Err(()) => {
                         self.row_preview = Some(l.text(Msg::TitleRowEmpty).to_owned());
@@ -805,7 +962,7 @@ impl TitlesPanel {
             {
                 match parse_title_row_cursor_draft(&self.cursor_draft) {
                     Ok(rows) => {
-                        intents.push(StudioIntent::TitleRowCursor {
+                        let intent = TitleIntent::TitleRowCursor {
                             input: title,
                             operation: fm_protocol::TitleRowCursorOperation::Load {
                                 rows,
@@ -815,7 +972,10 @@ impl TitlesPanel {
                                     fm_protocol::TitleRowCursorEdge::Stop
                                 },
                             },
-                        });
+                        };
+                        if let Err(refusal) = push_title_intent(state, intents, intent) {
+                            self.row_preview = Some(refusal.text(l).to_owned());
+                        }
                     }
                     Err(()) => {
                         self.row_preview = Some(l.text(Msg::TitleCursorEmpty).to_owned());
@@ -829,10 +989,14 @@ impl TitlesPanel {
                 .on_hover_text(l.text(Msg::TitleCursorRefreshHover))
                 .clicked()
             {
-                intents.push(StudioIntent::TitleRowCursor {
-                    input: title,
-                    operation: fm_protocol::TitleRowCursorOperation::Status,
-                });
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::TitleRowCursor {
+                        input: title,
+                        operation: fm_protocol::TitleRowCursorOperation::Status,
+                    },
+                );
             }
             if ui
                 .add_enabled(
@@ -845,10 +1009,14 @@ impl TitlesPanel {
                 )
                 .clicked()
             {
-                intents.push(StudioIntent::TitleRowCursor {
-                    input: title,
-                    operation: fm_protocol::TitleRowCursorOperation::Clear,
-                });
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::TitleRowCursor {
+                        input: title,
+                        operation: fm_protocol::TitleRowCursorOperation::Clear,
+                    },
+                );
             }
         });
         ui.horizontal(|ui| {
@@ -873,13 +1041,17 @@ impl TitlesPanel {
                 )
                 .clicked()
             {
-                intents.push(StudioIntent::TitleRowCursor {
-                    input: title,
-                    operation: fm_protocol::TitleRowCursorOperation::SelectWhere {
-                        key: self.cursor_select_key.trim().to_owned(),
-                        value: self.cursor_select_value.clone(),
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::TitleRowCursor {
+                        input: title,
+                        operation: fm_protocol::TitleRowCursorOperation::SelectWhere {
+                            key: self.cursor_select_key.trim().to_owned(),
+                            value: self.cursor_select_value.clone(),
+                        },
                     },
-                });
+                );
             }
         });
         ui.horizontal(|ui| {
@@ -911,10 +1083,16 @@ impl TitlesPanel {
                     .hint(l.text(hover), Msg::ReasonNoEditProject.en())
                     .clicked()
                 {
-                    intents.push(StudioIntent::TitleRowCursor {
-                        input: title,
-                        operation: fm_protocol::TitleRowCursorOperation::Navigate { navigation },
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::TitleRowCursor {
+                            input: title,
+                            operation: fm_protocol::TitleRowCursorOperation::Navigate {
+                                navigation,
+                            },
+                        },
+                    );
                 }
             }
         });
@@ -989,10 +1167,14 @@ impl TitlesPanel {
                     )
                     .clicked()
                 {
-                    intents.push(StudioIntent::TitleRowCursor {
-                        input: title,
-                        operation: fm_protocol::TitleRowCursorOperation::Stage { policy },
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::TitleRowCursor {
+                            input: title,
+                            operation: fm_protocol::TitleRowCursorOperation::Stage { policy },
+                        },
+                    );
                 }
                 if ui
                     .add_enabled(
@@ -1005,18 +1187,22 @@ impl TitlesPanel {
                     )
                     .clicked()
                 {
-                    intents.push(StudioIntent::TitleRowCursor {
-                        input: title,
-                        operation: fm_protocol::TitleRowCursorOperation::Bind {
-                            base_revision: presentation.live_revision,
-                            require: if presentation.on_air {
-                                fm_protocol::TitleAirRequirement::OnAir
-                            } else {
-                                fm_protocol::TitleAirRequirement::OffAir
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::TitleRowCursor {
+                            input: title,
+                            operation: fm_protocol::TitleRowCursorOperation::Bind {
+                                base_revision: presentation.live_revision,
+                                require: if presentation.on_air {
+                                    fm_protocol::TitleAirRequirement::OnAir
+                                } else {
+                                    fm_protocol::TitleAirRequirement::OffAir
+                                },
+                                keep_live: self.row_keep_live,
                             },
-                            keep_live: self.row_keep_live,
                         },
-                    });
+                    );
                 }
             });
         }
@@ -1024,11 +1210,12 @@ impl TitlesPanel {
 
     /// Editable scoreboard team names, abbreviations, featured players, and
     /// clock values (GX-003).
-    #[allow(clippy::too_many_lines)] // team and clock editors
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // team and clock editors
     fn draw_scoreboard_details(
         &mut self,
         ui: &mut Ui,
         l: Locale,
+        state: &StudioUiState,
         presentation: &TitleEditorPresentation,
         board: &fm_protocol::ScoreboardState,
         response: &fm_protocol::ScoreboardStateResponse,
@@ -1102,24 +1289,28 @@ impl TitlesPanel {
                     )
                     .clicked()
                 {
-                    intents.push(StudioIntent::ScoreboardAction {
-                        input: title,
-                        expected_revision: board.revision,
-                        entries: vec![
-                            fm_protocol::ScoreboardEntry {
-                                key: format!("{side}.name"),
-                                value: name.clone(),
-                            },
-                            fm_protocol::ScoreboardEntry {
-                                key: format!("{side}.abbreviation"),
-                                value: abbreviation.clone(),
-                            },
-                            fm_protocol::ScoreboardEntry {
-                                key: format!("{side}.player"),
-                                value: player.clone(),
-                            },
-                        ],
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::ScoreboardAction {
+                            input: title,
+                            expected_revision: board.revision,
+                            entries: vec![
+                                fm_protocol::ScoreboardEntry {
+                                    key: format!("{side}.name"),
+                                    value: name.clone(),
+                                },
+                                fm_protocol::ScoreboardEntry {
+                                    key: format!("{side}.abbreviation"),
+                                    value: abbreviation.clone(),
+                                },
+                                fm_protocol::ScoreboardEntry {
+                                    key: format!("{side}.player"),
+                                    value: player.clone(),
+                                },
+                            ],
+                        },
+                    );
                 }
             });
         }
@@ -1159,11 +1350,15 @@ impl TitlesPanel {
                     });
                 }
                 if !entries.is_empty() {
-                    intents.push(StudioIntent::ScoreboardAction {
-                        input: title,
-                        expected_revision: board.revision,
-                        entries,
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::ScoreboardAction {
+                            input: title,
+                            expected_revision: board.revision,
+                            entries,
+                        },
+                    );
                 }
             }
             if board.shot_clock.is_some() {
@@ -1180,14 +1375,18 @@ impl TitlesPanel {
                     .clicked()
                     && let Ok(value) = self.shot_clock_duration_draft.trim().parse::<u64>()
                 {
-                    intents.push(StudioIntent::ScoreboardAction {
-                        input: title,
-                        expected_revision: board.revision,
-                        entries: vec![fm_protocol::ScoreboardEntry {
-                            key: "shot_clock.duration".into(),
-                            value: value.to_string(),
-                        }],
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::ScoreboardAction {
+                            input: title,
+                            expected_revision: board.revision,
+                            entries: vec![fm_protocol::ScoreboardEntry {
+                                key: "shot_clock.duration".into(),
+                                value: value.to_string(),
+                            }],
+                        },
+                    );
                 }
             }
         });
@@ -1239,11 +1438,15 @@ impl TitlesPanel {
                         value: self.shot_clock_format.token().into(),
                     });
                 }
-                intents.push(StudioIntent::ScoreboardAction {
-                    input: title,
-                    expected_revision: board.revision,
-                    entries,
-                });
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::ScoreboardAction {
+                        input: title,
+                        expected_revision: board.revision,
+                        entries,
+                    },
+                );
             }
         });
         for (side, roster, add_draft, number_draft) in [
@@ -1271,14 +1474,18 @@ impl TitlesPanel {
                             )
                             .clicked()
                         {
-                            intents.push(StudioIntent::ScoreboardAction {
-                                input: title,
-                                expected_revision: board.revision,
-                                entries: vec![fm_protocol::ScoreboardEntry {
-                                    key: format!("{side}.roster.select"),
-                                    value: index.to_string(),
-                                }],
-                            });
+                            let _ = push_title_intent(
+                                state,
+                                intents,
+                                TitleIntent::ScoreboardAction {
+                                    input: title,
+                                    expected_revision: board.revision,
+                                    entries: vec![fm_protocol::ScoreboardEntry {
+                                        key: format!("{side}.roster.select"),
+                                        value: index.to_string(),
+                                    }],
+                                },
+                            );
                         }
                         if ui
                             .add_enabled(
@@ -1287,14 +1494,18 @@ impl TitlesPanel {
                             )
                             .clicked()
                         {
-                            intents.push(StudioIntent::ScoreboardAction {
-                                input: title,
-                                expected_revision: board.revision,
-                                entries: vec![fm_protocol::ScoreboardEntry {
-                                    key: format!("{side}.roster.remove"),
-                                    value: index.to_string(),
-                                }],
-                            });
+                            let _ = push_title_intent(
+                                state,
+                                intents,
+                                TitleIntent::ScoreboardAction {
+                                    input: title,
+                                    expected_revision: board.revision,
+                                    entries: vec![fm_protocol::ScoreboardEntry {
+                                        key: format!("{side}.roster.remove"),
+                                        value: index.to_string(),
+                                    }],
+                                },
+                            );
                         }
                     }
                 });
@@ -1313,14 +1524,18 @@ impl TitlesPanel {
                     .clicked()
                     && !add_draft.trim().is_empty()
                 {
-                    intents.push(StudioIntent::ScoreboardAction {
-                        input: title,
-                        expected_revision: board.revision,
-                        entries: vec![fm_protocol::ScoreboardEntry {
-                            key: format!("{side}.roster.add"),
-                            value: add_draft.trim().to_owned(),
-                        }],
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::ScoreboardAction {
+                            input: title,
+                            expected_revision: board.revision,
+                            entries: vec![fm_protocol::ScoreboardEntry {
+                                key: format!("{side}.roster.add"),
+                                value: add_draft.trim().to_owned(),
+                            }],
+                        },
+                    );
                 }
             });
             ui.horizontal(|ui| {
@@ -1337,14 +1552,18 @@ impl TitlesPanel {
                     .clicked()
                     && let Ok(number) = number_draft.trim().parse::<u16>()
                 {
-                    intents.push(StudioIntent::ScoreboardAction {
-                        input: title,
-                        expected_revision: board.revision,
-                        entries: vec![fm_protocol::ScoreboardEntry {
-                            key: format!("{side}.roster.number"),
-                            value: number.to_string(),
-                        }],
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::ScoreboardAction {
+                            input: title,
+                            expected_revision: board.revision,
+                            entries: vec![fm_protocol::ScoreboardEntry {
+                                key: format!("{side}.roster.number"),
+                                value: number.to_string(),
+                            }],
+                        },
+                    );
                 }
             });
         }
@@ -1352,6 +1571,7 @@ impl TitlesPanel {
 
     /// GX-003 crawl controls (Protocol 2.181): reads the selected title's
     /// crawl and edits its ordered item texts.
+    #[allow(clippy::too_many_lines)]
     fn draw_crawl_section(
         &mut self,
         ui: &mut Ui,
@@ -1370,7 +1590,11 @@ impl TitlesPanel {
                 .on_hover_text(l.text(Msg::CrawlRefreshHover))
                 .clicked()
             {
-                intents.push(StudioIntent::RequestCrawlState { input: title });
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::RequestCrawlState { input: title },
+                );
             }
         });
         if let Some((_, message)) = state
@@ -1425,13 +1649,17 @@ impl TitlesPanel {
                 .map(str::to_owned)
                 .collect::<Vec<_>>();
             if !texts.is_empty() {
-                intents.push(StudioIntent::SetCrawlTexts {
-                    input: title,
-                    texts,
-                });
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::SetCrawlTexts {
+                        input: title,
+                        texts,
+                    },
+                );
             }
         }
-        self.draw_crawl_config(ui, l, presentation, intents);
+        self.draw_crawl_config(ui, l, state, presentation, intents);
         ui.add(
             egui::TextEdit::multiline(&mut self.crawl_document_draft)
                 .desired_rows(4)
@@ -1445,10 +1673,14 @@ impl TitlesPanel {
             .clicked()
             && !self.crawl_document_draft.trim().is_empty()
         {
-            intents.push(StudioIntent::SetCrawlDocument {
-                input: title,
-                document: self.crawl_document_draft.clone(),
-            });
+            let _ = push_title_intent(
+                state,
+                intents,
+                TitleIntent::SetCrawlDocument {
+                    input: title,
+                    document: self.crawl_document_draft.clone(),
+                },
+            );
         }
     }
 
@@ -1459,6 +1691,7 @@ impl TitlesPanel {
         &mut self,
         ui: &mut Ui,
         l: Locale,
+        state: &StudioUiState,
         presentation: &TitleEditorPresentation,
         intents: &mut Vec<StudioIntent>,
     ) {
@@ -1618,12 +1851,17 @@ impl TitlesPanel {
             .clicked()
             .then(|| config.to_document())
             .flatten();
-        if let Some(document) = document {
+        if let Some(document) = document
+            && let Ok(intent) = title_studio_action(
+                state,
+                TitleIntent::SetCrawlDocument {
+                    input: title,
+                    document: document.clone(),
+                },
+            )
+        {
             self.crawl_document_draft.clone_from(&document);
-            intents.push(StudioIntent::SetCrawlDocument {
-                input: title,
-                document,
-            });
+            intents.push(intent);
         }
     }
 
@@ -1648,7 +1886,11 @@ impl TitlesPanel {
                 .on_hover_text(l.text(Msg::ScoreboardRefreshHover))
                 .clicked()
             {
-                intents.push(StudioIntent::RequestScoreboardState { input: title });
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::RequestScoreboardState { input: title },
+                );
             }
         });
         if let Some((_, message)) = state
@@ -1692,14 +1934,18 @@ impl TitlesPanel {
                         )
                         .clicked()
                     {
-                        intents.push(StudioIntent::InitScoreboard {
-                            input: title,
-                            preset,
-                            home_name: "Home".into(),
-                            home_abbreviation: "HOME".into(),
-                            away_name: "Away".into(),
-                            away_abbreviation: "AWAY".into(),
-                        });
+                        let _ = push_title_intent(
+                            state,
+                            intents,
+                            TitleIntent::InitScoreboard {
+                                input: title,
+                                preset,
+                                home_name: "Home".into(),
+                                home_abbreviation: "HOME".into(),
+                                away_name: "Away".into(),
+                                away_abbreviation: "AWAY".into(),
+                            },
+                        );
                     }
                 }
             });
@@ -1753,7 +1999,7 @@ impl TitlesPanel {
                 .color(muted_color()),
             );
         }
-        self.draw_scoreboard_details(ui, l, presentation, board, response, intents);
+        self.draw_scoreboard_details(ui, l, state, presentation, board, response, intents);
         let mut entries: Option<Vec<fm_protocol::ScoreboardEntry>> = None;
         let entry = |key: &str, value: &str| fm_protocol::ScoreboardEntry {
             key: key.to_owned(),
@@ -1842,11 +2088,15 @@ impl TitlesPanel {
             }
         });
         if let Some(entries) = entries {
-            intents.push(StudioIntent::ScoreboardAction {
-                input: title,
-                expected_revision: board.revision,
-                entries,
-            });
+            let _ = push_title_intent(
+                state,
+                intents,
+                TitleIntent::ScoreboardAction {
+                    input: title,
+                    expected_revision: board.revision,
+                    entries,
+                },
+            );
         }
     }
 
@@ -1876,7 +2126,7 @@ impl TitlesPanel {
             {
                 match parse_title_row_draft(&self.row_draft) {
                     Ok(values) if !values.is_empty() => {
-                        intents.push(StudioIntent::StageTitlePreview {
+                        let stage_intent = TitleIntent::StageTitlePreview {
                             input: title,
                             values,
                             policy: if self.row_keep_live {
@@ -1884,8 +2134,19 @@ impl TitlesPanel {
                             } else {
                                 fm_protocol::TitlePreviewPolicy::RequireComplete
                             },
-                        });
-                        intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+                        };
+                        match push_title_intent(state, intents, stage_intent) {
+                            Ok(()) => {
+                                let _ = push_title_intent(
+                                    state,
+                                    intents,
+                                    TitleIntent::RequestTitlePreviewState { input: title },
+                                );
+                            }
+                            Err(refusal) => {
+                                self.row_preview = Some(refusal.text(l).to_owned());
+                            }
+                        }
                     }
                     Ok(_) | Err(()) => {
                         self.row_preview = Some(l.text(Msg::TitleRowEmpty).to_owned());
@@ -1897,7 +2158,11 @@ impl TitlesPanel {
                 .on_hover_text(l.text(Msg::TitlePreviewInspectHover))
                 .clicked()
             {
-                intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+                let _ = push_title_intent(
+                    state,
+                    intents,
+                    TitleIntent::RequestTitlePreviewState { input: title },
+                );
             }
         });
         if let Some((_, message)) = state
@@ -1967,7 +2232,7 @@ impl TitlesPanel {
                     )
                     .clicked()
                 {
-                    intents.push(StudioIntent::CommitTitlePreview {
+                    let commit = TitleIntent::CommitTitlePreview {
                         input: title,
                         base_revision: presentation.live_revision,
                         require: if presentation.on_air {
@@ -1975,8 +2240,14 @@ impl TitlesPanel {
                         } else {
                             fm_protocol::TitleAirRequirement::OffAir
                         },
-                    });
-                    intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+                    };
+                    if push_title_intent(state, intents, commit).is_ok() {
+                        let _ = push_title_intent(
+                            state,
+                            intents,
+                            TitleIntent::RequestTitlePreviewState { input: title },
+                        );
+                    }
                 }
                 if ui
                     .add_enabled(
@@ -1988,9 +2259,18 @@ impl TitlesPanel {
                         Msg::ReasonNoEditProject.en(),
                     )
                     .clicked()
+                    && push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::DiscardTitlePreview { input: title },
+                    )
+                    .is_ok()
                 {
-                    intents.push(StudioIntent::DiscardTitlePreview { input: title });
-                    intents.push(StudioIntent::RequestTitlePreviewState { input: title });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::RequestTitlePreviewState { input: title },
+                    );
                 }
             });
             for change in &staged.changes {
@@ -2039,7 +2319,7 @@ impl TitlesPanel {
             let half = ((ui.available_width() - 6.0) / 2.0).max(60.0);
             let blocked = presentation
                 .pending
-                .then_some(Msg::TitleBlockedPending.en());
+                .then_some(TitleRefusal::Pending.english());
             if console_key(
                 ui,
                 l.text(Msg::TitleRebase),
@@ -2070,11 +2350,12 @@ impl TitlesPanel {
         });
     }
 
-    #[allow(clippy::too_many_lines)] // one field card: header, input, notes
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)] // one field card: header, input, notes
     fn draw_field(
         &mut self,
         ui: &mut Ui,
         l: Locale,
+        state: &StudioUiState,
         presentation: &TitleEditorPresentation,
         field: &FieldPresentation,
         web: Option<bool>,
@@ -2122,11 +2403,15 @@ impl TitlesPanel {
                         Msg::ReasonNoEditProject.en(),
                     );
                 if response.changed() {
-                    intents.push(StudioIntent::SetTitleFieldExposure {
-                        input: title,
-                        field: field.id,
-                        exposed: checked,
-                    });
+                    let _ = push_title_intent(
+                        state,
+                        intents,
+                        TitleIntent::SetTitleFieldExposure {
+                            input: title,
+                            field: field.id,
+                            exposed: checked,
+                        },
+                    );
                 }
             }
             if field.changed_upstream && !field.dirty {
@@ -2763,25 +3048,42 @@ pub(crate) fn blocked_reason(
     operation: TitleOperation,
     state: &StudioUiState,
 ) -> &'static str {
-    let capability = match operation {
-        TitleOperation::Save | TitleOperation::Update => Capability::EditProject,
-        TitleOperation::Take | TitleOperation::OffAir => Capability::Transition,
-    };
+    let gate = title_gate(state);
     match blocked {
-        TitleBlocked::NotReady => unavailable_reason(state, capability),
+        TitleBlocked::NotReady => {
+            let permission = match operation {
+                TitleOperation::Save | TitleOperation::Update => ControlPermission::EditProject,
+                TitleOperation::Take | TitleOperation::OffAir => ControlPermission::Transition,
+            };
+            gate.permission_refusal(permission)
+                .map_or(Msg::ReasonStateDisallows.en(), |refusal| refusal.english())
+        }
         TitleBlocked::NotPermitted => match operation {
-            TitleOperation::Save | TitleOperation::Update => Msg::ReasonNoEditProject.en(),
-            TitleOperation::Take if state.title_access.can_air() => Msg::ReasonNoEditProject.en(),
-            TitleOperation::Take | TitleOperation::OffAir => Msg::ReasonNoTransition.en(),
+            TitleOperation::Save | TitleOperation::Update => gate
+                .permission_refusal(ControlPermission::EditProject)
+                .map_or(Msg::ReasonNoEditProject.en(), |refusal| refusal.english()),
+            TitleOperation::Take => {
+                if gate
+                    .permission_refusal(ControlPermission::Transition)
+                    .is_some()
+                {
+                    Msg::ReasonNoTransition.en()
+                } else {
+                    Msg::ReasonNoEditProject.en()
+                }
+            }
+            TitleOperation::OffAir => gate
+                .permission_refusal(ControlPermission::Transition)
+                .map_or(Msg::ReasonNoTransition.en(), |refusal| refusal.english()),
         },
-        TitleBlocked::Pending => Msg::TitleBlockedPending.en(),
+        TitleBlocked::Pending => TitleRefusal::Pending.english(),
         TitleBlocked::Stale => Msg::TitleBlockedStale.en(),
         TitleBlocked::InvalidDraft => Msg::TitleBlockedInvalid.en(),
         TitleBlocked::ContentTooLarge => Msg::TitleRejTooLarge.en(),
         TitleBlocked::NotPreviewed => Msg::TitleBlockedNotPreviewed.en(),
         TitleBlocked::NoChanges => Msg::TitleBlockedNoChanges.en(),
-        TitleBlocked::OnAir => Msg::TitleBlockedOnAir.en(),
-        TitleBlocked::OffAir => Msg::TitleBlockedOffAir.en(),
+        TitleBlocked::OnAir => TitleRefusal::OnAir.english(),
+        TitleBlocked::OffAir => TitleRefusal::OffAir.english(),
     }
 }
 
@@ -3299,7 +3601,7 @@ mod tests {
     use fm_ui_model::{ClientModel, OverlayStatus, ProjectSnapshot};
 
     use super::*;
-    use crate::StudioShell;
+    use crate::{StudioConnectionStatus, StudioShell};
 
     const TITLE: u128 = 3;
     const ES: Locale = Locale::new(Language::Spanish);
@@ -3637,6 +3939,91 @@ mod tests {
         assert_eq!(
             blocked_reason(TitleBlocked::NotReady, TitleOperation::Save, &connecting),
             Msg::ReasonNotReady.en()
+        );
+    }
+
+    #[test]
+    fn title_workflow_gate_and_state_validate_workflow_intents() {
+        let model = model(overlays(), overlays());
+        let state = ready_state(&model, true, true);
+        let title = input(TITLE);
+        let row_value = |field: &str, value: &str| fm_protocol::TitleRowValue {
+            field: field.to_owned(),
+            value: value.to_owned(),
+        };
+        let accepted = resolve_title_intent(
+            &state,
+            TitleIntent::SetTitleRow {
+                input: title,
+                base_revision: 2,
+                require: fm_protocol::TitleAirRequirement::OffAir,
+                values: vec![row_value("Name", "Bea")],
+                keep_live: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            title_studio_intent(accepted),
+            StudioIntent::SetTitleRow {
+                input: title,
+                base_revision: 2,
+                require: fm_protocol::TitleAirRequirement::OffAir,
+                values: vec![row_value("Name", "Bea")],
+                keep_live: false,
+            }
+        );
+        // Model row validation refuses duplicate fields before they reach the worker.
+        assert_eq!(
+            resolve_title_intent(
+                &state,
+                TitleIntent::SetTitleRow {
+                    input: title,
+                    base_revision: 2,
+                    require: fm_protocol::TitleAirRequirement::OffAir,
+                    values: vec![row_value("Name", "Ana"), row_value("Name", "Bea")],
+                    keep_live: false,
+                },
+            ),
+            Err(TitleRefusal::InvalidRow(
+                fm_ui_model::TitleRowError::DuplicateField { index: 1 }
+            ))
+        );
+        // Observed title revisions and template fields back the TitleState checks.
+        assert_eq!(
+            resolve_title_intent(
+                &state,
+                TitleIntent::SetTitleRow {
+                    input: title,
+                    base_revision: 99,
+                    require: fm_protocol::TitleAirRequirement::OffAir,
+                    values: vec![row_value("Name", "Bea")],
+                    keep_live: false,
+                },
+            ),
+            Err(TitleRefusal::StaleTitleRevision {
+                expected: 2,
+                provided: 99,
+            })
+        );
+        assert_eq!(
+            resolve_title_intent(
+                &state,
+                TitleIntent::SetTitleFieldExposure {
+                    input: title,
+                    field: field(99),
+                    exposed: false,
+                },
+            ),
+            Err(TitleRefusal::UnknownField(field(99)))
+        );
+        // Status reads need only a ready, synchronized view.
+        let viewer = ready_state(&model, false, false);
+        assert!(
+            resolve_title_intent(
+                &viewer,
+                TitleIntent::RequestTitlePreviewState { input: title },
+            )
+            .is_ok()
         );
     }
 

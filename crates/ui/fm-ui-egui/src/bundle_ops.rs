@@ -11,11 +11,12 @@ use fm_protocol::{
     MAX_PROJECT_BUNDLE_RECENT_CAPACITY, ProjectBundleOperation, ProjectBundleOutcome,
     ProjectBundleRecentState,
 };
+use fm_ui_model::{ControlPermission, InputGate, Refusal};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Msg};
 use crate::theme::{Tone, muted_color};
-use crate::{StudioConnectionStatus, StudioIntent, StudioShell, StudioUiState};
+use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 720.0;
 /// Default recent-projects capacity shown in the add form.
@@ -265,13 +266,18 @@ fn draw_contents(
 
     let needs_edit =
         window.kind.needs_edit() || (window.kind == BundleKind::Relink && window.apply);
-    let ready = state.connection_status == StudioConnectionStatus::Ready && state.view.is_some();
-    let permitted = ready && (!needs_edit || state.can_edit_project);
+    let gate = InputGate::from_control(state.control_gate());
+    let edit_refusal = gate.permission_refusal(ControlPermission::EditProject);
+    let permitted = if needs_edit {
+        edit_refusal.is_none()
+    } else {
+        gate.session_refusal().is_none()
+    };
     let enabled = permitted && !state.project_bundle_pending;
     let reason = if state.project_bundle_pending {
         l.text(Msg::BundleOpsPending)
     } else {
-        unavailable_reason(state, Capability::EditProject)
+        edit_refusal.map_or(Msg::ReasonStateDisallows.en(), Refusal::english)
     };
     let action = l.text(window.kind.title());
     if ui

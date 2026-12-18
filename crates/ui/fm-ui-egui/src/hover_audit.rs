@@ -5217,7 +5217,10 @@ fn audit_scene(scene: Scene) -> Vec<Control> {
     // from the next one, and a third settles popup and area sizes.
     pass(&mut draw, Vec::new());
     context.all_styles_mut(|style| {
-        style.debug.show_interactive_widgets = true;
+        #[cfg(debug_assertions)]
+        {
+            style.debug.show_interactive_widgets = true;
+        }
         // Selectable text is not a control; a label that acts on a click
         // still senses it and stays audited.
         style.interaction.selectable_labels = false;
@@ -5952,7 +5955,10 @@ fn the_audit_detects_a_widget_without_help_and_ignores_egui_chrome() {
     let context = egui::Context::default();
     context.memory_mut(|memory| memory.set_everything_is_visible(true));
     context.all_styles_mut(|style| {
-        style.debug.show_interactive_widgets = true;
+        #[cfg(debug_assertions)]
+        {
+            style.debug.show_interactive_widgets = true;
+        }
         style.interaction.selectable_labels = false;
     });
     let pass = || {

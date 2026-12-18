@@ -18,9 +18,11 @@ use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use fm_ui_egui::safe_areas::SafeAreaGuides;
-use fm_ui_egui::{Appearance, ConsoleKeyProfiles, ConsoleLayout, ShortcutKeyOverrides};
+use fm_ui_egui::ConsoleKeyProfiles;
 use fm_ui_model::i18n::{HourCycle, Language, Locale};
+use fm_ui_model::safe_areas::{SafeAreaGuides, apply_preference, preference_entries};
+use fm_ui_model::shortcut_keys::ShortcutKeyOverrides;
+use fm_ui_model::{Appearance, ConsoleLayout};
 
 /// Environment variable naming the preferences file explicitly.
 pub const PREFERENCES_ENV: &str = "FREEMIX_STUDIO_PREFS";
@@ -143,7 +145,7 @@ impl SavedPreferences {
                 }
                 key if key.starts_with("safe_areas.") => {
                     let mut guides = saved.safe_area_guides.unwrap_or_default();
-                    if fm_ui_egui::safe_areas::apply_preference(&mut guides, key, value) {
+                    if apply_preference(&mut guides, key, value) {
                         saved.safe_area_guides = Some(guides);
                     }
                 }
@@ -218,7 +220,7 @@ impl SavedPreferences {
             }
         }
         if let Some(guides) = self.safe_area_guides {
-            for (key, value) in fm_ui_egui::safe_areas::preference_entries(&guides) {
+            for (key, value) in preference_entries(&guides) {
                 text.push_str(key);
                 text.push_str(" = ");
                 text.push_str(&value);

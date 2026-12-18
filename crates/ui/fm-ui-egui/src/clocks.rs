@@ -7,37 +7,28 @@
 //! Refresh, and every accepted control carries its clock's new reading.
 //! Controls need transition authority, as the daemon's clock control does.
 
-use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use egui::{Button, DragValue, RichText, Ui};
 use fm_protocol::{
     ClockControlOperation, ProductionClockKind, ProductionClockState, ProductionClockStatus,
 };
+use fm_ui_model::production_clock_workflow::{
+    clock_kind_label as kind_label, clock_state_label as state_label, clock_state_tone, draft_nanos,
+};
+use fm_ui_model::{ControlPermission, InputGate};
 
-use crate::gating::{self, Hint};
+pub(crate) use fm_ui_model::production_clock_workflow::{
+    CLOCKS_REFRESH_INTERVAL as REFRESH_INTERVAL, ClocksWindow,
+    MAX_CLOCK_DRAFT_SECONDS as MAX_DRAFT_SECONDS,
+};
+
+use crate::gating::Hint;
 use crate::l10n::{self, Msg};
 use crate::theme::{Tone, card, muted_color, status_chip};
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 640.0;
-/// How often the open window asks for fresh readings.
-const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-/// The largest whole-second value the Set, Adjust, and Preset fields take.
-/// It stays far inside the nanosecond range (`i64::MAX` is about 292 years).
-const MAX_DRAFT_SECONDS: i64 = 86_400;
-
-/// The window's own state: whether it is open, when readings were last
-/// asked for, and one value draft per clock.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ClocksWindow {
-    pub(crate) open: bool,
-    /// When the window last asked for readings; `None` asks on the next
-    /// frame, so opening or reopening always fetches.
-    last_refresh: Option<Instant>,
-    /// The seconds Set, Adjust, and Preset use, per clock name.
-    drafts: BTreeMap<String, i64>,
-}
 
 impl StudioShell {
     /// Draws the Production clocks window while it is open.
@@ -51,13 +42,8 @@ impl StudioShell {
             return;
         }
         let now = Instant::now();
-        if self
-            .clocks
-            .last_refresh
-            .is_none_or(|at| now.duration_since(at) >= REFRESH_INTERVAL)
-        {
+        if self.clocks.should_refresh(now) {
             intents.push(StudioIntent::RequestClocks);
-            self.clocks.last_refresh = Some(now);
         }
         // Readings tick while the window is open even if the rest of the
         // console is idle.
@@ -71,9 +57,7 @@ impl StudioShell {
             |ui| draw_contents(ui, &mut self.clocks, state, intents),
         );
         if close {
-            self.clocks.open = false;
-            // The next opening fetches at once.
-            self.clocks.last_refresh = None;
+            self.clocks.close();
         }
     }
 }
@@ -135,7 +119,7 @@ fn draw_contents(
         .clicked()
     {
         intents.push(StudioIntent::RequestClocks);
-        window.last_refresh = Some(Instant::now());
+        window.mark_refreshed(Instant::now());
     }
 }
 
@@ -240,7 +224,7 @@ fn draw_timer_controls(
         }
     });
     ui.horizontal(|ui| {
-        let draft = window.drafts.entry(clock.name.clone()).or_insert(0);
+        let draft = window.draft_mut(&clock.name);
         ui.add_enabled(
             blocked.is_none(),
             DragValue::new(&mut *draft)
@@ -266,7 +250,7 @@ fn draw_timer_controls(
                 ClockControlOperation::SetPreset as fn(i64) -> ClockControlOperation,
             ),
         ] {
-            let operation = make(draft.saturating_mul(1_000_000_000));
+            let operation = make(draft_nanos(*draft));
             if ui
                 .add_enabled(blocked.is_none(), Button::new(l.text(label)))
                 .hint(l.text(hover), blocked.unwrap_or(""))
@@ -283,50 +267,13 @@ fn draw_timer_controls(
 
 /// Why no timer key works now, in English (see [`l10n::disabled_text`]).
 fn clock_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled() || state.view.is_none() || !state.can_transition
-    {
-        return Some(gating::unavailable_reason(
-            state,
-            gating::Capability::Transition,
-        ));
-    }
-    None
+    InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::Transition)
+        .map(fm_ui_model::Refusal::english)
 }
 
-const fn kind_label(kind: ProductionClockKind) -> Msg {
-    match kind {
-        ProductionClockKind::Timer => Msg::ClocksKindTimer,
-        ProductionClockKind::TimeOfDay => Msg::ClocksKindTimeOfDay,
-        ProductionClockKind::MediaRemaining => Msg::ClocksKindMediaRemaining,
-        ProductionClockKind::Stream => Msg::ClocksKindStream,
-        ProductionClockKind::Recording => Msg::ClocksKindRecording,
-        ProductionClockKind::Replay => Msg::ClocksKindReplay,
-        ProductionClockKind::MultiCorder => Msg::ClocksKindMultiCorder,
-        ProductionClockKind::External => Msg::ClocksKindExternal,
-    }
-}
-
-const fn state_label(state: ProductionClockState) -> Msg {
-    match state {
-        ProductionClockState::Idle => Msg::ClocksStateIdle,
-        ProductionClockState::Running => Msg::ClocksStateRunning,
-        ProductionClockState::Paused => Msg::ClocksStatePaused,
-        ProductionClockState::Expired => Msg::ClocksStateExpired,
-        ProductionClockState::Stopped => Msg::ClocksStateStopped,
-        ProductionClockState::Live => Msg::ClocksStateLive,
-        ProductionClockState::Unavailable => Msg::ClocksStateUnavailable,
-    }
-}
-
-const fn state_tone(state: ProductionClockState) -> Tone {
-    match state {
-        ProductionClockState::Running => Tone::Ready,
-        ProductionClockState::Live => Tone::OnAir,
-        ProductionClockState::Expired | ProductionClockState::Unavailable => Tone::Fault,
-        ProductionClockState::Idle
-        | ProductionClockState::Paused
-        | ProductionClockState::Stopped => Tone::Idle,
-    }
+fn state_tone(state: ProductionClockState) -> Tone {
+    clock_state_tone(state).into()
 }
 
 fn clock_color(clock: &ProductionClockStatus) -> egui::Color32 {

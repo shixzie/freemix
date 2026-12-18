@@ -125,6 +125,10 @@ server. Crashing or restarting the UI must not stop an on-air production.
     technical references.
 15. [Capability matrix](capability-matrix.md) — generated per-profile ledger
     status and acceptance-test evidence.
+16. [Console contract](console-contract.md) — captured Studio control
+    inventory: permissions, payloads, gates, realized state, EN/ES labels,
+    keyboard profiles, MIDI/HID/OSC ingress, hover-audit and screenshot
+    evidence, shared fixtures, and current failures/gaps.
 
 ## 6. Definition of done
 

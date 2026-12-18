@@ -200,6 +200,47 @@ impl Drop for Daemon {
     }
 }
 
+/// Starts a daemon expected to refuse startup, returning its stderr.
+fn start_expect_failure(project: &Path) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_freemixd"))
+        .arg("serve")
+        .arg(project)
+        .env("FREEMIXD_AUTOSAVE_SECONDS", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("daemon unexpectedly stayed running instead of failing startup");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    assert!(
+        !status.success(),
+        "daemon startup should have failed: {stdout}"
+    );
+    assert!(
+        stdout.is_empty(),
+        "failed startup published readiness: {stdout}"
+    );
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        let _ = pipe.read_to_string(&mut stderr);
+    }
+    stderr
+}
+
 fn switch(
     session: &mut TcpSession,
     request_id: &str,
@@ -609,4 +650,284 @@ fn live_project_switch_refuses_permissions_busy_state_overlaps_and_locked_target
     assert_eq!(active_error.code, "project_active");
     assert!(!active_error.retryable);
     assert!(!active.join(".project-switch").exists());
+}
+
+#[test]
+fn live_project_open_to_a_missing_destination_fails_once_and_recovers_without_a_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    let a = directory.path().join("served-a.freemix");
+    let b = directory.path().join("target-b.freemix");
+    save_project(&a, 57, "Show A", false);
+    save_project(&b, 42, "Show B", false);
+
+    let mut daemon = Daemon::start(&a);
+    let mut session = daemon.connect_as(Role::Admin);
+    switch(
+        &mut session,
+        "open-b-before-missing",
+        ProjectSwitchOperation::Open {
+            bundle: b.to_string_lossy().into_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(daemon.wait_exit(), Some(0));
+    assert!(a.join(".project-switch").exists());
+
+    // The published destination disappears before the next start.
+    fs::remove_dir_all(&b).unwrap();
+    let stderr = start_expect_failure(&a);
+    assert!(
+        !stderr.trim().is_empty(),
+        "startup refusal should report why"
+    );
+    assert!(
+        !a.join(".project-switch").exists(),
+        "the one-shot pointer is consumed even when its destination is missing"
+    );
+
+    // Retrying the served path recovers A instead of looping on missing B.
+    let mut restarted = Daemon::start(&a);
+    assert_eq!(restarted.project_id, project_id(57));
+    let session = restarted.connect_as(Role::Admin);
+    assert_eq!(show_name(&session), "Show A");
+    drop(session);
+    assert_eq!(restarted.child.try_wait().unwrap(), None);
+}
+
+#[test]
+fn live_project_switch_ignores_staging_leftovers_and_preserves_exclusive_staging() {
+    let directory = tempfile::tempdir().unwrap();
+    let a = directory.path().join("staging-a.freemix");
+    let b = directory.path().join("staging-b.freemix");
+    save_project(&a, 57, "Show A", false);
+    save_project(&b, 42, "Show B", false);
+    let b_canonical = fs::canonicalize(&b).unwrap();
+
+    // Interruption before publication: marker bytes remain only in a staging
+    // temporary and were never renamed to `.project-switch`.
+    let stale_staging = a.join(".project-switch-tmp-999999");
+    let staged_body = format!(
+        "v=1\noperation=open\ntarget={}\n",
+        b_canonical.to_string_lossy()
+    );
+    fs::write(&stale_staging, &staged_body).unwrap();
+
+    let mut daemon = Daemon::start(&a);
+    let mut session = daemon.connect_as(Role::Admin);
+    assert_eq!(show_name(&session), "Show A");
+    assert!(!a.join(".project-switch").exists());
+
+    // Leftover staging files matching this daemon's pid, including the next
+    // sequence candidate, must not be overwritten or deleted by publication.
+    let pid = daemon.child.id();
+    let old_style = a.join(format!(".project-switch-tmp-{pid}"));
+    let next_sequence = a.join(format!(".project-switch-tmp-{pid}-0"));
+    fs::write(&old_style, b"leftover-old").unwrap();
+    fs::write(&next_sequence, b"leftover-sequenced").unwrap();
+
+    let response = switch(
+        &mut session,
+        "open-b-despite-staging-leftovers",
+        ProjectSwitchOperation::Open {
+            bundle: b.to_string_lossy().into_owned(),
+        },
+    )
+    .unwrap();
+    assert_eq!(response.kind, ProjectSwitchKind::Open);
+    assert_eq!(response.target_bundle, b_canonical.to_string_lossy());
+    assert_eq!(daemon.wait_exit(), Some(0));
+    assert_eq!(fs::read(&stale_staging).unwrap(), staged_body.as_bytes());
+    assert_eq!(fs::read(&old_style).unwrap(), b"leftover-old");
+    assert_eq!(fs::read(&next_sequence).unwrap(), b"leftover-sequenced");
+    assert_eq!(
+        fs::read_to_string(a.join(".project-switch")).unwrap(),
+        staged_body
+    );
+}
+
+#[test]
+fn live_project_switch_applies_markers_left_by_interruption_after_publication() {
+    let directory = tempfile::tempdir().unwrap();
+
+    // A restore marker published before a crash, with newer autosave state
+    // and an unapplied journal that must not shadow it.
+    let restore = directory.path().join("restore-crash.freemix");
+    save_project(&restore, 57, "Restore Original", false);
+    let store = ProjectStore::new(&restore).unwrap();
+    store
+        .write_autosave(&stored_project(57, "Restore After Crash", false), 5)
+        .unwrap();
+    store
+        .append_batch(&MutationBatch::new(1, 0, 1, b"unapplied".to_vec()))
+        .unwrap();
+    fs::write(restore.join(".project-switch"), b"v=1\noperation=restore\n").unwrap();
+    let restored_daemon = Daemon::start(&restore);
+    assert_eq!(restored_daemon.project_id, project_id(57));
+    let restored_session = restored_daemon.connect_as(Role::Admin);
+    assert_eq!(show_name(&restored_session), "Restore After Crash");
+    assert!(!restore.join(".project-switch").exists());
+    drop(restored_session);
+
+    // A reload marker published before a crash is consumed at the next start.
+    let reload = directory.path().join("reload-crash.freemix");
+    save_project(&reload, 58, "Reload Before", false);
+    rewrite_name(&reload, "Reload After");
+    fs::write(reload.join(".project-switch"), b"v=1\noperation=reload\n").unwrap();
+    let reloaded_daemon = Daemon::start(&reload);
+    assert_eq!(reloaded_daemon.project_id, project_id(58));
+    let reloaded_session = reloaded_daemon.connect_as(Role::Admin);
+    assert_eq!(show_name(&reloaded_session), "Reload After");
+    assert!(!reload.join(".project-switch").exists());
+    drop(reloaded_session);
+}
+
+#[test]
+fn live_project_switch_failed_startup_clears_unusable_markers_without_a_restart_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    let traversal_target = std::env::temp_dir().join("..").join("escape.freemix");
+    let long_target =
+        std::env::temp_dir().join("a".repeat(fm_protocol::MAX_PROJECT_BUNDLE_PATH_BYTES + 1));
+    let cases = [
+        (
+            "restore-without-autosave.freemix",
+            b"v=1\noperation=restore\n".to_vec(),
+        ),
+        (
+            "invalid-operation.freemix",
+            b"v=1\noperation=swap\n".to_vec(),
+        ),
+        ("truncated.freemix", b"v=1\noperation=".to_vec()),
+        (
+            "relative-target.freemix",
+            b"v=1\noperation=open\ntarget=relative.freemix\n".to_vec(),
+        ),
+        (
+            "traversal-target.freemix",
+            format!(
+                "v=1\noperation=open\ntarget={}\n",
+                traversal_target.to_string_lossy()
+            )
+            .into_bytes(),
+        ),
+        (
+            "overlong-target.freemix",
+            format!(
+                "v=1\noperation=open\ntarget={}\n",
+                long_target.to_string_lossy()
+            )
+            .into_bytes(),
+        ),
+        (
+            "extra-fields.freemix",
+            b"v=1\noperation=open\ntarget=/tmp/x\nextra=1\n".to_vec(),
+        ),
+    ];
+    for (name, marker) in cases {
+        let bundle = directory.path().join(name);
+        save_project(&bundle, 57, "Recoverable Show", false);
+        fs::write(bundle.join(".project-switch"), &marker).unwrap();
+
+        let stderr = start_expect_failure(&bundle);
+        assert!(!stderr.trim().is_empty());
+        assert!(
+            !bundle.join(".project-switch").exists(),
+            "{name}: failed startup leaves no poison marker"
+        );
+
+        let recovered = Daemon::start(&bundle);
+        assert_eq!(recovered.project_id, project_id(57));
+        let session = recovered.connect_as(Role::Admin);
+        assert_eq!(show_name(&session), "Recoverable Show");
+        drop(session);
+    }
+}
+
+#[test]
+fn live_project_open_to_an_unusable_target_fails_once_and_recovers_without_a_loop() {
+    let directory = tempfile::tempdir().unwrap();
+    let cases = ["corrupt-manifest", "missing-manifest"];
+    for label in cases {
+        let a = directory.path().join(format!("{label}-a.freemix"));
+        let b = directory.path().join(format!("{label}-b.freemix"));
+        save_project(&a, 57, "Show A", false);
+        save_project(&b, 42, "Show B", false);
+
+        let mut daemon = Daemon::start(&a);
+        let mut session = daemon.connect_as(Role::Admin);
+        switch(
+            &mut session,
+            &format!("open-b-{label}"),
+            ProjectSwitchOperation::Open {
+                bundle: b.to_string_lossy().into_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(daemon.wait_exit(), Some(0));
+        assert!(a.join(".project-switch").exists());
+
+        // The published destination exists but is no longer a valid bundle.
+        let manifest = b.join("project.json");
+        if label == "corrupt-manifest" {
+            fs::write(&manifest, b"{not a manifest").unwrap();
+        } else {
+            fs::remove_file(&manifest).unwrap();
+        }
+        let stderr = start_expect_failure(&a);
+        assert!(
+            !stderr.trim().is_empty(),
+            "{label}: startup refusal should report why"
+        );
+        assert!(
+            !a.join(".project-switch").exists(),
+            "{label}: the one-shot pointer is consumed before the unusable target is rejected"
+        );
+        if label == "corrupt-manifest" {
+            assert_eq!(fs::read(&manifest).unwrap(), b"{not a manifest");
+        } else {
+            assert!(!manifest.exists());
+        }
+
+        // Retrying the served path recovers A instead of failing on B again.
+        let mut recovered = Daemon::start(&a);
+        assert_eq!(recovered.project_id, project_id(57), "{label}");
+        let session = recovered.connect_as(Role::Admin);
+        assert_eq!(show_name(&session), "Show A", "{label}");
+        drop(session);
+        assert_eq!(recovered.child.try_wait().unwrap(), None, "{label}");
+    }
+}
+
+#[test]
+fn live_project_restore_with_corrupt_autosave_consumes_marker_once_and_recovers() {
+    let directory = tempfile::tempdir().unwrap();
+    let bundle = directory.path().join("restore-corrupt.freemix");
+    save_project(&bundle, 57, "Durable Show", false);
+    let store = ProjectStore::new(&bundle).unwrap();
+    let written = store
+        .write_autosave(&stored_project(57, "Corrupt Autosave", false), 5)
+        .unwrap();
+    fs::write(&written.path, b"{not a manifest").unwrap();
+    fs::write(bundle.join(".project-switch"), b"v=1\noperation=restore\n").unwrap();
+
+    let stderr = start_expect_failure(&bundle);
+    assert!(!stderr.trim().is_empty());
+    assert!(
+        !bundle.join(".project-switch").exists(),
+        "failed restore consumes its one-shot marker"
+    );
+    assert_eq!(
+        fs::read(&written.path).unwrap(),
+        b"{not a manifest",
+        "failed restore leaves the rejected autosave untouched"
+    );
+    let durable = store.load().unwrap();
+    assert_eq!(durable.project().name(), "Durable Show");
+    assert_eq!(durable.position().revision, 0);
+
+    let mut recovered = Daemon::start(&bundle);
+    assert_eq!(recovered.project_id, project_id(57));
+    let session = recovered.connect_as(Role::Admin);
+    assert_eq!(show_name(&session), "Durable Show");
+    drop(session);
+    assert_eq!(recovered.child.try_wait().unwrap(), None);
 }

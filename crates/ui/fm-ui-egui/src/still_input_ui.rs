@@ -22,6 +22,7 @@ use fm_protocol::{
     WireStillSource,
 };
 use fm_types::{FrameRate, InputId, OutputScaling};
+use fm_ui_model::playback_workflow::PageIntent;
 use fm_ui_model::{ClientView, StillInputStatus};
 
 use crate::StudioIntent;
@@ -565,6 +566,24 @@ pub(crate) fn page_text(still: &StillInputStatus) -> String {
     }
 }
 
+/// Resolves one slideshow page step through the playback workflow before
+/// emitting it.
+fn push_page(
+    intents: &mut Vec<StudioIntent>,
+    state: &StudioUiState,
+    input: InputId,
+    navigation: PagedNavigation,
+) {
+    let gate = crate::media_transport::playback_gate(state);
+    let context = crate::media_transport::playback_context(state);
+    if let Ok(intent) = gate.resolve_page(context, PageIntent::new(input, navigation)) {
+        intents.push(StudioIntent::PageNavigate {
+            input: intent.input,
+            navigation: intent.navigation,
+        });
+    }
+}
+
 /// One slideshow's panel: the step keys, the slide on air, and the strip.
 /// `block` is why stepping is unavailable, if it is.
 #[allow(clippy::too_many_lines)]
@@ -579,9 +598,6 @@ pub(crate) fn draw_slideshow_panel(
 ) {
     let enabled = block.is_none() && still.status.page.count > 0;
     let reason = block.unwrap_or(Msg::StReasonNoSlides.en());
-    let mut navigate = |navigation| {
-        intents.push(StudioIntent::PageNavigate { input, navigation });
-    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new(name).strong().color(text_color()));
@@ -600,7 +616,7 @@ pub(crate) fn draw_slideshow_panel(
             .hint(l.text(Msg::StFirstHover), reason)
             .clicked()
         {
-            navigate(PagedNavigation::First);
+            push_page(intents, state, input, PagedNavigation::First);
         }
         if add_icon_button(
             ui,
@@ -612,7 +628,7 @@ pub(crate) fn draw_slideshow_panel(
         .hint(l.text(Msg::StPreviousHover), reason)
         .clicked()
         {
-            navigate(PagedNavigation::Previous);
+            push_page(intents, state, input, PagedNavigation::Previous);
         }
         if add_icon_button(
             ui,
@@ -624,14 +640,14 @@ pub(crate) fn draw_slideshow_panel(
         .hint(l.text(Msg::StNextHover), reason)
         .clicked()
         {
-            navigate(PagedNavigation::Next);
+            push_page(intents, state, input, PagedNavigation::Next);
         }
         if ui
             .add_enabled(enabled, key(l.text(Msg::StLast)))
             .hint(l.text(Msg::StLastHover), reason)
             .clicked()
         {
-            navigate(PagedNavigation::Last);
+            push_page(intents, state, input, PagedNavigation::Last);
         }
         let label = if still.status.label.is_empty() {
             l.text(Msg::StNoSlide).to_owned()
@@ -696,10 +712,7 @@ pub(crate) fn draw_slideshow_panel(
                         )
                         .clicked()
                     {
-                        intents.push(StudioIntent::PageNavigate {
-                            input,
-                            navigation: PagedNavigation::Goto(*index),
-                        });
+                        push_page(intents, state, input, PagedNavigation::Goto(*index));
                     }
                 }
             });

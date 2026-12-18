@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "freemix-rune-probe"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Research probe only: clone anomalyco/rune at
+# d72137dd89095dedbe59e677477ad34992bc52a0 beside this repository, apply
+# ../rune-compatibility.patch, and run `cargo +1.97.0 test` here.
+rune = { path = "../../../../rune/crates/rune", default-features = false, features = ["a11y-tree", "headless", "text-edit", "text-full", "virtual-list"] }
+rune-runtime = { path = "../../../../rune/crates/rune-runtime", default-features = false, features = ["test-helpers"] }
+fm-ui-model = { path = "../../../crates/ui/fm-ui-model" }
+fm-protocol = { path = "../../../crates/foundation/fm-protocol" }
+fm-types = { path = "../../../crates/foundation/fm-types" }

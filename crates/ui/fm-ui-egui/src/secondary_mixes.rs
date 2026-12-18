@@ -10,39 +10,15 @@
 //! operations.
 
 use egui::{ComboBox, RichText, TextEdit};
-use fm_protocol::{
-    AutoTransitionKind, WireInputId, WireMixNumber, WireSecondaryMixConfig, WireSecondaryMixMode,
-    WireSecondaryMixSource, WireSecondaryMixState,
+use fm_protocol::{AutoTransitionKind, WireMixNumber, WireSecondaryMixMode};
+use fm_ui_model::secondary_mix_workflow::{
+    SecondaryMixDraft, live_text, mode_text, selected_tbar_mix, source_text,
 };
 
-use crate::l10n::{Locale, Msg};
+use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::l10n::Msg;
 use crate::theme::{AMBER, section_label};
-use crate::{StudioIntent, StudioShell, StudioUiState};
-
-/// Matches the protocol's secondary-mix name bound.
-const MAX_SECONDARY_MIX_NAME_BYTES: usize = 128;
-
-/// One unsaved mix form.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SecondaryMixDraft {
-    pub(crate) number: u8,
-    pub(crate) name: String,
-    pub(crate) mode: WireSecondaryMixMode,
-    pub(crate) program: String,
-    pub(crate) preview: String,
-}
-
-impl Default for SecondaryMixDraft {
-    fn default() -> Self {
-        Self {
-            number: 2,
-            name: "Mix 2".to_owned(),
-            mode: WireSecondaryMixMode::PreviewProgram,
-            program: String::new(),
-            preview: String::new(),
-        }
-    }
-}
+use crate::{ControlPermission, StudioIntent, StudioShell, StudioUiState};
 
 /// The Secondary mixes dialog's open state and unsaved form.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -69,83 +45,6 @@ impl Default for SecondaryMixesDialog {
     }
 }
 
-impl SecondaryMixDraft {
-    /// A draft loaded from one configured mix.
-    pub(crate) fn from_config(config: &WireSecondaryMixConfig) -> Self {
-        Self {
-            number: config.number.number(),
-            name: config.name.clone(),
-            mode: config.mode,
-            program: source_text(config.program),
-            preview: config.preview.map_or_else(String::new, source_text),
-        }
-    }
-
-    /// The configuration this form describes, or why it is not yet valid.
-    pub(crate) fn config(&self) -> Result<WireSecondaryMixConfig, &'static str> {
-        let number = WireMixNumber::new(self.number).ok_or("Mix number must be 2 through 16")?;
-        if number.is_main() {
-            return Err("Main is not a secondary mix");
-        }
-        let name = self.name.trim();
-        if name.is_empty() {
-            return Err("Mix name must not be empty");
-        }
-        if name.len() > MAX_SECONDARY_MIX_NAME_BYTES {
-            return Err("Mix name is too long");
-        }
-        let program =
-            parse_source(&self.program).ok_or("Program source must be input:<id> or mix:<n>")?;
-        let preview = match self.mode {
-            WireSecondaryMixMode::PreviewProgram => Some(
-                parse_source(&self.preview)
-                    .ok_or("Preview source must be input:<id> or mix:<n>")?,
-            ),
-            WireSecondaryMixMode::OutputOnly => None,
-        };
-        if preview == Some(program) {
-            return Err("Preview must differ from Program");
-        }
-        Ok(WireSecondaryMixConfig {
-            number,
-            name: name.to_owned(),
-            mode: self.mode,
-            program,
-            preview,
-        })
-    }
-}
-
-fn parse_source(value: &str) -> Option<WireSecondaryMixSource> {
-    if let Some(input) = value.trim().strip_prefix("input:") {
-        let input = input.parse::<u128>().ok()?;
-        return Some(WireSecondaryMixSource::Input(WireInputId::new(
-            core::num::NonZeroU128::new(input)?,
-        )));
-    }
-    if let Some(mix) = value.trim().strip_prefix("mix:") {
-        return Some(WireSecondaryMixSource::Mix(WireMixNumber::new(
-            mix.parse::<u8>().ok()?,
-        )?));
-    }
-    None
-}
-
-fn source_text(source: WireSecondaryMixSource) -> String {
-    match source {
-        WireSecondaryMixSource::Input(input) => format!("input:{}", input.get().get()),
-        WireSecondaryMixSource::Mix(number) => format!("mix:{}", number.number()),
-    }
-}
-
-fn mode_text(l: Locale, mode: WireSecondaryMixMode) -> String {
-    l.text(match mode {
-        WireSecondaryMixMode::PreviewProgram => Msg::SecondaryMixPreviewProgram,
-        WireSecondaryMixMode::OutputOnly => Msg::SecondaryMixOutputOnly,
-    })
-    .to_owned()
-}
-
 impl StudioShell {
     /// Opens the Secondary mixes dialog.
     pub(crate) fn open_secondary_mixes(&mut self, state: &StudioUiState) {
@@ -155,12 +54,9 @@ impl StudioShell {
         if self.secondary_mixes.draft.program.is_empty()
             && let Some(view) = state.view.as_ref()
         {
-            if let Some(first) = view.inputs.first() {
-                self.secondary_mixes.draft.program = format!("input:{}", first.get().get());
-            }
-            if let Some(second) = view.inputs.get(1) {
-                self.secondary_mixes.draft.preview = format!("input:{}", second.get().get());
-            }
+            self.secondary_mixes
+                .draft
+                .fill_defaults_from_inputs(&view.inputs);
         }
     }
 
@@ -177,6 +73,13 @@ impl StudioShell {
         }
         let l = self.locale;
         let frames = self.transition_duration_frames;
+        let gate = state.control_gate();
+        let transition_enabled = gate.transition_available();
+        let edit_enabled = gate
+            .control_refusal(ControlPermission::EditProject)
+            .is_none();
+        let transition_reason = unavailable_reason(state, Capability::Transition);
+        let edit_reason = unavailable_reason(state, Capability::EditProject);
         let mut open = self.secondary_mixes.open;
         egui::Window::new(l.text(Msg::SecondaryMixesTitle))
             .open(&mut open)
@@ -216,10 +119,10 @@ impl StudioShell {
                     ui.horizontal(|ui| {
                         let cut = ui
                             .add_enabled(
-                                state.can_transition,
+                                transition_enabled,
                                 egui::Button::new(l.text(Msg::SecondaryMixCut)),
                             )
-                            .on_hover_text(l.text(Msg::SecondaryMixCutHover));
+                            .hint(l.text(Msg::SecondaryMixCutHover), transition_reason);
                         if cut.clicked() {
                             intents.push(StudioIntent::SecondaryMixCut {
                                 number: config.number,
@@ -227,10 +130,10 @@ impl StudioShell {
                         }
                         let fade = ui
                             .add_enabled(
-                                state.can_transition,
+                                transition_enabled,
                                 egui::Button::new(l.text(Msg::SecondaryMixFade)),
                             )
-                            .on_hover_text(l.text(Msg::SecondaryMixFadeHover));
+                            .hint(l.text(Msg::SecondaryMixFadeHover), transition_reason);
                         if fade.clicked() {
                             intents.push(StudioIntent::SecondaryMixTransition {
                                 number: config.number,
@@ -240,10 +143,10 @@ impl StudioShell {
                         }
                         let to_black = ui
                             .add_enabled(
-                                state.can_transition,
+                                transition_enabled,
                                 egui::Button::new(l.text(Msg::SecondaryMixFadeBlack)),
                             )
-                            .on_hover_text(l.text(Msg::SecondaryMixFadeBlackHover));
+                            .hint(l.text(Msg::SecondaryMixFadeBlackHover), transition_reason);
                         if to_black.clicked() {
                             intents.push(StudioIntent::SecondaryMixFadeToBlack {
                                 number: config.number,
@@ -253,10 +156,10 @@ impl StudioShell {
                         }
                         let to_live = ui
                             .add_enabled(
-                                state.can_transition,
+                                transition_enabled,
                                 egui::Button::new(l.text(Msg::SecondaryMixFadeLive)),
                             )
-                            .on_hover_text(l.text(Msg::SecondaryMixFadeLiveHover));
+                            .hint(l.text(Msg::SecondaryMixFadeLiveHover), transition_reason);
                         if to_live.clicked() {
                             intents.push(StudioIntent::SecondaryMixFadeToBlack {
                                 number: config.number,
@@ -271,10 +174,10 @@ impl StudioShell {
                         }
                         let remove = ui
                             .add_enabled(
-                                state.can_edit_project,
+                                edit_enabled,
                                 egui::Button::new(l.text(Msg::SecondaryMixRemove)),
                             )
-                            .on_hover_text(l.text(Msg::SecondaryMixRemoveHover));
+                            .hint(l.text(Msg::SecondaryMixRemoveHover), edit_reason);
                         if remove.clicked() {
                             intents.push(StudioIntent::ClearSecondaryMix {
                                 number: config.number,
@@ -318,10 +221,10 @@ impl StudioShell {
                 ui.horizontal(|ui| {
                     let save = ui
                         .add_enabled(
-                            state.can_edit_project,
+                            edit_enabled,
                             egui::Button::new(l.text(Msg::SecondaryMixSave)),
                         )
-                        .on_hover_text(l.text(Msg::SecondaryMixSaveHover));
+                        .hint(l.text(Msg::SecondaryMixSaveHover), edit_reason);
                     if save.clicked() {
                         match draft.config() {
                             Ok(config) => {
@@ -333,20 +236,14 @@ impl StudioShell {
                             Err(error) => self.secondary_mixes.error = Some(error.to_owned()),
                         }
                     }
-                    if !state.can_edit_project {
+                    if !edit_enabled {
                         ui.label(RichText::new(l.text(Msg::SecondaryMixEditLocked)).small());
                     }
                 });
                 ui.separator();
                 ui.label(section_label(l.text(Msg::SecondaryMixTBar)));
                 let dialog = &mut self.secondary_mixes;
-                if dialog.tbar_mix.is_none()
-                    || !mixes
-                        .iter()
-                        .any(|config| Some(config.number) == dialog.tbar_mix)
-                {
-                    dialog.tbar_mix = mixes.first().map(|config| config.number);
-                }
+                dialog.tbar_mix = selected_tbar_mix(dialog.tbar_mix, mixes);
                 ui.horizontal(|ui| {
                     ComboBox::from_label(l.text(Msg::SecondaryMixTBarMix))
                         .selected_text(
@@ -377,13 +274,14 @@ impl StudioShell {
                         .on_hover_text(l.text(Msg::SecondaryMixTBarPositionHover));
                 });
                 let target = dialog.tbar_mix;
+                let tbar_enabled = transition_enabled && target.is_some();
                 ui.horizontal(|ui| {
                     let start = ui
                         .add_enabled(
-                            state.can_transition && target.is_some(),
+                            tbar_enabled,
                             egui::Button::new(l.text(Msg::SecondaryMixTBarStart)),
                         )
-                        .on_hover_text(l.text(Msg::SecondaryMixTBarStartHover));
+                        .hint(l.text(Msg::SecondaryMixTBarStartHover), transition_reason);
                     if start.clicked()
                         && let Some(number) = target
                     {
@@ -394,10 +292,10 @@ impl StudioShell {
                     }
                     let set = ui
                         .add_enabled(
-                            state.can_transition && target.is_some(),
+                            tbar_enabled,
                             egui::Button::new(l.text(Msg::SecondaryMixTBarSet)),
                         )
-                        .on_hover_text(l.text(Msg::SecondaryMixTBarSetHover));
+                        .hint(l.text(Msg::SecondaryMixTBarSetHover), transition_reason);
                     if set.clicked()
                         && let Some(number) = target
                         && let Some(position) =
@@ -407,10 +305,10 @@ impl StudioShell {
                     }
                     let commit = ui
                         .add_enabled(
-                            state.can_transition && target.is_some(),
+                            tbar_enabled,
                             egui::Button::new(l.text(Msg::SecondaryMixTBarCommit)),
                         )
-                        .on_hover_text(l.text(Msg::SecondaryMixTBarCommitHover));
+                        .hint(l.text(Msg::SecondaryMixTBarCommitHover), transition_reason);
                     if commit.clicked()
                         && let Some(number) = target
                     {
@@ -418,10 +316,10 @@ impl StudioShell {
                     }
                     let cancel = ui
                         .add_enabled(
-                            state.can_transition && target.is_some(),
+                            tbar_enabled,
                             egui::Button::new(l.text(Msg::SecondaryMixTBarCancel)),
                         )
-                        .on_hover_text(l.text(Msg::SecondaryMixTBarCancelHover));
+                        .hint(l.text(Msg::SecondaryMixTBarCancelHover), transition_reason);
                     if cancel.clicked()
                         && let Some(number) = target
                     {
@@ -433,60 +331,5 @@ impl StudioShell {
                 }
             });
         self.secondary_mixes.open = open;
-    }
-}
-
-fn live_text(state: &WireSecondaryMixState) -> String {
-    format!(
-        "live {} / {} · {}/{}",
-        state.program.map_or_else(|| "-".to_owned(), source_text),
-        state.preview.map_or_else(|| "-".to_owned(), source_text),
-        state.numerator,
-        state.denominator,
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_draft_builds_the_exact_configuration() {
-        let draft = SecondaryMixDraft {
-            number: 3,
-            name: "  Guest mix  ".into(),
-            mode: WireSecondaryMixMode::PreviewProgram,
-            program: "input:7".into(),
-            preview: "mix:2".into(),
-        };
-        assert_eq!(
-            draft.config().unwrap(),
-            WireSecondaryMixConfig {
-                number: WireMixNumber::new(3).unwrap(),
-                name: "Guest mix".into(),
-                mode: WireSecondaryMixMode::PreviewProgram,
-                program: WireSecondaryMixSource::Input(WireInputId::new(
-                    core::num::NonZeroU128::new(7).unwrap()
-                )),
-                preview: Some(WireSecondaryMixSource::Mix(WireMixNumber::new(2).unwrap())),
-            }
-        );
-    }
-
-    #[test]
-    fn a_draft_refuses_main_missing_sources_and_preview_equals_program() {
-        let mut draft = SecondaryMixDraft {
-            number: 1,
-            ..SecondaryMixDraft::default()
-        };
-        assert!(draft.config().is_err());
-        draft.number = 2;
-        draft.program = "input:0".into();
-        assert!(draft.config().is_err());
-        draft.program = "input:1".into();
-        draft.preview = "input:1".into();
-        assert!(draft.config().is_err());
-        draft.mode = WireSecondaryMixMode::OutputOnly;
-        assert_eq!(draft.config().unwrap().preview, None);
     }
 }

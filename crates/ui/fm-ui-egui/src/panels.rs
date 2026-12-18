@@ -2,16 +2,14 @@
 //! Stinger slot cards, and their pure presentation helpers.
 
 use core::fmt::Write as _;
-use core::num::NonZeroU128;
-
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
 };
-use fm_protocol::{StingerReadiness, StreamStatusMessage, StreamStatusSample, WireStingerSlotId};
-use fm_ui_model::{StingerStatus, StreamStatus};
+use fm_protocol::{StingerReadiness, WireStingerSlotId};
+use fm_ui_model::StingerStatus;
 
 use crate::gating::{Capability, unavailable_reason};
-use crate::l10n::{self, Arg, Locale, Msg, frames};
+use crate::l10n::{self, Arg, Msg, frames};
 use crate::stinger_config::{self, StingerEditor};
 use crate::theme::{
     AMBER, ERROR, PREVIEW, Tone, accent_color, border_color, border_strong_color, caption, elided,
@@ -19,10 +17,9 @@ use crate::theme::{
     widget_hover_color,
 };
 use crate::{
-    RecordingAction, StudioConnectionStatus, StudioIntent, StudioShell, StudioUiState,
-    TransitionGate, outputs, transition_availability,
+    RecordingAction, StudioIntent, StudioShell, StudioUiState, TransitionGate, outputs,
+    transition_availability,
 };
-use fm_ui_model::i18n::FailedOutput;
 
 pub(crate) const STREAMS_NONE_CONFIGURED: &str = Msg::StreamsNoneConfigured.en();
 
@@ -41,84 +38,9 @@ impl StudioShell {
     }
 }
 
-/// Operator-facing recording status derived only from the replicated desired
-/// flag; it is never an optimistic local guess.
-pub(crate) const fn recording_status_label(desired: bool) -> &'static str {
-    if desired {
-        Msg::Recording.en()
-    } else {
-        Msg::Stopped.en()
-    }
-}
-
-/// Pure placeholder decision: connected with a view but no configured streams.
-pub(crate) const fn streams_show_none_configured(
-    connection_status: StudioConnectionStatus,
-    has_view: bool,
-    streams: &[StreamStatus],
-) -> bool {
-    matches!(connection_status, StudioConnectionStatus::Ready) && has_view && streams.is_empty()
-}
-
-/// Finds the latest lossy status sample for one roster target, if any.
-pub(crate) fn latest_stream_sample(
-    status: Option<&StreamStatusMessage>,
-    target: NonZeroU128,
-) -> Option<&StreamStatusSample> {
-    status.and_then(|message| {
-        message
-            .samples
-            .iter()
-            .find(|sample| sample.target.get() == target)
-    })
-}
-
-/// The transport diagnostics under a stream row's tooltip, in the console
-/// language: link state and counters from the latest sample, any failure
-/// code, and local HLS playlist health. Without a sample it says so; the
-/// row's own first tooltip line already names the desired and realized
-/// state.
-pub(crate) fn stream_row_text(l: Locale, sample: Option<&StreamStatusSample>) -> String {
-    let Some(sample) = sample else {
-        return l.text(Msg::StreamDiagNoSample).to_owned();
-    };
-    let mut text = l.format(
-        Msg::StreamDiagTransport,
-        &[
-            (
-                "link",
-                Arg::Str(l.text(if sample.connected {
-                    Msg::StreamDiagConnected
-                } else {
-                    Msg::StreamDiagDisconnected
-                })),
-            ),
-            ("bytes", Arg::Str(&l.bytes(sample.muxed_bytes))),
-            ("queued", Arg::Count(sample.enqueued_pairs)),
-            ("dropped", Arg::Count(sample.dropped_pairs)),
-        ],
-    );
-    if let Some(failure) = &sample.failure {
-        text.push('\n');
-        let reason = l.output_failure(failure, FailedOutput::Stream);
-        text.push_str(&l.format(Msg::StreamDiagFailure, &[("failure", Arg::Str(&reason))]));
-    }
-    if let Some(local) = sample.local {
-        text.push('\n');
-        text.push_str(&l.format(
-            Msg::StreamDiagLocal,
-            &[
-                ("count", Arg::from(local.segments)),
-                (
-                    "target",
-                    Arg::Str(&l.seconds_tenths(u64::from(local.target_duration_ms))),
-                ),
-                ("free", Arg::Str(&l.bytes(local.free_bytes))),
-            ],
-        ));
-    }
-    text
-}
+pub(crate) use fm_ui_model::output_presentation::{
+    latest_stream_sample, stream_diagnostics_text as stream_row_text, streams_show_none_configured,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StingerSlotPresentation {

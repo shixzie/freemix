@@ -6,7 +6,7 @@ use fm_protocol::{
     AutoTransitionKind, ManualTransitionKind, ManualTransitionPosition, OverlayTransitionKind,
     TransitionFavoriteEffect, TransitionFavoriteStatus, WireStingerSlotId,
 };
-use fm_ui_model::ManualTransitionStatus;
+use fm_ui_model::{ControlPermission, InputGate, ManualTransitionStatus};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
@@ -179,26 +179,7 @@ pub const fn manual_kind_for(
 /// The step `PgUp` and `PgDn` move an active T-bar by, in basis points.
 pub const T_BAR_KEY_STEP_BASIS_POINTS: i32 = 1_000;
 
-/// One T-bar gesture. The lever, the console keys, and an external
-/// controller all reduce to these, so each sends the same commands for the
-/// same move (SW-001, SW-004).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TBarGesture {
-    /// Start a manual transition of this kind.
-    Start(ManualTransitionKind),
-    /// Move the lever to `position`, first starting `kind` when no manual
-    /// transition is active.
-    MoveTo {
-        kind: ManualTransitionKind,
-        position: ManualTransitionPosition,
-    },
-    /// Move the active lever by this many basis points; negative reverses.
-    Step(i32),
-    /// Commit the active manual transition.
-    Commit,
-    /// Cancel the active manual transition.
-    Cancel,
-}
+pub use fm_ui_model::manual_transition::{TBarGesture, desired_manual_position};
 
 /// The intents one T-bar `gesture` sends against the replicated `desired`
 /// manual transition and the session's `availability`.
@@ -208,43 +189,10 @@ pub fn t_bar_intents(
     availability: ManualTransitionAvailability,
     gesture: TBarGesture,
 ) -> Vec<StudioIntent> {
-    let current = desired_manual_position(desired);
-    let active = availability.active_controls;
-    match gesture {
-        TBarGesture::Start(kind) if availability.start => {
-            vec![StudioIntent::StartManualTransition { kind }]
-        }
-        TBarGesture::MoveTo { position, .. } if active => {
-            if position == current {
-                Vec::new()
-            } else {
-                vec![StudioIntent::SetManualTransitionPosition { position }]
-            }
-        }
-        TBarGesture::MoveTo { kind, position } if availability.start => {
-            let mut intents = vec![StudioIntent::StartManualTransition { kind }];
-            if position != ManualTransitionPosition::START {
-                intents.push(StudioIntent::SetManualTransitionPosition { position });
-            }
-            intents
-        }
-        TBarGesture::Step(delta) if active => {
-            let target = (i32::from(current.basis_points()) + delta)
-                .clamp(0, i32::from(ManualTransitionPosition::MAX));
-            match u16::try_from(target)
-                .ok()
-                .and_then(ManualTransitionPosition::new)
-            {
-                Some(position) if position != current => {
-                    vec![StudioIntent::SetManualTransitionPosition { position }]
-                }
-                _ => Vec::new(),
-            }
-        }
-        TBarGesture::Commit if active => vec![StudioIntent::CommitManualTransition],
-        TBarGesture::Cancel if active => vec![StudioIntent::CancelManualTransition],
-        _ => Vec::new(),
-    }
+    fm_ui_model::manual_transition::t_bar_intents(desired, availability, gesture)
+        .into_iter()
+        .map(StudioIntent::from)
+        .collect()
 }
 
 /// The T-bar gesture a bare console key performs: `T` starts the selected
@@ -264,13 +212,8 @@ pub const fn t_bar_key_gesture(key: egui::Key, kind: ManualTransitionKind) -> Op
 /// The overlay transition after `kind` in [`OverlayTransitionKind::ALL`],
 /// wrapping from the last motion back to Cut.
 #[must_use]
-pub fn next_overlay_transition(kind: OverlayTransitionKind) -> OverlayTransitionKind {
-    let all = OverlayTransitionKind::ALL;
-    let index = all
-        .iter()
-        .position(|candidate| *candidate == kind)
-        .unwrap_or(0);
-    all[(index + 1) % all.len()]
+pub const fn next_overlay_transition(kind: OverlayTransitionKind) -> OverlayTransitionKind {
+    fm_ui_model::overlay_workflow::next_overlay_transition(kind)
 }
 
 /// The key label of a favourite's effect (`CUBE ZOOM`, `STING 1`).
@@ -304,7 +247,7 @@ fn effect_text(
 pub(crate) const fn favorite_intent(favorite: TransitionFavoriteStatus) -> StudioIntent {
     let duration_frames = favorite.duration_frames;
     match favorite.effect {
-        TransitionFavoriteEffect::Cut => StudioIntent::Cut,
+        TransitionFavoriteEffect::Cut => StudioIntent::cut(),
         TransitionFavoriteEffect::Mix(kind) => StudioIntent::Transition {
             kind,
             duration_frames,
@@ -330,8 +273,9 @@ fn draw_favorites(
     let l = l10n::locale(ui.ctx());
     let availability = transition_availability(TransitionGate::from_state(state));
     let reason = unavailable_reason(state, Capability::Transition);
-    let assign_enabled =
-        state.connection_status.controls_enabled() && state.view.is_some() && state.can_transition;
+    let assign_enabled = InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::Transition)
+        .is_none();
     let favorites = state
         .view
         .as_ref()
@@ -461,7 +405,7 @@ pub(crate) fn draw_favorite_t_bar_start(
         .clicked()
     {
         *t_bar_kind = kind;
-        intents.push(StudioIntent::StartManualTransition { kind });
+        intents.push(StudioIntent::start_manual_transition(kind));
         ui.close();
     }
 }
@@ -700,10 +644,7 @@ pub(crate) fn draw_transition_column(
         intents,
     );
     ui.separator();
-    let manual_reason = if state.connection_status.controls_enabled()
-        && state.view.is_some()
-        && state.can_transition
-    {
+    let manual_reason = if state.manual_transition_gate().base_refusal().is_none() {
         Msg::ReasonManualStartFirst.en()
     } else {
         session_reason
@@ -804,7 +745,7 @@ fn draw_auto_transitions(
             )
             .clicked()
         {
-            intents.push(StudioIntent::Cut);
+            intents.push(StudioIntent::cut());
         }
         if ui
             .add_enabled(availability.basic(), primary(l.text(Msg::FadeKey)))
@@ -818,7 +759,7 @@ fn draw_auto_transitions(
             )
             .clicked()
         {
-            intents.push(StudioIntent::Fade { duration_frames });
+            intents.push(StudioIntent::fade(duration_frames));
         }
     });
     ui.horizontal(|ui| {
@@ -1199,7 +1140,7 @@ fn draw_t_bar(
         let position = t_bar_position(fraction);
         let sent = if started && !availability.active_controls {
             // Started earlier in this drag; the start is not confirmed yet.
-            vec![StudioIntent::SetManualTransitionPosition { position }]
+            vec![StudioIntent::set_manual_transition_position(position)]
         } else {
             t_bar_intents(
                 desired,
@@ -1207,10 +1148,12 @@ fn draw_t_bar(
                 TBarGesture::MoveTo { kind, position },
             )
         };
-        if sent
-            .iter()
-            .any(|intent| matches!(intent, StudioIntent::StartManualTransition { .. }))
-        {
+        if sent.iter().any(|intent| {
+            matches!(
+                intent,
+                StudioIntent::ManualTransition(crate::ManualTransitionIntent::Start { .. })
+            )
+        }) {
             ui.data_mut(|data| data.insert_temp(started_id, true));
         }
         intents.extend(sent);
@@ -1391,7 +1334,7 @@ fn draw_manual_start_buttons(
             .hint(&tooltip, reason);
         if response.clicked() {
             *selected = kind;
-            intents.push(StudioIntent::StartManualTransition { kind });
+            intents.push(StudioIntent::start_manual_transition(kind));
         }
     }
     // Every other mix and each configured Stinger, scrubbed by the lever.
@@ -1427,7 +1370,7 @@ fn draw_manual_start_buttons(
                     .clicked()
                 {
                     *selected = kind;
-                    intents.push(StudioIntent::StartManualTransition { kind });
+                    intents.push(StudioIntent::start_manual_transition(kind));
                     ui.close();
                 }
             }
@@ -1496,10 +1439,10 @@ fn draw_manual_position(
             .labelled_by(position_label.id)
             .hint(l.text(Msg::PositionHover), reason);
         if response.changed() {
-            intents.push(StudioIntent::SetManualTransitionPosition {
-                position: ManualTransitionPosition::new(position)
+            intents.push(StudioIntent::set_manual_transition_position(
+                ManualTransitionPosition::new(position)
                     .expect("DragValue range bounds manual positions"),
-            });
+            ));
         }
     }
 }
@@ -1519,12 +1462,12 @@ fn draw_manual_terminal_buttons(
         (
             l.text(Msg::CommitKey),
             l.text(Msg::CommitHover).to_owned(),
-            StudioIntent::CommitManualTransition,
+            StudioIntent::commit_manual_transition(),
         ),
         (
             l.text(Msg::CancelKey),
             with_key(l, l.text(Msg::ShortcutCancelManual), "Esc"),
-            StudioIntent::CancelManualTransition,
+            StudioIntent::cancel_manual_transition(),
         ),
     ] {
         let response = ui
@@ -1542,15 +1485,6 @@ fn draw_manual_terminal_buttons(
         if response.clicked() {
             intents.push(intent);
         }
-    }
-}
-
-pub(crate) const fn desired_manual_position(
-    status: ManualTransitionStatus,
-) -> ManualTransitionPosition {
-    match status {
-        ManualTransitionStatus::Inactive => ManualTransitionPosition::START,
-        ManualTransitionStatus::Active(state) => state.position,
     }
 }
 
@@ -1597,7 +1531,7 @@ mod tests {
                 effect: TransitionFavoriteEffect::Cut,
                 duration_frames: 1,
             }),
-            StudioIntent::Cut
+            StudioIntent::cut()
         );
         let slot = WireStingerSlotId::new(3).unwrap();
         assert_eq!(
@@ -1654,9 +1588,7 @@ mod tests {
             active_controls: true,
         };
         let at = |basis_points| ManualTransitionPosition::new(basis_points).unwrap();
-        let set = |basis_points| StudioIntent::SetManualTransitionPosition {
-            position: at(basis_points),
-        };
+        let set = |basis_points| StudioIntent::set_manual_transition_position(at(basis_points));
         let kind = ManualTransitionKind::CubeZoom;
         // Dragging an idle lever starts the selected kind, then moves it.
         assert_eq!(
@@ -1668,7 +1600,7 @@ mod tests {
                     position: at(2_500)
                 }
             ),
-            vec![StudioIntent::StartManualTransition { kind }, set(2_500)]
+            vec![StudioIntent::start_manual_transition(kind), set(2_500)]
         );
         assert_eq!(
             t_bar_intents(
@@ -1679,7 +1611,7 @@ mod tests {
                     position: ManualTransitionPosition::START
                 }
             ),
-            vec![StudioIntent::StartManualTransition { kind }]
+            vec![StudioIntent::start_manual_transition(kind)]
         );
         // An active lever moves, reverses, steps within range, and ends.
         let moving = active(4_750);
@@ -1703,11 +1635,11 @@ mod tests {
         );
         assert_eq!(
             t_bar_intents(moving, live, TBarGesture::Commit),
-            vec![StudioIntent::CommitManualTransition]
+            vec![StudioIntent::commit_manual_transition()]
         );
         assert_eq!(
             t_bar_intents(moving, live, TBarGesture::Cancel),
-            vec![StudioIntent::CancelManualTransition]
+            vec![StudioIntent::cancel_manual_transition()]
         );
         // Nothing moves without the matching availability.
         assert_eq!(

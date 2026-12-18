@@ -17,16 +17,21 @@ use egui::{
 };
 use fm_protocol::{MonitorFrameOrigin, MonitorImage, MonitorTap, WireInputId};
 use fm_types::InputId;
-use fm_ui_model::{BusSelection, ClientView, SwitcherState};
+use fm_ui_model::{
+    BusSelection, ClientView, FramePicture, FrameRejection, FrameState, FrameStatus,
+    MONITOR_STALE_AFTER_MS, MonitorFrames, StoredFrame, SwitcherState,
+};
 
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::theme::{
     AMBER, MONITOR_BLACK, PREVIEW, PROGRAM, border_color, muted_color, raised_color, routing_color,
     text_color, text_dim_color,
 };
+use crate::{StudioConnectionStatus, StudioUiState};
 
 /// A delivered frame older than this is shown dimmed and marked STALE.
-pub(crate) const MONITOR_STALE_AFTER: Duration = Duration::from_secs(1);
+#[allow(dead_code)] // mirrors the model threshold for callers comparing frame ages
+pub(crate) const MONITOR_STALE_AFTER: Duration = Duration::from_millis(MONITOR_STALE_AFTER_MS);
 
 /// Repaint cadence while any monitor shows a frame, so staleness is noticed
 /// even when no new state arrives.
@@ -145,6 +150,7 @@ pub(crate) struct FrameFacts {
 }
 
 impl FrameFacts {
+    #[allow(dead_code)] // retained for tests and callers holding a MonitorImage
     pub(crate) fn of(image: &MonitorImage, received_at: Instant, now: Instant) -> Self {
         Self {
             origin: image.origin,
@@ -161,6 +167,7 @@ impl FrameFacts {
 pub(crate) struct MonitorPicture {
     pub(crate) texture: TextureId,
     pub(crate) facts: FrameFacts,
+    pub(crate) state: FrameState,
 }
 
 /// How a well paints its delivered frame, if any.
@@ -207,6 +214,7 @@ pub(crate) const DEFAULT_CANVAS: (u16, u16) = (16, 9);
 /// client receives no project video settings, and the encoded fallback frames
 /// keep the canvas aspect, so the frames are the shape's only source; keeping
 /// the previous shape when frames lapse keeps the layout stable.
+#[cfg(test)]
 pub(crate) fn canvas_shape(
     images: &[Option<(MonitorImage, std::time::Instant)>; 2],
     previous: (u16, u16),
@@ -246,17 +254,35 @@ pub(crate) fn picture_visible(
     realized_input: Option<WireInputId>,
     age: Duration,
 ) -> bool {
-    age < MONITOR_STALE_AFTER
-        && (origin == MonitorFrameOrigin::Native || realized_input == Some(frame_input))
+    FrameState::from_picture(origin, frame_input, realized_input, duration_ms(age)).is_live()
 }
 
 /// Caption semantics for one well. `native_runtime` is true when the server
 /// is known to deliver native frames (any tap carries a native frame).
+#[cfg(test)]
 pub(crate) fn monitor_caption(
     l: Locale,
     bus: Bus,
     frame: Option<FrameFacts>,
     realized_input: Option<WireInputId>,
+    native_runtime: bool,
+) -> MonitorCaption {
+    let state = frame.map(|frame| {
+        FrameState::from_picture(
+            frame.origin,
+            frame.input,
+            realized_input,
+            duration_ms(frame.age),
+        )
+    });
+    monitor_caption_for_state(l, bus, frame, state, native_runtime)
+}
+
+fn monitor_caption_for_state(
+    l: Locale,
+    bus: Bus,
+    frame: Option<FrameFacts>,
+    state: Option<FrameState>,
     native_runtime: bool,
 ) -> MonitorCaption {
     let Some(frame) = frame else {
@@ -285,7 +311,7 @@ pub(crate) fn monitor_caption(
         ("width", Arg::Plain(u64::from(width))),
         ("height", Arg::Plain(u64::from(height))),
     ];
-    if picture_visible(frame.origin, frame.input, realized_input, frame.age) {
+    if state.is_some_and(FrameState::is_live) {
         return if simulated {
             MonitorCaption {
                 picture: PictureMode::Live,
@@ -302,7 +328,7 @@ pub(crate) fn monitor_caption(
             }
         };
     }
-    let text = if frame.age >= MONITOR_STALE_AFTER {
+    let text = if FrameState::age_is_stale(duration_ms(frame.age)) {
         #[allow(clippy::cast_possible_truncation)] // ages are far below u64::MAX ms
         let age = l.seconds_tenths(frame.age.as_millis() as u64);
         l.format(Msg::MonitorStaleAge, &[("age", Arg::Str(&age))])
@@ -321,13 +347,120 @@ pub(crate) fn monitor_caption(
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct UploadedMonitorFrame {
+    pixels: Arc<[u8]>,
+    handle: TextureHandle,
+}
+
+#[derive(Clone, Debug)]
+struct ObservedMonitorFrame {
+    sequence: u64,
+    frame: u64,
+    input: WireInputId,
+    origin: MonitorFrameOrigin,
+    width: u16,
+    height: u16,
+    received_at: Instant,
+    pixels: Arc<[u8]>,
+}
+
+impl PartialEq for ObservedMonitorFrame {
+    fn eq(&self, other: &Self) -> bool {
+        self.sequence == other.sequence
+            && self.frame == other.frame
+            && self.input == other.input
+            && self.origin == other.origin
+            && self.width == other.width
+            && self.height == other.height
+            && self.received_at == other.received_at
+            && Arc::ptr_eq(&self.pixels, &other.pixels)
+    }
+}
+
+impl Eq for ObservedMonitorFrame {}
+
+impl ObservedMonitorFrame {
+    fn of(image: &MonitorImage, received_at: Instant) -> Self {
+        Self {
+            sequence: image.sequence,
+            frame: image.frame,
+            input: image.input,
+            origin: image.origin,
+            width: image.width,
+            height: image.height,
+            received_at,
+            pixels: Arc::clone(&image.rgba),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MonitorSession {
+    connected: bool,
+    view_epoch: Option<u64>,
+    sources: [Option<WireInputId>; 2],
+}
+
+impl MonitorSession {
+    fn from_state(state: &StudioUiState) -> Self {
+        if state.connection_status != StudioConnectionStatus::Ready {
+            return Self {
+                connected: false,
+                view_epoch: None,
+                sources: [None, None],
+            };
+        }
+        let view_epoch = state
+            .view
+            .as_ref()
+            .map(|view| view.cursor.engine.state_epoch);
+        let sources = state.view.as_ref().map_or([None, None], |view| {
+            [
+                Some(WireInputId::from_domain(view.switcher.realized.preview)),
+                Some(WireInputId::from_domain(view.switcher.realized.program)),
+            ]
+        });
+        Self {
+            connected: true,
+            view_epoch,
+            sources,
+        }
+    }
+}
+
+/// Classification and dimensions of one monitor tap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MonitorTapStatus {
+    pub(crate) status: FrameStatus,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+}
+
+impl MonitorTapStatus {
+    fn from_frames(frames: &MonitorFrames, tap: MonitorTap, now_ms: u64) -> Self {
+        let (width, height) = frames.latest_dimensions(tap).unwrap_or((0, 0));
+        Self {
+            status: frames.status(tap, now_ms),
+            width,
+            height,
+        }
+    }
+}
+
 /// Uploaded textures for the latest Preview and Program frames.
 ///
-/// A frame is uploaded once per decoded pixel buffer (`Arc` identity) and the
-/// texture is freed as soon as its tap has no frame.
+/// Frames are reduced through [`MonitorFrames`], so stale sequences, epoch and
+/// source changes, malformed pictures and upload overflow reject before a
+/// texture is touched. A frame is uploaded once per decoded pixel buffer
+/// (`Arc` identity) and the texture is freed as soon as its tap has no frame.
 #[derive(Clone, Default, Eq, PartialEq)]
 pub(crate) struct MonitorTextures {
-    slots: [Option<(Arc<[u8]>, TextureHandle)>; 2],
+    slots: [Option<UploadedMonitorFrame>; 2],
+    frames: MonitorFrames,
+    view_epoch: Option<u64>,
+    observed: [Option<ObservedMonitorFrame>; 2],
+    origin: Option<Instant>,
 }
 
 impl std::fmt::Debug for MonitorTextures {
@@ -337,80 +470,279 @@ impl std::fmt::Debug for MonitorTextures {
             .entries(
                 self.slots
                     .iter()
-                    .map(|slot| slot.as_ref().map(|(_, handle)| handle.id())),
+                    .map(|slot| slot.as_ref().map(|slot| slot.handle.id())),
             )
             .finish()
     }
 }
 
 impl MonitorTextures {
-    /// Uploads changed frames and frees textures for taps without a frame.
-    pub(crate) fn sync(
-        &mut self,
-        context: &egui::Context,
-        images: &[Option<(MonitorImage, Instant)>; 2],
-    ) {
-        for tap in MonitorTap::ALL {
-            let slot = &mut self.slots[tap.index()];
-            let Some((image, _)) = images[tap.index()]
-                .as_ref()
-                .filter(|(image, _)| image_well_formed(image))
-            else {
-                *slot = None;
-                continue;
-            };
-            if slot
-                .as_ref()
-                .is_some_and(|(pixels, _)| Arc::ptr_eq(pixels, &image.rgba))
-            {
-                continue;
-            }
-            let color = ColorImage::from_rgba_unmultiplied(
-                [usize::from(image.width), usize::from(image.height)],
-                &image.rgba,
-            );
-            if let Some((pixels, handle)) = slot {
-                handle.set(color, TextureOptions::LINEAR);
-                *pixels = Arc::clone(&image.rgba);
-            } else {
-                let handle = context.load_texture(
-                    format!("fm-monitor-{}", tap.as_str()),
-                    color,
-                    TextureOptions::LINEAR,
-                );
-                *slot = Some((Arc::clone(&image.rgba), handle));
-            }
+    #[cfg(test)]
+    pub(crate) fn with_upload_budget(upload_byte_budget: usize) -> Self {
+        Self {
+            frames: MonitorFrames::new(upload_byte_budget),
+            ..Self::default()
         }
     }
 
-    /// The paintable picture for `tap`, if its uploaded texture matches the
-    /// state's current frame.
-    pub(crate) fn picture(
-        &self,
-        tap: MonitorTap,
+    /// Uploads changed frames for a studio state, with its connection epoch
+    /// and realized routing driving source/epoch invalidation.
+    pub(crate) fn sync_state(&mut self, context: &egui::Context, state: &StudioUiState) {
+        let session = MonitorSession::from_state(state);
+        self.sync_session(context, &state.monitor_images, session);
+    }
+
+    #[allow(clippy::too_many_lines)] // one connection/epoch/source/upload pass
+    fn sync_session(
+        &mut self,
+        context: &egui::Context,
         images: &[Option<(MonitorImage, Instant)>; 2],
-        now: Instant,
-    ) -> Option<MonitorPicture> {
-        let (pixels, handle) = self.slots[tap.index()].as_ref()?;
-        let (image, received_at) = images[tap.index()].as_ref()?;
-        Arc::ptr_eq(pixels, &image.rgba).then(|| MonitorPicture {
-            texture: handle.id(),
-            facts: FrameFacts::of(image, *received_at, now),
+        session: MonitorSession,
+    ) {
+        if !session.connected {
+            if self.frames.is_connected() {
+                self.frames.disconnect();
+            }
+            self.view_epoch = None;
+            for tap in MonitorTap::ALL {
+                self.slots[tap.index()] = None;
+                self.observed[tap.index()] = images[tap.index()]
+                    .as_ref()
+                    .map(|(image, received_at)| ObservedMonitorFrame::of(image, *received_at));
+            }
+            return;
+        }
+        if !self.frames.is_connected() || self.view_epoch != session.view_epoch {
+            let _ = self.frames.connect_monitor_session(session.view_epoch);
+            self.view_epoch = session.view_epoch;
+            for slot in &mut self.slots {
+                *slot = None;
+            }
+        }
+        if self.origin.is_none() {
+            self.origin = images
+                .iter()
+                .flatten()
+                .map(|(_, received_at)| *received_at)
+                .min();
+        }
+        let mut changed: [Option<(FramePicture<WireInputId>, Instant)>; 2] = [None, None];
+        for tap in MonitorTap::ALL {
+            let index = tap.index();
+            let observed = images[index]
+                .as_ref()
+                .map(|(image, received_at)| ObservedMonitorFrame::of(image, *received_at));
+            if observed.is_none() {
+                self.observed[index] = None;
+                self.frames.remove_slot(tap);
+                continue;
+            }
+            if self.observed[index].as_ref() == observed.as_ref() {
+                continue;
+            }
+            self.observed[index] = observed;
+            let Some(epoch) = self.frames.epoch() else {
+                continue;
+            };
+            let Some((image, received_at)) = images[index].as_ref() else {
+                continue;
+            };
+            let picture = FramePicture::from_monitor_image_ref(epoch, image);
+            changed[index] = Some((picture, *received_at));
+        }
+        self.frames.route_monitor_sources(session.sources);
+        if let Some(origin) = self.origin {
+            for tap in MonitorTap::ALL {
+                if let Some((picture, received_at)) = changed[tap.index()].take() {
+                    let result = self
+                        .frames
+                        .ingest(tap, picture, instant_ms(origin, received_at));
+                    if matches!(result, Err(FrameRejection::UploadBudgetExceeded { .. })) {
+                        // The pending buffer is drained below; retry this
+                        // unchanged observation once there is room for it.
+                        self.observed[tap.index()] = None;
+                    }
+                }
+            }
+        }
+        for tap in MonitorTap::ALL {
+            if let Some(frame) = self.frames.take_upload(tap) {
+                self.upload_frame(context, tap, &frame);
+            }
+            self.retain_only_uploaded_latest(tap);
+        }
+    }
+
+    fn upload_frame(
+        &mut self,
+        context: &egui::Context,
+        tap: MonitorTap,
+        frame: &StoredFrame<WireInputId>,
+    ) {
+        if !frame.complete {
+            return;
+        }
+        let index = tap.index();
+        if self.slots[index]
+            .as_ref()
+            .is_some_and(|slot| Arc::ptr_eq(&slot.pixels, &frame.rgba))
+        {
+            return;
+        }
+        let color = ColorImage::from_rgba_unmultiplied(
+            [usize::from(frame.width), usize::from(frame.height)],
+            &frame.rgba,
+        );
+        if let Some(slot) = &mut self.slots[index] {
+            slot.handle.set(color, TextureOptions::LINEAR);
+            slot.pixels = Arc::clone(&frame.rgba);
+        } else {
+            let handle = context.load_texture(
+                format!("fm-monitor-{}", tap.as_str()),
+                color,
+                TextureOptions::LINEAR,
+            );
+            self.slots[index] = Some(UploadedMonitorFrame {
+                pixels: Arc::clone(&frame.rgba),
+                handle,
+            });
+        }
+    }
+
+    fn retain_only_uploaded_latest(&mut self, tap: MonitorTap) {
+        let index = tap.index();
+        let keep = match self.frames.latest(tap) {
+            Some(latest) if latest.complete => self.slots[index]
+                .as_ref()
+                .is_some_and(|slot| Arc::ptr_eq(&slot.pixels, &latest.rgba)),
+            _ => false,
+        };
+        if !keep {
+            self.slots[index] = None;
+        }
+    }
+
+    fn now_ms(&self, now: Instant) -> u64 {
+        self.origin.map_or(0, |origin| instant_ms(origin, now))
+    }
+
+    /// The paintable picture for `tap`, if its uploaded texture matches the
+    /// newest stored frame and its classified state has a picture.
+    pub(crate) fn picture_now(&self, tap: MonitorTap, now: Instant) -> Option<MonitorPicture> {
+        let slot = self.slots[tap.index()].as_ref()?;
+        let latest = self.frames.latest(tap)?;
+        if !latest.complete || !Arc::ptr_eq(&slot.pixels, &latest.rgba) {
+            return None;
+        }
+        let now_ms = self.now_ms(now);
+        let status = self.frames.status(tap, now_ms);
+        if !status.state.has_picture() {
+            return None;
+        }
+        let age_ms = status.age_ms.unwrap_or_else(|| latest.age_ms(now_ms));
+        Some(MonitorPicture {
+            texture: slot.handle.id(),
+            facts: FrameFacts {
+                origin: latest.origin,
+                input: latest.identity.source,
+                width: latest.width,
+                height: latest.height,
+                age: Duration::from_millis(age_ms),
+            },
+            state: status.state,
         })
+    }
+
+    /// Classifies one tap at `now`.
+    pub(crate) fn status(&self, tap: MonitorTap, now: Instant) -> MonitorTapStatus {
+        MonitorTapStatus::from_frames(&self.frames, tap, self.now_ms(now))
+    }
+
+    /// Classifies both taps at `now`, in tap index order.
+    pub(crate) fn statuses(&self, now: Instant) -> [MonitorTapStatus; 2] {
+        MonitorTap::ALL.map(|tap| self.status(tap, now))
+    }
+
+    /// The canvas shape from accepted frames, retaining `previous` when none
+    /// are complete.
+    pub(crate) fn canvas_shape(&self, previous: (u16, u16)) -> (u16, u16) {
+        self.frames
+            .program_or_preview_dimensions()
+            .unwrap_or(previous)
+    }
+
+    /// Whether any tap currently carries a native frame.
+    pub(crate) fn native_runtime(&self) -> bool {
+        self.frames.any_latest_origin(MonitorFrameOrigin::Native)
+    }
+
+    /// Whether a complete frame is stored, so the UI should keep repainting
+    /// for stale aging.
+    pub(crate) fn has_frames(&self) -> bool {
+        self.frames.has_complete_picture()
     }
 
     #[cfg(test)]
     pub(crate) fn texture_id(&self, tap: MonitorTap) -> Option<TextureId> {
         self.slots[tap.index()]
             .as_ref()
-            .map(|(_, handle)| handle.id())
+            .map(|slot| slot.handle.id())
     }
 }
 
-fn image_well_formed(image: &MonitorImage) -> bool {
-    image.width > 0
-        && image.height > 0
-        && image.rgba.len() == usize::from(image.width) * usize::from(image.height) * 4
+/// Classifies the images currently held by a studio state at `now`, using
+/// the same model, source routing, and upload budget as the shell.
+pub(crate) fn state_statuses(state: &StudioUiState, now: Instant) -> [MonitorTapStatus; 2] {
+    let session = MonitorSession::from_state(state);
+    let mut frames = MonitorFrames::default();
+    if !session.connected {
+        return MonitorTap::ALL.map(|tap| MonitorTapStatus::from_frames(&frames, tap, 0));
+    }
+    let epoch = frames.connect_monitor_session(session.view_epoch);
+    frames.route_monitor_sources(session.sources);
+    let mut base = now;
+    for tap in MonitorTap::ALL {
+        if let Some((_, received_at)) = &state.monitor_images[tap.index()]
+            && *received_at < base
+        {
+            base = *received_at;
+        }
+    }
+    let to_ms = |instant: Instant| instant_ms(base, instant);
+    for tap in MonitorTap::ALL {
+        if let Some((image, received_at)) = &state.monitor_images[tap.index()] {
+            let picture = FramePicture::from_monitor_image_ref(epoch, image);
+            let _ = frames.ingest(tap, picture, to_ms(*received_at));
+        }
+    }
+    let now_ms = to_ms(now);
+    MonitorTap::ALL.map(|tap| MonitorTapStatus::from_frames(&frames, tap, now_ms))
+}
+
+/// Canvas shape from a studio state's images, retaining `previous` when the
+/// state is disconnected or no complete frame is present.
+pub(crate) fn state_canvas_shape(state: &StudioUiState, previous: (u16, u16)) -> (u16, u16) {
+    let session = MonitorSession::from_state(state);
+    if !session.connected {
+        return previous;
+    }
+    let mut frames = MonitorFrames::default();
+    let epoch = frames.connect_monitor_session(session.view_epoch);
+    for tap in MonitorTap::ALL {
+        if let Some((image, _)) = &state.monitor_images[tap.index()] {
+            let picture = FramePicture::from_monitor_image_ref(epoch, image);
+            let _ = frames.ingest(tap, picture, 0);
+        }
+    }
+    frames.program_or_preview_dimensions().unwrap_or(previous)
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn instant_ms(origin: Instant, instant: Instant) -> u64 {
+    duration_ms(instant.saturating_duration_since(origin))
 }
 
 /// Size and shape of one monitor well.
@@ -555,13 +887,11 @@ pub(crate) fn draw_monitor(
         );
     }
 
-    let caption = monitor_caption(
+    let caption = monitor_caption_for_state(
         l,
         bus,
         picture.map(|picture| picture.facts),
-        routing
-            .as_ref()
-            .map(|routing| WireInputId::from_domain(routing.realized.0)),
+        picture.map(|picture| picture.state),
         native_runtime,
     );
     // The canvas area inside the well; the rest is a darker pillar or letterbox.

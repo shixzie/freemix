@@ -25,6 +25,7 @@ use fm_protocol::{
     WebAccessAction, WebAccessMessage, WebAccessRefusal, WebCertProblem, WebDeviceEntry,
     WebDeviceRole, WebGatewayStatus, WebTrust,
 };
+use fm_ui_model::InputGate;
 use qrcodegen::{QrCode, QrCodeEcc};
 
 use crate::gating::Hint;
@@ -169,13 +170,10 @@ fn answer(state: &StudioUiState) -> Option<&WebAccessMessage> {
 /// first, then the daemon's answer (none yet, refused, or no gateway).
 #[must_use]
 pub fn web_access_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled() || state.view.is_none() {
+    if let Some(refusal) = InputGate::from_control(state.control_gate()).session_refusal() {
         // Not connected or not synchronized: the session gate names why
         // before any permission.
-        return Some(crate::gating::unavailable_reason(
-            state,
-            crate::gating::Capability::EditProject,
-        ));
+        return Some(refusal.english());
     }
     let Some(answer) = answer(state) else {
         return Some(Msg::WebAccessReasonNoAnswer.en());
@@ -196,7 +194,8 @@ pub fn web_access_block_reason(state: &StudioUiState) -> Option<&'static str> {
 pub fn web_access_intent(state: &StudioUiState, action: WebAccessAction) -> Option<StudioIntent> {
     if matches!(action, WebAccessAction::Status) {
         return state
-            .connection_status
+            .control_gate()
+            .connection
             .controls_enabled()
             .then_some(StudioIntent::WebAccess(action));
     }

@@ -31,9 +31,12 @@ use fm_types::strip_dsp::{
     MIN_GATE_THRESHOLD_MILLIDB, MIN_HIGH_PASS_HZ, MIN_LIMITER_CEILING_MILLIDB, MIN_TIME_US,
     StripDsp, StripDspPreset, StripDspTarget,
 };
+use fm_ui_model::mixer::{
+    MAX_GAIN_MILLIDB, MIN_GAIN_MILLIDB, MixerGate, MixerIntent, mixer_availability,
+};
 use fm_ui_model::strip_dsp::{DRAG_SEND_INTERVAL, StripDspBinding, response_db};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::theme::{
     AMBER, KeyIcon, MONITOR_BLACK, PROGRAM, accent_color, add_icon_button, border_color,
@@ -227,13 +230,10 @@ fn target_name(l: Locale, state: &StudioUiState, target: StripDspTarget) -> Stri
 
 /// Whether `target` still names a chain of the replicated show.
 fn target_exists(state: &StudioUiState, target: StripDspTarget) -> bool {
-    match target {
-        StripDspTarget::Master | StripDspTarget::Aux(_) => state.view.is_some(),
-        StripDspTarget::Input(input) => state
-            .view
-            .as_ref()
-            .is_some_and(|view| view.inputs.contains(&input)),
-    }
+    state
+        .view
+        .as_ref()
+        .is_some_and(|view| fm_ui_model::mixer::strip_dsp_target_known(view, target))
 }
 
 /// The latest gain reduction `audio_meters` reports for `target`:
@@ -282,10 +282,9 @@ impl StudioShell {
         }
         let l = self.locale;
         let authority = project.audio_dsp(target);
-        let enabled = state.connection_status.controls_enabled()
-            && state.can_control_audio
-            && state.view.is_some();
-        let reason = unavailable_reason(state, Capability::Audio);
+        let mixer = MixerGate::from_control(state.control_gate());
+        let enabled = mixer_availability(mixer).audio;
+        let reason = crate::mixer::refusal_reason(mixer.audio_refusal());
         let area = crate::workspace::tool_area(self, context);
         let title = l.format(
             Msg::FxWindowTitle,
@@ -355,12 +354,16 @@ impl StudioShell {
                 );
                 header.close |= close;
             });
-        if reset_loudness {
-            intents.push(StudioIntent::AudioMixer(
-                fm_protocol::AudioMixerOperation::ResetLoudness {
+        if reset_loudness
+            && let Some(intent) = crate::mixer::resolved_intent(
+                mixer,
+                state.view.as_ref(),
+                MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::ResetLoudness {
                     target: fm_ui_model::strip_dsp::wire_target(target),
-                },
-            ));
+                }),
+            )
+        {
+            intents.push(intent);
         }
         if header.copy {
             self.strip_fx.copy(shown);
@@ -373,8 +376,14 @@ impl StudioShell {
             binding.edit(chain);
         }
         let dragging = context.input(|input| input.pointer.any_down());
-        if let Some(operation) = binding.poll(&authority, dragging, Instant::now()) {
-            intents.push(StudioIntent::AudioMixer(operation));
+        if let Some(operation) = binding.poll(&authority, dragging, Instant::now())
+            && let Some(intent) = crate::mixer::resolved_intent(
+                mixer,
+                state.view.as_ref(),
+                MixerIntent::AudioMixer(operation),
+            )
+        {
+            intents.push(intent);
         }
         if binding.is_pending() {
             context.request_repaint_after(DRAG_SEND_INTERVAL);
@@ -537,22 +546,29 @@ fn softclip_millidb(slot: &fm_protocol::PluginChainSlot) -> Option<i32> {
 }
 
 fn send_plugin_chain(
+    state: &StudioUiState,
     target: StripDspTarget,
     slots: Vec<fm_protocol::PluginChainSlot>,
     intents: &mut Vec<StudioIntent>,
 ) {
-    intents.push(StudioIntent::AudioMixer(
-        fm_protocol::AudioMixerOperation::SetPluginChain {
-            target: fm_ui_model::strip_dsp::wire_target(target),
-            slots,
-        },
-    ));
-    intents.push(StudioIntent::AudioPluginStatus(
-        fm_protocol::AudioPluginStatusRequest {
-            request_id: plugin_status_request_id(target),
-            target: fm_ui_model::strip_dsp::wire_target(target),
-        },
-    ));
+    let mixer = MixerGate::from_control(state.control_gate());
+    let operation = fm_protocol::AudioMixerOperation::SetPluginChain {
+        target: fm_ui_model::strip_dsp::wire_target(target),
+        slots,
+    };
+    if let Some(intent) = crate::mixer::resolved_intent(
+        mixer,
+        state.view.as_ref(),
+        MixerIntent::AudioMixer(operation),
+    ) {
+        intents.push(intent);
+        intents.push(StudioIntent::AudioPluginStatus(
+            fm_protocol::AudioPluginStatusRequest {
+                request_id: plugin_status_request_id(target),
+                target: fm_ui_model::strip_dsp::wire_target(target),
+            },
+        ));
+    }
 }
 
 /// The reference plugin identifiers the wire reports, without the shared
@@ -611,7 +627,7 @@ fn draw_plugins(
                                 state: Vec::new(),
                                 parameters: Vec::new(),
                             });
-                            send_plugin_chain(target, slots, intents);
+                            send_plugin_chain(state, target, slots, intents);
                         }
                     }
                 })
@@ -656,7 +672,7 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots[index].bypassed = bypassed;
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
             if let Some(millidb) = trim_millidb(slot) {
                 #[allow(clippy::cast_precision_loss)] // display only
@@ -669,10 +685,10 @@ fn draw_plugins(
                     let mut slots = status.slots.clone();
                     slots[index].state = millidb
                         .saturating_sub(1_000)
-                        .max(-96_000)
+                        .max(MIN_GAIN_MILLIDB)
                         .to_le_bytes()
                         .to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    send_plugin_chain(state, target, slots, intents);
                 }
                 ui.label(RichText::new(format!("{db:+.1} dB")).monospace())
                     .on_hover_text(l.text(Msg::FxPluginTrimHover));
@@ -682,8 +698,11 @@ fn draw_plugins(
                     .clicked()
                 {
                     let mut slots = status.slots.clone();
-                    slots[index].state = (millidb + 1_000).min(24_000).to_le_bytes().to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    slots[index].state = (millidb + 1_000)
+                        .min(MAX_GAIN_MILLIDB)
+                        .to_le_bytes()
+                        .to_vec();
+                    send_plugin_chain(state, target, slots, intents);
                 }
             } else if let Some(millidb) = softclip_millidb(slot) {
                 #[allow(clippy::cast_precision_loss)] // display only
@@ -699,7 +718,7 @@ fn draw_plugins(
                         .max(-60_000)
                         .to_le_bytes()
                         .to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    send_plugin_chain(state, target, slots, intents);
                 }
                 ui.label(RichText::new(format!("{db:+.1} dBFS")).monospace())
                     .on_hover_text(l.text(Msg::FxPluginSoftClipHover));
@@ -710,7 +729,7 @@ fn draw_plugins(
                 {
                     let mut slots = status.slots.clone();
                     slots[index].state = (millidb + 1_000).min(0).to_le_bytes().to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    send_plugin_chain(state, target, slots, intents);
                 }
             } else if slot.latency_frames > 0 {
                 ui.label(crate::theme::caption(l.format(
@@ -733,7 +752,7 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots.swap(index, index - 1);
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
             if add_icon_button(
                 ui,
@@ -747,7 +766,7 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots.swap(index, index + 1);
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
             if ui
                 .add_enabled(enabled, small_button(l.text(Msg::FxPluginRemove)))
@@ -756,7 +775,7 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots.remove(index);
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
         });
     }
@@ -1694,7 +1713,7 @@ mod tests {
         assert_eq!(short_plugin("vendor.plugin"), "vendor.plugin");
 
         let mut intents = Vec::new();
-        send_plugin_chain(target, status.slots.clone(), &mut intents);
+        send_plugin_chain(&state, target, status.slots.clone(), &mut intents);
         assert!(matches!(
             intents[0],
             StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetPluginChain {

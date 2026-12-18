@@ -74,6 +74,60 @@ jobs:
       - run: cargo run -p xtask -- deps check
       - run: cargo run -p xtask -- matrix check
 
+  # Non-native acceptance evidence on the general Linux runner. The feature
+  # IDs below have present ledger records whose commands need no native
+  # adapter, FFmpeg, or platform-specific gate. The record is uploaded even
+  # when the run fails and is printed to the job log.
+  parity-evidence-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux
+      - name: Run non-native parity acceptance evidence
+        shell: bash
+        env:
+          PARITY_FEATURES: SW-009 SW-010 SW-013 SW-015 SW-017 SW-018 AU-003 AU-010 GX-010 RC-002
+        run: |
+          set -euo pipefail
+          evidence=parity-evidence/linux.txt
+          mkdir -p parity-evidence
+          {
+            echo "schema=freemix.parity-evidence.v1"
+            echo "host=github-actions/ubuntu-latest-$(uname -m)"
+            echo "host_os=$(uname -srm)"
+            echo "commit=${{ github.sha }}"
+            echo "workflow=${{ github.workflow }}"
+            echo "run=${{ github.run_id }}.${{ github.run_attempt }}"
+            echo "mode=lenient"
+            echo "features=${PARITY_FEATURES}"
+            echo "command=cargo run --quiet -p xtask -- parity run --lenient ${PARITY_FEATURES}"
+            echo "started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "--- xtask parity run output ---"
+          } > "$evidence"
+          set +e
+          # shellcheck disable=SC2086 # fixed, literal feature IDs from env
+          cargo run --quiet -p xtask -- parity run --lenient ${PARITY_FEATURES} >> "$evidence" 2>&1
+          status=$?
+          set -e
+          {
+            echo "--- end xtask parity run output ---"
+            echo "finished_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "exit_status=${status}"
+          } >> "$evidence"
+          cat "$evidence"
+          exit "$status"
+      - name: Upload parity evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-evidence-linux
+          path: parity-evidence/linux.txt
+          if-no-files-found: error
+
   # Long-running and process-soak work runs on a schedule, never on a pull
   # request. Tests that need a GPU, native media, or FFmpeg skip themselves
   # unless their FM_REQUIRE_* flag is set.

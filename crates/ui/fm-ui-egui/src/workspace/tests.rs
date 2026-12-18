@@ -797,7 +797,7 @@ fn esc_cancels_a_manual_transition_before_it_restores_tiles() {
     frame(&context, &mut shell, &state, Vec::new());
     let (intents, _) = frame_at(&context, &mut shell, &state, SCREEN, escape());
     assert!(
-        intents.contains(&StudioIntent::CancelManualTransition),
+        intents.contains(&StudioIntent::cancel_manual_transition()),
         "{intents:?}"
     );
     assert_eq!(shell.dock_ui.maximized, Some(PanelId::Program));

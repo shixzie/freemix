@@ -8,10 +8,10 @@
 //! travels with the command as its `selected` binding, and the authority
 //! resolves the action's target to it there.
 
-use fm_protocol::WireInputId;
 use fm_types::InputId;
+use fm_ui_model::selection::{bind_cue_selection, bind_shortcut_selection};
 
-use crate::{CueIntent, ShortcutIntent, StudioIntent};
+use crate::StudioIntent;
 
 fn key() -> egui::Id {
     egui::Id::new("studio-selected-input")
@@ -38,21 +38,16 @@ pub(crate) fn selected_input(context: &egui::Context) -> Option<InputId> {
 /// input: a shortcut fire, and a cue GO or arm, that does not already name
 /// one.
 pub(crate) fn bind(selected: Option<InputId>, intents: &mut [StudioIntent]) {
-    let Some(selected) = selected.map(WireInputId::from_domain) else {
-        return;
-    };
     for intent in intents {
-        let (StudioIntent::Shortcut(ShortcutIntent::Fire { targets, .. })
-        | StudioIntent::Cue(CueIntent::Control {
-            operation:
-                fm_protocol::CueOperation::Go { targets, .. }
-                | fm_protocol::CueOperation::Arm { targets, .. },
-            ..
-        })) = intent
-        else {
-            continue;
-        };
-        targets.selected.get_or_insert(selected);
+        match intent {
+            StudioIntent::Shortcut(intent) => {
+                bind_shortcut_selection(selected, intent);
+            }
+            StudioIntent::Cue(intent) => {
+                bind_cue_selection(selected, intent);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -60,9 +55,10 @@ pub(crate) fn bind(selected: Option<InputId>, intents: &mut [StudioIntent]) {
 mod tests {
     use core::num::NonZeroU128;
 
-    use fm_protocol::{CueOperation, WireTargetBindings};
+    use fm_protocol::{CueOperation, WireInputId, WireTargetBindings};
 
     use super::*;
+    use crate::{CueIntent, ShortcutIntent};
 
     fn input(value: u128) -> InputId {
         InputId::new(NonZeroU128::new(value).unwrap())

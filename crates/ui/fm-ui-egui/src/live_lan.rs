@@ -15,6 +15,7 @@ use fm_protocol::{
     LiveLanEntry, LiveLanSource, LiveLanState, LiveLanStatus, MAX_LIVE_LAN_PIN_DIGITS,
     MAX_LIVE_LAN_VIEWERS, MIN_LIVE_LAN_VIEWERS, SecretEdit,
 };
+use fm_ui_model::{ControlPermission, InputGate};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::{self, Arg, Locale, Msg};
@@ -46,12 +47,12 @@ impl core::fmt::Debug for LiveLanWindow {
 /// project padlock.
 #[must_use]
 pub fn live_lan_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if state.connection_status.controls_enabled() && state.view.is_some() && state.can_edit_project
+    if let Some(refusal) = InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::EditProject)
     {
-        stinger_edit_lock_reason(state)
-    } else {
-        Some(unavailable_reason(state, Capability::EditProject))
+        return Some(refusal.english());
     }
+    stinger_edit_lock_reason(state)
 }
 
 /// The intent that stores `config` with the PIN edit `pin`, when edits

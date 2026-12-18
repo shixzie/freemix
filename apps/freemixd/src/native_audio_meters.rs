@@ -7,6 +7,34 @@
 // the binary items, some of them native only
 use super::*;
 
+/// The newest published Master meters (AU-005), shared read-only by live
+/// multiview frames and the native display multiview pass.
+///
+/// The session loop is the sole publisher. A `NativeDaemon` holds a handle
+/// to the same slot the session runtime owns instead of keeping a second
+/// copy.
+#[derive(Clone, Default)]
+pub(crate) struct PublishedAudioMeters {
+    latest: std::rc::Rc<std::cell::RefCell<Option<AudioMetersMessage>>>,
+}
+
+impl PublishedAudioMeters {
+    /// One shared slot, initially empty.
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Publishes one Master-meter record to every reader.
+    pub(crate) fn publish(&self, meters: AudioMetersMessage) {
+        self.latest.replace(Some(meters));
+    }
+
+    /// Reads the newest published record while the borrow is held.
+    pub(crate) fn with_latest<R>(&self, read: impl FnOnce(Option<&AudioMetersMessage>) -> R) -> R {
+        read(self.latest.borrow().as_ref())
+    }
+}
+
 /// The meter values one taken interval exposes, from either daemon's audio
 /// plane, so the native and simulated paths share one wire conversion.
 pub(crate) struct AudioMeterView<'a> {
@@ -217,4 +245,50 @@ pub(crate) fn meter_level_millionths(level: f32) -> u32 {
     (f64::from(level.max(0.0)) * f64::from(AUDIO_METER_LEVEL_SCALE))
         .round()
         .min(f64::from(u32::MAX)) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meters(sequence: u64) -> AudioMetersMessage {
+        AudioMetersMessage {
+            server: ServerIdentity {
+                engine_id: "unit-engine".into(),
+                project_id: "42".into(),
+                state_epoch: 1,
+                log_id: "unit-log".into(),
+            },
+            sequence,
+            frame: 4,
+            start_sample: 0,
+            end_sample: 480,
+            master: vec![AudioMeterChannel {
+                peak_millionths: 1_000_000,
+                rms_millionths: 500_000,
+            }],
+            inputs: Vec::new(),
+            monitor: None,
+            dynamics: Vec::new(),
+            loudness: Vec::new(),
+            aux: Vec::new(),
+        }
+    }
+
+    /// The session loop publishes once and every native display/live
+    /// multiview reader sees the same record; no second copy exists.
+    fn cloned(meters: Option<&AudioMetersMessage>) -> Option<AudioMetersMessage> {
+        meters.cloned()
+    }
+
+    #[test]
+    fn published_meters_have_one_shared_slot() {
+        let runtime = PublishedAudioMeters::new();
+        let native = runtime.clone();
+        assert!(native.with_latest(|meters| meters.is_none()));
+        runtime.publish(meters(1));
+        assert_eq!(native.with_latest(cloned), Some(meters(1)));
+        runtime.publish(meters(2));
+        assert_eq!(native.with_latest(cloned), Some(meters(2)));
+    }
 }

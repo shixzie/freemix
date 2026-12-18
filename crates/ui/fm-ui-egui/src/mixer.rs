@@ -31,9 +31,13 @@ use egui::{
 };
 use fm_protocol::{AudioLoudnessMeter, AudioMeterChannel, SourceSyncSample};
 use fm_types::strip_dsp::StripDspTarget;
-use fm_ui_model::{ClientView, InputAudioStripStatus};
+use fm_ui_model::mixer::{
+    MAX_BALANCE_BASIS_POINTS, MAX_GAIN_MILLIDB, MAX_STRIP_DELAY_SAMPLES, MIN_BALANCE_BASIS_POINTS,
+    MIN_GAIN_MILLIDB, MixerGate, MixerIntent, mixer_availability,
+};
+use fm_ui_model::{ClientView, InputAudioStripStatus, Refusal};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
 use crate::meter_ballistics::{
     ChannelBallistics, MeterBallistics, MeterKey, held_peak_mdb, peak_readout,
@@ -118,14 +122,14 @@ const METER_TICK_GUTTER: f32 = 4.0;
 /// linear in dB between them, so the useful range around unity gets most of
 /// the travel, as on a console fader.
 const FADER_TAPER: [(f32, i32); 8] = [
-    (0.0, -96_000),
+    (0.0, MIN_GAIN_MILLIDB),
     (0.08, -60_000),
     (0.22, -40_000),
     (0.42, -20_000),
     (0.57, -10_000),
     (0.72, 0),
     (0.86, 10_000),
-    (1.0, 24_000),
+    (1.0, MAX_GAIN_MILLIDB),
 ];
 /// Fader scale marks: (gain in milli-dB, label).
 pub(crate) const FADER_TICKS: [(i32, &str); 7] = [
@@ -135,7 +139,7 @@ pub(crate) const FADER_TICKS: [(i32, &str); 7] = [
     (-20_000, "20"),
     (-40_000, "40"),
     (-60_000, "60"),
-    (-96_000, "∞"),
+    (MIN_GAIN_MILLIDB, "∞"),
 ];
 /// The finer fader scale of a tall fader.
 pub(crate) const FINE_FADER_TICKS: [(i32, &str); 13] = [
@@ -151,7 +155,7 @@ pub(crate) const FINE_FADER_TICKS: [(i32, &str); 13] = [
     (-40_000, "40"),
     (-50_000, "50"),
     (-60_000, "60"),
-    (-96_000, "∞"),
+    (MIN_GAIN_MILLIDB, "∞"),
 ];
 /// Gain step of the fader and its keyboard nudges, in milli-dB.
 const FADER_STEP_MDB: i32 = 100;
@@ -563,6 +567,87 @@ const fn meters_unavailable(state: &StudioUiState) -> bool {
         && state.view.is_some()
 }
 
+/// The operator-facing reason for a failed mixer gate, or the state fallback.
+#[must_use]
+pub(crate) fn refusal_reason(refusal: Option<Refusal>) -> &'static str {
+    refusal.map_or(Msg::ReasonStateDisallows.en(), Refusal::english)
+}
+
+/// Converts one toolkit-free mixer intent into the shell's operator intent.
+#[must_use]
+fn studio_intent(intent: MixerIntent) -> StudioIntent {
+    match intent {
+        MixerIntent::SetInputAudioStrip { input, update } => {
+            StudioIntent::SetInputAudioStrip { input, update }
+        }
+        MixerIntent::SetAudioStripLabel { input, label } => {
+            StudioIntent::SetAudioStripLabel { input, label }
+        }
+        MixerIntent::SetAudioStripGroup { input, group } => {
+            StudioIntent::SetAudioStripGroup { input, group }
+        }
+        MixerIntent::RenameAudioGroup { group, name } => {
+            StudioIntent::RenameAudioGroup { group, name }
+        }
+        MixerIntent::SetAudioGroupLevel {
+            group,
+            gain_millidb,
+            muted,
+        } => StudioIntent::SetAudioGroupLevel {
+            group,
+            gain_millidb,
+            muted,
+        },
+        MixerIntent::SetMonitorLevel {
+            gain_millidb,
+            muted,
+        } => StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetMonitorLevel {
+            gain_millidb,
+            muted,
+        }),
+        MixerIntent::SetAuxBusLevel {
+            bus,
+            gain_millidb,
+            muted,
+        } => StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusLevel {
+            bus,
+            gain_millidb,
+            muted,
+        }),
+        MixerIntent::SetStripDsp {
+            target,
+            chain,
+            gesture,
+        } => StudioIntent::AudioMixer(fm_ui_model::strip_dsp::set_operation(
+            target, chain, gesture,
+        )),
+        MixerIntent::AudioMixer(operation) => StudioIntent::AudioMixer(operation),
+    }
+}
+
+/// Resolves one mixer intent against the session gate and replicated view,
+/// mapping an accepted intent to the shell's operator intent.
+#[must_use]
+pub(crate) fn resolved_intent(
+    mixer: MixerGate,
+    view: Option<&ClientView>,
+    intent: MixerIntent,
+) -> Option<StudioIntent> {
+    mixer.resolve(view, intent).ok().map(studio_intent)
+}
+
+/// Resolves and queues an emitted mixer intent when the model accepts it.
+fn push_resolved(
+    intents: &mut Vec<StudioIntent>,
+    mixer: MixerGate,
+    view: &ClientView,
+    intent: MixerIntent,
+) {
+    if let Some(intent) = resolved_intent(mixer, Some(view), intent) {
+        intents.push(intent);
+    }
+}
+
 /// Header badge text for stale meters: `METERS STALE · 2.4 s`.
 pub(crate) fn stale_meter_label(l: Locale, age_ms: u32) -> String {
     l.format(
@@ -603,9 +688,9 @@ pub(crate) fn draw_mixer(
     // The strips share the whole panel; hidden entries give their height
     // to the faders.
     let panel = ui.available_size();
-    let enabled = state.connection_status.controls_enabled()
-        && state.can_control_audio
-        && state.view.is_some();
+    let mixer = MixerGate::from_control(state.control_gate());
+    let availability = mixer_availability(mixer);
+    let enabled = availability.audio;
     let mut reset_all = false;
     ballistics.begin_frame(
         state.audio_meters.as_ref().map(|meters| meters.sequence),
@@ -617,7 +702,7 @@ pub(crate) fn draw_mixer(
         ui.ctx().request_repaint_after(METER_REPAINT_INTERVAL);
     }
     crate::theme::panel_header(ui, |ui| {
-        if state.view.is_some() {
+        if mixer.has_view {
             crate::theme::disclosure(
                 ui,
                 details,
@@ -685,7 +770,7 @@ pub(crate) fn draw_mixer(
         }
         // Added last: the header lays out from the right, so the BUSES key
         // sits at the left edge and never takes the meter legend's room.
-        if state.view.is_some()
+        if mixer.has_view
             && ui
                 .add(small_button(l.text(Msg::BusMixerKey)))
                 .hint(
@@ -719,7 +804,7 @@ pub(crate) fn draw_mixer(
             .iter()
             .any(|strip| strip.input == input),
     });
-    let audio_reason = unavailable_reason(state, Capability::Audio);
+    let audio_reason = refusal_reason(mixer.audio_refusal());
     // Monitor and Master stay pinned at the right edge; input strips scroll
     // when the mixer is narrower than all strips.
     let strip_count = view.input_audio_strips.len() + active_groups(view).len();
@@ -789,6 +874,7 @@ pub(crate) fn draw_mixer(
                                         stale: meters_stale,
                                     },
                                     StripGate {
+                                        mixer,
                                         enabled,
                                         reason: audio_reason,
                                         details: *details,
@@ -817,6 +903,7 @@ pub(crate) fn draw_mixer(
                                         stale: meters_stale,
                                     },
                                     StripGate {
+                                        mixer,
                                         enabled,
                                         reason: audio_reason,
                                         details: *details,
@@ -855,7 +942,7 @@ pub(crate) fn draw_mixer(
             .to_vec();
         // The headphone device list is answered only to a session that may
         // edit the project (Protocol 2.102), so only such a session asks.
-        let list_outputs = enabled && state.can_edit_project;
+        let list_outputs = availability.output_devices;
         if draw_monitor_strip(
             ui,
             view,
@@ -870,6 +957,7 @@ pub(crate) fn draw_mixer(
                 list_outputs,
             ),
             StripGate {
+                mixer,
                 enabled,
                 reason: audio_reason,
                 details: *details,
@@ -1124,6 +1212,7 @@ enum SyncRow<'a> {
 /// Whether strip controls are enabled, and why not.
 #[derive(Clone, Copy)]
 struct StripGate {
+    mixer: MixerGate,
     enabled: bool,
     reason: &'static str,
     /// Whether the typed gain, balance, and delay entries show.
@@ -1238,7 +1327,7 @@ fn pan_knob(ui: &mut Ui, pan: &mut i32, enabled: bool, width: f32) -> egui::Resp
             let delta = response.drag_delta();
             #[allow(clippy::cast_possible_truncation)] // bounded pointer deltas
             let step = ((delta.x - delta.y) * 100.0).round() as i32;
-            *pan = (*pan + step).clamp(-10_000, 10_000);
+            *pan = (*pan + step).clamp(MIN_BALANCE_BASIS_POINTS, MAX_BALANCE_BASIS_POINTS);
         }
         if response.double_clicked() {
             *pan = 0;
@@ -1254,10 +1343,10 @@ fn pan_knob(ui: &mut Ui, pan: &mut i32, enabled: bool, width: f32) -> egui::Resp
                 )
             });
             if left {
-                *pan = (*pan - 500).max(-10_000);
+                *pan = (*pan - 500).max(MIN_BALANCE_BASIS_POINTS);
             }
             if right {
-                *pan = (*pan + 500).min(10_000);
+                *pan = (*pan + 500).min(MAX_BALANCE_BASIS_POINTS);
             }
         }
     }
@@ -1285,7 +1374,7 @@ fn pan_knob(ui: &mut Ui, pan: &mut i32, enabled: bool, width: f32) -> egui::Resp
         );
         // -135° (full left) through 0° (up, center) to +135° (full right).
         #[allow(clippy::cast_precision_loss)] // bounded basis points
-        let angle = (*pan as f32 / 10_000.0) * 135.0_f32.to_radians();
+        let angle = (*pan as f32 / MAX_BALANCE_BASIS_POINTS as f32) * 135.0_f32.to_radians();
         let tip = center + Vec2::new(angle.sin(), -angle.cos()) * (radius - 2.0);
         painter.line_segment(
             [center, tip],
@@ -1418,6 +1507,7 @@ fn draw_group_strip(
 ) -> bool {
     let l = l10n::locale(ui.ctx());
     let StripGate {
+        mixer,
         enabled,
         reason,
         details,
@@ -1465,12 +1555,23 @@ fn draw_group_strip(
                 )
                 .filter(|name| !name.trim().is_empty())
                 {
-                    intents.push(StudioIntent::RenameAudioGroup { group, name });
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::RenameAudioGroup { group, name },
+                    );
                 }
                 if let Some(parent) = group_parent_choice(ui, view, group, enabled, reason) {
-                    intents.push(StudioIntent::AudioMixer(
-                        fm_protocol::AudioMixerOperation::SetGroupParent { group, parent },
-                    ));
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetGroupParent {
+                            group,
+                            parent,
+                        }),
+                    );
                 }
             });
         }
@@ -1500,16 +1601,27 @@ fn draw_group_strip(
         });
     });
     if level_changed {
-        intents.push(StudioIntent::SetAudioGroupLevel {
-            group,
-            gain_millidb,
-            muted,
-        });
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::SetAudioGroupLevel {
+                group,
+                gain_millidb,
+                muted,
+            },
+        );
     }
     if solo_changed {
-        intents.push(StudioIntent::AudioMixer(
-            fm_protocol::AudioMixerOperation::SetGroupSolo { group, soloed },
-        ));
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetGroupSolo {
+                group,
+                soloed,
+            }),
+        );
     }
     clear_clip
 }
@@ -1583,7 +1695,10 @@ fn draw_monitor_strip(
 ) -> bool {
     let l = l10n::locale(ui.ctx());
     let StripGate {
-        enabled, reason, ..
+        mixer,
+        enabled,
+        reason,
+        ..
     } = gate;
     let mut clear_clip = false;
     let mode = view.audio_mixer.solo_mode;
@@ -1646,14 +1761,25 @@ fn draw_monitor_strip(
                         .changed()
                         && mode != choice
                     {
-                        intents.push(StudioIntent::AudioMixer(
-                            fm_protocol::AudioMixerOperation::SetSoloMode { mode: choice },
-                        ));
+                        push_resolved(
+                            intents,
+                            mixer,
+                            view,
+                            MixerIntent::AudioMixer(
+                                fm_protocol::AudioMixerOperation::SetSoloMode { mode: choice },
+                            ),
+                        );
                     }
                 }
             });
         });
-        draw_monitor_output(ui, view, output, (enabled, reason, list_outputs), intents);
+        draw_monitor_output(
+            ui,
+            view,
+            output,
+            (enabled, reason, list_outputs, mixer),
+            intents,
+        );
     });
     clear_clip
 }
@@ -1665,13 +1791,13 @@ fn draw_monitor_output(
     ui: &mut Ui,
     view: &ClientView,
     output: Option<fm_protocol::AudioMonitorOutputState>,
-    (enabled, reason, list_outputs): (bool, &str, bool),
+    (enabled, reason, list_outputs, mixer): (bool, &str, bool, MixerGate),
     intents: &mut Vec<StudioIntent>,
 ) {
     let l = l10n::locale(ui.ctx());
     let monitor = &view.audio_mixer.monitor;
     ui.vertical_centered_justified(|ui| {
-        monitor_device_control(ui, view, (enabled, reason, list_outputs), intents);
+        monitor_device_control(ui, view, (enabled, reason, list_outputs, mixer), intents);
     });
     let (text, hover, color) = match (monitor.device.as_deref(), output) {
         (None, _) => (
@@ -1726,7 +1852,7 @@ fn draw_monitor_output(
             .add_enabled(
                 enabled,
                 DragValue::new(&mut gain_millidb)
-                    .range(-96_000..=24_000)
+                    .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                     .speed(100.0)
                     .custom_formatter(|value, _| {
                         #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -1749,12 +1875,15 @@ fn draw_monitor_output(
         )
         .changed();
     if changed {
-        intents.push(StudioIntent::AudioMixer(
-            fm_protocol::AudioMixerOperation::SetMonitorLevel {
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::SetMonitorLevel {
                 gain_millidb,
                 muted,
             },
-        ));
+        );
     }
 }
 
@@ -1815,7 +1944,7 @@ enum OutputPick {
 fn monitor_device_control(
     ui: &mut Ui,
     view: &ClientView,
-    (enabled, reason, list_outputs): (bool, &str, bool),
+    (enabled, reason, list_outputs, mixer): (bool, &str, bool, MixerGate),
     intents: &mut Vec<StudioIntent>,
 ) {
     let l = l10n::locale(ui.ctx());
@@ -1832,9 +1961,12 @@ fn monitor_device_control(
         }
     }
     let choose = |intents: &mut Vec<StudioIntent>, device: Option<String>| {
-        intents.push(StudioIntent::AudioMixer(
-            fm_protocol::AudioMixerOperation::SetMonitorDevice { device },
-        ));
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetMonitorDevice { device }),
+        );
     };
     let typing = ui.data(|data| data.get_temp::<bool>(id.with("editing")).unwrap_or(false));
     let listable = list_outputs && inventory.is_none_or(|inventory| inventory.supported);
@@ -2192,6 +2324,7 @@ fn draw_input_strip(
 ) -> bool {
     let l = l10n::locale(ui.ctx());
     let StripGate {
+        mixer,
         enabled,
         reason,
         details,
@@ -2269,22 +2402,32 @@ fn draw_input_strip(
                     enabled,
                     (&input_name, l.text(Msg::StripLabelHover), reason),
                 ) {
-                    intents.push(StudioIntent::SetAudioStripLabel {
-                        input: status.input,
-                        label,
-                    });
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::SetAudioStripLabel {
+                            input: status.input,
+                            label,
+                        },
+                    );
                 }
                 if let Some(group) = group_choice(ui, view, status, enabled, reason) {
-                    intents.push(StudioIntent::SetAudioStripGroup {
-                        input: status.input,
-                        group,
-                    });
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::SetAudioStripGroup {
+                            input: status.input,
+                            group,
+                        },
+                    );
                 }
                 let entry_changed = ui
                     .add_enabled(
                         enabled,
                         DragValue::new(&mut gain_millidb)
-                            .range(-96_000..=24_000)
+                            .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                             .speed(100.0)
                             .custom_formatter(|value, _| {
                                 #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -2299,7 +2442,7 @@ fn draw_input_strip(
                     .add_enabled(
                         enabled,
                         DragValue::new(&mut balance_basis_points)
-                            .range(-10_000..=10_000)
+                            .range(MIN_BALANCE_BASIS_POINTS..=MAX_BALANCE_BASIS_POINTS)
                             .speed(100.0)
                             .prefix("BAL ")
                             .custom_formatter(|value, _| format_balance(value))
@@ -2311,7 +2454,7 @@ fn draw_input_strip(
                     .add_enabled(
                         enabled,
                         DragValue::new(&mut delay_samples)
-                            .range(0..=48_000)
+                            .range(0..=MAX_STRIP_DELAY_SAMPLES)
                             .speed(48.0)
                             .prefix(format!("{} ", l.text(Msg::DelayPrefix)))
                             .suffix(" smp"),
@@ -2410,11 +2553,16 @@ fn draw_input_strip(
         delay_samples: delay_changed.then_some(delay_samples),
         sends: (sends != status.sends).then_some(sends),
     };
-    if update != InputAudioStripUpdate::default() {
-        intents.push(StudioIntent::SetInputAudioStrip {
-            input: status.input,
-            update,
-        });
+    if !update.is_empty() {
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::SetInputAudioStrip {
+                input: status.input,
+                update,
+            },
+        );
     }
     clear_clip
 }
@@ -2613,10 +2761,10 @@ fn fader(
                 )
             });
             if up {
-                *gain_mdb = (*gain_mdb + FADER_KEY_STEP_MDB).min(24_000);
+                *gain_mdb = (*gain_mdb + FADER_KEY_STEP_MDB).min(MAX_GAIN_MILLIDB);
             }
             if down {
-                *gain_mdb = (*gain_mdb - FADER_KEY_STEP_MDB).max(-96_000);
+                *gain_mdb = (*gain_mdb - FADER_KEY_STEP_MDB).max(MIN_GAIN_MILLIDB);
             }
         }
         if *gain_mdb != original {
@@ -3146,17 +3294,22 @@ fn draw_bus_mixer_contents(
         );
         return;
     };
-    let ready = state.connection_status.controls_enabled() && state.view.is_some();
-    let audio_enabled = ready && state.can_control_audio;
-    let edit_enabled = ready && state.can_edit_project;
-    let audio_reason = unavailable_reason(state, Capability::Audio);
-    let edit_reason = unavailable_reason(state, Capability::EditProject);
+    let mixer = MixerGate::from_control(state.control_gate());
+    let availability = mixer_availability(mixer);
+    let audio_enabled = availability.audio;
+    let edit_enabled = availability.project_edit;
+    let list_outputs = availability.output_devices;
+    let audio_reason = refusal_reason(mixer.audio_refusal());
+    let edit_reason = refusal_reason(mixer.edit_refusal());
     // The bus output pickers need the server's device list; ask for it when
-    // the window first shows and then every few seconds while it stays open.
+    // the window first shows and then every few seconds while it stays open,
+    // and only for a session the server answers device lists to.
     let asked_id = ui.make_persistent_id("bus-mixer-devices-listed-at");
     let now = ui.input(|input| input.time);
     let asked = ui.data(|data| data.get_temp::<f64>(asked_id));
-    if asked.is_none_or(|asked| now < asked || now - asked >= OUTPUT_LIST_REFRESH_SECONDS) {
+    if list_outputs
+        && asked.is_none_or(|asked| now < asked || now - asked >= OUTPUT_LIST_REFRESH_SECONDS)
+    {
         ui.data_mut(|data| data.insert_temp(asked_id, now));
         intents.push(StudioIntent::RequestAudioOutputDevices);
     }
@@ -3180,9 +3333,15 @@ fn draw_bus_mixer_contents(
                 edit_enabled,
                 (&bus.name, l.text(Msg::BusMixerNameHover), edit_reason),
             ) {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::RenameAuxBus { bus: number, name },
-                ));
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::RenameAuxBus {
+                        bus: number,
+                        name,
+                    }),
+                );
             }
             let mut gain_millidb = bus.gain_millidb;
             let mut muted = bus.muted;
@@ -3190,7 +3349,7 @@ fn draw_bus_mixer_contents(
                 .add_enabled(
                     audio_enabled,
                     DragValue::new(&mut gain_millidb)
-                        .range(-96_000..=24_000)
+                        .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                         .speed(100.0)
                         .custom_formatter(|value, _| {
                             #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -3211,13 +3370,16 @@ fn draw_bus_mixer_contents(
             .hint(l.text(Msg::BusMixerMuteHover), audio_reason)
             .changed();
             if changed || muted_changed {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusLevel {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::SetAuxBusLevel {
                         bus: number,
                         gain_millidb,
                         muted,
                     },
-                ));
+                );
             }
             let channels = state.audio_meters.as_ref().and_then(|meters| {
                 meters
@@ -3303,12 +3465,15 @@ fn draw_bus_mixer_contents(
                 .response
                 .hint(l.text(Msg::BusMixerDeviceHover), edit_reason);
             if let Some(device) = pick {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusDevice {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusDevice {
                         bus: number,
                         device,
-                    },
-                ));
+                    }),
+                );
             }
             // Publishing the bus as an OMT audio sender (Protocol 2.138).
             let mut omt = bus.omt;
@@ -3320,9 +3485,15 @@ fn draw_bus_mixer_contents(
                 .hint(l.text(Msg::BusMixerOmtHover), edit_reason)
                 .changed()
             {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusOmt { bus: number, omt },
-                ));
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusOmt {
+                        bus: number,
+                        omt,
+                    }),
+                );
             }
         });
         ui.horizontal(|ui| {
@@ -3358,12 +3529,15 @@ fn draw_bus_mixer_contents(
                 .hint(l.text(Msg::BusMixerDspHover), edit_reason)
                 .clicked()
             {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusDsp {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusDsp {
                         bus: number,
                         chain: Box::new(preset.chain()),
-                    },
-                ));
+                    }),
+                );
             }
         });
     }
@@ -3405,12 +3579,15 @@ fn draw_bus_mixer_contents(
             .response
             .hint(l.text(Msg::BusMixerOutputHover), edit_reason);
             if chosen != output.aux_bus {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetOutputBus {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetOutputBus {
                         output: fm_protocol::WireOutputId::from_domain(output.output),
                         bus: chosen,
-                    },
-                ));
+                    }),
+                );
             }
             if chosen.is_some() {
                 let mut mix_minus = output.mix_minus;
@@ -3439,17 +3616,22 @@ fn draw_bus_mixer_contents(
                 .response
                 .hint(l.text(Msg::BusMixerMixMinusHover), edit_reason);
                 if mix_minus != output.mix_minus {
-                    intents.push(StudioIntent::AudioMixer(
-                        fm_protocol::AudioMixerOperation::SetOutputMixMinus {
-                            output: fm_protocol::WireOutputId::from_domain(output.output),
-                            input: mix_minus.map(fm_protocol::WireInputId::from_domain),
-                        },
-                    ));
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::AudioMixer(
+                            fm_protocol::AudioMixerOperation::SetOutputMixMinus {
+                                output: fm_protocol::WireOutputId::from_domain(output.output),
+                                input: mix_minus.map(fm_protocol::WireInputId::from_domain),
+                            },
+                        ),
+                    );
                 }
             }
         });
     }
-    draw_send_levels(ui, state, intents, audio_enabled, audio_reason);
+    draw_send_levels(ui, state, intents, (audio_enabled, audio_reason, mixer));
 }
 
 /// One strip's send levels and taps (AU-002, Protocol 2.130): a picker, then
@@ -3459,8 +3641,7 @@ fn draw_send_levels(
     ui: &mut Ui,
     state: &StudioUiState,
     intents: &mut Vec<StudioIntent>,
-    audio_enabled: bool,
-    audio_reason: &str,
+    (audio_enabled, audio_reason, mixer): (bool, &str, MixerGate),
 ) {
     let l = l10n::locale(ui.ctx());
     let Some(view) = &state.view else {
@@ -3555,7 +3736,7 @@ fn draw_send_levels(
                 .add_enabled(
                     audio_enabled,
                     DragValue::new(&mut gain)
-                        .range(-96_000..=24_000)
+                        .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                         .speed(50.0)
                         .custom_formatter(|value, _| {
                             #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -3592,13 +3773,18 @@ fn draw_send_levels(
         sends = sends.with_aux_send(bus, send);
     }
     if changed {
-        intents.push(StudioIntent::SetInputAudioStrip {
-            input,
-            update: InputAudioStripUpdate {
-                sends: Some(sends),
-                ..InputAudioStripUpdate::default()
-            },
-        });
+        let update = InputAudioStripUpdate {
+            sends: Some(sends),
+            ..InputAudioStripUpdate::default()
+        };
+        if !update.is_empty() {
+            push_resolved(
+                intents,
+                mixer,
+                view,
+                MixerIntent::SetInputAudioStrip { input, update },
+            );
+        }
     }
 }
 

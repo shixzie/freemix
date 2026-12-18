@@ -41,13 +41,21 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
    platform-gated targets as skipped. `--lenient` drops the capability
    variables for general CI. Still open: per-host evidence records and a
    CI job that runs designated commands on a native runner.
-2. **Capture the existing console contract.** Inventory controls from
+2. **Capture the existing console contract.** Captured baseline:
+   [console contract](console-contract.md). Inventory controls from
    `StudioIntent`, Studio's worker dispatch, keyboard profiles, MIDI/HID/OSC,
    hover audit and [screenshots](../progress/README.md). For each workflow
    record permission, command payload, confirmation, realized state, refusal,
    reconnect behavior and EN/ES labels. Capture current failures separately.
    Use identical simulated snapshots and event sequences for both renderers.
-3. **Record the baseline show.** On one named host, run two 1080p60 sources
+3. **Record the baseline show.** Runbook:
+   [baseline show runbook](../progress/baseline-show-runbook.md). A headless
+   25-second sandbox smoke validated the corrected command path and found the
+   native mix-feed startup blocker; the native `InputKind::MixFeed` startup
+   path is now fixed and covered by a focused daemon test, and the runbook
+   again uses the Program-feed scene shape; see
+   [baseline smoke evidence](../progress/baseline-smoke-2026-12-17.md). On one
+   named host, run two 1080p60 sources
    with audio, Preview and Program, cuts and fades, recording and one stream
    for 30 minutes. Measure daemon alone, then with egui attached. Record
    frame p50/p95/p99/max, late and dropped frames, audio gaps, A/V offset,
@@ -59,12 +67,136 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
 - **Done in source** — peak hold, clip reset and sample freshness now live
   in `fm-ui-model::meter_ballistics`. egui consumes the same public state
   that Rune can use. Keep elapsed time explicit for deterministic replay.
-- **Next** — move toolkit-free intents, refusal reasons, permissions and
-  command coalescing into existing model modules by workflow. Start with
-  Preview, Cut and Fade. Move worker ownership and reconnect logic out of
-  `native.rs` into Studio modules. Replace toolkit-specific wakeups with a
-  narrow repaint notification. Keep one session, one pending-command queue
-  and one reducer. No generic widget framework or second command bus.
+- **Done in source, first workflow slice** — Preview, Cut and Fade now live
+  in `fm-ui-model::switching` as the toolkit-free `SwitchingIntent`,
+  `SessionPermissions`, `ControlGate`, `Refusal` and availability rules.
+  `StudioIntent::Switching` wraps the model intent; `external_intent`,
+  disabled-control reasons, keyboard/OSC gating and the worker's protocol
+  payload use the same types, including EN/ES refusal text. The bounded
+  adjacent-coalescing FIFO is `fm-ui-model::command_queue::PendingQueue`;
+  the worker uses it for its pending intents and the switching workflow
+  explicitly keeps ordered Preview/Cut/Fade commands lossless. Studio's
+  worker ownership, mailbox, recovery and reconnect loop moved from
+  `native.rs` to `src/worker.rs`, and worker/OSC/MIDI/HID wakeups go through
+  the narrow `notify::RepaintSignal` trait instead of `egui::Context`.
+  Headless model tests cover identical fixtures under saturation, stale
+  revisions, permission denial, disconnect and snapshot resumption. New
+  dependency-tree tests assert no UI toolkit in `fm-ui-model`, and in
+  `freemixd`'s default and `native-media` builds (winit remains gated only
+  behind the optional borderless `display-surface` feature).
+- **Done in source, second workflow slice** — Fade to Black and the manual
+  T-bar now live in `fm-ui-model::fade_to_black` and
+  `fm-ui-model::manual_transition`: `FadeToBlackIntent`,
+  `FadeToBlackGate`/`FadeToBlackAvailability`, `ManualTransitionIntent`,
+  `ManualTransitionGate`/`ManualTransitionAvailability`, `TBarGesture`,
+  typed refusals, exact protocol payload mapping, and coalescing (adjacent
+  lever positions replace a queued position; ordered Fade-to-Black, start,
+  commit and cancel commands never merge). `StudioIntent::FadeToBlack` and
+  `StudioIntent::ManualTransition` wrap the model intents; external actions,
+  menu/column/shortcut gating, worker queue coalescing and payload dispatch
+  use the same types. Headless model tests cover the availability and
+  refusal matrices, T-bar gesture reduction, coalescing, and deterministic
+  fixtures under saturation, permission denial, disconnect, in-flight gates
+  and latest-snapshot target reversal.
+- **Done in source, mixer and output workflow wiring** —
+  `fm-ui-model::mixer` provides typed mixer intents, gates/refusals, payload
+  mapping and coalescing; egui re-exports the shared
+  `InputAudioStripUpdate`, mixer/strip-FX controls use `MixerGate` and
+  `mixer_availability`, and the worker's mixer payload and coalescing paths
+  delegate to the model. `fm-ui-model::output_workflow` provides typed
+  recording/streaming actions, gates/refusals, payload validation and ordered
+  coalescing policy; egui's recording/stream gating and `outputs`/`menu`
+  reasons use `OutputGate`/`RecordingState`/`StreamWorkflowState`, and worker
+  payload resolution delegates through `OutputIntent`/`StreamTargetIntent`.
+  Remaining direct checks are confined to UI roster/form presentation and
+  source/desired lookups; stream roster/form/pending helpers and form key/
+  endpoint validation now live in the model as well.
+  `fm-ui-model::monitor_frames` drives egui's monitor texture uploads,
+  epoch/source/sequence invalidation, stale/simulated/current classification,
+  canvas shape and bounded upload accounting, with headless and egui tests.
+- **Done in source, workflow slices wired into egui and worker** — toolkit-free
+  model modules `input_workflow.rs`, `overlay_workflow.rs`,
+  `playback_workflow.rs`, `title_workflow.rs`, `cue_workflow.rs`,
+  `script_workflow.rs`, `device_workflow.rs`, `secondary_mix_workflow.rs`,
+  `appearance.rs`, `safe_areas.rs`, `shortcut_keys.rs`, `shortcut_workflow.rs`,
+  `selection.rs`, `dock.rs`, `console_layout.rs`, `health_presentation.rs`,
+  `connection_card.rs`, `display_output_workflow.rs`, `output_presentation.rs`,
+  `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
+  `network_stream_workflow.rs` and `multiview_workflow.rs` provide typed
+  intents, gates/refusals, exact payload mapping and validation, pending/
+  preview/draft/run/feedback state, secondary-mix draft defaults/validation/
+  source and live-summary helpers, display-scale/contrast preferences and
+  preference entries, safe-area guide preference/wire conversion and normalized
+  geometry, shortcut-key override storage and key text/preference formatting,
+  shortcut intent payloads and selected-input target binding, the shared dock
+  tree/pop-out/preference model, console layout preferences, source-sync and
+  daemon-health labels and tones, connection-card wording, the display-output
+  dialog state machine with selector/mode/slot-status helpers, recorder/stream
+  row, diagnostics and destination-statistics presentation, production-clock
+  window state with kind/state labels and tone, MIDI note/controller/NRPN/RPN
+  byte parsing and feedback encoding, Linux HID input-event decoding and
+  X-keys panel-name matching, console key-profile storage with preference
+  parsing, `.fmkeys` export/import and headless profile-rule tests driven through
+  shell `ProfileBase`/`ProfileKey`/`ProfileKeymap` adapters, network-stream
+  Add-input form validation/field problems and URL password masking plus badge/
+  tooltip presentation, multiview editor drafts/token parsing/definition
+  validation/live-view selection/summary presentation, and coalescing policies
+  with headless tests.
+  egui delegates gating, validation and intent adaptation to these modules for
+  the input bank/catalogue/lifecycle and capture forms, overlay channels, media
+  transport/settings/paged documents/media lists/playlists, title rows/
+  previews/cursors/scoreboard/crawl/exposure/animation, cue lists and scripts,
+  MIDI/HID bindings and console keymap/profile lookup, shortcut save/fire/
+  value/key-reservation guards, console-local override preferences and
+  selected-input binding, MIDI feedback lamps and monitor value intents,
+  console-action resolution and external switcher/manual/FTB actions, plus
+  remaining mixer/strip-FX bounds/target checks, secondary-mix form/open/T-bar
+  fallback, safe-area preference and geometry helpers, dock layout and
+  console-layout preferences, health/source-sync wording and tones, connection
+  card wording, display-output dialog/preferences presentation, output rows/
+  diagnostics/statistics presentation, production-clock window state and
+  labels, overlay diagnostics, host-message localization, and shared
+  `ControlGate` uses in menu/transitions/FTB/clocks/alerts/display/LAN/web/
+  bundle/project switch/cue preview. The worker delegates payload resolution
+  (including shortcut intents) and adjacent-coalescing policy for input,
+  overlay, playback, title, cue and script intents (in addition to switching,
+  FTB/manual, mixer and output). The studio OSC decoder delegates to
+  `device_workflow::decode_osc`; native MIDI feedback diffing uses
+  `MidiFeedbackTracker` and OSC selected-input resolution uses the shared
+  `resolve_osc_selection`/`osc_input` helpers. Appearance is
+  `fm_ui_model::Appearance`, safe-area guides are
+  `fm_ui_model::safe_areas::*`, shortcut key overrides/key text are
+  `fm_ui_model::shortcut_keys::*`, and shortcut intents and selected-input
+  binding are `fm_ui_model::shortcut_workflow`/`fm_ui_model::selection`,
+  re-exported through `fm_ui_egui` and used by host preferences. Dock and
+  console-layout state are `fm_ui_model::dock::*`/`fm_ui_model::ConsoleLayout`,
+  and health, connection, overlay and host-message presentation come from
+  `fm_ui_model::health_presentation`, `fm_ui_model::connection_card`,
+  `fm_ui_model::overlay_workflow` and `fm_ui_model::i18n::host_message`.
+  The studio host's MIDI reader/output and Linux HID reader use
+  `fm_ui_model::device_io::{NoteParser, feedback_bytes, decode_hid_key,
+  is_xkeys_panel}` for byte parsing/encoding and panel matching. Console
+  key-profile storage, preference parsing, `.fmkeys` export/import and profile
+  rules are `fm_ui_model::key_profiles::*`; `fm_ui_egui::{ConsoleKeyProfiles,
+  CustomProfile, ProfileChoice}` are aliases over the model store with the
+  egui `BuiltinProfile`/`ConsoleStroke`/`ConsoleKeymap` adapters preserving
+  public paths and the F13+ key fallback. Network stream form validation,
+  field problems, URL password masking and localized tile badge/details are
+  `fm_ui_model::network_stream_workflow::*`, re-exported through the egui form
+  module. Multiview draft/editor state, token parsing, definition construction,
+  live-view selection and summary wording are
+  `fm_ui_model::multiview_workflow::*`, re-exported through the egui multiview
+  panel. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
+  discovery and thread plumbing, and remaining panel/form presentation helpers;
+  there is still one session, one pending-command queue and one reducer.
+  Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
+  so Program/Preview feed scenes start; `InputKind::Alias` and
+  `InputKind::Color` remain refused.
+- **Next** — complete Step 3's pinned Rune fork/opt-in view after native
+  macOS/Windows/Linux smoke checks, and execute the Step 1.3 baseline show on
+  a named capable host; then port the remaining operator workflows (Steps
+  4–6). Keep one session, one pending-command queue and one reducer. No
+  generic widget framework or second command bus.
 - Keep ordered command results and revisions lossless. Coalesce only
   replaceable values. Keep the newest monitor picture per tap, bound upload
   buffers and invalidate stale frames on epoch or source changes. Show
@@ -74,31 +206,82 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   revisions, denial, disconnect and snapshot resumption. The daemon and
   model dependency trees contain neither UI toolkit.
 
+  **Verified (2026-12-17, Debian 13 x86_64 Daytona sandbox, Rust 1.97.0,
+  base `fdec54d9` plus this working tree):** `cargo fmt --all -- --check`,
+  `cargo check --workspace --all-targets --all-features`, `cargo clippy
+  --workspace --all-targets --all-features -- -D warnings`, and the three
+  `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
+  passed 458 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
+  `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
+  `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
+  `shortcut_workflow`, `selection`, `dock`, `console_layout`,
+  `health_presentation`, `connection_card`, `display_output_workflow`,
+  `output_presentation`, `production_clock_workflow`, `key_profiles`,
+  `network_stream_workflow`, `multiview_workflow`, `mixer`, `output_workflow`,
+  `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
+  shortcut/OSC/MIDI/HID and external-action delegation). `cargo test -p
+  fm-ui-egui --lib` passed 593 tests (7 ignored) and `cargo test -p fm-ui-egui
+  --all-targets --all-features` passed its 1 glyph-coverage and 17 hover-audit
+  tests. `cargo test -p freemix-studio --all-targets --all-features` passed
+  87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
+  --test-threads=1` passed 138 tests (2 ignored), `virtual_inputs` passed 5,
+  and `cargo test -p freemixd --bin freemixd --features native-media --
+  --test-threads=1` passed 449 (the simulated bin passed 252).
+  `dependency_tree`, `project_switch` (10) and `autosave_recovery` (5) all
+  passed. The patched Rune shared-model probe
+  passed 4/4 headless tests (meter/monitor/pixels, IME/focus/repeat/scale/a11y,
+  shared windows) on Linux Rust 1.97.0; its metadata/tree resolved on five
+  target triples without `wgpu`/`winit`/`naga`/`egui`/`eframe`, and a default
+  release probe build took 1 m 36 s (39 MiB binary) (see
+  [Rune compatibility](../progress/rune-compatibility.md)). The
+  workspace-wide test run also passed the daemon's 448 lib tests and 5
+  autosave tests before stopping at the pre-existing `native_capture`
+  native-media suite, which needs a host capture/GPU fixture that this
+  sandbox lacks.
+
 ### 3. Prove Rune in isolation
 
 The inspected [Rune revision](https://github.com/anomalyco/rune/tree/d72137dd89095dedbe59e677477ad34992bc52a0)
-is a research baseline. Cargo 1.97 rejected inherited default-feature
-settings in its manifests, beginning with `rune-codecs`. The runtime also
-uses unstable `Option::map_or_default`. An isolated macOS experiment
-disabled inherited defaults for seven Rune dependencies and substituted
-`map_or_else(Default::default, ...)`. A headless Rune pointer test then
-cleared a simulated Master clip through FreeMix's shared meter state.
-This proves the interaction only. The upstream changes and experiment are
-outside the shipping workspace. Resolve compatibility using
-a compatible immutable upstream revision or a reviewed minimal patch before
-adding a workspace dependency. Verify clean dependency resolution on all
-three desktop systems. Document enabled features, binary size and build cost.
-Do not change the pinned Rust toolchain just for this experiment.
+is a research baseline; the source-level compatibility audit, patched-probe
+results and Linux shared-model probe are recorded in
+[Rune compatibility](../progress/rune-compatibility.md). Cargo 1.97 rejected
+inherited default-feature settings in its manifests, beginning with
+`rune-codecs`. The runtime also uses unstable `Option::map_or_default`. The
+reviewed two-file patch is recorded in
+[`rune-compatibility.patch`](../progress/rune-compatibility.patch), and the
+headless research probe in [rune-probe/](../progress/rune-probe/) now passes
+four tests on Linux Rust 1.97.0: shared meter ballistics (sample, latch,
+pointer reset, hold/decay), actual monitor-message picture replacement with
+stale/duplicate rejection, text input/IME/focus/keyboard repeat/scale
+changes/accessibility tree and semantic actions, and headless shared windows.
+The probe graph (`rune` features `a11y-tree`, `headless`, `text-edit`,
+`text-full`, `virtual-list`) resolves without `wgpu`, `winit`, `naga`, `egui`
+or `eframe` on five target triples (macOS arm64/x64, Windows x64 and Linux
+x64/arm64 metadata/tree checks), and a default-release probe build took
+1 m 36 s and produced a 39 MiB binary on 4 vCPUs. This does not yet prove
+macOS/Windows compilation, native window behavior,
+real-OS IME/focus, GPU reset recovery or motion latency, nor full-feature,
+lean/LTO or per-platform size/cost.
+The upstream changes and probe remain outside the shipping workspace. Resolve
+compatibility using a compatible immutable upstream revision or a reviewed
+minimal patch in a pinned fork before adding a workspace dependency. Verify
+clean dependency resolution on all three desktop systems. Document enabled
+features, binary size and build cost. Do not change the pinned Rust toolchain
+just for this experiment.
 
 1. Use Rune's [headless example](https://github.com/anomalyco/rune/blob/d72137dd89095dedbe59e677477ad34992bc52a0/examples/hello/src/main.rs)
    to exercise the shared meter with simulated samples, a latched clip and
-   pointer reset. Then prove dynamic image replacement using actual monitor
+   pointer reset, then prove dynamic image replacement using actual monitor
    messages, text input and IME, focus, keyboard repeat, scale changes,
-   multiple windows, accessibility and GPU reset recovery.
+   multiple windows and accessibility. Those headless checks now pass in the
+   Linux probe; GPU reset recovery and native-window behavior remain to prove.
 2. Add the opt-in Rune view inside `freemix-studio` once dependency
    resolution passes. Keep egui as the default during migration. Choose
    one shell at startup, with one worker and one daemon connection. Test
    each build separately and keep the workspace all-features build valid.
+   The proposed feature gate, shell/worker boundary and prerequisite checklist
+   are in [the opt-in Rune view plan](../progress/rune-view-plan.md).
 3. **Exit** — run headless input and element-tree assertions in CI and a
    native window smoke test on macOS, Windows, Linux X11 and Wayland.
    Compare upload cost and input latency with step 1. No presentation
@@ -124,13 +307,43 @@ Run this work independently of the UI port so regressions can be attributed
 to one change. Preserve single-writer authority, bounded queues, journal
 ordering, process isolation and deterministic simulation.
 
-- Split project operations and data polling out of `sessions.rs`. Keep
-  scheduling, fairness and admission together. Separate project planning,
-  audio and GPU responsibilities inside `fm-daemon-native`. Extract modules
-  before adding packages. Avoid duplicating runtime state.
-- Test project switches with a missing destination and interruption before
-  and after publication. Sync marker bytes before rename, preserve exclusive
-  staging, and make failed startup recoverable without a restart loop.
+- **Done in source, module split steps 1–6** — project operations
+  (`sessions/project_ops.rs`, `ProjectOperations`) and scheduled title data
+  sources (`sessions/data_sources.rs`, `TitleDataSources`) are out of
+  `sessions.rs` (7,026 → 6,082 lines) while scheduling, fairness, admission and
+  loop order stay in place. `fm-daemon-native`'s `native_media.rs` (21,098 →
+  8,054 lines) is now a facade over `native_media/plan/` (`mod.rs` +
+  `audio.rs`/`AudioPlanState`), `native_media/audio/` (`mod/master/mix/source/
+  stinger`) and `native_media/gpu/` (`mod/grades/runtime/source/render`),
+  preserving public paths and tests. Step 6 removed the state mirrors:
+  `PublishedAudioMeters` is the one shared published-Master-meter slot for
+  live and native display multiview overlays (the session loop is the sole
+  publisher, and `NativeDaemon.latest_audio_meters` is gone), while
+  `NativeDaemon.display_project`/`display_project_revision` are replaced by
+  `ControlService::show()`'s borrowed `ShowState` for overlay labels and
+  static strip fallback meters; focused tests cover both owners. Remaining in
+  [daemon module split](../progress/daemon-module-split.md):
+  hardware-gated native validation and full workspace soak runs.
+- **Done in source, project-switch hardening and tests** — marker bytes sync
+  before exclusive publication, unique staging files are preserved, failed
+  startup consumes bad one-shot markers safely, and `tests/project_switch.rs`
+  (10 tests) plus `project_switch.rs` unit tests cover missing/invalid
+  destinations, interruption before/after publication, corrupt autosaves,
+  invalid marker paths/fields, target-pointer chains/conflicts and
+  restart-loop avoidance.
+- **Verified (2026-12-17, Debian 13 x86_64 Daytona sandbox, Rust 1.97.0):**
+  `cargo fmt --all -- --check`, `cargo check --workspace --all-targets
+  --all-features`, `cargo clippy --workspace --all-targets --all-features --
+  -D warnings`, `cargo test -p fm-daemon-native --lib --all-features` (138
+  passed, 2 ignored), `cargo test -p fm-daemon-native --test virtual_inputs`
+  (5 passed), `cargo test -p freemixd --bin freemixd --features native-media --
+  --test-threads=1` (449 passed; non-native 252 passed), `cargo test -p
+  freemixd --test project_switch` (10 passed),
+  `cargo test -p freemixd --test autosave_recovery` (5 passed), and the three
+  `xtask` gates pass. The Daytona project currently refuses GPU sandbox
+  creation (`FEATURE_NOT_ENABLED`), has no available macOS reservation slots,
+  and exposes no Windows sandbox create path, so native GPU/FFmpeg proof and
+  the named-host baseline remain hardware-gated.
 - Measure time between frame submission and collection, worker waits,
   display presentation and journal sync. Inject slow peers, disk stalls,
   encoder restarts, lost monitors and a killed remote Studio. Move remaining

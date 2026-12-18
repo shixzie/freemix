@@ -15,9 +15,13 @@ use egui::{
 use fm_protocol::{
     InputCategoryStatus, InputLifecycleStatus, MonitorFrameOrigin, MonitorTap, WireInputId,
 };
-use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
+use fm_types::InputId;
+use fm_ui_model::input_workflow::{
+    InputGate, InputIntent, InputMoveDirection, InputRefusal, InputWorkflowState,
+};
 use fm_ui_model::{EditLocks, SwitcherState};
 
+use crate::ControlPermission;
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::input_catalogue::{
     CatalogueAvailability, MAX_LIVE_INPUTS, format_alias_effects, parse_alias_effects,
@@ -33,9 +37,8 @@ use crate::theme::{
     raised_color, small_button, status_chip, tally_badge, tally_color, text_color, text_dim_color,
 };
 use crate::{
-    InputMoveDirection, RenameDraft, StudioIntent, StudioShell, StudioUiState, TransitionGate,
-    edit_lock_summary, input_edit_lock_reason, preview_selection_available, tally_state,
-    transition_availability,
+    RenameDraft, StudioIntent, StudioShell, StudioUiState, TransitionGate, edit_lock_summary,
+    preview_selection_available, tally_state, transition_availability,
 };
 
 pub(crate) const MIN_TILE_WIDTH: f32 = 156.0;
@@ -45,8 +48,32 @@ const TILE_NAME_HEIGHT: f32 = 22.0;
 /// bar, the key row, and row spacing.
 const TILE_ROW_CHROME: f32 = TILE_NAME_HEIGHT + 20.0 + 14.0;
 
+/// The first session or permission gate that blocks a project edit.
+#[must_use]
+pub(crate) fn edit_project_refusal(state: &StudioUiState) -> Option<InputRefusal> {
+    InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::EditProject)
+        .map(InputRefusal::Session)
+}
+
+/// The first session or padlock gate that blocks editing `input`.
+#[must_use]
+pub(crate) fn input_edit_refusal(state: &StudioUiState, input: InputId) -> Option<InputRefusal> {
+    if let Some(refusal) = edit_project_refusal(state) {
+        return Some(refusal);
+    }
+    let view = state.view.as_ref()?;
+    if view.edit_locks.project {
+        Some(InputRefusal::ProjectLocked)
+    } else if view.edit_locks.is_input_locked(input) {
+        Some(InputRefusal::InputLocked)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn project_editing_available(state: &StudioUiState) -> bool {
-    state.connection_status.controls_enabled() && state.can_edit_project && state.view.is_some()
+    edit_project_refusal(state).is_none()
 }
 
 /// Picks the tile grid for `count` inputs: the largest tiles (up to the
@@ -110,7 +137,7 @@ pub(crate) fn neighbour_move_lock_reason(
     let neighbour = *inputs.get(neighbour)?;
     locks
         .is_input_locked(neighbour)
-        .then_some(Msg::ReasonNeighbourLocked.en())
+        .then_some(InputRefusal::NeighbourLocked.english())
 }
 
 /// Picks the monitor tap whose current frame shows exactly `input`, if any.
@@ -181,10 +208,10 @@ pub(crate) fn tile_intents(
 ) -> Vec<StudioIntent> {
     match gesture {
         TileGesture::Cut if gates.preview && gates.transition => {
-            vec![StudioIntent::SelectPreview(input), StudioIntent::Cut]
+            vec![StudioIntent::select_preview(input), StudioIntent::cut()]
         }
         TileGesture::Click | TileGesture::Cut if gates.preview => {
-            vec![StudioIntent::SelectPreview(input)]
+            vec![StudioIntent::select_preview(input)]
         }
         _ => Vec::new(),
     }
@@ -195,7 +222,10 @@ impl StudioShell {
         let Some(draft) = &mut self.rename_draft else {
             return;
         };
-        if !project_editing_available(state) {
+        if input_edit_refusal(state, draft.input).is_some() {
+            // A session gate or padlock engaged while the editor was open:
+            // drop the draft rather than offer an Apply the server would
+            // refuse.
             self.rename_draft = None;
             return;
         }
@@ -207,12 +237,6 @@ impl StudioShell {
             self.rename_draft = None;
             return;
         };
-        if view.edit_locks.blocks_input_edit(draft.input) {
-            // A padlock engaged while the editor was open: drop the draft
-            // rather than offer an Apply the server would refuse.
-            self.rename_draft = None;
-            return;
-        }
         let current = &view.input_names[index];
         if current != &draft.confirmed_name {
             if draft.name == draft.confirmed_name {
@@ -268,10 +292,7 @@ impl StudioShell {
         let cut_enabled = enabled && transition_availability(gate).basic();
         let reorder_enabled = project_editing_available(state);
         let now = std::time::Instant::now();
-        let pictures = MonitorTap::ALL.map(|tap| {
-            self.monitor_textures
-                .picture(tap, &state.monitor_images, now)
-        });
+        let pictures = MonitorTap::ALL.map(|tap| self.monitor_textures.picture_now(tap, now));
         let bank_height = ui.available_height();
         ScrollArea::vertical()
             .id_salt("studio-input-bank")
@@ -306,6 +327,7 @@ impl StudioShell {
                             };
                             ui.vertical(|ui| {
                                 ui.set_width(tile_width);
+                                let locked = view.edit_locks.blocks_input_edit(input);
                                 self.draw_tile(
                                     ui,
                                     state,
@@ -313,7 +335,6 @@ impl StudioShell {
                                         input,
                                         index,
                                         name: &view.input_names[index],
-                                        count: view.inputs.len(),
                                         width: tile_width,
                                         tally: tally_state(input, view.switcher),
                                         lifecycle: view.lifecycle(input),
@@ -322,7 +343,9 @@ impl StudioShell {
                                             input,
                                             view.switcher,
                                             pictures.map(|picture| {
-                                                picture.map(|picture| picture.facts)
+                                                picture
+                                                    .filter(|picture| picture.state.is_live())
+                                                    .map(|picture| picture.facts)
                                             }),
                                         )
                                         .and_then(|tap| {
@@ -330,9 +353,8 @@ impl StudioShell {
                                         }),
                                         enabled,
                                         cut_enabled,
-                                        reorder_enabled: reorder_enabled
-                                            && input_edit_lock_reason(state, input).is_none(),
-                                        locked: input_edit_lock_reason(state, input).is_some(),
+                                        reorder_enabled: reorder_enabled && !locked,
+                                        locked,
                                         removal: self.remove_input_gate(state, input),
                                         frozen: view
                                             .frozen_inputs
@@ -399,9 +421,7 @@ impl StudioShell {
         } else {
             preview_reason
         };
-        let edit_reason = input_edit_lock_reason(state, input)
-            .filter(|_| project_editing_available(state))
-            .unwrap_or_else(|| unavailable_reason(state, Capability::EditProject));
+        let edit_reason = input_edit_refusal(state, input).map_or("", InputRefusal::english);
         let thumb_height = (width * 9.0 / 16.0).round();
         // Tiles always sense clicks so hover, focus, and the context menu work;
         // the Preview and transition gates still decide which intents result.
@@ -669,10 +689,13 @@ impl StudioShell {
                 )
                 .clicked()
             {
-                intents.push(StudioIntent::SetInputFreeze {
-                    input,
-                    frozen: !frozen,
-                });
+                intents.push(
+                    InputIntent::Freeze {
+                        input,
+                        frozen: !frozen,
+                    }
+                    .into(),
+                );
             }
             ui.with_layout(l10n::trailing_layout(l), |ui| {
                 let cut = ui
@@ -700,7 +723,7 @@ impl StudioShell {
             .as_ref()
             .is_some_and(|draft| draft.input == input)
         {
-            self.draw_rename_editor(ui, state, input, name, intents);
+            self.draw_rename_editor(ui, state, input, intents);
         }
     }
 
@@ -718,7 +741,6 @@ impl StudioShell {
             input,
             index,
             name,
-            count,
             enabled,
             cut_enabled,
             reorder_enabled,
@@ -736,6 +758,18 @@ impl StudioShell {
             transition: cut_enabled,
         };
         let l = self.locale;
+        let move_gate = InputGate::from_control(state.control_gate());
+        let move_workflow = InputWorkflowState::new();
+        let [left_move, right_move] =
+            [InputMoveDirection::Up, InputMoveDirection::Down].map(|direction| {
+                move_gate
+                    .resolve(
+                        state.view.as_ref(),
+                        &move_workflow,
+                        InputIntent::Move { input, direction },
+                    )
+                    .err()
+            });
         ui.set_min_width(230.0);
         ui.set_max_width(260.0);
         draw_tile_menu_header(ui, index, name, tile.tally);
@@ -827,10 +861,13 @@ impl StudioShell {
             },
             preview_reason,
         ) {
-            intents.push(StudioIntent::SetInputFreeze {
-                input,
-                frozen: !frozen,
-            });
+            intents.push(
+                InputIntent::Freeze {
+                    input,
+                    frozen: !frozen,
+                }
+                .into(),
+            );
         }
         if frozen
             && item(
@@ -842,7 +879,7 @@ impl StudioShell {
                 preview_reason,
             )
         {
-            intents.push(StudioIntent::CaptureFrozenStill { input });
+            intents.push(InputIntent::CaptureStill { input }.into());
         }
         if frozen {
             if let Some(still) = state
@@ -881,7 +918,7 @@ impl StudioShell {
             self.alias_effects_loaded = None;
             self.alias_effects_invalid = false;
             self.alias_effects_draft.clear();
-            intents.push(StudioIntent::RequestAliasEffects { input });
+            intents.push(InputIntent::RequestAliasEffects { input }.into());
         }
         if self.alias_effects_open == Some(input) {
             if self.alias_effects_loaded != Some(input)
@@ -907,7 +944,7 @@ impl StudioShell {
                     match parse_alias_effects(&self.alias_effects_draft) {
                         Ok(effects) => {
                             self.alias_effects_invalid = false;
-                            intents.push(StudioIntent::SetAliasEffects { input, effects });
+                            intents.push(InputIntent::SetAliasEffects { input, effects }.into());
                         }
                         Err(_) => self.alias_effects_invalid = true,
                     }
@@ -919,7 +956,7 @@ impl StudioShell {
                 {
                     self.alias_effects_loaded = None;
                     self.alias_effects_invalid = false;
-                    intents.push(StudioIntent::RequestAliasEffects { input });
+                    intents.push(InputIntent::RequestAliasEffects { input }.into());
                 }
                 if ui
                     .button(l.text(Msg::AliasEffectsClose))
@@ -954,7 +991,7 @@ impl StudioShell {
                 )
                 .hint(l.text(Msg::VideoDelayHover), edit_reason);
             if response.drag_stopped() || (response.lost_focus() && response.changed()) {
-                intents.push(StudioIntent::SetInputVideoDelay { input, frames });
+                intents.push(InputIntent::VideoDelay { input, frames }.into());
             }
         });
         // Grading is a project edit: like Rename and Move, `Grade…` is
@@ -995,17 +1032,18 @@ impl StudioShell {
             .view
             .as_ref()
             .is_some_and(|view| view.screen_capture_input(input).is_some());
+        let pick_refusal = edit_project_refusal(state);
         if capture
             && item(
                 ui,
-                state.connection_status.controls_enabled() && state.can_edit_project,
+                pick_refusal.is_none(),
                 l.text(Msg::ScPickAgain),
                 "",
                 l.text(Msg::ScPickAgainHover),
-                unavailable_reason(state, Capability::EditProject),
+                pick_refusal.map_or("", InputRefusal::english),
             )
         {
-            intents.push(StudioIntent::PickScreenCapture { input });
+            intents.push(InputIntent::PickScreenCapture { input }.into());
         }
         ui.separator();
         self.draw_lifecycle_menu(
@@ -1034,7 +1072,7 @@ impl StudioShell {
         }
         if item(
             ui,
-            reorder_enabled && index > 0 && left_lock.is_none(),
+            left_move.is_none(),
             l.text(Msg::MoveLeft),
             if left_lock.is_some() {
                 LOCKED_MARK
@@ -1042,22 +1080,19 @@ impl StudioShell {
                 edit_mark
             },
             l.text(Msg::TileMoveLeftHover),
-            if !reorder_enabled {
-                edit_reason
-            } else if index == 0 {
-                Msg::ReasonInputFirst.en()
-            } else {
-                left_lock.unwrap_or("")
-            },
+            left_move.map_or("", InputRefusal::english),
         ) {
-            intents.push(StudioIntent::MoveInput {
-                input,
-                direction: InputMoveDirection::Up,
-            });
+            intents.push(
+                InputIntent::Move {
+                    input,
+                    direction: InputMoveDirection::Up,
+                }
+                .into(),
+            );
         }
         if item(
             ui,
-            reorder_enabled && index + 1 < count && right_lock.is_none(),
+            right_move.is_none(),
             l.text(Msg::MoveRight),
             if right_lock.is_some() {
                 LOCKED_MARK
@@ -1065,18 +1100,15 @@ impl StudioShell {
                 edit_mark
             },
             l.text(Msg::TileMoveRightHover),
-            if !reorder_enabled {
-                edit_reason
-            } else if index + 1 >= count {
-                Msg::ReasonInputLast.en()
-            } else {
-                right_lock.unwrap_or("")
-            },
+            right_move.map_or("", InputRefusal::english),
         ) {
-            intents.push(StudioIntent::MoveInput {
-                input,
-                direction: InputMoveDirection::Down,
-            });
+            intents.push(
+                InputIntent::Move {
+                    input,
+                    direction: InputMoveDirection::Down,
+                }
+                .into(),
+            );
         }
         ui.separator();
         let removal = tile.removal;
@@ -1125,22 +1157,22 @@ impl StudioShell {
         ui: &mut Ui,
         state: &StudioUiState,
         input: InputId,
-        current: &str,
         intents: &mut Vec<StudioIntent>,
     ) {
         let Some(draft) = &mut self.rename_draft else {
             return;
         };
-        let duplicate = state.view.as_ref().is_some_and(|view| {
-            view.inputs
-                .iter()
-                .enumerate()
-                .any(|(index, other)| *other != input && view.input_names[index] == draft.name)
-        });
-        let valid = !draft.name.trim().is_empty()
-            && draft.name.len() <= MAX_INPUT_NAME_BYTES
-            && !duplicate
-            && draft.name != current;
+        let refusal = InputGate::from_control(state.control_gate())
+            .resolve(
+                state.view.as_ref(),
+                &InputWorkflowState::new(),
+                InputIntent::Rename {
+                    input,
+                    name: draft.name.clone(),
+                },
+            )
+            .err();
+        let valid = refusal.is_none();
         let mut close = false;
         let edit = ui
             .add(
@@ -1155,14 +1187,10 @@ impl StudioShell {
         }
         let submitted = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let l = self.locale;
-        let reason = if draft.name.trim().is_empty() {
-            Msg::ReasonNameEmpty.en()
-        } else if draft.name.len() > MAX_INPUT_NAME_BYTES {
-            Msg::ReasonNameTooLong.en()
-        } else if duplicate {
-            Msg::ReasonNameTaken.en()
-        } else {
-            Msg::ReasonNameUnchanged.en()
+        let reason = match refusal {
+            Some(InputRefusal::NameTooLong) => Msg::ReasonNameTooLong.en(),
+            Some(refusal) => refusal.english(),
+            None => "",
         };
         ui.horizontal(|ui| {
             if (ui
@@ -1172,10 +1200,13 @@ impl StudioShell {
                 || (submitted && valid))
                 && !close
             {
-                intents.push(StudioIntent::RenameInput {
-                    input,
-                    name: draft.name.clone(),
-                });
+                intents.push(
+                    InputIntent::Rename {
+                        input,
+                        name: draft.name.clone(),
+                    }
+                    .into(),
+                );
                 close = true;
             }
             if ui
@@ -1481,7 +1512,6 @@ struct TileContext<'a> {
     input: InputId,
     index: usize,
     name: &'a str,
-    count: usize,
     width: f32,
     tally: crate::TallyState,
     /// Category, colour label, pause, close, and offline state.
@@ -2047,11 +2077,11 @@ mod tests {
         assert_eq!(tile_intents(input, TileGesture::None, open), Vec::new());
         assert_eq!(
             tile_intents(input, TileGesture::Click, open),
-            vec![StudioIntent::SelectPreview(input)]
+            vec![StudioIntent::select_preview(input)]
         );
         assert_eq!(
             tile_intents(input, TileGesture::Cut, open),
-            vec![StudioIntent::SelectPreview(input), StudioIntent::Cut]
+            vec![StudioIntent::select_preview(input), StudioIntent::cut()]
         );
         let preview_only = TileGates {
             transition: false,
@@ -2059,7 +2089,7 @@ mod tests {
         };
         assert_eq!(
             tile_intents(input, TileGesture::Cut, preview_only),
-            vec![StudioIntent::SelectPreview(input)]
+            vec![StudioIntent::select_preview(input)]
         );
         let closed = TileGates {
             preview: false,

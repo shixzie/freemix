@@ -19,11 +19,11 @@
 use egui::{Button, ComboBox, RichText, Ui, Vec2};
 use fm_protocol::{
     DisplayInventory, DisplayInventoryEntry, DisplayMode, DisplayOutputConfig, DisplayOutputSlot,
-    DisplayOutputSource, DisplaySelector, HdrCapability, HdrRequest, HdrState, ModeRequest,
-    WaitReason, WireDisplayOutputState,
+    DisplayOutputSource, DisplaySelector, HdrCapability, HdrRequest, ModeRequest,
+    WireDisplayOutputState,
 };
 use fm_types::OutputScaling;
-use fm_ui_model::ClientView;
+use fm_ui_model::{ClientView, ControlPermission, InputGate};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::{self, Arg, Locale, Msg};
@@ -33,201 +33,39 @@ use crate::{
 };
 
 const DIALOG_WIDTH: f32 = 600.0;
-const SLOTS: usize = fm_protocol::MAX_DISPLAY_OUTPUTS;
 
-/// The server's answer to this session's latest set or clear of one slot,
-/// kept by the host per slot until another answer for that slot arrives.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DisplayOutputAnswer {
-    pub command_id: String,
-    pub slot: DisplayOutputSlot,
-    /// The revision the accepted change lands at, or why it was refused.
-    pub outcome: Result<u64, String>,
+pub use fm_ui_model::display_output_workflow::DisplayOutputAnswer;
+pub(crate) use fm_ui_model::display_output_workflow::{Awaiting, DisplayOutputsDialog, SlotDraft};
+use fm_ui_model::display_output_workflow::{
+    hdr_capability_text, mode_text, resolve_display, scaling_text, selector_label,
+};
+
+/// Applies `slot`'s draft through the shared dialog state machine, returning
+/// the intent only when the session and live state permit it.
+fn apply_dialog(
+    dialog: &mut DisplayOutputsDialog,
+    state: &StudioUiState,
+    slot: DisplayOutputSlot,
+    overwrite: bool,
+) -> Option<StudioIntent> {
+    let live = state
+        .view
+        .as_ref()
+        .and_then(|view| view.display_output(slot))
+        .cloned();
+    dialog.apply_with(slot, live.as_ref(), overwrite, |config| {
+        display_output_set_intent(state, slot, config)
+    })
 }
 
-/// One slot's unsaved edit.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SlotDraft {
-    /// The edited configuration.
-    pub(crate) config: DisplayOutputConfig,
-    /// The live configuration the edit started from (`None`: unconfigured).
-    pub(crate) base: Option<DisplayOutputConfig>,
-}
-
-/// A change this dialog sent for one slot and has not seen settle.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Awaiting {
-    /// Sent; the server has not answered.
-    Set(DisplayOutputConfig),
-    /// Accepted at a revision the replicated view has not reached yet.
-    Landing {
-        config: DisplayOutputConfig,
-        revision: u64,
-    },
-    /// A clear was sent.
-    Clear,
-}
-
-/// The dialog's open state and per-slot drafts.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct DisplayOutputsDialog {
-    /// Whether the dialog is open.
-    pub(crate) open: bool,
-    /// Unsaved edits per slot; `None` follows the replicated configuration.
-    pub(crate) drafts: [Option<SlotDraft>; SLOTS],
-    /// The change sent per slot and not settled yet.
-    pub(crate) awaiting: [Option<Awaiting>; SLOTS],
-    /// Why the server refused the latest change per slot.
-    pub(crate) refusals: [Option<String>; SLOTS],
-    /// The command id of the latest answer handled per slot.
-    seen_answers: [Option<String>; SLOTS],
-}
-
-impl DisplayOutputsDialog {
-    /// Settles sent changes against the server's answers and the
-    /// replicated slots; run every frame, open or not. `revision` is the
-    /// replicated view's, and `live` each slot's configuration.
-    pub(crate) fn settle(
-        &mut self,
-        revision: Option<u64>,
-        live: [Option<&DisplayOutputConfig>; SLOTS],
-        answers: &[Option<DisplayOutputAnswer>; SLOTS],
-    ) {
-        for index in 0..SLOTS {
-            if let Some(answer) = &answers[index]
-                && self.seen_answers[index].as_ref() != Some(&answer.command_id)
-            {
-                self.seen_answers[index] = Some(answer.command_id.clone());
-                match (&answer.outcome, self.awaiting[index].take()) {
-                    (Err(reason), Some(_)) => self.refusals[index] = Some(reason.clone()),
-                    (Ok(revision), Some(Awaiting::Set(config))) => {
-                        self.awaiting[index] = Some(Awaiting::Landing {
-                            config,
-                            revision: *revision,
-                        });
-                    }
-                    (_, awaiting) => self.awaiting[index] = awaiting,
-                }
-            }
-            let landed = match &self.awaiting[index] {
-                // The change is on screen (its echo may beat the answer).
-                Some(Awaiting::Set(config) | Awaiting::Landing { config, .. })
-                    if live[index] == Some(config) =>
-                {
-                    Some(config.clone())
-                }
-                // Accepted and replicated, though something newer may have
-                // replaced it since.
-                Some(Awaiting::Landing {
-                    config,
-                    revision: at,
-                }) if revision.is_some_and(|revision| revision >= *at) => Some(config.clone()),
-                Some(Awaiting::Clear) if live[index].is_none() => {
-                    self.awaiting[index] = None;
-                    None
-                }
-                _ => None,
-            };
-            if let Some(config) = landed {
-                self.awaiting[index] = None;
-                // The applied draft is done; later edits build on it.
-                match &mut self.drafts[index] {
-                    Some(draft) if draft.config == config => self.drafts[index] = None,
-                    Some(draft) => draft.base = Some(config),
-                    None => {}
-                }
-            }
-            // A draft equal to the live configuration is no draft.
-            if self.awaiting[index].is_none()
-                && self.drafts[index]
-                    .as_ref()
-                    .is_some_and(|draft| Some(&draft.config) == live[index])
-            {
-                self.drafts[index] = None;
-            }
-        }
-    }
-
-    /// Records an edit of `slot`; a new draft starts from `live`.
-    pub(crate) fn edit(
-        &mut self,
-        slot: DisplayOutputSlot,
-        live: Option<&DisplayOutputConfig>,
-        config: DisplayOutputConfig,
-    ) {
-        match &mut self.drafts[slot.index()] {
-            Some(draft) => draft.config = config,
-            draft @ None => {
-                *draft = Some(SlotDraft {
-                    config,
-                    base: live.cloned(),
-                });
-            }
-        }
-    }
-
-    /// Whether `slot` changed elsewhere since its draft started.
-    pub(crate) fn changed_elsewhere(
-        &self,
-        slot: DisplayOutputSlot,
-        live: Option<&DisplayOutputConfig>,
-    ) -> bool {
-        self.awaiting[slot.index()].is_none()
-            && self.drafts[slot.index()]
-                .as_ref()
-                .is_some_and(|draft| draft.base.as_ref() != live)
-    }
-
-    /// Whether a change to `slot` was sent and has not settled.
-    pub(crate) const fn applying(&self, slot: DisplayOutputSlot) -> bool {
-        self.awaiting[slot.index()].is_some()
-    }
-
-    /// The intent that applies the draft of `slot`: only while the live
-    /// slot still equals the draft's base, unless `overwrite` rebases the
-    /// draft onto the live slot first. Marks the slot as applying.
-    pub(crate) fn apply(
-        &mut self,
-        state: &StudioUiState,
-        slot: DisplayOutputSlot,
-        overwrite: bool,
-    ) -> Option<StudioIntent> {
-        let live = state
-            .view
-            .as_ref()
-            .and_then(|view| view.display_output(slot))
-            .cloned();
-        if self.applying(slot) || (!overwrite && self.changed_elsewhere(slot, live.as_ref())) {
-            return None;
-        }
-        let draft = self.drafts[slot.index()].as_mut()?;
-        let intent = display_output_set_intent(state, slot, &draft.config)?;
-        draft.base = live;
-        self.awaiting[slot.index()] = Some(Awaiting::Set(draft.config.clone()));
-        self.refusals[slot.index()] = None;
-        Some(intent)
-    }
-
-    /// The intent that clears `slot`, discarding its draft.
-    pub(crate) fn clear(
-        &mut self,
-        state: &StudioUiState,
-        slot: DisplayOutputSlot,
-    ) -> Option<StudioIntent> {
-        let intent = display_output_clear_intent(state, slot)?;
-        self.drafts[slot.index()] = None;
-        self.awaiting[slot.index()] = Some(Awaiting::Clear);
-        self.refusals[slot.index()] = None;
-        Some(intent)
-    }
-
-    /// Discards the draft of `slot` and forgets any change in flight, so
-    /// the slot follows the live configuration again.
-    pub(crate) fn discard(&mut self, slot: DisplayOutputSlot) {
-        self.drafts[slot.index()] = None;
-        self.awaiting[slot.index()] = None;
-        self.refusals[slot.index()] = None;
-    }
+/// Clears `slot` through the shared dialog state machine, returning the
+/// intent only when clearing is permitted.
+fn clear_dialog(
+    dialog: &mut DisplayOutputsDialog,
+    state: &StudioUiState,
+    slot: DisplayOutputSlot,
+) -> Option<StudioIntent> {
+    dialog.clear_with(slot, || display_output_clear_intent(state, slot))
 }
 
 /// Why slot edits are unavailable, if they are: a session gate first
@@ -235,12 +73,12 @@ impl DisplayOutputsDialog {
 /// project padlock.
 #[must_use]
 pub fn display_output_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if state.connection_status.controls_enabled() && state.view.is_some() && state.can_edit_project
+    if let Some(refusal) = InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::EditProject)
     {
-        stinger_edit_lock_reason(state)
-    } else {
-        Some(unavailable_reason(state, Capability::EditProject))
+        return Some(refusal.english());
     }
+    stinger_edit_lock_reason(state)
 }
 
 /// The intent that saves `config` into `slot`, when edits are allowed and
@@ -289,165 +127,17 @@ pub fn display_output_clear_intent(
         .then_some(StudioIntent::ClearDisplayOutput { slot })
 }
 
-/// The inventory display `selector` resolves to, the way the presenter
-/// resolves it: by id, by a unique name, or by desktop index.
-pub(crate) fn resolve_display<'a>(
-    inventory: Option<&'a DisplayInventory>,
-    selector: &DisplaySelector,
-) -> Option<&'a DisplayInventoryEntry> {
-    let displays = &inventory?.displays;
-    let by_name = |name: &str| {
-        let mut named = displays.iter().filter(|display| display.name == name);
-        let first = named.next()?;
-        named.next().is_none().then_some(first)
-    };
-    match selector {
-        DisplaySelector::Id(id) => displays.iter().find(|display| &display.id == id),
-        DisplaySelector::IdOrName { id, name } => displays
-            .iter()
-            .find(|display| &display.id == id)
-            .or_else(|| by_name(name)),
-        DisplaySelector::Name(name) => by_name(name),
-        DisplaySelector::Index(index) => displays.get(*index),
-    }
-}
-
-const fn hdr_capability_text(capability: HdrCapability) -> Msg {
-    match capability {
-        HdrCapability::Hdr => Msg::HdrCapHdr,
-        HdrCapability::Sdr => Msg::HdrCapSdr,
-        HdrCapability::Unknown => Msg::HdrCapUnknown,
-    }
-}
-
-const fn hdr_state_text(state: HdrState) -> Msg {
-    match state {
-        HdrState::Sdr => Msg::HdrStateSdr,
-        HdrState::Hdr => Msg::HdrStateHdr,
-        HdrState::SdrDisplayNotCapable => Msg::HdrStateNotCapable,
-        HdrState::SdrCapabilityUnknown => Msg::HdrStateUnknown,
-        HdrState::SdrPresenterLimited => Msg::HdrStatePresenterLimited,
-    }
-}
-
-/// The operator sentence for a waiting slot.
-#[must_use]
-pub(crate) const fn wait_reason_text(reason: WaitReason) -> Msg {
-    match reason {
-        WaitReason::DisplayAbsent => Msg::WaitDisplayAbsent,
-        WaitReason::DisplayInUse => Msg::WaitDisplayInUse,
-        WaitReason::AmbiguousName => Msg::WaitAmbiguousName,
-        WaitReason::EnumerationFailed => Msg::WaitEnumerationFailed,
-        WaitReason::NoPresenter => Msg::WaitNoPresenter,
-    }
-}
-
-const fn scaling_text(scaling: OutputScaling) -> (Msg, Msg) {
-    match scaling {
-        OutputScaling::Fit => (Msg::ScalingFit, Msg::ScalingFitHover),
-        OutputScaling::Fill => (Msg::ScalingFill, Msg::ScalingFillHover),
-        OutputScaling::Stretch => (Msg::ScalingStretch, Msg::ScalingStretchHover),
-        OutputScaling::OneToOne => (Msg::ScalingOneToOne, Msg::ScalingOneToOneHover),
-    }
-}
-
-/// `1920×1080 @ 59.94 Hz` in the locale's decimal style.
-pub(crate) fn mode_text(mode: DisplayMode) -> String {
-    let hertz = mode.refresh_millihertz / 1000;
-    let fraction = mode.refresh_millihertz % 1000;
-    if fraction == 0 {
-        format!("{}×{} @ {hertz} Hz", mode.width, mode.height)
-    } else {
-        let fraction = format!("{fraction:03}");
-        format!(
-            "{}×{} @ {hertz}.{} Hz",
-            mode.width,
-            mode.height,
-            fraction.trim_end_matches('0')
-        )
-    }
-}
-
-/// A saved display target in words: the display's name, how it is bound
-/// when that is not by id (`Projector, by name`), never the raw selector.
-pub(crate) fn selector_label(l: Locale, selector: &DisplaySelector) -> String {
-    match selector {
-        DisplaySelector::IdOrName { name, .. } => name.clone(),
-        DisplaySelector::Name(name) => l.format(Msg::DisplayByName, &[("name", Arg::Str(name))]),
-        DisplaySelector::Id(id) => l.format(Msg::DisplayById, &[("id", Arg::Str(id.as_str()))]),
-        DisplaySelector::Index(index) => l.format(
-            Msg::DisplayByIndex,
-            &[("number", Arg::Plain(*index as u64 + 1))],
-        ),
-    }
-}
-
-/// The status chip, its tone, and the detail line of one slot. While the
-/// console is not synchronized with the server (`connection` not ready)
-/// the slot's state is unknown, whatever the last copy said.
-pub(crate) fn slot_status(
+/// The status chip, its tone, and the detail line of one slot, mapped to
+/// the shell's painting tone.
+fn slot_status(
     l: Locale,
     connection: StudioConnectionStatus,
     configured: bool,
     state: Option<&WireDisplayOutputState>,
 ) -> (&'static str, Tone, String) {
-    match connection {
-        StudioConnectionStatus::Ready => {}
-        StudioConnectionStatus::Launching
-        | StudioConnectionStatus::Connecting
-        | StudioConnectionStatus::Synchronizing
-        | StudioConnectionStatus::Backoff => {
-            return (
-                Msg::DisplayStatusUnknown.en(),
-                Tone::Idle,
-                l.text(Msg::DisplayUnknownReconnecting).to_owned(),
-            );
-        }
-        StudioConnectionStatus::Disconnected
-        | StudioConnectionStatus::Failed
-        | StudioConnectionStatus::ProtocolMismatch => {
-            return (
-                Msg::DisplayStatusUnknown.en(),
-                Tone::Idle,
-                l.text(Msg::DisplayUnknownDisconnected).to_owned(),
-            );
-        }
-    }
-    if !configured {
-        return (
-            Msg::DisplayStatusOff.en(),
-            Tone::Idle,
-            l.text(Msg::DisplayNotConfigured).to_owned(),
-        );
-    }
-    match state {
-        Some(WireDisplayOutputState::Active(active)) => {
-            let mut detail = l.format(
-                Msg::DisplayActiveDetail,
-                &[
-                    ("name", Arg::Str(&active.name)),
-                    ("mode", Arg::Str(&mode_text(active.mode))),
-                    ("hdr", Arg::Str(l.text(hdr_state_text(active.hdr)))),
-                ],
-            );
-            if active.mode_fallback {
-                detail.push_str(". ");
-                detail.push_str(l.text(Msg::DisplayModeFallback));
-            }
-            (Msg::DisplayStatusActive.en(), Tone::Ready, detail)
-        }
-        // The shared `WAITING` state word; the detail line says why.
-        Some(WireDisplayOutputState::Waiting(reason)) => (
-            Msg::MediaStateWaiting.en(),
-            Tone::Pending,
-            l.text(wait_reason_text(*reason)).to_owned(),
-        ),
-        None => (
-            Msg::MediaStateWaiting.en(),
-            Tone::Pending,
-            l.text(Msg::WaitNoPresenter).to_owned(),
-        ),
-    }
+    let (chip, tone, detail) =
+        fm_ui_model::display_output_workflow::slot_status(l, connection, configured, state);
+    (chip, tone.into(), detail)
 }
 
 fn source_label(l: Locale, view: &ClientView, source: DisplayOutputSource) -> String {
@@ -565,7 +255,7 @@ fn draw_contents(
         ui.with_layout(l10n::trailing_layout(l), |ui| {
             if ui
                 .add_enabled(
-                    state.connection_status.controls_enabled(),
+                    state.control_gate().connection.controls_enabled(),
                     Button::new(l.text(Msg::DisplayRefresh)),
                 )
                 .hint(
@@ -963,7 +653,7 @@ fn draw_slot_footer(
                 .add_enabled(applicable, Button::new(l.text(Msg::DisplayOverwrite)))
                 .hint(&l.format(Msg::DisplayOverwriteHover, &[slot_arg]), reason)
                 .clicked()
-                && let Some(intent) = dialog.apply(state, slot, true)
+                && let Some(intent) = apply_dialog(dialog, state, slot, true)
             {
                 intents.push(intent);
             }
@@ -984,7 +674,7 @@ fn draw_slot_footer(
                 )
                 .hint(&l.format(Msg::DisplayApplyHover, &[slot_arg]), apply_reason)
                 .clicked()
-                && let Some(intent) = dialog.apply(state, slot, false)
+                && let Some(intent) = apply_dialog(dialog, state, slot, false)
             {
                 intents.push(intent);
             }
@@ -1013,7 +703,7 @@ fn draw_slot_footer(
                 },
             )
             .clicked()
-            && let Some(intent) = dialog.clear(state, slot)
+            && let Some(intent) = clear_dialog(dialog, state, slot)
         {
             intents.push(intent);
         }
@@ -1023,7 +713,7 @@ fn draw_slot_footer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fm_protocol::{DisplayId, WireActiveDisplay};
+    use fm_protocol::{DisplayId, HdrState, WaitReason, WireActiveDisplay};
 
     fn slot(value: u8) -> DisplayOutputSlot {
         DisplayOutputSlot::new(value).unwrap()
@@ -1084,7 +774,7 @@ mod tests {
             live.view.as_ref().unwrap().display_output(slot(1)),
             config(OutputScaling::Fill),
         );
-        let intent = dialog.apply(&live, slot(1), false);
+        let intent = apply_dialog(&mut dialog, &live, slot(1), false);
         assert!(matches!(
             intent,
             Some(StudioIntent::SetDisplayOutput { .. })
@@ -1095,7 +785,11 @@ mod tests {
             dialog.drafts[0].as_ref().map(|draft| &draft.config),
             Some(&config(OutputScaling::Fill))
         );
-        assert_eq!(dialog.apply(&live, slot(1), false), None, "no second send");
+        assert_eq!(
+            apply_dialog(&mut dialog, &live, slot(1), false),
+            None,
+            "no second send"
+        );
 
         live.display_output_answers = answer("cmd-1", Err("the project is locked".into()));
         settle(&mut dialog, &live);
@@ -1108,7 +802,7 @@ mod tests {
         );
         // The same answer again changes nothing; Apply can retry.
         settle(&mut dialog, &live);
-        assert!(dialog.apply(&live, slot(1), false).is_some());
+        assert!(apply_dialog(&mut dialog, &live, slot(1), false).is_some());
         assert_eq!(dialog.refusals[0], None);
     }
 
@@ -1121,7 +815,7 @@ mod tests {
             Some(&config(OutputScaling::Fit)),
             config(OutputScaling::Fill),
         );
-        assert!(dialog.apply(&before, slot(1), false).is_some());
+        assert!(apply_dialog(&mut dialog, &before, slot(1), false).is_some());
         // The acceptance can arrive before its echo: the draft stays.
         let mut accepted = before.clone();
         accepted.display_output_answers = answer("cmd-1", Ok(6));
@@ -1144,7 +838,7 @@ mod tests {
             Some(&config(OutputScaling::Fit)),
             config(OutputScaling::Fill),
         );
-        assert!(dialog.apply(&before, slot(1), false).is_some());
+        assert!(apply_dialog(&mut dialog, &before, slot(1), false).is_some());
         let mut replaced = state(Some(config(OutputScaling::Stretch)), 7);
         replaced.display_output_answers = answer("cmd-2", Ok(6));
         settle(&mut dialog, &replaced);
@@ -1166,7 +860,7 @@ mod tests {
         let live = Some(config(OutputScaling::Stretch));
         assert!(dialog.changed_elsewhere(slot(1), live.as_ref()));
         assert_eq!(
-            dialog.apply(&theirs, slot(1), false),
+            apply_dialog(&mut dialog, &theirs, slot(1), false),
             None,
             "Apply sends nothing"
         );
@@ -1180,7 +874,7 @@ mod tests {
 
         // Overwrite sends the draft, rebased onto the live slot.
         let Some(StudioIntent::SetDisplayOutput { config: sent, .. }) =
-            dialog.apply(&theirs, slot(1), true)
+            apply_dialog(&mut dialog, &theirs, slot(1), true)
         else {
             panic!("overwrite sends the draft");
         };

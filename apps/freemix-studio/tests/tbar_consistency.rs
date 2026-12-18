@@ -27,9 +27,9 @@ use fm_protocol::{
 use fm_sim::{ImageFrame, Rgba8, SimulatedPipeline, SimulatedSource, SourcePattern};
 use fm_types::{FrameRate, InputId, ProjectId};
 use fm_ui_egui::{
-    ExternalStudioAction, ManualTransitionAvailability, ManualTransitionGate,
-    StudioConnectionStatus, StudioIntent, StudioShell, StudioUiState, TBarGesture, external_intent,
-    manual_transition_availability, t_bar_intents,
+    ExternalStudioAction, ManualTransitionAvailability, StudioConnectionStatus, StudioIntent,
+    StudioShell, StudioUiState, TBarGesture, external_intent, manual_transition_availability,
+    t_bar_intents,
 };
 use fm_ui_model::{ClientModel, ManualTransitionStatus, ProjectSnapshot};
 use freemix_studio::studio_intent_payload;
@@ -219,7 +219,7 @@ fn desired(state: &StudioUiState) -> ManualTransitionStatus {
 
 fn availability(state: &StudioUiState) -> ManualTransitionAvailability {
     manual_transition_availability(
-        ManualTransitionGate::from_state(state),
+        state.manual_transition_gate(),
         matches!(desired(state), ManualTransitionStatus::Active(_)),
     )
 }
@@ -266,15 +266,7 @@ fn press(
         },
         |ui| intents = shell.draw(ui, state),
     );
-    intents.retain(|intent| {
-        matches!(
-            intent,
-            StudioIntent::StartManualTransition { .. }
-                | StudioIntent::SetManualTransitionPosition { .. }
-                | StudioIntent::CommitManualTransition
-                | StudioIntent::CancelManualTransition
-        )
-    });
+    intents.retain(|intent| matches!(intent, StudioIntent::ManualTransition(_)));
     intents
 }
 

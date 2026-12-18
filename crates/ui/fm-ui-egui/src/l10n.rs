@@ -50,10 +50,7 @@ pub(crate) fn disabled_text(locale: Locale, action: &str, reason: &str) -> Strin
 /// each `; `-joined part that is catalog English is translated, anything
 /// else (daemon text, diagnostics) passes through.
 pub(crate) fn host_message(locale: Locale, text: &str) -> String {
-    text.split("; ")
-        .map(|part| locale.tr(part))
-        .collect::<Vec<_>>()
-        .join("; ")
+    fm_ui_model::i18n::host_message(locale, text)
 }
 
 /// `{action}  [{key}]`: an action with its keyboard shortcut (in the

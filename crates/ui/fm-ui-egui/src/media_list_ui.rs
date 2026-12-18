@@ -27,23 +27,23 @@ use std::sync::Arc;
 
 use egui::{DragValue, Id, RichText, Sense, Stroke, TextureHandle, TextureId, Ui, Vec2};
 use fm_protocol::{
-    MAX_MEDIA_LIST_ITEMS, MAX_MEDIA_LIST_TEXT_BYTES, MAX_MEDIA_LIST_TRANSITION_FRAMES,
-    MediaListItemSpec, MediaListNavigation, MediaListOperation, MediaListOptionsSpec,
-    MediaListStatus, MediaListTransitionKind, MediaListTransitionSpec, MonitorFrameOrigin,
-    WireInputId,
+    MAX_MEDIA_LIST_ITEMS, MAX_MEDIA_LIST_TRANSITION_FRAMES, MediaListItemSpec, MediaListNavigation,
+    MediaListOperation, MediaListOptionsSpec, MediaListStatus, MediaListTransitionKind,
+    MediaListTransitionSpec, MonitorFrameOrigin, WireInputId,
 };
 use fm_types::InputId;
+use fm_ui_model::playback_workflow::{MediaListIntent, PlaybackRefusal, validate_media_list_items};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::input_lifecycle::parse_import_paths;
 use crate::l10n::{Arg, Locale, Msg};
-use crate::media_transport::media_settings_block;
+use crate::media_transport::{media_settings_block, playback_context, playback_gate};
 use crate::playlist::key_button;
 use crate::theme::{
     ACCENT_FILL, KeyIcon, PROGRAM, Tone, accent_color, add_icon_button, caption, section_label,
     small_button, status_chip, text_color, text_dim_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
+use crate::{StudioIntent, StudioUiState};
 
 /// The width of a row's icon keys.
 const ROW_KEY_WIDTH: f32 = 26.0;
@@ -278,24 +278,16 @@ pub(crate) fn expand_items(
         }
     }
     if files.is_empty() {
-        return Err(Msg::MlReasonNoItems.en());
+        return Err(PlaybackRefusal::MediaListItemsEmpty.english());
     }
     if files.len() > MAX_MEDIA_LIST_ITEMS {
-        return Err(Msg::MlReasonTooManyItems.en());
+        return Err(PlaybackRefusal::MediaListTooManyItems.english());
     }
     if files
         .iter()
         .any(|(file, _)| file.len() > MAX_ITEM_PATH_BYTES)
     {
         return Err(Msg::LcReasonPathTooLong.en());
-    }
-    // The server copies an absolute path on its computer into the project;
-    // anything else but an `asset://` URI already there it refuses.
-    if files
-        .iter()
-        .any(|(file, _)| !fm_types::still::request_uri_is_valid(file, MAX_ITEM_PATH_BYTES))
-    {
-        return Err(Msg::MlReasonPathInvalid.en());
     }
     let items: Vec<MediaListItemSpec> = files
         .into_iter()
@@ -308,9 +300,7 @@ pub(crate) fn expand_items(
             mark_out: None,
         })
         .collect();
-    if text_bytes(&items) > MAX_MEDIA_LIST_TEXT_BYTES {
-        return Err(Msg::MlReasonTooMuchText.en());
-    }
+    validate_media_list_items(&items).map_err(PlaybackRefusal::english)?;
     Ok(items)
 }
 
@@ -328,14 +318,6 @@ fn truncated(text: &str, bytes: usize) -> String {
         end -= 1;
     }
     text[..end].to_owned()
-}
-
-/// The files' and titles' bytes, which the wire bounds per list.
-fn text_bytes(items: &[MediaListItemSpec]) -> usize {
-    items
-        .iter()
-        .map(|item| item.uri.len() + item.title.as_ref().map_or(0, String::len))
-        .sum()
 }
 
 /// A shuffle seed derived from the files and a `salt`, so the same list
@@ -397,10 +379,9 @@ const fn options_of(status: &MediaListStatus) -> MediaListOptionsSpec {
 
 /// Why the list's operator keys are unavailable, if they are.
 fn control_block(state: &StudioUiState) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    (!ready).then(|| unavailable_reason(state, Capability::Transition))
+    playback_gate(state)
+        .transition_refusal()
+        .map(|refusal| PlaybackRefusal::Session(refusal).english())
 }
 
 /// The list card of media list input `input`, under its transport bar.
@@ -864,7 +845,12 @@ pub(crate) fn draw_list(
     });
 
     if let Some(operation) = operation {
-        intents.push(StudioIntent::MediaList { input, operation });
+        let intent = MediaListIntent::new(input, operation);
+        if let Ok(MediaListIntent { input, operation }) =
+            playback_gate(state).resolve_media_list(playback_context(state), intent)
+        {
+            intents.push(StudioIntent::MediaList { input, operation });
+        }
     }
 }
 

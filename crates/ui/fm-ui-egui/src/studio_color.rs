@@ -57,7 +57,6 @@ use crate::dock::ToolWindow;
 use crate::edit_history::{INPUT_LOCKED_REASON, PROJECT_LOCKED_REASON};
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::{self, Arg, Locale, Msg};
-use crate::monitors::MONITOR_STALE_AFTER;
 use crate::preset_files::{ExportLut, PendingLutReplace, PresetFileRequest};
 use crate::theme::{AMBER, Tone, caption, muted_color, section_label, small_button, status_chip};
 use crate::toasts::ToastKind;
@@ -307,10 +306,13 @@ pub(crate) fn ungraded_frame<'a>(
     now: Instant,
 ) -> Option<(MonitorTap, &'a MonitorImage)> {
     let view = state.view.as_ref()?;
+    let monitors = crate::monitors::state_statuses(state, now);
     let fresh = |tap: MonitorTap| {
+        if !monitors[tap.index()].status.state.is_live() {
+            return None;
+        }
         state.monitor_images[tap.index()]
             .as_ref()
-            .filter(|(_, at)| now.saturating_duration_since(*at) < MONITOR_STALE_AFTER)
             .map(|(image, _)| image)
     };
     let program_clean = target_grade(grading, GradeTarget::Program).is_identity();
@@ -330,9 +332,7 @@ pub(crate) fn ungraded_frame<'a>(
                         MonitorTap::Program => view.switcher.realized.program,
                     };
                     let image = fresh(tap)?;
-                    (sources.contains(&realized)
-                        && image.input == WireInputId::from_domain(realized)
-                        && (tap == MonitorTap::Preview || program_clean))
+                    (sources.contains(&realized) && (tap == MonitorTap::Preview || program_clean))
                         .then_some((tap, image))
                 })
         }
@@ -340,7 +340,6 @@ pub(crate) fn ungraded_frame<'a>(
             if !target_grade(grading, target).is_identity() {
                 return None;
             }
-            let wire = WireInputId::from_domain(input);
             [MonitorTap::Preview, MonitorTap::Program]
                 .into_iter()
                 .find_map(|tap| {
@@ -349,9 +348,7 @@ pub(crate) fn ungraded_frame<'a>(
                         MonitorTap::Program => view.switcher.realized.program,
                     };
                     let image = fresh(tap)?;
-                    (realized == input
-                        && image.input == wire
-                        && (tap == MonitorTap::Preview || program_clean))
+                    (realized == input && (tap == MonitorTap::Preview || program_clean))
                         .then_some((tap, image))
                 })
         }
@@ -406,11 +403,8 @@ pub(crate) fn fetch_target(
 /// The size to ask the server for: the canvas shape (the newest Program
 /// frame's, else 16:9) fitted within the panel's [`PREVIEW_MAX`].
 fn fetch_size(state: &StudioUiState) -> (u16, u16) {
-    let (width, height) = state.monitor_images[MonitorTap::Program.index()]
-        .as_ref()
-        .map(|(image, _)| (u32::from(image.width), u32::from(image.height)))
-        .filter(|(width, height)| *width > 0 && *height > 0)
-        .unwrap_or((1_920, 1_080));
+    let (width, height) = crate::monitors::state_canvas_shape(state, (1_920, 1_080));
+    let (width, height) = (u32::from(width), u32::from(height));
     let scale = (f64::from(PREVIEW_MAX.0) / f64::from(width))
         .min(f64::from(PREVIEW_MAX.1) / f64::from(height));
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

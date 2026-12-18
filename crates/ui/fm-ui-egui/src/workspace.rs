@@ -2356,25 +2356,16 @@ fn window_outcome(ui: &Ui, class: ViewportClass, dock_back: bool) -> WindowOutco
 /// The monitor pictures and gates every panel of this frame shares.
 pub(crate) fn panel_frame(
     shell: &StudioShell,
-    state: &StudioUiState,
+    _state: &StudioUiState,
     manual: ManualTransitionAvailability,
     dt_ms: u32,
 ) -> PanelFrame {
     let now = std::time::Instant::now();
-    let native_runtime = state
-        .monitor_images
-        .iter()
-        .flatten()
-        .any(|(image, _)| image.origin == fm_protocol::MonitorFrameOrigin::Native);
     PanelFrame {
         manual,
         dt_ms,
-        pictures: MonitorTap::ALL.map(|tap| {
-            shell
-                .monitor_textures
-                .picture(tap, &state.monitor_images, now)
-        }),
-        native_runtime,
+        pictures: MonitorTap::ALL.map(|tap| shell.monitor_textures.picture_now(tap, now)),
+        native_runtime: shell.monitor_textures.native_runtime(),
     }
 }
 

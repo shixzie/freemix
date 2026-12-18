@@ -8,11 +8,12 @@
 
 use egui::{Button, RichText, TextEdit, Ui};
 use fm_protocol::{ProjectSwitchKind, ProjectSwitchOperation};
+use fm_ui_model::{ControlPermission, InputGate, Refusal};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Msg};
 use crate::theme::{Tone, muted_color};
-use crate::{StudioConnectionStatus, StudioIntent, StudioShell, StudioUiState};
+use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 640.0;
 const DEFAULT_BUNDLE_PATH: &str = "/absolute/daemon-host/show.freemix";
@@ -219,15 +220,15 @@ fn draw_contents(
     }
     ui.add_space(8.0);
 
-    let ready = state.connection_status == StudioConnectionStatus::Ready && state.view.is_some();
-    let permitted = ready && state.can_edit_project;
+    let edit_refusal = InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::EditProject);
     let pending = state.project_switch_pending;
     let reason = if pending {
         Msg::ReasonProjectSwitchPending.en()
     } else {
-        unavailable_reason(state, Capability::EditProject)
+        edit_refusal.map_or(Msg::ReasonStateDisallows.en(), Refusal::english)
     };
-    let enabled = permitted && !pending;
+    let enabled = edit_refusal.is_none() && !pending;
 
     draw_operation(ui, SwitchKind::Reload, None, enabled, reason, intents);
     ui.separator();

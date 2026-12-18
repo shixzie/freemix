@@ -14,7 +14,7 @@ use fm_protocol::{MonitorTap, StreamRealizedState, WireStreamTargetId};
 
 use crate::StudioUiState;
 use crate::l10n::{Arg, Locale, Msg};
-use crate::monitors::MONITOR_STALE_AFTER;
+use crate::monitors::MonitorTapStatus;
 use crate::panels::latest_stream_sample;
 use crate::theme::Tone;
 
@@ -142,6 +142,16 @@ pub(crate) struct HealthItem {
     pub(crate) hover: String,
 }
 
+impl From<fm_ui_model::health_presentation::HealthItem> for HealthItem {
+    fn from(item: fm_ui_model::health_presentation::HealthItem) -> Self {
+        Self {
+            label: item.label,
+            tone: item.tone.into(),
+            hover: item.hover,
+        }
+    }
+}
+
 /// `850 kb/s` below one megabit, else `4.6 Mb/s` (decimal units, as
 /// broadcast encoders quote bitrates).
 pub(crate) fn format_bitrate(l: Locale, bits_per_second: u64) -> String {
@@ -168,15 +178,35 @@ fn age_text(l: Locale, age: Duration) -> String {
 /// when the show has stream targets or a local HLS output reports space,
 /// and the live source clock lamp only while the daemon reports a live
 /// source (AU-004).
+#[cfg(test)]
 pub(crate) fn health_items(
     l: Locale,
     state: &StudioUiState,
     tracker: &HealthTracker,
     now: Instant,
 ) -> Vec<HealthItem> {
+    let monitors = crate::monitors::state_statuses(state, now);
+    health_items_with_monitors(l, state, tracker, now, &monitors)
+}
+
+pub(crate) fn health_items_with_monitors(
+    l: Locale,
+    state: &StudioUiState,
+    tracker: &HealthTracker,
+    now: Instant,
+    monitors: &[MonitorTapStatus; 2],
+) -> Vec<HealthItem> {
     let mut items = vec![
-        feed_item(l, state, MonitorTap::Program, now),
-        feed_item(l, state, MonitorTap::Preview, now),
+        feed_item(
+            l,
+            monitors[MonitorTap::Program.index()],
+            MonitorTap::Program,
+        ),
+        feed_item(
+            l,
+            monitors[MonitorTap::Preview.index()],
+            MonitorTap::Preview,
+        ),
         meters_item(l, tracker, now),
     ];
     if !state.streams.is_empty() {
@@ -224,21 +254,22 @@ const fn feed_words(tap: MonitorTap) -> FeedWords {
     }
 }
 
-/// One monitor tap's feed lamp: unlit before its first frame, green while
-/// frames arrive, amber once the latest is older than the monitor wells'
-/// stale threshold.
-fn feed_item(l: Locale, state: &StudioUiState, tap: MonitorTap, now: Instant) -> HealthItem {
+/// One monitor tap's feed lamp: unlit while disconnected, unavailable, or
+/// before its first complete frame; green while classified current; amber once
+/// the frame is stale.
+fn feed_item(l: Locale, monitor: MonitorTapStatus, tap: MonitorTap) -> HealthItem {
     let words = feed_words(tap);
-    let Some((image, at)) = &state.monitor_images[tap.index()] else {
+    let status = monitor.status;
+    if !status.state.has_picture() {
         return HealthItem {
             label: l.text(words.none).to_owned(),
             tone: Tone::Idle,
             hover: l.text(words.none_hover).to_owned(),
         };
-    };
-    let age = now.saturating_duration_since(*at);
+    }
+    let age = Duration::from_millis(status.age_ms.unwrap_or(0));
     let age_text = age_text(l, age);
-    let lapsed = age >= MONITOR_STALE_AFTER;
+    let lapsed = status.state.is_stale();
     HealthItem {
         label: if lapsed {
             l.format(words.stale, &[("age", Arg::Str(&age_text))])
@@ -249,8 +280,8 @@ fn feed_item(l: Locale, state: &StudioUiState, tap: MonitorTap, now: Instant) ->
         hover: l.format(
             words.hover,
             &[
-                ("width", Arg::Plain(u64::from(image.width))),
-                ("height", Arg::Plain(u64::from(image.height))),
+                ("width", Arg::Plain(u64::from(monitor.width))),
+                ("height", Arg::Plain(u64::from(monitor.height))),
                 ("age", Arg::Str(&age_text)),
             ],
         ),
@@ -549,7 +580,7 @@ mod tests {
                 origin: MonitorFrameOrigin::Simulated,
                 width: 640,
                 height: 360,
-                rgba: Arc::from(vec![0_u8; 4]),
+                rgba: Arc::from(vec![0_u8; 640 * 360 * 4]),
             },
             start,
         ));
@@ -599,7 +630,7 @@ mod tests {
                 origin: MonitorFrameOrigin::Native,
                 width: 480,
                 height: 270,
-                rgba: Arc::from(vec![0_u8; 4]),
+                rgba: Arc::from(vec![0_u8; 480 * 270 * 4]),
             },
             start,
         ));

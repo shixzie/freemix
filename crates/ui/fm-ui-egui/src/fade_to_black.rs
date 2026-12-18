@@ -7,55 +7,9 @@ use crate::theme::{
     AMBER, PROGRAM, border_color, field_label, section_label, text_color, text_dim_color,
     widget_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
-
-/// Pure Fade-to-Black control availability derived from replicated state and session gates.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FadeToBlackAvailability {
-    pub to_black: bool,
-    pub to_live: bool,
-    pub duration: bool,
-}
-
-/// Session and replicated-state gates for Fade-to-Black controls.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FadeToBlackGate {
-    pub connection_status: StudioConnectionStatus,
-    pub has_view: bool,
-    pub can_transition: bool,
-}
-
-impl FadeToBlackGate {
-    #[must_use]
-    pub const fn from_state(state: &StudioUiState) -> Self {
-        Self {
-            connection_status: state.connection_status,
-            has_view: state.view.is_some(),
-            can_transition: state.can_transition,
-        }
-    }
-}
-
-/// Computes Fade-to-Black availability without drawing or dispatching intents.
-#[must_use]
-pub const fn fade_to_black_availability(
-    gate: FadeToBlackGate,
-    desired: Option<FadeToBlackState>,
-) -> FadeToBlackAvailability {
-    let base = gate.connection_status.controls_enabled() && gate.has_view && gate.can_transition;
-    match desired {
-        Some(desired) if base => FadeToBlackAvailability {
-            to_black: !desired.target_active,
-            to_live: desired.target_active,
-            duration: true,
-        },
-        Some(_) | None => FadeToBlackAvailability {
-            to_black: false,
-            to_live: false,
-            duration: false,
-        },
-    }
-}
+#[cfg(test)]
+use crate::{FadeToBlackAvailability, FadeToBlackGate, StudioConnectionStatus};
+use crate::{StudioIntent, StudioUiState, fade_to_black_availability};
 
 /// Below this width the Fade to Black label goes over the block.
 const NARROW_FTB_WIDTH: f32 = 300.0;
@@ -75,7 +29,7 @@ pub(super) fn draw_fade_to_black(
         .view
         .as_ref()
         .map(|view| view.switcher.realized_fade_to_black);
-    let availability = fade_to_black_availability(FadeToBlackGate::from_state(state), desired);
+    let availability = fade_to_black_availability(state.fade_to_black_gate(), desired);
     let black = desired.is_some_and(|desired| desired.target_active);
     let reason = unavailable_reason(state, Capability::Transition);
     let l = l10n::locale(ui.ctx());
@@ -135,10 +89,7 @@ pub(super) fn draw_fade_to_black(
             .hint(&hover, reason)
             .clicked()
         {
-            intents.push(StudioIntent::FadeToBlack {
-                active,
-                duration_frames: *duration_frames,
-            });
+            intents.push(StudioIntent::fade_to_black(active, *duration_frames));
         }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -228,8 +179,9 @@ pub(crate) fn draw_fade_to_black_outputs(
         return;
     }
     let l = l10n::locale(ui.ctx());
-    let enabled = state.connection_status.controls_enabled() && state.can_transition;
-    let reason = unavailable_reason(state, Capability::Transition);
+    let refusal = state.fade_to_black_gate().base_refusal();
+    let enabled = refusal.is_none();
+    let reason = refusal.map_or(Msg::ReasonStateDisallows.en(), |refusal| refusal.english());
     let affected = view
         .outputs
         .iter()
@@ -488,6 +440,8 @@ mod tests {
         connection_status: StudioConnectionStatus::Ready,
         has_view: true,
         can_transition: true,
+        manual_transition_in_flight: false,
+        transition_in_flight: false,
     };
 
     fn state(target_active: bool, position: u16) -> FadeToBlackState {

@@ -26,10 +26,11 @@ use std::thread;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
-use eframe::egui;
 use fm_ui_egui::HidInput;
 #[cfg(target_os = "linux")]
-use fm_ui_egui::HidTrigger;
+use fm_ui_model::device_io::{HID_EVENT_BYTES, decode_hid_key, is_xkeys_panel};
+
+use crate::notify::Repaint;
 
 /// Where Linux lists its input devices.
 pub(crate) const HID_ROOT: &str = "/dev/input";
@@ -38,18 +39,6 @@ pub(crate) const HID_ROOT: &str = "/dev/input";
 const SCAN_INTERVAL: Duration = Duration::from_secs(1);
 /// Events queued for the console before newer ones are dropped.
 const EVENT_CAPACITY: usize = 1_024;
-/// Linux's `EV_KEY` event type.
-#[cfg(any(target_os = "linux", test))]
-const EV_KEY: u16 = 1;
-/// Linux `input_event` size: a 16-byte `timeval` then type, code, and value
-/// on a 64-bit target, an 8-byte one on a 32-bit target.
-#[cfg(any(target_os = "linux", test))]
-#[cfg(target_pointer_width = "64")]
-const EVENT_BYTES: usize = 24;
-#[cfg(any(target_os = "linux", test))]
-#[cfg(not(target_pointer_width = "64"))]
-const EVENT_BYTES: usize = 16;
-
 /// What the reader hands the console.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum HidEvent {
@@ -74,7 +63,7 @@ impl HidReader {
         not(target_os = "linux"),
         allow(clippy::needless_pass_by_value, unused_variables)
     )]
-    pub(crate) fn start(root: PathBuf, repaint: egui::Context) -> Self {
+    pub(crate) fn start(root: PathBuf, repaint: Repaint) -> Self {
         let (sender, events) = mpsc::sync_channel(EVENT_CAPACITY);
         let stop = Arc::new(Mutex::new(false));
         let scanner_stop = Arc::clone(&stop);
@@ -104,39 +93,12 @@ impl Drop for HidReader {
     }
 }
 
-/// Parses whole Linux `input_event` records into `(type, code, value)`.
-#[cfg(test)]
-fn parse_events(bytes: &[u8]) -> Vec<(u16, u16, i32)> {
-    let type_offset = EVENT_BYTES - 8;
-    bytes
-        .chunks_exact(EVENT_BYTES)
-        .map(|record| {
-            let kind = u16::from_ne_bytes([record[type_offset], record[type_offset + 1]]);
-            let code = u16::from_ne_bytes([record[type_offset + 2], record[type_offset + 3]]);
-            let value = i32::from_ne_bytes([
-                record[type_offset + 4],
-                record[type_offset + 5],
-                record[type_offset + 6],
-                record[type_offset + 7],
-            ]);
-            (kind, code, value)
-        })
-        .collect()
-}
-
-/// Whether a device name names an X-keys button panel.
-#[cfg(target_os = "linux")]
-fn is_panel(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("x-keys") || lower.contains("xkeys") || lower.contains("xk-")
-}
-
 #[cfg(target_os = "linux")]
 fn scan(
     root: &std::path::Path,
     events: &SyncSender<HidEvent>,
     stop: &Arc<Mutex<bool>>,
-    repaint: &egui::Context,
+    repaint: &Repaint,
 ) {
     let mut opened = BTreeSet::new();
     let mut last_devices = Vec::new();
@@ -154,7 +116,7 @@ fn scan(
                 let path = entry.path();
                 let name = fs::read_to_string(format!("/sys/class/input/{file_name}/device/name"))
                     .map_or_else(|_| file_name.to_owned(), |name| name.trim().to_owned());
-                if !is_panel(&name) {
+                if !is_xkeys_panel(&name) {
                     continue;
                 }
                 names.push(name.clone());
@@ -192,70 +154,21 @@ fn read_panel(
     name: &str,
     events: &SyncSender<HidEvent>,
     stop: &Arc<Mutex<bool>>,
-    repaint: &egui::Context,
+    repaint: &Repaint,
 ) {
     let Ok(mut file) = File::open(path) else {
         return;
     };
-    let type_offset = EVENT_BYTES - 8;
-    let mut record = [0_u8; EVENT_BYTES];
+    let mut record = [0_u8; HID_EVENT_BYTES];
     while !*stop.lock().unwrap_or_else(PoisonError::into_inner) {
         if file.read_exact(&mut record).is_err() {
             return;
         }
-        let kind = u16::from_ne_bytes([record[type_offset], record[type_offset + 1]]);
-        if kind != EV_KEY {
-            continue;
-        }
-        let code = u16::from_ne_bytes([record[type_offset + 2], record[type_offset + 3]]);
-        let value = i32::from_ne_bytes([
-            record[type_offset + 4],
-            record[type_offset + 5],
-            record[type_offset + 6],
-            record[type_offset + 7],
-        ]);
-        // 2 is an autorepeat; only the first press and the release matter.
-        if value != 0 && value != 1 {
-            continue;
-        }
-        let Some(trigger) = HidTrigger::new(name.to_owned(), code) else {
+        let Some(input) = decode_hid_key(name, &record) else {
             continue;
         };
-        if events
-            .try_send(HidEvent::Input(HidInput {
-                trigger,
-                pressed: value == 1,
-            }))
-            .is_ok()
-        {
+        if events.try_send(HidEvent::Input(input)).is_ok() {
             repaint.request_repaint();
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn input_events_parse_type_code_and_value() {
-        let mut record = vec![0_u8; EVENT_BYTES];
-        let offset = EVENT_BYTES - 8;
-        record[offset..offset + 2].copy_from_slice(&EV_KEY.to_ne_bytes());
-        record[offset + 2..offset + 4].copy_from_slice(&59_u16.to_ne_bytes());
-        record[offset + 4..offset + 8].copy_from_slice(&1_i32.to_ne_bytes());
-        assert_eq!(parse_events(&record), [(EV_KEY, 59, 1)]);
-        // A partial record is ignored.
-        assert!(parse_events(&record[..EVENT_BYTES - 1]).is_empty());
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn only_x_keys_like_names_are_panels() {
-        assert!(is_panel("X-keys Stick"));
-        assert!(is_panel("XK-24"));
-        assert!(is_panel("xkeys-128"));
-        assert!(!is_panel("AT Translated Set 2 keyboard"));
-        assert!(!is_panel("USB Optical Mouse"));
     }
 }

@@ -20,13 +20,14 @@ use fm_protocol::{
 };
 use fm_types::InputId;
 use fm_ui_model::ClientView;
+pub(crate) use fm_ui_model::input_workflow::allocate_input_ids;
+use fm_ui_model::input_workflow::{InputIntent, InputRefusal, InputUsage, input_usage};
 
-use crate::edit_history::PROJECT_LOCKED_REASON;
-use crate::gating::{Capability, Hint, unavailable_reason};
-use crate::input_bank::project_editing_available;
+use crate::gating::Hint;
+use crate::input_bank::{edit_project_refusal, input_edit_refusal};
 use crate::input_catalogue::{
     COLOUR_PRESETS, CatalogueAvailability, MAX_LIVE_INPUTS, ON_PROGRAM_REASON, capitalized,
-    colour_swatch, hex_colour, kind_key, next_free_input_id,
+    colour_swatch, hex_colour, kind_key,
 };
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
 use crate::theme::{
@@ -225,30 +226,16 @@ pub(crate) fn parse_import_paths(text: &str) -> Vec<String> {
 #[must_use]
 pub(crate) fn import_problem(paths: &[String], inputs: usize) -> Option<&'static str> {
     if paths.is_empty() {
-        Some(Msg::LcReasonNoPaths.en())
+        Some(InputRefusal::NoPaths.english())
     } else if paths.len() > MAX_BATCH_IMPORT_ITEMS {
-        Some(Msg::LcReasonTooManyItems.en())
+        Some(InputRefusal::TooManyItems.english())
     } else if inputs + paths.len() > MAX_LIVE_INPUTS {
-        Some(Msg::LcReasonImportOverLimit.en())
+        Some(InputRefusal::ImportOverLimit.english())
     } else if paths.iter().any(|path| path.len() > MAX_INPUT_SOURCE_BYTES) {
-        Some(Msg::LcReasonPathTooLong.en())
+        Some(InputRefusal::PathTooLong.english())
     } else {
         None
     }
-}
-
-/// `count` fresh input identifiers, each one past the largest in `taken`
-/// or already picked, as the Add input dialog picks one.
-#[must_use]
-pub(crate) fn allocate_input_ids(taken: &[InputId], count: usize) -> Option<Vec<InputId>> {
-    let mut taken = taken.to_vec();
-    let mut ids = Vec::with_capacity(count);
-    for _ in 0..count {
-        let id = next_free_input_id(&taken)?;
-        taken.push(id);
-        ids.push(id);
-    }
-    Some(ids)
 }
 
 /// The next category id: one past the largest in use (ids are nonzero and
@@ -273,14 +260,14 @@ pub(crate) fn category_name_problem<'a>(
 ) -> Option<&'static str> {
     let name = name.trim();
     if name.is_empty() {
-        Some(Msg::ReasonNameEmpty.en())
+        Some(InputRefusal::CategoryNameEmpty.english())
     } else if name.len() > MAX_INPUT_CATEGORY_NAME_BYTES {
-        Some(Msg::LcReasonCategoryNameTooLong.en())
+        Some(InputRefusal::CategoryNameTooLong.english())
     } else if others
         .into_iter()
         .any(|other| other.trim().to_lowercase() == name.to_lowercase())
     {
-        Some(Msg::LcReasonCategoryTaken.en())
+        Some(InputRefusal::CategoryNameTaken.english())
     } else {
         None
     }
@@ -293,7 +280,7 @@ pub(crate) fn categories_problem(
     current: &[InputCategoryStatus],
 ) -> Option<&'static str> {
     if draft.len() > MAX_INPUT_CATEGORIES {
-        return Some(Msg::LcReasonCategoryLimit.en());
+        return Some(InputRefusal::CategoryLimit.english());
     }
     for (index, row) in draft.iter().enumerate() {
         let others = draft
@@ -306,7 +293,7 @@ pub(crate) fn categories_problem(
         }
     }
     let trimmed: Vec<InputCategoryStatus> = trimmed_categories(draft);
-    (trimmed == current).then_some(Msg::LcReasonCategoriesUnchanged.en())
+    (trimmed == current).then_some(InputRefusal::CategoriesUnchanged.english())
 }
 
 fn trimmed_categories(draft: &[InputCategoryStatus]) -> Vec<InputCategoryStatus> {
@@ -330,14 +317,14 @@ pub(crate) fn category_in_use(view: &ClientView, id: u32) -> bool {
 /// Why project-wide lifecycle edits (the category list) are unavailable.
 #[must_use]
 pub(crate) fn project_edit_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !project_editing_available(state) {
-        return Some(unavailable_reason(state, Capability::EditProject));
+    if let Some(refusal) = edit_project_refusal(state) {
+        return Some(refusal.english());
     }
     state
         .view
         .as_ref()
         .filter(|view| view.edit_locks.project)
-        .map(|_| PROJECT_LOCKED_REASON)
+        .map(|_| InputRefusal::ProjectLocked.english())
 }
 
 /// The kind of a replacement source.
@@ -609,10 +596,10 @@ impl StudioShell {
     ) {
         if let Some(entry) = view.system_audio_input(input) {
             self.edit_system_audio_source(input, name, &entry.config);
-            intents.push(StudioIntent::RequestSystemAudioDevices);
+            intents.push(InputIntent::RequestSystemAudioDevices.into());
         } else if let Some(entry) = view.screen_capture_input(input) {
             self.edit_screen_capture_source(input, name, &entry.config);
-            intents.push(StudioIntent::RequestScreenCaptureTargets);
+            intents.push(InputIntent::RequestScreenCaptureTargets.into());
         } else {
             self.open_replace_source(input, name);
         }
@@ -787,7 +774,7 @@ impl StudioShell {
         let wire = WireInputId::from_domain(input);
         let status = view.lifecycle(input);
         let push = |intents: &mut Vec<StudioIntent>, operation| {
-            intents.push(StudioIntent::InputLifecycle(operation));
+            intents.push(InputIntent::Lifecycle(operation).into());
         };
         let duplicate = self.lifecycle_add_gate(state);
         if menu_item(
@@ -951,8 +938,7 @@ impl StudioShell {
             );
         }
         // The server refuses closing an input on Program (`input_on_air`).
-        let on_program = !status.closed
-            && (view.switcher.desired.program == input || view.switcher.realized.program == input);
+        let on_program = !status.closed && input_usage(view, input) == Some(InputUsage::OnProgram);
         let (close_label, close_hover) = if status.closed {
             (Msg::LcReopen, Msg::LcReopenHover)
         } else {
@@ -1003,12 +989,7 @@ impl StudioShell {
             return;
         };
         let l = self.locale;
-        let gate = crate::input_edit_lock_reason(state, draft.input)
-            .filter(|_| project_editing_available(state))
-            .or_else(|| {
-                (!project_editing_available(state))
-                    .then(|| unavailable_reason(state, Capability::EditProject))
-            });
+        let gate = input_edit_refusal(state, draft.input).map(InputRefusal::english);
         let mut submit = false;
         let mut cancel = false;
         let closed = crate::menu::help_modal(
@@ -1040,10 +1021,10 @@ impl StudioShell {
                             .clicked()
                         {
                             if kind == SourceKind::SystemAudio && draft.kind != kind {
-                                intents.push(StudioIntent::RequestSystemAudioDevices);
+                                intents.push(InputIntent::RequestSystemAudioDevices.into());
                             }
                             if kind == SourceKind::ScreenCapture && draft.kind != kind {
-                                intents.push(StudioIntent::RequestScreenCaptureTargets);
+                                intents.push(InputIntent::RequestScreenCaptureTargets.into());
                             }
                             draft.kind = kind;
                         }
@@ -1094,7 +1075,7 @@ impl StudioShell {
                             &mut draft.system_audio,
                         );
                         if rescan {
-                            intents.push(StudioIntent::RequestSystemAudioDevices);
+                            intents.push(InputIntent::RequestSystemAudioDevices.into());
                         }
                     }
                     None if draft.kind == SourceKind::ScreenCapture => {
@@ -1106,7 +1087,7 @@ impl StudioShell {
                             &mut draft.screen_capture,
                         );
                         if outcome.rescan {
-                            intents.push(StudioIntent::RequestScreenCaptureTargets);
+                            intents.push(InputIntent::RequestScreenCaptureTargets.into());
                         }
                     }
                     None => {}
@@ -1127,12 +1108,13 @@ impl StudioShell {
             && gate.is_none()
             && let Ok(source) = draft.source()
         {
-            intents.push(StudioIntent::InputLifecycle(
-                InputLifecycleOperation::ReplaceSource {
+            intents.push(
+                InputIntent::Lifecycle(InputLifecycleOperation::ReplaceSource {
                     input: WireInputId::from_domain(draft.input),
                     source,
-                },
-            ));
+                })
+                .into(),
+            );
             return;
         }
         if !(closed || cancel) {
@@ -1219,9 +1201,7 @@ impl StudioShell {
                     uri,
                 })
                 .collect();
-            intents.push(StudioIntent::InputLifecycle(
-                InputLifecycleOperation::Import { items },
-            ));
+            intents.push(InputIntent::Lifecycle(InputLifecycleOperation::Import { items }).into());
             return;
         }
         if !(closed || cancel) {
@@ -1350,11 +1330,12 @@ impl StudioShell {
             && gate.is_none()
             && categories_problem(&draft.rows, &view.input_categories).is_none()
         {
-            intents.push(StudioIntent::InputLifecycle(
-                InputLifecycleOperation::SetCategories {
+            intents.push(
+                InputIntent::Lifecycle(InputLifecycleOperation::SetCategories {
                     categories: trimmed_categories(&draft.rows),
-                },
-            ));
+                })
+                .into(),
+            );
             return;
         }
         if !(closed || cancel) {

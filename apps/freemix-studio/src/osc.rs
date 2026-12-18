@@ -1,7 +1,6 @@
 use std::{
     io,
     net::{SocketAddr, UdpSocket},
-    str,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -11,8 +10,11 @@ use std::{
     time::Duration,
 };
 
-use eframe::egui;
 use fm_ui_egui::CueKey;
+pub(crate) use fm_ui_model::device_workflow::OscName;
+use fm_ui_model::device_workflow::{self, OscAction as ModelOscAction, OscCueKey};
+
+use crate::notify::Repaint;
 
 const DATAGRAM_CAPACITY: usize = 128;
 const ACTION_CAPACITY: usize = 16;
@@ -78,50 +80,6 @@ pub(crate) enum OscAction {
 /// fires with this console's own selection.
 pub(crate) type OscSelected = Option<core::num::NonZeroU32>;
 
-/// Reads an OSC fire's optional selected input: an `i` argument of 1 or
-/// more.
-fn selected_argument(argument: [u8; 4]) -> Result<OscSelected, ()> {
-    u32::try_from(i32::from_be_bytes(argument))
-        .ok()
-        .and_then(core::num::NonZeroU32::new)
-        .map(Some)
-        .ok_or(())
-}
-
-/// Reads an OSC fire's control value: an `f` argument from 0.0 to 1.0
-/// (RC-004 dynamic values), rounded to the nearest per mille.
-fn value_argument(argument: [u8; 4]) -> Result<fm_protocol::FireValue, ()> {
-    fm_protocol::FireValue::from_unit(f32::from_be_bytes(argument)).ok_or(())
-}
-
-/// A user shortcut's OSC name, held inline so [`OscAction`] stays `Copy`:
-/// 1 to [`fm_protocol::MAX_SHORTCUT_OSC_BYTES`] lowercase ASCII letters,
-/// digits, `-`, and `_`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct OscName {
-    bytes: [u8; fm_protocol::MAX_SHORTCUT_OSC_BYTES],
-    len: u8,
-}
-
-impl OscName {
-    fn new(name: &str) -> Option<Self> {
-        if !fm_protocol::shortcut_osc_is_valid(name) {
-            return None;
-        }
-        let mut bytes = [0; fm_protocol::MAX_SHORTCUT_OSC_BYTES];
-        bytes[..name.len()].copy_from_slice(name.as_bytes());
-        Some(Self {
-            bytes,
-            len: u8::try_from(name.len()).ok()?,
-        })
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        // Only ASCII is ever stored.
-        str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct OscCounters {
     pub(crate) malformed: u64,
@@ -156,7 +114,7 @@ pub(crate) struct OscReceiver {
     cancel: Arc<AtomicBool>,
     wake_socket: UdpSocket,
     local_address: SocketAddr,
-    repaint: egui::Context,
+    repaint: Repaint,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -164,7 +122,7 @@ impl OscReceiver {
     /// Listens on loopback `address`. Each queued action wakes `repaint`'s
     /// UI, which drains the queue in its next frame: OSC must not wait for
     /// an unrelated repaint, nor overflow while the console is idle.
-    pub(crate) fn bind(address: SocketAddr, repaint: egui::Context) -> io::Result<Self> {
+    pub(crate) fn bind(address: SocketAddr, repaint: Repaint) -> io::Result<Self> {
         validate_listen_address(address)?;
         let socket = UdpSocket::bind(address)?;
         socket.set_read_timeout(Some(READ_TIMEOUT))?;
@@ -276,7 +234,7 @@ fn receive_loop(
     actions: &SyncSender<OscAction>,
     counters: &SharedCounters,
     cancel: &AtomicBool,
-    repaint: &egui::Context,
+    repaint: &Repaint,
 ) {
     let mut datagram = [0_u8; DATAGRAM_CAPACITY];
     let mut backoff: Option<Duration> = None;
@@ -327,258 +285,60 @@ fn receive_loop(
     }
 }
 
-#[allow(clippy::too_many_lines)] // one arm per OSC address family
+/// Maps the model's OSC cue key onto the console's [`CueKey`].
+const fn cue_key(key: OscCueKey) -> CueKey {
+    match key {
+        OscCueKey::Go => CueKey::Go,
+        OscCueKey::Previous => CueKey::Previous,
+        OscCueKey::Next => CueKey::Next,
+        OscCueKey::Stop => CueKey::Stop,
+        OscCueKey::Reset => CueKey::Reset,
+        OscCueKey::Arm => CueKey::Arm,
+        OscCueKey::ArmIn(in_ms) => CueKey::ArmIn(in_ms),
+        OscCueKey::Disarm => CueKey::Disarm,
+    }
+}
+
+/// Decodes one OSC datagram through the shared model contract.
 fn decode(datagram: &[u8]) -> Result<OscAction, ()> {
-    let (address, type_offset) = padded_string(datagram, 0)?;
-    let (types, end) = padded_string(datagram, type_offset)?;
-    if address == "/freemix/switcher/manual/position" {
-        let argument: [u8; 4] = datagram
-            .get(end..)
-            .filter(|_| types == ",i")
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(())?;
-        return u16::try_from(i32::from_be_bytes(argument))
-            .ok()
-            .and_then(fm_protocol::ManualTransitionPosition::new)
-            .map(OscAction::SetManualTransitionPosition)
-            .ok_or(());
-    }
-    if address == "/freemix/cue/arm" && (types == ",i" || types == ",ii") {
-        let arguments = datagram.get(end..).ok_or(())?;
-        let (delay, selected) = match (types, arguments.len()) {
-            (",i", 4) => (&arguments[..4], None),
-            (",ii", 8) => (&arguments[..4], Some(&arguments[4..])),
-            _ => return Err(()),
-        };
-        let delay: [u8; 4] = delay.try_into().map_err(|_| ())?;
-        let selected = match selected {
-            None => None,
-            Some(selected) => selected_argument(selected.try_into().map_err(|_| ())?)?,
-        };
-        return u32::try_from(i32::from_be_bytes(delay))
-            .ok()
-            .filter(|in_ms| (1..=fm_protocol::MAX_CUE_ARM_MS).contains(in_ms))
-            .map(|in_ms| OscAction::Cue(CueKey::ArmIn(in_ms), selected))
-            .ok_or(());
-    }
-    // A user shortcut takes an optional selected input (`i`) and an
-    // optional control value (`f`, RC-004 dynamic values), in that order.
-    if let Some(name) = address.strip_prefix(fm_protocol::SHORTCUT_OSC_PREFIX) {
-        let name = OscName::new(name).ok_or(())?;
-        let arguments = datagram.get(end..).ok_or(())?;
-        let word = |index: usize| -> Result<[u8; 4], ()> {
-            arguments
-                .get(index * 4..index * 4 + 4)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or(())
-        };
-        if arguments.len() != 4 * (types.len().saturating_sub(1)) {
-            return Err(());
+    let action = device_workflow::decode_osc(datagram).map_err(|_| ())?;
+    Ok(match action {
+        ModelOscAction::SelectPreview(number) => OscAction::SelectPreview(number),
+        ModelOscAction::Cut => OscAction::Cut,
+        ModelOscAction::Fade => OscAction::Fade,
+        ModelOscAction::AlphaFade => OscAction::AlphaFade,
+        ModelOscAction::Slide => OscAction::Slide,
+        ModelOscAction::Zoom => OscAction::Zoom,
+        ModelOscAction::Wipe => OscAction::Wipe,
+        ModelOscAction::FadeToBlack { active } => OscAction::FadeToBlack { active },
+        ModelOscAction::StartManualTransition(effect) => OscAction::StartManualTransition(effect),
+        ModelOscAction::SetManualTransitionPosition(position) => {
+            OscAction::SetManualTransitionPosition(position)
         }
-        let (selected, value) = match types {
-            "," => (None, None),
-            ",i" => (selected_argument(word(0)?)?, None),
-            ",f" => (None, Some(value_argument(word(0)?)?)),
-            ",if" => (
-                selected_argument(word(0)?)?,
-                Some(value_argument(word(1)?)?),
-            ),
-            _ => return Err(()),
-        };
-        return Ok(OscAction::User(name, selected, value));
-    }
-    // A cue key may name its list by 1-based project order (RC-017):
-    // `/freemix/cue/list/<n>/<key>`, or one cue of that list with
-    // `/freemix/cue/list/<n>/cue/<m>/<key>`. `go` takes an optional selected
-    // input; `arm` takes an optional delay and then an optional selected
-    // input.
-    if let Some(path) = address.strip_prefix("/freemix/cue/list/") {
-        let parse_number = |number: &str| -> Result<core::num::NonZeroU32, ()> {
-            number
-                .parse::<u32>()
-                .ok()
-                .and_then(core::num::NonZeroU32::new)
-                .ok_or(())
-        };
-        let (number, rest) = path.split_once('/').ok_or(())?;
-        let list = parse_number(number)?;
-        let (cue, kind) = match rest.strip_prefix("cue/") {
-            Some(rest) => {
-                let (number, kind) = rest.split_once('/').ok_or(())?;
-                (Some(parse_number(number)?), kind)
-            }
-            None => (None, rest),
-        };
-        let key = cue_key(kind).ok_or(())?;
-        let arguments = datagram.get(end..).ok_or(())?;
-        let parse_selected = |bytes: &[u8]| -> Result<core::num::NonZeroU32, ()> {
-            let argument: [u8; 4] = bytes.try_into().map_err(|_| ())?;
-            selected_argument(argument)?.ok_or(())
-        };
-        let action = |key, selected| match cue {
-            Some(cue) => OscAction::CueAt(key, list, cue, selected),
-            None => OscAction::CueList(key, list, selected),
-        };
-        if key == CueKey::Go {
-            return match (types, arguments.len()) {
-                (",", 0) => Ok(action(key, None)),
-                (",i", 4) => Ok(action(key, Some(parse_selected(arguments)?))),
-                _ => Err(()),
-            };
+        ModelOscAction::CommitManualTransition => OscAction::CommitManualTransition,
+        ModelOscAction::CancelManualTransition => OscAction::CancelManualTransition,
+        ModelOscAction::Cue(key, selected) => OscAction::Cue(cue_key(key), selected),
+        ModelOscAction::CueList(key, list, selected) => {
+            OscAction::CueList(cue_key(key), list, selected)
         }
-        if key == CueKey::Arm {
-            let (delay, selected) = match (types, arguments.len()) {
-                (",", 0) => (None, None),
-                (",i", 4) => (Some(&arguments[..4]), None),
-                (",ii", 8) => (Some(&arguments[..4]), Some(&arguments[4..])),
-                _ => return Err(()),
-            };
-            let key = match delay {
-                None => CueKey::Arm,
-                Some(delay) => {
-                    let delay: [u8; 4] = delay.try_into().map_err(|_| ())?;
-                    let in_ms = u32::try_from(i32::from_be_bytes(delay))
-                        .ok()
-                        .filter(|in_ms| (1..=fm_protocol::MAX_CUE_ARM_MS).contains(in_ms))
-                        .ok_or(())?;
-                    CueKey::ArmIn(in_ms)
-                }
-            };
-            let selected = selected.map(parse_selected).transpose()?;
-            return Ok(action(key, selected));
+        ModelOscAction::CueAt(key, list, cue, selected) => {
+            OscAction::CueAt(cue_key(key), list, cue, selected)
         }
-        if cue.is_some() {
-            // Only go and arm name an action on a single cue.
-            return Err(());
-        }
-        if types != "," || !arguments.is_empty() {
-            return Err(());
-        }
-        return Ok(action(key, None));
-    }
-    // A fire's optional selected input (RC-004): one `i` argument on
-    // `/freemix/cue/go`.
-    let selectable = address == "/freemix/cue/go";
-    let selected = if selectable && types == ",i" {
-        let argument: [u8; 4] = datagram
-            .get(end..)
-            .and_then(|bytes| bytes.try_into().ok())
-            .ok_or(())?;
-        selected_argument(argument)?
-    } else if types != "," || end != datagram.len() {
-        return Err(());
-    } else {
-        None
-    };
-    if let Some(kind) = address.strip_prefix("/freemix/switcher/manual/start/") {
-        return match fm_protocol::TransitionFavoriteEffect::from_token(kind) {
-            Some(fm_protocol::TransitionFavoriteEffect::Cut) | None => Err(()),
-            Some(effect) => Ok(OscAction::StartManualTransition(effect)),
-        };
-    }
-    if let Some(input) = address.strip_prefix("/freemix/switcher/preview/") {
-        return match input.as_bytes() {
-            [number @ b'1'..=b'8'] => Ok(OscAction::SelectPreview(number - b'0')),
-            _ => Err(()),
-        };
-    }
-    if let Some(page) = address.strip_prefix("/freemix/page/") {
-        return decode_page(page, types, end, datagram);
-    }
-
-    match address {
-        "/freemix/switcher/cut" => Ok(OscAction::Cut),
-        "/freemix/switcher/fade" => Ok(OscAction::Fade),
-        "/freemix/switcher/alpha-fade" => Ok(OscAction::AlphaFade),
-        "/freemix/switcher/slide" => Ok(OscAction::Slide),
-        "/freemix/switcher/zoom" => Ok(OscAction::Zoom),
-        "/freemix/switcher/wipe" => Ok(OscAction::Wipe),
-        "/freemix/switcher/ftb/live" => Ok(OscAction::FadeToBlack { active: false }),
-        "/freemix/switcher/ftb/black" => Ok(OscAction::FadeToBlack { active: true }),
-        "/freemix/switcher/manual/commit" => Ok(OscAction::CommitManualTransition),
-        "/freemix/switcher/manual/cancel" => Ok(OscAction::CancelManualTransition),
-        "/freemix/cue/go" => Ok(OscAction::Cue(CueKey::Go, selected)),
-        "/freemix/cue/previous" => Ok(OscAction::Cue(CueKey::Previous, None)),
-        "/freemix/cue/next" => Ok(OscAction::Cue(CueKey::Next, None)),
-        "/freemix/cue/stop" => Ok(OscAction::Cue(CueKey::Stop, None)),
-        "/freemix/cue/reset" => Ok(OscAction::Cue(CueKey::Reset, None)),
-        "/freemix/cue/arm" => Ok(OscAction::Cue(CueKey::Arm, None)),
-        "/freemix/cue/disarm" => Ok(OscAction::Cue(CueKey::Disarm, None)),
-        _ => Err(()),
-    }
-}
-
-/// Maps an OSC cue address's key segment onto its [`CueKey`].
-fn cue_key(kind: &str) -> Option<CueKey> {
-    match kind {
-        "go" => Some(CueKey::Go),
-        "previous" => Some(CueKey::Previous),
-        "next" => Some(CueKey::Next),
-        "stop" => Some(CueKey::Stop),
-        "reset" => Some(CueKey::Reset),
-        "arm" => Some(CueKey::Arm),
-        "disarm" => Some(CueKey::Disarm),
-        _ => None,
-    }
-}
-
-/// `/freemix/page/<input>/<direction>` or `.../goto/<page>` (IN-014): the
-/// paged input at a 1-based bank position and the step. Goto takes a
-/// zero-based page number in the address itself, so the datagram carries no
-/// arguments.
-fn decode_page(path: &str, types: &str, end: usize, datagram: &[u8]) -> Result<OscAction, ()> {
-    if types != "," || end != datagram.len() {
-        return Err(());
-    }
-    let (number, step) = path.split_once('/').ok_or(())?;
-    let input = number
-        .parse::<u32>()
-        .ok()
-        .and_then(core::num::NonZeroU32::new)
-        .ok_or(())?;
-    let navigation = match step {
-        "next" => fm_protocol::PagedNavigation::Next,
-        "previous" => fm_protocol::PagedNavigation::Previous,
-        "first" => fm_protocol::PagedNavigation::First,
-        "last" => fm_protocol::PagedNavigation::Last,
-        _ => {
-            let page = step
-                .strip_prefix("goto/")
-                .and_then(|page| page.parse::<u32>().ok())
-                .filter(|page| *page < fm_protocol::MAX_PAGED_PAGES)
-                .ok_or(())?;
-            fm_protocol::PagedNavigation::Goto(page)
-        }
-    };
-    Ok(OscAction::Page(input, navigation))
-}
-
-fn padded_string(datagram: &[u8], start: usize) -> Result<(&str, usize), ()> {
-    let bytes = datagram.get(start..).ok_or(())?;
-    let string_length = bytes.iter().position(|byte| *byte == 0).ok_or(())?;
-    let padded_length = (string_length + 1).next_multiple_of(4);
-    let end = start.checked_add(padded_length).ok_or(())?;
-    let padded = datagram.get(start..end).ok_or(())?;
-    if padded[string_length..].iter().any(|byte| *byte != 0) {
-        return Err(());
-    }
-    let value = str::from_utf8(&padded[..string_length]).map_err(|_| ())?;
-    Ok((value, end))
+        ModelOscAction::User(name, selected, value) => OscAction::User(name, selected, value),
+        ModelOscAction::Page(input, navigation) => OscAction::Page(input, navigation),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
         net::UdpSocket,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::{Arc, atomic::Ordering},
         thread::sleep,
         time::{Duration, Instant},
     };
 
-    use eframe::egui;
+    use crate::notify::{CountingRepaint, Repaint};
 
     use super::{
         CueKey, DATAGRAM_CAPACITY, ListeningGuard, MAX_ERROR_BACKOFF, MIN_ERROR_BACKOFF, OscAction,
@@ -613,6 +373,7 @@ mod tests {
         let counters = SharedCounters::default();
         let cancel = AtomicBool::new(false);
         let (sender, actions) = mpsc::sync_channel(4);
+        let (repaint, _) = CountingRepaint::pair();
         let mut pauses = Vec::new();
         receive_loop(
             &mut |datagram| {
@@ -628,7 +389,7 @@ mod tests {
             &sender,
             &counters,
             &cancel,
-            &egui::Context::default(),
+            &repaint,
         );
         assert_eq!(
             actions.try_iter().collect::<Vec<_>>(),
@@ -648,7 +409,7 @@ mod tests {
     /// the port comes from a probe socket that is closed before the
     /// receiver binds it; on a busy host another test can take the port in
     /// between, and then another free port is tried.
-    fn bind_free_port(repaint: &egui::Context) -> OscReceiver {
+    fn bind_free_port(repaint: &Repaint) -> OscReceiver {
         let mut attempts = 0;
         loop {
             let address = UdpSocket::bind("127.0.0.1:0")
@@ -669,7 +430,7 @@ mod tests {
     /// console shows.
     #[test]
     fn a_dead_listener_is_reported() {
-        let repaint = egui::Context::default();
+        let (repaint, _) = CountingRepaint::pair();
         let receiver = bind_free_port(&repaint);
         assert!(receiver.is_listening());
         let counters = Arc::clone(&receiver.counters);
@@ -692,12 +453,7 @@ mod tests {
     /// state traffic) must not hold an OSC GO until something else repaints.
     #[test]
     fn a_queued_action_wakes_the_ui() {
-        let repaint = egui::Context::default();
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&wakes);
-        repaint.set_request_repaint_callback(move |_| {
-            counted.fetch_add(1, Ordering::SeqCst);
-        });
+        let (repaint, wakes) = CountingRepaint::pair();
         let receiver = bind_free_port(&repaint);
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         sender

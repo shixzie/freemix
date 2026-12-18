@@ -36,7 +36,8 @@ use fm_protocol::{
 use fm_types::network_stream::StallSlate;
 
 use crate::StudioUiState;
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
+use crate::input_bank::edit_project_refusal;
 use crate::input_catalogue::kind_key;
 use crate::l10n::{Arg, Locale, Msg};
 use crate::network_stream_ui::{
@@ -468,17 +469,18 @@ pub(crate) fn draw_screen_capture_form(
         .view
         .as_ref()
         .and_then(|view| view.screen_capture_inventory.as_ref());
+    let refresh_refusal = edit_project_refusal(state);
     section_heading_with(ui, l, Msg::ScTarget, |ui| {
         if ui
             .add_enabled(
-                state.connection_status.controls_enabled(),
+                refresh_refusal.is_none(),
                 egui::Button::new(
                     RichText::new(l.text(Msg::ScRefresh)).size(crate::theme::legible(11.0)),
                 ),
             )
             .hint(
                 l.text(Msg::ScRefreshHover),
-                unavailable_reason(state, Capability::EditProject),
+                refresh_refusal.map_or("", fm_ui_model::input_workflow::InputRefusal::english),
             )
             .clicked()
         {

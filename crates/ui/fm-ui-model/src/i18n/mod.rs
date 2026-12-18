@@ -582,5 +582,16 @@ fn validate_table(language: Language, table: &[(Msg, Entry)]) -> Vec<CatalogIssu
     issues
 }
 
+/// A host message (such as the connection error) in the console language:
+/// each `; `-joined part that is catalog English is translated, anything
+/// else (daemon text, diagnostics) passes through.
+#[must_use]
+pub fn host_message(locale: Locale, text: &str) -> String {
+    text.split("; ")
+        .map(|part| locale.tr(part))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 #[cfg(test)]
 mod tests;

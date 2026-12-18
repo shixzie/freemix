@@ -40,13 +40,12 @@ pub(crate) struct NativeDaemon {
     pub(crate) pacing_trace: Option<pacing_trace::PacingTrace>,
     pub(crate) latest_output: Option<NativeTexture>,
     pub(crate) latest_project_outputs: Vec<NativeOutputFrame>,
-    /// The project and configured multiview definitions for fullscreen
-    /// multiview display routing (SW-011), kept current by the session loop.
-    pub(crate) display_project: Option<fm_model::Project>,
-    pub(crate) display_project_revision: Option<u64>,
+    /// The configured multiview definitions for fullscreen multiview display
+    /// routing (SW-011), kept current by the session loop.
     pub(crate) display_multiviews: [Option<fm_compositor::MultiviewDefinition>; 2],
-    /// The newest thrown audio meters, for live multiview meter overlays.
-    pub(crate) latest_audio_meters: Option<AudioMetersMessage>,
+    /// The session loop's single published Master-meter slot, read here for
+    /// display multiview meter overlays.
+    pub(crate) published_audio_meters: PublishedAudioMeters,
     /// Realized multiview display textures in `[slot 1 multiview, slot 1
     /// confidence, slot 2 multiview, slot 2 confidence]` order, rendered by
     /// the shared per-frame project-output pass.
@@ -538,10 +537,8 @@ impl NativeDaemon {
             pacing_trace: pacing_trace::PacingTrace::from_environment(),
             latest_output: None,
             latest_project_outputs: Vec::new(),
-            display_project: Some(stored.project().clone()),
-            display_project_revision: Some(stored.position().revision),
             display_multiviews,
-            latest_audio_meters: None,
+            published_audio_meters: PublishedAudioMeters::new(),
             latest_multiview_textures: [None, None, None, None],
             audio,
             project_plan,
@@ -743,14 +740,8 @@ impl NativeDaemon {
         &mut self,
         control: &mut ControlService<Policy>,
         server: &ServerIdentity,
-        project: &fm_model::Project,
         definitions: &[Option<fm_compositor::MultiviewDefinition>; 2],
     ) -> AppResult<()> {
-        let revision = control.revision();
-        if self.display_project_revision != Some(revision) {
-            self.display_project = Some(project.clone());
-            self.display_project_revision = Some(revision);
-        }
         self.display_multiviews.clone_from(definitions);
         let desired = control.snapshot().snapshot.display_outputs.clone();
         for (slot, config) in self.display_sync.changes(&desired) {
@@ -1872,6 +1863,11 @@ impl NativeDaemon {
 
     pub(crate) fn take_audio_meters(&mut self) -> Option<AudioMetersMessage> {
         self.pending_audio_meters.take()
+    }
+
+    /// The published Master-meter slot shared with the session runtime.
+    pub(crate) fn published_audio_meters(&self) -> PublishedAudioMeters {
+        self.published_audio_meters.clone()
     }
 
     /// Consumes the latest-wins stream status record built at the last frame
@@ -3150,9 +3146,8 @@ impl NativeDaemon {
         let project_plan = &mut self.project_plan;
         let applied_audio_strips = &mut self.applied_audio_strips;
         let applied_frozen_inputs = &self.applied_frozen_inputs;
-        let display_project = self.display_project.as_ref();
-        let display_multiviews = &self.display_multiviews;
-        let latest_audio_meters = self.latest_audio_meters.as_ref();
+        let display_definitions = &self.display_multiviews;
+        let published_audio_meters = &self.published_audio_meters;
         let projected_frame = self.projected_frame.as_ref();
         let mut fade_to_black_excluded = Vec::new();
         let monitor_interval = self.monitor_interval;
@@ -3261,12 +3256,13 @@ impl NativeDaemon {
                     frozen_inputs: applied_frozen_inputs.clone(),
                 })
                 .map_err(NativeRealizationError::RealizerThread)?;
-            let display_multiviews = crate::multiview_output::display_multiview_requests(
-                control,
-                display_project,
-                display_multiviews,
-                latest_audio_meters,
-            );
+            let display_multiviews = published_audio_meters.with_latest(|latest_audio_meters| {
+                crate::multiview_output::display_multiview_requests(
+                    control,
+                    display_definitions,
+                    latest_audio_meters,
+                )
+            });
             video
                 .submit(native_video_realizer::VideoRenderJob {
                     frame: frame.clone(),
@@ -3407,10 +3403,12 @@ impl NativeDaemon {
                 }
             }
             let output = self.monitor_output.state();
-            let message =
-                audio_meters_message(server, sequence, &AudioMeterView::from(meters), output);
-            self.latest_audio_meters = Some(message.clone());
-            self.pending_audio_meters = Some(message);
+            self.pending_audio_meters = Some(audio_meters_message(
+                server,
+                sequence,
+                &AudioMeterView::from(meters),
+                output,
+            ));
             self.audio_meter_sequence = sequence;
         }
         self.install_stinger_mutation()?;
@@ -3990,7 +3988,6 @@ impl NativeDaemon {
         &mut self,
         _control: &mut ControlService<Policy>,
         _server: &ServerIdentity,
-        _project: &fm_model::Project,
         _definitions: &[Option<fm_compositor::MultiviewDefinition>; 2],
     ) -> AppResult<()> {
         Ok(())
@@ -4008,6 +4005,11 @@ impl NativeDaemon {
     #[allow(clippy::unused_self)]
     pub(crate) fn take_audio_meters(&mut self) -> Option<AudioMetersMessage> {
         None
+    }
+
+    #[allow(clippy::unused_self)]
+    pub(crate) fn published_audio_meters(&self) -> PublishedAudioMeters {
+        PublishedAudioMeters::new()
     }
 
     #[allow(clippy::unused_self)]

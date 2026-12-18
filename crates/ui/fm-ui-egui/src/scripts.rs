@@ -40,7 +40,11 @@ use fm_protocol::{
     ScriptRunStatus, ScriptStatus,
 };
 
-use fm_ui_model::ScriptRunReport;
+use fm_ui_model::script_workflow::{
+    ScriptContext, ScriptDraft, ScriptGate, ScriptIntent as ScriptWorkflowIntent, ScriptRefusal,
+    ScriptRunTable, ScriptSourcePreview,
+};
+use fm_ui_model::{ControlPermission, Refusal, ScriptRunReport};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
@@ -53,6 +57,118 @@ const LIST_WIDTH: f32 = 180.0;
 const DIVIDER_GAP: f32 = 12.0;
 /// Refusal identifiers remembered so each is read once.
 const SEEN_REFUSALS: usize = 32;
+
+/// The shared toolkit-free script session gate for `state`.
+fn script_gate(state: &StudioUiState) -> ScriptGate {
+    ScriptGate::from_control(state.control_gate())
+}
+
+/// The replicated active/faulted script runs in the model's run table.
+fn run_table(state: &StudioUiState) -> ScriptRunTable {
+    match state.project_state.as_ref() {
+        Some(project) => ScriptRunTable::from_project(project),
+        None => ScriptRunTable::new(),
+    }
+}
+
+/// The model's script context from `state` and its replicated project tables.
+/// `scripts` overrides the replicated scripts for callers holding their own
+/// slice.
+fn script_context<'a>(
+    state: &'a StudioUiState,
+    scripts: Option<&'a [ScriptStatus]>,
+    runs: &'a [(u64, ScriptRunStatus)],
+) -> ScriptContext<'a> {
+    let mut context = match state.project_state.as_ref() {
+        Some(project) => ScriptContext::from_project(state.view.as_ref(), project),
+        None => ScriptContext {
+            view: state.view.as_ref(),
+            scripts: None,
+            cue_lists: None,
+            shortcuts: None,
+            runs: None,
+        },
+    };
+    if let Some(scripts) = scripts {
+        context.scripts = Some(scripts);
+    }
+    context.runs = Some(runs);
+    context
+}
+
+/// Why project-script edits are unavailable, if they are: the session gate
+/// then the project padlock.
+fn script_edit_block(state: &StudioUiState) -> Option<&'static str> {
+    if let Some(refusal) = script_gate(state).permission_refusal(ControlPermission::EditProject) {
+        return Some(refusal.english());
+    }
+    state
+        .view
+        .as_ref()
+        .is_some_and(|view| view.edit_locks.project)
+        .then_some(ScriptRefusal::ProjectLocked.english())
+}
+
+/// Why script runs and stops are unavailable, if they are: the session's
+/// transition gate.
+fn script_control_block(state: &StudioUiState) -> Option<&'static str> {
+    script_gate(state)
+        .permission_refusal(ControlPermission::Transition)
+        .map(fm_ui_model::Refusal::english)
+}
+
+/// Resolves one toolkit-free script intent against the state's gate, project
+/// context and active-run table, checking `draft` for a run's saved/unchanged
+/// state.
+fn resolve_script_intent(
+    state: &StudioUiState,
+    scripts: Option<&[ScriptStatus]>,
+    draft: Option<&ScriptDraft>,
+    intent: ScriptWorkflowIntent,
+) -> Result<ScriptWorkflowIntent, ScriptRefusal> {
+    let table = run_table(state);
+    let context = script_context(state, scripts, table.as_slice());
+    let gate = script_gate(state);
+    match draft {
+        Some(draft) => gate.resolve_with_draft(context, Some(draft), intent),
+        None => gate.resolve(context, intent),
+    }
+}
+
+/// Adapts one accepted toolkit-free script intent to the shell's emitted
+/// script intent, keeping the public `StudioIntent` shape unchanged.
+fn studio_script_intent(intent: ScriptWorkflowIntent) -> ScriptIntent {
+    match intent {
+        ScriptWorkflowIntent::Set {
+            script,
+            name,
+            source,
+        } => ScriptIntent::Set {
+            script,
+            name,
+            source,
+        },
+        ScriptWorkflowIntent::Remove { script } => ScriptIntent::Remove { script },
+        ScriptWorkflowIntent::Run { script } => ScriptIntent::Run { script },
+        ScriptWorkflowIntent::Stop { runs } => ScriptIntent::Stop { runs },
+    }
+}
+
+/// Resolves one toolkit-free script intent and queues its shell form when
+/// accepted. Returns whether the intent was queued.
+fn push_script_intent(
+    state: &StudioUiState,
+    draft: Option<&ScriptDraft>,
+    intents: &mut Vec<StudioIntent>,
+    intent: ScriptWorkflowIntent,
+) -> bool {
+    if let Ok(intent) = resolve_script_intent(state, None, draft, intent) {
+        intents.push(StudioIntent::Script(studio_script_intent(intent)));
+        true
+    } else {
+        false
+    }
+}
 
 /// A project script action. Studio maps each to one protocol command.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -193,6 +309,18 @@ impl ScriptsWindow {
         self.loaded.as_ref() != Some(&(self.name.clone(), self.source.clone()))
     }
 
+    /// The toolkit-free draft of the selected script, for resolving a run.
+    fn workflow_draft(&self, scripts: &[ScriptStatus]) -> Option<ScriptDraft> {
+        let script = self.selected?;
+        let mut draft = match scripts.iter().find(|found| found.id == script) {
+            Some(found) if self.loaded.is_some() => ScriptDraft::from_status(found),
+            _ => ScriptDraft::new(script),
+        };
+        draft.name.clone_from(&self.name);
+        draft.source.clone_from(&self.source);
+        Some(draft)
+    }
+
     /// Keeps the draft in step with the replicated scripts: an unchanged
     /// draft follows its script, a removed one moves to the first script,
     /// and a just-saved new script becomes the loaded one.
@@ -302,24 +430,20 @@ pub fn run_status(state: &StudioUiState, script: u64) -> ScriptRunStatus {
 
 /// Every script run that waits or failed, in run order (Protocol 2.69).
 fn active_runs(state: &StudioUiState) -> Vec<(u64, ScriptRunStatus)> {
-    state
-        .project_state
-        .as_ref()
-        .map(fm_ui_model::ProjectState::active_script_runs)
-        .unwrap_or_default()
+    run_table(state).active_runs()
 }
 
 /// Whether script `script`'s run is paused at a wait.
 fn paused(state: &StudioUiState, script: u64) -> bool {
-    matches!(run_status(state, script), ScriptRunStatus::Waiting { .. })
+    matches!(
+        run_table(state).status(script),
+        ScriptRunStatus::Waiting { .. }
+    )
 }
 
 /// How many script runs are paused at a wait.
 fn paused_count(state: &StudioUiState) -> usize {
-    active_runs(state)
-        .iter()
-        .filter(|(_, run)| matches!(run, ScriptRunStatus::Waiting { .. }))
-        .count()
+    run_table(state).waiting_count()
 }
 
 fn replicated(state: &StudioUiState) -> &[ScriptStatus] {
@@ -353,21 +477,30 @@ pub fn save_block(
     source: &str,
     dirty: bool,
 ) -> Option<&'static str> {
-    crate::cues::edit_block(state).or_else(|| {
-        if paused(state, script) {
-            Some(Msg::ScriptReasonThisRunning.en())
-        } else if !dirty {
-            Some(Msg::ScriptReasonUnchanged.en())
-        } else if !fm_protocol::script_name_is_valid(name) {
-            Some(Msg::ScriptReasonName.en())
-        } else if !fm_protocol::script_source_is_valid(source) {
-            Some(Msg::ScriptReasonTooLong.en())
-        } else if scripts.len() >= MAX_SCRIPTS && !scripts.iter().any(|found| found.id == script) {
-            Some(Msg::ScriptReasonLimit.en())
-        } else {
-            None
+    let intent = ScriptWorkflowIntent::Set {
+        script,
+        name: name.to_owned(),
+        source: source.to_owned(),
+    };
+    match resolve_script_intent(state, Some(scripts), None, intent) {
+        Ok(_) if !dirty => Some(ScriptRefusal::Unchanged.english()),
+        Ok(_) => None,
+        Err(refusal) => {
+            if !dirty
+                && matches!(
+                    refusal,
+                    ScriptRefusal::InvalidName
+                        | ScriptRefusal::InvalidSource
+                        | ScriptRefusal::WaitsInUse(_)
+                        | ScriptRefusal::TooManyScripts
+                )
+            {
+                Some(ScriptRefusal::Unchanged.english())
+            } else {
+                Some(refusal.english())
+            }
         }
-    })
+    }
 }
 
 /// Why script `script` cannot be deleted, if it cannot: the edit gate,
@@ -375,24 +508,27 @@ pub fn save_block(
 /// a cue list that runs it.
 #[must_use]
 pub fn remove_block(state: &StudioUiState, script: u64, saved: bool) -> Option<&'static str> {
-    crate::cues::edit_block(state).or_else(|| {
-        if !saved {
-            Some(Msg::ScriptReasonNotSaved.en())
-        } else if paused(state, script) {
-            Some(Msg::ScriptReasonThisRunning.en())
-        } else if run_by_cue(state, script) {
-            Some(Msg::ScriptReasonRunByCue.en())
-        } else {
-            None
+    match resolve_script_intent(state, None, None, ScriptWorkflowIntent::Remove { script }) {
+        // The model checks cue use from the replicated context; keep the
+        // direct scan as a fallback for contexts without cue lists.
+        Ok(_) if saved && run_by_cue(state, script) => {
+            Some(ScriptRefusal::RunByCue(script).english())
         }
-    })
+        Ok(_) => (!saved).then_some(ScriptRefusal::NotSaved.english()),
+        Err(refusal) => match refusal {
+            ScriptRefusal::Session(_) | ScriptRefusal::ProjectLocked => Some(refusal.english()),
+            _ if !saved => Some(ScriptRefusal::NotSaved.english()),
+            _ => Some(refusal.english()),
+        },
+    }
 }
 
 /// Why script `script` cannot run, if it cannot: the session's
-/// transition gate, then a script not in the project yet, unsaved edits, a
-/// syntax error, a run of this script already paused at a wait, or (for a
-/// script that waits) every run slot taken (Protocol 2.69). Runs of other
-/// scripts may be paused meanwhile.
+/// transition gate, then a script not in the project yet, unsaved edits,
+/// the permissions of every action verb in the source, a syntax error, a
+/// run of this script already paused at a wait, or (for a script that waits)
+/// every run slot taken (Protocol 2.69). Runs of other scripts may be paused
+/// meanwhile.
 #[must_use]
 pub fn run_block(
     state: &StudioUiState,
@@ -401,21 +537,44 @@ pub fn run_block(
     dirty: bool,
     source: &str,
 ) -> Option<&'static str> {
-    crate::cues::control_block(state).or_else(|| {
-        if !saved {
-            Some(Msg::ScriptReasonNotSaved.en())
-        } else if dirty {
-            Some(Msg::ScriptReasonUnsaved.en())
-        } else if fm_ui_model::check_script_syntax(source).is_some() {
-            Some(Msg::ScriptReasonSyntax.en())
-        } else if paused(state, script) {
-            Some(Msg::ScriptReasonThisRunning.en())
-        } else if fm_ui_model::script_waits(source) && paused_count(state) >= MAX_SCRIPT_RUNS {
-            Some(Msg::ScriptReasonRunLimit.en())
-        } else {
-            None
-        }
-    })
+    if let Some(reason) = script_control_block(state) {
+        return Some(reason);
+    }
+    if !saved {
+        return Some(ScriptRefusal::NotSaved.english());
+    }
+    if dirty {
+        return Some(ScriptRefusal::Unsaved.english());
+    }
+    let preview = ScriptSourcePreview::of(source);
+    if let Some(permission) = preview.permissions.first_missing(state.permissions()) {
+        return Some(ScriptRefusal::Session(Refusal::PermissionDenied(permission)).english());
+    }
+    let syntax = if preview.source_valid {
+        preview.syntax
+    } else {
+        fm_ui_model::check_script_syntax(source)
+    };
+    if let Some(check) = syntax {
+        let refusal = ScriptRefusal::Syntax {
+            line: check.at.line,
+            column: check.at.column,
+        };
+        return Some(refusal.english());
+    }
+    let table = run_table(state);
+    if matches!(table.status(script), ScriptRunStatus::Waiting { .. }) {
+        return Some(ScriptRefusal::ScriptRunning(script).english());
+    }
+    let waits = if preview.source_valid {
+        preview.waits
+    } else {
+        fm_ui_model::script_waits(source)
+    };
+    if waits && table.waiting_count() >= MAX_SCRIPT_RUNS {
+        return Some(ScriptRefusal::RunLimit.english());
+    }
+    None
 }
 
 impl StudioShell {
@@ -520,7 +679,7 @@ fn draw_active_runs(
         return;
     }
     let l = l10n::locale(ui.ctx());
-    let block = crate::cues::control_block(state);
+    let block = script_control_block(state);
     ui.add_space(6.0);
     ui.label(section_label(&l.format(
         Msg::ScriptActiveRuns,
@@ -594,7 +753,12 @@ fn draw_active_runs(
                 .hint(l.text(button_hover), block.unwrap_or(""))
                 .clicked()
             {
-                intents.push(StudioIntent::Script(ScriptIntent::Stop { runs: vec![id] }));
+                let _ = push_script_intent(
+                    state,
+                    None,
+                    intents,
+                    ScriptWorkflowIntent::Stop { runs: vec![id] },
+                );
             }
         });
     }
@@ -616,16 +780,24 @@ fn draw_active_runs(
         .hint(l.text(Msg::ScriptStopSelectedHover), block.unwrap_or(""))
         .clicked()
     {
-        intents.push(StudioIntent::Script(ScriptIntent::Stop { runs: selected }));
+        let _ = push_script_intent(
+            state,
+            None,
+            intents,
+            ScriptWorkflowIntent::Stop { runs: selected },
+        );
     }
     if ui
         .add_enabled(block.is_none(), Button::new(l.text(Msg::ScriptStopAll)))
         .hint(l.text(Msg::ScriptStopAllHover), block.unwrap_or(""))
         .clicked()
     {
-        intents.push(StudioIntent::Script(ScriptIntent::Stop {
-            runs: Vec::new(),
-        }));
+        let _ = push_script_intent(
+            state,
+            None,
+            intents,
+            ScriptWorkflowIntent::Stop { runs: Vec::new() },
+        );
     }
 }
 
@@ -663,8 +835,9 @@ fn draw_list(
         }
     }
     ui.add_space(4.0);
-    let block = crate::cues::edit_block(state)
-        .or_else(|| (scripts.len() >= MAX_SCRIPTS).then_some(Msg::ScriptReasonLimit.en()));
+    let block = script_edit_block(state).or_else(|| {
+        (scripts.len() >= MAX_SCRIPTS).then_some(ScriptRefusal::TooManyScripts.english())
+    });
     if ui
         .add_enabled(block.is_none(), Button::new(l.text(Msg::ScriptNew)))
         .hint(l.text(Msg::ScriptNewHover), block.unwrap_or(""))
@@ -710,7 +883,7 @@ fn draw_editor(
         return;
     };
     let saved = scripts.iter().any(|found| found.id == script);
-    let edit = crate::cues::edit_block(state);
+    let edit = script_edit_block(state);
     ui.horizontal(|ui| {
         ui.label(l.text(Msg::ScriptNameLabel));
         ui.add_enabled(
@@ -782,13 +955,18 @@ fn draw_editor(
             .hint(l.text(Msg::ScriptSaveHover), save.unwrap_or(""))
             .clicked()
         {
-            intents.push(StudioIntent::Script(ScriptIntent::Set {
-                script,
-                name: window.name.clone(),
-                source: window.source.clone(),
-            }));
+            let _ = push_script_intent(
+                state,
+                None,
+                intents,
+                ScriptWorkflowIntent::Set {
+                    script,
+                    name: window.name.clone(),
+                    source: window.source.clone(),
+                },
+            );
         }
-        let revert = (!dirty).then_some(Msg::ScriptReasonUnchanged.en());
+        let revert = (!dirty).then_some(ScriptRefusal::Unchanged.english());
         if ui
             .add_enabled(revert.is_none(), Button::new(l.text(Msg::ScriptRevert)))
             .hint(l.text(Msg::ScriptRevertHover), revert.unwrap_or(""))
@@ -806,8 +984,15 @@ fn draw_editor(
             .hint(l.text(Msg::ScriptRunHover), run.unwrap_or(""))
             .clicked()
         {
-            window.failure = None;
-            intents.push(StudioIntent::Script(ScriptIntent::Run { script }));
+            let draft = window.workflow_draft(scripts);
+            if push_script_intent(
+                state,
+                draft.as_ref(),
+                intents,
+                ScriptWorkflowIntent::Run { script },
+            ) {
+                window.failure = None;
+            }
         }
         let remove = remove_block(state, script, saved);
         if ui
@@ -815,7 +1000,12 @@ fn draw_editor(
             .hint(l.text(Msg::ScriptRemoveHover), remove.unwrap_or(""))
             .clicked()
         {
-            intents.push(StudioIntent::Script(ScriptIntent::Remove { script }));
+            let _ = push_script_intent(
+                state,
+                None,
+                intents,
+                ScriptWorkflowIntent::Remove { script },
+            );
         }
     });
 
@@ -947,13 +1137,18 @@ fn draw_run_status(
     // below it, never wrapped into the sentence.
     ui.label(RichText::new(text).color(color))
         .on_hover_text(l.text(hover));
-    let block = crate::cues::control_block(state);
+    let block = script_control_block(state);
     if ui
         .add_enabled(block.is_none(), Button::new(l.text(button)))
         .hint(l.text(button_hover), block.unwrap_or(""))
         .clicked()
     {
-        intents.push(StudioIntent::Script(ScriptIntent::Stop { runs: vec![run] }));
+        let _ = push_script_intent(
+            state,
+            None,
+            intents,
+            ScriptWorkflowIntent::Stop { runs: vec![run] },
+        );
     }
 }
 

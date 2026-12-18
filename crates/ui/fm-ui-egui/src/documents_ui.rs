@@ -22,14 +22,16 @@ use fm_protocol::{
     DocumentState, PagedNavigation, PagedPageAnswer, PagedPageKey, PagedPageRequest, PagedStatus,
 };
 use fm_types::InputId;
+use fm_ui_model::playback_workflow::{PageIntent, PlaybackRefusal};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
+use crate::media_transport::{playback_context, playback_gate};
 use crate::monitors::input_name;
 use crate::theme::{
     KeyIcon, Tone, add_icon_button, caption, card, mono, section_label, status_chip, text_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
+use crate::{StudioIntent, StudioUiState};
 
 /// Thumbnails in the strip: the current page and up to this many on each
 /// side.
@@ -44,13 +46,10 @@ pub fn document_navigation_block(
     state: &StudioUiState,
     status: &PagedStatus,
 ) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::Transition));
+    if let Some(refusal) = playback_gate(state).transition_refusal() {
+        return Some(PlaybackRefusal::Session(refusal).english());
     }
-    (status.count == 0).then_some(Msg::DocReasonPagesUnknown.en())
+    (status.count == 0).then_some(PlaybackRefusal::PagesUnknown.english())
 }
 
 /// The pages of the thumbnail strip around `page` in a document of
@@ -174,7 +173,17 @@ fn draw_card(
     intents: &mut Vec<StudioIntent>,
 ) {
     let block = document_navigation_block(state, status);
-    let mut push = |navigation| intents.push(StudioIntent::PageNavigate { input, navigation });
+    let gate = playback_gate(state);
+    let context = playback_context(state);
+    let mut push = |navigation: PagedNavigation| {
+        let intent = PageIntent::new(input, navigation);
+        if let Ok(intent) = gate.resolve_page(context, intent) {
+            intents.push(StudioIntent::PageNavigate {
+                input: intent.input,
+                navigation: intent.navigation,
+            });
+        }
+    };
 
     // Name, state, and title.
     ui.horizontal(|ui| {
@@ -373,6 +382,8 @@ pub(crate) fn thumbnail_texture(
 mod tests {
     use super::*;
     use fm_protocol::{PagedKind, WireInputId};
+
+    use crate::StudioConnectionStatus;
 
     fn status(page: u32, count: u32, state: DocumentState) -> PagedStatus {
         PagedStatus {

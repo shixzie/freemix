@@ -35,7 +35,9 @@ use fm_protocol::{
     WireInputId, WireInputTarget, WireTargetBindings, WireTitleFieldId,
 };
 use fm_types::{FrameRate, InputId};
-use fm_ui_model::{check_script_syntax, script_verbs, script_waits};
+use fm_ui_model::{
+    ControlPermission, SessionPermissions, check_script_syntax, script_verbs, script_waits,
+};
 
 use crate::StudioUiState;
 use crate::cues::{action_capability, verb_capability};
@@ -90,25 +92,17 @@ pub(crate) struct Show {
     /// A timed transition (or a scheduled take) the daemon accepted is
     /// still being realized on its frame loop (Protocol 2.86).
     pub(crate) timed_in_flight: bool,
-    pub(crate) permissions: Permissions,
+    pub(crate) permissions: SessionPermissions,
     /// The input selected on this console, which an action on the
     /// selected input acts on (RC-004).
     pub(crate) selected: Option<InputId>,
-}
-
-/// The session permissions a step may need beyond `transition`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Permissions {
-    pub(crate) select_preview: bool,
-    pub(crate) control_audio: bool,
-    pub(crate) edit_project: bool,
 }
 
 impl Show {
     /// The show of `state`, once its view and project state are synced.
     pub(crate) fn of(state: &StudioUiState) -> Option<Self> {
         let (view, project) = (state.view.as_ref()?, state.project_state.as_ref()?);
-        let gate = crate::TransitionGate::from_state(state);
+        let gate = state.control_gate();
         let mut recording = [false; 2];
         for status in &view.recordings {
             if let Some(slot) = recording.get_mut(usize::from(status.recorder.get()) - 1) {
@@ -167,11 +161,7 @@ impl Show {
             rate: project.frame_rate(),
             manual_in_flight: gate.manual_transition_in_flight,
             timed_in_flight: gate.transition_in_flight,
-            permissions: Permissions {
-                select_preview: state.can_select_preview,
-                control_audio: state.can_control_audio,
-                edit_project: state.can_edit_project,
-            },
+            permissions: gate.permissions,
             selected: None,
         })
     }
@@ -197,12 +187,12 @@ impl Show {
     }
 
     const fn permitted(&self, capability: Capability) -> bool {
-        match capability {
-            Capability::SelectPreview => self.permissions.select_preview,
-            Capability::Audio => self.permissions.control_audio,
-            Capability::EditProject => self.permissions.edit_project,
-            Capability::Transition => true,
-        }
+        self.permissions.allows(match capability {
+            Capability::SelectPreview => ControlPermission::SelectPreview,
+            Capability::Audio => ControlPermission::ControlAudio,
+            Capability::EditProject => ControlPermission::EditProject,
+            Capability::Transition => ControlPermission::Transition,
+        })
     }
 }
 
@@ -1416,11 +1406,7 @@ mod tests {
             rate: FrameRate::new(25, 1).unwrap(),
             manual_in_flight: false,
             timed_in_flight: false,
-            permissions: Permissions {
-                select_preview: true,
-                control_audio: true,
-                edit_project: true,
-            },
+            permissions: SessionPermissions::all(),
             selected: None,
         }
     }
