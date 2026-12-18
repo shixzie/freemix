@@ -142,7 +142,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `bundle_ops_workflow.rs`, `project_switch_workflow.rs`, `playlist_workflow.rs`,
   `toast_queue.rs`, `transition_workflow.rs` and `workspace_presentation.rs` provide typed intents, gates/refusals, exact
   payload mapping and validation, pending/preview/draft/run/feedback state,
-  secondary-mix draft defaults/validation/source and live-summary helpers,
+  secondary-mix draft defaults/validation/source, dialog open/load/close
+  state and live-summary helpers,
   display-scale/contrast preferences and preference entries, safe-area guide
   preference/wire conversion and normalized geometry, shortcut-key override
   storage and key text/preference formatting, shortcut intent payloads,
@@ -446,7 +447,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 655 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 656 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

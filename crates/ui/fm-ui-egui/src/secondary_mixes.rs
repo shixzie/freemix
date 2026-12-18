@@ -10,54 +10,20 @@
 //! operations.
 
 use egui::{ComboBox, RichText, TextEdit};
-use fm_protocol::{AutoTransitionKind, WireMixNumber, WireSecondaryMixMode};
-use fm_ui_model::secondary_mix_workflow::{
-    SecondaryMixDraft, live_text, mode_text, selected_tbar_mix, source_text,
-};
+use fm_protocol::{AutoTransitionKind, WireSecondaryMixMode};
+pub(crate) use fm_ui_model::secondary_mix_workflow::SecondaryMixesDialog;
+use fm_ui_model::secondary_mix_workflow::{live_text, mode_text, selected_tbar_mix, source_text};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::Msg;
 use crate::theme::{AMBER, section_label};
 use crate::{ControlPermission, StudioIntent, StudioShell, StudioUiState};
 
-/// The Secondary mixes dialog's open state and unsaved form.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SecondaryMixesDialog {
-    pub(crate) open: bool,
-    pub(crate) draft: SecondaryMixDraft,
-    pub(crate) error: Option<String>,
-    /// The mix the manual T-bar controls act on.
-    pub(crate) tbar_mix: Option<WireMixNumber>,
-    pub(crate) tbar_kind: AutoTransitionKind,
-    pub(crate) tbar_position: u16,
-}
-
-impl Default for SecondaryMixesDialog {
-    fn default() -> Self {
-        Self {
-            open: false,
-            draft: SecondaryMixDraft::default(),
-            error: None,
-            tbar_mix: None,
-            tbar_kind: AutoTransitionKind::Fade,
-            tbar_position: 0,
-        }
-    }
-}
-
 impl StudioShell {
     /// Opens the Secondary mixes dialog.
     pub(crate) fn open_secondary_mixes(&mut self, state: &StudioUiState) {
-        self.secondary_mixes.open = true;
-        // Start the form on the first two inputs when it has never been
-        // filled in.
-        if self.secondary_mixes.draft.program.is_empty()
-            && let Some(view) = state.view.as_ref()
-        {
-            self.secondary_mixes
-                .draft
-                .fill_defaults_from_inputs(&view.inputs);
-        }
+        self.secondary_mixes
+            .open(state.view.as_ref().map(|view| view.inputs.as_slice()));
     }
 
     /// Draws the Secondary mixes dialog when open.
@@ -169,8 +135,7 @@ impl StudioShell {
                         }
                         let edit = ui.button(l.text(Msg::SecondaryMixEdit));
                         if edit.clicked() {
-                            self.secondary_mixes.draft = SecondaryMixDraft::from_config(config);
-                            self.secondary_mixes.error = None;
+                            self.secondary_mixes.load(config);
                         }
                         let remove = ui
                             .add_enabled(

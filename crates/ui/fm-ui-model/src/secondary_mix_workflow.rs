@@ -8,7 +8,7 @@
 //! dispatches a command.
 
 use fm_protocol::{
-    WireInputId, WireMixNumber, WireSecondaryMixConfig, WireSecondaryMixMode,
+    AutoTransitionKind, WireInputId, WireMixNumber, WireSecondaryMixConfig, WireSecondaryMixMode,
     WireSecondaryMixSource, WireSecondaryMixState,
 };
 use fm_types::InputId;
@@ -17,6 +17,55 @@ use crate::i18n::{Locale, Msg};
 
 /// Matches the protocol's secondary-mix name bound.
 pub const MAX_SECONDARY_MIX_NAME_BYTES: usize = 128;
+
+/// The Secondary mixes dialog's open state and unsaved form.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecondaryMixesDialog {
+    pub open: bool,
+    pub draft: SecondaryMixDraft,
+    pub error: Option<String>,
+    /// The mix the manual T-bar controls act on.
+    pub tbar_mix: Option<WireMixNumber>,
+    pub tbar_kind: AutoTransitionKind,
+    pub tbar_position: u16,
+}
+
+impl Default for SecondaryMixesDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            draft: SecondaryMixDraft::default(),
+            error: None,
+            tbar_mix: None,
+            tbar_kind: AutoTransitionKind::Fade,
+            tbar_position: 0,
+        }
+    }
+}
+
+impl SecondaryMixesDialog {
+    /// Opens the dialog, seeding an empty draft from `inputs` (the first two
+    /// inputs on first use).
+    pub fn open(&mut self, inputs: Option<&[InputId]>) {
+        self.open = true;
+        if self.draft.program.is_empty()
+            && let Some(inputs) = inputs
+        {
+            self.draft.fill_defaults_from_inputs(inputs);
+        }
+    }
+
+    /// Closes the dialog.
+    pub const fn close(&mut self) {
+        self.open = false;
+    }
+
+    /// Loads a configured mix back into the form and clears the last error.
+    pub fn load(&mut self, config: &WireSecondaryMixConfig) {
+        self.draft = SecondaryMixDraft::from_config(config);
+        self.error = None;
+    }
+}
 
 /// One unsaved secondary-mix form.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -176,6 +225,38 @@ mod tests {
 
     fn input(number: u128) -> WireInputId {
         WireInputId::new(core::num::NonZeroU128::new(number).unwrap())
+    }
+
+    #[test]
+    fn dialog_opens_seeds_once_loads_and_closes() {
+        let mut dialog = SecondaryMixesDialog::default();
+        assert!(!dialog.open);
+        assert_eq!(dialog.tbar_kind, AutoTransitionKind::Fade);
+        let inputs = [
+            InputId::new(core::num::NonZeroU128::new(4).unwrap()),
+            InputId::new(core::num::NonZeroU128::new(5).unwrap()),
+        ];
+        dialog.open(Some(&inputs));
+        assert!(dialog.open);
+        assert_eq!(dialog.draft.program, "input:4");
+        assert_eq!(dialog.draft.preview, "input:5");
+        dialog.draft.program = "input:9".into();
+        dialog.open(None);
+        assert_eq!(dialog.draft.program, "input:9");
+        dialog.error = Some("bad".into());
+        let config = WireSecondaryMixConfig {
+            number: WireMixNumber::new(3).unwrap(),
+            name: "Guest".into(),
+            mode: WireSecondaryMixMode::OutputOnly,
+            program: WireSecondaryMixSource::Input(input(7)),
+            preview: None,
+        };
+        dialog.load(&config);
+        assert_eq!(dialog.draft.name, "Guest");
+        assert_eq!(dialog.draft.program, "input:7");
+        assert_eq!(dialog.error, None);
+        dialog.close();
+        assert!(!dialog.open);
     }
 
     #[test]
