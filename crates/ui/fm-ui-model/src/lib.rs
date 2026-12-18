@@ -75,6 +75,7 @@ mod input_lifecycle;
 pub mod input_workflow;
 pub mod key_profiles;
 pub mod keymap;
+pub mod live_lan_workflow;
 pub mod manual_transition;
 pub mod media_list_workflow;
 mod media_lists;

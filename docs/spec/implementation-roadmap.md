@@ -138,7 +138,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `script_window.rs`,
   `media_list_workflow.rs`, `media_presentation.rs`, `title_draft_workflow.rs`,
   `title_presentation.rs`, `script_presentation.rs`,
-  `replay_workflow.rs`, `web_access_workflow.rs`, `playlist_workflow.rs`,
+  `replay_workflow.rs`, `web_access_workflow.rs`, `live_lan_workflow.rs`,
+  `playlist_workflow.rs`,
   `toast_queue.rs`, `transition_workflow.rs` and `workspace_presentation.rs` provide typed intents, gates/refusals, exact
   payload mapping and validation, pending/preview/draft/run/feedback state,
   secondary-mix draft defaults/validation/source and live-summary helpers,
@@ -363,7 +364,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   Web-access window polling, reach URL selection,
   pairing-code/timestamp wording and refusal/trust/problem/role messages are
   `fm_ui_model::web_access_workflow::*`, re-exported through the egui web
-  access module. Playlist entry forms, timecode/duration parsing, row roles
+  access module. LiveLAN window open/PIN state, digit sanitizing and PIN
+  readiness, edit gating/source resolution and status-chip wording are
+  `fm_ui_model::live_lan_workflow::*`, re-exported through the egui LiveLAN
+  module. Playlist entry forms, timecode/duration parsing, row roles
   and countdowns, transport/list edits, transition wording and selected-row/
   form/countdown-anchor panel state are
   `fm_ui_model::playlist_workflow::*` and re-exported through the egui
@@ -431,7 +435,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 646 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 648 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
@@ -446,6 +450,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
   `media_presentation`, `title_draft_workflow`, `title_presentation`,
   `script_presentation`, `script_window`, `replay_workflow`, `web_access_workflow`,
+  `live_lan_workflow`,
   `playlist_workflow`, `health_alert_workflow`,
   `strip_fx_workflow`, `transition_workflow`, `cue_note_workflow`, `mixer`,
   `mixer_presentation`, `output_workflow`, `toast_queue`, `workspace_presentation`,
