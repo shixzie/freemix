@@ -10,8 +10,7 @@
 
 use std::time::Instant;
 
-use fm_protocol::MonitorTap;
-use fm_ui_model::health_strip::{disk_item, feed_item, meters_item, stream_items};
+use fm_ui_model::health_strip::health_items as model_health_items;
 
 use crate::StudioUiState;
 use crate::l10n::Locale;
@@ -75,35 +74,17 @@ pub(crate) fn health_items_with_monitors(
     now: Instant,
     monitors: &[MonitorTapStatus; 2],
 ) -> Vec<HealthItem> {
-    let mut items = vec![
-        HealthItem::from(feed_item(
-            l,
-            monitors[MonitorTap::Program.index()],
-            MonitorTap::Program,
-        )),
-        HealthItem::from(feed_item(
-            l,
-            monitors[MonitorTap::Preview.index()],
-            MonitorTap::Preview,
-        )),
-        HealthItem::from(meters_item(l, &tracker.0, now)),
-    ];
-    if !state.streams.is_empty() {
-        items.extend(
-            stream_items(
-                l,
-                &state.streams,
-                state.stream_status.as_ref(),
-                &tracker.0,
-                now,
-            )
-            .into_iter()
-            .map(HealthItem::from),
-        );
-    }
-    if let Some(item) = disk_item(l, state.stream_status.as_ref()) {
-        items.push(HealthItem::from(item));
-    }
+    let mut items: Vec<HealthItem> = model_health_items(
+        l,
+        monitors,
+        &state.streams,
+        state.stream_status.as_ref(),
+        &tracker.0,
+        now,
+    )
+    .into_iter()
+    .map(HealthItem::from)
+    .collect();
     if let Some(item) = crate::source_sync_ui::health_item(l, state) {
         items.push(item);
     }
@@ -123,9 +104,9 @@ mod tests {
     use std::time::Duration;
 
     use fm_protocol::{
-        AudioMetersMessage, MonitorFrameOrigin, MonitorImage, ServerIdentity, StreamLocalStatus,
-        StreamRealizedState, StreamStatusMessage, StreamStatusSample, WireInputId,
-        WireStreamTargetId,
+        AudioMetersMessage, MonitorFrameOrigin, MonitorImage, MonitorTap, ServerIdentity,
+        StreamLocalStatus, StreamRealizedState, StreamStatusMessage, StreamStatusSample,
+        WireInputId, WireStreamTargetId,
     };
     use fm_ui_model::i18n::Language;
 

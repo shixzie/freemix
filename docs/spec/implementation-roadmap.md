@@ -189,7 +189,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   action-count and run-role labels, bound/fault notes, gain/mute mode labels,
   cue action-kind round-tripping/labels and fresh action defaults, input-bank
   grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
-  tile menu notes, health-strip throughput tracking and feed/meter/stream/disk
+  tile menu notes, health-strip throughput tracking, lamp assembly and feed/meter/stream/disk
   lamp wording, title
   locations/display names, operation/rejection
   wording and field validation text, media speed/state/track labels, output
@@ -367,7 +367,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 595 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 596 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,

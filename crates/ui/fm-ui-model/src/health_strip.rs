@@ -361,6 +361,41 @@ pub fn disk_item(l: Locale, stream_status: Option<&StreamStatusMessage>) -> Opti
     })
 }
 
+/// The strip's core lamps in reading order: Program and Preview feed,
+/// audio meters, stream throughput/drops when the show has stream targets,
+/// and local HLS disk space when reported. Source-sync and daemon-health
+/// lamps are appended by shell adapters that supply the extra state.
+#[must_use]
+pub fn health_items(
+    l: Locale,
+    monitors: &[MonitorTapStatus; 2],
+    streams: &[StreamStatus],
+    stream_status: Option<&StreamStatusMessage>,
+    tracker: &HealthTracker,
+    now: Instant,
+) -> Vec<HealthItem> {
+    let mut items = vec![
+        feed_item(
+            l,
+            monitors[MonitorTap::Program.index()],
+            MonitorTap::Program,
+        ),
+        feed_item(
+            l,
+            monitors[MonitorTap::Preview.index()],
+            MonitorTap::Preview,
+        ),
+        meters_item(l, tracker, now),
+    ];
+    if !streams.is_empty() {
+        items.extend(stream_items(l, streams, stream_status, tracker, now));
+    }
+    if let Some(item) = disk_item(l, stream_status) {
+        items.push(item);
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU128;
@@ -510,5 +545,71 @@ mod tests {
         let later = start + Duration::from_secs(1);
         tracker.observe(None, None, Some(&third), later);
         assert_eq!(tracker.total_bits_per_second(later), Some(1_000_000));
+    }
+    #[test]
+    fn health_strip_assembles_feed_meter_stream_and_disk_lamps() {
+        let unavailable = MonitorTapStatus {
+            status: crate::monitor_frames::FrameStatus {
+                state: crate::monitor_frames::FrameState::Unavailable,
+                origin: None,
+                sequence: None,
+                age_ms: None,
+                complete: false,
+            },
+            width: 0,
+            height: 0,
+        };
+        let monitors = [unavailable, unavailable];
+        let now = Instant::now();
+        let tracker = HealthTracker::default();
+        let streams = [stream(1, true), stream(2, false)];
+        let items = health_items(Locale::ENGLISH, &monitors, &streams, None, &tracker, now);
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(labels, ["NO PGM FEED", "NO PVW FEED", "NO METERS", "TX —"]);
+        assert_eq!(items[0].tone, HealthTone::Idle);
+        assert_eq!(items[2].tone, HealthTone::Idle);
+        assert_eq!(items[3].tone, HealthTone::Pending);
+        assert_eq!(
+            items[3].hover,
+            "Streams: 0 of 2 live · no recent transport samples to measure the rate · 0 A/V pairs dropped"
+        );
+
+        let mut live = sample(1, StreamRealizedState::Live, 0);
+        live.dropped_pairs = 1_204;
+        live.local = Some(fm_protocol::StreamLocalStatus {
+            segments: 4,
+            target_duration_ms: 2_000,
+            free_bytes: 1_610_612_736,
+        });
+        let mut unknown = sample(2, StreamRealizedState::Stopped, 0);
+        unknown.local = Some(fm_protocol::StreamLocalStatus {
+            segments: 0,
+            target_duration_ms: 0,
+            free_bytes: 0,
+        });
+        let message = status(1, vec![live, unknown]);
+        let items = health_items(
+            Locale::ENGLISH,
+            &monitors,
+            &streams,
+            Some(&message),
+            &tracker,
+            now,
+        );
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "NO PGM FEED",
+                "NO PVW FEED",
+                "NO METERS",
+                "TX —",
+                "DROP 1,204",
+                "HLS DISK 1.5 GB"
+            ]
+        );
+        assert_eq!(items[3].tone, HealthTone::OnAir);
+        assert_eq!(items[4].tone, HealthTone::Pending);
+        assert_eq!(items[5].tone, HealthTone::Pending);
     }
 }
