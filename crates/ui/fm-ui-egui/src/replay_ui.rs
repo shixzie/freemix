@@ -28,19 +28,27 @@
 //! project-edit permission; every control explains itself on hover.
 
 use egui::{Checkbox, ComboBox, DragValue, Id, RichText, TextEdit, Ui};
+#[cfg(test)]
+use fm_protocol::ReelSpec;
 use fm_protocol::{
-    CURRENT_PROTOCOL_VERSION, MAX_REEL_CLIPS, MAX_REEL_DISSOLVE_FRAMES, MAX_REEL_EXPORTS,
-    MAX_REEL_MUSIC_PERCENT, MAX_REEL_TRIM_FRAMES, MAX_REELS, MAX_REPLAY_AUTO_RETURN_FRAMES,
-    MAX_REPLAY_LISTS, MAX_REPLAY_PLAYLIST_ENTRIES, MAX_REPLAY_RECORD_SOURCES,
-    MAX_REPLAY_RETENTION_SECONDS, MIN_REPLAY_RETENTION_SECONDS, REPLAY_LAST_SECONDS, ReelClip,
-    ReelExportState, ReelExportStatus, ReelMusic, ReelOperation, ReelSpec, ReelStatus,
-    ReplayEventStatus, ReplayListEntry, ReplayListStatus, ReplayOperation, ReplayPlayerStatus,
-    ReplayPlaylistEntry, ReplayPreviewRequest, ReplaySettings, ReplaySpeed, ReplayStatusMessage,
-    ReplayStorageLevel, ReplayStorageStatus, WireInputId, reel_export_path_is_valid,
-    reel_name_is_valid, replay_event_name_is_valid, replay_list_name_is_valid,
+    CURRENT_PROTOCOL_VERSION, MAX_REEL_CLIPS, MAX_REEL_DISSOLVE_FRAMES, MAX_REEL_MUSIC_PERCENT,
+    MAX_REEL_TRIM_FRAMES, MAX_REELS, MAX_REPLAY_AUTO_RETURN_FRAMES, MAX_REPLAY_LISTS,
+    MAX_REPLAY_PLAYLIST_ENTRIES, MAX_REPLAY_RECORD_SOURCES, MAX_REPLAY_RETENTION_SECONDS,
+    MIN_REPLAY_RETENTION_SECONDS, REPLAY_LAST_SECONDS, ReelClip, ReelExportStatus, ReelMusic,
+    ReelOperation, ReelStatus, ReplayEventStatus, ReplayListEntry, ReplayListStatus,
+    ReplayOperation, ReplayPlayerStatus, ReplayPlaylistEntry, ReplayPreviewRequest, ReplaySettings,
+    ReplaySpeed, ReplayStatusMessage, ReplayStorageLevel, ReplayStorageStatus, WireInputId,
+    reel_export_path_is_valid, replay_event_name_is_valid, replay_list_name_is_valid,
 };
 use fm_types::replay::{MAX_REPLAY_TRANSITION_FRAMES, ReplayTransition, ReplayTransitionKind};
 use fm_types::{FrameRate, InputId};
+#[cfg(test)]
+use fm_ui_model::replay_workflow::{DEFAULT_MUSIC_DUCK, DEFAULT_MUSIC_LEVEL};
+use fm_ui_model::replay_workflow::{
+    add_event_clip, export_is_active, export_reel, export_state_msg, export_tone, move_clip,
+    music_with_path, new_list_entry, new_reel, next_export_job, next_list_id, recordable_sources,
+    remove_clip, rename_reel, set_clip, set_music, with_source,
+};
 
 use crate::console_keymap::ConsoleAction;
 use crate::edit_history::stinger_edit_lock_reason;
@@ -63,43 +71,6 @@ const SPEEDS: [ReplaySpeed; 4] = [
 
 /// The reel clip speeds the server accepts, in percent.
 const REEL_SPEEDS: [u8; 4] = [25, 50, 75, 100];
-
-/// Whether export `state` is still running (and can be cancelled).
-const fn export_is_active(state: ReelExportState) -> bool {
-    matches!(
-        state,
-        ReelExportState::Deferred
-            | ReelExportState::Queued
-            | ReelExportState::Running
-            | ReelExportState::Finalizing
-    )
-}
-
-/// The catalog label of one export state.
-const fn export_state_msg(state: ReelExportState) -> Msg {
-    match state {
-        ReelExportState::Deferred => Msg::ReelStateDeferred,
-        ReelExportState::Queued => Msg::ReelStateQueued,
-        ReelExportState::Running => Msg::ReelStateRunning,
-        ReelExportState::Finalizing => Msg::ReelStateFinalizing,
-        ReelExportState::Completed => Msg::ReelStateCompleted,
-        ReelExportState::Failed => Msg::ReelStateFailed,
-        ReelExportState::Cancelled => Msg::ReelStateCancelled,
-    }
-}
-
-/// The lamp of one export state.
-const fn export_tone(state: ReelExportState) -> Tone {
-    match state {
-        ReelExportState::Deferred
-        | ReelExportState::Queued
-        | ReelExportState::Running
-        | ReelExportState::Finalizing => Tone::Pending,
-        ReelExportState::Completed => Tone::Ready,
-        ReelExportState::Failed => Tone::Fault,
-        ReelExportState::Cancelled => Tone::Idle,
-    }
-}
 
 /// The reel a click on a row selected, or the first reel when none is.
 fn selected_reel(state: &StudioUiState, selected: Option<u64>) -> Option<&ReelStatus> {
@@ -162,151 +133,6 @@ fn set_pending_delete(ui: &mut Ui, reel: Option<u64>) {
             ui.data_mut(|data| data.remove::<u64>(reel_delete_id()));
         }
     }
-}
-
-/// A reel with the lowest free id (1 through [`MAX_REELS`]) and `event` as
-/// its first clip, or `None` when every id is taken or the event has no
-/// recorded angle. The server refuses an empty reel, so New reel starts
-/// from the selected event.
-fn new_reel(reels: &[ReelStatus], event: &ReplayEventStatus) -> Option<ReelSpec> {
-    if reels.len() >= MAX_REELS {
-        return None;
-    }
-    let max = u64::try_from(MAX_REELS).unwrap_or(u64::MAX);
-    let id = (1..=max).find(|id| reels.iter().all(|reel| reel.id != *id))?;
-    let angle = event.angles.first()?.to_domain();
-    Some(ReelSpec {
-        id,
-        name: format!("Reel {id}"),
-        clips: vec![clip_from(event, angle)],
-        music: None,
-    })
-}
-
-/// The default clip of `event` at `angle`: untrimmed at 100% speed.
-const fn clip_from(event: &ReplayEventStatus, angle: InputId) -> ReelClip {
-    ReelClip {
-        event: event.id,
-        angle,
-        trim_in_frames: 0,
-        trim_out_frames: 0,
-        speed_percent: 100,
-        reverse: false,
-        dissolve_frames: 0,
-    }
-}
-
-/// Appends `event` to `reel` at its first angle, or `None` at the clip
-/// limit or when the event has no recorded angle.
-fn add_event_clip(reel: &ReelStatus, event: &ReplayEventStatus) -> Option<ReelOperation> {
-    if reel.spec.clips.len() >= MAX_REEL_CLIPS {
-        return None;
-    }
-    let angle = event.angles.first()?.to_domain();
-    let mut spec = reel.spec.clone();
-    spec.clips.push(clip_from(event, angle));
-    Some(ReelOperation::Set(Box::new(spec)))
-}
-
-/// Renames `reel`, or `None` for an unchanged or unusable name.
-fn rename_reel(reel: &ReelStatus, name: &str) -> Option<ReelOperation> {
-    if name == reel.spec.name || !reel_name_is_valid(name) {
-        return None;
-    }
-    let mut spec = reel.spec.clone();
-    name.clone_into(&mut spec.name);
-    Some(ReelOperation::Set(Box::new(spec)))
-}
-
-/// Replaces clip `index` of `reel`, or `None` when unchanged or absent.
-fn set_clip(reel: &ReelStatus, index: usize, clip: ReelClip) -> Option<ReelOperation> {
-    let mut spec = reel.spec.clone();
-    let current = spec.clips.get_mut(index)?;
-    if *current == clip {
-        return None;
-    }
-    *current = clip;
-    Some(ReelOperation::Set(Box::new(spec)))
-}
-
-/// Removes clip `index` from `reel`; the last clip stays because a reel
-/// must hold at least one. A clip that becomes first cuts in.
-fn remove_clip(reel: &ReelStatus, index: usize) -> Option<ReelOperation> {
-    if reel.spec.clips.len() <= 1 || index >= reel.spec.clips.len() {
-        return None;
-    }
-    let mut spec = reel.spec.clone();
-    spec.clips.remove(index);
-    spec.clips[0].dissolve_frames = 0;
-    Some(ReelOperation::Set(Box::new(spec)))
-}
-
-/// Moves clip `index` one place earlier (`up`) or later in `reel`.
-fn move_clip(reel: &ReelStatus, index: usize, up: bool) -> Option<ReelOperation> {
-    let target = if up {
-        index.checked_sub(1)?
-    } else {
-        index.checked_add(1)?
-    };
-    if target >= reel.spec.clips.len() {
-        return None;
-    }
-    let mut spec = reel.spec.clone();
-    spec.clips.swap(index, target);
-    // The first clip always cuts in.
-    spec.clips[0].dissolve_frames = 0;
-    Some(ReelOperation::Set(Box::new(spec)))
-}
-
-/// The level a new music bed starts at, in percent.
-const DEFAULT_MUSIC_LEVEL: u8 = 80;
-/// The ducked level a new music bed starts at, in percent of its level.
-const DEFAULT_MUSIC_DUCK: u8 = 25;
-
-/// Gives `reel` the music bed `music` (or none), or `None` when unchanged
-/// or unusable.
-fn set_music(reel: &ReelStatus, music: Option<ReelMusic>) -> Option<ReelOperation> {
-    if music == reel.spec.music || music.as_ref().is_some_and(|music| !music.is_valid()) {
-        return None;
-    }
-    let mut spec = reel.spec.clone();
-    spec.music = music;
-    Some(ReelOperation::Set(Box::new(spec)))
-}
-
-/// `reel`'s bed playing the file at `path`, keeping its levels (a new bed
-/// takes the default ones).
-fn music_with_path(reel: &ReelStatus, path: &str) -> ReelMusic {
-    ReelMusic {
-        path: path.trim().to_owned(),
-        ..reel.spec.music.clone().unwrap_or(ReelMusic {
-            path: String::new(),
-            level_percent: DEFAULT_MUSIC_LEVEL,
-            duck_percent: DEFAULT_MUSIC_DUCK,
-        })
-    }
-}
-
-/// The export command of `reel` to `destination` as job `job`.
-fn export_reel(reel: &ReelStatus, job: u64, destination: &str) -> Option<ReelOperation> {
-    if job == 0
-        || reel.error.is_some()
-        || reel.spec.clips.is_empty()
-        || !reel_export_path_is_valid(destination)
-    {
-        return None;
-    }
-    Some(ReelOperation::Export {
-        job,
-        reel: reel.id,
-        destination: destination.to_owned(),
-    })
-}
-
-/// The lowest unused export job id (1 through [`MAX_REEL_EXPORTS`]).
-fn next_export_job(exports: &[ReelExportStatus]) -> Option<u64> {
-    (1..=u64::try_from(MAX_REEL_EXPORTS).unwrap_or(u64::MAX))
-        .find(|job| exports.iter().all(|export| export.job != *job))
 }
 
 /// The Replay player a console transport key drives: the one on Preview,
@@ -521,45 +347,6 @@ pub(crate) fn capture_block(
             .is_empty()
             .then_some(Msg::ReplayReasonNotRecording.en())
     })
-}
-
-/// The inputs the operator may tick for recording: every input except the
-/// Replay inputs. The server's `replay_status` lists one player per Replay
-/// input, and the server refuses to record a Replay input.
-#[must_use]
-pub(crate) fn recordable_sources(inputs: &[InputId], status: &ReplayStatusMessage) -> Vec<InputId> {
-    inputs
-        .iter()
-        .copied()
-        .filter(|input| {
-            !status
-                .players
-                .iter()
-                .any(|player| player.input.to_domain() == *input)
-        })
-        .collect()
-}
-
-/// `settings` with `input` recorded (appended as the last angle) or not.
-#[must_use]
-pub(crate) fn with_source(
-    settings: &ReplaySettings,
-    input: InputId,
-    recorded: bool,
-) -> ReplaySettings {
-    let mut sources: Vec<InputId> = settings
-        .sources
-        .iter()
-        .copied()
-        .filter(|source| *source != input)
-        .collect();
-    if recorded {
-        sources.push(input);
-    }
-    ReplaySettings {
-        sources,
-        ..settings.clone()
-    }
 }
 
 /// What TAKE does: put the Replay input on Preview, then cut or fade in
@@ -1195,23 +982,6 @@ fn draw_event(
             }
         }
     });
-}
-
-/// The next event-list id no server list uses, when one is free.
-fn next_list_id(status: &ReplayStatusMessage) -> Option<u32> {
-    (1..=u32::try_from(MAX_REPLAY_LISTS).ok()?)
-        .find(|id| !status.lists.iter().any(|list| list.id == *id))
-}
-
-/// One new list entry for `event`, with every override reset to the event's
-/// own angle, marks, and speed.
-const fn new_list_entry(event: &ReplayEventStatus) -> ReplayListEntry {
-    ReplayListEntry {
-        event: event.id,
-        angle: None,
-        marks: None,
-        speed: None,
-    }
 }
 
 /// The EVENT LISTS section (Protocol 2.155): named lists of captured events
@@ -2840,7 +2610,7 @@ fn draw_export(
         status_chip(
             ui,
             l.text(export_state_msg(export.state)),
-            export_tone(export.state),
+            export_tone(export.state).into(),
             120.0,
         );
         let total = export

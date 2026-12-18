@@ -81,6 +81,7 @@ mod paged;
 pub mod playback_workflow;
 pub mod production_clock_workflow;
 pub mod recorder_track_workflow;
+pub mod replay_workflow;
 pub mod safe_areas;
 pub mod scene_designer;
 pub mod screen_capture_workflow;
