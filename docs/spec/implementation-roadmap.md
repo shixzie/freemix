@@ -128,7 +128,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `chrome_presentation.rs`, `connection_card.rs`, `display_output_workflow.rs`,
   `document_presentation.rs`, `edit_history.rs`, `mixer_presentation.rs`, `monitor_presentation.rs`,
   `output_presentation.rs`, `cue_note_workflow.rs`,
-  `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
+  `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`, `keymap.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
   `still_input_workflow.rs`, `stinger_presentation.rs`, `system_audio_workflow.rs`,
   `screen_capture_workflow.rs`, `capture_input_workflow.rs`,
@@ -365,6 +365,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   selection over error/refusal remainder, uncertainties, notices and
   connection state is `fm_ui_model::chrome_presentation::status_message`
   (`StatusInput`/`StatusTone`), with egui mapping the tone to its palette.
+  Console Ctrl+Shift chord/key-text/group metadata, shortcut groups and
+  cue-step key decoding are `fm_ui_model::keymap::*`; egui re-exports them
+  while its key-event handling and drawing stay in egui.
   Workspace split extents, drop-zone hit testing/no-op drops, group/zone
   titles, tab fitting, and monitor-well fit/offset/meter-strip geometry and
   monitor header/meter constants are `fm_ui_model::workspace_presentation::*`
@@ -397,7 +400,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 627 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 629 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
@@ -407,7 +410,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `document_presentation`, `edit_history`, `monitor_presentation`, `chrome_presentation`,
   `output_presentation`, `production_clock_workflow`, `key_profiles`,
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
-  `stinger_presentation`, `system_audio_workflow`, `screen_capture_workflow`,
+  `keymap`, `stinger_presentation`, `system_audio_workflow`, `screen_capture_workflow`,
   `capture_input_workflow`,
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
   `media_presentation`, `title_draft_workflow`, `title_presentation`,

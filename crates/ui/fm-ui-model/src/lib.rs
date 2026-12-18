@@ -73,6 +73,7 @@ pub mod i18n;
 mod input_lifecycle;
 pub mod input_workflow;
 pub mod key_profiles;
+pub mod keymap;
 pub mod manual_transition;
 pub mod media_list_workflow;
 mod media_lists;

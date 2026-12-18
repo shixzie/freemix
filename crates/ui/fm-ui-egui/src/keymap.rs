@@ -9,121 +9,39 @@
 //! and that no key acts while a text field has focus.
 
 use egui::{Event, Key, Modifiers, Ui};
+use fm_ui_model::device_workflow::ConsoleKey;
+use fm_ui_model::keymap::{KeyModifiers, chord as model_chord, cue_step_key as model_cue_step_key};
 
 use crate::{
-    CueIntent, CueKey, RecordingAction, ShortcutGroup, StreamGroupAction, StudioIntent,
-    StudioShell, StudioUiState, recording_action, stream_group_action,
+    CueIntent, CueKey, RecordingAction, StreamGroupAction, StudioIntent, StudioShell,
+    StudioUiState, recording_action, stream_group_action,
+};
+pub(crate) use fm_ui_model::keymap::{
+    CUE_ARM_SHORTCUT, CUE_DISARM_SHORTCUT, CUE_RESET_SHORTCUT, CUE_STOP_SHORTCUT, Chord,
+    LIVE_LAN_SHORTCUT, RECORD_SHORTCUT, SCRIPTS_SHORTCUT, START_STREAMS_SHORTCUT,
+    STOP_STREAMS_SHORTCUT,
 };
 
-/// Key text of the Scripts window chord.
-pub(crate) const SCRIPTS_SHORTCUT: &str = "Ctrl+Shift+S";
-/// Key text of the `LiveLAN` window chord.
-pub(crate) const LIVE_LAN_SHORTCUT: &str = "Ctrl+Shift+N";
-/// Key text of the REC 1 start/stop chord.
-pub(crate) const RECORD_SHORTCUT: &str = "Ctrl+Shift+R";
-/// Key text of the start-all-streams chord.
-pub(crate) const START_STREAMS_SHORTCUT: &str = "Ctrl+Shift+O";
-/// Key text of the stop-all-streams chord.
-pub(crate) const STOP_STREAMS_SHORTCUT: &str = "Ctrl+Shift+K";
-/// Key text of the Cues panel's Arm GO chord.
-pub(crate) const CUE_ARM_SHORTCUT: &str = "Ctrl+Shift+M";
-/// Key text of the Cues panel's Disarm chord.
-pub(crate) const CUE_DISARM_SHORTCUT: &str = "Ctrl+Shift+D";
-/// Key text of the Cues panel's Stop chord.
-pub(crate) const CUE_STOP_SHORTCUT: &str = "Ctrl+Shift+X";
-/// Key text of the Cues panel's Reset chord.
-pub(crate) const CUE_RESET_SHORTCUT: &str = "Ctrl+Shift+E";
-
-/// A Ctrl+Shift chord handled by the console.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Chord {
-    /// Opens or closes the Scripts window.
-    Scripts,
-    /// Opens or closes the `LiveLAN` window.
-    LiveLan,
-    /// Starts or stops recorder REC 1.
-    Record,
-    /// Starts every stopped stream destination.
-    StartStreams,
-    /// Stops every running stream destination.
-    StopStreams,
-    /// Arms a GO of the Cues panel's standby cue (RC-017).
-    CueArm,
-    /// Drops the Cues panel's armed GO.
-    CueDisarm,
-    /// Stops the Cues panel's list.
-    CueStop,
-    /// Resets the Cues panel's list.
-    CueReset,
+/// The shared model modifiers of an egui key press.
+fn model_modifiers(modifiers: Modifiers) -> KeyModifiers {
+    KeyModifiers {
+        command: modifiers.command,
+        shift: modifiers.shift,
+        alt: modifiers.alt,
+        ctrl: modifiers.ctrl,
+        mac_cmd: modifiers.mac_cmd,
+    }
 }
 
-impl Chord {
-    /// Every chord.
-    pub(crate) const ALL: [Self; 9] = [
-        Self::Scripts,
-        Self::LiveLan,
-        Self::Record,
-        Self::StartStreams,
-        Self::StopStreams,
-        Self::CueArm,
-        Self::CueDisarm,
-        Self::CueStop,
-        Self::CueReset,
-    ];
-
-    /// The letter held with Ctrl+Shift.
-    pub(crate) const fn key(self) -> Key {
-        match self {
-            Self::Scripts => Key::S,
-            Self::LiveLan => Key::N,
-            Self::Record => Key::R,
-            Self::StartStreams => Key::O,
-            Self::StopStreams => Key::K,
-            Self::CueArm => Key::M,
-            Self::CueDisarm => Key::D,
-            Self::CueStop => Key::X,
-            Self::CueReset => Key::E,
-        }
-    }
-
-    /// The chord's key text, as the reference and hover help show it.
-    pub(crate) const fn keys(self) -> &'static str {
-        match self {
-            Self::Scripts => SCRIPTS_SHORTCUT,
-            Self::LiveLan => LIVE_LAN_SHORTCUT,
-            Self::Record => RECORD_SHORTCUT,
-            Self::StartStreams => START_STREAMS_SHORTCUT,
-            Self::StopStreams => STOP_STREAMS_SHORTCUT,
-            Self::CueArm => CUE_ARM_SHORTCUT,
-            Self::CueDisarm => CUE_DISARM_SHORTCUT,
-            Self::CueStop => CUE_STOP_SHORTCUT,
-            Self::CueReset => CUE_RESET_SHORTCUT,
-        }
-    }
-
-    /// The keyboard reference group that lists the chord.
-    pub(crate) const fn group(self) -> ShortcutGroup {
-        match self {
-            Self::Scripts | Self::LiveLan => ShortcutGroup::Windows,
-            Self::Record | Self::StartStreams | Self::StopStreams => ShortcutGroup::Output,
-            Self::CueArm | Self::CueDisarm | Self::CueStop | Self::CueReset => ShortcutGroup::Cues,
-        }
-    }
-
-    /// Whether the chord opens a window (else it drives an output or the
-    /// Cues panel's list).
-    const fn opens_window(self) -> bool {
-        matches!(self.group(), ShortcutGroup::Windows)
-    }
+/// The shared model key for an egui key, when the chord/cue tables know it.
+fn model_key(key: Key) -> Option<ConsoleKey> {
+    ConsoleKey::from_name(key.name())
 }
 
 /// The chord a key press names: Ctrl+Shift (Cmd+Shift on macOS) and one of
 /// the chord letters, without Alt.
 pub(crate) fn chord(key: Key, modifiers: Modifiers) -> Option<Chord> {
-    if !(modifiers.command && modifiers.shift) || modifiers.alt {
-        return None;
-    }
-    Chord::ALL.into_iter().find(|chord| chord.key() == key)
+    model_chord(model_key(key)?, model_modifiers(modifiers))
 }
 
 /// The cue step a press of `key` names: `,` steps the Cues panel's standby
@@ -138,16 +56,7 @@ pub(crate) fn chord(key: Key, modifiers: Modifiers) -> Option<Chord> {
 /// counts when its `typed` text is the punctuation itself, or, without
 /// typed text, when no modifier is held. Ctrl, Alt, and Cmd never count.
 pub(crate) fn cue_step_key(key: Key, modifiers: Modifiers, typed: Option<&str>) -> Option<CueKey> {
-    let (step, punctuation) = match key {
-        Key::Comma => (CueKey::Previous, ","),
-        Key::Period => (CueKey::Next, "."),
-        _ => return None,
-    };
-    if modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd {
-        return None;
-    }
-    let produced = typed.map_or(!modifiers.shift, |typed| typed == punctuation);
-    produced.then_some(step)
+    model_cue_step_key(model_key(key)?, model_modifiers(modifiers), typed)
 }
 
 /// The cue step of each of `events` (see [`cue_step_key`]): `Some` only
@@ -641,10 +550,14 @@ mod tests {
         }
     }
 
+    fn chord_key(chord: Chord) -> Key {
+        Key::from_name(&chord.key().name()).expect("chord letter is an egui key")
+    }
+
     #[test]
     fn chords_need_exactly_ctrl_and_shift() {
         for wanted in Chord::ALL {
-            let key = wanted.key();
+            let key = chord_key(wanted);
             assert_eq!(chord(key, press(true, true, false)), Some(wanted));
             assert_eq!(
                 chord(key, Modifiers::COMMAND | Modifiers::SHIFT),
@@ -740,7 +653,7 @@ mod tests {
 
     fn chord_presses() -> Vec<(Key, Modifiers)> {
         Chord::ALL
-            .map(|chord| (chord.key(), press(true, true, false)))
+            .map(|chord| (chord_key(chord), press(true, true, false)))
             .to_vec()
     }
 

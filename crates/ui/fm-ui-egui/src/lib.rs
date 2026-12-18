@@ -1742,45 +1742,7 @@ pub fn external_intent(
     })
 }
 
-/// Section of the keyboard shortcuts reference.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ShortcutGroup {
-    Switching,
-    Transitions,
-    Editing,
-    InputBank,
-    Cues,
-    Output,
-    Windows,
-    Console,
-}
-
-impl ShortcutGroup {
-    /// Every group in reference order.
-    pub(crate) const ALL: [Self; 8] = [
-        Self::Switching,
-        Self::Transitions,
-        Self::Editing,
-        Self::InputBank,
-        Self::Cues,
-        Self::Output,
-        Self::Windows,
-        Self::Console,
-    ];
-
-    pub(crate) const fn title(self) -> &'static str {
-        match self {
-            Self::Console => Msg::ShortcutGroupConsole.en(),
-            Self::Switching => Msg::ShortcutGroupSwitching.en(),
-            Self::Transitions => Msg::ShortcutGroupTransitions.en(),
-            Self::Editing => Msg::ShortcutGroupEditing.en(),
-            Self::InputBank => Msg::ShortcutGroupInputBank.en(),
-            Self::Cues => Msg::ShortcutGroupCues.en(),
-            Self::Output => Msg::ShortcutGroupOutput.en(),
-            Self::Windows => Msg::ShortcutGroupWindows.en(),
-        }
-    }
-}
+pub(crate) use fm_ui_model::keymap::ShortcutGroup;
 
 /// One entry of the keyboard shortcuts reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
