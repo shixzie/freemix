@@ -25,10 +25,17 @@ use fm_ui_model::title_draft_workflow::{
     CrawlAlignmentDraft, CrawlConfigDraft, CrawlModeDraft, parse_title_row_cursor_draft,
     parse_title_row_draft, preview_bound_text, row_preview_text,
 };
+#[cfg(test)]
+use fm_ui_model::title_editor::{FieldError, TitleRejection};
 use fm_ui_model::title_editor::{
-    FieldError, FieldPresentation, FieldType, PreviewSource, TitleAccess, TitleBlocked,
-    TitleEditor, TitleEditorPresentation, TitleListEntry, TitleNotice, TitleOperation,
-    TitlePreview, TitleRejection, TitleReply, format_field_value, parse_field_input,
+    FieldPresentation, FieldType, PreviewSource, TitleAccess, TitleBlocked, TitleEditor,
+    TitleEditorPresentation, TitleListEntry, TitleNotice, TitleOperation, TitlePreview, TitleReply,
+    format_field_value, parse_field_input,
+};
+pub(crate) use fm_ui_model::title_presentation::title_display_name;
+use fm_ui_model::title_presentation::{
+    TitleLocation, field_error_text, field_type_label, location_text, operation_label,
+    rejected_text, title_location, view_channel_busy,
 };
 use fm_ui_model::title_workflow::{TitleGate, TitleIntent, TitleRefusal, TitleState};
 use fm_ui_model::{ClientView, ControlPermission};
@@ -2647,66 +2654,6 @@ pub(crate) fn title_air_badge(
     }
 }
 
-/// Where a title is desired on air: Program, or the lowest overlay channel
-/// keying it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TitleLocation {
-    Program,
-    Overlay(u8),
-}
-
-pub(crate) fn title_location(view: Option<&ClientView>, title: InputId) -> Option<TitleLocation> {
-    let view = view?;
-    if view.switcher.desired.program == title {
-        return Some(TitleLocation::Program);
-    }
-    view.desired_overlays
-        .iter()
-        .filter(|overlay| overlay.active && overlay.source == Some(title))
-        .map(|overlay| overlay.channel)
-        .min()
-        .map(TitleLocation::Overlay)
-}
-
-fn location_text(l: Locale, location: TitleLocation) -> String {
-    match location {
-        TitleLocation::Program => l.text(Msg::TitleOnProgram).to_owned(),
-        TitleLocation::Overlay(channel) => l.format(
-            Msg::TitleOnChannel,
-            &[("channel", Arg::Plain(u64::from(channel)))],
-        ),
-    }
-}
-
-/// Another source the take channel currently shows, which a Take replaces.
-fn view_channel_busy(view: Option<&ClientView>, channel: u8, title: InputId) -> Option<InputId> {
-    view?
-        .desired_overlays
-        .iter()
-        .find(|overlay| overlay.channel == channel && overlay.active)
-        .and_then(|overlay| overlay.source)
-        .filter(|source| *source != title)
-}
-
-pub(crate) const fn field_type_label(field_type: FieldType) -> Msg {
-    match field_type {
-        FieldType::Text => Msg::FieldTypeText,
-        FieldType::Number => Msg::FieldTypeNumber,
-        FieldType::Color => Msg::FieldTypeColor,
-        FieldType::Image => Msg::FieldTypeImage,
-    }
-}
-
-/// An operation's key label and its enabled tooltip.
-pub(crate) const fn operation_label(operation: TitleOperation) -> (Msg, Msg) {
-    match operation {
-        TitleOperation::Save => (Msg::TitleOpSave, Msg::TitleOpSaveHover),
-        TitleOperation::Take => (Msg::TitleOpTake, Msg::TitleOpTakeHover),
-        TitleOperation::Update => (Msg::TitleOpUpdate, Msg::TitleOpUpdateHover),
-        TitleOperation::OffAir => (Msg::TitleOpOffAir, Msg::TitleOpOffAirHover),
-    }
-}
-
 /// Why `operation` is unavailable, as catalog English for
 /// [`Locale::tr`]. Connection and permission blocks name the same session
 /// gate as every other console control.
@@ -2754,66 +2701,6 @@ pub(crate) fn blocked_reason(
     }
 }
 
-pub(crate) const fn rejection_label(reason: TitleRejection) -> Msg {
-    match reason {
-        TitleRejection::UnknownTitle => Msg::TitleRejUnknownTitle,
-        TitleRejection::UnknownField(_) => Msg::TitleRejUnknownField,
-        TitleRejection::DuplicateField(_) => Msg::TitleRejDuplicateField,
-        TitleRejection::TypeMismatch { .. } => Msg::TitleRejTypeMismatch,
-        TitleRejection::InvalidValue(_) => Msg::TitleRejInvalidValue,
-        TitleRejection::InvalidFields => Msg::TitleRejInvalidFields,
-        TitleRejection::ContentTooLarge => Msg::TitleRejTooLarge,
-        TitleRejection::AlreadyOnAir => Msg::TitleRejAlreadyOnAir,
-        TitleRejection::NotOnAir => Msg::TitleRejNotOnAir,
-        TitleRejection::OnProgram => Msg::TitleRejOnProgram,
-        TitleRejection::OnMultipleOverlays => Msg::TitleRejMultipleOverlays,
-        TitleRejection::Locked => Msg::TitleRejLocked,
-        TitleRejection::NotPermitted => Msg::TitleRejNotPermitted,
-        TitleRejection::RevisionExhausted => Msg::TitleRejRevisionExhausted,
-        TitleRejection::Other => Msg::TitleRejOther,
-    }
-}
-
-pub(crate) fn rejected_text(l: Locale, reason: TitleRejection) -> String {
-    l.format(
-        Msg::TitleRejectedBanner,
-        &[("reason", Arg::Str(l.text(rejection_label(reason))))],
-    )
-}
-
-pub(crate) fn field_error_text(l: Locale, error: FieldError) -> String {
-    let max = |msg, max_chars: usize| {
-        l.format(
-            msg,
-            &[(
-                "max",
-                Arg::Count(u64::try_from(max_chars).unwrap_or(u64::MAX)),
-            )],
-        )
-    };
-    match error {
-        FieldError::TextTooLong { max_chars } => max(Msg::FieldErrTextTooLong, max_chars),
-        FieldError::InvalidNumber => l.text(Msg::FieldErrNumber).to_owned(),
-        FieldError::InvalidColor => l.text(Msg::FieldErrColor).to_owned(),
-        FieldError::EmptyImageAsset => l.text(Msg::FieldErrEmptyImage).to_owned(),
-        FieldError::ImageAssetTooLong { max_chars } => max(Msg::FieldErrImageTooLong, max_chars),
-        FieldError::TypeMismatch { expected, actual } => l.format(
-            Msg::FieldErrTypeMismatch,
-            &[
-                (
-                    "expected",
-                    Arg::Str(&l.text(field_type_label(expected)).to_lowercase()),
-                ),
-                (
-                    "actual",
-                    Arg::Str(&l.text(field_type_label(actual)).to_lowercase()),
-                ),
-            ],
-        ),
-        FieldError::FieldRemoved => l.text(Msg::FieldErrRemoved).to_owned(),
-    }
-}
-
 fn swatch_color(value: &TitleFieldValue) -> Color32 {
     match value {
         TitleFieldValue::Color {
@@ -2824,21 +2711,6 @@ fn swatch_color(value: &TitleFieldValue) -> Color32 {
         } => Color32::from_rgba_unmultiplied(*red, *green, *blue, *alpha),
         _ => Color32::TRANSPARENT,
     }
-}
-
-/// The operator's name for a title: its input name as the input bank shows
-/// it, else the template name the daemon reports.
-pub(crate) fn title_display_name(
-    l: Locale,
-    view: Option<&ClientView>,
-    title: InputId,
-    template: &str,
-) -> String {
-    view.filter(|view| view.inputs.contains(&title))
-        .map_or_else(
-            || template.to_owned(),
-            |view| label_for_input(l, view, title),
-        )
 }
 
 /// One list row's facts.
