@@ -18,10 +18,12 @@ use egui::{
 use fm_protocol::{MonitorFrameOrigin, MonitorImage, MonitorTap, WireInputId};
 pub(crate) use fm_ui_model::monitor_presentation::{
     Bus, DEFAULT_CANVAS, FrameFacts, PictureMode, fallback_input_name, input_name, label_for_input,
-    monitor_caption_for_state, monitor_video_height, picture_visible,
+    monitor_caption_for_state, monitor_video_height,
 };
 #[cfg(test)]
-pub(crate) use fm_ui_model::monitor_presentation::{monitor_caption, monitor_routing};
+pub(crate) use fm_ui_model::monitor_presentation::{
+    monitor_caption, monitor_routing, picture_visible,
+};
 use fm_ui_model::{
     ClientView, FramePicture, FrameRejection, FrameState, FrameStatus, MONITOR_STALE_AFTER_MS,
     MonitorFrames, StoredFrame,

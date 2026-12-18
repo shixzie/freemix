@@ -32,16 +32,18 @@ use fm_protocol::{
     MAX_BATCH_IMPORT_ITEMS, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES,
     MAX_INPUT_SOURCE_BYTES, MAX_LIST_ITEMS, MAX_PAGED_PAGES, MAX_SCENE_LAYER_EFFECTS,
     MAX_SOURCE_CROP_SIDE, MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES, MediaListOperation,
-    NetworkStreamConfig, PagedNavigation, ScreenCaptureConfig, SlideshowConfig, SystemAudioConfig,
-    WireInputId, WireInputSource, WireLayerCrop, WireLayerEffect, WireLayerMask,
+    MonitorFrameOrigin, MonitorTap, NetworkStreamConfig, PagedNavigation, ScreenCaptureConfig,
+    SlideshowConfig, SystemAudioConfig, WireInputId, WireInputSource, WireLayerCrop,
+    WireLayerEffect, WireLayerMask,
 };
 use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
 
 use crate::i18n::{Arg, Locale, Msg};
+use crate::monitor_presentation::{FrameFacts, picture_visible};
 use crate::switching::{
     ControlGate, ControlPermission, Refusal, SessionPermissions, StudioConnectionStatus,
 };
-use crate::{ClientView, ManualTransitionStatus};
+use crate::{ClientView, EditLocks, ManualTransitionStatus, SwitcherState};
 
 /// Most inputs one show may hold.
 pub const MAX_LIVE_INPUTS: usize = MAX_LIST_ITEMS;
@@ -1700,6 +1702,164 @@ pub struct CategoriesDraft {
 pub struct ImportDraft {
     pub text: String,
     pub focus_pending: bool,
+}
+
+/// Width of the narrowest (compact) input tile.
+pub const MIN_TILE_WIDTH: f32 = 156.0;
+/// Width of the widest input tile.
+pub const MAX_TILE_WIDTH: f32 = 320.0;
+/// Height of a tile's name bar.
+pub const TILE_NAME_HEIGHT: f32 = 22.0;
+/// Vertical space one tile row needs besides its 16:9 thumbnail: the name
+/// bar, the key row, and row spacing.
+const TILE_ROW_CHROME: f32 = TILE_NAME_HEIGHT + 20.0 + 14.0;
+
+/// Picks the tile grid for `count` inputs: the largest tiles (up to the
+/// maximum) whose rows all fit `available_height`, else the densest grid of
+/// minimum-width tiles (the bank scrolls). Returns `(columns, tile_width)`.
+#[allow(clippy::cast_precision_loss)] // column and row counts are tiny
+#[must_use]
+pub fn bank_grid(
+    available_width: f32,
+    available_height: f32,
+    count: usize,
+    spacing: f32,
+) -> (usize, f32) {
+    let max_columns = dynamic_columns(available_width, spacing).min(count.max(1));
+    let width_for = |columns: usize| {
+        ((available_width - spacing * (columns as f32 - 1.0)) / columns as f32)
+            .clamp(MIN_TILE_WIDTH, MAX_TILE_WIDTH)
+            .floor()
+    };
+    (1..=max_columns)
+        .map(|columns| (columns, width_for(columns)))
+        .find(|(columns, width)| {
+            let rows = count.max(1).div_ceil(*columns) as f32;
+            rows * ((width * 9.0 / 16.0).round() + TILE_ROW_CHROME) <= available_height
+        })
+        .unwrap_or_else(|| (max_columns, width_for(max_columns)))
+}
+
+/// Returns the number of tile columns that fit the available width.
+///
+/// A width that is not finite (an unbounded layout) yields one column rather
+/// than looping forever.
+#[must_use]
+pub fn dynamic_columns(available_width: f32, spacing: f32) -> usize {
+    if !available_width.is_finite() {
+        return 1;
+    }
+    let mut columns = 1;
+    let mut occupied = MIN_TILE_WIDTH;
+    while occupied + spacing + MIN_TILE_WIDTH <= available_width {
+        columns += 1;
+        occupied += spacing + MIN_TILE_WIDTH;
+    }
+    columns
+}
+
+/// Why moving the input at `index` one step is blocked by the neighbour it
+/// would swap with, if that neighbour has its own padlock. The server refuses
+/// any reorder that changes a locked input's position.
+#[must_use]
+pub fn neighbour_move_lock_reason(
+    inputs: &[InputId],
+    locks: &EditLocks,
+    index: usize,
+    direction: InputMoveDirection,
+) -> Option<&'static str> {
+    let neighbour = match direction {
+        InputMoveDirection::Up => index.checked_sub(1)?,
+        InputMoveDirection::Down => index + 1,
+    };
+    let neighbour = *inputs.get(neighbour)?;
+    locks
+        .is_input_locked(neighbour)
+        .then_some(InputRefusal::NeighbourLocked.english())
+}
+
+/// Picks the monitor tap whose current frame shows exactly `input`, if any.
+///
+/// A tap frame is larger and more frequent than the input's own thumbnail
+/// (Protocol 2.59), so a tile shows it in preference to the thumbnail. A
+/// tile borrows a tap's frame only when that frame is fresh,
+/// shows this input, and this input is the tap's realized source, so a tile
+/// never shows another source's picture. Program wins when both match.
+#[must_use]
+pub fn thumbnail_tap(
+    input: InputId,
+    switcher: SwitcherState,
+    frames: [Option<FrameFacts>; 2],
+) -> Option<MonitorTap> {
+    let wire = WireInputId::from_domain(input);
+    [MonitorTap::Program, MonitorTap::Preview]
+        .into_iter()
+        .find(|tap| {
+            let realized = match tap {
+                MonitorTap::Preview => switcher.realized.preview,
+                MonitorTap::Program => switcher.realized.program,
+            };
+            realized == input
+                && frames[tap.index()].is_some_and(|frame| {
+                    frame.input == wire
+                        && picture_visible(frame.origin, frame.input, Some(wire), frame.age)
+                })
+        })
+}
+
+/// Short tag naming where a tile thumbnail came from.
+#[must_use]
+pub fn thumbnail_tag(tap: MonitorTap, origin: MonitorFrameOrigin) -> &'static str {
+    match (tap, origin) {
+        (MonitorTap::Program, MonitorFrameOrigin::Simulated) => Msg::ThumbPgmTapSim.en(),
+        (MonitorTap::Preview, MonitorFrameOrigin::Simulated) => Msg::ThumbPvwTapSim.en(),
+        (MonitorTap::Program, MonitorFrameOrigin::Native) => Msg::ThumbPgmTap.en(),
+        (MonitorTap::Preview, MonitorFrameOrigin::Native) => Msg::ThumbPvwTap.en(),
+    }
+}
+
+/// Session gates that apply to tile gestures.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TileGates {
+    pub preview: bool,
+    pub transition: bool,
+}
+
+/// One muted line per disabled action group, so a greyed-out menu item is
+/// explained without hovering it.
+///
+/// Remove shares the edit gate: when Rename and Move are unavailable their
+/// note (the session or a padlock) covers Remove too, so Remove gets its own
+/// note only for its own reasons, such as the input being on Program.
+#[must_use]
+pub fn tile_menu_notes(
+    l: Locale,
+    gates: TileGates,
+    edit: bool,
+    remove_blocked: Option<&str>,
+    reasons: TileReasons,
+) -> Vec<String> {
+    let note = |msg, reason: &str| l.format(msg, &[("reason", Arg::Str(l.tr(reason)))]);
+    let mut notes = Vec::new();
+    if !gates.preview {
+        notes.push(note(Msg::NotePreviewCutUnavailable, reasons.preview));
+    } else if !gates.transition {
+        notes.push(note(Msg::NoteCutUnavailable, reasons.cut));
+    }
+    if !edit {
+        notes.push(note(Msg::NoteEditUnavailable, reasons.edit));
+    } else if let Some(reason) = remove_blocked {
+        notes.push(note(Msg::NoteRemoveUnavailable, reason));
+    }
+    notes
+}
+
+/// Why each tile action is unavailable, when it is.
+#[derive(Clone, Copy)]
+pub struct TileReasons {
+    pub preview: &'static str,
+    pub cut: &'static str,
+    pub edit: &'static str,
 }
 
 #[cfg(test)]
@@ -4320,5 +4480,224 @@ mod tests {
         assert_eq!(categories.new_name, "Cams");
         let import = ImportDraft::default();
         assert!(import.text.is_empty() && !import.focus_pending);
+    }
+
+    fn frame(input_value: u128, origin: MonitorFrameOrigin, age_ms: u64) -> FrameFacts {
+        FrameFacts {
+            origin,
+            input: wire_input(input_value),
+            width: 640,
+            height: 360,
+            age: std::time::Duration::from_millis(age_ms),
+        }
+    }
+
+    fn switcher(program: u128, preview: u128) -> SwitcherState {
+        let selection = BusSelection::new(input(program), input(preview));
+        SwitcherState {
+            desired: selection,
+            realized: selection,
+            desired_manual_transition: ManualTransitionStatus::Inactive,
+            realized_manual_transition: ManualTransitionStatus::Inactive,
+            desired_fade_to_black: FadeToBlackState {
+                target_active: false,
+                position: FadeToBlackPosition::LIVE,
+            },
+            realized_fade_to_black: FadeToBlackState {
+                target_active: false,
+                position: FadeToBlackPosition::LIVE,
+            },
+            runtime_generation: None,
+        }
+    }
+
+    #[test]
+    fn tile_menu_notes_explain_each_disabled_group_once() {
+        let reasons = TileReasons {
+            preview: "no preview permission",
+            cut: "a manual T-bar transition is in progress",
+            edit: "this session lacks the edit_project permission",
+        };
+        let open = TileGates {
+            preview: true,
+            transition: true,
+        };
+        assert_eq!(
+            tile_menu_notes(Locale::ENGLISH, open, true, None, reasons),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            tile_menu_notes(Locale::ENGLISH, open, false, Some("ignored"), reasons),
+            [
+                "Rename, Move, and Remove unavailable: this session lacks the edit_project permission"
+            ]
+        );
+        assert_eq!(
+            tile_menu_notes(
+                Locale::ENGLISH,
+                open,
+                true,
+                Some("this input is on Program"),
+                reasons
+            ),
+            ["Remove unavailable: this input is on Program"]
+        );
+        let no_cut = TileGates {
+            transition: false,
+            ..open
+        };
+        assert_eq!(
+            tile_menu_notes(Locale::ENGLISH, no_cut, true, None, reasons),
+            ["Cut unavailable: a manual T-bar transition is in progress"]
+        );
+        // Without Preview selection, Cut is covered by the same note.
+        let closed = TileGates {
+            preview: false,
+            transition: false,
+        };
+        assert_eq!(
+            tile_menu_notes(Locale::ENGLISH, closed, false, None, reasons),
+            [
+                "Preview and Cut unavailable: no preview permission",
+                "Rename, Move, and Remove unavailable: this session lacks the edit_project permission",
+            ]
+        );
+    }
+
+    #[test]
+    fn tile_menu_notes_are_worded_in_the_console_language() {
+        let spanish = Locale::new(Language::Spanish);
+        let reasons = TileReasons {
+            preview: Msg::ReasonNoSelectPreview.en(),
+            cut: Msg::ReasonManualInFlight.en(),
+            edit: Msg::ReasonProjectLocked.en(),
+        };
+        let closed = TileGates {
+            preview: false,
+            transition: false,
+        };
+        assert_eq!(
+            tile_menu_notes(spanish, closed, false, None, reasons),
+            [
+                "Previo y corte no disponibles: esta sesión no tiene el permiso select_preview",
+                "Renombrar, mover y quitar no disponibles: el proyecto está bloqueado contra ediciones",
+            ]
+        );
+    }
+
+    #[test]
+    fn moves_that_would_shift_a_locked_neighbour_are_blocked() {
+        let inputs = [input(1), input(2), input(3)];
+        let locks = EditLocks {
+            project: false,
+            inputs: vec![input(2)],
+        };
+        let reason = Some("the neighbouring input is locked against moves");
+        assert_eq!(
+            neighbour_move_lock_reason(&inputs, &locks, 0, InputMoveDirection::Down),
+            reason
+        );
+        assert_eq!(
+            neighbour_move_lock_reason(&inputs, &locks, 2, InputMoveDirection::Up),
+            reason
+        );
+        assert_eq!(
+            neighbour_move_lock_reason(&inputs, &locks, 0, InputMoveDirection::Up),
+            None
+        );
+        assert_eq!(
+            neighbour_move_lock_reason(&inputs, &locks, 2, InputMoveDirection::Down),
+            None
+        );
+        assert_eq!(
+            neighbour_move_lock_reason(&inputs, &EditLocks::default(), 1, InputMoveDirection::Up),
+            None
+        );
+    }
+
+    #[test]
+    fn tiles_borrow_only_fresh_tap_frames_of_their_own_realized_source() {
+        let sim = MonitorFrameOrigin::Simulated;
+        let routing = switcher(2, 1);
+        let frames = [Some(frame(1, sim, 100)), Some(frame(2, sim, 100))];
+        assert_eq!(
+            thumbnail_tap(input(1), routing, frames),
+            Some(MonitorTap::Preview)
+        );
+        assert_eq!(
+            thumbnail_tap(input(2), routing, frames),
+            Some(MonitorTap::Program)
+        );
+        assert_eq!(thumbnail_tap(input(3), routing, frames), None);
+        // Stale frames are never borrowed.
+        assert_eq!(
+            thumbnail_tap(input(2), routing, [None, Some(frame(2, sim, 1_500))]),
+            None
+        );
+        // A frame of a source the tap no longer realizes is not borrowed.
+        assert_eq!(
+            thumbnail_tap(input(2), switcher(3, 1), [None, Some(frame(2, sim, 100))]),
+            None
+        );
+        // The Program frame wins when one input is on both buses.
+        assert_eq!(
+            thumbnail_tap(
+                input(4),
+                switcher(4, 4),
+                [Some(frame(4, sim, 100)), Some(frame(4, sim, 100))]
+            ),
+            Some(MonitorTap::Program)
+        );
+        assert_eq!(
+            thumbnail_tap(
+                input(4),
+                switcher(4, 4),
+                [Some(frame(4, MonitorFrameOrigin::Native, 100)), None]
+            ),
+            Some(MonitorTap::Preview)
+        );
+        assert_eq!(thumbnail_tap(input(1), routing, [None, None]), None);
+    }
+
+    #[test]
+    fn thumbnail_tags_name_the_tap_and_simulated_origin() {
+        assert_eq!(
+            thumbnail_tag(MonitorTap::Program, MonitorFrameOrigin::Simulated),
+            "PGM TAP · SIM"
+        );
+        assert_eq!(
+            thumbnail_tag(MonitorTap::Preview, MonitorFrameOrigin::Native),
+            "PVW TAP"
+        );
+    }
+
+    #[test]
+    fn tile_columns_fit_available_width() {
+        assert_eq!(dynamic_columns(100.0, 8.0), 1);
+        assert_eq!(dynamic_columns(MIN_TILE_WIDTH * 2.0 + 8.0, 8.0), 2);
+        assert_eq!(dynamic_columns(MIN_TILE_WIDTH * 2.0 + 7.0, 8.0), 1);
+    }
+
+    #[test]
+    fn tile_grid_terminates_for_unbounded_or_nan_widths() {
+        // An infinite width used to loop forever adding columns.
+        assert_eq!(dynamic_columns(f32::INFINITY, 8.0), 1);
+        assert_eq!(dynamic_columns(f32::NAN, 8.0), 1);
+        assert_eq!(bank_grid(f32::INFINITY, 400.0, 4, 8.0).0, 1);
+    }
+
+    #[test]
+    fn bank_grid_grows_tiles_to_fill_tall_areas_and_scrolls_when_short() {
+        // A wide, tall bank: four columns of large tiles fit in two rows.
+        assert_eq!(bank_grid(1180.0, 560.0, 7, 8.0), (4, 289.0));
+        // Huge area: tiles stop at the maximum width.
+        assert_eq!(bank_grid(1180.0, 2_000.0, 7, 8.0), (1, MAX_TILE_WIDTH));
+        // The 1920x1080 bank keeps four columns.
+        assert_eq!(bank_grid(760.0, 480.0, 7, 8.0), (4, 184.0));
+        // Too short for any grid: the densest grid of minimum tiles scrolls.
+        assert_eq!(bank_grid(330.0, 80.0, 7, 8.0), (2, 161.0));
+        assert_eq!(bank_grid(100.0, 80.0, 7, 8.0), (1, MIN_TILE_WIDTH));
+        // Never more columns than inputs.
+        assert_eq!(bank_grid(1180.0, 100.0, 2, 8.0).0, 2);
     }
 }

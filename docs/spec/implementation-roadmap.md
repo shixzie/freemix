@@ -187,7 +187,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   T-bar position mapping and manual status labels, UTC clock/tooltip
   formatting, armed cue countdown/late notes, dynamic target labels/hovers,
   action-count and run-role labels, bound/fault notes, gain/mute mode labels,
-  cue action-kind round-tripping/labels and fresh action defaults, title
+  cue action-kind round-tripping/labels and fresh action defaults, input-bank
+  grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
+  tile menu notes, title
   locations/display names, operation/rejection
   wording and field validation text, media speed/state/track labels, output
   row clause trimming and extras layout geometry, script run failure-detail
@@ -313,7 +315,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   module. Input bank filters and tile lifecycle presentation, category draft
   helpers, source-kind labels and the category/import dialog drafts are
   `fm_ui_model::input_workflow::*`, re-exported through the egui
-  input-lifecycle module. Web-access window polling, reach URL selection,
+  input-lifecycle module; input-bank grid geometry, thumbnail tap/tag
+  selection, neighbour move-lock checks and tile menu notes also live in
+  `fm_ui_model::input_workflow`, reused by the egui input-bank module.
+  Web-access window polling, reach URL selection,
   pairing-code/timestamp wording and refusal/trust/problem/role messages are
   `fm_ui_model::web_access_workflow::*`, re-exported through the egui web
   access module. Playlist entry forms, timecode/duration parsing, row roles
@@ -360,7 +365,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 584 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 592 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,
@@ -380,7 +385,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `mixer_presentation`, `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 572
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 564
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
   passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
   freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
