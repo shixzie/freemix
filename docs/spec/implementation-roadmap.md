@@ -100,10 +100,12 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   and latest-snapshot target reversal.
 - **Done in source, mixer and output workflow wiring** —
   `fm-ui-model::mixer` provides typed mixer intents, gates/refusals, payload
-  mapping and coalescing; egui re-exports the shared
-  `InputAudioStripUpdate`, mixer/strip-FX controls use `MixerGate` and
-  `mixer_availability`, and the worker's mixer payload and coalescing paths
-  delegate to the model. `fm-ui-model::output_workflow` provides typed
+  mapping and coalescing, and `mixer_presentation` provides the fader taper,
+  meter scale/segments, gain/balance parsing/formatting, loudness readouts,
+  group membership/names and stale/clip labels; egui re-exports the shared
+  `InputAudioStripUpdate` and presentation helpers, mixer/strip-FX controls
+  use `MixerGate` and `mixer_availability`, and the worker's mixer payload and
+  coalescing paths delegate to the model. `fm-ui-model::output_workflow` provides typed
   recording/streaming actions, gates/refusals, payload validation and ordered
   coalescing policy; egui's recording/stream gating and `outputs`/`menu`
   reasons use `OutputGate`/`RecordingState`/`StreamWorkflowState`, and worker
@@ -122,8 +124,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
   `health_presentation.rs`, `strip_fx_workflow.rs`,
   `chrome_presentation.rs`, `connection_card.rs`, `display_output_workflow.rs`,
-  `document_presentation.rs`, `monitor_presentation.rs`, `output_presentation.rs`,
-  `cue_note_workflow.rs`,
+  `document_presentation.rs`, `mixer_presentation.rs`, `monitor_presentation.rs`,
+  `output_presentation.rs`, `cue_note_workflow.rs`,
   `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
   `still_input_workflow.rs`, `system_audio_workflow.rs`,
@@ -187,7 +189,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   extraction and localized fault-detail wording, script save/remove/run gate
   decisions and run validation, cue control/edit/chain/GO/remove blocks and
   cue-list presentation, document page strip/request deduplication, state
-  chips and sentence casing, monitor routing/height/caption/freshness helpers,
+  chips and sentence casing, mixer fader/meter scale math, gain/balance
+  parsing and formatting, loudness readouts, group membership/names and
+  stale/clip labels, monitor routing/height/caption/freshness helpers,
   top-bar on-air summaries and queued-notice coalescing/localization, and
   coalescing policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
@@ -276,7 +280,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   documents module. Monitor routing/input names, video-height geometry, frame
   freshness and caption semantics are
   `fm_ui_model::monitor_presentation::*`, re-exported through the egui
-  monitors module. Top-bar on-air summaries and toast notice
+  monitors module. Mixer fader/meter math, loudness/group labels and
+  stale/clip wording are `fm_ui_model::mixer_presentation::*`, used/re-exported
+  through the egui mixer module while layout, drawing and state adapters stay
+  in egui. Top-bar on-air summaries and toast notice
   coalescing/localization are `fm_ui_model::chrome_presentation::*`,
   re-exported through the egui chrome/toasts modules. Replay highlight-reel
   operations, export state presentation,
@@ -308,8 +315,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::cue_note_workflow::*`, re-exported through the egui cues
   module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
   discovery and thread plumbing, and remaining panel/form presentation
-  helpers; there is still one session, one pending-command queue and one
-  reducer.
+  helpers and mixer layout/state adapters; there is still one session, one
+  pending-command queue and one reducer.
   Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
   so Program/Preview feed scenes start; `InputKind::Alias` and
   `InputKind::Color` remain refused.
@@ -332,7 +339,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 554 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 570 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
@@ -347,10 +354,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `script_presentation`, `replay_workflow`, `web_access_workflow`,
   `playlist_workflow`, `health_alert_workflow`,
   `strip_fx_workflow`, `transition_workflow`, `cue_note_workflow`, `mixer`,
-  `output_workflow`,
+  `mixer_presentation`, `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 593
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 579
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
   passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
   freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
