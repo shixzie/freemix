@@ -32,16 +32,18 @@
 //! paused at, and the frame its next part runs on, each with its own Stop
 //! (or Clear for a failed run), and Stop all runs (`script_stop`).
 
-use std::collections::BTreeSet;
-
 use egui::{Button, RichText, ScrollArea, TextEdit, Ui};
 use fm_protocol::{
-    MAX_SCRIPT_RUNS, MAX_SCRIPT_SOURCE_BYTES, MAX_SCRIPTS, RefusalReason, ScriptFailureKind,
-    ScriptRunStatus, ScriptStatus,
+    MAX_SCRIPT_RUNS, MAX_SCRIPT_SOURCE_BYTES, MAX_SCRIPTS, RefusalReason, ScriptRunStatus,
+    ScriptStatus,
 };
 
 use fm_ui_model::script_presentation::{
     failure_detail, fault_detail_text as model_fault_detail_text,
+};
+use fm_ui_model::script_window::last_run as model_last_run;
+pub(crate) use fm_ui_model::script_window::{
+    LastRun, RunFailure, ScriptWindowState as ScriptsWindow,
 };
 use fm_ui_model::script_workflow::{
     ScriptContext, ScriptDraft, ScriptGate, ScriptIntent as ScriptWorkflowIntent, ScriptRefusal,
@@ -52,7 +54,7 @@ use fm_ui_model::script_workflow::{
 use fm_ui_model::{ControlPermission, ScriptRunReport};
 
 use crate::gating::Hint;
-use crate::l10n::{self, Arg, Locale, Msg};
+use crate::l10n::{self, Arg, Msg};
 use crate::theme::{ERROR, caption, card, muted_color, section_label};
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
@@ -60,9 +62,6 @@ const DIALOG_WIDTH: f32 = 760.0;
 const LIST_WIDTH: f32 = 180.0;
 /// The space between the list and the editor, its divider in the middle.
 const DIVIDER_GAP: f32 = 12.0;
-/// Refusal identifiers remembered so each is read once.
-const SEEN_REFUSALS: usize = 32;
-
 /// The shared toolkit-free script session gate for `state`.
 fn script_gate(state: &StudioUiState) -> ScriptGate {
     ScriptGate::from_control(state.control_gate())
@@ -193,30 +192,6 @@ pub enum ScriptIntent {
     Stop { runs: Vec<u64> },
 }
 
-/// Where a refused run stopped.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RunFailure {
-    pub(crate) script: u64,
-    pub(crate) failure: ScriptFailureKind,
-    pub(crate) line: u32,
-    pub(crate) column: u32,
-    /// The script's replicated last run when the refusal arrived: a later
-    /// accepted run (from any console or a cue) supersedes the stop.
-    pub(crate) since: Option<ScriptRunReport>,
-    /// Why the server refused the run, from its English refusal text (for
-    /// a refused action, the action's own refusal), when it says.
-    pub(crate) detail: Option<String>,
-}
-
-/// What the window reports about a script's last run.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum LastRun {
-    /// A run this console asked for stopped here.
-    Stopped(RunFailure),
-    /// The last accepted run, direct or by a cue's script step.
-    Ran(ScriptRunReport),
-}
-
 /// The replicated last accepted run of `script`.
 fn replicated_run(state: &StudioUiState, script: u64) -> Option<ScriptRunReport> {
     state
@@ -233,178 +208,44 @@ pub(crate) fn last_run(
     state: &StudioUiState,
     script: u64,
 ) -> Option<LastRun> {
-    let ran = replicated_run(state, script);
-    window
-        .failure
-        .clone()
-        .filter(|failure| failure.script == script && failure.since == ran)
-        .map(LastRun::Stopped)
-        .or_else(|| ran.map(LastRun::Ran))
+    model_last_run(window, replicated_run(state, script), script)
 }
 
-/// The window's open state and the draft being edited.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ScriptsWindow {
-    pub(crate) open: bool,
-    /// The script the draft edits; a new script's id until it is saved.
-    pub(crate) selected: Option<u64>,
-    /// The active runs the "Stop selected runs" button acts on.
-    pub(crate) selected_runs: BTreeSet<u64>,
-    pub(crate) name: String,
-    pub(crate) source: String,
-    /// The replicated name and text the draft was loaded from (`None` for
-    /// a new script), so an unchanged draft follows the project.
-    loaded: Option<(String, String)>,
-    pub(crate) failure: Option<RunFailure>,
-    seen_refusals: Vec<String>,
+/// Notes where a run this console asked for stopped, from the refusals
+/// the session reports. Only a refused `script_run` names its script: a
+/// cue GO refused by its script step (Protocol 2.60) carries the same
+/// typed reason for a script of the cue's, not the last one run here.
+fn observe_refusals(window: &mut ScriptsWindow, state: &StudioUiState) {
+    for refusal in &state.command_refusals {
+        if !window.note_refusal(&refusal.command_id) {
+            continue;
+        }
+        if let (
+            Some(RefusalReason::ScriptFailed {
+                failure,
+                line,
+                column,
+            }),
+            Some(script),
+        ) = (&refusal.reason, refusal.script_run)
+        {
+            window.failure = Some(RunFailure {
+                script,
+                failure: *failure,
+                line: *line,
+                column: *column,
+                since: replicated_run(state, script),
+                detail: failure_detail(&refusal.message),
+            });
+        }
+    }
 }
 
-impl ScriptsWindow {
-    /// Opens the window on `script` (or a new draft for a project without
-    /// scripts).
-    pub(crate) fn select(&mut self, scripts: &[ScriptStatus], script: Option<u64>) {
-        let found = script.and_then(|id| scripts.iter().find(|candidate| candidate.id == id));
-        if let Some(found) = found {
-            self.selected = Some(found.id);
-            self.name.clone_from(&found.spec.name);
-            self.source.clone_from(&found.spec.source);
-            self.loaded = Some((found.spec.name.clone(), found.spec.source.clone()));
-        } else {
-            self.selected = None;
-            self.name.clear();
-            self.source.clear();
-            self.loaded = None;
-        }
-    }
-
-    /// Starts a new, empty draft under the next free id (the lowest free
-    /// one once the largest id is taken).
-    pub(crate) fn new_draft(&mut self, l: Locale, scripts: &[ScriptStatus]) {
-        let taken = |id: u64| scripts.iter().any(|script| script.id == id);
-        let next = scripts
-            .iter()
-            .map(|script| script.id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .or_else(|| (1..=u64::MAX).find(|id| !taken(*id)))
-            .unwrap_or(1);
-        self.selected = Some(next);
-        self.name = l.format(Msg::IdKindScript, &[("id", Arg::Plain(next))]);
-        self.source.clear();
-        self.loaded = None;
-    }
-
-    /// Whether the draft differs from what it was loaded from.
-    pub(crate) fn dirty(&self) -> bool {
-        self.loaded.as_ref() != Some(&(self.name.clone(), self.source.clone()))
-    }
-
-    /// The toolkit-free draft of the selected script, for resolving a run.
-    fn workflow_draft(&self, scripts: &[ScriptStatus]) -> Option<ScriptDraft> {
-        let script = self.selected?;
-        let mut draft = match scripts.iter().find(|found| found.id == script) {
-            Some(found) if self.loaded.is_some() => ScriptDraft::from_status(found),
-            _ => ScriptDraft::new(script),
-        };
-        draft.name.clone_from(&self.name);
-        draft.source.clone_from(&self.source);
-        Some(draft)
-    }
-
-    /// Keeps the draft in step with the replicated scripts: an unchanged
-    /// draft follows its script, a removed one moves to the first script,
-    /// and a just-saved new script becomes the loaded one.
-    pub(crate) fn follow(&mut self, scripts: &[ScriptStatus]) {
-        let Some(id) = self.selected else {
-            if let Some(first) = scripts.first() {
-                self.select(scripts, Some(first.id));
-            }
-            return;
-        };
-        let replicated = scripts
-            .iter()
-            .find(|script| script.id == id)
-            .map(|script| (script.spec.name.clone(), script.spec.source.clone()));
-        if self.loaded == replicated {
-            return;
-        }
-        match (&self.loaded, replicated) {
-            // The draft's script is gone: removed here or elsewhere.
-            (Some(_), None) => {
-                let first = scripts.first().map(|script| script.id);
-                self.select(scripts, first);
-            }
-            // A saved draft (new or edited) lands once its echo arrives.
-            (_, Some(replicated)) if replicated == (self.name.clone(), self.source.clone()) => {
-                self.loaded = Some(replicated);
-                self.forget_failure(id);
-            }
-            // An unchanged draft follows its script.
-            (Some(_), Some(_)) if !self.dirty() => {
-                self.select(scripts, Some(id));
-                self.forget_failure(id);
-            }
-            _ => {}
-        }
-    }
-
-    /// Drops where `script`'s last run stopped once its saved text changes,
-    /// so the editor never marks a line of a text that did not run.
-    fn forget_failure(&mut self, script: u64) {
-        if self
-            .failure
-            .as_ref()
-            .is_some_and(|failure| failure.script == script)
-        {
-            self.failure = None;
-        }
-    }
-
-    /// Notes where a run this console asked for stopped, from the refusals
-    /// the session reports. Only a refused `script_run` names its script: a
-    /// cue GO refused by its script step (Protocol 2.60) carries the same
-    /// typed reason for a script of the cue's, not the last one run here.
-    pub(crate) fn observe_refusals(&mut self, state: &StudioUiState) {
-        for refusal in &state.command_refusals {
-            if self.seen_refusals.contains(&refusal.command_id) {
-                continue;
-            }
-            if self.seen_refusals.len() == SEEN_REFUSALS {
-                self.seen_refusals.remove(0);
-            }
-            self.seen_refusals.push(refusal.command_id.clone());
-            if let (
-                Some(RefusalReason::ScriptFailed {
-                    failure,
-                    line,
-                    column,
-                }),
-                Some(script),
-            ) = (&refusal.reason, refusal.script_run)
-            {
-                self.failure = Some(RunFailure {
-                    script,
-                    failure: *failure,
-                    line: *line,
-                    column: *column,
-                    since: replicated_run(state, script),
-                    detail: failure_detail(&refusal.message),
-                });
-            }
-        }
-    }
-
-    /// Drops a stop that a later accepted run of its script superseded
-    /// (Protocol 2.61: a cue's script step counts), so the editor no longer
-    /// marks its line.
-    pub(crate) fn forget_superseded_failure(&mut self, state: &StudioUiState) {
-        if let Some(failure) = &self.failure
-            && replicated_run(state, failure.script) != failure.since
-        {
-            self.failure = None;
-        }
-    }
+/// Drops a stop that a later accepted run of its script superseded
+/// (Protocol 2.61: a cue's script step counts), so the editor no longer
+/// marks its line.
+fn forget_superseded_failure(window: &mut ScriptsWindow, state: &StudioUiState) {
+    window.forget_superseded_failure_with(|script| replicated_run(state, script));
 }
 
 /// The replicated scripts, empty before a snapshot.
@@ -537,8 +378,8 @@ impl StudioShell {
         state: &StudioUiState,
         intents: &mut Vec<StudioIntent>,
     ) {
-        self.scripts.observe_refusals(state);
-        self.scripts.forget_superseded_failure(state);
+        observe_refusals(&mut self.scripts, state);
+        forget_superseded_failure(&mut self.scripts, state);
         if !self.scripts.open {
             return;
         }
@@ -1102,7 +943,7 @@ pub(crate) fn fault_detail_text(
 
 #[cfg(test)]
 mod tests {
-    use fm_protocol::ScriptSpec;
+    use fm_protocol::{ScriptFailureKind, ScriptSpec};
 
     use super::*;
 
@@ -1249,6 +1090,7 @@ mod tests {
     /// run's status sentence; it now keeps a row of its own below it.
     /// Protocol 2.63: a part that failed after a wait says what the server
     /// refused it with, as a refused first part does.
+
     #[test]
     fn the_run_status_button_has_its_own_row_and_a_fault_says_why() {
         let english = l10n::Locale::ENGLISH;
@@ -1295,6 +1137,7 @@ mod tests {
     /// wait line, and next frame (or the frame it failed on), each with its
     /// own button, then Stop all runs; another script still runs while one
     /// waits, and only the waiting script itself is held.
+
     #[test]
     fn active_runs_are_listed_with_their_own_stop() {
         let english = l10n::Locale::ENGLISH;
@@ -1341,6 +1184,7 @@ mod tests {
     }
 
     /// Protocol 2.63: a typed reason is worded in the console language.
+
     #[test]
     fn a_deferred_faults_typed_reason_is_worded_in_the_console_language() {
         let state = crate::hover_audit::script_run_fixture(true, ScriptRunStatus::Idle);
@@ -1372,6 +1216,7 @@ mod tests {
 
     /// Round 6: Delete script looked enabled while the script's run was
     /// paused at a wait, although the authority refuses it.
+
     #[test]
     fn a_waiting_script_cannot_be_deleted() {
         let waiting = ScriptRunStatus::Waiting {
@@ -1402,6 +1247,7 @@ mod tests {
     /// Round 6: the run reports pluralize their counts in both languages,
     /// and the wait line says the waits add up to its frames rather than
     /// that they were already waited.
+
     #[test]
     fn run_reports_pluralize_their_counts() {
         let english = l10n::Locale::ENGLISH;
@@ -1432,6 +1278,7 @@ mod tests {
 
     /// The refused action's own reason is read from the server's English
     /// refusal text when it gives one.
+
     #[test]
     fn a_refused_run_keeps_the_actions_reason() {
         assert_eq!(
@@ -1448,123 +1295,6 @@ mod tests {
         assert_eq!(failure_detail("unrelated refusal"), None);
     }
 
-    #[test]
-    fn an_unchanged_draft_follows_its_script_and_an_edited_one_does_not() {
-        let mut window = ScriptsWindow::default();
-        let mut scripts = vec![script(1, "cut 2"), script(2, "cut 1")];
-        window.follow(&scripts);
-        assert_eq!(
-            (window.selected, window.source.as_str()),
-            (Some(1), "cut 2")
-        );
-        assert!(!window.dirty());
-
-        // Changed elsewhere: the unchanged draft follows.
-        scripts[0].spec.source = "cut 3".into();
-        window.follow(&scripts);
-        assert_eq!(window.source, "cut 3");
-
-        // Edited here: the draft is kept.
-        window.source = "preview 2".into();
-        scripts[0].spec.source = "cut 4".into();
-        window.follow(&scripts);
-        assert_eq!(window.source, "preview 2");
-        assert!(window.dirty());
-
-        // Removed: the window moves to the first script left.
-        scripts.remove(0);
-        window.follow(&scripts);
-        assert_eq!(window.selected, Some(2));
-    }
-
-    /// Script ids are any nonzero u64 a client chose: after `u64::MAX` a
-    /// new draft takes the lowest free id instead of overflowing.
-    #[test]
-    fn a_new_draft_after_the_largest_id_takes_the_lowest_free_one() {
-        let mut window = ScriptsWindow::default();
-        let scripts = vec![script(1, "cut 2"), script(u64::MAX, "cut 3")];
-        window.new_draft(Locale::ENGLISH, &scripts);
-        assert_eq!(
-            (window.selected, window.name.as_str()),
-            (Some(2), "Script 2")
-        );
-    }
-
-    #[test]
-    fn a_new_draft_takes_the_next_id_and_lands_with_its_echo() {
-        let mut window = ScriptsWindow::default();
-        let mut scripts = vec![script(4, "cut 2")];
-        window.new_draft(Locale::ENGLISH, &scripts);
-        assert_eq!(
-            (window.selected, window.name.as_str()),
-            (Some(5), "Script 5")
-        );
-        assert!(window.dirty());
-        window.source = "cut 1".into();
-        window.follow(&scripts);
-        assert_eq!(window.selected, Some(5));
-        scripts.push(script(5, "cut 1"));
-        window.follow(&scripts);
-        assert!(!window.dirty());
-    }
-
-    /// Regression: saving an edit to an existing script left the draft
-    /// dirty once its echo arrived (only new scripts adopted the echo), so
-    /// Run stayed blocked as unsaved and the old run's stop line came back
-    /// on the fixed text.
-    #[test]
-    fn a_saved_edit_lands_with_its_echo_and_forgets_the_old_stop() {
-        let mut window = ScriptsWindow::default();
-        let mut scripts = vec![script(1, "preview 2\ncut 9")];
-        window.follow(&scripts);
-        window.failure = Some(RunFailure {
-            script: 1,
-            failure: ScriptFailureKind::Refused,
-            line: 2,
-            column: 1,
-            since: None,
-            detail: None,
-        });
-        window.source = "preview 2\ncut 2".into();
-        assert!(window.dirty());
-        // Saved: the echo replaces the script.
-        scripts[0].spec.source = "preview 2\ncut 2".into();
-        window.follow(&scripts);
-        assert!(!window.dirty());
-        assert_eq!(window.failure, None);
-        assert_eq!(marked_line(&window, &idle_state()), None);
-
-        // Edited elsewhere while unchanged here: the stop line goes too.
-        window.failure = Some(RunFailure {
-            script: 1,
-            failure: ScriptFailureKind::Refused,
-            line: 2,
-            column: 1,
-            since: None,
-            detail: None,
-        });
-        scripts[0].spec.source = "cut 3".into();
-        window.follow(&scripts);
-        assert_eq!(window.source, "cut 3");
-        assert_eq!(window.failure, None);
-
-        // An unrelated echo keeps the stop line.
-        window.failure = Some(RunFailure {
-            script: 1,
-            failure: ScriptFailureKind::Refused,
-            line: 1,
-            column: 1,
-            since: None,
-            detail: None,
-        });
-        scripts.push(script(2, "cut 1"));
-        window.follow(&scripts);
-        assert!(window.failure.is_some());
-    }
-
-    /// Protocol 2.61: a cue's script step updates the window's report of
-    /// that script's last run, naming the list, and supersedes where an
-    /// earlier run from this console stopped; other scripts are untouched.
     #[test]
     fn a_cue_script_step_updates_the_last_run_report() {
         let state = crate::hover_audit::cue_ran_script_fixture();
@@ -1592,14 +1322,14 @@ mod tests {
         };
         window.failure = Some(stopped.clone());
         assert_eq!(last_run(&window, &state, 1), Some(LastRun::Ran(ran)));
-        window.forget_superseded_failure(&state);
+        forget_superseded_failure(&mut window, &state);
         assert_eq!(window.failure, None);
         let other = RunFailure {
             script: 2,
             ..stopped.clone()
         };
         window.failure = Some(other.clone());
-        window.forget_superseded_failure(&state);
+        forget_superseded_failure(&mut window, &state);
         assert_eq!(last_run(&window, &state, 2), Some(LastRun::Stopped(other)));
         // A stop noted after the cue run stands until the next run.
         let latest = RunFailure {
@@ -1607,7 +1337,7 @@ mod tests {
             ..stopped
         };
         window.failure = Some(latest.clone());
-        window.forget_superseded_failure(&state);
+        forget_superseded_failure(&mut window, &state);
         assert_eq!(last_run(&window, &state, 1), Some(LastRun::Stopped(latest)));
 
         // The report names the list in both languages.
@@ -1652,6 +1382,7 @@ mod tests {
     /// Regression (Protocol 2.62): editing a script whose waiting run
     /// faulted kept the fault, which then marked a line of the new source.
     /// The edit clears it, here as on the authority.
+
     #[test]
     fn an_edit_of_the_faulted_script_unmarks_its_line() {
         let faulted = ScriptRunStatus::Faulted {
@@ -1683,6 +1414,7 @@ mod tests {
     /// carries the same typed `script_failed` reason as a refused run, and
     /// the window used to pin it on the script this console last ran,
     /// marking a line of a script that never stopped there.
+
     #[test]
     fn only_a_refused_run_marks_where_its_script_stopped() {
         use fm_protocol::{CommandPayload, CommandResult, CueOperation, RefusalReason};
@@ -1717,12 +1449,12 @@ mod tests {
             },
         };
         state.command_refusals = vec![refused("go", &go)];
-        window.observe_refusals(&state);
+        observe_refusals(&mut window, &state);
         assert_eq!(window.failure, None);
 
         // A refused run marks its own script.
         state.command_refusals = vec![refused("run", &CommandPayload::RunScript { script: 2 })];
-        window.observe_refusals(&state);
+        observe_refusals(&mut window, &state);
         assert_eq!(
             window.failure,
             Some(RunFailure {

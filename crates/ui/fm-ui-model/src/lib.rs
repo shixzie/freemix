@@ -94,6 +94,7 @@ pub mod safe_areas;
 pub mod scene_designer;
 pub mod screen_capture_workflow;
 pub mod script_presentation;
+pub mod script_window;
 pub mod script_workflow;
 pub mod scripts;
 pub mod secondary_mix_workflow;
