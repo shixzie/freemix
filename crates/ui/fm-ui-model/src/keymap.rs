@@ -29,6 +29,26 @@ pub const CUE_STOP_SHORTCUT: &str = "Ctrl+Shift+X";
 /// Key text of the Cues panel's Reset chord.
 pub const CUE_RESET_SHORTCUT: &str = "Ctrl+Shift+E";
 
+/// Key text of the Preferences shortcut.
+pub const PREFERENCES_SHORTCUT: &str = "Ctrl+,";
+/// Key text of the UI scale shortcuts.
+pub const UI_SCALE_SHORTCUT: &str = "Ctrl+= · Ctrl+-";
+/// Key text of the UI scale reset shortcut.
+pub const UI_SCALE_RESET_SHORTCUT: &str = "Ctrl+0";
+
+/// A preference shortcut pressed during one frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreferenceKey {
+    /// Ctrl+, opens or closes Preferences.
+    TogglePreferences,
+    /// Ctrl+= (or Ctrl++) enlarges the interface one preset.
+    Larger,
+    /// Ctrl+- reduces it one preset.
+    Smaller,
+    /// Ctrl+0 returns to 100 %.
+    ResetScale,
+}
+
 /// Section of the keyboard shortcuts reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShortcutGroup {
@@ -179,6 +199,34 @@ pub fn chord(key: ConsoleKey, modifiers: KeyModifiers) -> Option<Chord> {
     Chord::ALL.into_iter().find(|chord| chord.key() == key)
 }
 
+/// Maps a key press to its preference shortcut: command (Cmd on macOS) and
+/// no Alt.
+#[must_use]
+pub fn preference_key(key: ConsoleKey, modifiers: KeyModifiers) -> Option<PreferenceKey> {
+    if !modifiers.command || modifiers.alt {
+        return None;
+    }
+    match key {
+        ConsoleKey::Comma => Some(PreferenceKey::TogglePreferences),
+        ConsoleKey::Equals | ConsoleKey::Plus => Some(PreferenceKey::Larger),
+        ConsoleKey::Minus => Some(PreferenceKey::Smaller),
+        ConsoleKey::Digit(0) => Some(PreferenceKey::ResetScale),
+        _ => None,
+    }
+}
+
+/// Whether a key press toggles the keyboard reference: `?` (any Shift
+/// state, so it works on layouts where `?` needs Shift) or a bare F1.
+#[must_use]
+pub fn help_key(key: ConsoleKey, modifiers: KeyModifiers) -> bool {
+    let plain = !(modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd);
+    match key {
+        ConsoleKey::Questionmark => plain,
+        ConsoleKey::Function(1) => plain && !modifiers.shift,
+        _ => false,
+    }
+}
+
 /// The cue step a press of `key` names: `,` steps the Cues panel's standby
 /// back and `.` forward (RC-017), whatever keys the layout types with.
 ///
@@ -298,5 +346,76 @@ mod tests {
             cue_step_key(ConsoleKey::Letter('G'), KeyModifiers::default(), Some(".")),
             None
         );
+    }
+
+    #[test]
+    fn preference_and_help_keys_require_their_modifiers() {
+        let command = KeyModifiers {
+            command: true,
+            ..KeyModifiers::default()
+        };
+        assert_eq!(
+            preference_key(ConsoleKey::Comma, command),
+            Some(PreferenceKey::TogglePreferences)
+        );
+        assert_eq!(
+            preference_key(ConsoleKey::Equals, command),
+            Some(PreferenceKey::Larger)
+        );
+        assert_eq!(
+            preference_key(ConsoleKey::Plus, command),
+            Some(PreferenceKey::Larger)
+        );
+        assert_eq!(
+            preference_key(ConsoleKey::Minus, command),
+            Some(PreferenceKey::Smaller)
+        );
+        assert_eq!(
+            preference_key(ConsoleKey::Digit(0), command),
+            Some(PreferenceKey::ResetScale)
+        );
+        assert_eq!(
+            preference_key(ConsoleKey::Comma, KeyModifiers::default()),
+            None
+        );
+        assert_eq!(
+            preference_key(ConsoleKey::Minus, KeyModifiers::default()),
+            None
+        );
+        assert_eq!(
+            preference_key(
+                ConsoleKey::Digit(0),
+                KeyModifiers {
+                    alt: true,
+                    ..command
+                }
+            ),
+            None
+        );
+
+        assert!(help_key(ConsoleKey::Questionmark, KeyModifiers::default()));
+        assert!(help_key(
+            ConsoleKey::Questionmark,
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            }
+        ));
+        assert!(help_key(ConsoleKey::Function(1), KeyModifiers::default()));
+        assert!(!help_key(
+            ConsoleKey::Function(1),
+            KeyModifiers {
+                shift: true,
+                ..KeyModifiers::default()
+            }
+        ));
+        assert!(!help_key(
+            ConsoleKey::Questionmark,
+            KeyModifiers {
+                ctrl: true,
+                ..KeyModifiers::default()
+            }
+        ));
+        assert!(!help_key(ConsoleKey::Letter('G'), KeyModifiers::default()));
     }
 }

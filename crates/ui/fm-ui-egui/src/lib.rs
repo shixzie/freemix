@@ -2039,12 +2039,9 @@ pub(crate) const STUDIO_SHORTCUTS: [ShortcutEntry; 45] = [
 /// Whether a key press toggles the keyboard reference: `?` (any Shift
 /// state, so it works on layouts where `?` needs Shift) or a bare F1.
 pub(crate) fn help_key(key: Key, modifiers: Modifiers) -> bool {
-    let plain = !(modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd);
-    match key {
-        Key::Questionmark => plain,
-        Key::F1 => modifiers.is_none(),
-        _ => false,
-    }
+    crate::keymap::model_key(key).is_some_and(|key| {
+        fm_ui_model::keymap::help_key(key, crate::keymap::model_modifiers(modifiers))
+    })
 }
 
 /// The T-bar the console keys drive: the replicated desired manual

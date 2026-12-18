@@ -8,51 +8,23 @@
 use egui::{Button, Event, Key, Modifiers, RichText, Ui, Vec2};
 pub use fm_ui_model::Appearance;
 use fm_ui_model::i18n::{HourCycle, Language, Locale};
+use fm_ui_model::keymap::preference_key as model_preference_key;
+pub(crate) use fm_ui_model::keymap::{
+    PREFERENCES_SHORTCUT, PreferenceKey, UI_SCALE_RESET_SHORTCUT, UI_SCALE_SHORTCUT,
+};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Msg};
 use crate::theme::{caption, section_label, text_dim_color};
 use crate::{StudioShell, toasts::ToastKind};
 
-/// Whether a key press with `modifiers` is Ctrl (Cmd on macOS) alone, as
-/// the preference shortcuts require.
-fn command_only(modifiers: Modifiers) -> bool {
-    modifiers.command && !modifiers.alt
-}
-
-/// A preference shortcut pressed this frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PreferenceKey {
-    /// Ctrl+, opens or closes Preferences.
-    TogglePreferences,
-    /// Ctrl+= (or Ctrl++) enlarges the interface one preset.
-    Larger,
-    /// Ctrl+- reduces it one preset.
-    Smaller,
-    /// Ctrl+0 returns to 100 %.
-    ResetScale,
-}
-
 /// Maps a key press to its preference shortcut.
 pub(crate) fn preference_key(key: Key, modifiers: Modifiers) -> Option<PreferenceKey> {
-    if !command_only(modifiers) {
-        return None;
-    }
-    match key {
-        Key::Comma => Some(PreferenceKey::TogglePreferences),
-        Key::Equals | Key::Plus => Some(PreferenceKey::Larger),
-        Key::Minus => Some(PreferenceKey::Smaller),
-        Key::Num0 => Some(PreferenceKey::ResetScale),
-        _ => None,
-    }
+    model_preference_key(
+        crate::keymap::model_key(key)?,
+        crate::keymap::model_modifiers(modifiers),
+    )
 }
-
-/// Key text of the Preferences shortcut.
-pub(crate) const PREFERENCES_SHORTCUT: &str = "Ctrl+,";
-/// Key text of the UI scale shortcuts.
-pub(crate) const UI_SCALE_SHORTCUT: &str = "Ctrl+= · Ctrl+-";
-/// Key text of the UI scale reset shortcut.
-pub(crate) const UI_SCALE_RESET_SHORTCUT: &str = "Ctrl+0";
 
 /// A caption whose command-line options (`--lang`, `--clock`) are set in
 /// monospace, so their double hyphen reads as typed instead of running

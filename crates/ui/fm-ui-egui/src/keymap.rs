@@ -23,7 +23,7 @@ pub(crate) use fm_ui_model::keymap::{
 };
 
 /// The shared model modifiers of an egui key press.
-fn model_modifiers(modifiers: Modifiers) -> KeyModifiers {
+pub(crate) fn model_modifiers(modifiers: Modifiers) -> KeyModifiers {
     KeyModifiers {
         command: modifiers.command,
         shift: modifiers.shift,
@@ -34,7 +34,7 @@ fn model_modifiers(modifiers: Modifiers) -> KeyModifiers {
 }
 
 /// The shared model key for an egui key, when the chord/cue tables know it.
-fn model_key(key: Key) -> Option<ConsoleKey> {
+pub(crate) fn model_key(key: Key) -> Option<ConsoleKey> {
     ConsoleKey::from_name(key.name())
 }
 

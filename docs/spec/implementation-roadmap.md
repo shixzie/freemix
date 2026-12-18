@@ -375,9 +375,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   selection over error/refusal remainder, uncertainties, notices and
   connection state is `fm_ui_model::chrome_presentation::status_message`
   (`StatusInput`/`StatusTone`), with egui mapping the tone to its palette.
-  Console Ctrl+Shift chord/key-text/group metadata, shortcut groups and
-  cue-step key decoding are `fm_ui_model::keymap::*`; egui re-exports them
-  while its key-event handling and drawing stay in egui.
+  Console Ctrl+Shift chord/key-text/group metadata, shortcut groups,
+  preference shortcut mapping, help-key matching and cue-step key decoding
+  are `fm_ui_model::keymap::*`; egui re-exports the constants/types and
+  maps egui keys/modifiers while its key-event handling and drawing stay in
+  egui.
   Workspace split extents, drop-zone hit testing/no-op drops, group/zone
   titles, tab fitting, and monitor-well fit/offset/meter-strip geometry and
   monitor header/meter constants are `fm_ui_model::workspace_presentation::*`
@@ -410,7 +412,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 632 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 633 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
