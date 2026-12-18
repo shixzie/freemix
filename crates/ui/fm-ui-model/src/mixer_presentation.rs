@@ -5,11 +5,15 @@
 //! live here so every shell computes identical values. Drawing, theme colors
 //! and state adapters stay in the egui shell.
 
-use fm_protocol::{AudioLoudnessMeter, AudioMeterChannel};
+use fm_protocol::{
+    AudioLoudnessMeter, AudioMeterChannel, AudioMetersMessage, AudioOutputDevice,
+    AudioOutputInventory,
+};
+use fm_types::strip_dsp::StripDspTarget;
 
 use crate::i18n::{Arg, Locale, Msg};
 use crate::mixer::{MAX_GAIN_MILLIDB, MIN_GAIN_MILLIDB};
-use crate::{ClientView, InputAudioStripStatus};
+use crate::{ClientView, InputAudioStripStatus, Refusal, StudioConnectionStatus};
 
 /// Longest strip label or group name, in UTF-8 bytes.
 pub const MAX_LABEL_BYTES: usize = fm_protocol::MAX_AUDIO_LABEL_BYTES;
@@ -614,6 +618,111 @@ pub fn labelled_meter_ticks(ticks: &[f32], top: f32, bottom: f32, spacing: f32) 
     labels
 }
 
+/// The latest BS.1770 loudness `audio_meters` reports for `target`
+/// (AU-005).
+#[must_use]
+pub fn loudness_for(
+    audio_meters: Option<&AudioMetersMessage>,
+    target: StripDspTarget,
+) -> Option<AudioLoudnessMeter> {
+    let wire = crate::strip_dsp::wire_target(target);
+    audio_meters?
+        .loudness
+        .iter()
+        .find(|meter| meter.target == wire)
+        .copied()
+}
+
+/// Pure placeholder decision for the mixer header meter notice: ready and
+/// synchronized with no audio meter message yet.
+#[must_use]
+pub const fn meters_unavailable(
+    audio_meters: bool,
+    connection_status: StudioConnectionStatus,
+    has_view: bool,
+) -> bool {
+    !audio_meters && matches!(connection_status, StudioConnectionStatus::Ready) && has_view
+}
+
+/// The operator-facing reason for a failed mixer gate, or the state
+/// fallback when the session gate passes.
+#[must_use]
+pub fn refusal_reason(refusal: Option<Refusal>) -> &'static str {
+    refusal.map_or(Msg::ReasonStateDisallows.en(), Refusal::english)
+}
+
+/// One listed output device as the picker shows it: its description (or
+/// name), then its channel count and whether it is the default.
+#[must_use]
+pub fn output_device_label(l: Locale, device: &AudioOutputDevice) -> String {
+    let mut label = if device.description.is_empty() {
+        device.device.clone()
+    } else {
+        device.description.clone()
+    };
+    if let Some(channels) = device.channels {
+        label.push_str(" · ");
+        label.push_str(&l.format(
+            Msg::MonitorPickChannels,
+            &[("count", Arg::from(u64::from(channels)))],
+        ));
+    }
+    if device.default {
+        label.push_str(" · ");
+        label.push_str(l.text(Msg::MonitorPickDefault));
+    }
+    label
+}
+
+/// The chosen device when the server's list is known, readable, and does
+/// not name it: unplugged, or not an output the server sees.
+#[must_use]
+pub fn missing_output<'a>(
+    current: Option<&'a str>,
+    inventory: Option<&AudioOutputInventory>,
+) -> Option<&'a str> {
+    let inventory = inventory?;
+    current.filter(|device| {
+        inventory.supported && inventory.error.is_none() && inventory.device(device).is_none()
+    })
+}
+
+/// The headphone device picker's help: what it does, then whether the list
+/// is still awaited or could not be read, and whether the chosen device is
+/// no longer listed.
+#[must_use]
+pub fn output_picker_hover(
+    l: Locale,
+    inventory: Option<&AudioOutputInventory>,
+    missing: Option<&str>,
+) -> String {
+    let mut hover = l.text(Msg::MonitorPickerHover).to_owned();
+    match inventory {
+        None => {
+            hover.push('\n');
+            hover.push_str(l.text(Msg::MonitorPickListingHover));
+        }
+        Some(AudioOutputInventory {
+            error: Some(error), ..
+        }) => {
+            hover.push('\n');
+            hover.push_str(&l.format(
+                Msg::MonitorPickListErrorHover,
+                &[("error", Arg::Str(error))],
+            ));
+        }
+        Some(_) => {}
+    }
+    if let Some(device) = missing {
+        hover.push('\n');
+        hover.push_str(&l.format(
+            Msg::MonitorPickMissingHover,
+            &[("device", Arg::Str(device))],
+        ));
+    }
+    hover
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,5 +1080,124 @@ mod tests {
         assert!((layout.width - STRIP_WIDTH).abs() < f32::EPSILON);
         let room = 1_100.0 - 2.0 * layout.pitch();
         assert!((whole_strips_width(room, 20, layout.pitch()) - (10.0 * 90.0 - 6.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn mixer_gate_notice_and_loudness_selection_follow_state() {
+        assert!(meters_unavailable(
+            false,
+            StudioConnectionStatus::Ready,
+            true
+        ));
+        assert!(!meters_unavailable(
+            true,
+            StudioConnectionStatus::Ready,
+            true
+        ));
+        assert!(!meters_unavailable(
+            false,
+            StudioConnectionStatus::Connecting,
+            true
+        ));
+        assert!(!meters_unavailable(
+            false,
+            StudioConnectionStatus::Ready,
+            false
+        ));
+        assert_eq!(refusal_reason(None), Msg::ReasonStateDisallows.en());
+        assert_eq!(
+            refusal_reason(Some(Refusal::NoConnection)),
+            "there is no control connection"
+        );
+
+        let meter = |target| AudioLoudnessMeter {
+            target,
+            momentary_millilufs: Some(-20_000),
+            short_term_millilufs: None,
+            integrated_millilufs: Some(-18_000),
+            true_peak_millidbtp: None,
+            max_true_peak_millidbtp: None,
+            loudness_range_millilu: None,
+        };
+        let message = AudioMetersMessage {
+            server: fm_protocol::ServerIdentity {
+                engine_id: "e".into(),
+                project_id: "p".into(),
+                state_epoch: 1,
+                log_id: "l".into(),
+            },
+            sequence: 1,
+            frame: 1,
+            start_sample: 0,
+            end_sample: 0,
+            master: Vec::new(),
+            inputs: Vec::new(),
+            monitor: None,
+            dynamics: Vec::new(),
+            loudness: vec![meter(fm_protocol::AudioDspTarget::Master)],
+            aux: Vec::new(),
+        };
+        assert_eq!(
+            loudness_for(Some(&message), StripDspTarget::Master),
+            Some(meter(fm_protocol::AudioDspTarget::Master))
+        );
+        assert_eq!(
+            loudness_for(
+                Some(&message),
+                StripDspTarget::Input(fm_types::InputId::new(
+                    core::num::NonZeroU128::new(1).unwrap()
+                ))
+            ),
+            None
+        );
+        assert_eq!(loudness_for(None, StripDspTarget::Master), None);
+    }
+
+    #[test]
+    fn monitor_output_device_labels_missing_and_hover_are_localized() {
+        let device = AudioOutputDevice {
+            device: "hw:1".into(),
+            description: String::new(),
+            channels: Some(2),
+            default: true,
+        };
+        assert_eq!(
+            output_device_label(Locale::ENGLISH, &device),
+            "hw:1 · 2 ch · default"
+        );
+        let inventory = AudioOutputInventory::simulated();
+        assert_eq!(missing_output(Some("default"), Some(&inventory)), None);
+        assert_eq!(missing_output(Some("USB"), Some(&inventory)), Some("USB"));
+        assert_eq!(missing_output(Some("default"), None), None);
+        let unsupported = AudioOutputInventory::unsupported();
+        assert_eq!(missing_output(Some("default"), Some(&unsupported)), None);
+        let errored = AudioOutputInventory {
+            error: Some("boom".into()),
+            ..inventory.clone()
+        };
+        assert_eq!(missing_output(Some("USB"), Some(&errored)), None);
+
+        let en = Locale::ENGLISH;
+        let waiting = output_picker_hover(en, None, None);
+        assert!(
+            waiting.starts_with(Msg::MonitorPickerHover.en()),
+            "{waiting}"
+        );
+        assert!(
+            waiting.ends_with(Msg::MonitorPickListingHover.en()),
+            "{waiting}"
+        );
+        let error_hover = output_picker_hover(en, Some(&errored), Some("USB"));
+        assert!(error_hover.contains("boom"), "{error_hover}");
+        assert!(error_hover.contains("USB is chosen"), "{error_hover}");
+        assert_eq!(
+            output_picker_hover(en, Some(&inventory), None),
+            Msg::MonitorPickerHover.en()
+        );
+        let spanish = Locale::new(crate::i18n::Language::Spanish);
+        assert!(
+            output_picker_hover(spanish, None, None)
+                .starts_with(spanish.text(Msg::MonitorPickerHover))
+        );
     }
 }

@@ -102,8 +102,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm-ui-model::mixer` provides typed mixer intents, gates/refusals, payload
   mapping and coalescing, and `mixer_presentation` provides strip/fader/meter
   layout geometry, the fader taper, meter scale/segments, gain/balance
-  parsing/formatting, loudness readouts, group membership/names and stale/clip
-  labels; egui re-exports the shared
+  parsing/formatting, loudness readouts and lookup, group membership/names
+  and stale/clip labels, meter placeholder/refusal fallback and headphone
+  output device labels, missing-device detection and picker hover; egui
+  re-exports the shared
   `InputAudioStripUpdate` and presentation helpers, mixer/strip-FX controls
   use `MixerGate` and `mixer_availability`, and the worker's mixer payload and
   coalescing paths delegate to the model. `fm-ui-model::output_workflow` provides typed
@@ -207,8 +209,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   chips and sentence casing, Stinger slot readiness/card click and tooltip
   wording, editor media choice, replicated/default slot summaries and
   details, mixer strip/fader/meter layout geometry and scale math,
-  gain/balance parsing and formatting, loudness readouts, group
-  membership/names and stale/clip labels, monitor routing/height/caption/
+  gain/balance parsing and formatting, loudness readouts and target lookup,
+  group
+  membership/names and stale/clip labels, meter placeholder/refusal wording,
+  headphone output device labels, missing-device detection and picker hover,
+  monitor routing/height/caption/
   freshness helpers,
   top-bar on-air summaries and queued-notice coalescing/localization,
   one-line status selection across refusal remainder, uncertainty, notice
@@ -315,7 +320,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   freshness and caption semantics are
   `fm_ui_model::monitor_presentation::*`, re-exported through the egui
   monitors module. Mixer strip/fader/meter layout geometry and math,
-  loudness/group labels and stale/clip wording are
+  loudness/group labels and stale/clip wording, target loudness lookup,
+  meter placeholder/refusal decisions and headphone output device
+  label/missing/picker-hover wording are
   `fm_ui_model::mixer_presentation::*`, used/re-exported through the egui
   mixer module while drawing and state adapters stay in egui. Stinger slot
   readiness, card click/tooltip wording, editor media choice, summaries and
@@ -400,7 +407,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 629 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 631 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

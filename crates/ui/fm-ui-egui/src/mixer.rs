@@ -25,6 +25,8 @@
 //! bus before or after their faders. While nothing is soloed in PFL or AFL
 //! the monitor bus follows Master.
 
+#[cfg(test)]
+use crate::StudioConnectionStatus;
 use egui::{
     Align2, Color32, CornerRadius, DragValue, FontFamily, FontId, Key, Rect, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
@@ -42,12 +44,16 @@ use fm_ui_model::mixer_presentation::{
     METER_TICK_GUTTER, METER_YELLOW_DB, MIN_FADER_HEIGHT, STRIP_FRAME_WIDTH, STRIP_GAP,
     SegmentLight, StripLayout, active_groups, bounded_label, clip_reset_label, fader_mdb,
     fader_position, format_balance, format_db, format_gain, group_meter, group_name,
-    labelled_meter_ticks, meter_db, meter_db_at, meter_fraction, meter_segments, meter_tick_label,
-    meter_width, parent_choices, parse_balance, parse_gain, segment_light, stale_meter_label,
-    strip_layout, whole_strips_width,
+    labelled_meter_ticks, loudness_for as model_loudness_for, meter_db, meter_db_at,
+    meter_fraction, meter_segments, meter_tick_label, meter_width,
+    meters_unavailable as model_meters_unavailable, missing_output, output_device_label,
+    output_picker_hover, parent_choices, parse_balance, parse_gain, segment_light,
+    stale_meter_label, strip_layout, whole_strips_width,
 };
-pub(crate) use fm_ui_model::mixer_presentation::{format_loudness, loudness_hover, mixer_width};
-use fm_ui_model::{ClientView, InputAudioStripStatus, Refusal};
+pub(crate) use fm_ui_model::mixer_presentation::{
+    format_loudness, loudness_hover, mixer_width, refusal_reason,
+};
+use fm_ui_model::{ClientView, InputAudioStripStatus};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
@@ -60,10 +66,7 @@ use crate::theme::{
     caption, graphite_color, muted_color, raised_color, section_label, small_button, tally_color,
     text_color, text_dim_color, widget_color, widget_hover_color,
 };
-use crate::{
-    InputAudioStripUpdate, StudioConnectionStatus, StudioIntent, StudioUiState, TallyState,
-    tally_state,
-};
+use crate::{InputAudioStripUpdate, StudioIntent, StudioUiState, TallyState, tally_state};
 
 /// Height of the pan knob row.
 const PAN_ROW_HEIGHT: f32 = 24.0;
@@ -137,15 +140,11 @@ pub(crate) fn meter_segment_color(db: f32) -> Color32 {
 
 /// Pure placeholder decision for the mixer header meter notice.
 const fn meters_unavailable(state: &StudioUiState) -> bool {
-    state.audio_meters.is_none()
-        && matches!(state.connection_status, StudioConnectionStatus::Ready)
-        && state.view.is_some()
-}
-
-/// The operator-facing reason for a failed mixer gate, or the state fallback.
-#[must_use]
-pub(crate) fn refusal_reason(refusal: Option<Refusal>) -> &'static str {
-    refusal.map_or(Msg::ReasonStateDisallows.en(), Refusal::english)
+    model_meters_unavailable(
+        state.audio_meters.is_some(),
+        state.connection_status,
+        state.view.is_some(),
+    )
 }
 
 /// Converts one toolkit-free mixer intent into the shell's operator intent.
@@ -563,14 +562,7 @@ pub(crate) fn loudness_for(
     state: &StudioUiState,
     target: StripDspTarget,
 ) -> Option<AudioLoudnessMeter> {
-    let wire = fm_ui_model::strip_dsp::wire_target(target);
-    state
-        .audio_meters
-        .as_ref()?
-        .loudness
-        .iter()
-        .find(|meter| meter.target == wire)
-        .copied()
+    model_loudness_for(state.audio_meters.as_ref(), target)
 }
 
 /// A strip's loudness readout (AU-005): Master shows its integrated
@@ -1376,40 +1368,6 @@ fn draw_monitor_output(
 /// output devices again, so a device plugged in or out shows up.
 const OUTPUT_LIST_REFRESH_SECONDS: f64 = 3.0;
 
-/// One listed output device as the picker shows it: its description (or
-/// name), then its channel count and whether it is the default.
-fn output_device_label(l: Locale, device: &fm_protocol::AudioOutputDevice) -> String {
-    let mut label = if device.description.is_empty() {
-        device.device.clone()
-    } else {
-        device.description.clone()
-    };
-    if let Some(channels) = device.channels {
-        label.push_str(" · ");
-        label.push_str(&l.format(
-            Msg::MonitorPickChannels,
-            &[("count", Arg::from(u64::from(channels)))],
-        ));
-    }
-    if device.default {
-        label.push_str(" · ");
-        label.push_str(l.text(Msg::MonitorPickDefault));
-    }
-    label
-}
-
-/// The chosen device when the server's list is known, readable, and does
-/// not name it: unplugged, or not an output the server sees.
-fn missing_output<'a>(
-    current: Option<&'a str>,
-    inventory: Option<&fm_protocol::AudioOutputInventory>,
-) -> Option<&'a str> {
-    let inventory = inventory?;
-    current.filter(|device| {
-        inventory.supported && inventory.error.is_none() && inventory.device(device).is_none()
-    })
-}
-
 /// What the operator chose in the headphone device picker.
 enum OutputPick {
     /// Meter only: no device.
@@ -1596,41 +1554,6 @@ fn output_picker_items(
         pick = Some(OutputPick::Type);
     }
     pick
-}
-
-/// The headphone device picker's help: what it does, then whether the list
-/// is still awaited or could not be read, and whether the chosen device is
-/// no longer listed.
-fn output_picker_hover(
-    l: Locale,
-    inventory: Option<&fm_protocol::AudioOutputInventory>,
-    missing: Option<&str>,
-) -> String {
-    let mut hover = l.text(Msg::MonitorPickerHover).to_owned();
-    match inventory {
-        None => {
-            hover.push('\n');
-            hover.push_str(l.text(Msg::MonitorPickListingHover));
-        }
-        Some(fm_protocol::AudioOutputInventory {
-            error: Some(error), ..
-        }) => {
-            hover.push('\n');
-            hover.push_str(&l.format(
-                Msg::MonitorPickListErrorHover,
-                &[("error", Arg::Str(error))],
-            ));
-        }
-        Some(_) => {}
-    }
-    if let Some(device) = missing {
-        hover.push('\n');
-        hover.push_str(&l.format(
-            Msg::MonitorPickMissingHover,
-            &[("device", Arg::Str(device))],
-        ));
-    }
-    hover
 }
 
 /// The monitor device editor: commits on Enter or focus loss and returns
