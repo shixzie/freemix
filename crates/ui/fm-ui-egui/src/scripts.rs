@@ -45,9 +45,11 @@ use fm_ui_model::script_presentation::{
 };
 use fm_ui_model::script_workflow::{
     ScriptContext, ScriptDraft, ScriptGate, ScriptIntent as ScriptWorkflowIntent, ScriptRefusal,
-    ScriptRunTable, ScriptSourcePreview,
+    ScriptRunTable, remove_block as model_remove_block,
+    resolve_script_intent as model_resolve_script_intent, run_block as model_run_block,
+    save_block as model_save_block,
 };
-use fm_ui_model::{ControlPermission, Refusal, ScriptRunReport};
+use fm_ui_model::{ControlPermission, ScriptRunReport};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
@@ -131,11 +133,7 @@ fn resolve_script_intent(
 ) -> Result<ScriptWorkflowIntent, ScriptRefusal> {
     let table = run_table(state);
     let context = script_context(state, scripts, table.as_slice());
-    let gate = script_gate(state);
-    match draft {
-        Some(draft) => gate.resolve_with_draft(context, Some(draft), intent),
-        None => gate.resolve(context, intent),
-    }
+    model_resolve_script_intent(script_gate(state), context, draft, intent)
 }
 
 /// Adapts one accepted toolkit-free script intent to the shell's emitted
@@ -470,30 +468,9 @@ pub fn save_block(
     source: &str,
     dirty: bool,
 ) -> Option<&'static str> {
-    let intent = ScriptWorkflowIntent::Set {
-        script,
-        name: name.to_owned(),
-        source: source.to_owned(),
-    };
-    match resolve_script_intent(state, Some(scripts), None, intent) {
-        Ok(_) if !dirty => Some(ScriptRefusal::Unchanged.english()),
-        Ok(_) => None,
-        Err(refusal) => {
-            if !dirty
-                && matches!(
-                    refusal,
-                    ScriptRefusal::InvalidName
-                        | ScriptRefusal::InvalidSource
-                        | ScriptRefusal::WaitsInUse(_)
-                        | ScriptRefusal::TooManyScripts
-                )
-            {
-                Some(ScriptRefusal::Unchanged.english())
-            } else {
-                Some(refusal.english())
-            }
-        }
-    }
+    let table = run_table(state);
+    let context = script_context(state, Some(scripts), table.as_slice());
+    model_save_block(script_gate(state), context, script, name, source, dirty)
 }
 
 /// Why script `script` cannot be deleted, if it cannot: the edit gate,
@@ -501,19 +478,15 @@ pub fn save_block(
 /// a cue list that runs it.
 #[must_use]
 pub fn remove_block(state: &StudioUiState, script: u64, saved: bool) -> Option<&'static str> {
-    match resolve_script_intent(state, None, None, ScriptWorkflowIntent::Remove { script }) {
-        // The model checks cue use from the replicated context; keep the
-        // direct scan as a fallback for contexts without cue lists.
-        Ok(_) if saved && run_by_cue(state, script) => {
-            Some(ScriptRefusal::RunByCue(script).english())
-        }
-        Ok(_) => (!saved).then_some(ScriptRefusal::NotSaved.english()),
-        Err(refusal) => match refusal {
-            ScriptRefusal::Session(_) | ScriptRefusal::ProjectLocked => Some(refusal.english()),
-            _ if !saved => Some(ScriptRefusal::NotSaved.english()),
-            _ => Some(refusal.english()),
-        },
-    }
+    let table = run_table(state);
+    let context = script_context(state, None, table.as_slice());
+    model_remove_block(
+        script_gate(state),
+        context,
+        script,
+        saved,
+        run_by_cue(state, script),
+    )
 }
 
 /// Why script `script` cannot run, if it cannot: the session's
@@ -530,44 +503,16 @@ pub fn run_block(
     dirty: bool,
     source: &str,
 ) -> Option<&'static str> {
-    if let Some(reason) = script_control_block(state) {
-        return Some(reason);
-    }
-    if !saved {
-        return Some(ScriptRefusal::NotSaved.english());
-    }
-    if dirty {
-        return Some(ScriptRefusal::Unsaved.english());
-    }
-    let preview = ScriptSourcePreview::of(source);
-    if let Some(permission) = preview.permissions.first_missing(state.permissions()) {
-        return Some(ScriptRefusal::Session(Refusal::PermissionDenied(permission)).english());
-    }
-    let syntax = if preview.source_valid {
-        preview.syntax
-    } else {
-        fm_ui_model::check_script_syntax(source)
-    };
-    if let Some(check) = syntax {
-        let refusal = ScriptRefusal::Syntax {
-            line: check.at.line,
-            column: check.at.column,
-        };
-        return Some(refusal.english());
-    }
     let table = run_table(state);
-    if matches!(table.status(script), ScriptRunStatus::Waiting { .. }) {
-        return Some(ScriptRefusal::ScriptRunning(script).english());
-    }
-    let waits = if preview.source_valid {
-        preview.waits
-    } else {
-        fm_ui_model::script_waits(source)
-    };
-    if waits && table.waiting_count() >= MAX_SCRIPT_RUNS {
-        return Some(ScriptRefusal::RunLimit.english());
-    }
-    None
+    model_run_block(
+        script_gate(state),
+        &table,
+        state.permissions(),
+        script,
+        saved,
+        dirty,
+        source,
+    )
 }
 
 impl StudioShell {

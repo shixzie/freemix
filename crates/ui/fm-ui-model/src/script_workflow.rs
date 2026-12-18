@@ -315,6 +315,145 @@ impl ScriptGate {
     }
 }
 
+/// Resolves one script workflow intent against `gate` and `context`,
+/// checking `draft` for a run's saved/unchanged state.
+///
+/// # Errors
+///
+/// Returns the session, permission, padlock, state or draft refusal that
+/// blocks `intent`.
+pub fn resolve_script_intent(
+    gate: ScriptGate,
+    context: ScriptContext<'_>,
+    draft: Option<&ScriptDraft>,
+    intent: ScriptIntent,
+) -> Result<ScriptIntent, ScriptRefusal> {
+    match draft {
+        Some(draft) => gate.resolve_with_draft(context, Some(draft), intent),
+        None => gate.resolve(context, intent),
+    }
+}
+
+/// Why the draft cannot be saved, if it cannot: the gate's refusal (except
+/// an unchanged invalid draft, which is still `Unchanged` when not dirty).
+#[must_use]
+pub fn save_block(
+    gate: ScriptGate,
+    context: ScriptContext<'_>,
+    script: u64,
+    name: &str,
+    source: &str,
+    dirty: bool,
+) -> Option<&'static str> {
+    let intent = ScriptIntent::Set {
+        script,
+        name: name.to_owned(),
+        source: source.to_owned(),
+    };
+    match resolve_script_intent(gate, context, None, intent) {
+        Ok(_) if !dirty => Some(ScriptRefusal::Unchanged.english()),
+        Ok(_) => None,
+        Err(refusal) => {
+            if !dirty
+                && matches!(
+                    refusal,
+                    ScriptRefusal::InvalidName
+                        | ScriptRefusal::InvalidSource
+                        | ScriptRefusal::WaitsInUse(_)
+                        | ScriptRefusal::TooManyScripts
+                )
+            {
+                Some(ScriptRefusal::Unchanged.english())
+            } else {
+                Some(refusal.english())
+            }
+        }
+    }
+}
+
+/// Why script `script` cannot be deleted, if it cannot: the edit gate, then
+/// a script not in the project yet, a run of it paused at a wait, a cue list
+/// that runs it (`run_by_cue` covers contexts without cue lists), or a
+/// shared-cue-action run.
+#[must_use]
+pub fn remove_block(
+    gate: ScriptGate,
+    context: ScriptContext<'_>,
+    script: u64,
+    saved: bool,
+    run_by_cue: bool,
+) -> Option<&'static str> {
+    match resolve_script_intent(gate, context, None, ScriptIntent::Remove { script }) {
+        // The model checks cue use from the replicated context; keep the
+        // direct scan as a fallback for contexts without cue lists.
+        Ok(_) if saved && run_by_cue => Some(ScriptRefusal::RunByCue(script).english()),
+        Ok(_) => (!saved).then_some(ScriptRefusal::NotSaved.english()),
+        Err(refusal) => match refusal {
+            ScriptRefusal::Session(_) | ScriptRefusal::ProjectLocked => Some(refusal.english()),
+            _ if !saved => Some(ScriptRefusal::NotSaved.english()),
+            _ => Some(refusal.english()),
+        },
+    }
+}
+
+/// Why script `script` cannot run, if it cannot: the session's transition
+/// gate, then a script not in the project yet, unsaved edits, the
+/// permissions of every action verb in the source, a syntax error, a run of
+/// this script already paused at a wait, or (for a script that waits) every
+/// run slot taken (Protocol 2.69). Runs of other scripts may be paused
+/// meanwhile.
+#[must_use]
+pub fn run_block(
+    gate: ScriptGate,
+    table: &ScriptRunTable,
+    permissions: SessionPermissions,
+    script: u64,
+    saved: bool,
+    dirty: bool,
+    source: &str,
+) -> Option<&'static str> {
+    if let Some(reason) = gate
+        .permission_refusal(ControlPermission::Transition)
+        .map(Refusal::english)
+    {
+        return Some(reason);
+    }
+    if !saved {
+        return Some(ScriptRefusal::NotSaved.english());
+    }
+    if dirty {
+        return Some(ScriptRefusal::Unsaved.english());
+    }
+    let preview = ScriptSourcePreview::of(source);
+    if let Some(permission) = preview.permissions.first_missing(permissions) {
+        return Some(ScriptRefusal::Session(Refusal::PermissionDenied(permission)).english());
+    }
+    let syntax = if preview.source_valid {
+        preview.syntax
+    } else {
+        check_script_syntax(source)
+    };
+    if let Some(check) = syntax {
+        let refusal = ScriptRefusal::Syntax {
+            line: check.at.line,
+            column: check.at.column,
+        };
+        return Some(refusal.english());
+    }
+    if matches!(table.status(script), ScriptRunStatus::Waiting { .. }) {
+        return Some(ScriptRefusal::ScriptRunning(script).english());
+    }
+    let waits = if preview.source_valid {
+        preview.waits
+    } else {
+        script_waits(source)
+    };
+    if waits && table.waiting_count() >= MAX_SCRIPT_RUNS {
+        return Some(ScriptRefusal::RunLimit.english());
+    }
+    None
+}
+
 /// Session-level script workflow availability.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScriptAvailability {
@@ -2465,5 +2604,97 @@ mod tests {
         assert_eq!(first[5].0, Err(ScriptRefusal::UnknownRun(10)));
         assert!(first[6].0.is_ok());
         assert!(first[6].1.is_ok());
+    }
+    #[test]
+    fn save_remove_and_run_blocks_follow_gates_context_and_runs() {
+        let view = fixture_view();
+        let scripts = fixture_scripts();
+        let cue_lists = fixture_cue_lists();
+        let shortcuts = fixture_shortcuts();
+        let runs = fixture_runs();
+        let ctx = context(&view, &scripts, &cue_lists, &shortcuts, &runs);
+        let gate = available_gate();
+        assert_eq!(
+            save_block(gate, ctx, 1, "Preview", "preview 2", false),
+            Some(ScriptRefusal::Unchanged.english())
+        );
+        assert_eq!(save_block(gate, ctx, 9, "New", "cut 2", true), None);
+        assert_eq!(
+            remove_block(gate, ctx, 2, true, false),
+            Some(ScriptRefusal::RunByCue(2).english())
+        );
+        assert_eq!(remove_block(gate, ctx, 6, true, false), None);
+        assert_eq!(
+            remove_block(gate, ctx, 6, false, false),
+            Some(ScriptRefusal::NotSaved.english())
+        );
+
+        let table = ScriptRunTable::from_entries(runs.clone());
+        let all = SessionPermissions::all();
+        assert_eq!(run_block(gate, &table, all, 6, true, false, "cut 2"), None);
+        let no_transition = ScriptGate::new(
+            StudioConnectionStatus::Ready,
+            true,
+            SessionPermissions {
+                transition: false,
+                ..all
+            },
+        );
+        assert_eq!(
+            run_block(no_transition, &table, all, 6, true, false, "cut 2"),
+            Some(
+                ScriptRefusal::Session(Refusal::PermissionDenied(ControlPermission::Transition))
+                    .english()
+            )
+        );
+        assert_eq!(
+            run_block(gate, &table, all, 8, true, false, "wait 5\ncut 2"),
+            Some(ScriptRefusal::ScriptRunning(8).english())
+        );
+        assert_eq!(
+            run_block(gate, &table, all, 2, true, false, "wait 5\ncut 2"),
+            None
+        );
+        assert_eq!(
+            run_block(gate, &table, all, 2, false, false, "cut 2"),
+            Some(ScriptRefusal::NotSaved.english())
+        );
+        assert_eq!(
+            run_block(gate, &table, all, 2, true, true, "cut 2"),
+            Some(ScriptRefusal::Unsaved.english())
+        );
+        assert_eq!(
+            run_block(
+                gate,
+                &table,
+                SessionPermissions::none(),
+                2,
+                true,
+                false,
+                "preview 2"
+            ),
+            Some(
+                ScriptRefusal::Session(Refusal::PermissionDenied(ControlPermission::SelectPreview))
+                    .english()
+            )
+        );
+        let syntax = check_script_syntax("preview 2 $").unwrap();
+        assert_eq!(
+            run_block(gate, &table, all, 6, true, false, "preview 2 $"),
+            Some(
+                ScriptRefusal::Syntax {
+                    line: syntax.at.line,
+                    column: syntax.at.column
+                }
+                .english()
+            )
+        );
+        let full = ScriptRunTable::from_entries(
+            (1..=u64::try_from(MAX_SCRIPT_RUNS).unwrap()).map(|id| (id, waiting(id))),
+        );
+        assert_eq!(
+            run_block(gate, &full, all, 99, true, false, "wait 5"),
+            Some(ScriptRefusal::RunLimit.english())
+        );
     }
 }
