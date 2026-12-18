@@ -1779,6 +1779,103 @@ pub struct ImportDraft {
     pub focus_pending: bool,
 }
 
+/// Console-local lifecycle state: the bank filter and the open dialogs.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LifecyclePanel {
+    pub filter: BankFilter,
+    pub replace: Option<ReplaceDraft>,
+    pub categories: Option<CategoriesDraft>,
+    pub import: Option<ImportDraft>,
+    /// The largest identifier this console handed to a duplicate or import,
+    /// so a second request sent before the first replicates never reuses it.
+    pub reserved: Option<InputId>,
+}
+
+impl LifecyclePanel {
+    /// Whether a lifecycle dialog is open (and owns the keyboard).
+    #[must_use]
+    pub const fn dialog_open(&self) -> bool {
+        self.replace.is_some() || self.categories.is_some() || self.import.is_some()
+    }
+
+    /// Drops dialogs and filters the latest replicated state invalidated.
+    pub fn reconcile(&mut self, view: Option<&ClientView>) {
+        let Some(view) = view else {
+            self.replace = None;
+            self.categories = None;
+            self.import = None;
+            return;
+        };
+        self.filter = self.filter.reconciled(&view.input_categories);
+        if self
+            .replace
+            .as_ref()
+            .is_some_and(|draft| !view.inputs.contains(&draft.input))
+        {
+            self.replace = None;
+        }
+    }
+
+    /// Picks `count` fresh identifiers past `taken` and every identifier this
+    /// console already handed out, remembering the largest so a second request
+    /// sent before the first replicates never reuses it.
+    #[must_use]
+    pub fn allocate_ids(&mut self, taken: &[InputId], count: usize) -> Option<Vec<InputId>> {
+        let mut taken = taken.to_vec();
+        taken.extend(self.reserved);
+        let ids = allocate_input_ids(&taken, count)?;
+        if let Some(last) = ids.last() {
+            self.reserved = Some(*last);
+        }
+        Some(ids)
+    }
+
+    /// Opens Replace source at a solid colour.
+    pub fn open_replace(&mut self, input: InputId, name: &str) {
+        self.replace = Some(ReplaceDraft::new(input, name));
+    }
+
+    /// Opens Replace source on a system audio input at its device.
+    pub fn replace_system_audio(&mut self, input: InputId, name: &str, config: &SystemAudioConfig) {
+        let mut draft = ReplaceDraft::new(input, name);
+        draft.kind = SourceKind::SystemAudio;
+        draft.system_audio = SystemAudioDraft::of(config);
+        self.replace = Some(draft);
+    }
+
+    /// Opens Replace source on a screen or window capture input at its current
+    /// target, crop, pointer, rate, slate, and audio.
+    pub fn replace_screen_capture(
+        &mut self,
+        input: InputId,
+        name: &str,
+        config: &ScreenCaptureConfig,
+    ) {
+        let mut draft = ReplaceDraft::new(input, name);
+        draft.kind = SourceKind::ScreenCapture;
+        draft.screen_capture = ScreenCaptureDraft {
+            config: config.clone(),
+        };
+        self.replace = Some(draft);
+    }
+
+    /// Opens Categories from `view`'s current category list.
+    pub fn open_categories(&mut self, view: &ClientView) {
+        self.categories = Some(CategoriesDraft {
+            rows: view.input_categories.clone(),
+            new_name: String::new(),
+        });
+    }
+
+    /// Opens the Import files dialog with the path field focused.
+    pub fn open_import(&mut self) {
+        self.import = Some(ImportDraft {
+            text: String::new(),
+            focus_pending: true,
+        });
+    }
+}
+
 /// Width of the narrowest (compact) input tile.
 pub const MIN_TILE_WIDTH: f32 = 156.0;
 /// Width of the widest input tile.
@@ -4827,6 +4924,84 @@ mod tests {
         assert_eq!(dynamic_columns(f32::INFINITY, 8.0), 1);
         assert_eq!(dynamic_columns(f32::NAN, 8.0), 1);
         assert_eq!(bank_grid(f32::INFINITY, 400.0, 4, 8.0).0, 1);
+    }
+
+    #[test]
+    fn lifecycle_panel_reconciles_dialogs_and_reserves_ids() {
+        let mut view = base_view();
+        view.input_categories = vec![
+            InputCategoryStatus {
+                id: 1,
+                name: "Cameras".into(),
+            },
+            InputCategoryStatus {
+                id: 2,
+                name: "Playback".into(),
+            },
+        ];
+        let mut panel = LifecyclePanel::default();
+        assert!(!panel.dialog_open());
+        panel.open_replace(input(1), "Camera 1");
+        assert_eq!(
+            panel
+                .replace
+                .as_ref()
+                .map(|draft| (draft.input, draft.kind)),
+            Some((input(1), SourceKind::Solid))
+        );
+        panel.replace_system_audio(
+            input(2),
+            "Audio",
+            &SystemAudioConfig::new(fm_protocol::SystemAudioBackend::Alsa, "plughw:1"),
+        );
+        let replace = panel.replace.as_ref().unwrap();
+        assert_eq!(replace.kind, SourceKind::SystemAudio);
+        assert_eq!(
+            replace.system_audio.backend,
+            fm_protocol::SystemAudioBackend::Alsa
+        );
+        assert_eq!(replace.system_audio.device, "plughw:1");
+        let capture =
+            ScreenCaptureConfig::new(fm_protocol::ScreenCaptureTarget::Screen { index: 2 });
+        panel.replace_screen_capture(input(3), "Deck", &capture);
+        let replace = panel.replace.as_ref().unwrap();
+        assert_eq!(replace.kind, SourceKind::ScreenCapture);
+        assert_eq!(replace.screen_capture.config, capture);
+        panel.open_categories(&view);
+        assert_eq!(
+            panel.categories.as_ref().unwrap().rows,
+            view.input_categories
+        );
+        assert!(panel.categories.as_ref().unwrap().new_name.is_empty());
+        panel.open_import();
+        assert!(panel.import.as_ref().unwrap().focus_pending);
+        assert!(panel.dialog_open());
+
+        panel.filter = BankFilter::Category(2);
+        panel.reconcile(Some(&view));
+        assert_eq!(panel.filter, BankFilter::Category(2));
+        assert!(panel.replace.is_some());
+        assert!(panel.categories.is_some());
+        assert!(panel.import.is_some());
+        let mut changed = view;
+        changed.inputs.retain(|id| *id != input(3));
+        changed.input_categories.retain(|category| category.id != 2);
+        panel.reconcile(Some(&changed));
+        assert_eq!(panel.filter, BankFilter::All);
+        assert!(panel.replace.is_none());
+        panel.reconcile(None);
+        assert!(!panel.dialog_open());
+
+        let mut fresh = LifecyclePanel::default();
+        assert_eq!(
+            fresh.allocate_ids(&[input(2), input(1)], 2),
+            Some(vec![input(3), input(4)])
+        );
+        assert_eq!(fresh.reserved, Some(input(4)));
+        assert_eq!(fresh.allocate_ids(&[], 2), Some(vec![input(5), input(6)]));
+        assert_eq!(fresh.reserved, Some(input(6)));
+        assert_eq!(fresh.allocate_ids(&[], 0), Some(Vec::new()));
+        assert_eq!(fresh.reserved, Some(input(6)));
     }
 
     #[test]

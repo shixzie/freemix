@@ -21,12 +21,13 @@ use fm_protocol::{InputLifecycleStatus, InputOfflineReason, WireGeneratorVideo, 
 use fm_types::InputId;
 use fm_ui_model::ClientView;
 pub(crate) use fm_ui_model::input_workflow::{
-    BankFilter, CategoriesDraft, ImportDraft, LifecycleBadge, ReplaceDraft, SourceKind,
-    allocate_input_ids, categories_problem, category_in_use, category_name_problem, import_problem,
-    lifecycle_badges, next_category_id, parse_import_paths, tile_status_line, trimmed_categories,
-    visible_inputs,
+    BankFilter, LifecycleBadge, LifecyclePanel, SourceKind, categories_problem, category_in_use,
+    category_name_problem, import_problem, lifecycle_badges, next_category_id, parse_import_paths,
+    tile_status_line, trimmed_categories, visible_inputs,
 };
 use fm_ui_model::input_workflow::{InputIntent, InputRefusal, InputUsage, input_usage};
+#[cfg(test)]
+pub(crate) use fm_ui_model::input_workflow::{ReplaceDraft, allocate_input_ids};
 
 use crate::gating::Hint;
 use crate::input_bank::{edit_project_refusal, input_edit_refusal};
@@ -96,25 +97,6 @@ pub(crate) fn project_edit_reason(state: &StudioUiState) -> Option<&'static str>
         .map(|_| InputRefusal::ProjectLocked.english())
 }
 
-/// Console-local lifecycle state: the bank filter and the open dialogs.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct LifecyclePanel {
-    pub(crate) filter: BankFilter,
-    pub(crate) replace: Option<ReplaceDraft>,
-    pub(crate) categories: Option<CategoriesDraft>,
-    pub(crate) import: Option<ImportDraft>,
-    /// The largest identifier this console handed to a duplicate or import,
-    /// so a second request sent before the first replicates never reuses it.
-    pub(crate) reserved: Option<InputId>,
-}
-
-impl LifecyclePanel {
-    /// Whether a lifecycle dialog is open (and owns the keyboard).
-    pub(crate) const fn dialog_open(&self) -> bool {
-        self.replace.is_some() || self.categories.is_some() || self.import.is_some()
-    }
-}
-
 /// The lifecycle facts of one tile its menu needs.
 #[derive(Clone, Copy)]
 pub(crate) struct LifecycleMenu<'a> {
@@ -160,13 +142,8 @@ impl StudioShell {
         count: usize,
     ) -> Option<Vec<InputId>> {
         let view = state.view.as_ref()?;
-        let mut taken = self.catalogue.taken_ids(view, state);
-        taken.extend(self.lifecycle.reserved);
-        let ids = allocate_input_ids(&taken, count)?;
-        if let Some(last) = ids.last() {
-            self.lifecycle.reserved = Some(*last);
-        }
-        Some(ids)
+        let taken = self.catalogue.taken_ids(view, state);
+        self.lifecycle.allocate_ids(&taken, count)
     }
 
     /// Duplicate and Import availability: Add input's gate.
@@ -176,25 +153,11 @@ impl StudioShell {
 
     /// Drops dialogs and filters the latest state invalidated.
     pub(crate) fn reconcile_lifecycle(&mut self, state: &StudioUiState) {
-        let Some(view) = state.view.as_ref() else {
-            self.lifecycle.replace = None;
-            self.lifecycle.categories = None;
-            self.lifecycle.import = None;
-            return;
-        };
-        self.lifecycle.filter = self.lifecycle.filter.reconciled(&view.input_categories);
-        if self
-            .lifecycle
-            .replace
-            .as_ref()
-            .is_some_and(|draft| !view.inputs.contains(&draft.input))
-        {
-            self.lifecycle.replace = None;
-        }
+        self.lifecycle.reconcile(state.view.as_ref());
     }
 
     pub(crate) fn open_replace_source(&mut self, input: InputId, name: &str) {
-        self.lifecycle.replace = Some(ReplaceDraft::new(input, name));
+        self.lifecycle.open_replace(input, name);
     }
 
     /// Opens Replace source on a system audio input at its device, so the
@@ -205,10 +168,7 @@ impl StudioShell {
         name: &str,
         config: &fm_protocol::SystemAudioConfig,
     ) {
-        let mut draft = ReplaceDraft::new(input, name);
-        draft.kind = SourceKind::SystemAudio;
-        draft.system_audio = crate::system_audio_ui::SystemAudioDraft::of(config);
-        self.lifecycle.replace = Some(draft);
+        self.lifecycle.replace_system_audio(input, name, config);
     }
 
     /// Opens Replace source on `input` as the tile menu does: a system
@@ -241,31 +201,20 @@ impl StudioShell {
         name: &str,
         config: &fm_protocol::ScreenCaptureConfig,
     ) {
-        let mut draft = ReplaceDraft::new(input, name);
-        draft.kind = SourceKind::ScreenCapture;
-        draft.screen_capture = crate::screen_capture_ui::ScreenCaptureDraft {
-            config: config.clone(),
-        };
-        self.lifecycle.replace = Some(draft);
+        self.lifecycle.replace_screen_capture(input, name, config);
     }
 
     pub(crate) fn open_categories(&mut self, state: &StudioUiState) {
         if project_edit_reason(state).is_none()
             && let Some(view) = state.view.as_ref()
         {
-            self.lifecycle.categories = Some(CategoriesDraft {
-                rows: view.input_categories.clone(),
-                new_name: String::new(),
-            });
+            self.lifecycle.open_categories(view);
         }
     }
 
     pub(crate) fn open_import(&mut self, state: &StudioUiState) {
         if self.lifecycle_add_gate(state).enabled {
-            self.lifecycle.import = Some(ImportDraft {
-                text: String::new(),
-                focus_pending: true,
-            });
+            self.lifecycle.open_import();
         }
     }
 

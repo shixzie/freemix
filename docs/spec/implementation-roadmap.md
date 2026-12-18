@@ -342,8 +342,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::replay_workflow::*`, re-exported through the egui replay
   module. Input bank filters and tile lifecycle presentation, category draft
   helpers, source-kind labels, the Replace-source draft with scalar colour
-  and per-kind source validation, and the category/import dialog drafts are
-  `fm_ui_model::input_workflow::*`, re-exported through the egui
+  and per-kind source validation, the lifecycle panel's filter/dialog
+  reconciliation and fresh-id reservations, and the category/import dialog
+  drafts are `fm_ui_model::input_workflow::*`, re-exported through the egui
   input-lifecycle module; input-bank grid geometry, thumbnail tap/tag
   selection, neighbour move-lock checks and tile menu notes also live in
   `fm_ui_model::input_workflow`, reused by the egui input-bank module.
@@ -425,7 +426,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 642 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 643 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
