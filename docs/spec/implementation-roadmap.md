@@ -128,7 +128,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `still_input_workflow.rs`, `system_audio_workflow.rs`,
   `screen_capture_workflow.rs`, `capture_input_workflow.rs`,
   `stream_target_workflow.rs`, `recorder_track_workflow.rs`,
-  `media_list_workflow.rs`, `title_draft_workflow.rs`, `title_presentation.rs`,
+  `media_list_workflow.rs`, `media_presentation.rs`, `title_draft_workflow.rs`,
+  `title_presentation.rs`,
   `replay_workflow.rs`, `web_access_workflow.rs`, `playlist_workflow.rs` and
   `transition_workflow.rs` provide typed intents, gates/refusals, exact
   payload mapping and validation, pending/preview/draft/run/feedback state,
@@ -180,8 +181,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   T-bar position mapping and manual status labels, UTC clock/tooltip
   formatting, armed cue countdown/late notes, dynamic target labels/hovers and
   action-count labels, title locations/display names, operation/rejection
-  wording and field validation text, and coalescing policies with headless
-  tests.
+  wording and field validation text, media speed/state/track labels, and
+  coalescing policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -252,7 +253,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::title_draft_workflow::*` and title locations/display names,
   operation/rejection wording and field validation text are
   `fm_ui_model::title_presentation::*`, re-exported through the egui titles
-  module. Replay highlight-reel operations, export state presentation,
+  module. Media speed multipliers, transport state chips and audio-track
+  labels are `fm_ui_model::media_presentation::*`, re-exported through the
+  egui media transport module. Replay highlight-reel operations, export state
+  presentation,
   recording-source edits and event-list helpers are
   `fm_ui_model::replay_workflow::*`, re-exported through the egui replay
   module. Input bank filters and tile lifecycle presentation, category draft
@@ -305,7 +309,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 535 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 538 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
@@ -315,8 +319,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
   `system_audio_workflow`, `screen_capture_workflow`, `capture_input_workflow`,
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
-  `title_draft_workflow`, `title_presentation`, `replay_workflow`,
-  `web_access_workflow`, `playlist_workflow`, `health_alert_workflow`,
+  `media_presentation`, `title_draft_workflow`, `title_presentation`,
+  `replay_workflow`, `web_access_workflow`, `playlist_workflow`,
+  `health_alert_workflow`,
   `strip_fx_workflow`, `transition_workflow`, `cue_note_workflow`, `mixer`,
   `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus

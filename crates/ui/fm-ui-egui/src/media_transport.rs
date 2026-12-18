@@ -11,14 +11,15 @@
 //! Under the bars, a panel per slideshow input steps its slides (IN-009,
 //! see [`crate::still_input_ui`]), an operator control like the transport.
 
-use core::fmt::Write as _;
-
 use egui::{ComboBox, DragValue, Id, RichText, Slider, Ui, Vec2};
+#[cfg(test)]
+use fm_protocol::MediaAudioTrack;
 use fm_protocol::{
-    MediaAudioTrack, MediaEndAction, MediaOperation, MediaSeekTarget, MediaStatus,
-    MediaTransportState,
+    MediaEndAction, MediaOperation, MediaSeekTarget, MediaStatus, MediaTransportState,
 };
 use fm_types::{FrameRate, InputId};
+pub use fm_ui_model::media_presentation::{MEDIA_SPEEDS, speed_label};
+use fm_ui_model::media_presentation::{state_chip as model_state_chip, track_label};
 use fm_ui_model::playback_workflow::{
     MediaIntent, PlaybackContext, PlaybackGate, PlaybackRefusal, SlideshowWindowIntent,
 };
@@ -33,30 +34,12 @@ use crate::theme::{
 };
 use crate::{StudioIntent, StudioUiState};
 
-/// The speed menu, in basis points: 0.25× to 4×.
-pub const MEDIA_SPEEDS: [u32; 9] = [
-    2_500, 5_000, 7_500, 10_000, 12_500, 15_000, 20_000, 30_000, 40_000,
-];
-
 /// The end actions in menu order.
 const END_ACTIONS: [MediaEndAction; 3] = [
     MediaEndAction::Stop,
     MediaEndAction::Hold,
     MediaEndAction::Loop,
 ];
-
-/// Formats a speed in basis points as a multiplier (`0.25×`, `1×`, `4×`).
-#[must_use]
-pub fn speed_label(speed_basis_points: u32) -> String {
-    let whole = speed_basis_points / 10_000;
-    let fraction = speed_basis_points % 10_000;
-    if fraction == 0 {
-        format!("{whole}×")
-    } else {
-        let digits = format!("{fraction:04}");
-        format!("{whole}.{}×", digits.trim_end_matches('0'))
-    }
-}
 
 /// Projects the UI state's session fields into the toolkit-free playback
 /// gate.
@@ -219,42 +202,8 @@ fn slideshow_block(state: &StudioUiState) -> Option<&'static str> {
 }
 
 fn state_chip(state: MediaTransportState) -> (Msg, Tone) {
-    match state {
-        MediaTransportState::Stopped => (Msg::Stopped, Tone::Idle),
-        MediaTransportState::Playing => (Msg::PlaylistStatePlaying, Tone::OnAir),
-        MediaTransportState::Paused => (Msg::PlaylistStatePaused, Tone::Pending),
-        MediaTransportState::Waiting => (Msg::MediaStateWaiting, Tone::Pending),
-        MediaTransportState::Ended => (Msg::MediaStateEnded, Tone::Ready),
-    }
-}
-
-/// The localized name of an ISO 639-2 language tag, or the tag itself.
-fn language_name(l: Locale, tag: &str) -> String {
-    let msg = match tag {
-        "eng" | "en" => Msg::MediaLanguageEnglish,
-        "spa" | "es" => Msg::MediaLanguageSpanish,
-        "fra" | "fre" | "fr" => Msg::MediaLanguageFrench,
-        "deu" | "ger" | "de" => Msg::MediaLanguageGerman,
-        "ita" | "it" => Msg::MediaLanguageItalian,
-        "por" | "pt" => Msg::MediaLanguagePortuguese,
-        _ => return tag.to_owned(),
-    };
-    l.text(msg).to_owned()
-}
-
-/// `2 · Spanish · Commentary (2 ch)`.
-fn track_label(l: Locale, track: &MediaAudioTrack) -> String {
-    let mut label = track.stream_index.to_string();
-    if let Some(language) = &track.language {
-        label.push_str(" · ");
-        label.push_str(&language_name(l, language));
-    }
-    if let Some(title) = &track.title {
-        label.push_str(" · ");
-        label.push_str(title);
-    }
-    let _ = write!(label, " ({} ch)", track.channels);
-    label
+    let (label, tone) = model_state_chip(state);
+    (label, tone.into())
 }
 
 #[allow(clippy::too_many_lines)] // one transport bar

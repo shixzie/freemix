@@ -70,6 +70,7 @@ pub mod key_profiles;
 pub mod manual_transition;
 pub mod media_list_workflow;
 mod media_lists;
+pub mod media_presentation;
 pub mod meter_ballistics;
 pub mod mixer;
 pub mod monitor_frames;
