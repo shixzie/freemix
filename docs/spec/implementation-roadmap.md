@@ -126,8 +126,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `still_input_workflow.rs`, `system_audio_workflow.rs`,
   `screen_capture_workflow.rs`, `capture_input_workflow.rs`,
   `stream_target_workflow.rs`, `recorder_track_workflow.rs`,
-  `media_list_workflow.rs`, `title_draft_workflow.rs`, `replay_workflow.rs`
-  and `web_access_workflow.rs` provide typed intents, gates/refusals, exact
+  `media_list_workflow.rs`, `title_draft_workflow.rs`, `replay_workflow.rs`,
+  `web_access_workflow.rs` and `playlist_workflow.rs` provide typed intents,
+  gates/refusals, exact
   payload mapping and validation, pending/preview/draft/run/feedback state,
   secondary-mix draft defaults/validation/source and live-summary helpers,
   display-scale/contrast preferences and preference entries, safe-area guide
@@ -166,8 +167,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   helpers, input bank filters/visibility, lifecycle badges/tile status lines,
   category numbering/name/draft validation and replacement source-kind
   labels/drafts, web-access window poll timing, reach URL selection, grouped
-  pairing codes, timestamp and refusal/trust/problem/role wording, and
-  coalescing policies with headless tests.
+  pairing codes, timestamp and refusal/trust/problem/role wording,
+  playlist entry forms with duration/timecode parsing and add/update intents,
+  row roles/countdowns, transport availability, list edits and transition
+  wording, and coalescing policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -245,8 +248,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   input-lifecycle module. Web-access window polling, reach URL selection,
   pairing-code/timestamp wording and refusal/trust/problem/role messages are
   `fm_ui_model::web_access_workflow::*`, re-exported through the egui web
-  access module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID
-  port discovery and thread plumbing, and remaining panel/form presentation
+  access module. Playlist entry forms, timecode/duration parsing, row roles
+  and countdowns, transport/list edits and transition wording are
+  `fm_ui_model::playlist_workflow::*`, re-exported through the egui playlist
+  module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
+  discovery and thread plumbing, and remaining panel/form presentation
   helpers; there is still one session, one pending-command queue and one
   reducer.
   Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
@@ -271,7 +277,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 512 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 519 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
@@ -281,9 +287,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
   `system_audio_workflow`, `screen_capture_workflow`, `capture_input_workflow`,
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
-  `title_draft_workflow`, `replay_workflow`, `web_access_workflow`, `mixer`,
-  `output_workflow`, `monitor_frames`, `switching`, `fade_to_black`,
-  `manual_transition`, plus shortcut/OSC/MIDI/HID
+  `title_draft_workflow`, `replay_workflow`, `web_access_workflow`,
+  `playlist_workflow`, `mixer`, `output_workflow`, `monitor_frames`,
+  `switching`, `fade_to_black`, `manual_transition`, plus
+  shortcut/OSC/MIDI/HID
   and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 593
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
   passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p

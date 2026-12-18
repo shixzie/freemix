@@ -79,6 +79,7 @@ pub mod overlay_workflow;
 
 mod paged;
 pub mod playback_workflow;
+pub mod playlist_workflow;
 pub mod production_clock_workflow;
 pub mod recorder_track_workflow;
 pub mod replay_workflow;
