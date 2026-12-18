@@ -1001,6 +1001,118 @@ pub fn cue_chain_permissions(
     Some(permissions_for_chain(&chain, scripts))
 }
 
+/// Why cue controls (GO and the transport keys) are unavailable for the
+/// session, if they are.
+#[must_use]
+pub fn control_block(gate: CueGate) -> Option<&'static str> {
+    gate.permission_refusal(ControlPermission::Transition)
+        .map(|refusal| CueRefusal::Session(refusal).english())
+}
+
+/// Why lists cannot be created or deleted, if they cannot: the session
+/// gates, then the project padlock.
+#[must_use]
+pub fn edit_block(gate: CueGate, project_locked: bool) -> Option<&'static str> {
+    if let Some(refusal) = gate.permission_refusal(ControlPermission::EditProject) {
+        return Some(CueRefusal::Session(refusal).english());
+    }
+    project_locked.then_some(CueRefusal::ProjectLocked.english())
+}
+
+/// Why `list` cannot be edited, if it cannot: [`edit_block`], then a cue
+/// waiting on its next actions.
+#[must_use]
+pub fn list_edit_block(
+    gate: CueGate,
+    project_locked: bool,
+    list: &CueListStatus,
+) -> Option<&'static str> {
+    edit_block(gate, project_locked).or_else(|| {
+        list.state.pending.map(|pending| {
+            CueRefusal::english(CueRefusal::Running {
+                list: list.id,
+                cue: pending.cue,
+            })
+        })
+    })
+}
+
+/// Why this session may not fire cue `cue` of `list`, if it may not. A GO
+/// runs the cue and every cue it auto-follows into, and the authority
+/// checks that whole chain up front: each action needs the permission its
+/// equivalent direct command needs, and a script step (of `scripts`) the
+/// permission of every action its script holds, in any branch.
+#[must_use]
+pub fn chain_block(
+    permissions: SessionPermissions,
+    scripts: &[ScriptStatus],
+    list: &CueListStatus,
+    cue: u64,
+) -> Option<&'static str> {
+    let missing = cue_chain_permissions(list, scripts, cue)?.first_missing(permissions)?;
+    Some(match missing {
+        ControlPermission::SelectPreview => CueRefusal::ChainPreview.english(),
+        ControlPermission::ControlAudio => CueRefusal::ChainAudio.english(),
+        ControlPermission::EditProject | ControlPermission::Transition => {
+            CueRefusal::ChainTitle.english()
+        }
+    })
+}
+
+/// The GO key's intent for `list`.
+///
+/// # Errors
+///
+/// Returns the session `block`, or why nothing can fire (no cue on
+/// standby).
+pub fn go_intent(
+    list: &CueListStatus,
+    block: Option<&'static str>,
+) -> Result<CueIntent, &'static str> {
+    if let Some(reason) = block {
+        return Err(reason);
+    }
+    let operation = CueKey::Go
+        .operation(list, "")
+        .map_err(CueRefusal::english)?;
+    Ok(CueIntent::Control {
+        list: list.id,
+        operation,
+    })
+}
+
+/// The list the `G` key fires, if it may fire `list`: like the GO key, it
+/// needs a cue on standby and the permissions of the chain that cue runs
+/// ([`chain_block`]), including every verb of a script step's script.
+#[must_use]
+pub fn go_key_list(
+    permissions: SessionPermissions,
+    scripts: &[ScriptStatus],
+    list: &CueListStatus,
+) -> Option<u64> {
+    let standby = list.state.standby?;
+    chain_block(permissions, scripts, list, standby)
+        .is_none()
+        .then_some(list.id)
+}
+
+/// Why cue `cue` of `list` cannot be deleted from the list, if it cannot:
+/// the list edit block, then a GO armed for it (the engine refuses to
+/// remove an armed cue).
+#[must_use]
+pub fn cue_remove_block(
+    list: &CueListStatus,
+    cue: u64,
+    edit: Option<&'static str>,
+) -> Option<&'static str> {
+    edit.or_else(|| {
+        list.state
+            .armed
+            .filter(|armed| armed.cue == cue)
+            .map(|_| CueRefusal::english(CueRefusal::Armed { list: list.id, cue }))
+    })
+}
+
 /// A bounded, toolkit-free preview of what firing `cue` of `list` reaches:
 /// the cue chain across auto-follows, action count, whether it waits, and the
 /// extra permissions needed.
@@ -3747,5 +3859,123 @@ mod tests {
         assert_eq!(first[4].0, Err(CueRefusal::UnknownCue { list: 2, cue: 99 }));
         assert_eq!(first[5].0, Err(CueRefusal::InvalidArmDelay));
         assert!(first[6].0.is_ok());
+    }
+    #[test]
+    fn cue_blocks_follow_gates_pending_and_chain_permissions() {
+        let list = fixture_list();
+        let all = gate(
+            StudioConnectionStatus::Ready,
+            true,
+            SessionPermissions::all(),
+        );
+        assert_eq!(control_block(all), None);
+        let no_transition = gate(
+            StudioConnectionStatus::Ready,
+            true,
+            SessionPermissions {
+                transition: false,
+                ..SessionPermissions::all()
+            },
+        );
+        assert_eq!(
+            control_block(no_transition),
+            Some(
+                CueRefusal::Session(Refusal::PermissionDenied(ControlPermission::Transition))
+                    .english()
+            )
+        );
+        assert_eq!(edit_block(all, false), None);
+        assert_eq!(
+            edit_block(all, true),
+            Some(CueRefusal::ProjectLocked.english())
+        );
+        let no_edit = gate(
+            StudioConnectionStatus::Ready,
+            true,
+            SessionPermissions {
+                edit_project: false,
+                ..SessionPermissions::all()
+            },
+        );
+        assert_eq!(
+            edit_block(no_edit, false),
+            Some(
+                CueRefusal::Session(Refusal::PermissionDenied(ControlPermission::EditProject))
+                    .english()
+            )
+        );
+        let mut pending = list.clone();
+        pending.state.pending = Some(CuePendingStatus {
+            cue: 2,
+            action: 1,
+            due_frame: 10,
+        });
+        assert_eq!(
+            list_edit_block(all, false, &pending),
+            Some(CueRefusal::Running { list: 2, cue: 2 }.english())
+        );
+        assert_eq!(list_edit_block(all, false, &list), None);
+
+        let scripts = fixture_scripts();
+        assert_eq!(
+            chain_block(SessionPermissions::none(), &scripts, &list, 1),
+            Some(CueRefusal::ChainPreview.english())
+        );
+        let preview_only = SessionPermissions {
+            select_preview: true,
+            ..SessionPermissions::none()
+        };
+        assert_eq!(
+            chain_block(preview_only, &scripts, &list, 1),
+            Some(CueRefusal::ChainAudio.english())
+        );
+        let audio = SessionPermissions {
+            control_audio: true,
+            ..preview_only
+        };
+        assert_eq!(
+            chain_block(audio, &scripts, &list, 1),
+            Some(CueRefusal::ChainTitle.english())
+        );
+        assert_eq!(
+            chain_block(SessionPermissions::all(), &scripts, &list, 1),
+            None
+        );
+        assert_eq!(
+            chain_block(SessionPermissions::all(), &scripts, &list, 99),
+            None,
+            "an unknown cue has no chain to check here"
+        );
+    }
+
+    #[test]
+    fn go_and_remove_blocks_follow_standby_chain_and_armed_state() {
+        let list = fixture_list();
+        let scripts = fixture_scripts();
+        let all_permissions = SessionPermissions::all();
+        assert_eq!(go_key_list(all_permissions, &scripts, &list), Some(2));
+        assert_eq!(
+            go_key_list(SessionPermissions::none(), &scripts, &list),
+            None
+        );
+        let operation = CueKey::Go.operation(&list, "").unwrap();
+        assert_eq!(
+            go_intent(&list, None),
+            Ok(CueIntent::Control { list: 2, operation })
+        );
+        assert_eq!(go_intent(&list, Some("blocked")), Err("blocked"));
+        let mut no_standby = list.clone();
+        no_standby.state.standby = None;
+        assert_eq!(
+            go_intent(&no_standby, None),
+            Err(Msg::CueReasonNoStandby.en())
+        );
+        assert_eq!(go_key_list(all_permissions, &scripts, &no_standby), None);
+        assert_eq!(
+            cue_remove_block(&list, 1, None),
+            Some(CueRefusal::Armed { list: 2, cue: 1 }.english())
+        );
+        assert_eq!(cue_remove_block(&list, 2, None), None);
+        assert_eq!(cue_remove_block(&list, 1, Some("edit")), Some("edit"));
     }
 }

@@ -51,12 +51,15 @@ use fm_types::{FrameRate, InputId};
 use fm_ui_model::cue_note_workflow::{armed_note, count_label};
 pub(crate) use fm_ui_model::cue_note_workflow::{target_hover, target_name};
 use fm_ui_model::cue_workflow::{
-    CueContext, CueGate, CueListDraft, CueRefusal, cue_chain_permissions,
+    CueContext, CueGate, CueListDraft, CueRefusal, chain_block as model_chain_block,
+    control_block as model_control_block, edit_block as model_edit_block,
+    go_key_list as model_go_key_list, list_edit_block as model_list_edit_block,
 };
 pub use fm_ui_model::cue_workflow::{
-    CueIntent, CueKey, CueRole, new_cue_id, new_list_id, parse_arm_delay, take_conflicts,
+    CueIntent, CueKey, CueRole, cue_remove_block, go_intent, new_cue_id, new_list_id,
+    parse_arm_delay, take_conflicts,
 };
-use fm_ui_model::{ClientView, ControlPermission, ProjectState, ScriptVerb};
+use fm_ui_model::{ClientView, ProjectState, ScriptVerb};
 
 #[cfg(test)]
 use crate::StudioConnectionStatus;
@@ -154,37 +157,29 @@ fn resolved_studio_intent(
 /// session, if they are.
 #[must_use]
 pub fn control_block(state: &StudioUiState) -> Option<&'static str> {
-    cue_gate(state)
-        .permission_refusal(ControlPermission::Transition)
-        .map(|refusal| CueRefusal::Session(refusal).english())
+    model_control_block(cue_gate(state))
 }
 
 /// Why lists cannot be created or deleted, if they cannot: the session
 /// gates, then the project padlock.
 #[must_use]
 pub fn edit_block(state: &StudioUiState) -> Option<&'static str> {
-    if let Some(refusal) = cue_gate(state).permission_refusal(ControlPermission::EditProject) {
-        return Some(CueRefusal::Session(refusal).english());
-    }
-    state
+    let project_locked = state
         .view
         .as_ref()
-        .is_some_and(|view| view.edit_locks.project)
-        .then_some(CueRefusal::ProjectLocked.english())
+        .is_some_and(|view| view.edit_locks.project);
+    model_edit_block(cue_gate(state), project_locked)
 }
 
 /// Why `list` cannot be edited, if it cannot: [`edit_block`], then a cue
 /// waiting on its next actions.
 #[must_use]
 pub fn list_edit_block(state: &StudioUiState, list: &CueListStatus) -> Option<&'static str> {
-    edit_block(state).or_else(|| {
-        list.state.pending.map(|pending| {
-            CueRefusal::english(CueRefusal::Running {
-                list: list.id,
-                cue: pending.cue,
-            })
-        })
-    })
+    let project_locked = state
+        .view
+        .as_ref()
+        .is_some_and(|view| view.edit_locks.project);
+    model_list_edit_block(cue_gate(state), project_locked, list)
 }
 
 /// The permission an action needs beyond the `transition` every cue
@@ -215,11 +210,7 @@ pub(crate) const fn verb_capability(verb: ScriptVerb) -> Option<Capability> {
     }
 }
 
-/// Why this session may not fire cue `cue` of `list`, if it may not. A GO
-/// runs the cue and every cue it auto-follows into, and the authority
-/// checks that whole chain up front: each action needs the permission its
-/// equivalent direct command needs, and a script step (of `scripts`) the
-/// permission of every action its script holds, in any branch.
+/// Why this session may not fire cue `cue` of `list`, if it may not.
 #[must_use]
 pub fn chain_block(
     state: &StudioUiState,
@@ -227,36 +218,7 @@ pub fn chain_block(
     list: &CueListStatus,
     cue: u64,
 ) -> Option<&'static str> {
-    let missing = cue_chain_permissions(list, scripts, cue)?.first_missing(state.permissions())?;
-    Some(match missing {
-        ControlPermission::SelectPreview => CueRefusal::ChainPreview.english(),
-        ControlPermission::ControlAudio => CueRefusal::ChainAudio.english(),
-        ControlPermission::EditProject | ControlPermission::Transition => {
-            CueRefusal::ChainTitle.english()
-        }
-    })
-}
-
-/// The GO key's intent for `list`.
-///
-/// # Errors
-///
-/// Returns the session `block`, or why nothing can fire (no cue on
-/// standby).
-pub fn go_intent(
-    list: &CueListStatus,
-    block: Option<&'static str>,
-) -> Result<CueIntent, &'static str> {
-    if let Some(reason) = block {
-        return Err(reason);
-    }
-    let operation = CueKey::Go
-        .operation(list, "")
-        .map_err(CueRefusal::english)?;
-    Ok(CueIntent::Control {
-        list: list.id,
-        operation,
-    })
+    model_chain_block(state.permissions(), scripts, list, cue)
 }
 
 /// The list the `G` key fires, if it may fire `list`: like the GO key, it
@@ -270,10 +232,7 @@ pub fn go_key_list(
     scripts: &[ScriptStatus],
     list: &CueListStatus,
 ) -> Option<u64> {
-    let standby = list.state.standby?;
-    chain_block(state, scripts, list, standby)
-        .is_none()
-        .then_some(list.id)
+    model_go_key_list(state.permissions(), scripts, list)
 }
 
 /// The intent `key` sends for the cue at 1-based position `cue` of `list`,
@@ -313,23 +272,6 @@ pub fn key_intent(
     cue_gate(state)
         .key_intent(context, list, typed_delay, key)
         .ok()
-}
-
-/// Why cue `cue` of `list` cannot be deleted from the list, if it cannot:
-/// the list edit block, then a GO armed for it (the engine refuses to
-/// remove an armed cue).
-#[must_use]
-pub fn cue_remove_block(
-    list: &CueListStatus,
-    cue: u64,
-    edit: Option<&'static str>,
-) -> Option<&'static str> {
-    edit.or_else(|| {
-        list.state
-            .armed
-            .filter(|armed| armed.cue == cue)
-            .map(|_| CueRefusal::english(CueRefusal::Armed { list: list.id, cue }))
-    })
 }
 
 /// A cue's chip label and tone for its run role.
