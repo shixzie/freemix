@@ -43,6 +43,7 @@ use fm_ui_model::device_workflow::{
     resolve_shortcut_fire, resolve_shortcut_osc_fire, validate_shortcut_save,
 };
 pub use fm_ui_model::shortcut_workflow::ShortcutIntent;
+pub(crate) use fm_ui_model::shortcut_workflow::{AnswerScope, key_words};
 use fm_ui_model::{ControlGate, ControlPermission};
 
 use crate::{ConsoleKeymap, ConsoleStroke};
@@ -295,86 +296,6 @@ pub(crate) fn fixed_console_key(stroke: ConsoleStroke) -> Option<&'static str> {
         shift: stroke.shift,
         alt: stroke.alt,
     })
-}
-
-/// Where a scoped key answers: one console panel, that panel's pop-out
-/// window, or one of the tool windows (Colour, Animation, Designer).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AnswerScope {
-    Panel(crate::dock::PanelId),
-    Window(crate::dock::PanelId),
-    Tool(crate::dock::ToolWindow),
-}
-
-impl AnswerScope {
-    /// Every scope the editor offers: each panel, then each panel's
-    /// window, then each tool window.
-    pub(crate) fn all() -> impl Iterator<Item = Self> {
-        crate::dock::PanelId::ALL
-            .into_iter()
-            .map(Self::Panel)
-            .chain(crate::dock::PanelId::ALL.into_iter().map(Self::Window))
-            .chain(crate::dock::ToolWindow::ALL.into_iter().map(Self::Tool))
-    }
-
-    /// The scope a key's `scope` names.
-    pub(crate) fn of(scope: &str) -> Option<Self> {
-        match scope.strip_suffix(fm_protocol::SHORTCUT_WINDOW_SUFFIX) {
-            Some(window) => crate::dock::PanelId::from_key(window)
-                .map(Self::Window)
-                .or_else(|| {
-                    crate::dock::ToolWindow::ALL
-                        .into_iter()
-                        .find(|tool| tool.key() == window)
-                        .map(Self::Tool)
-                }),
-            None => crate::dock::PanelId::from_key(scope).map(Self::Panel),
-        }
-    }
-
-    /// The key's `scope` text.
-    pub(crate) fn key(self) -> String {
-        let window = match self {
-            Self::Panel(panel) => return panel.key().to_owned(),
-            Self::Window(panel) => panel.key(),
-            Self::Tool(tool) => tool.key(),
-        };
-        format!("{window}{}", fm_protocol::SHORTCUT_WINDOW_SUFFIX)
-    }
-
-    /// The scope as the editor's picker names it.
-    fn label(self, l: Locale) -> String {
-        match self {
-            Self::Panel(panel) => l.text(panel.title()).to_owned(),
-            Self::Window(panel) => l.format(
-                Msg::UserShortcutScopeWindow,
-                &[("panel", Arg::Str(l.text(panel.title())))],
-            ),
-            Self::Tool(tool) => l.format(
-                Msg::UserShortcutScopeTool,
-                &[("tool", Arg::Str(l.text(tool.title())))],
-            ),
-        }
-    }
-
-    /// The picker's hover help for `scope` (`None` answers anywhere):
-    /// `general` for anywhere and a panel, else the window's own.
-    const fn hover(scope: Option<Self>, general: Msg) -> Msg {
-        match scope {
-            Some(Self::Window(_)) => Msg::UserShortcutScopeWindowHover,
-            Some(Self::Tool(_)) => Msg::UserShortcutScopeToolHover,
-            Some(Self::Panel(_)) | None => general,
-        }
-    }
-
-    /// The name the key's words give the scope's panel or window.
-    fn words(self, l: Locale) -> (Msg, &'static str) {
-        match self {
-            Self::Panel(panel) => (Msg::UserShortcutInPanel, l.text(panel.title())),
-            Self::Window(panel) => (Msg::UserShortcutInWindow, l.text(panel.title())),
-            Self::Tool(tool) => (Msg::UserShortcutInWindow, l.text(tool.title())),
-        }
-    }
 }
 
 /// The shortcut key name of a mouse button a shortcut may take: the
@@ -1892,24 +1813,6 @@ pub(crate) enum LocalRefusal {
     Taken(String),
     /// The console keeps [`MAX_KEY_OVERRIDES`] overrides already.
     Limit,
-}
-
-/// A key in the console's words with the panel or window it answers in, marked
-/// when it is this console's own.
-fn key_words(l: Locale, key: &WireShortcutKey, local: bool) -> String {
-    let mut keys = l.keys(&key_text(key));
-    if let Some(scope) = key.scope.as_deref().and_then(AnswerScope::of) {
-        let (message, panel) = scope.words(l);
-        keys = l.format(
-            message,
-            &[("keys", Arg::Str(&keys)), ("panel", Arg::Str(panel))],
-        );
-    }
-    if local {
-        l.format(Msg::UserShortcutListLocal, &[("keys", Arg::Str(&keys))])
-    } else {
-        keys
-    }
 }
 
 /// What a console key capture for `shortcut` binds: the key, or why it
