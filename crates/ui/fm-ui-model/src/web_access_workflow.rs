@@ -4,9 +4,14 @@
 //! grouping, timestamp wording, and refusal/trust/problem/role catalog
 //! messages live here so any shell can present the same pairing workflow.
 
-use fm_protocol::{WebAccessRefusal, WebCertProblem, WebDeviceRole, WebGatewayStatus, WebTrust};
+use fm_protocol::{
+    WebAccessAction, WebAccessMessage, WebAccessRefusal, WebCertProblem, WebDeviceRole,
+    WebGatewayStatus, WebTrust,
+};
 
 use crate::i18n::{Arg, Locale, Msg};
+use crate::input_workflow::InputGate;
+use crate::switching::ControlGate;
 
 /// How often the open window asks for the gateway status, in seconds.
 pub const POLL_SECONDS: f64 = 1.0;
@@ -39,6 +44,13 @@ impl Default for WebAccessWindow {
 }
 
 impl WebAccessWindow {
+    /// Closes the window and forgets the poll time so reopening fetches at
+    /// once.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.last_poll_ms = None;
+    }
+
     /// Whether a status poll is due at `now_seconds` (egui time); records it
     /// when it is.
     pub fn poll_due(&mut self, now_seconds: f64) -> bool {
@@ -55,6 +67,44 @@ impl WebAccessWindow {
         }
         due
     }
+}
+
+/// Why pairing and revoking are unavailable, if they are: the connection
+/// first, then the daemon's answer (none yet, refused, or no gateway).
+#[must_use]
+pub fn block_reason(gate: ControlGate, answer: Option<&WebAccessMessage>) -> Option<&'static str> {
+    if let Some(refusal) = InputGate::from_control(gate).session_refusal() {
+        // Not connected or not synchronized: the session gate names why
+        // before any permission.
+        return Some(refusal.english());
+    }
+    let Some(answer) = answer else {
+        return Some(Msg::WebAccessReasonNoAnswer.en());
+    };
+    if answer.gateway.is_some() {
+        return None;
+    }
+    Some(match answer.refusal {
+        Some(refusal @ (WebAccessRefusal::PermissionDenied | WebAccessRefusal::WebSession)) => {
+            refusal_message(refusal).en()
+        }
+        _ => Msg::WebAccessReasonNoGateway.en(),
+    })
+}
+
+/// Whether `action` may be sent in `gate`'s session for `answer`: a status
+/// poll only needs an enabled control connection, other actions need the
+/// gateway.
+#[must_use]
+pub fn action_allowed(
+    gate: ControlGate,
+    answer: Option<&WebAccessMessage>,
+    action: &WebAccessAction,
+) -> bool {
+    if matches!(action, WebAccessAction::Status) {
+        return gate.connection.controls_enabled();
+    }
+    block_reason(gate, answer).is_none()
 }
 
 /// The catalog message wording a refusal for the operator.
@@ -172,6 +222,76 @@ mod tests {
             pairing: None,
             devices: Vec::new(),
         }
+    }
+
+    #[test]
+    fn window_gating_allows_status_when_connected_and_other_actions_with_a_gateway() {
+        let ready = ControlGate::new(
+            crate::StudioConnectionStatus::Ready,
+            true,
+            crate::SessionPermissions::all(),
+        );
+        let disconnected = ControlGate::new(
+            crate::StudioConnectionStatus::Disconnected,
+            false,
+            crate::SessionPermissions::all(),
+        );
+        assert!(!action_allowed(
+            disconnected,
+            None,
+            &WebAccessAction::Status
+        ));
+        assert!(action_allowed(ready, None, &WebAccessAction::Status));
+        assert_eq!(
+            block_reason(ready, None),
+            Some(Msg::WebAccessReasonNoAnswer.en())
+        );
+        let with_gateway = WebAccessMessage {
+            request_id: "r1".into(),
+            refusal: None,
+            gateway: Some(gateway()),
+        };
+        assert_eq!(block_reason(ready, Some(&with_gateway)), None);
+        assert!(action_allowed(
+            ready,
+            Some(&with_gateway),
+            &WebAccessAction::Pair {
+                role: WebDeviceRole::Viewer,
+            }
+        ));
+        let refused = WebAccessMessage {
+            request_id: "r2".into(),
+            refusal: Some(WebAccessRefusal::PermissionDenied),
+            gateway: None,
+        };
+        assert_eq!(
+            block_reason(ready, Some(&refused)),
+            Some(refusal_message(WebAccessRefusal::PermissionDenied).en())
+        );
+        let unavailable = WebAccessMessage {
+            request_id: "r3".into(),
+            refusal: Some(WebAccessRefusal::Unavailable),
+            gateway: None,
+        };
+        assert_eq!(
+            block_reason(ready, Some(&unavailable)),
+            Some(Msg::WebAccessReasonNoGateway.en())
+        );
+        assert!(block_reason(disconnected, Some(&with_gateway)).is_some());
+        assert!(!action_allowed(
+            ready,
+            Some(&refused),
+            &WebAccessAction::CancelPairing
+        ));
+
+        let mut window = WebAccessWindow {
+            open: true,
+            last_poll_ms: Some(1_234),
+            ..WebAccessWindow::default()
+        };
+        window.close();
+        assert!(!window.open);
+        assert_eq!(window.last_poll_ms, None);
     }
 
     #[test]

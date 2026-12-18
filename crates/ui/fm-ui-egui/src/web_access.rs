@@ -22,14 +22,13 @@
 
 use egui::{Button, Color32, ComboBox, RichText, ScrollArea, Sense, Ui, Vec2};
 use fm_protocol::{
-    WebAccessAction, WebAccessMessage, WebAccessRefusal, WebDeviceEntry, WebDeviceRole,
-    WebGatewayStatus, WebTrust,
+    WebAccessAction, WebAccessMessage, WebDeviceEntry, WebDeviceRole, WebGatewayStatus, WebTrust,
 };
-use fm_ui_model::InputGate;
 pub(crate) use fm_ui_model::web_access_workflow::{
     POLL_SECONDS, WebAccessWindow, chosen_url, grouped_code, problem_message, reach_urls,
     refusal_message, role_message, trust_message, when,
 };
+use fm_ui_model::web_access_workflow::{action_allowed, block_reason as model_block_reason};
 use qrcodegen::{QrCode, QrCodeEcc};
 
 use crate::gating::Hint;
@@ -57,37 +56,13 @@ fn answer(state: &StudioUiState) -> Option<&WebAccessMessage> {
 /// first, then the daemon's answer (none yet, refused, or no gateway).
 #[must_use]
 pub fn web_access_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if let Some(refusal) = InputGate::from_control(state.control_gate()).session_refusal() {
-        // Not connected or not synchronized: the session gate names why
-        // before any permission.
-        return Some(refusal.english());
-    }
-    let Some(answer) = answer(state) else {
-        return Some(Msg::WebAccessReasonNoAnswer.en());
-    };
-    if answer.gateway.is_some() {
-        return None;
-    }
-    Some(match answer.refusal {
-        Some(refusal @ (WebAccessRefusal::PermissionDenied | WebAccessRefusal::WebSession)) => {
-            refusal_message(refusal).en()
-        }
-        _ => Msg::WebAccessReasonNoGateway.en(),
-    })
+    model_block_reason(state.control_gate(), answer(state))
 }
 
 /// The intent that performs `action`, when web access can be managed.
 #[must_use]
 pub fn web_access_intent(state: &StudioUiState, action: WebAccessAction) -> Option<StudioIntent> {
-    if matches!(action, WebAccessAction::Status) {
-        return state
-            .control_gate()
-            .connection
-            .controls_enabled()
-            .then_some(StudioIntent::WebAccess(action));
-    }
-    web_access_block_reason(state)
-        .is_none()
+    action_allowed(state.control_gate(), answer(state), &action)
         .then_some(StudioIntent::WebAccess(action))
 }
 
@@ -120,8 +95,7 @@ impl StudioShell {
             |ui| draw_contents(ui, state, window, intents),
         );
         if close {
-            self.web_access.open = false;
-            self.web_access.last_poll_ms = None;
+            self.web_access.close();
         }
     }
 }
