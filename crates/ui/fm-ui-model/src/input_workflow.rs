@@ -28,15 +28,16 @@ use std::collections::BTreeSet;
 
 use fm_protocol::{
     CaptureInputConfig, CommandPayload, ImageInputConfig, ImportItemSpec, InputCategoryStatus,
-    InputLifecycleOperation, LiveInputSource, MAX_BATCH_IMPORT_ITEMS, MAX_INPUT_CATEGORIES,
-    MAX_INPUT_CATEGORY_NAME_BYTES, MAX_INPUT_SOURCE_BYTES, MAX_LIST_ITEMS, MAX_PAGED_PAGES,
-    MAX_SCENE_LAYER_EFFECTS, MAX_SOURCE_CROP_SIDE, MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES,
-    MediaListOperation, NetworkStreamConfig, PagedNavigation, ScreenCaptureConfig, SlideshowConfig,
-    SystemAudioConfig, WireInputId, WireInputSource, WireLayerCrop, WireLayerEffect, WireLayerMask,
+    InputLifecycleOperation, InputLifecycleStatus, InputOfflineReason, LiveInputSource,
+    MAX_BATCH_IMPORT_ITEMS, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES,
+    MAX_INPUT_SOURCE_BYTES, MAX_LIST_ITEMS, MAX_PAGED_PAGES, MAX_SCENE_LAYER_EFFECTS,
+    MAX_SOURCE_CROP_SIDE, MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES, MediaListOperation,
+    NetworkStreamConfig, PagedNavigation, ScreenCaptureConfig, SlideshowConfig, SystemAudioConfig,
+    WireInputId, WireInputSource, WireLayerCrop, WireLayerEffect, WireLayerMask,
 };
 use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
 
-use crate::i18n::{Locale, Msg};
+use crate::i18n::{Arg, Locale, Msg};
 use crate::switching::{
     ControlGate, ControlPermission, Refusal, SessionPermissions, StudioConnectionStatus,
 };
@@ -1414,6 +1415,291 @@ fn validate_intent(
         | InputIntent::RequestScreenCaptureTargets
         | InputIntent::InputThumbnails { .. } => Ok(()),
     }
+}
+
+/// Which inputs the bank shows. Local to this console.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BankFilter {
+    #[default]
+    All,
+    /// Inputs without a category.
+    Uncategorised,
+    /// Inputs filed under one category id.
+    Category(u32),
+}
+
+impl BankFilter {
+    /// Whether an input with `lifecycle` passes the filter.
+    #[must_use]
+    pub fn shows(self, lifecycle: InputLifecycleStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Uncategorised => lifecycle.category.is_none(),
+            Self::Category(id) => lifecycle.category == Some(id),
+        }
+    }
+
+    /// The filter after the category list changed: a category that no
+    /// longer exists falls back to All, and so does Uncategorised once the
+    /// project has no categories (its chip is gone).
+    #[must_use]
+    pub fn reconciled(self, categories: &[InputCategoryStatus]) -> Self {
+        match self {
+            Self::Category(id) if !categories.iter().any(|category| category.id == id) => Self::All,
+            Self::Uncategorised if categories.is_empty() => Self::All,
+            filter => filter,
+        }
+    }
+}
+
+/// Bank positions (indices into [`ClientView::inputs`]) the filter shows,
+/// in bank order. Tiles keep their real position, so number keys and the
+/// tile key caps still name the same input whatever is hidden.
+#[must_use]
+pub fn visible_inputs(view: &ClientView, filter: BankFilter) -> Vec<usize> {
+    (0..view.inputs.len())
+        .filter(|index| {
+            filter.shows(
+                view.input_lifecycle
+                    .get(*index)
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+/// A status badge painted on an input tile.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LifecycleBadge {
+    Offline(InputOfflineReason),
+    Closed,
+    Paused,
+}
+
+impl LifecycleBadge {
+    /// The badge text in the console language.
+    #[must_use]
+    pub fn text(self, l: Locale) -> &'static str {
+        l.text(match self {
+            Self::Offline(_) => Msg::LcBadgeOffline,
+            Self::Closed => Msg::LcBadgeClosed,
+            Self::Paused => Msg::PlaylistStatePaused,
+        })
+    }
+
+    /// The badge's tile hover wording: offline names its reason token.
+    #[must_use]
+    pub fn detail(self, l: Locale) -> String {
+        match self {
+            Self::Offline(reason) => l.format(
+                Msg::LcOfflineDetail,
+                &[
+                    ("badge", Arg::Str(self.text(l))),
+                    ("reason", Arg::Str(reason.token())),
+                ],
+            ),
+            Self::Closed | Self::Paused => self.text(l).to_owned(),
+        }
+    }
+}
+
+/// The badges of one input, most severe first: an offline source, then a
+/// closed input, then a paused one.
+#[must_use]
+pub fn lifecycle_badges(status: InputLifecycleStatus) -> Vec<LifecycleBadge> {
+    let mut badges = Vec::new();
+    if let Some(reason) = status.offline {
+        badges.push(LifecycleBadge::Offline(reason));
+    }
+    if status.closed {
+        badges.push(LifecycleBadge::Closed);
+    }
+    if status.paused {
+        badges.push(LifecycleBadge::Paused);
+    }
+    badges
+}
+
+/// The first line of a tile's hover: its name, its category, and each
+/// badge's detail, joined by ` · `.
+#[must_use]
+pub fn tile_status_line(
+    l: Locale,
+    name: &str,
+    status: InputLifecycleStatus,
+    categories: &[InputCategoryStatus],
+) -> String {
+    let mut parts = vec![name.to_owned()];
+    if let Some(category) = status
+        .category
+        .and_then(|id| categories.iter().find(|category| category.id == id))
+    {
+        parts.push(category.name.clone());
+    }
+    parts.extend(
+        lifecycle_badges(status)
+            .into_iter()
+            .map(|badge| badge.detail(l)),
+    );
+    parts.join(" · ")
+}
+
+/// The next category id: one past the largest in use (ids are nonzero and
+/// client-chosen).
+#[must_use]
+pub fn next_category_id<'a>(ids: impl IntoIterator<Item = &'a InputCategoryStatus>) -> Option<u32> {
+    ids.into_iter()
+        .map(|category| category.id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+}
+
+/// Why `name` cannot name a category beside `others`, if it cannot.
+/// Names are unique case-insensitively.
+#[must_use]
+pub fn category_name_problem<'a>(
+    name: &str,
+    others: impl IntoIterator<Item = &'a str>,
+) -> Option<&'static str> {
+    let name = name.trim();
+    if name.is_empty() {
+        Some(InputRefusal::CategoryNameEmpty.english())
+    } else if name.len() > MAX_INPUT_CATEGORY_NAME_BYTES {
+        Some(InputRefusal::CategoryNameTooLong.english())
+    } else if others
+        .into_iter()
+        .any(|other| other.trim().to_lowercase() == name.to_lowercase())
+    {
+        Some(InputRefusal::CategoryNameTaken.english())
+    } else {
+        None
+    }
+}
+
+/// Why a category list draft cannot be saved over `current`, if it cannot.
+#[must_use]
+pub fn categories_problem(
+    draft: &[InputCategoryStatus],
+    current: &[InputCategoryStatus],
+) -> Option<&'static str> {
+    if draft.len() > MAX_INPUT_CATEGORIES {
+        return Some(InputRefusal::CategoryLimit.english());
+    }
+    for (index, row) in draft.iter().enumerate() {
+        let others = draft
+            .iter()
+            .enumerate()
+            .filter(|(other, _)| *other != index)
+            .map(|(_, other)| other.name.as_str());
+        if let Some(problem) = category_name_problem(&row.name, others) {
+            return Some(problem);
+        }
+    }
+    let trimmed: Vec<InputCategoryStatus> = trimmed_categories(draft);
+    (trimmed == current).then_some(InputRefusal::CategoriesUnchanged.english())
+}
+
+/// The category list with each name trimmed, as a save sends it.
+#[must_use]
+pub fn trimmed_categories(draft: &[InputCategoryStatus]) -> Vec<InputCategoryStatus> {
+    draft
+        .iter()
+        .map(|row| InputCategoryStatus {
+            id: row.id,
+            name: row.name.trim().to_owned(),
+        })
+        .collect()
+}
+
+/// Whether any input is filed under category `id`.
+#[must_use]
+pub fn category_in_use(view: &ClientView, id: u32) -> bool {
+    view.input_lifecycle
+        .iter()
+        .any(|lifecycle| lifecycle.category == Some(id))
+}
+
+/// The kind of a replacement source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceKind {
+    Solid,
+    Bars,
+    Media,
+    Device,
+    Network,
+    /// A system audio capture device (AU-011), picked from the server's
+    /// list or typed.
+    SystemAudio,
+    /// A screen or window of the server's desktop (IN-011), picked from
+    /// the server's list.
+    ScreenCapture,
+}
+
+impl SourceKind {
+    pub const ALL: [Self; 7] = [
+        Self::Solid,
+        Self::Bars,
+        Self::Media,
+        Self::Device,
+        Self::Network,
+        Self::SystemAudio,
+        Self::ScreenCapture,
+    ];
+
+    /// The kind's short label.
+    #[must_use]
+    pub const fn key(self) -> Msg {
+        match self {
+            Self::Solid => Msg::LcSourceSolid,
+            Self::Bars => Msg::LcSourceBars,
+            Self::Media => Msg::LcSourceMedia,
+            Self::Device => Msg::LcSourceDevice,
+            Self::Network => Msg::LcSourceNetwork,
+            Self::SystemAudio => Msg::KindSystemAudioKey,
+            Self::ScreenCapture => Msg::KindScreenCaptureKey,
+        }
+    }
+
+    /// The kind's hover explanation.
+    #[must_use]
+    pub const fn hover(self) -> Msg {
+        match self {
+            Self::Solid => Msg::LcSourceSolidHover,
+            Self::Bars => Msg::LcSourceBarsHover,
+            Self::Media => Msg::LcSourceMediaHover,
+            Self::Device => Msg::LcSourceDeviceHover,
+            Self::Network => Msg::LcSourceNetworkHover,
+            Self::SystemAudio => Msg::KindSystemAudioHover,
+            Self::ScreenCapture => Msg::KindScreenCaptureHover,
+        }
+    }
+
+    /// The hover of the kind's text field, for kinds that have one.
+    #[must_use]
+    pub const fn field_hover(self) -> Option<Msg> {
+        match self {
+            Self::Solid | Self::Bars | Self::SystemAudio | Self::ScreenCapture => None,
+            Self::Media => Some(Msg::LcSourceMediaFieldHover),
+            Self::Device => Some(Msg::LcSourceDeviceFieldHover),
+            Self::Network => Some(Msg::LcSourceNetworkFieldHover),
+        }
+    }
+}
+
+/// The open Categories dialog: the edited list and the new-category field.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CategoriesDraft {
+    pub rows: Vec<InputCategoryStatus>,
+    pub new_name: String,
+}
+
+/// The open Import files dialog.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ImportDraft {
+    pub text: String,
+    pub focus_pending: bool,
 }
 
 #[cfg(test)]
@@ -3876,5 +4162,163 @@ mod tests {
             import_problem(&["x".repeat(MAX_INPUT_SOURCE_BYTES + 1)], 0),
             Some(InputRefusal::PathTooLong.english())
         );
+    }
+
+    #[test]
+    fn bank_filters_and_lifecycle_badges_describe_inputs() {
+        let filed = |category: Option<u32>| InputLifecycleStatus {
+            category,
+            ..InputLifecycleStatus::default()
+        };
+        assert!(BankFilter::All.shows(filed(Some(2))));
+        assert!(BankFilter::All.shows(filed(None)));
+        assert!(BankFilter::Category(2).shows(filed(Some(2))));
+        assert!(!BankFilter::Category(2).shows(filed(Some(3))));
+        assert!(!BankFilter::Category(2).shows(filed(None)));
+        assert!(BankFilter::Uncategorised.shows(filed(None)));
+        assert!(!BankFilter::Uncategorised.shows(filed(Some(1))));
+        let categories = [InputCategoryStatus {
+            id: 1,
+            name: "Cameras".into(),
+        }];
+        assert_eq!(
+            BankFilter::Category(1).reconciled(&categories),
+            BankFilter::Category(1)
+        );
+        assert_eq!(
+            BankFilter::Category(2).reconciled(&categories),
+            BankFilter::All
+        );
+        assert_eq!(
+            BankFilter::Uncategorised.reconciled(&categories),
+            BankFilter::Uncategorised
+        );
+        assert_eq!(BankFilter::Uncategorised.reconciled(&[]), BankFilter::All);
+
+        let status = InputLifecycleStatus {
+            paused: true,
+            closed: true,
+            offline: Some(InputOfflineReason::SourceMissing),
+            ..InputLifecycleStatus::default()
+        };
+        let badges = lifecycle_badges(status);
+        assert_eq!(
+            badges,
+            [
+                LifecycleBadge::Offline(InputOfflineReason::SourceMissing),
+                LifecycleBadge::Closed,
+                LifecycleBadge::Paused,
+            ]
+        );
+        let line = tile_status_line(
+            Locale::ENGLISH,
+            "Clip",
+            InputLifecycleStatus {
+                category: Some(4),
+                ..status
+            },
+            &[InputCategoryStatus {
+                id: 4,
+                name: "Playback".into(),
+            }],
+        );
+        assert_eq!(
+            line,
+            "Clip · Playback · SOURCE OFFLINE (source_missing) · CLOSED · PAUSED"
+        );
+        let spanish = Locale::new(Language::Spanish);
+        assert_eq!(
+            LifecycleBadge::Offline(InputOfflineReason::DeviceUnavailable).detail(spanish),
+            "SIN SEÑAL (device_unavailable)"
+        );
+        assert_eq!(
+            tile_status_line(Locale::ENGLISH, "Cam", filed(Some(9)), &[]),
+            "Cam"
+        );
+        let mut view = base_view();
+        view.inputs = vec![input(1), input(2), input(3)];
+        view.input_lifecycle = vec![filed(Some(2)), filed(None), filed(Some(1))];
+        assert_eq!(visible_inputs(&view, BankFilter::All), vec![0, 1, 2]);
+        assert_eq!(visible_inputs(&view, BankFilter::Category(2)), vec![0]);
+        assert_eq!(visible_inputs(&view, BankFilter::Uncategorised), vec![1]);
+    }
+
+    #[test]
+    fn category_helpers_validate_and_number_categories() {
+        let category = |id: u32, name: &str| InputCategoryStatus {
+            id,
+            name: name.to_owned(),
+        };
+        let others = ["Cameras", "Graphics"];
+        assert_eq!(category_name_problem("Playback", others), None);
+        assert_eq!(
+            category_name_problem(" cameras ", others),
+            Some(Msg::LcReasonCategoryTaken.en())
+        );
+        assert_eq!(
+            category_name_problem("  ", others),
+            Some(Msg::ReasonNameEmpty.en())
+        );
+        assert_eq!(
+            category_name_problem(&"x".repeat(MAX_INPUT_CATEGORY_NAME_BYTES + 1), others),
+            Some(Msg::LcReasonCategoryNameTooLong.en())
+        );
+        assert_eq!(
+            next_category_id(&[category(2, "A"), category(5, "B")]),
+            Some(6)
+        );
+        assert_eq!(next_category_id(&[]), Some(1));
+        let current = [category(1, "Cameras")];
+        assert_eq!(
+            categories_problem(&current, &current),
+            Some(Msg::LcReasonCategoriesUnchanged.en())
+        );
+        assert_eq!(
+            categories_problem(&[category(1, " Cameras ")], &current),
+            Some(Msg::LcReasonCategoriesUnchanged.en())
+        );
+        assert_eq!(categories_problem(&[category(1, "Cams")], &current), None);
+        assert_eq!(categories_problem(&[], &current), None);
+        assert_eq!(
+            categories_problem(&[category(1, "A"), category(2, "a")], &current),
+            Some(Msg::LcReasonCategoryTaken.en())
+        );
+        let many: Vec<InputCategoryStatus> = (1..=u32::try_from(MAX_INPUT_CATEGORIES).unwrap() + 1)
+            .map(|id| category(id, &format!("C{id}")))
+            .collect();
+        assert_eq!(
+            categories_problem(&many, &current),
+            Some(Msg::LcReasonCategoryLimit.en())
+        );
+        assert_eq!(
+            trimmed_categories(&[category(1, " Cams ")]),
+            vec![category(1, "Cams")]
+        );
+        let mut view = base_view();
+        view.input_lifecycle = vec![InputLifecycleStatus {
+            category: Some(1),
+            ..InputLifecycleStatus::default()
+        }];
+        assert!(category_in_use(&view, 1));
+        assert!(!category_in_use(&view, 2));
+    }
+
+    #[test]
+    fn source_kinds_and_input_drafts_keep_their_labels() {
+        assert_eq!(SourceKind::ALL.len(), 7);
+        assert_eq!(SourceKind::Solid.key(), Msg::LcSourceSolid);
+        assert_eq!(SourceKind::Media.hover(), Msg::LcSourceMediaHover);
+        assert_eq!(
+            SourceKind::Media.field_hover(),
+            Some(Msg::LcSourceMediaFieldHover)
+        );
+        assert_eq!(SourceKind::Solid.field_hover(), None);
+        let categories = CategoriesDraft {
+            rows: Vec::new(),
+            new_name: "Cams".into(),
+        };
+        assert_eq!(categories.new_name, "Cams");
+        let import = ImportDraft::default();
+        assert!(import.text.is_empty() && !import.focus_pending);
     }
 }

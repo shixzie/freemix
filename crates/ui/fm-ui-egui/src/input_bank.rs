@@ -27,7 +27,8 @@ use crate::input_catalogue::{
     CatalogueAvailability, MAX_LIVE_INPUTS, format_alias_effects, parse_alias_effects,
 };
 use crate::input_lifecycle::{
-    LifecycleMenu, label_color, lifecycle_badges, tile_status_line, visible_inputs,
+    LifecycleMenu, label_color, lifecycle_badge_color, lifecycle_badges, tile_status_line,
+    visible_inputs,
 };
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::{FrameFacts, MonitorPicture, letterbox, picture_visible};
@@ -1930,7 +1931,11 @@ fn paint_lifecycle_badges(
             pos2(right - galley.size().x - 10.0, thumb.min.y + top),
             Vec2::new(galley.size().x + 10.0, 15.0),
         );
-        painter.rect_filled(badge_rect, CornerRadius::same(3), badge.color());
+        painter.rect_filled(
+            badge_rect,
+            CornerRadius::same(3),
+            lifecycle_badge_color(badge),
+        );
         painter.galley(
             badge_rect.center() - galley.size() / 2.0,
             galley,

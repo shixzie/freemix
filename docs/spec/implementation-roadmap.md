@@ -163,7 +163,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   preservation, `Name=value` data-row draft parsing and preview mapping,
   replay highlight-reel operation builders/validation, export job selection
   and state labels/tones, recorded-source edits and event-list id/entry
-  helpers, and coalescing policies with headless tests.
+  helpers, input bank filters/visibility, lifecycle badges/tile status lines,
+  category numbering/name/draft validation and replacement source-kind
+  labels/drafts, and coalescing policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -235,9 +237,13 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   module. Replay highlight-reel operations, export state presentation,
   recording-source edits and event-list helpers are
   `fm_ui_model::replay_workflow::*`, re-exported through the egui replay
-  module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
-  discovery and thread plumbing, and remaining panel/form presentation helpers;
-  there is still one session, one pending-command queue and one reducer.
+  module. Input bank filters and tile lifecycle presentation, category draft
+  helpers, source-kind labels and the category/import dialog drafts are
+  `fm_ui_model::input_workflow::*`, re-exported through the egui
+  input-lifecycle module. Remaining direct glue is keyboard/OSC drawing, OS
+  MIDI/HID port discovery and thread plumbing, and remaining panel/form
+  presentation helpers; there is still one session, one pending-command queue
+  and one reducer.
   Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
   so Program/Preview feed scenes start; `InputKind::Alias` and
   `InputKind::Color` remain refused.
@@ -260,7 +266,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 504 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 507 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,

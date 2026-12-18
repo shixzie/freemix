@@ -14,15 +14,19 @@
 use egui::{Button, Color32, RichText, Sense, Stroke, Ui, Vec2};
 use fm_protocol::{
     ImportItemSpec, InputCategoryStatus, InputColorLabel, InputLifecycleOperation,
-    InputLifecycleStatus, InputOfflineReason, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES,
-    MAX_INPUT_SOURCE_BYTES, WireGeneratorVideo, WireInputId, WireInputSource,
+    MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES, MAX_INPUT_SOURCE_BYTES,
+    WireGeneratorVideo, WireInputId, WireInputSource,
 };
+#[cfg(test)]
+use fm_protocol::{InputLifecycleStatus, InputOfflineReason};
 use fm_types::InputId;
 use fm_ui_model::ClientView;
-use fm_ui_model::input_workflow::{InputIntent, InputRefusal, InputUsage, input_usage};
 pub(crate) use fm_ui_model::input_workflow::{
-    allocate_input_ids, import_problem, parse_import_paths,
+    BankFilter, CategoriesDraft, ImportDraft, LifecycleBadge, SourceKind, allocate_input_ids,
+    categories_problem, category_in_use, category_name_problem, import_problem, lifecycle_badges,
+    next_category_id, parse_import_paths, tile_status_line, trimmed_categories, visible_inputs,
 };
+use fm_ui_model::input_workflow::{InputIntent, InputRefusal, InputUsage, input_usage};
 
 use crate::gating::Hint;
 use crate::input_bank::{edit_project_refusal, input_edit_refusal};
@@ -30,7 +34,9 @@ use crate::input_catalogue::{
     COLOUR_PRESETS, CatalogueAvailability, ON_PROGRAM_REASON, capitalized, colour_swatch,
     hex_colour, kind_key,
 };
-use crate::l10n::{self, Arg, Locale, Msg, with_key};
+#[cfg(test)]
+use crate::l10n::Locale;
+use crate::l10n::{self, Arg, Msg, with_key};
 use crate::theme::{
     ACCENT_FILL, AMBER, ERROR, Tone, accent_color, mono, muted_color, paint_lamp, section_label,
     small_button, text_color, text_dim_color,
@@ -68,214 +74,13 @@ pub(crate) const fn label_name(label: InputColorLabel) -> Msg {
     }
 }
 
-/// Which inputs the bank shows. Local to this console.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum BankFilter {
-    #[default]
-    All,
-    /// Inputs without a category.
-    Uncategorised,
-    /// Inputs filed under one category id.
-    Category(u32),
-}
-
-impl BankFilter {
-    /// Whether an input with `lifecycle` passes the filter.
-    #[must_use]
-    pub(crate) fn shows(self, lifecycle: InputLifecycleStatus) -> bool {
-        match self {
-            Self::All => true,
-            Self::Uncategorised => lifecycle.category.is_none(),
-            Self::Category(id) => lifecycle.category == Some(id),
-        }
+/// The paint colour of a lifecycle badge on an input tile.
+pub(crate) const fn lifecycle_badge_color(badge: LifecycleBadge) -> Color32 {
+    match badge {
+        LifecycleBadge::Offline(_) => ERROR,
+        LifecycleBadge::Closed => Color32::from_rgb(96, 102, 112),
+        LifecycleBadge::Paused => AMBER,
     }
-
-    /// The filter after the category list changed: a category that no
-    /// longer exists falls back to All, and so does Uncategorised once the
-    /// project has no categories (its chip is gone).
-    #[must_use]
-    pub(crate) fn reconciled(self, categories: &[InputCategoryStatus]) -> Self {
-        match self {
-            Self::Category(id) if !categories.iter().any(|category| category.id == id) => Self::All,
-            Self::Uncategorised if categories.is_empty() => Self::All,
-            filter => filter,
-        }
-    }
-}
-
-/// Bank positions (indices into [`ClientView::inputs`]) the filter shows,
-/// in bank order. Tiles keep their real position, so number keys and the
-/// tile key caps still name the same input whatever is hidden.
-#[must_use]
-pub(crate) fn visible_inputs(view: &ClientView, filter: BankFilter) -> Vec<usize> {
-    (0..view.inputs.len())
-        .filter(|index| {
-            filter.shows(
-                view.input_lifecycle
-                    .get(*index)
-                    .copied()
-                    .unwrap_or_default(),
-            )
-        })
-        .collect()
-}
-
-/// A status badge painted on an input tile.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LifecycleBadge {
-    Offline(InputOfflineReason),
-    Closed,
-    Paused,
-}
-
-impl LifecycleBadge {
-    /// The badge text in the console language.
-    pub(crate) fn text(self, l: Locale) -> &'static str {
-        l.text(match self {
-            Self::Offline(_) => Msg::LcBadgeOffline,
-            Self::Closed => Msg::LcBadgeClosed,
-            Self::Paused => Msg::PlaylistStatePaused,
-        })
-    }
-
-    /// The badge's tile hover wording: offline names its reason token.
-    pub(crate) fn detail(self, l: Locale) -> String {
-        match self {
-            Self::Offline(reason) => l.format(
-                Msg::LcOfflineDetail,
-                &[
-                    ("badge", Arg::Str(self.text(l))),
-                    ("reason", Arg::Str(reason.token())),
-                ],
-            ),
-            Self::Closed | Self::Paused => self.text(l).to_owned(),
-        }
-    }
-
-    pub(crate) const fn color(self) -> Color32 {
-        match self {
-            Self::Offline(_) => ERROR,
-            Self::Closed => Color32::from_rgb(96, 102, 112),
-            Self::Paused => AMBER,
-        }
-    }
-}
-
-/// The badges of one input, most severe first: an offline source, then a
-/// closed input, then a paused one.
-#[must_use]
-pub(crate) fn lifecycle_badges(status: InputLifecycleStatus) -> Vec<LifecycleBadge> {
-    let mut badges = Vec::new();
-    if let Some(reason) = status.offline {
-        badges.push(LifecycleBadge::Offline(reason));
-    }
-    if status.closed {
-        badges.push(LifecycleBadge::Closed);
-    }
-    if status.paused {
-        badges.push(LifecycleBadge::Paused);
-    }
-    badges
-}
-
-/// The first line of a tile's hover: its name, its category, and each
-/// badge's detail, joined by ` · `.
-#[must_use]
-pub(crate) fn tile_status_line(
-    l: Locale,
-    name: &str,
-    status: InputLifecycleStatus,
-    categories: &[InputCategoryStatus],
-) -> String {
-    let mut parts = vec![name.to_owned()];
-    if let Some(category) = status
-        .category
-        .and_then(|id| categories.iter().find(|category| category.id == id))
-    {
-        parts.push(category.name.clone());
-    }
-    parts.extend(
-        lifecycle_badges(status)
-            .into_iter()
-            .map(|badge| badge.detail(l)),
-    );
-    parts.join(" · ")
-}
-
-/// The next category id: one past the largest in use (ids are nonzero and
-/// client-chosen).
-#[must_use]
-pub(crate) fn next_category_id<'a>(
-    ids: impl IntoIterator<Item = &'a InputCategoryStatus>,
-) -> Option<u32> {
-    ids.into_iter()
-        .map(|category| category.id)
-        .max()
-        .unwrap_or(0)
-        .checked_add(1)
-}
-
-/// Why `name` cannot name a category beside `others`, if it cannot.
-/// Names are unique case-insensitively.
-#[must_use]
-pub(crate) fn category_name_problem<'a>(
-    name: &str,
-    others: impl IntoIterator<Item = &'a str>,
-) -> Option<&'static str> {
-    let name = name.trim();
-    if name.is_empty() {
-        Some(InputRefusal::CategoryNameEmpty.english())
-    } else if name.len() > MAX_INPUT_CATEGORY_NAME_BYTES {
-        Some(InputRefusal::CategoryNameTooLong.english())
-    } else if others
-        .into_iter()
-        .any(|other| other.trim().to_lowercase() == name.to_lowercase())
-    {
-        Some(InputRefusal::CategoryNameTaken.english())
-    } else {
-        None
-    }
-}
-
-/// Why a category list draft cannot be saved over `current`, if it cannot.
-#[must_use]
-pub(crate) fn categories_problem(
-    draft: &[InputCategoryStatus],
-    current: &[InputCategoryStatus],
-) -> Option<&'static str> {
-    if draft.len() > MAX_INPUT_CATEGORIES {
-        return Some(InputRefusal::CategoryLimit.english());
-    }
-    for (index, row) in draft.iter().enumerate() {
-        let others = draft
-            .iter()
-            .enumerate()
-            .filter(|(other, _)| *other != index)
-            .map(|(_, other)| other.name.as_str());
-        if let Some(problem) = category_name_problem(&row.name, others) {
-            return Some(problem);
-        }
-    }
-    let trimmed: Vec<InputCategoryStatus> = trimmed_categories(draft);
-    (trimmed == current).then_some(InputRefusal::CategoriesUnchanged.english())
-}
-
-fn trimmed_categories(draft: &[InputCategoryStatus]) -> Vec<InputCategoryStatus> {
-    draft
-        .iter()
-        .map(|row| InputCategoryStatus {
-            id: row.id,
-            name: row.name.trim().to_owned(),
-        })
-        .collect()
-}
-
-/// Whether any input is filed under category `id`.
-#[must_use]
-pub(crate) fn category_in_use(view: &ClientView, id: u32) -> bool {
-    view.input_lifecycle
-        .iter()
-        .any(|lifecycle| lifecycle.category == Some(id))
 }
 
 /// Why project-wide lifecycle edits (the category list) are unavailable.
@@ -289,68 +94,6 @@ pub(crate) fn project_edit_reason(state: &StudioUiState) -> Option<&'static str>
         .as_ref()
         .filter(|view| view.edit_locks.project)
         .map(|_| InputRefusal::ProjectLocked.english())
-}
-
-/// The kind of a replacement source.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SourceKind {
-    Solid,
-    Bars,
-    Media,
-    Device,
-    Network,
-    /// A system audio capture device (AU-011), picked from the server's
-    /// list or typed.
-    SystemAudio,
-    /// A screen or window of the server's desktop (IN-011), picked from
-    /// the server's list.
-    ScreenCapture,
-}
-
-impl SourceKind {
-    const ALL: [Self; 7] = [
-        Self::Solid,
-        Self::Bars,
-        Self::Media,
-        Self::Device,
-        Self::Network,
-        Self::SystemAudio,
-        Self::ScreenCapture,
-    ];
-
-    const fn key(self) -> Msg {
-        match self {
-            Self::Solid => Msg::LcSourceSolid,
-            Self::Bars => Msg::LcSourceBars,
-            Self::Media => Msg::LcSourceMedia,
-            Self::Device => Msg::LcSourceDevice,
-            Self::Network => Msg::LcSourceNetwork,
-            Self::SystemAudio => Msg::KindSystemAudioKey,
-            Self::ScreenCapture => Msg::KindScreenCaptureKey,
-        }
-    }
-
-    const fn hover(self) -> Msg {
-        match self {
-            Self::Solid => Msg::LcSourceSolidHover,
-            Self::Bars => Msg::LcSourceBarsHover,
-            Self::Media => Msg::LcSourceMediaHover,
-            Self::Device => Msg::LcSourceDeviceHover,
-            Self::Network => Msg::LcSourceNetworkHover,
-            Self::SystemAudio => Msg::KindSystemAudioHover,
-            Self::ScreenCapture => Msg::KindScreenCaptureHover,
-        }
-    }
-
-    /// The hover of the kind's text field, for kinds that have one.
-    const fn field_hover(self) -> Option<Msg> {
-        match self {
-            Self::Solid | Self::Bars | Self::SystemAudio | Self::ScreenCapture => None,
-            Self::Media => Some(Msg::LcSourceMediaFieldHover),
-            Self::Device => Some(Msg::LcSourceDeviceFieldHover),
-            Self::Network => Some(Msg::LcSourceNetworkFieldHover),
-        }
-    }
 }
 
 /// The open Replace source dialog.
@@ -417,20 +160,6 @@ impl ReplaceDraft {
             }
         })
     }
-}
-
-/// The open Categories dialog: the edited list and the new-category field.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CategoriesDraft {
-    pub(crate) rows: Vec<InputCategoryStatus>,
-    pub(crate) new_name: String,
-}
-
-/// The open Import files dialog.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ImportDraft {
-    pub(crate) text: String,
-    pub(crate) focus_pending: bool,
 }
 
 /// Console-local lifecycle state: the bank filter and the open dialogs.
