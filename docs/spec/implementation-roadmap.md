@@ -211,6 +211,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   membership/names and stale/clip labels, monitor routing/height/caption/
   freshness helpers,
   top-bar on-air summaries and queued-notice coalescing/localization,
+  one-line status selection across refusal remainder, uncertainty, notice
+  and connection tone,
   bounded toast queue observation with locale-worded refusals, keyed
   replacement, expiry and per-command uncertainties,
   undo/redo history availability, labels and padlock state, edit-lock
@@ -359,7 +361,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   module while its `StudioIntent` and keyboard-shortcut adapters stay in
   egui. The bounded toast queue and `TerminalUncertaintyNotice` are
   `fm_ui_model::toast_queue::*`, re-exported through the egui toasts module
-  while frame-state observation and drawing stay in egui. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
+  while frame-state observation and drawing stay in egui. Status-line
+  selection over error/refusal remainder, uncertainties, notices and
+  connection state is `fm_ui_model::chrome_presentation::status_message`
+  (`StatusInput`/`StatusTone`), with egui mapping the tone to its palette.
+  Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
   discovery and thread plumbing, and remaining panel/form presentation
   helpers and mixer state adapters; there is still one session, one
   pending-command queue and one reducer.
@@ -387,7 +393,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 623 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 624 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

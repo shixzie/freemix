@@ -8,7 +8,9 @@ use egui::{
 #[cfg(test)]
 use fm_protocol::StreamRealizedState;
 pub(crate) use fm_ui_model::chrome_presentation::OnAir;
-use fm_ui_model::chrome_presentation::on_air as model_on_air;
+use fm_ui_model::chrome_presentation::{
+    StatusInput, StatusTone, on_air as model_on_air, status_message as model_status_message,
+};
 use fm_ui_model::production_clock_workflow::{format_utc_clock, utc_clock_hover};
 
 use crate::health::HealthItem;
@@ -20,8 +22,8 @@ use crate::theme::{
 };
 use crate::toasts::{Toast, ToastKind};
 use crate::{
-    HistoryVerb, PadlockToggle, REDO_SHORTCUT, StudioConnectionStatus, StudioIntent, StudioUiState,
-    UNDO_SHORTCUT, edit_history_availability, edit_lock_summary, padlock_toggle,
+    HistoryVerb, PadlockToggle, REDO_SHORTCUT, StudioIntent, StudioUiState, UNDO_SHORTCUT,
+    edit_history_availability, edit_lock_summary, padlock_toggle,
 };
 
 pub(crate) fn on_air(state: &StudioUiState) -> OnAir {
@@ -911,74 +913,34 @@ fn bar_divider(ui: &mut Ui) {
 
 /// Picks the most important one-line status message.
 pub(crate) fn status_message(l: Locale, state: &StudioUiState) -> (String, Color32) {
-    if let Some(error) = &state.error {
-        // A refusal the console words itself replaces its own line of the
-        // error; anything else joined onto that error still shows.
-        if let Some((refusal, rest)) = state
-            .command_refusals
-            .iter()
-            .rev()
-            .filter(|refusal| refusal.is_localized())
-            .find_map(|refusal| Some((refusal, refusal.remainder_of(error)?)))
-        {
-            let mut message = refusal.text(l, state.view.as_ref());
-            if let Some(rest) = rest {
-                message.push_str("; ");
-                message.push_str(&crate::l10n::host_message(l, &rest));
-            }
-            return (
-                l.format(Msg::StatusError, &[("message", Arg::Str(&message))]),
-                ERROR,
-            );
-        }
-        return (
-            l.format(
-                Msg::StatusError,
-                &[("message", Arg::Str(&crate::l10n::host_message(l, error)))],
-            ),
-            ERROR,
-        );
-    }
-    if let Some(uncertainty) = state.terminal_uncertainties.last() {
-        return (
-            l.format(
-                Msg::StatusUncertain,
-                &[
-                    ("count", Arg::from(state.terminal_uncertainties.len())),
-                    ("command", Arg::Str(&uncertainty.command_id)),
-                ],
-            ),
-            AMBER,
-        );
-    }
-    if let Some(notice) = state.notice.as_ref().or(state.external_notice.as_ref()) {
-        return (
-            l.format(
-                Msg::StatusNotice,
-                &[(
-                    "message",
-                    Arg::Str(&crate::toasts::localize_notice(l, notice)),
-                )],
-            ),
-            AMBER,
-        );
-    }
-    let idle = match state.connection_status {
-        StudioConnectionStatus::Ready => Msg::StatusIdleReady,
-        StudioConnectionStatus::ProtocolMismatch => Msg::StatusIdleProtocol,
-        StudioConnectionStatus::Failed => Msg::StatusIdleFailed,
-        StudioConnectionStatus::Disconnected => Msg::StatusIdleDisconnected,
-        StudioConnectionStatus::Launching
-        | StudioConnectionStatus::Connecting
-        | StudioConnectionStatus::Synchronizing
-        | StudioConnectionStatus::Backoff => Msg::StatusIdleWaiting,
+    let message = model_status_message(
+        l,
+        &StatusInput {
+            error: state.error.as_deref(),
+            command_refusals: &state.command_refusals,
+            view: state.view.as_ref(),
+            uncertainty_count: state.terminal_uncertainties.len(),
+            last_uncertainty_command: state
+                .terminal_uncertainties
+                .last()
+                .map(|notice| notice.command_id.as_str()),
+            notice: state.notice.as_deref(),
+            external_notice: state.external_notice.as_deref(),
+            connection_status: state.connection_status,
+        },
+    );
+    let color = match message.tone {
+        StatusTone::Error => ERROR,
+        StatusTone::Warning => AMBER,
+        StatusTone::Idle => muted_color(),
     };
-    (l.text(idle).to_owned(), muted_color())
+    (message.text, color)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StudioConnectionStatus;
 
     #[test]
     fn utc_clock_wraps_days() {
