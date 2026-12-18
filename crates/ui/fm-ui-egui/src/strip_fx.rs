@@ -21,6 +21,8 @@ use egui::{
     Align2, Color32, CornerRadius, DragValue, FontFamily, FontId, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2,
 };
+#[cfg(test)]
+use fm_types::strip_dsp::StripDspPreset;
 use fm_types::strip_dsp::{
     EqBandKind, MAX_COMPRESSOR_KNEE_MILLIDB, MAX_COMPRESSOR_MAKEUP_MILLIDB,
     MAX_COMPRESSOR_RATIO_MILLI, MAX_DELAY_US, MAX_EQ_FREQUENCY_HZ, MAX_EQ_GAIN_MILLIDB,
@@ -29,12 +31,16 @@ use fm_types::strip_dsp::{
     MIN_COMPRESSOR_RATIO_MILLI, MIN_COMPRESSOR_THRESHOLD_MILLIDB, MIN_EQ_FREQUENCY_HZ,
     MIN_EQ_Q_MILLI, MIN_EXPANDER_RATIO_MILLI, MIN_EXPANDER_THRESHOLD_MILLIDB,
     MIN_GATE_THRESHOLD_MILLIDB, MIN_HIGH_PASS_HZ, MIN_LIMITER_CEILING_MILLIDB, MIN_TIME_US,
-    StripDsp, StripDspPreset, StripDspTarget,
+    StripDsp, StripDspTarget,
 };
 use fm_ui_model::mixer::{
     MAX_GAIN_MILLIDB, MIN_GAIN_MILLIDB, MixerGate, MixerIntent, mixer_availability,
 };
 use fm_ui_model::strip_dsp::{DRAG_SEND_INTERVAL, StripDspBinding, response_db};
+pub(crate) use fm_ui_model::strip_fx_workflow::{
+    PRESETS, gr_readout, kind_name, plugin_status_request_id, preset_name, short_plugin,
+    softclip_millidb, stage_summary, trim_millidb,
+};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
@@ -67,15 +73,6 @@ const BAND_COLORS: [Color32; 5] = [
     Color32::from_rgb(82, 168, 232),
     Color32::from_rgb(178, 124, 232),
 ];
-/// The presets in menu order.
-const PRESETS: [StripDspPreset; 5] = [
-    StripDspPreset::Flat,
-    StripDspPreset::Voice,
-    StripDspPreset::Podcast,
-    StripDspPreset::Music,
-    StripDspPreset::Master,
-];
-
 /// The FX window's local state: the chain it edits, the copied chain, and
 /// when its plugin status was last asked for.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -143,65 +140,6 @@ impl StripFxPanel {
     }
 }
 
-/// The name of a preset in the console language.
-pub(crate) fn preset_name(l: Locale, preset: StripDspPreset) -> &'static str {
-    l.text(match preset {
-        StripDspPreset::Flat => Msg::FxPresetFlat,
-        StripDspPreset::Voice => Msg::FxPresetVoice,
-        StripDspPreset::Podcast => Msg::FxPresetPodcast,
-        StripDspPreset::Music => Msg::FxPresetMusic,
-        StripDspPreset::Master => Msg::FxPresetMaster,
-    })
-}
-
-/// The chain's engaged stages in processing order: `DLY`, `POL`, `HPF`,
-/// `EQ`, `GATE`, `EXP`, `COMP`, and `LIM`, space separated, `BYPASS` for a
-/// bypassed chain, or `-` when every stage is off.
-pub(crate) fn stage_summary(chain: &StripDsp) -> String {
-    if chain.bypass {
-        return "BYPASS".to_owned();
-    }
-    let mut stages = Vec::new();
-    if chain.delay.enabled {
-        stages.push("DLY");
-    }
-    if chain.invert_polarity {
-        stages.push("POL");
-    }
-    if chain.high_pass.enabled {
-        stages.push("HPF");
-    }
-    if chain.eq.enabled {
-        stages.push("EQ");
-    }
-    if chain.gate.enabled {
-        stages.push("GATE");
-    }
-    if chain.expander.enabled {
-        stages.push("EXP");
-    }
-    if chain.compressor.enabled {
-        stages.push("COMP");
-    }
-    if chain.limiter.enabled {
-        stages.push("LIM");
-    }
-    if stages.is_empty() {
-        "-".to_owned()
-    } else {
-        stages.join(" ")
-    }
-}
-
-fn kind_name(l: Locale, kind: EqBandKind) -> &'static str {
-    l.text(match kind {
-        EqBandKind::LowShelf => Msg::FxKindLowShelf,
-        EqBandKind::Peak => Msg::FxKindPeak,
-        EqBandKind::HighShelf => Msg::FxKindHighShelf,
-    })
-}
-
-/// The strip name the window title shows.
 fn target_name(l: Locale, state: &StudioUiState, target: StripDspTarget) -> String {
     match target {
         StripDspTarget::Master => l.text(Msg::FxMasterName).to_owned(),
@@ -511,40 +449,6 @@ fn whole_hz(frequency_hz: f64, (low, high): (u32, u32)) -> u32 {
 
 /// The EQ response display with its draggable band and high-pass points.
 #[allow(clippy::too_many_lines)] // one painter pass and its handles
-/// The request id a target's plugin status answer carries.
-fn plugin_status_request_id(target: StripDspTarget) -> String {
-    match target {
-        StripDspTarget::Master => "plugin-status-master".to_owned(),
-        StripDspTarget::Input(input) => format!("plugin-status-{input}"),
-        StripDspTarget::Aux(bus) => format!("plugin-status-aux-{}", bus.letter()),
-    }
-}
-
-/// The saved trim level in a reference slot, when the slot is a trim.
-fn trim_millidb(slot: &fm_protocol::PluginChainSlot) -> Option<i32> {
-    if slot.plugin != fm_plugin_host_api_ids::TRIM {
-        return None;
-    }
-    match slot.state.as_slice() {
-        [] => Some(0),
-        [a, b, c, d] => Some(i32::from_le_bytes([*a, *b, *c, *d])),
-        _ => None,
-    }
-}
-
-/// A soft clipper's saved threshold in millidB, or `None` when the slot is
-/// another plugin or its state is not one little-endian `i32`.
-fn softclip_millidb(slot: &fm_protocol::PluginChainSlot) -> Option<i32> {
-    if slot.plugin != fm_plugin_host_api_ids::SOFTCLIP {
-        return None;
-    }
-    match slot.state.as_slice() {
-        [] => Some(0),
-        [a, b, c, d] => Some(i32::from_le_bytes([*a, *b, *c, *d])),
-        _ => None,
-    }
-}
-
 fn send_plugin_chain(
     state: &StudioUiState,
     target: StripDspTarget,
@@ -569,12 +473,6 @@ fn send_plugin_chain(
             },
         ));
     }
-}
-
-/// The reference plugin identifiers the wire reports, without the shared
-/// `freemix.reference.` prefix where there is one.
-fn short_plugin(plugin: &str) -> &str {
-    plugin.strip_prefix("freemix.reference.").unwrap_or(plugin)
 }
 
 /// The PLUGINS section: the target's ordered reference slots, bypass,
@@ -779,13 +677,6 @@ fn draw_plugins(
             }
         });
     }
-}
-
-/// The reference identifiers the UI offers, mirrored from the protocol's
-/// wire names (the daemon reports the authoritative list beside the chain).
-mod fm_plugin_host_api_ids {
-    pub(super) const TRIM: &str = "freemix.reference.trim";
-    pub(super) const SOFTCLIP: &str = "freemix.reference.softclip";
 }
 
 #[allow(clippy::too_many_lines)] // one curve, its bands, and its keys
@@ -1238,18 +1129,6 @@ fn stage_key(ui: &mut Ui, on: &mut bool, stage: Msg, (enabled, reason): (bool, &
 
 /// A horizontal gain-reduction meter: the reduction grows from the left
 /// in amber, red past 12 dB.
-/// A gain reduction readout with one decimal: `-3.5 dB`, and `0.0 dB` (not
-/// `-0.0 dB`) while the stage reduces less than 0.05 dB.
-fn gr_readout(l: Locale, reduction_millidb: u32) -> String {
-    let tenths = reduction_millidb.saturating_add(50) / 100;
-    let value = l.decimal(f64::from(tenths) / 10.0, 1);
-    if tenths == 0 {
-        format!("{value} dB")
-    } else {
-        format!("-{value} dB")
-    }
-}
-
 /// Room for the `GR` legend at the left of a gain reduction meter.
 const GR_LEGEND_WIDTH: f32 = 20.0;
 
