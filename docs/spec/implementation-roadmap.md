@@ -192,7 +192,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   tile menu notes, health-strip throughput tracking, lamp assembly and feed/meter/stream/disk
   lamp wording, title
   locations/display names, operation/rejection
-  wording and field validation text, media speed/state/track labels, output
+  wording, field validation text, title air-state/empty-state/access decisions
+  and blocked-operation reasons, media speed/state/track labels, output
   row clause trimming and extras layout geometry, script run failure-detail
   extraction and localized fault-detail wording, script save/remove/run gate
   decisions and run validation, Scripts window draft/echo/failure/last-run
@@ -367,7 +368,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 596 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 598 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,

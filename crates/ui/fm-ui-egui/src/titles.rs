@@ -21,6 +21,7 @@ use egui::{
 };
 use fm_protocol::{TitleFieldValue, WireTitleFieldId};
 use fm_types::InputId;
+use fm_ui_model::ClientView;
 use fm_ui_model::title_draft_workflow::{
     CrawlAlignmentDraft, CrawlConfigDraft, CrawlModeDraft, parse_title_row_cursor_draft,
     parse_title_row_draft, preview_bound_text, row_preview_text,
@@ -34,11 +35,12 @@ use fm_ui_model::title_editor::{
 };
 pub(crate) use fm_ui_model::title_presentation::title_display_name;
 use fm_ui_model::title_presentation::{
-    TitleLocation, field_error_text, field_type_label, location_text, operation_label,
-    rejected_text, title_location, view_channel_busy,
+    TitleAirState, TitleLocation, blocked_reason as model_blocked_reason, field_error_text,
+    field_type_label, location_text, operation_label, rejected_text,
+    title_access as model_title_access, title_air_state, title_location,
+    titles_empty_text as model_titles_empty_text, view_channel_busy,
 };
 use fm_ui_model::title_workflow::{TitleGate, TitleIntent, TitleRefusal, TitleState};
-use fm_ui_model::{ClientView, ControlPermission};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
@@ -289,16 +291,12 @@ fn push_title_intent(
 /// synchronized state; the edit and air permissions survive a disconnect
 /// (`previous`) so the operator can keep typing while Studio reconnects.
 pub(crate) fn title_access(state: &StudioUiState, previous: TitleAccess) -> TitleAccess {
-    let ready = title_gate(state).base_refusal().is_none() && state.project_state.is_some();
-    if ready {
-        TitleAccess::new(
-            true,
-            state.title_access.can_edit(),
-            state.title_access.can_air(),
-        )
-    } else {
-        TitleAccess::new(false, previous.can_edit(), previous.can_air())
-    }
+    model_title_access(
+        title_gate(state),
+        state.project_state.is_some(),
+        state.title_access,
+        previous,
+    )
 }
 
 impl TitlesPanel {
@@ -2571,11 +2569,12 @@ impl TitlesPanel {
 
 /// The empty-state title and detail when the editor knows no titles.
 pub(crate) fn titles_empty_text(state: &StudioUiState) -> (Msg, Msg) {
-    match &state.project_state {
-        None => (Msg::TitlesNone, Msg::TitlesNotSynced),
-        Some(project) if !project.titles().is_empty() => (Msg::TitlesNone, Msg::TitlesWaiting),
-        Some(_) => (Msg::TitlesNone, Msg::TitlesNoneDetail),
-    }
+    model_titles_empty_text(
+        state
+            .project_state
+            .as_ref()
+            .map(fm_ui_model::ProjectState::titles),
+    )
 }
 
 /// A title's air state from the desired and confirmed routing.
@@ -2615,42 +2614,10 @@ pub(crate) fn title_air_badge(
     title: InputId,
     desired_on_air: bool,
 ) -> TitleAirBadge {
-    let Some(view) = view else {
-        return if desired_on_air {
-            TitleAirBadge::OnAir
-        } else {
-            TitleAirBadge::Off
-        };
-    };
-    let manual = match view.switcher.desired_manual_transition {
-        fm_ui_model::ManualTransitionStatus::Active(transition) => {
-            transition.from == title || transition.to == title
-        }
-        fm_ui_model::ManualTransitionStatus::Inactive => false,
-    };
-    let desired_active = view.switcher.desired.program == title
-        || manual
-        || view
-            .desired_overlays
-            .iter()
-            .any(|overlay| overlay.active && overlay.source == Some(title));
-    let realized_manual = match view.switcher.realized_manual_transition {
-        fm_ui_model::ManualTransitionStatus::Active(transition) => {
-            transition.from == title || transition.to == title
-        }
-        fm_ui_model::ManualTransitionStatus::Inactive => false,
-    };
-    let realized_shown = view.switcher.realized.program == title
-        || realized_manual
-        || view.realized_overlays.iter().any(|overlay| {
-            overlay.source == Some(title) && (overlay.active || overlay.opacity > 0)
-        });
-    if desired_active {
-        TitleAirBadge::OnAir
-    } else if desired_on_air || realized_shown {
-        TitleAirBadge::Clearing
-    } else {
-        TitleAirBadge::Off
+    match title_air_state(view, title, desired_on_air) {
+        TitleAirState::OnAir => TitleAirBadge::OnAir,
+        TitleAirState::Clearing => TitleAirBadge::Clearing,
+        TitleAirState::Off => TitleAirBadge::Off,
     }
 }
 
@@ -2662,43 +2629,7 @@ pub(crate) fn blocked_reason(
     operation: TitleOperation,
     state: &StudioUiState,
 ) -> &'static str {
-    let gate = title_gate(state);
-    match blocked {
-        TitleBlocked::NotReady => {
-            let permission = match operation {
-                TitleOperation::Save | TitleOperation::Update => ControlPermission::EditProject,
-                TitleOperation::Take | TitleOperation::OffAir => ControlPermission::Transition,
-            };
-            gate.permission_refusal(permission)
-                .map_or(Msg::ReasonStateDisallows.en(), |refusal| refusal.english())
-        }
-        TitleBlocked::NotPermitted => match operation {
-            TitleOperation::Save | TitleOperation::Update => gate
-                .permission_refusal(ControlPermission::EditProject)
-                .map_or(Msg::ReasonNoEditProject.en(), |refusal| refusal.english()),
-            TitleOperation::Take => {
-                if gate
-                    .permission_refusal(ControlPermission::Transition)
-                    .is_some()
-                {
-                    Msg::ReasonNoTransition.en()
-                } else {
-                    Msg::ReasonNoEditProject.en()
-                }
-            }
-            TitleOperation::OffAir => gate
-                .permission_refusal(ControlPermission::Transition)
-                .map_or(Msg::ReasonNoTransition.en(), |refusal| refusal.english()),
-        },
-        TitleBlocked::Pending => TitleRefusal::Pending.english(),
-        TitleBlocked::Stale => Msg::TitleBlockedStale.en(),
-        TitleBlocked::InvalidDraft => Msg::TitleBlockedInvalid.en(),
-        TitleBlocked::ContentTooLarge => Msg::TitleRejTooLarge.en(),
-        TitleBlocked::NotPreviewed => Msg::TitleBlockedNotPreviewed.en(),
-        TitleBlocked::NoChanges => Msg::TitleBlockedNoChanges.en(),
-        TitleBlocked::OnAir => TitleRefusal::OnAir.english(),
-        TitleBlocked::OffAir => TitleRefusal::OffAir.english(),
-    }
+    model_blocked_reason(title_gate(state), blocked, operation)
 }
 
 fn swatch_color(value: &TitleFieldValue) -> Color32 {
