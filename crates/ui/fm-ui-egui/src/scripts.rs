@@ -40,6 +40,9 @@ use fm_protocol::{
     ScriptRunStatus, ScriptStatus,
 };
 
+use fm_ui_model::script_presentation::{
+    failure_detail, fault_detail_text as model_fault_detail_text,
+};
 use fm_ui_model::script_workflow::{
     ScriptContext, ScriptDraft, ScriptGate, ScriptIntent as ScriptWorkflowIntent, ScriptRefusal,
     ScriptRunTable, ScriptSourcePreview,
@@ -205,16 +208,6 @@ pub(crate) struct RunFailure {
     /// Why the server refused the run, from its English refusal text (for
     /// a refused action, the action's own refusal), when it says.
     pub(crate) detail: Option<String>,
-}
-
-/// The reason in a refused run's English refusal text
-/// (`script 3 stopped at line 4:1: action refused: <reason>`), if any.
-fn failure_detail(message: &str) -> Option<String> {
-    let (_, stop) = message.split_once(" stopped at ")?;
-    let mut parts = stop.splitn(3, ": ");
-    let (_at, _kind) = (parts.next()?, parts.next()?);
-    let detail = parts.next()?.trim();
-    (!detail.is_empty()).then(|| detail.to_owned())
 }
 
 /// What the window reports about a script's last run.
@@ -1153,30 +1146,13 @@ fn draw_run_status(
 }
 
 /// "The server said: …" for the refusal that ended a deferred script part
-/// or cue action (Protocol 2.63): a typed reason worded in the console
-/// language, else the server's English message. A `script_failed` reason
-/// (a cue's script step) says less than its message, which names the
-/// script's refused action, so the message is shown for it.
+/// or cue action (Protocol 2.63), worded in the console language.
 pub(crate) fn fault_detail_text(
     l: l10n::Locale,
     state: &StudioUiState,
     detail: &fm_protocol::FaultDetail,
 ) -> String {
-    let text = match &detail.reason {
-        Some(reason) if !matches!(reason, RefusalReason::ScriptFailed { .. }) => {
-            let names = |input: u128| {
-                let input = fm_types::InputId::new(core::num::NonZeroU128::new(input)?);
-                let view = state.view.as_ref()?;
-                view.inputs
-                    .iter()
-                    .position(|candidate| *candidate == input)
-                    .and_then(|index| view.input_names.get(index).cloned())
-            };
-            fm_ui_model::i18n::refusal_reason_text(l, reason, &names)
-        }
-        _ => detail.message.clone(),
-    };
-    l.format(Msg::ScriptFailureDetail, &[("detail", Arg::Str(&text))])
+    model_fault_detail_text(l, state.view.as_ref(), detail)
 }
 
 #[cfg(test)]
