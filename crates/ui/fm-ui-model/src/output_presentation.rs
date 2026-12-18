@@ -15,6 +15,7 @@ use fm_protocol::{
 
 use crate::health_presentation::HealthTone;
 use crate::i18n::{Arg, FailedOutput, Locale, Msg};
+use crate::output_workflow::StreamAction;
 use crate::switching::StudioConnectionStatus;
 use crate::{ClientView, StreamStatus};
 
@@ -435,6 +436,19 @@ pub fn stream_stats_text(
     lines.join("\n")
 }
 
+/// Operator-facing description of one stream action.
+#[must_use]
+pub fn stream_action_text(l: Locale, action: StreamAction, name: &str) -> String {
+    l.format(
+        match action {
+            StreamAction::Start(_) => Msg::StartStreamTarget,
+            StreamAction::Stop(_) => Msg::StopStreamTarget,
+            StreamAction::Retry(_) => Msg::StreamRetryHover,
+        },
+        &[("name", Arg::Str(name))],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use fm_protocol::{
@@ -653,5 +667,28 @@ mod tests {
         assert_eq!(narrow.right - narrow.left, 32.0);
         assert_eq!(narrow.right, 276.0);
         assert_eq!(narrow.left, 244.0);
+    }
+
+    #[test]
+    fn stream_action_text_words_start_stop_and_retry() {
+        let target = WireStreamTargetId::new(core::num::NonZeroU128::new(2).unwrap());
+        let en = Locale::ENGLISH;
+        assert_eq!(
+            stream_action_text(en, StreamAction::Start(target), "Twitch"),
+            "Start stream target \"Twitch\""
+        );
+        assert_eq!(
+            stream_action_text(en, StreamAction::Stop(target), "Twitch"),
+            "Stop stream target \"Twitch\""
+        );
+        assert_eq!(
+            stream_action_text(en, StreamAction::Retry(target), "Twitch"),
+            "Reconnect \"Twitch\" now instead of waiting for its next retry"
+        );
+        let es = Locale::new(Language::Spanish);
+        assert_ne!(
+            stream_action_text(es, StreamAction::Retry(target), "Twitch"),
+            stream_action_text(en, StreamAction::Retry(target), "Twitch")
+        );
     }
 }

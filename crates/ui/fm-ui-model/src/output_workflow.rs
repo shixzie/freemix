@@ -19,9 +19,10 @@ use core::num::NonZeroU128;
 use std::collections::BTreeSet;
 
 use fm_protocol::{
-    CommandPayload, MAX_STREAM_TARGET_ENDPOINT_BYTES, MAX_STREAM_TARGETS, RecorderRealizedState,
-    SecretEdit, StreamTargetConfig, StreamTargetEntry, StreamTargetProtocol, WireOutputId,
-    WireRecorderSlot, WireStreamTargetId, srt_passphrase_is_valid, stream_key_is_valid,
+    CommandPayload, CueListStatus, MAX_STREAM_TARGET_ENDPOINT_BYTES, MAX_STREAM_TARGETS,
+    RecorderRealizedState, SecretEdit, StreamTargetConfig, StreamTargetEntry, StreamTargetProtocol,
+    WireCueAction, WireOutputId, WireRecorderSlot, WireStreamTargetId, srt_passphrase_is_valid,
+    stream_key_is_valid,
 };
 
 use crate::i18n::{Locale, Msg};
@@ -1553,6 +1554,100 @@ fn validate_srt_passphrase_edit(
         SecretEdit::Set(_) => Err(OutputRefusal::InvalidSrtPassphrase),
         SecretEdit::Keep | SecretEdit::Clear => Ok(()),
     }
+}
+
+/// Every destination a cue list starts or stops.
+#[must_use]
+pub fn stream_cue_targets(lists: &[CueListStatus]) -> Vec<WireStreamTargetId> {
+    let mut targets = Vec::new();
+    for list in lists {
+        for cue in &list.spec.cues {
+            for action in &cue.actions {
+                if let WireCueAction::Stream { target, .. } = action
+                    && !targets.contains(target)
+                {
+                    targets.push(*target);
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// Validates one requested stream action against the session gates, the
+/// replicated roster, and the addressed target's authoritative desired flag,
+/// returning it only when the current state permits exactly that action.
+#[must_use]
+pub fn stream_action(
+    gate: OutputGate,
+    streams: &[StreamStatus],
+    workflow: &StreamWorkflowState,
+    requested: StreamAction,
+) -> Option<StreamAction> {
+    gate.resolve_stream_in_roster(Some(streams), workflow, requested)
+        .ok()
+}
+
+/// Validates one group action: the session gates, no group command still
+/// unresolved, and at least one destination it would change.
+#[must_use]
+pub fn stream_group_action(
+    gate: OutputGate,
+    streams: &[StreamStatus],
+    workflow: &StreamWorkflowState,
+    requested: StreamGroupAction,
+) -> Option<StreamGroupAction> {
+    stream_group_unavailable_reason(gate, streams, workflow, requested)
+        .is_none()
+        .then_some(requested)
+}
+
+/// Why a stream group action is unavailable, or `None` when it is available.
+#[must_use]
+pub fn stream_group_unavailable_reason(
+    gate: OutputGate,
+    streams: &[StreamStatus],
+    workflow: &StreamWorkflowState,
+    requested: StreamGroupAction,
+) -> Option<&'static str> {
+    gate.resolve_stream_group_in_roster(Some(streams), workflow, requested)
+        .err()
+        .map(OutputRefusal::english)
+}
+
+/// The first reason the offered Start/Stop action for `stream` is
+/// unavailable, using `fallback` when no pending command explains it.
+#[must_use]
+pub fn stream_unavailable_reason(
+    gate: OutputGate,
+    workflow: &StreamWorkflowState,
+    stream: &StreamStatus,
+    fallback: &'static str,
+) -> &'static str {
+    let target = WireStreamTargetId::new(stream.target);
+    if gate.streaming_refusal().is_none() && workflow.is_pending(target) {
+        Msg::ReasonStreamPending.en()
+    } else {
+        fallback
+    }
+}
+
+/// The first reason Retry for `stream` is unavailable, using `fallback` when
+/// the session refuses streaming before the target's state is considered.
+#[must_use]
+pub fn retry_unavailable_reason(
+    gate: OutputGate,
+    workflow: &StreamWorkflowState,
+    stream: &StreamStatus,
+    fallback: &'static str,
+) -> &'static str {
+    if gate.streaming_refusal().is_some() {
+        return fallback;
+    }
+    let target = WireStreamTargetId::new(stream.target);
+    workflow
+        .retry_refusal(target, stream.desired_running)
+        .map_or(Msg::ReasonStateDisallows.en(), OutputRefusal::english)
 }
 
 #[cfg(test)]
@@ -3165,5 +3260,106 @@ mod tests {
             stream_endpoint_problem(StreamTargetProtocol::Rtmp, ""),
             Some(Msg::StreamErrEndpointEmpty)
         );
+    }
+    #[test]
+    fn stream_actions_groups_and_cue_targets_follow_pending_state() {
+        let roster = vec![stream(1, "One", true), stream(2, "Two", false)];
+        let ready = OutputGate {
+            connection_status: StudioConnectionStatus::Ready,
+            has_view: true,
+            can_transition: true,
+            can_edit_project: true,
+            project_locked: false,
+        };
+        let workflow = StreamWorkflowState::default();
+        assert_eq!(
+            stream_action(ready, &roster, &workflow, StreamAction::Retry(target(1))),
+            Some(StreamAction::Retry(target(1)))
+        );
+        assert_eq!(
+            stream_action(ready, &roster, &workflow, StreamAction::Retry(target(2))),
+            None
+        );
+        assert_eq!(
+            retry_unavailable_reason(ready, &workflow, &roster[1], "fallback"),
+            Msg::ReasonStreamNotStarted.en()
+        );
+        let pending = StreamWorkflowState::new(vec![target(1)], false, Vec::new());
+        assert_eq!(
+            stream_action(ready, &roster, &pending, StreamAction::Retry(target(1))),
+            None
+        );
+        assert_eq!(
+            retry_unavailable_reason(ready, &pending, &roster[0], "fallback"),
+            Msg::ReasonStreamPending.en()
+        );
+        assert_eq!(
+            stream_unavailable_reason(ready, &pending, &roster[0], "fallback"),
+            Msg::ReasonStreamPending.en()
+        );
+        assert_eq!(
+            stream_unavailable_reason(ready, &workflow, &roster[0], "fallback"),
+            "fallback"
+        );
+        let refused = OutputGate {
+            can_transition: false,
+            ..ready
+        };
+        assert_eq!(
+            retry_unavailable_reason(refused, &pending, &roster[0], "fallback"),
+            "fallback"
+        );
+        assert_eq!(
+            stream_group_action(ready, &roster, &workflow, StreamGroupAction::StartAll),
+            Some(StreamGroupAction::StartAll)
+        );
+        let all_running = vec![stream(1, "One", true), stream(2, "Two", true)];
+        assert_eq!(
+            stream_group_unavailable_reason(
+                ready,
+                &all_running,
+                &workflow,
+                StreamGroupAction::StartAll
+            ),
+            Some(Msg::ReasonAllStreamsStarted.en())
+        );
+        let group_pending = StreamWorkflowState::new(Vec::new(), true, Vec::new());
+        assert_eq!(
+            stream_group_unavailable_reason(
+                ready,
+                &roster,
+                &group_pending,
+                StreamGroupAction::StartAll
+            ),
+            Some(Msg::ReasonStreamGroupPending.en())
+        );
+        let cue_lists = vec![fm_protocol::CueListStatus {
+            id: 1,
+            spec: fm_protocol::CueListSpec {
+                name: "List".into(),
+                cues: vec![
+                    fm_protocol::WireCue {
+                        id: 1,
+                        name: "One".into(),
+                        auto_follow: false,
+                        actions: vec![WireCueAction::Stream {
+                            target: target(9),
+                            start: true,
+                        }],
+                    },
+                    fm_protocol::WireCue {
+                        id: 2,
+                        name: "Two".into(),
+                        auto_follow: false,
+                        actions: vec![WireCueAction::Stream {
+                            target: target(9),
+                            start: false,
+                        }],
+                    },
+                ],
+            },
+            state: fm_protocol::CueRunStatus::default(),
+        }];
+        assert_eq!(stream_cue_targets(&cue_lists), vec![target(9)]);
     }
 }

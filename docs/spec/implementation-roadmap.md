@@ -190,8 +190,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   cue action-kind round-tripping/labels and fresh action defaults, input-bank
   grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
   tile menu notes, health-strip throughput tracking, lamp assembly and
-  feed/meter/stream/disk lamp wording, media transport/settings and playlist
-  blocked gate adapters, title
+  feed/meter/stream/disk lamp wording, media transport/settings, playlist and
+  stream-control blocked-gate/action adapters, title
   locations/display names, operation/rejection
   wording, field validation text, title air-state/empty-state/access decisions
   and blocked-operation reasons, media speed/state/track labels, output
@@ -369,7 +369,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 600 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 602 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,
