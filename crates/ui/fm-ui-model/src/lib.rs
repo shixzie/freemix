@@ -90,6 +90,7 @@ pub mod shortcuts;
 pub mod still_input_workflow;
 pub mod strip_dsp;
 pub mod switching;
+pub mod system_audio_workflow;
 pub mod title_animation;
 pub mod title_editor;
 pub mod title_workflow;

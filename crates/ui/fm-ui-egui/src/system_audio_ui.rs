@@ -17,9 +17,8 @@
 
 use egui::{Color32, ComboBox, RichText, Ui};
 use fm_protocol::{
-    MAX_SYSTEM_AUDIO_DEVICE_BYTES, SystemAudioBackend, SystemAudioConfig, SystemAudioDevice,
-    SystemAudioEntry, SystemAudioInventory, SystemAudioState, SystemAudioStatus,
-    default_system_audio_device,
+    MAX_SYSTEM_AUDIO_DEVICE_BYTES, SystemAudioBackend, SystemAudioDevice, SystemAudioInventory,
+    SystemAudioStatus, default_system_audio_device,
 };
 
 use crate::StudioUiState;
@@ -27,199 +26,14 @@ use crate::gating::Hint;
 use crate::input_bank::edit_project_refusal;
 use crate::input_catalogue::kind_key;
 use crate::l10n::{Arg, Locale, Msg};
-use crate::network_stream_ui::{
-    FieldProblem, field_error, hint_slot, mark_invalid, section_heading_with,
-};
+use crate::network_stream_ui::{field_error, hint_slot, mark_invalid, section_heading_with};
 use crate::theme::{AMBER, ERROR, muted_color, section_label};
 
-/// The system audio form of the Add input dialog.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct SystemAudioDraft {
-    pub(crate) backend: SystemAudioBackend,
-    pub(crate) device: String,
-    /// The operator typed the device; a backend change no longer suggests
-    /// one.
-    pub(crate) device_edited: bool,
-}
-
-impl Default for SystemAudioDraft {
-    fn default() -> Self {
-        let backend = SystemAudioBackend::Pulse;
-        Self {
-            backend,
-            device: default_system_audio_device(backend).to_owned(),
-            device_edited: false,
-        }
-    }
-}
-
-/// The form field a problem belongs to: the device is the only one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SystemAudioField {
-    Device,
-}
-
-impl SystemAudioField {
-    pub(crate) const fn label(self) -> Msg {
-        match self {
-            Self::Device => Msg::SaDevice,
-        }
-    }
-}
-
-/// What the device picker shows chosen.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum DeviceChoice<'a> {
-    /// The audio system's default device.
-    Default,
-    /// A device the server listed.
-    Listed(&'a SystemAudioDevice),
-    /// A typed name the server did not list.
-    Typed,
-}
-
-impl SystemAudioDraft {
-    /// A draft capturing `config`, for editing an input's device.
-    pub(crate) fn of(config: &SystemAudioConfig) -> Self {
-        Self {
-            backend: config.backend,
-            device: config.device.clone(),
-            device_edited: config.device != default_system_audio_device(config.backend),
-        }
-    }
-
-    /// Switches the audio system, choosing its default device unless the
-    /// operator typed or picked another.
-    pub(crate) fn set_backend(&mut self, backend: SystemAudioBackend) {
-        self.backend = backend;
-        if !self.device_edited {
-            default_system_audio_device(backend).clone_into(&mut self.device);
-        }
-    }
-
-    /// What the picker shows chosen, given the server's listed devices.
-    pub(crate) fn choice<'a>(
-        &self,
-        inventory: Option<&'a SystemAudioInventory>,
-    ) -> DeviceChoice<'a> {
-        if self.device == default_system_audio_device(self.backend) {
-            return DeviceChoice::Default;
-        }
-        inventory
-            .and_then(|inventory| {
-                inventory
-                    .devices_of(self.backend)
-                    .find(|device| device.device == self.device)
-            })
-            .map_or(DeviceChoice::Typed, DeviceChoice::Listed)
-    }
-
-    /// Picks the audio system's default device.
-    pub(crate) fn choose_default(&mut self) {
-        default_system_audio_device(self.backend).clone_into(&mut self.device);
-        self.device_edited = false;
-    }
-
-    /// Picks a listed device (and its audio system).
-    pub(crate) fn choose(&mut self, device: &SystemAudioDevice) {
-        self.backend = device.backend;
-        device.device.clone_into(&mut self.device);
-        self.device_edited = true;
-    }
-
-    /// The configuration the daemon would accept, or why not (an English
-    /// catalog reason).
-    pub(crate) fn config(&self) -> Result<SystemAudioConfig, &'static str> {
-        self.checked().map_err(|problem| problem.reason)
-    }
-
-    /// The configuration, or the field to fix and why.
-    pub(crate) fn checked(&self) -> Result<SystemAudioConfig, FieldProblem<SystemAudioField>> {
-        if self.device.is_empty() {
-            return Err(FieldProblem::prompt(
-                SystemAudioField::Device,
-                Msg::SaReasonDeviceEmpty.en(),
-            ));
-        }
-        let config = SystemAudioConfig::new(self.backend, self.device.clone());
-        config.validate().map_err(|_| {
-            FieldProblem::error(SystemAudioField::Device, Msg::SaReasonDeviceInvalid.en())
-        })?;
-        Ok(config)
-    }
-}
-
-const fn backend_text(backend: SystemAudioBackend) -> Msg {
-    match backend {
-        SystemAudioBackend::Pulse => Msg::SaBackendPulse,
-        SystemAudioBackend::Alsa => Msg::SaBackendAlsa,
-    }
-}
-
-/// A listed device as the picker names it: its description (or its name),
-/// then its channels and whether it is an output monitor or the default.
-pub(crate) fn device_label(l: Locale, device: &SystemAudioDevice) -> String {
-    let mut parts = vec![if device.description.is_empty() {
-        device.device.clone()
-    } else {
-        device.description.clone()
-    }];
-    if let Some(channels) = device.channels {
-        parts.push(l.format(
-            Msg::SaTagChannels,
-            &[("count", Arg::from(u64::from(channels)))],
-        ));
-    }
-    if device.monitor {
-        parts.push(l.text(Msg::SaTagMonitor).to_owned());
-    }
-    if device.default {
-        parts.push(l.text(Msg::SaTagDefault).to_owned());
-    }
-    parts.join(" · ")
-}
-
-/// The line over the picker: the listing state for `backend`, and whether
-/// it reads as a problem (amber).
-pub(crate) fn list_line(
-    l: Locale,
-    backend: SystemAudioBackend,
-    inventory: Option<&SystemAudioInventory>,
-) -> (String, bool) {
-    let Some(inventory) = inventory else {
-        return (l.text(Msg::SaListUnknown).to_owned(), false);
-    };
-    if !inventory.supported {
-        return (l.text(Msg::SaListUnsupported).to_owned(), true);
-    }
-    let name = l.text(backend_text(backend));
-    if let Some(error) = inventory.error_of(backend) {
-        return (
-            l.format(
-                Msg::SaListError,
-                &[("backend", Arg::Str(name)), ("error", Arg::Str(error))],
-            ),
-            true,
-        );
-    }
-    let count = inventory.devices_of(backend).count();
-    if count == 0 {
-        return (
-            l.format(Msg::SaListEmpty, &[("backend", Arg::Str(name))]),
-            true,
-        );
-    }
-    (
-        l.format(
-            Msg::SaListCount,
-            &[
-                ("count", Arg::from(count as u64)),
-                ("backend", Arg::Str(name)),
-            ],
-        ),
-        false,
-    )
-}
+use fm_ui_model::network_stream_workflow::StreamBadgeTone;
+use fm_ui_model::system_audio_workflow::system_audio_badge as system_audio_badge_presentation;
+pub(crate) use fm_ui_model::system_audio_workflow::{
+    DeviceChoice, SystemAudioDraft, device_label, list_line, system_audio_details,
+};
 
 /// The device picker: Default device, then the listed devices of the
 /// draft's audio system; a choice fills the device name.
@@ -398,19 +212,16 @@ pub(crate) fn system_audio_badge(
     l: Locale,
     status: &SystemAudioStatus,
 ) -> Option<(String, Color32)> {
-    Some(match status.state {
-        SystemAudioState::Idle => return None,
-        SystemAudioState::Opening => (l.text(Msg::SaBadgeOpening).to_owned(), muted_color()),
-        SystemAudioState::Live => (l.text(Msg::Live).to_owned(), Color32::from_rgb(30, 150, 70)),
-        SystemAudioState::Reopening { attempt, .. } => (
-            l.format(
-                Msg::SaBadgeReopening,
-                &[("attempt", Arg::from(u64::from(attempt)))],
-            ),
-            AMBER,
-        ),
-        SystemAudioState::Failed => (l.text(Msg::ConnFailed).to_owned(), ERROR),
-    })
+    let (text, tone) = system_audio_badge_presentation(l, status)?;
+    Some((
+        text,
+        match tone {
+            StreamBadgeTone::Muted => muted_color(),
+            StreamBadgeTone::Live => Color32::from_rgb(30, 150, 70),
+            StreamBadgeTone::Pending => AMBER,
+            StreamBadgeTone::Fault => ERROR,
+        },
+    ))
 }
 
 /// Paints the system audio badge in the picture's bottom trailing corner.
@@ -425,41 +236,9 @@ pub(crate) fn paint_system_audio_badge(
     }
 }
 
-/// The tile tooltip line for a system audio input: the device and its
-/// audio system, the state, the reopens, and the last error.
-pub(crate) fn system_audio_details(l: Locale, entry: &SystemAudioEntry) -> String {
-    let status = &entry.status;
-    let state = system_audio_badge(l, status)
-        .map_or_else(|| l.text(Msg::NsBadgeIdle).to_owned(), |(text, _)| text);
-    let backend = l.text(backend_text(entry.config.backend));
-    let mut lines = vec![l.format(
-        Msg::SaDetail,
-        &[
-            ("device", Arg::Str(&entry.config.device)),
-            ("backend", Arg::Str(backend)),
-            ("state", Arg::Str(&state)),
-        ],
-    )];
-    if status.reopens > 0 {
-        lines.push(l.format(
-            Msg::SaDetailReopens,
-            &[("count", Arg::from(u64::from(status.reopens)))],
-        ));
-    }
-    if let SystemAudioState::Reopening { next_in_ms, .. } = status.state {
-        lines.push(l.format(
-            Msg::NsDetailNextAttempt,
-            &[("seconds", Arg::from(u64::from(next_in_ms.div_ceil(1_000))))],
-        ));
-    }
-    if let Some(error) = &status.last_error {
-        lines.push(l.format(Msg::CardLastError, &[("error", Arg::Str(error))]));
-    }
-    lines.join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
+    use fm_protocol::{SystemAudioConfig, SystemAudioEntry, SystemAudioState};
     use fm_ui_model::i18n::Language;
 
     use super::*;
