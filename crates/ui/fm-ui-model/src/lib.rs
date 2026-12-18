@@ -61,6 +61,7 @@ pub mod device_workflow;
 pub mod display_output_workflow;
 pub mod dock;
 pub mod document_presentation;
+pub mod edit_history;
 pub mod fade_to_black;
 pub mod grade_editor;
 mod grading;

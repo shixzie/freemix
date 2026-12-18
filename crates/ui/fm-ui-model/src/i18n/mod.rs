@@ -42,6 +42,12 @@ pub use refusal::{
     refusal_code_detail, refusal_reason_text, script_failure_msg,
 };
 
+/// `Unavailable: {reason}`, with a known English reason translated.
+#[must_use]
+pub fn unavailable(locale: Locale, reason: &str) -> String {
+    locale.format(Msg::Unavailable, &[("reason", Arg::Str(locale.tr(reason)))])
+}
+
 /// A language with a Studio message catalog.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum Language {

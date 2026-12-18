@@ -32,7 +32,7 @@ pub(crate) fn set_locale(context: &Context, locale: Locale) {
 
 /// `Unavailable: {reason}`, with a known English reason translated.
 pub(crate) fn unavailable(locale: Locale, reason: &str) -> String {
-    locale.format(Msg::Unavailable, &[("reason", Arg::Str(locale.tr(reason)))])
+    fm_ui_model::i18n::unavailable(locale, reason)
 }
 
 /// `{action}` above `Unavailable: {reason}`, for a disabled control's

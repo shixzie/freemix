@@ -126,7 +126,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
   `health_presentation.rs`, `health_strip.rs`, `strip_fx_workflow.rs`,
   `chrome_presentation.rs`, `connection_card.rs`, `display_output_workflow.rs`,
-  `document_presentation.rs`, `mixer_presentation.rs`, `monitor_presentation.rs`,
+  `document_presentation.rs`, `edit_history.rs`, `mixer_presentation.rs`, `monitor_presentation.rs`,
   `output_presentation.rs`, `cue_note_workflow.rs`,
   `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
@@ -207,8 +207,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   gain/balance parsing and formatting, loudness readouts, group
   membership/names and stale/clip labels, monitor routing/height/caption/
   freshness helpers,
-  top-bar on-air summaries and queued-notice coalescing/localization, and
-  coalescing policies with headless tests.
+  top-bar on-air summaries and queued-notice coalescing/localization,
+  undo/redo history availability, labels and padlock state, edit-lock
+  summaries and lock reasons, and localized command-refusal notices and
+  rejection wording, and coalescing policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -344,7 +346,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::production_clock_workflow::*`, re-exported through egui chrome;
   armed cue notes, target labels/hovers and action-count labels are
   `fm_ui_model::cue_note_workflow::*`, re-exported through the egui cues
-  module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
+  module. Undo/redo availability, padlock toggles, edit-lock summaries and
+  lock reasons, command-refusal notices and rejection wording are
+  `fm_ui_model::edit_history::*`, re-exported through the egui edit-history
+  module while its `StudioIntent` and keyboard-shortcut adapters stay in
+  egui. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
   discovery and thread plumbing, and remaining panel/form presentation
   helpers and mixer state adapters; there is still one session, one
   pending-command queue and one reducer.
@@ -365,19 +371,19 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   revisions, denial, disconnect and snapshot resumption. The daemon and
   model dependency trees contain neither UI toolkit.
 
-  **Verified (2026-12-17, Debian 13 x86_64 Daytona sandbox, Rust 1.97.0,
+  **Verified (2026-12-18, Debian 13 x86_64 Daytona sandbox, Rust 1.97.0,
   base `fdec54d9` plus this working tree):** `cargo fmt --all -- --check`,
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 604 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 610 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
   `shortcut_workflow`, `selection`, `dock`, `console_layout`,
   `health_presentation`, `health_strip`, `connection_card`, `display_output_workflow`,
-  `document_presentation`, `monitor_presentation`, `chrome_presentation`,
+  `document_presentation`, `edit_history`, `monitor_presentation`, `chrome_presentation`,
   `output_presentation`, `production_clock_workflow`, `key_profiles`,
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
   `stinger_presentation`, `system_audio_workflow`, `screen_capture_workflow`,
@@ -390,9 +396,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `mixer_presentation`, `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 560
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 554
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
-  passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
+  passed its 554 lib, 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
   freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
   --test-threads=1` passed 138 tests (2 ignored), `virtual_inputs` passed 5,
   and `cargo test -p freemixd --bin freemixd --features native-media --
