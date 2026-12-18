@@ -60,6 +60,7 @@ pub mod dock;
 pub mod fade_to_black;
 pub mod grade_editor;
 mod grading;
+pub mod health_alert_workflow;
 pub mod health_presentation;
 pub mod i18n;
 mod input_lifecycle;
