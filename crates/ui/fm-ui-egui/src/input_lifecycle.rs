@@ -14,20 +14,21 @@
 use egui::{Button, Color32, RichText, Sense, Stroke, Ui, Vec2};
 use fm_protocol::{
     ImportItemSpec, InputCategoryStatus, InputColorLabel, InputLifecycleOperation,
-    InputLifecycleStatus, InputOfflineReason, MAX_BATCH_IMPORT_ITEMS, MAX_INPUT_CATEGORIES,
-    MAX_INPUT_CATEGORY_NAME_BYTES, MAX_INPUT_SOURCE_BYTES, WireGeneratorVideo, WireInputId,
-    WireInputSource,
+    InputLifecycleStatus, InputOfflineReason, MAX_INPUT_CATEGORIES, MAX_INPUT_CATEGORY_NAME_BYTES,
+    MAX_INPUT_SOURCE_BYTES, WireGeneratorVideo, WireInputId, WireInputSource,
 };
 use fm_types::InputId;
 use fm_ui_model::ClientView;
-pub(crate) use fm_ui_model::input_workflow::allocate_input_ids;
 use fm_ui_model::input_workflow::{InputIntent, InputRefusal, InputUsage, input_usage};
+pub(crate) use fm_ui_model::input_workflow::{
+    allocate_input_ids, import_problem, parse_import_paths,
+};
 
 use crate::gating::Hint;
 use crate::input_bank::{edit_project_refusal, input_edit_refusal};
 use crate::input_catalogue::{
-    COLOUR_PRESETS, CatalogueAvailability, MAX_LIVE_INPUTS, ON_PROGRAM_REASON, capitalized,
-    colour_swatch, hex_colour, kind_key,
+    COLOUR_PRESETS, CatalogueAvailability, ON_PROGRAM_REASON, capitalized, colour_swatch,
+    hex_colour, kind_key,
 };
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
 use crate::theme::{
@@ -199,43 +200,6 @@ pub(crate) fn tile_status_line(
             .map(|badge| badge.detail(l)),
     );
     parts.join(" · ")
-}
-
-/// Splits a pasted path list: one path per line, trimmed, surrounding
-/// quotes (as file managers copy them) removed, blank lines and repeats
-/// skipped.
-#[must_use]
-pub(crate) fn parse_import_paths(text: &str) -> Vec<String> {
-    let mut paths: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let mut path = line.trim();
-        for quote in ['"', '\''] {
-            if path.len() >= 2 && path.starts_with(quote) && path.ends_with(quote) {
-                path = path[1..path.len() - 1].trim();
-            }
-        }
-        if !path.is_empty() && !paths.iter().any(|seen| seen == path) {
-            paths.push(path.to_owned());
-        }
-    }
-    paths
-}
-
-/// Why a batch import of `paths` into a show of `inputs` inputs (counting
-/// adds in flight) would be refused before sending, if it would be.
-#[must_use]
-pub(crate) fn import_problem(paths: &[String], inputs: usize) -> Option<&'static str> {
-    if paths.is_empty() {
-        Some(InputRefusal::NoPaths.english())
-    } else if paths.len() > MAX_BATCH_IMPORT_ITEMS {
-        Some(InputRefusal::TooManyItems.english())
-    } else if inputs + paths.len() > MAX_LIVE_INPUTS {
-        Some(InputRefusal::ImportOverLimit.english())
-    } else if paths.iter().any(|path| path.len() > MAX_INPUT_SOURCE_BYTES) {
-        Some(InputRefusal::PathTooLong.english())
-    } else {
-        None
-    }
 }
 
 /// The next category id: one past the largest in use (ids are nonzero and
@@ -1413,6 +1377,9 @@ fn dialog_keys(
 #[cfg(test)]
 mod tests {
     use core::num::NonZeroU128;
+
+    use fm_protocol::MAX_BATCH_IMPORT_ITEMS;
+    use fm_ui_model::input_workflow::MAX_LIVE_INPUTS;
 
     use super::*;
 

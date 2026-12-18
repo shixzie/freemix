@@ -22,6 +22,7 @@
 //! through its marks, as "at least" while some lengths are unknown.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,13 +30,19 @@ use egui::{DragValue, Id, RichText, Sense, Stroke, TextureHandle, TextureId, Ui,
 use fm_protocol::{
     MAX_MEDIA_LIST_ITEMS, MAX_MEDIA_LIST_TRANSITION_FRAMES, MediaListItemSpec, MediaListNavigation,
     MediaListOperation, MediaListOptionsSpec, MediaListStatus, MediaListTransitionKind,
-    MediaListTransitionSpec, MonitorFrameOrigin, WireInputId,
+    MonitorFrameOrigin, WireInputId,
 };
 use fm_types::InputId;
-use fm_ui_model::playback_workflow::{MediaListIntent, PlaybackRefusal, validate_media_list_items};
+pub(crate) use fm_ui_model::media_list_workflow::MediaListDraft;
+#[cfg(test)]
+use fm_ui_model::media_list_workflow::{edited_mark_out, list_duration};
+use fm_ui_model::media_list_workflow::{
+    expand_items, filtered_items, item_name, moved, read_playlist, shown_mark_out, shuffle_seed,
+    total_text, transition_texts, with_transition,
+};
+use fm_ui_model::playback_workflow::{MediaListIntent, PlaybackRefusal};
 
 use crate::gating::Hint;
-use crate::input_lifecycle::parse_import_paths;
 use crate::l10n::{Arg, Locale, Msg};
 use crate::media_transport::{media_settings_block, playback_context, playback_gate};
 use crate::playlist::key_button;
@@ -156,220 +163,6 @@ fn draw_item_thumbnail(ui: &mut Ui, l: Locale, state: &StudioUiState, input: Inp
         Some((_, MonitorFrameOrigin::Simulated)) => Msg::MlThumbSimHover,
         None => Msg::MlThumbPendingHover,
     }));
-}
-
-/// The longest path one item may name, as the wire bounds an input source.
-const MAX_ITEM_PATH_BYTES: usize = 4096;
-
-/// The Add input dialog's media list form.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // the list's four option checkboxes
-pub(crate) struct MediaListDraft {
-    /// One video or audio file, or `.m3u` / `.m3u8` playlist, per line.
-    pub(crate) text: String,
-    pub(crate) auto_next: bool,
-    pub(crate) auto_first: bool,
-    pub(crate) loop_list: bool,
-    pub(crate) shuffle: bool,
-}
-
-impl Default for MediaListDraft {
-    fn default() -> Self {
-        Self {
-            text: String::new(),
-            auto_next: true,
-            auto_first: false,
-            loop_list: false,
-            shuffle: false,
-        }
-    }
-}
-
-impl MediaListDraft {
-    /// The list's items, read from the pasted lines (playlists expanded),
-    /// or why they cannot be.
-    pub(crate) fn items(&self) -> Result<Vec<MediaListItemSpec>, &'static str> {
-        expand_items(&self.text, &[], &read_playlist)
-    }
-
-    /// The list's options; a shuffled list's seed follows its files.
-    pub(crate) fn options(&self, items: &[MediaListItemSpec]) -> MediaListOptionsSpec {
-        MediaListOptionsSpec {
-            auto_next: self.auto_next,
-            auto_first: self.auto_first,
-            loop_list: self.loop_list,
-            shuffle_seed: self.shuffle.then(|| shuffle_seed(items, 0)),
-            transition: MediaListTransitionSpec::default(),
-        }
-    }
-}
-
-/// The label and hover text of a list transition kind.
-#[must_use]
-pub(crate) const fn transition_texts(kind: MediaListTransitionKind) -> (Msg, Msg) {
-    match kind {
-        MediaListTransitionKind::Cut => (Msg::TransitionCut, Msg::MlTransitionCutHover),
-        MediaListTransitionKind::Fade => (Msg::TransitionFade, Msg::MlTransitionFadeHover),
-        MediaListTransitionKind::Dip => (Msg::MlTransitionDip, Msg::MlTransitionDipHover),
-        MediaListTransitionKind::Wipe => (Msg::TransitionWipe, Msg::MlTransitionWipeHover),
-    }
-}
-
-/// `options` with its transition's kind or length changed; a length is
-/// kept in `1..=MAX_MEDIA_LIST_TRANSITION_FRAMES`.
-#[must_use]
-pub(crate) fn with_transition(
-    options: MediaListOptionsSpec,
-    kind: MediaListTransitionKind,
-    frames: u32,
-) -> MediaListOptionsSpec {
-    let mut next = options;
-    next.transition = MediaListTransitionSpec {
-        kind,
-        duration_frames: frames.clamp(1, MAX_MEDIA_LIST_TRANSITION_FRAMES),
-    };
-    next
-}
-
-/// Reads an M3U playlist from this computer, at most its size bound.
-fn read_playlist(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
-    if usize::try_from(metadata.len()).ok()? > fm_types::media_list_files::MAX_M3U_BYTES {
-        return None;
-    }
-    std::fs::read_to_string(path).ok()
-}
-
-/// Expands pasted lines into list items numbered with the smallest ids not
-/// in `taken` (the list's own), in order: a media file is one item; an M3U playlist (read with `read`) is each of its
-/// media entries, relative ones resolved against the playlist's folder and
-/// titled by `#EXTINF`.
-///
-/// # Errors
-///
-/// The reason the lines make no list: none, too many, a line that is not a
-/// media file or playlist, a playlist that cannot be read, a file that is
-/// neither an absolute path nor an `asset://` URI, or a path or list text
-/// beyond the wire bounds.
-pub(crate) fn expand_items(
-    text: &str,
-    taken: &[u32],
-    read: &dyn Fn(&Path) -> Option<String>,
-) -> Result<Vec<MediaListItemSpec>, &'static str> {
-    let mut files: Vec<(String, Option<String>)> = Vec::new();
-    for line in parse_import_paths(text) {
-        if fm_types::media_list_files::is_m3u_file_name(&line) {
-            let path = Path::new(&line);
-            let playlist = read(path).ok_or(Msg::MlReasonPlaylistUnreadable.en())?;
-            let base = path.parent().unwrap_or_else(|| Path::new(""));
-            for entry in fm_types::media_list_files::parse_m3u(
-                &playlist,
-                base,
-                MAX_MEDIA_LIST_ITEMS,
-                fm_protocol::MAX_MEDIA_LIST_TITLE_BYTES,
-            ) {
-                let file = entry.path.to_string_lossy().into_owned();
-                files.push((file, entry.title));
-            }
-        } else if fm_types::media_list_files::is_media_list_file_name(&line) {
-            files.push((line, None));
-        } else {
-            return Err(Msg::MlReasonNotMedia.en());
-        }
-    }
-    if files.is_empty() {
-        return Err(PlaybackRefusal::MediaListItemsEmpty.english());
-    }
-    if files.len() > MAX_MEDIA_LIST_ITEMS {
-        return Err(PlaybackRefusal::MediaListTooManyItems.english());
-    }
-    if files
-        .iter()
-        .any(|(file, _)| file.len() > MAX_ITEM_PATH_BYTES)
-    {
-        return Err(Msg::LcReasonPathTooLong.en());
-    }
-    let items: Vec<MediaListItemSpec> = files
-        .into_iter()
-        .zip(free_item_ids(taken))
-        .map(|((uri, title), id)| MediaListItemSpec {
-            id,
-            uri,
-            title: title.map(|title| truncated(&title, fm_protocol::MAX_MEDIA_LIST_TITLE_BYTES)),
-            mark_in: 0,
-            mark_out: None,
-        })
-        .collect();
-    validate_media_list_items(&items).map_err(PlaybackRefusal::english)?;
-    Ok(items)
-}
-
-/// The item ids not in `taken`, ascending: there are always more than a
-/// list can hold, since `MAX_MEDIA_LIST_ITEM_ID` far exceeds
-/// `MAX_MEDIA_LIST_ITEMS`.
-fn free_item_ids(taken: &[u32]) -> impl Iterator<Item = u32> + '_ {
-    (1..=fm_protocol::MAX_MEDIA_LIST_ITEM_ID).filter(move |id| !taken.contains(id))
-}
-
-/// `text` cut to at most `bytes` bytes on a character boundary.
-fn truncated(text: &str, bytes: usize) -> String {
-    let mut end = text.len().min(bytes);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-/// A shuffle seed derived from the files and a `salt`, so the same list
-/// shuffles the same way and a reshuffle (another salt) another way.
-#[must_use]
-pub(crate) fn shuffle_seed(items: &[MediaListItemSpec], salt: u64) -> u64 {
-    // FNV-1a over the files: deterministic across runs and platforms.
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
-    for item in items {
-        for byte in item.uri.bytes().chain([0]) {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    hash
-}
-
-/// The display name of an item: its title, else its file name.
-#[must_use]
-pub(crate) fn item_name(item: &MediaListItemSpec) -> &str {
-    item.title.as_deref().unwrap_or_else(|| {
-        let uri = item.uri.as_str();
-        uri.rsplit(['/', '\\']).next().unwrap_or(uri)
-    })
-}
-
-/// The indices of the items whose name or file contains `query`, ignoring
-/// case; every item for a blank query.
-#[must_use]
-pub(crate) fn filtered_items(items: &[MediaListItemSpec], query: &str) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| {
-            query.is_empty()
-                || item_name(item).to_lowercase().contains(&query)
-                || item.uri.to_lowercase().contains(&query)
-        })
-        .map(|(index, _)| index)
-        .collect()
-}
-
-/// `items` with the item at `from` moved to `to` (both list positions).
-#[must_use]
-pub(crate) fn moved(items: &[MediaListItemSpec], from: usize, to: usize) -> Vec<MediaListItemSpec> {
-    let mut items = items.to_vec();
-    if from < items.len() && to < items.len() {
-        let item = items.remove(from);
-        items.insert(to, item);
-    }
-    items
 }
 
 /// The options of `status` as a `set` sends them.
@@ -904,63 +697,6 @@ fn item_file_end(
         .then_some(current_frames)
         .flatten()
         .or_else(|| list.item_length(item).map(|length| length.frames))
-}
-
-/// A list duration as `HH:MM:SS`, rounded to the nearest second.
-fn list_duration(micros: u64) -> String {
-    let seconds = micros.saturating_add(500_000) / 1_000_000;
-    format!(
-        "{:02}:{:02}:{:02}",
-        seconds / 3_600,
-        seconds / 60 % 60,
-        seconds % 60
-    )
-}
-
-/// The header's total and its hover: how long the list plays once through
-/// its marks, "at least" while some items' lengths are unknown.
-fn total_text(l: Locale, list: &MediaListStatus) -> (String, String) {
-    let (micros, complete) = list.total_micros();
-    let duration = list_duration(micros);
-    if complete {
-        (
-            l.format(Msg::MlTotal, &[("duration", Arg::Str(&duration))]),
-            l.text(Msg::MlTotalHover).to_owned(),
-        )
-    } else {
-        let unknown = list
-            .lengths
-            .iter()
-            .filter(|length| length.is_none())
-            .count()
-            + list.items.len().saturating_sub(list.lengths.len());
-        (
-            l.format(Msg::MlTotalPartial, &[("duration", Arg::Str(&duration))]),
-            l.format(Msg::MlTotalPartialHover, &[("count", Arg::from(unknown))]),
-        )
-    }
-}
-
-/// The out mark of an edit to the shown out field: the file's length
-/// shown for an unmarked item, left as it is, is still no mark.
-fn shown_mark_out(
-    marked: Option<u64>,
-    file_end: Option<u64>,
-    mark_in: u64,
-    shown: u64,
-) -> Option<u64> {
-    if marked.is_none() && Some(shown) == file_end {
-        None
-    } else {
-        edited_mark_out(mark_in, shown)
-    }
-}
-
-/// The out mark of an edit: none for zero (play to the file's end), else
-/// at least one frame past the in mark. A typed in mark as large as
-/// `u64::MAX` saturates rather than overflowing.
-fn edited_mark_out(mark_in: u64, mark_out: u64) -> Option<u64> {
-    (mark_out > 0).then_some(mark_out.max(mark_in.saturating_add(1)))
 }
 
 #[cfg(test)]

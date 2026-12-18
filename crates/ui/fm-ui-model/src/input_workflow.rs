@@ -1071,6 +1071,43 @@ fn validate_categories(
     Ok(())
 }
 
+/// Splits a pasted path list: one path per line, trimmed, surrounding
+/// quotes (as file managers copy them) removed, blank lines and repeats
+/// skipped.
+#[must_use]
+pub fn parse_import_paths(text: &str) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let mut path = line.trim();
+        for quote in ['"', '\''] {
+            if path.len() >= 2 && path.starts_with(quote) && path.ends_with(quote) {
+                path = path[1..path.len() - 1].trim();
+            }
+        }
+        if !path.is_empty() && !paths.iter().any(|seen| seen == path) {
+            paths.push(path.to_owned());
+        }
+    }
+    paths
+}
+
+/// Why a batch import of `paths` into a show of `inputs` inputs (counting
+/// adds in flight) would be refused before sending, if it would be.
+#[must_use]
+pub fn import_problem(paths: &[String], inputs: usize) -> Option<&'static str> {
+    if paths.is_empty() {
+        Some(InputRefusal::NoPaths.english())
+    } else if paths.len() > MAX_BATCH_IMPORT_ITEMS {
+        Some(InputRefusal::TooManyItems.english())
+    } else if inputs + paths.len() > MAX_LIVE_INPUTS {
+        Some(InputRefusal::ImportOverLimit.english())
+    } else if paths.iter().any(|path| path.len() > MAX_INPUT_SOURCE_BYTES) {
+        Some(InputRefusal::PathTooLong.english())
+    } else {
+        None
+    }
+}
+
 fn validate_import(
     view: &ClientView,
     state: &InputWorkflowState,
@@ -3809,5 +3846,35 @@ mod tests {
         assert!(first[14].0.is_ok());
         assert_eq!(first[15].1, Ok(None));
         assert_eq!(first[16].1, Ok(None));
+    }
+
+    #[test]
+    fn pasted_paths_and_import_limits_are_checked_before_sending() {
+        let text = "  /media/a.mov \n\n\"/media/b c.mp4\"\n'/media/d.wav'\n/media/a.mov\r\n  \n";
+        assert_eq!(
+            parse_import_paths(text),
+            ["/media/a.mov", "/media/b c.mp4", "/media/d.wav"]
+        );
+        assert_eq!(parse_import_paths("\n  \n"), Vec::<String>::new());
+        let paths = |count: usize| -> Vec<String> {
+            (0..count).map(|index| format!("/m/{index}.mov")).collect()
+        };
+        assert_eq!(
+            import_problem(&[], 0),
+            Some(InputRefusal::NoPaths.english())
+        );
+        assert_eq!(import_problem(&paths(3), 10), None);
+        assert_eq!(
+            import_problem(&paths(MAX_BATCH_IMPORT_ITEMS + 1), 0),
+            Some(InputRefusal::TooManyItems.english())
+        );
+        assert_eq!(
+            import_problem(&paths(2), MAX_LIVE_INPUTS - 1),
+            Some(InputRefusal::ImportOverLimit.english())
+        );
+        assert_eq!(
+            import_problem(&["x".repeat(MAX_INPUT_SOURCE_BYTES + 1)], 0),
+            Some(InputRefusal::PathTooLong.english())
+        );
     }
 }

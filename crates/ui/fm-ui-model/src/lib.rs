@@ -66,6 +66,7 @@ mod input_lifecycle;
 pub mod input_workflow;
 pub mod key_profiles;
 pub mod manual_transition;
+pub mod media_list_workflow;
 mod media_lists;
 pub mod meter_ballistics;
 pub mod mixer;
