@@ -11,16 +11,21 @@
 //! all three read stale (amber) rather than showing the last report as
 //! current.
 
+#[cfg(test)]
 use std::time::Duration;
 
+#[cfg(test)]
 use crate::StudioUiState;
+#[cfg(test)]
 use crate::health::HealthItem;
+#[cfg(test)]
 use crate::l10n::Locale;
 
 pub(crate) use fm_ui_model::health_presentation::{alert_text, rule_word};
 
 /// The health strip's daemon lamps, when the daemon reports its health;
 /// `age` is how long ago the latest report arrived.
+#[cfg(test)]
 pub(crate) fn health_items(
     l: Locale,
     state: &StudioUiState,

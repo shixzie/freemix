@@ -8,10 +8,15 @@
 
 use std::time::{Duration, Instant};
 
-use fm_protocol::{MonitorTap, StreamRealizedState, StreamStatusMessage, WireStreamTargetId};
+use fm_protocol::{
+    DaemonHealth, MonitorTap, SourceSyncStatusMessage, StreamRealizedState, StreamStatusMessage,
+    WireInputId, WireStreamTargetId,
+};
 
 use crate::StreamStatus;
-use crate::health_presentation::{HealthItem, HealthTone};
+use crate::health_presentation::{
+    HealthItem, HealthTone, daemon_health_items, source_sync_health_item,
+};
 use crate::i18n::{Arg, Locale, Msg};
 use crate::monitor_frames::MonitorTapStatus;
 use crate::output_presentation::latest_stream_sample;
@@ -361,19 +366,29 @@ pub fn disk_item(l: Locale, stream_status: Option<&StreamStatusMessage>) -> Opti
     })
 }
 
-/// The strip's core lamps in reading order: Program and Preview feed,
-/// audio meters, stream throughput/drops when the show has stream targets,
-/// and local HLS disk space when reported. Source-sync and daemon-health
-/// lamps are appended by shell adapters that supply the extra state.
+/// Replicated state and arrival tracking for one health-strip reading.
+#[derive(Clone, Copy)]
+pub struct HealthStripInputs<'a> {
+    pub monitors: &'a [MonitorTapStatus; 2],
+    pub streams: &'a [StreamStatus],
+    pub stream_status: Option<&'a StreamStatusMessage>,
+    pub source_sync: Option<&'a SourceSyncStatusMessage>,
+    pub daemon_health: Option<&'a DaemonHealth>,
+    pub tracker: &'a HealthTracker,
+    pub now: Instant,
+}
+
+/// The strip's lamps in reading order: Program and Preview feeds, audio
+/// meters, stream throughput/drops when the show has stream targets, local
+/// HLS disk space when reported, the live source-sync lamp when sources are
+/// reported, and the daemon's CPU/GPU/alert lamps when health is reported.
 #[must_use]
 pub fn health_items(
     l: Locale,
-    monitors: &[MonitorTapStatus; 2],
-    streams: &[StreamStatus],
-    stream_status: Option<&StreamStatusMessage>,
-    tracker: &HealthTracker,
-    now: Instant,
+    inputs: HealthStripInputs<'_>,
+    source_name: impl Fn(WireInputId) -> String,
 ) -> Vec<HealthItem> {
+    let monitors = inputs.monitors;
     let mut items = vec![
         feed_item(
             l,
@@ -385,14 +400,30 @@ pub fn health_items(
             monitors[MonitorTap::Preview.index()],
             MonitorTap::Preview,
         ),
-        meters_item(l, tracker, now),
+        meters_item(l, inputs.tracker, inputs.now),
     ];
-    if !streams.is_empty() {
-        items.extend(stream_items(l, streams, stream_status, tracker, now));
+    if !inputs.streams.is_empty() {
+        items.extend(stream_items(
+            l,
+            inputs.streams,
+            inputs.stream_status,
+            inputs.tracker,
+            inputs.now,
+        ));
     }
-    if let Some(item) = disk_item(l, stream_status) {
+    if let Some(item) = disk_item(l, inputs.stream_status) {
         items.push(item);
     }
+    if let Some(status) = inputs.source_sync
+        && let Some(item) = source_sync_health_item(l, &status.sources, source_name)
+    {
+        items.push(item);
+    }
+    let health_age = inputs
+        .tracker
+        .daemon_health_at()
+        .map(|at| inputs.now.saturating_duration_since(at));
+    items.extend(daemon_health_items(l, inputs.daemon_health, health_age));
     items
 }
 
@@ -546,6 +577,7 @@ mod tests {
         tracker.observe(None, None, Some(&third), later);
         assert_eq!(tracker.total_bits_per_second(later), Some(1_000_000));
     }
+
     #[test]
     fn health_strip_assembles_feed_meter_stream_and_disk_lamps() {
         let unavailable = MonitorTapStatus {
@@ -563,7 +595,19 @@ mod tests {
         let now = Instant::now();
         let tracker = HealthTracker::default();
         let streams = [stream(1, true), stream(2, false)];
-        let items = health_items(Locale::ENGLISH, &monitors, &streams, None, &tracker, now);
+        let items = health_items(
+            Locale::ENGLISH,
+            HealthStripInputs {
+                monitors: &monitors,
+                streams: &streams,
+                stream_status: None,
+                source_sync: None,
+                daemon_health: None,
+                tracker: &tracker,
+                now,
+            },
+            |_| String::new(),
+        );
         let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(labels, ["NO PGM FEED", "NO PVW FEED", "NO METERS", "TX —"]);
         assert_eq!(items[0].tone, HealthTone::Idle);
@@ -590,11 +634,16 @@ mod tests {
         let message = status(1, vec![live, unknown]);
         let items = health_items(
             Locale::ENGLISH,
-            &monitors,
-            &streams,
-            Some(&message),
-            &tracker,
-            now,
+            HealthStripInputs {
+                monitors: &monitors,
+                streams: &streams,
+                stream_status: Some(&message),
+                source_sync: None,
+                daemon_health: None,
+                tracker: &tracker,
+                now,
+            },
+            |_| String::new(),
         );
         let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
         assert_eq!(
@@ -611,5 +660,77 @@ mod tests {
         assert_eq!(items[3].tone, HealthTone::OnAir);
         assert_eq!(items[4].tone, HealthTone::Pending);
         assert_eq!(items[5].tone, HealthTone::Pending);
+    }
+    #[test]
+    fn health_strip_appends_source_sync_and_daemon_health_lamps() {
+        let unavailable = MonitorTapStatus {
+            status: crate::monitor_frames::FrameStatus {
+                state: crate::monitor_frames::FrameState::Unavailable,
+                origin: None,
+                sequence: None,
+                age_ms: None,
+                complete: false,
+            },
+            width: 0,
+            height: 0,
+        };
+        let now = Instant::now();
+        let tracker = HealthTracker::default();
+        let source_sync = fm_protocol::SourceSyncStatusMessage {
+            server: server(),
+            sequence: 1,
+            sources: vec![fm_protocol::SourceSyncSample {
+                input: WireInputId::from_domain(fm_types::InputId::new(
+                    NonZeroU128::new(2).unwrap(),
+                )),
+                kind: fm_protocol::SourceSyncKind::Capture,
+                state: fm_protocol::SourceClockState::Running,
+                input_rate_hz: 48_000,
+                output_rate_hz: 48_000,
+                drift_mppm: 12_300,
+                correction_mppm: 0,
+                buffer_us: 1_000,
+                target_us: 2_000,
+                resyncs: 0,
+                underruns: 0,
+                overruns: 0,
+                picture_drops: 0,
+                picture_repeats: 0,
+                restarts: 0,
+            }],
+        };
+        let daemon = DaemonHealth {
+            uptime_ms: 5_000,
+            cpu_permille: Some(124),
+            ..DaemonHealth::default()
+        };
+        let items = health_items(
+            Locale::ENGLISH,
+            HealthStripInputs {
+                monitors: &[unavailable, unavailable],
+                streams: &[],
+                stream_status: None,
+                source_sync: Some(&source_sync),
+                daemon_health: Some(&daemon),
+                tracker: &tracker,
+                now,
+            },
+            |_| "Camera".to_owned(),
+        );
+        let labels: Vec<_> = items.iter().map(|item| item.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "NO PGM FEED",
+                "NO PVW FEED",
+                "NO METERS",
+                "SYNC +12.3",
+                "CPU 12%",
+                "GPU —",
+                "NO ALERTS"
+            ]
+        );
+        assert_eq!(items[3].tone, HealthTone::Ready);
+        assert_eq!(items[4].tone, HealthTone::Ready);
     }
 }

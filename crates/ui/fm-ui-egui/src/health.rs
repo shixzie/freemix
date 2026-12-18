@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use fm_ui_model::health_strip::health_items as model_health_items;
+use fm_ui_model::health_strip::{HealthStripInputs, health_items as model_health_items};
 
 use crate::StudioUiState;
 use crate::l10n::Locale;
@@ -74,27 +74,28 @@ pub(crate) fn health_items_with_monitors(
     now: Instant,
     monitors: &[MonitorTapStatus; 2],
 ) -> Vec<HealthItem> {
-    let mut items: Vec<HealthItem> = model_health_items(
+    model_health_items(
         l,
-        monitors,
-        &state.streams,
-        state.stream_status.as_ref(),
-        &tracker.0,
-        now,
+        HealthStripInputs {
+            monitors,
+            streams: &state.streams,
+            stream_status: state.stream_status.as_ref(),
+            source_sync: state.source_sync.as_ref(),
+            daemon_health: state.health.as_deref().map(|status| &status.health),
+            tracker: &tracker.0,
+            now,
+        },
+        |input| {
+            let input = input.to_domain();
+            state.view.as_ref().map_or_else(
+                || crate::monitors::fallback_input_name(l, input),
+                |view| crate::monitors::label_for_input(l, view, input),
+            )
+        },
     )
     .into_iter()
     .map(HealthItem::from)
-    .collect();
-    if let Some(item) = crate::source_sync_ui::health_item(l, state) {
-        items.push(item);
-    }
-    // The daemon's CPU, GPU, and alert lamp (RC-015).
-    let health_age = tracker
-        .0
-        .daemon_health_at()
-        .map(|at| now.saturating_duration_since(at));
-    items.extend(crate::daemon_health_ui::health_items(l, state, health_age));
-    items
+    .collect()
 }
 
 #[cfg(test)]

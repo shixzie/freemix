@@ -15,6 +15,7 @@ use fm_protocol::{SourceSyncSample, WireInputId};
 use fm_types::InputId;
 
 use crate::StudioUiState;
+#[cfg(test)]
 use crate::health::HealthItem;
 use crate::l10n::{self, Locale};
 use crate::theme::{Tone, legible};
@@ -60,6 +61,7 @@ pub(crate) fn badge_hover(l: Locale, sample: &SourceSyncSample, name: &str) -> S
     fm_ui_model::health_presentation::sync_badge_hover(l, sample, name)
 }
 
+#[cfg(test)]
 fn source_name(l: Locale, state: &StudioUiState, input: WireInputId) -> String {
     let input = input.to_domain();
     state.view.as_ref().map_or_else(
@@ -71,6 +73,7 @@ fn source_name(l: Locale, state: &StudioUiState, input: WireInputId) -> String {
 /// The health strip's `SYNC` lamp, when the daemon reports any live source.
 /// It names the largest drift, or the fault count once there is one; its
 /// help adds the source with the largest drift.
+#[cfg(test)]
 pub(crate) fn health_item(l: Locale, state: &StudioUiState) -> Option<HealthItem> {
     let sources = &state.source_sync.as_ref()?.sources;
     fm_ui_model::health_presentation::source_sync_health_item(l, sources, |input| {
