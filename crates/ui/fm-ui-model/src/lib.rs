@@ -70,6 +70,7 @@ pub mod health_alert_workflow;
 pub mod health_presentation;
 pub mod health_strip;
 pub mod i18n;
+pub mod input_catalogue;
 mod input_lifecycle;
 pub mod input_workflow;
 pub mod key_profiles;

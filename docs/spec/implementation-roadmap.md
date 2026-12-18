@@ -120,7 +120,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   epoch/source/sequence invalidation, stale/simulated/current classification,
   canvas shape and bounded upload accounting, with headless and egui tests.
 - **Done in source, workflow slices wired into egui and worker** — toolkit-free
-  model modules `input_workflow.rs`, `overlay_workflow.rs`,
+  model modules `input_catalogue.rs`, `input_workflow.rs`, `overlay_workflow.rs`,
   `playback_workflow.rs`, `title_workflow.rs`, `cue_action_workflow.rs`,
   `cue_preview.rs`, `cue_workflow.rs`, `script_workflow.rs`, `device_workflow.rs`,
   `secondary_mix_workflow.rs`,
@@ -195,7 +195,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   dynamic targets, permission/no-change/refusal marks and localized wording,
   input-bank
   grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
-  tile menu notes, health-strip throughput tracking, complete lamp assembly
+  tile menu notes, live input catalogue request/refusal types, new-input
+  kinds/names/name validation, alias-effects parsing/formatting, add/remove
+  availability and reference reasons, health-strip throughput tracking, complete lamp assembly
   and feed/meter/stream/disk/sync/daemon wording, media transport/settings,
   playlist and stream-control blocked-gate/action adapters, title
   locations/display names, operation/rejection
@@ -344,6 +346,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   input-lifecycle module; input-bank grid geometry, thumbnail tap/tag
   selection, neighbour move-lock checks and tile menu notes also live in
   `fm_ui_model::input_workflow`, reused by the egui input-bank module.
+  `fm_ui_model::input_catalogue::*` provides live input catalogue
+  request/refusal types and wording, new-input kinds/names/name problems,
+  alias-effect parsing/formatting and add/remove availability reasons,
+  re-exported through the egui input-catalogue module while dialogs and
+  request tracking stay in egui.
   Web-access window polling, reach URL selection,
   pairing-code/timestamp wording and refusal/trust/problem/role messages are
   `fm_ui_model::web_access_workflow::*`, re-exported through the egui web
@@ -412,8 +419,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 633 lib + 13 + 1 + 20 tests, including the headless workflow slices
-  (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
+  passed 636 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
