@@ -181,8 +181,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   T-bar position mapping and manual status labels, UTC clock/tooltip
   formatting, armed cue countdown/late notes, dynamic target labels/hovers and
   action-count labels, title locations/display names, operation/rejection
-  wording and field validation text, media speed/state/track labels, and
-  coalescing policies with headless tests.
+  wording and field validation text, media speed/state/track labels, output
+  row clause trimming and extras layout geometry, and coalescing policies
+  with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -255,8 +256,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::title_presentation::*`, re-exported through the egui titles
   module. Media speed multipliers, transport state chips and audio-track
   labels are `fm_ui_model::media_presentation::*`, re-exported through the
-  egui media transport module. Replay highlight-reel operations, export state
-  presentation,
+  egui media transport module. Output row clause trimming and extra-key
+  geometry are part of `fm_ui_model::output_presentation::*`, re-exported
+  through the egui outputs module. Replay highlight-reel operations, export
+  state presentation,
   recording-source edits and event-list helpers are
   `fm_ui_model::replay_workflow::*`, re-exported through the egui replay
   module. Input bank filters and tile lifecycle presentation, category draft
@@ -309,7 +312,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 538 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 540 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,

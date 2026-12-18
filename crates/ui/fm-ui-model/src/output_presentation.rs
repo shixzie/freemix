@@ -29,6 +29,64 @@ pub struct OutputRow {
     pub detail: String,
 }
 
+/// The minimum width of an output row's text column before its extra keys
+/// collapse into one menu key: the status chip and a short detail whole.
+pub const MIN_ROW_TEXT_WIDTH: f32 = 186.0;
+
+/// Where a row's extra keys sit left of its Start/Stop key, and whether
+/// they collapse into one menu key.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowExtrasLayout {
+    pub left: f32,
+    pub right: f32,
+    pub top: f32,
+    pub bottom: f32,
+    pub collapsed: bool,
+}
+
+/// Places a row's extra keys left of its Start/Stop key at `key_min_x`, or
+/// collapses them into a menu key of `menu_width` so the text column from
+/// `text_left` keeps at least [`MIN_ROW_TEXT_WIDTH`].
+#[must_use]
+pub fn extras_layout(
+    key_min_x: f32,
+    key_top: f32,
+    key_bottom: f32,
+    text_left: f32,
+    inline_width: f32,
+    menu_width: f32,
+) -> RowExtrasLayout {
+    let right = key_min_x - 6.0;
+    let collapsed = right - text_left - inline_width - 8.0 < MIN_ROW_TEXT_WIDTH;
+    let width = if collapsed { menu_width } else { inline_width };
+    RowExtrasLayout {
+        left: right - width,
+        right,
+        top: key_top,
+        bottom: key_bottom,
+        collapsed,
+    }
+}
+
+/// The longest leading run of `detail`'s ` · ` clauses that is at most
+/// `width` wide (as `measure` reads it), so a narrow row reads `Started`
+/// rather than `Started · no …`; the first clause when none fits (the
+/// caller elides it).
+#[must_use]
+pub fn whole_clauses(detail: &str, width: f32, measure: impl Fn(&str) -> f32) -> &str {
+    let mut end = detail.len();
+    loop {
+        let shown = &detail[..end];
+        if measure(shown) <= width {
+            return shown;
+        }
+        match shown.rfind(" · ") {
+            Some(cut) if cut > 0 => end = cut,
+            _ => return shown,
+        }
+    }
+}
+
 /// The operator-facing recording status derived only from the replicated
 /// desired flag; it is never an optimistic local guess.
 #[must_use]
@@ -560,5 +618,40 @@ mod tests {
         );
         assert!(stats.starts_with("State: LIVE"));
         assert!(stats.contains("up 0:00:00"));
+    }
+
+    /// Regression (round 7): at 1280x720 a stream row read `Started · no
+    /// …`; it drops whole clauses instead.
+    #[test]
+    #[allow(clippy::cast_precision_loss)] // short strings
+    fn a_narrow_row_detail_drops_whole_clauses() {
+        let measure = |text: &str| text.chars().count() as f32;
+        let detail = "Started · no stats";
+        assert_eq!(whole_clauses(detail, 40.0, measure), detail);
+        assert_eq!(whole_clauses(detail, 12.0, measure), "Started");
+        // Not even the first clause fits: it is kept (and elided).
+        assert_eq!(whole_clauses(detail, 3.0, measure), "Started");
+        assert_eq!(
+            whole_clauses("Live · 6.0 Mb/s · 0 drops", 18.0, measure),
+            "Live · 6.0 Mb/s"
+        );
+    }
+
+    // The layout values are exact: integer pixels scaled by rational factors.
+    #[allow(clippy::float_cmp)]
+    #[test]
+    fn row_extras_sit_left_of_keys_and_fold_in_narrow_docks() {
+        // A wide row: the keys sit side by side just left of Start/Stop.
+        let wide = extras_layout(742.0, 7.0, 31.0, 26.0, 130.0, 32.0);
+        assert!(!wide.collapsed);
+        assert_eq!(wide.left, 606.0);
+        assert_eq!(wide.right, 736.0);
+        assert_eq!((wide.top, wide.bottom), (7.0, 31.0));
+        // A narrow dock keeps the text column and folds them into `···`.
+        let narrow = extras_layout(282.0, 7.0, 31.0, 26.0, 130.0, 32.0);
+        assert!(narrow.collapsed);
+        assert_eq!(narrow.right - narrow.left, 32.0);
+        assert_eq!(narrow.right, 276.0);
+        assert_eq!(narrow.left, 244.0);
     }
 }

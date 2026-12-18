@@ -112,6 +112,7 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
 }
 
 pub(crate) use fm_ui_model::output_presentation::{OutputKind, on_air_summary};
+use fm_ui_model::output_presentation::{extras_layout as model_extras_layout, whole_clauses};
 
 /// The single key offered on a row.
 struct RowKey<'a> {
@@ -139,47 +140,25 @@ pub(crate) fn row_key_style(starts: bool, tone: Tone) -> (Msg, Color32, Color32)
 /// menu key (`true`) and how tall a key is.
 type RowExtras<'a> = (f32, &'a mut dyn FnMut(&mut Ui, bool, f32));
 
-/// Width of the row's text column below which its extra keys collapse into
-/// one menu key: the status chip and a short detail whole (`Started · no
-/// stats`, the wider `Iniciado · sin datos`), not cut to `Iniciado · …`.
-const MIN_TEXT_WIDTH: f32 = CHIP_WIDTH + 100.0;
-
 /// Where a row's extra keys go, left of its Start/Stop key at `key_rect`,
 /// and whether they collapse into one menu key so the text column from
 /// `text_left` keeps at least [`MIN_TEXT_WIDTH`].
 fn extras_layout(key_rect: Rect, text_left: f32, inline_width: f32) -> (Rect, bool) {
-    let right = key_rect.min.x - 6.0;
-    let collapsed = right - text_left - inline_width - 8.0 < MIN_TEXT_WIDTH;
-    let width = if collapsed {
-        crate::stream_targets::ROW_MENU_WIDTH
-    } else {
-        inline_width
-    };
+    let layout = model_extras_layout(
+        key_rect.min.x,
+        key_rect.min.y,
+        key_rect.max.y,
+        text_left,
+        inline_width,
+        crate::stream_targets::ROW_MENU_WIDTH,
+    );
     (
         Rect::from_min_max(
-            pos2(right - width, key_rect.min.y),
-            pos2(right, key_rect.max.y),
+            pos2(layout.left, layout.top),
+            pos2(layout.right, layout.bottom),
         ),
-        collapsed,
+        layout.collapsed,
     )
-}
-
-/// The longest leading run of `detail`'s ` · ` clauses that is at most
-/// `width` wide (as `measure` reads it), so a narrow row reads `Started`
-/// rather than `Started · no …`; the first clause when none fits (the
-/// caller elides it).
-fn whole_clauses(detail: &str, width: f32, measure: impl Fn(&str) -> f32) -> &str {
-    let mut end = detail.len();
-    loop {
-        let shown = &detail[..end];
-        if measure(shown) <= width {
-            return shown;
-        }
-        match shown.rfind(" · ") {
-            Some(cut) if cut > 0 => end = cut,
-            _ => return shown,
-        }
-    }
 }
 
 /// Paints one fixed-height row, with any `extras` keys inside it, and
