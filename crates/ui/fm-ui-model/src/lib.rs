@@ -47,6 +47,7 @@ pub mod animation_editor;
 mod animation_presets;
 pub mod appearance;
 pub mod auto_key;
+pub mod bundle_ops_workflow;
 pub mod capture_input_workflow;
 pub mod chrome_presentation;
 pub mod command_queue;

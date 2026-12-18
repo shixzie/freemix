@@ -7,10 +7,12 @@
 //! a relink preview and recent listing work with `view_status`.
 
 use egui::{Button, RichText, TextEdit, Ui};
+#[cfg(test)]
+use fm_protocol::ProjectBundleOperation;
 use fm_protocol::{
-    MAX_PROJECT_BUNDLE_RECENT_CAPACITY, ProjectBundleOperation, ProjectBundleOutcome,
-    ProjectBundleRecentState,
+    MAX_PROJECT_BUNDLE_RECENT_CAPACITY, ProjectBundleOutcome, ProjectBundleRecentState,
 };
+pub(crate) use fm_ui_model::bundle_ops_workflow::{BundleKind, BundleOpsWindow};
 use fm_ui_model::{ControlPermission, InputGate, Refusal};
 
 use crate::gating::Hint;
@@ -19,116 +21,6 @@ use crate::theme::{Tone, muted_color};
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 720.0;
-/// Default recent-projects capacity shown in the add form.
-const DEFAULT_RECENT_CAPACITY: u32 = 20;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum BundleKind {
-    Export,
-    Template,
-    Append,
-    Relink,
-    #[default]
-    RecentList,
-    RecentAdd,
-    RecentRemove,
-    RecentPrune,
-}
-
-impl BundleKind {
-    pub(crate) const fn title(self) -> Msg {
-        match self {
-            Self::Export => Msg::BundleOpsExport,
-            Self::Template => Msg::BundleOpsTemplate,
-            Self::Append => Msg::BundleOpsAppend,
-            Self::Relink => Msg::BundleOpsRelink,
-            Self::RecentList => Msg::BundleOpsRecentList,
-            Self::RecentAdd => Msg::BundleOpsRecentAdd,
-            Self::RecentRemove => Msg::BundleOpsRecentRemove,
-            Self::RecentPrune => Msg::BundleOpsRecentPrune,
-        }
-    }
-
-    const fn needs_edit(self) -> bool {
-        !matches!(self, Self::Relink | Self::RecentList)
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct BundleOpsWindow {
-    pub(crate) open: bool,
-    pub(crate) kind: BundleKind,
-    source: String,
-    destination: String,
-    target: String,
-    name: String,
-    search: String,
-    capacity: u32,
-    apply: bool,
-}
-
-impl Default for BundleOpsWindow {
-    fn default() -> Self {
-        Self {
-            open: false,
-            kind: BundleKind::default(),
-            source: String::new(),
-            destination: String::new(),
-            target: String::new(),
-            name: String::new(),
-            search: String::new(),
-            capacity: DEFAULT_RECENT_CAPACITY,
-            apply: false,
-        }
-    }
-}
-
-impl BundleOpsWindow {
-    pub(crate) fn open(&mut self, kind: BundleKind) {
-        self.kind = kind;
-        self.open = true;
-    }
-
-    fn operation(&self) -> ProjectBundleOperation {
-        let source = self.source.trim().to_owned();
-        let destination = self.destination.trim().to_owned();
-        let target = self.target.trim().to_owned();
-        match self.kind {
-            BundleKind::Export => ProjectBundleOperation::Export {
-                source,
-                destination,
-            },
-            BundleKind::Template => ProjectBundleOperation::Template {
-                template: source,
-                destination,
-                name: self.name.trim().to_owned(),
-            },
-            BundleKind::Append => ProjectBundleOperation::Append { target, source },
-            BundleKind::Relink => ProjectBundleOperation::Relink {
-                path: target,
-                search: self
-                    .search
-                    .split(['\n', ';'])
-                    .map(str::trim)
-                    .filter(|entry| !entry.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
-                apply: self.apply,
-            },
-            BundleKind::RecentList => ProjectBundleOperation::RecentList { file: target },
-            BundleKind::RecentAdd => ProjectBundleOperation::RecentAdd {
-                file: target,
-                project: source,
-                capacity: self.capacity,
-            },
-            BundleKind::RecentRemove => ProjectBundleOperation::RecentRemove {
-                file: target,
-                project: source,
-            },
-            BundleKind::RecentPrune => ProjectBundleOperation::RecentPrune { file: target },
-        }
-    }
-}
 
 impl StudioShell {
     pub(crate) fn draw_bundle_ops_window(
@@ -149,7 +41,7 @@ impl StudioShell {
             |ui| draw_contents(ui, &mut self.bundle_ops, state, intents),
         );
         if close {
-            self.bundle_ops.open = false;
+            self.bundle_ops.close();
         }
     }
 }
@@ -264,8 +156,7 @@ fn draw_contents(
     draw_outcome(ui, state, l);
     ui.add_space(6.0);
 
-    let needs_edit =
-        window.kind.needs_edit() || (window.kind == BundleKind::Relink && window.apply);
+    let needs_edit = window.requires_edit();
     let gate = InputGate::from_control(state.control_gate());
     let edit_refusal = gate.permission_refusal(ControlPermission::EditProject);
     let permitted = if needs_edit {
