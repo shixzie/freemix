@@ -11,331 +11,28 @@
 //! draft; the runtime validates it with `fm-record` before replacing the
 //! stored map, so an invalid draft never reaches the bundle.
 
-use core::fmt::Write as _;
-use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use egui::{Button, ComboBox, DragValue, Label, RichText, TextEdit, Ui};
+use fm_ui_model::recorder_track_workflow::{
+    LimitsDraft, LoudnessDraft, MAX_BUS_CHANNEL, MAX_LIMIT_BYTES, MAX_LIMIT_SECONDS, MAX_TRACKS,
+    MapDraft, RecorderTrackBus, RecorderTrackLayout, RecorderTrackSource, TrackDraft, bus_label,
+    file_label, layout_label, next_source, next_track_name, recording_label, recording_tone,
+};
+#[cfg(test)]
+use fm_ui_model::recorder_track_workflow::{
+    RecorderTrackLimitsView, RecorderTrackLoudnessView, RecorderTrackMapView,
+};
 
 use crate::gating::Hint;
 use crate::l10n::{Arg, Msg};
 use crate::theme::{Tone, card, muted_color, status_chip};
-use crate::{
-    RecorderTrackBus, RecorderTrackFileState, RecorderTrackLayout, RecorderTrackLimitsView,
-    RecorderTrackLoudnessView, RecorderTrackMapView, RecorderTrackRecordingState,
-    RecorderTrackSource, StudioIntent, StudioShell, StudioUiState,
-};
+use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 680.0;
 /// How often the open window asks for live file status.
 const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-/// Limits mirrored from `fm-record` so the draft refuses what the runtime
-/// would; the runtime validates the generated document again.
-const MAX_TRACKS: usize = 32;
-const MAX_TRACK_CHANNELS: usize = 16;
-const MAX_TOTAL_CHANNELS: usize = 64;
-const MAX_TRACK_NAME_BYTES: usize = 64;
-const MAX_BUS_CHANNEL: u16 = 63;
-/// Mirrored from `fm-record`'s track-limits document.
-const MAX_LIMIT_SECONDS: u32 = 86_400;
-const MAX_LIMIT_BYTES: u64 = 1_099_511_627_776;
-
-/// One track in an editable map.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct TrackDraft {
-    name: String,
-    sources: Vec<RecorderTrackSource>,
-}
-
-/// One slot's editable map.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct MapDraft {
-    layout: RecorderTrackLayout,
-    tracks: Vec<TrackDraft>,
-}
-
-impl Default for MapDraft {
-    fn default() -> Self {
-        Self::stereo_master()
-    }
-}
-
-impl MapDraft {
-    /// A valid starter map: one stereo Master track.
-    fn stereo_master() -> Self {
-        Self {
-            layout: RecorderTrackLayout::Interleaved,
-            tracks: vec![TrackDraft {
-                name: "Program".to_owned(),
-                sources: vec![
-                    RecorderTrackSource {
-                        bus: RecorderTrackBus::Master,
-                        channel: 0,
-                    },
-                    RecorderTrackSource {
-                        bus: RecorderTrackBus::Master,
-                        channel: 1,
-                    },
-                ],
-            }],
-        }
-    }
-
-    /// The draft for a stored slot map, or the starter map when the slot has
-    /// none.
-    fn from_view(view: Option<&RecorderTrackMapView>) -> Self {
-        view.map_or_else(Self::stereo_master, |view| Self {
-            layout: view.layout,
-            tracks: view
-                .tracks
-                .iter()
-                .map(|track| TrackDraft {
-                    name: track.name.clone(),
-                    sources: track.source_refs.clone(),
-                })
-                .collect(),
-        })
-    }
-
-    /// Why this draft cannot become a map, if it cannot.
-    fn problem(&self) -> Option<Msg> {
-        if self.tracks.is_empty() || self.tracks.len() > MAX_TRACKS {
-            return Some(Msg::RecorderTracksDraftNoTracks);
-        }
-        let mut names: Vec<&str> = Vec::with_capacity(self.tracks.len());
-        let mut total = 0;
-        for track in &self.tracks {
-            if track.name.is_empty()
-                || track.name.len() > MAX_TRACK_NAME_BYTES
-                || track.name.trim() != track.name
-                || track.name.chars().any(char::is_control)
-            {
-                return Some(Msg::RecorderTracksDraftName);
-            }
-            if names.contains(&track.name.as_str()) {
-                return Some(Msg::RecorderTracksDraftDuplicateName);
-            }
-            names.push(&track.name);
-            if track.sources.is_empty() {
-                return Some(Msg::RecorderTracksDraftEmptyTrack);
-            }
-            if track.sources.len() > MAX_TRACK_CHANNELS {
-                return Some(Msg::RecorderTracksDraftTooWide);
-            }
-            for (index, source) in track.sources.iter().enumerate() {
-                if track.sources[..index].contains(source) {
-                    return Some(Msg::RecorderTracksDraftDuplicateChannel);
-                }
-            }
-            total += track.sources.len();
-        }
-        if total > MAX_TOTAL_CHANNELS {
-            return Some(Msg::RecorderTracksDraftTooManyChannels);
-        }
-        None
-    }
-
-    /// The canonical `freemix-record-track-map 1` document for this draft.
-    ///
-    /// Every bus the draft uses is in the inventory with exactly the channels
-    /// its tracks reach, so the document is as small as the map allows.
-    fn to_document(&self) -> Option<String> {
-        if self.problem().is_some() {
-            return None;
-        }
-        let mut inventory: BTreeMap<RecorderTrackBus, u16> = BTreeMap::new();
-        for track in &self.tracks {
-            for source in &track.sources {
-                let entry = inventory.entry(source.bus).or_insert(0);
-                *entry = (*entry).max(source.channel.saturating_add(1));
-            }
-        }
-        let mut document = String::from("freemix-record-track-map 1\n");
-        if self.layout == RecorderTrackLayout::SplitPerTrack {
-            document.push_str("layout split\n");
-        }
-        for (bus, channels) in &inventory {
-            let _ = writeln!(document, "inventory {} {channels}", bus_token(*bus));
-        }
-        for track in &self.tracks {
-            document.push_str("track ");
-            document.push_str(&hex(track.name.as_bytes()));
-            for source in &track.sources {
-                let _ = write!(document, " {} {}", bus_token(source.bus), source.channel);
-            }
-            document.push('\n');
-        }
-        Some(document)
-    }
-}
-
-/// The document bus token: `master` or `aux:<1..=7>`.
-fn bus_token(bus: RecorderTrackBus) -> String {
-    match bus {
-        RecorderTrackBus::Master => "master".to_owned(),
-        RecorderTrackBus::Aux(number) => format!("aux:{number}"),
-    }
-}
-
-/// The console label for a bus, such as `Aux A`.
-fn bus_label(bus: RecorderTrackBus) -> String {
-    match bus {
-        RecorderTrackBus::Master => "Master".to_owned(),
-        RecorderTrackBus::Aux(number) => {
-            let letter = char::from(b'A' + number.clamp(1, 7) - 1);
-            format!("Aux {letter}")
-        }
-    }
-}
-
-/// Lowercase hex, the document's encoding for names.
-fn hex(bytes: &[u8]) -> String {
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(output, "{byte:02x}");
-    }
-    output
-}
-
-/// A free source channel after the track's last one, falling back to Master.
-fn next_source(sources: &[RecorderTrackSource]) -> RecorderTrackSource {
-    let bus = sources
-        .last()
-        .map_or(RecorderTrackBus::Master, |source| source.bus);
-    let start = sources
-        .last()
-        .filter(|source| source.bus == bus)
-        .map_or(0, |source| source.channel.saturating_add(1));
-    for channel in start..=MAX_BUS_CHANNEL {
-        let candidate = RecorderTrackSource { bus, channel };
-        if !sources.contains(&candidate) {
-            return candidate;
-        }
-    }
-    RecorderTrackSource {
-        bus: RecorderTrackBus::Master,
-        channel: 0,
-    }
-}
-
-/// A free track name: `Track N` with the first unused `N`.
-fn next_track_name(tracks: &[TrackDraft]) -> String {
-    for index in 1..=MAX_TRACKS {
-        let name = format!("Track {index}");
-        if !tracks.iter().any(|track| track.name == name) {
-            return name;
-        }
-    }
-    "Track".to_owned()
-}
-
-/// The project's track-file rollover limits as an editable draft.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LimitsDraft {
-    seconds_on: bool,
-    seconds: u32,
-    bytes_on: bool,
-    bytes: u64,
-}
-
-impl Default for LimitsDraft {
-    fn default() -> Self {
-        Self {
-            seconds_on: false,
-            seconds: 600,
-            bytes_on: false,
-            bytes: 1 << 30,
-        }
-    }
-}
-
-impl LimitsDraft {
-    fn from_view(view: RecorderTrackLimitsView) -> Self {
-        let mut draft = Self::default();
-        if let Some(seconds) = view.max_seconds {
-            draft.seconds_on = true;
-            draft.seconds = seconds;
-        }
-        if let Some(bytes) = view.max_bytes {
-            draft.bytes_on = true;
-            draft.bytes = bytes;
-        }
-        draft
-    }
-
-    /// The authored pair; an unchecked limit is off.
-    const fn values(self) -> (Option<u32>, Option<u64>) {
-        (
-            if self.seconds_on {
-                Some(self.seconds)
-            } else {
-                None
-            },
-            if self.bytes_on {
-                Some(self.bytes)
-            } else {
-                None
-            },
-        )
-    }
-}
-
-/// The project's track loudness metadata as an editable draft (hundredths).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct LoudnessDraft {
-    on: bool,
-    integrated: i32,
-    range_lu: i32,
-    true_peak: i32,
-    momentary: i32,
-    short_term: i32,
-}
-
-impl Default for LoudnessDraft {
-    fn default() -> Self {
-        Self {
-            on: false,
-            integrated: -2300,
-            range_lu: 750,
-            true_peak: -120,
-            momentary: -2250,
-            short_term: -2310,
-        }
-    }
-}
-
-impl LoudnessDraft {
-    fn from_view(view: Option<RecorderTrackLoudnessView>) -> Self {
-        let Some(view) = view else {
-            return Self::default();
-        };
-        Self {
-            on: true,
-            integrated: i32::from(view.integrated_lufs),
-            range_lu: i32::from(view.range_lu),
-            true_peak: i32::from(view.max_true_peak_dbtp),
-            momentary: i32::from(view.max_momentary_lufs),
-            short_term: i32::from(view.max_short_term_lufs),
-        }
-    }
-
-    /// The published view, or `None` when the document is off.
-    fn view(self) -> Option<RecorderTrackLoudnessView> {
-        self.on.then(|| RecorderTrackLoudnessView {
-            integrated_lufs: clamp_i16(self.integrated),
-            range_lu: clamp_i16(self.range_lu),
-            max_true_peak_dbtp: clamp_i16(self.true_peak),
-            max_momentary_lufs: clamp_i16(self.momentary),
-            max_short_term_lufs: clamp_i16(self.short_term),
-        })
-    }
-}
-
-fn clamp_i16(value: i32) -> i16 {
-    i16::try_from(value.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)
-}
-
 /// The window's own state: whether it is open, one structured draft per
 /// slot, the project's rollover limits and loudness metadata, and when live
 /// status was last asked for.
@@ -649,7 +346,7 @@ fn draw_live_status(ui: &mut Ui, state: &StudioUiState, slot: usize) {
     status_chip(
         ui,
         l.text(recording_label(status.state)),
-        recording_tone(status.state),
+        recording_tone(status.state).into(),
         chip_width(l.text(recording_label(status.state))),
     );
     if status.files.is_empty() {
@@ -898,42 +595,6 @@ fn draw_editor(
                 .size(crate::theme::legible(10.0))
                 .color(Tone::Fault.color()),
         );
-    }
-}
-
-const fn recording_label(state: RecorderTrackRecordingState) -> Msg {
-    match state {
-        RecorderTrackRecordingState::Recording => Msg::RecorderTracksStateRecording,
-        RecorderTrackRecordingState::Stopped => Msg::RecorderTracksStateStopped,
-        RecorderTrackRecordingState::Failed => Msg::RecorderTracksStateFailed,
-        RecorderTrackRecordingState::Recovered => Msg::RecorderTracksStateRecovered,
-    }
-}
-
-const fn recording_tone(state: RecorderTrackRecordingState) -> Tone {
-    match state {
-        RecorderTrackRecordingState::Recording | RecorderTrackRecordingState::Recovered => {
-            Tone::Pending
-        }
-        RecorderTrackRecordingState::Stopped => Tone::Ready,
-        RecorderTrackRecordingState::Failed => Tone::Fault,
-    }
-}
-
-const fn file_label(state: RecorderTrackFileState) -> Msg {
-    match state {
-        RecorderTrackFileState::Open => Msg::RecorderTracksFileOpen,
-        RecorderTrackFileState::Closed => Msg::RecorderTracksFileClosed,
-        RecorderTrackFileState::Failed => Msg::RecorderTracksFileFailed,
-        RecorderTrackFileState::Recovered => Msg::RecorderTracksFileRecovered,
-        RecorderTrackFileState::Lost => Msg::RecorderTracksFileLost,
-    }
-}
-
-const fn layout_label(layout: RecorderTrackLayout) -> Msg {
-    match layout {
-        RecorderTrackLayout::Interleaved => Msg::RecorderTracksLayoutInterleaved,
-        RecorderTrackLayout::SplitPerTrack => Msg::RecorderTracksLayoutSplit,
     }
 }
 

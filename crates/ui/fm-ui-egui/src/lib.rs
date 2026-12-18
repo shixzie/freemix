@@ -1088,106 +1088,11 @@ pub struct TerminalUncertaintyNotice {
     pub received_command_id: String,
 }
 
-/// One recorder track map's file layout (AU-010).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecorderTrackLayout {
-    /// One WAV carrying every track's channels in map order.
-    Interleaved,
-    /// One WAV per track.
-    SplitPerTrack,
-}
-
-/// Whether a track session is recording, finished, or failed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecorderTrackRecordingState {
-    Recording,
-    Stopped,
-    Failed,
-    Recovered,
-}
-
-/// One live track WAV file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecorderTrackFileState {
-    Open,
-    Closed,
-    Failed,
-    Recovered,
-    Lost,
-}
-
-/// One live track file reported by the daemon.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackFileView {
-    pub path: String,
-    pub bytes: u64,
-    pub state: RecorderTrackFileState,
-}
-
-/// The daemon's live track-file status for one recorder slot.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackStatusView {
-    pub state: RecorderTrackRecordingState,
-    pub files: Vec<RecorderTrackFileView>,
-}
-
-/// A bus a recorder track can take a channel from.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum RecorderTrackBus {
-    Master,
-    /// Aux bus A through G, numbered 1 through 7.
-    Aux(u8),
-}
-
-/// One bus channel in a recorder track, in output channel order.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct RecorderTrackSource {
-    pub bus: RecorderTrackBus,
-    pub channel: u16,
-}
-
-/// The project's authored track-file rollover limits (AU-010).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RecorderTrackLimitsView {
-    /// Close a track file after this many seconds of audio.
-    pub max_seconds: Option<u32>,
-    /// Close a track file before its data reaches this many bytes.
-    pub max_bytes: Option<u64>,
-}
-
-/// The project's authored track loudness metadata (AU-010), in hundredths of
-/// LUFS, LU, and dBTP.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RecorderTrackLoudnessView {
-    pub integrated_lufs: i16,
-    pub range_lu: i16,
-    pub max_true_peak_dbtp: i16,
-    pub max_momentary_lufs: i16,
-    pub max_short_term_lufs: i16,
-}
-
-/// One recorded track in a recorder track map.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackView {
-    pub name: String,
-    /// Channels in this track.
-    pub channels: u16,
-    /// Typed source channels in output order.
-    pub source_refs: Vec<RecorderTrackSource>,
-    /// Source labels in channel order, such as `master 0` or `aux A 1`.
-    pub sources: Vec<String>,
-}
-
-/// A recorder slot's authored track map, as the console displays it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackMapView {
-    /// One-based recorder slot.
-    pub slot: u8,
-    pub layout: RecorderTrackLayout,
-    pub tracks: Vec<RecorderTrackView>,
-    /// Total channels across every track.
-    pub channels: u16,
-}
+pub use fm_ui_model::recorder_track_workflow::{
+    RecorderTrackBus, RecorderTrackFileState, RecorderTrackFileView, RecorderTrackLayout,
+    RecorderTrackLimitsView, RecorderTrackLoudnessView, RecorderTrackMapView,
+    RecorderTrackRecordingState, RecorderTrackSource, RecorderTrackStatusView, RecorderTrackView,
+};
 
 /// One frozen input's exported PNG (SW-016, Protocol 2.164): the daemon
 /// wrote it into its bundle and named it by asset URI.
