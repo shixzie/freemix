@@ -3,12 +3,19 @@
 //! The armed-GO countdown/late note, dynamic target labels, their hovers,
 //! and the action-count label are pure formatting helpers shared by shells.
 
-use fm_protocol::WireInputTarget;
+use fm_protocol::{
+    CueFaultStatus, CueGain, CueMute, WireCue, WireInputId, WireInputTarget, WireTargetBindings,
+};
 use fm_types::FrameRate;
 
+use crate::ClientView;
+use crate::cue_workflow::CueRole;
+use crate::health_presentation::HealthTone;
 use crate::i18n::{Arg, Locale, Msg};
+use crate::monitor_presentation::{fallback_input_name, input_name};
 use crate::playlist_workflow::nominal_fps;
 use crate::production_clock_workflow::format_utc_clock;
+use crate::script_presentation::fault_detail_text;
 
 /// Whole seconds in `frames` at `rate`, rounded up, so a countdown reads
 /// 0:00 only once the frame is due.
@@ -107,6 +114,96 @@ pub const fn target_hover(target: WireInputTarget) -> Option<Msg> {
         WireInputTarget::Program => Some(Msg::CueTargetProgramHover),
         WireInputTarget::Selected => Some(Msg::CueTargetSelectedHover),
         WireInputTarget::Fixed(_) => None,
+    }
+}
+
+/// The note under a list whose deferred action was refused: which cue
+/// stopped (by name, from `cues`) and where, and, since Protocol 2.63,
+/// what the server refused it with.
+#[must_use]
+pub fn fault_note(
+    l: Locale,
+    view: Option<&ClientView>,
+    cues: &[WireCue],
+    fault: &CueFaultStatus,
+) -> String {
+    let cue = cues
+        .iter()
+        .find(|cue| cue.id == fault.cue)
+        .map_or_else(|| fault.cue.to_string(), |cue| cue.name.clone());
+    let action = (u32::from(fault.action) + 1).to_string();
+    let mut text = l.format(
+        Msg::CueFaultNote,
+        &[("cue", Arg::Str(&cue)), ("action", Arg::Str(&action))],
+    );
+    text.push(' ');
+    text.push_str(&fault_detail_text(l, view, &fault.detail));
+    text
+}
+
+/// The inputs a run (or an armed GO) bound its dynamic targets to
+/// (Protocol 2.89, RC-004), under `note`'s `{preview}`, `{program}`, and
+/// `{selected}`; an unbound role reads "none".
+#[must_use]
+pub fn bound_note(
+    l: Locale,
+    view: Option<&ClientView>,
+    note: Msg,
+    targets: &WireTargetBindings,
+) -> String {
+    let name = |input: Option<WireInputId>| match (input, view) {
+        (None, _) => l.text(Msg::CueBoundNone).to_owned(),
+        (Some(input), Some(view)) => {
+            input_name(l, &view.inputs, &view.input_names, input.to_domain())
+        }
+        (Some(input), None) => fallback_input_name(l, input.to_domain()),
+    };
+    let (preview, program, selected) = (
+        name(targets.preview),
+        name(targets.program),
+        name(targets.selected),
+    );
+    l.format(
+        note,
+        &[
+            ("preview", Arg::Str(&preview)),
+            ("program", Arg::Str(&program)),
+            ("selected", Arg::Str(&selected)),
+        ],
+    )
+}
+
+/// A cue's chip label and tone for its run role.
+#[must_use]
+pub const fn role_chip(role: CueRole) -> (Msg, HealthTone) {
+    match role {
+        CueRole::Idle => (Msg::CueStateNotPlayed, HealthTone::Idle),
+        CueRole::Live => (Msg::Live, HealthTone::OnAir),
+        CueRole::Standby => (Msg::CueStateStandby, HealthTone::Ready),
+        CueRole::Waiting => (Msg::MediaStateWaiting, HealthTone::Pending),
+        CueRole::Armed => (Msg::PlaylistStateArmed, HealthTone::Pending),
+        CueRole::Played => (Msg::CueStatePlayed, HealthTone::Idle),
+        CueRole::Fault => (Msg::CueStateFault, HealthTone::Fault),
+    }
+}
+
+/// The label of a gain action's mode (RC-004 dynamic values).
+#[must_use]
+pub const fn gain_mode_label(gain: CueGain) -> Msg {
+    match gain {
+        CueGain::Set(_) => Msg::CueGainSet,
+        CueGain::Step(_) => Msg::CueGainStep,
+        CueGain::Fired { .. } => Msg::CueGainFired,
+    }
+}
+
+/// The label of a mute action's mode (toggle since RC-004 dynamic values).
+#[must_use]
+pub const fn mute_mode_label(mute: CueMute) -> Msg {
+    match mute {
+        CueMute::Set(true) => Msg::CueMuteOn,
+        CueMute::Set(false) => Msg::CueMuteOff,
+        CueMute::Toggle => Msg::CueMuteToggle,
     }
 }
 
@@ -220,5 +317,84 @@ mod tests {
         assert_eq!(target_hover(WireInputTarget::Fixed(wire(3))), None);
         assert_eq!(count_label(l, 1), "    1 action");
         assert_eq!(count_label(l, 16), "    16 actions");
+    }
+    #[test]
+    fn bound_and_fault_notes_word_targets_and_refusals() {
+        let wire = |value: u128| WireInputId::new(NonZeroU128::new(value).unwrap());
+        let targets = WireTargetBindings {
+            preview: Some(wire(2)),
+            program: Some(wire(1)),
+            selected: None,
+        };
+        assert_eq!(
+            bound_note(Locale::ENGLISH, None, Msg::CueRunBoundNote, &targets),
+            "Bound at GO: Preview Input 2 · Program Input 1 · Selected none bound"
+        );
+        assert_eq!(
+            bound_note(Locale::ENGLISH, None, Msg::CueArmedBoundNote, &targets),
+            "Armed GO bound: Preview Input 2 · Program Input 1 · Selected none bound"
+        );
+        let mut fault = CueFaultStatus {
+            cue: 30,
+            action: 1,
+            detail: fm_protocol::FaultDetail {
+                reason: Some(fm_protocol::RefusalReason::StingerRealizing { slot: 2 }),
+                message: "Stinger slot 2 has not finished realizing".into(),
+            },
+        };
+        let cues = [WireCue {
+            id: 30,
+            name: "Close".into(),
+            auto_follow: false,
+            actions: Vec::new(),
+        }];
+        assert_eq!(
+            fault_note(Locale::ENGLISH, None, &cues, &fault),
+            "Cue \"Close\" stopped at action 2. The server said: \
+             Stinger 2 is still being prepared; try again in a moment."
+        );
+        assert!(fault_note(Locale::ENGLISH, None, &[], &fault).starts_with("Cue \"30\" stopped"));
+        let spanish = Locale::new(Language::Spanish);
+        let text = fault_note(spanish, None, &cues, &fault);
+        assert!(
+            text.contains("El Stinger 2 aún se está preparando"),
+            "{text}"
+        );
+        fault.detail.reason = None;
+        assert!(
+            fault_note(Locale::ENGLISH, None, &cues, &fault)
+                .ends_with("The server said: Stinger slot 2 has not finished realizing")
+        );
+    }
+
+    #[test]
+    fn cue_role_chips_and_gain_mute_mode_labels_are_worded() {
+        for (role, msg, tone) in [
+            (CueRole::Idle, Msg::CueStateNotPlayed, HealthTone::Idle),
+            (CueRole::Live, Msg::Live, HealthTone::OnAir),
+            (CueRole::Standby, Msg::CueStateStandby, HealthTone::Ready),
+            (
+                CueRole::Waiting,
+                Msg::MediaStateWaiting,
+                HealthTone::Pending,
+            ),
+            (CueRole::Armed, Msg::PlaylistStateArmed, HealthTone::Pending),
+            (CueRole::Played, Msg::CueStatePlayed, HealthTone::Idle),
+            (CueRole::Fault, Msg::CueStateFault, HealthTone::Fault),
+        ] {
+            assert_eq!(role_chip(role), (msg, tone), "{role:?}");
+        }
+        assert_eq!(gain_mode_label(CueGain::Set(0)), Msg::CueGainSet);
+        assert_eq!(gain_mode_label(CueGain::Step(1)), Msg::CueGainStep);
+        assert_eq!(
+            gain_mode_label(CueGain::Fired {
+                min: -60_000,
+                max: 0
+            }),
+            Msg::CueGainFired
+        );
+        assert_eq!(mute_mode_label(CueMute::Set(true)), Msg::CueMuteOn);
+        assert_eq!(mute_mode_label(CueMute::Set(false)), Msg::CueMuteOff);
+        assert_eq!(mute_mode_label(CueMute::Toggle), Msg::CueMuteToggle);
     }
 }

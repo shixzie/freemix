@@ -119,8 +119,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   canvas shape and bounded upload accounting, with headless and egui tests.
 - **Done in source, workflow slices wired into egui and worker** — toolkit-free
   model modules `input_workflow.rs`, `overlay_workflow.rs`,
-  `playback_workflow.rs`, `title_workflow.rs`, `cue_workflow.rs`,
-  `script_workflow.rs`, `device_workflow.rs`, `secondary_mix_workflow.rs`,
+  `playback_workflow.rs`, `title_workflow.rs`, `cue_action_workflow.rs`,
+  `cue_workflow.rs`, `script_workflow.rs`, `device_workflow.rs`,
+  `secondary_mix_workflow.rs`,
   `appearance.rs`, `safe_areas.rs`, `shortcut_keys.rs`, `shortcut_workflow.rs`,
   `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
   `health_presentation.rs`, `strip_fx_workflow.rs`,
@@ -184,8 +185,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   readouts, display-output source/display/inventory labels, transition
   mix/overlay names, manual effect/kind conversion, route/travel summaries,
   T-bar position mapping and manual status labels, UTC clock/tooltip
-  formatting, armed cue countdown/late notes, dynamic target labels/hovers and
-  action-count labels, title locations/display names, operation/rejection
+  formatting, armed cue countdown/late notes, dynamic target labels/hovers,
+  action-count and run-role labels, bound/fault notes, gain/mute mode labels,
+  cue action-kind round-tripping/labels and fresh action defaults, title
+  locations/display names, operation/rejection
   wording and field validation text, media speed/state/track labels, output
   row clause trimming and extras layout geometry, script run failure-detail
   extraction and localized fault-detail wording, script save/remove/run gate
@@ -281,9 +284,13 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::script_workflow`, and the Scripts window draft/echo,
   failure-supersession and last-run state machine lives in
   `fm_ui_model::script_window`, re-exported through the egui scripts module.
-  Cue control/edit/chain/GO/remove gate
-  decisions live in `fm_ui_model::cue_workflow`, re-exported through the egui
-  cues module. Document thumbnail strips, page-request deduplication, state
+  Cue action kinds and fresh-action construction live in
+  `fm_ui_model::cue_action_workflow`, re-exported through the egui cues
+  module; cue control/edit/chain/GO/remove gate decisions live in
+  `fm_ui_model::cue_workflow`, and cue notes, role chips, target labels and
+  gain/mute mode labels live in `fm_ui_model::cue_note_workflow`, re-exported
+  through the egui cues module. Document thumbnail strips, page-request
+  deduplication, state
   chips and sentence casing are
   `fm_ui_model::document_presentation::*`, re-exported through the egui
   documents module. Monitor routing/input names, video-height geometry, frame
@@ -353,9 +360,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 581 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 584 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
-  `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
+  `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
+  `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
   `shortcut_workflow`, `selection`, `dock`, `console_layout`,
   `health_presentation`, `connection_card`, `display_output_workflow`,
@@ -372,7 +380,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `mixer_presentation`, `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 573
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 572
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
   passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
   freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --

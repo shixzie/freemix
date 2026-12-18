@@ -43,12 +43,17 @@ use fm_protocol::{
     AutoTransitionKind, CueFaultStatus, CueGain, CueListSpec, CueListStatus, CueMute, CueOperation,
     MAX_CUE_ACTIONS, MAX_CUE_DELAY_MS, MAX_CUE_LIST_SCRIPT_STEPS, MAX_CUE_TITLE_NUMBER,
     MAX_CUE_TRANSITION_FRAMES, MAX_CUE_WAIT_FRAMES, MAX_CUES, PagedNavigation, ScriptStatus,
-    TitleFieldStatus, TitleFieldValue, TransitionFavoriteEffect, WireCue, WireCueAction,
-    WireCueMediaOperation, WireInputId, WireInputTarget, WireOverlayChannelId, WireRecorderSlot,
-    WireStingerSlotId, WireStreamTargetId, WireTargetBindings, WireTitleFieldId,
+    TitleFieldStatus, TransitionFavoriteEffect, WireCue, WireCueAction, WireCueMediaOperation,
+    WireInputId, WireInputTarget, WireOverlayChannelId, WireRecorderSlot, WireStingerSlotId,
+    WireStreamTargetId, WireTargetBindings, WireTitleFieldId,
 };
 use fm_types::{FrameRate, InputId};
-use fm_ui_model::cue_note_workflow::{armed_note, count_label};
+pub use fm_ui_model::cue_action_workflow::ActionKind;
+use fm_ui_model::cue_action_workflow::{media_inputs, number_field, paged_inputs};
+use fm_ui_model::cue_note_workflow::{
+    armed_note, bound_note as model_bound_note, count_label, fault_note as model_fault_note,
+    gain_mode_label, mute_mode_label, role_chip as model_role_chip,
+};
 pub(crate) use fm_ui_model::cue_note_workflow::{target_hover, target_name};
 use fm_ui_model::cue_workflow::{
     CueContext, CueGate, CueListDraft, CueRefusal, chain_block as model_chain_block,
@@ -94,18 +99,7 @@ pub(crate) fn fault_note(
     cues: &[WireCue],
     fault: &CueFaultStatus,
 ) -> String {
-    let cue = cues
-        .iter()
-        .find(|cue| cue.id == fault.cue)
-        .map_or_else(|| fault.cue.to_string(), |cue| cue.name.clone());
-    let action = (u32::from(fault.action) + 1).to_string();
-    let mut text = l.format(
-        Msg::CueFaultNote,
-        &[("cue", Arg::Str(&cue)), ("action", Arg::Str(&action))],
-    );
-    text.push(' ');
-    text.push_str(&crate::scripts::fault_detail_text(l, state, &fault.detail));
-    text
+    model_fault_note(l, state.view.as_ref(), cues, fault)
 }
 
 /// The session gate for cue workflow controls: connection, view and
@@ -275,274 +269,9 @@ pub fn key_intent(
 }
 
 /// A cue's chip label and tone for its run role.
-const fn role_chip(role: CueRole) -> (Msg, Tone) {
-    match role {
-        CueRole::Idle => (Msg::CueStateNotPlayed, Tone::Idle),
-        CueRole::Live => (Msg::Live, Tone::OnAir),
-        CueRole::Standby => (Msg::CueStateStandby, Tone::Ready),
-        CueRole::Waiting => (Msg::MediaStateWaiting, Tone::Pending),
-        CueRole::Armed => (Msg::PlaylistStateArmed, Tone::Pending),
-        CueRole::Played => (Msg::CueStatePlayed, Tone::Idle),
-        CueRole::Fault => (Msg::CueStateFault, Tone::Fault),
-    }
-}
-
-/// What an action does: the kind picker's choices.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActionKind {
-    Preview,
-    Take,
-    OverlayOn,
-    OverlayOff,
-    TitleOn,
-    TitleText,
-    TitleNumber,
-    TitleOff,
-    FadeToBlack,
-    PlaylistStart,
-    PlaylistStop,
-    AudioGain,
-    AudioMute,
-    Record,
-    Stream,
-    MediaPlay,
-    MediaPause,
-    MediaSeek,
-    MediaRestart,
-    SlideNext,
-    SlidePrevious,
-    SlideFirst,
-    SlideLast,
-    SlideGoto,
-    Wait,
-    Delay,
-    RunScript,
-    Clock,
-}
-
-impl ActionKind {
-    pub const ALL: [Self; 28] = [
-        Self::Preview,
-        Self::Take,
-        Self::OverlayOn,
-        Self::OverlayOff,
-        Self::TitleOn,
-        Self::TitleText,
-        Self::TitleNumber,
-        Self::TitleOff,
-        Self::FadeToBlack,
-        Self::PlaylistStart,
-        Self::PlaylistStop,
-        Self::AudioGain,
-        Self::AudioMute,
-        Self::Record,
-        Self::Stream,
-        Self::MediaPlay,
-        Self::MediaPause,
-        Self::MediaSeek,
-        Self::MediaRestart,
-        Self::SlideNext,
-        Self::SlidePrevious,
-        Self::SlideFirst,
-        Self::SlideLast,
-        Self::SlideGoto,
-        Self::Wait,
-        Self::Delay,
-        Self::RunScript,
-        Self::Clock,
-    ];
-
-    #[must_use]
-    pub const fn of(action: &WireCueAction) -> Self {
-        match action {
-            WireCueAction::Preview { .. } => Self::Preview,
-            WireCueAction::Take { .. } => Self::Take,
-            WireCueAction::OverlayOn { .. } => Self::OverlayOn,
-            WireCueAction::OverlayOff { .. } => Self::OverlayOff,
-            WireCueAction::TitleOn { .. } => Self::TitleOn,
-            WireCueAction::TitleText { .. } | WireCueAction::TitleHidden { number: false, .. } => {
-                Self::TitleText
-            }
-            WireCueAction::TitleNumber { .. } | WireCueAction::TitleHidden { number: true, .. } => {
-                Self::TitleNumber
-            }
-            WireCueAction::TitleOff { .. } => Self::TitleOff,
-            WireCueAction::FadeToBlack { .. } => Self::FadeToBlack,
-            WireCueAction::PlaylistStart => Self::PlaylistStart,
-            WireCueAction::PlaylistStop => Self::PlaylistStop,
-            WireCueAction::AudioGain { .. } => Self::AudioGain,
-            WireCueAction::AudioMute { .. } => Self::AudioMute,
-            WireCueAction::Record { .. } => Self::Record,
-            WireCueAction::Stream { .. } => Self::Stream,
-            WireCueAction::Media { operation, .. } => match operation {
-                WireCueMediaOperation::Play => Self::MediaPlay,
-                WireCueMediaOperation::Pause => Self::MediaPause,
-                WireCueMediaOperation::Seek { .. } => Self::MediaSeek,
-                WireCueMediaOperation::Restart => Self::MediaRestart,
-            },
-            WireCueAction::Page { navigation, .. } => match navigation {
-                PagedNavigation::Next => Self::SlideNext,
-                PagedNavigation::Previous => Self::SlidePrevious,
-                PagedNavigation::First => Self::SlideFirst,
-                PagedNavigation::Last => Self::SlideLast,
-                PagedNavigation::Goto(_) => Self::SlideGoto,
-            },
-            WireCueAction::Wait { .. } => Self::Wait,
-            WireCueAction::Delay { .. } => Self::Delay,
-            WireCueAction::RunScript { .. } => Self::RunScript,
-            WireCueAction::Clock { .. } => Self::Clock,
-        }
-    }
-
-    /// The kind's catalog label (English; drawing translates it).
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Preview => Msg::PanelPreview.en(),
-            Self::Take => Msg::TitleOpTake.en(),
-            Self::OverlayOn => Msg::CueActOverlayOn.en(),
-            Self::OverlayOff => Msg::CueActOverlayOff.en(),
-            Self::TitleOn => Msg::CueActTitleOn.en(),
-            Self::TitleText => Msg::CueActTitleText.en(),
-            Self::TitleNumber => Msg::CueActTitleNumber.en(),
-            Self::TitleOff => Msg::CueActTitleOff.en(),
-            Self::FadeToBlack => Msg::FadeToBlack.en(),
-            Self::PlaylistStart => Msg::CueActPlaylistStart.en(),
-            Self::PlaylistStop => Msg::CueActPlaylistStop.en(),
-            Self::AudioGain => Msg::CueActGain.en(),
-            Self::AudioMute => Msg::CueActMute.en(),
-            Self::Record => Msg::CueActRecord.en(),
-            Self::Stream => Msg::CueActStream.en(),
-            Self::MediaPlay => Msg::CueActMediaPlay.en(),
-            Self::MediaPause => Msg::CueActMediaPause.en(),
-            Self::MediaSeek => Msg::CueActMediaSeek.en(),
-            Self::MediaRestart => Msg::CueActMediaRestart.en(),
-            Self::SlideNext => Msg::CueActSlideNext.en(),
-            Self::SlidePrevious => Msg::CueActSlidePrevious.en(),
-            Self::SlideFirst => Msg::CueActSlideFirst.en(),
-            Self::SlideLast => Msg::CueActSlideLast.en(),
-            Self::SlideGoto => Msg::CueActSlideGoto.en(),
-            Self::Wait => Msg::CueActWait.en(),
-            Self::Delay => Msg::CueActDelay.en(),
-            Self::RunScript => Msg::CueActRunScript.en(),
-            Self::Clock => Msg::CueActClock.en(),
-        }
-    }
-
-    /// A fresh action of this kind naming the show's first input, title,
-    /// field, stream target, or script, or `None` when the show has none to
-    /// name.
-    #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn default_action(
-        self,
-        view: &ClientView,
-        project: &ProjectState,
-    ) -> Option<WireCueAction> {
-        let fixed = |input: InputId| WireInputTarget::Fixed(WireInputId::from_domain(input));
-        let input = || view.inputs.first().copied().map(fixed);
-        let title = || project.titles().first();
-        let media = || media_inputs(view, project).first().copied().map(fixed);
-        let transport = |operation| {
-            Some(WireCueAction::Media {
-                input: media()?,
-                operation,
-            })
-        };
-        let page = |navigation| {
-            Some(WireCueAction::Page {
-                input: paged_inputs(view, project).first().copied().map(fixed)?,
-                navigation,
-            })
-        };
-        let channel = WireOverlayChannelId::new(1)?;
-        Some(match self {
-            Self::Preview => WireCueAction::Preview { input: input()? },
-            Self::Take => WireCueAction::Take {
-                input: None,
-                effect: TransitionFavoriteEffect::Cut,
-                duration_frames: 0,
-            },
-            Self::OverlayOn => WireCueAction::OverlayOn {
-                channel,
-                input: input()?,
-            },
-            Self::OverlayOff => WireCueAction::OverlayOff { channel },
-            Self::TitleOn => WireCueAction::TitleOn {
-                input: fixed(title()?.input),
-                channel,
-            },
-            Self::TitleText => {
-                let title = title()?;
-                WireCueAction::TitleText {
-                    input: fixed(title.input),
-                    field: title.fields.first()?.field,
-                    text: String::new(),
-                }
-            }
-            // A data update: the first title with a number field (or a text
-            // field, which may hold a whole number) steps it by one.
-            Self::TitleNumber => {
-                let (input, field) = project.titles().iter().find_map(|title| {
-                    let field = title
-                        .fields
-                        .iter()
-                        .find(|field| matches!(field.value, TitleFieldValue::Number(_)))
-                        .or_else(|| title.fields.iter().find(|field| number_field(&field.value)))?;
-                    Some((title.input, field.field))
-                })?;
-                WireCueAction::TitleNumber {
-                    input: fixed(input),
-                    field,
-                    add: true,
-                    value: 1,
-                }
-            }
-            Self::TitleOff => WireCueAction::TitleOff {
-                input: fixed(title()?.input),
-            },
-            Self::FadeToBlack => WireCueAction::FadeToBlack {
-                active: true,
-                duration_frames: 25,
-            },
-            Self::PlaylistStart => WireCueAction::PlaylistStart,
-            Self::PlaylistStop => WireCueAction::PlaylistStop,
-            Self::AudioGain => WireCueAction::AudioGain {
-                input: input()?,
-                gain: CueGain::Set(0),
-            },
-            Self::AudioMute => WireCueAction::AudioMute {
-                input: input()?,
-                mute: CueMute::Set(true),
-            },
-            Self::Record => WireCueAction::Record {
-                recorder: WireRecorderSlot::new(1)?,
-                start: true,
-            },
-            Self::Stream => WireCueAction::Stream {
-                target: WireStreamTargetId::new(view.streams.first()?.target),
-                start: true,
-            },
-            Self::MediaPlay => transport(WireCueMediaOperation::Play)?,
-            Self::MediaPause => transport(WireCueMediaOperation::Pause)?,
-            Self::MediaSeek => transport(WireCueMediaOperation::Seek { frame: 0 })?,
-            Self::MediaRestart => transport(WireCueMediaOperation::Restart)?,
-            Self::SlideNext => page(PagedNavigation::Next)?,
-            Self::SlidePrevious => page(PagedNavigation::Previous)?,
-            Self::SlideFirst => page(PagedNavigation::First)?,
-            Self::SlideLast => page(PagedNavigation::Last)?,
-            Self::SlideGoto => page(PagedNavigation::Goto(0))?,
-            Self::Wait => WireCueAction::Wait { frames: 25 },
-            Self::Delay => WireCueAction::Delay { millis: 1_000 },
-            Self::RunScript => WireCueAction::RunScript {
-                script: project.scripts().first()?.id,
-            },
-            Self::Clock => WireCueAction::Clock {
-                name: project.production_clocks().first()?.clone(),
-                operation: fm_protocol::WireCueClockOperation::Start,
-            },
-        })
-    }
+fn role_chip(role: CueRole) -> (Msg, Tone) {
+    let (msg, tone) = model_role_chip(role);
+    (msg, Tone::from(tone))
 }
 
 /// A step of nothing is no update (the authority refuses it), so a step
@@ -553,37 +282,6 @@ const fn settle_step(add: bool, value: &mut i64, editing: bool) {
     if add && *value == 0 && !editing {
         *value = 1;
     }
-}
-
-/// Whether a title field of this value can take a number update: a number
-/// or a text field (Protocol 2.65).
-const fn number_field(value: &TitleFieldValue) -> bool {
-    matches!(value, TitleFieldValue::Number(_) | TitleFieldValue::Text(_))
-}
-
-/// The show's media inputs, in input order: the media actions' choices.
-/// The show's slideshow inputs, in show order (IN-009).
-/// The inputs a page action steps: slideshows (IN-009) and documents
-/// (IN-014).
-fn paged_inputs(view: &ClientView, project: &ProjectState) -> Vec<InputId> {
-    view.inputs
-        .iter()
-        .copied()
-        .filter(|input| {
-            project.paged_status(*input).is_some()
-                || view.still_input(*input).is_some_and(|still| {
-                    matches!(still.source, fm_protocol::WireStillSource::Slideshow(_))
-                })
-        })
-        .collect()
-}
-
-fn media_inputs(view: &ClientView, project: &ProjectState) -> Vec<InputId> {
-    view.inputs
-        .iter()
-        .copied()
-        .filter(|input| project.media_status(*input).is_some())
-        .collect()
 }
 
 /// The Cues tab's local state.
@@ -1341,26 +1039,7 @@ pub(crate) fn bound_note(
     note: Msg,
     targets: &fm_protocol::WireTargetBindings,
 ) -> String {
-    let name = |input: Option<WireInputId>| match (input, state.view.as_ref()) {
-        (None, _) => l.text(Msg::CueBoundNone).to_owned(),
-        (Some(input), Some(view)) => {
-            input_name(l, &view.inputs, &view.input_names, input.to_domain())
-        }
-        (Some(input), None) => crate::monitors::fallback_input_name(l, input.to_domain()),
-    };
-    let (preview, program, selected) = (
-        name(targets.preview),
-        name(targets.program),
-        name(targets.selected),
-    );
-    l.format(
-        note,
-        &[
-            ("preview", Arg::Str(&preview)),
-            ("program", Arg::Str(&program)),
-            ("selected", Arg::Str(&selected)),
-        ],
-    )
+    model_bound_note(l, state.view.as_ref(), note, targets)
 }
 
 enum RowEdit {
@@ -2147,15 +1826,6 @@ fn gain_field(
     change
 }
 
-/// The label of a gain action's mode (RC-004 dynamic values).
-const fn gain_mode_label(gain: CueGain) -> Msg {
-    match gain {
-        CueGain::Set(_) => Msg::CueGainSet,
-        CueGain::Step(_) => Msg::CueGainStep,
-        CueGain::Fired { .. } => Msg::CueGainFired,
-    }
-}
-
 /// The mode of a gain action: set a level, step from the strip's level,
 /// or (`fired`, a shortcut's action only) follow the firing control.
 /// Switching keeps the gain the operator had where it fits.
@@ -2216,15 +1886,6 @@ fn gain_mode_picker(
             .hint(hover, edit.unwrap_or(""));
     });
     change
-}
-
-/// The label of a mute action's mode (toggle since RC-004 dynamic values).
-const fn mute_mode_label(mute: CueMute) -> Msg {
-    match mute {
-        CueMute::Set(true) => Msg::CueMuteOn,
-        CueMute::Set(false) => Msg::CueMuteOff,
-        CueMute::Toggle => Msg::CueMuteToggle,
-    }
 }
 
 /// The mode of a mute action: mute, unmute, or toggle the strip.
@@ -2858,6 +2519,7 @@ mod tests {
     /// A draft whose waitless auto-follow (or one cue) would take Program
     /// twice on one frame flags the offending cue with the cue whose take
     /// it collides with, and is held as a draft rather than sent.
+
     #[test]
     fn a_draft_taking_program_twice_on_one_frame_is_flagged_and_held() {
         let take = WireCueAction::Take {
@@ -2952,6 +2614,7 @@ mod tests {
 
     /// Protocol 2.64: the arm delay is whole seconds, `MM:SS`, or
     /// `HH:MM:SS`, from one second to 24 hours.
+
     #[test]
     fn arm_delays_parse_from_one_second_to_a_day() {
         assert_eq!(parse_arm_delay("5"), Some(5_000));
@@ -2969,6 +2632,7 @@ mod tests {
     /// The armed GO's countdown runs from when the newest cue frame
     /// arrived, even while the Cues tab is hidden: opening the tab later
     /// must not restart the count from that frame.
+
     #[test]
     fn the_armed_countdown_is_anchored_when_the_frame_arrives() {
         let state = crate::hover_audit::bank_fixture();
@@ -2995,6 +2659,7 @@ mod tests {
     /// The armed note never counts below zero: it counts down to the UTC
     /// time the cue fires at, says the cue is due while the server has
     /// not fired it yet, and past a second says how late it is.
+
     #[test]
     fn the_armed_note_never_shows_a_negative_countdown() {
         let rate = FrameRate::new(25, 1).unwrap();
@@ -3047,6 +2712,7 @@ mod tests {
     /// An operator who empties the delay field to type a new one keeps it
     /// empty (Arm GO disabled) instead of having the default typed back in
     /// front of the cursor.
+
     #[test]
     fn an_emptied_arm_delay_stays_empty() {
         let state = crate::hover_audit::bank_fixture();
@@ -3084,6 +2750,7 @@ mod tests {
     /// message.
     /// Protocol 2.89 (RC-004): the panel names the inputs a run (or an
     /// armed GO) bound its dynamic targets to, an unbound role as none.
+
     #[test]
     fn a_bound_note_names_the_inputs_a_run_bound() {
         let state = StudioUiState::new(crate::StudioConnectionStatus::Ready);
@@ -3182,6 +2849,7 @@ mod tests {
     /// GO and a row's fire key run the cue and every cue it follows into;
     /// the authority checks that whole chain up front, so each needs the
     /// permissions its actions need.
+
     #[test]
     #[allow(clippy::too_many_lines)] // one case per permission class
     fn firing_needs_the_permissions_of_the_chain_it_runs() {
@@ -3313,6 +2981,7 @@ mod tests {
     /// Regression: the `G` key fired the standby cue whatever its chain
     /// needed, while the GO key beside it was disabled because a script
     /// step's script mutes a strip the session may not touch.
+
     #[test]
     fn the_g_key_fires_only_a_chain_the_go_key_would() {
         let mut status = list(
@@ -3343,6 +3012,7 @@ mod tests {
 
     /// The cue keys and OSC messages (GO, standby previous/next, Stop,
     /// Reset, Arm GO, Disarm) are gated exactly like the panel's keys.
+
     #[test]
     fn cue_keys_are_gated_like_the_panel_keys() {
         let mut status = list(
@@ -3431,6 +3101,7 @@ mod tests {
     /// The regression: a zero step was forced back to one on every frame,
     /// so the arrow keys (and an assistive decrement) could never step a
     /// value of one down through zero to a negative step.
+
     #[test]
     fn a_step_crosses_zero_while_drafted_and_commits_nonzero() {
         let mut value = 0;
@@ -3451,6 +3122,7 @@ mod tests {
     /// Preview on PVW selects the shot the standby cue takes to Program,
     /// gated like any Preview selection, and only when it would change
     /// the Preview bus.
+
     #[test]
     fn preview_on_pvw_selects_the_standby_cues_shot() {
         let state = crate::hover_audit::bank_fixture();
@@ -3504,51 +3176,6 @@ mod tests {
         assert_eq!(new_cue_id(&[cue(4), cue(9), cue(2)]), 10);
     }
 
-    #[test]
-    fn every_action_kind_round_trips_its_kind_and_has_a_label() {
-        for kind in ActionKind::ALL {
-            assert_ne!(kind.label(), "");
-        }
-        assert_eq!(
-            ActionKind::of(&WireCueAction::Wait { frames: 3 }),
-            ActionKind::Wait
-        );
-        assert_eq!(
-            ActionKind::of(&WireCueAction::PlaylistStop),
-            ActionKind::PlaylistStop
-        );
-        assert_eq!(
-            ActionKind::of(&WireCueAction::Delay { millis: 40 }),
-            ActionKind::Delay
-        );
-        assert_eq!(
-            ActionKind::of(&WireCueAction::RunScript { script: 2 }),
-            ActionKind::RunScript
-        );
-        let clip = WireInputId::new(core::num::NonZeroU128::new(4).unwrap());
-        for (operation, kind) in [
-            (WireCueMediaOperation::Play, ActionKind::MediaPlay),
-            (WireCueMediaOperation::Pause, ActionKind::MediaPause),
-            (
-                WireCueMediaOperation::Seek { frame: 9 },
-                ActionKind::MediaSeek,
-            ),
-            (WireCueMediaOperation::Restart, ActionKind::MediaRestart),
-        ] {
-            assert_eq!(
-                ActionKind::of(&WireCueAction::Media {
-                    input: fm_types::InputTarget::Fixed(clip),
-                    operation
-                }),
-                kind
-            );
-        }
-    }
-
-    /// RC-004: a picker offers the roles its action can take — every role,
-    /// only the selected input for a take (its "current Preview" choice
-    /// already takes Preview), none for a title field edit — and each role
-    /// is named and explained in English and Spanish.
     #[test]
     fn pickers_offer_the_roles_their_action_takes_with_help() {
         let roles = |roles: Roles| roles.targets().collect::<Vec<_>>();
