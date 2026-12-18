@@ -124,32 +124,35 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
   `still_input_workflow.rs`, `system_audio_workflow.rs`,
-  `screen_capture_workflow.rs` and `capture_input_workflow.rs` provide typed
-  intents, gates/refusals, exact payload mapping and validation, pending/
-  preview/draft/run/feedback state, secondary-mix draft defaults/validation/
-  source and live-summary helpers, display-scale/contrast preferences and
-  preference entries, safe-area guide preference/wire conversion and normalized
-  geometry, shortcut-key override storage and key text/preference formatting,
-  shortcut intent payloads and selected-input target binding, the shared dock
-  tree/pop-out/preference model, console layout preferences, source-sync and
-  daemon-health labels and tones, connection-card wording, the display-output
-  dialog state machine with selector/mode/slot-status helpers, recorder/stream
-  row, diagnostics and destination-statistics presentation, production-clock
-  window state with kind/state labels and tone, MIDI note/controller/NRPN/RPN
-  byte parsing and feedback encoding, Linux HID input-event decoding and
-  X-keys panel-name matching, console key-profile storage with preference
-  parsing, `.fmkeys` export/import and headless profile-rule tests driven through
-  shell `ProfileBase`/`ProfileKey`/`ProfileKeymap` adapters, network-stream
-  Add-input form validation/field problems and URL password masking plus badge/
-  tooltip presentation, multiview editor drafts/token parsing/definition
-  validation/live-view selection/summary presentation, still-image/slideshow
-  form drafts with path cleaning, caption parsing, frame conversion and
-  validation, system-audio form drafts/device selection/validation plus device
-  labels, listing lines, badges and tooltip details, screen-capture form
-  drafts/window following/validation plus target and listing labels, audio
-  badges and tooltip details, capture-input form drafts/device and format
-  filtering/validation plus inventory wording, suggested names, capture badges
-  and tooltip details, and coalescing policies with headless tests.
+  `screen_capture_workflow.rs`, `capture_input_workflow.rs` and
+  `stream_target_workflow.rs` provide typed intents, gates/refusals, exact
+  payload mapping and validation, pending/preview/draft/run/feedback state,
+  secondary-mix draft defaults/validation/source and live-summary helpers,
+  display-scale/contrast preferences and preference entries, safe-area guide
+  preference/wire conversion and normalized geometry, shortcut-key override
+  storage and key text/preference formatting, shortcut intent payloads and
+  selected-input target binding, the shared dock tree/pop-out/preference model,
+  console layout preferences, source-sync and daemon-health labels and tones,
+  connection-card wording, the display-output dialog state machine with
+  selector/mode/slot-status helpers, recorder/stream row, diagnostics and
+  destination-statistics presentation, production-clock window state with
+  kind/state labels and tone, MIDI note/controller/NRPN/RPN byte parsing and
+  feedback encoding, Linux HID input-event decoding and X-keys panel-name
+  matching, console key-profile storage with preference parsing, `.fmkeys`
+  export/import and headless profile-rule tests driven through shell
+  `ProfileBase`/`ProfileKey`/`ProfileKeymap` adapters, network-stream Add-input
+  form validation/field problems and URL password masking plus badge/tooltip
+  presentation, multiview editor drafts/token parsing/definition validation/
+  live-view selection/summary presentation, still-image/slideshow form drafts
+  with path cleaning, caption parsing, frame conversion and validation,
+  system-audio form drafts/device selection/validation plus device labels,
+  listing lines, badges and tooltip details, screen-capture form drafts/window
+  following/validation plus target and listing labels, audio badges and tooltip
+  details, capture-input form drafts/device and format filtering/validation plus
+  inventory wording, suggested names, capture badges and tooltip details,
+  stream-destination form drafts with secret key/passphrase edits and
+  field-ordered validation plus submit-block reasons, and coalescing policies
+  with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -205,8 +208,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   screen-capture form module. Capture-input draft/format filtering/validation,
   inventory wording, suggested names, capture badges and tooltip details are
   `fm_ui_model::capture_input_workflow::*`, re-exported through the egui
-  capture form module. Remaining direct glue is keyboard/OSC drawing, OS
-  MIDI/HID port discovery and thread plumbing, and remaining panel/form
+  capture form module. Stream-destination form drafts, secret edits and
+  validation are `fm_ui_model::stream_target_workflow::*`, re-exported through
+  the egui stream-targets module. Remaining direct glue is keyboard/OSC drawing,
+  OS MIDI/HID port discovery and thread plumbing, and remaining panel/form
   presentation helpers; there is still one session, one pending-command queue
   and one reducer.
   Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
@@ -231,7 +236,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 474 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 479 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
@@ -240,12 +245,12 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `output_presentation`, `production_clock_workflow`, `key_profiles`,
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
   `system_audio_workflow`, `screen_capture_workflow`, `capture_input_workflow`,
-  `mixer`, `output_workflow`, `monitor_frames`, `switching`, `fade_to_black`,
-  `manual_transition`, plus shortcut/OSC/MIDI/HID and external-action
-  delegation). `cargo test -p fm-ui-egui --lib` passed 593 tests (7 ignored)
-  and `cargo test -p fm-ui-egui --all-targets --all-features` passed its 1
-  glyph-coverage and 17 hover-audit tests. `cargo test -p freemix-studio
-  --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
+  `stream_target_workflow`, `mixer`, `output_workflow`, `monitor_frames`,
+  `switching`, `fade_to_black`, `manual_transition`, plus shortcut/OSC/MIDI/HID
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 593
+  tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
+  passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
+  freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
   --test-threads=1` passed 138 tests (2 ignored), `virtual_inputs` passed 5,
   and `cargo test -p freemixd --bin freemixd --features native-media --
   --test-threads=1` passed 449 (the simulated bin passed 252).
