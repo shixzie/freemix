@@ -48,6 +48,7 @@ mod animation_presets;
 pub mod appearance;
 pub mod auto_key;
 pub mod capture_input_workflow;
+pub mod chrome_presentation;
 pub mod command_queue;
 pub mod connection_card;
 pub mod console_layout;

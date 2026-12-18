@@ -121,8 +121,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `appearance.rs`, `safe_areas.rs`, `shortcut_keys.rs`, `shortcut_workflow.rs`,
   `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
   `health_presentation.rs`, `strip_fx_workflow.rs`,
-  `connection_card.rs`, `display_output_workflow.rs`, `document_presentation.rs`,
-  `monitor_presentation.rs`, `output_presentation.rs`, `cue_note_workflow.rs`,
+  `chrome_presentation.rs`, `connection_card.rs`, `display_output_workflow.rs`,
+  `document_presentation.rs`, `monitor_presentation.rs`, `output_presentation.rs`,
+  `cue_note_workflow.rs`,
   `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
   `still_input_workflow.rs`, `system_audio_workflow.rs`,
@@ -187,7 +188,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   decisions and run validation, cue control/edit/chain/GO/remove blocks and
   cue-list presentation, document page strip/request deduplication, state
   chips and sentence casing, monitor routing/height/caption/freshness helpers,
-  and coalescing policies with headless tests.
+  top-bar on-air summaries and queued-notice coalescing/localization, and
+  coalescing policies with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -274,8 +276,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   documents module. Monitor routing/input names, video-height geometry, frame
   freshness and caption semantics are
   `fm_ui_model::monitor_presentation::*`, re-exported through the egui
-  monitors module. Replay highlight-reel operations, export state
-  presentation,
+  monitors module. Top-bar on-air summaries and toast notice
+  coalescing/localization are `fm_ui_model::chrome_presentation::*`,
+  re-exported through the egui chrome/toasts modules. Replay highlight-reel
+  operations, export state presentation,
   recording-source edits and event-list helpers are
   `fm_ui_model::replay_workflow::*`, re-exported through the egui replay
   module. Input bank filters and tile lifecycle presentation, category draft
@@ -328,14 +332,14 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 552 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 554 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
   `shortcut_workflow`, `selection`, `dock`, `console_layout`,
   `health_presentation`, `connection_card`, `display_output_workflow`,
-  `document_presentation`, `monitor_presentation`, `output_presentation`,
-  `production_clock_workflow`, `key_profiles`,
+  `document_presentation`, `monitor_presentation`, `chrome_presentation`,
+  `output_presentation`, `production_clock_workflow`, `key_profiles`,
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
   `system_audio_workflow`, `screen_capture_workflow`, `capture_input_workflow`,
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,

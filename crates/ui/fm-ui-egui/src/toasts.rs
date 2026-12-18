@@ -7,6 +7,9 @@
 
 use std::collections::VecDeque;
 
+pub(crate) use fm_ui_model::chrome_presentation::localize_notice;
+use fm_ui_model::chrome_presentation::notice_key;
+
 use crate::l10n::{Arg, Locale, Msg};
 use crate::{StudioUiState, TerminalUncertaintyNotice};
 
@@ -25,10 +28,6 @@ pub(crate) const PENDING_TOAST_MS: u32 = 20_000;
 pub(crate) const SUCCESS_TOAST_MS: u32 = 5_000;
 /// Most refused command ids remembered as already announced.
 const SEEN_REFUSALS: usize = 64;
-/// Toast key shared by every "Queued N command(s)" notice, so rapid clicks
-/// update one toast instead of stacking one per count.
-pub(crate) const QUEUED_COMMANDS_KEY: &str = "queued-commands";
-
 /// Severity of one toast.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ToastKind {
@@ -281,31 +280,6 @@ impl ToastQueue {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.toasts.is_empty()
-    }
-}
-
-/// The coalescing key of a notice whose newer versions supersede older ones.
-fn notice_key(notice: &str) -> Option<&'static str> {
-    (notice.starts_with("Queued ") && notice.contains(" command(s)")).then_some(QUEUED_COMMANDS_KEY)
-}
-
-/// The operator-FIFO depth of the runtime's `Queued N command(s) in
-/// operator FIFO` notice.
-fn queued_commands(notice: &str) -> Option<u64> {
-    notice
-        .strip_prefix("Queued ")?
-        .strip_suffix(" command(s) in operator FIFO")?
-        .parse()
-        .ok()
-}
-
-/// Words a runtime notice in the operator's language. The Studio runtime
-/// publishes notices as English text; known ones are re-worded (with real
-/// plurals), and any other text is shown as published.
-pub(crate) fn localize_notice(locale: Locale, notice: &str) -> String {
-    match queued_commands(notice) {
-        Some(count) => locale.format(Msg::QueuedCommands, &[("count", Arg::Count(count))]),
-        None => notice.to_owned(),
     }
 }
 

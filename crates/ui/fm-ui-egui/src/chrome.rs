@@ -5,12 +5,14 @@ use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2,
 };
+#[cfg(test)]
 use fm_protocol::StreamRealizedState;
+pub(crate) use fm_ui_model::chrome_presentation::OnAir;
+use fm_ui_model::chrome_presentation::on_air as model_on_air;
 use fm_ui_model::production_clock_workflow::{format_utc_clock, utc_clock_hover};
 
 use crate::health::HealthItem;
 use crate::l10n::{self, Arg, Locale, Msg, trailing_layout};
-use crate::panels::latest_stream_sample;
 use crate::theme::{
     AMBER, ERROR, PREVIEW, PROGRAM, accent_color, border_color, border_strong_color,
     connection_color, graphite_color, mono, muted_color, paint_lamp, paint_lock_glyph, pill,
@@ -22,28 +24,12 @@ use crate::{
     UNDO_SHORTCUT, edit_history_availability, edit_lock_summary, padlock_toggle,
 };
 
-/// On-air indicator facts for the top bar, derived only from replicated state.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct OnAir {
-    /// At least one recorder slot's authoritative desired flag is set.
-    pub(crate) recording: bool,
-    /// At least one stream target reports a realized Live state.
-    pub(crate) stream_live: bool,
-    /// At least one stream target is desired running.
-    pub(crate) stream_desired: bool,
-}
-
 pub(crate) fn on_air(state: &StudioUiState) -> OnAir {
-    let live = |stream: &fm_ui_model::StreamStatus| {
-        latest_stream_sample(state.stream_status.as_ref(), stream.target)
-            .map_or(stream.realized, |sample| sample.realized)
-            == StreamRealizedState::Live
-    };
-    OnAir {
-        recording: state.recording_desired.iter().any(|desired| *desired),
-        stream_live: state.streams.iter().any(live),
-        stream_desired: state.streams.iter().any(|stream| stream.desired_running),
-    }
+    model_on_air(
+        &state.recording_desired,
+        &state.streams,
+        state.stream_status.as_ref(),
+    )
 }
 
 pub(crate) fn utc_now_seconds() -> u64 {
