@@ -102,6 +102,7 @@ pub mod shortcut_keys;
 pub mod shortcut_workflow;
 pub mod shortcuts;
 pub mod still_input_workflow;
+pub mod stinger_presentation;
 pub mod stream_target_workflow;
 pub mod strip_dsp;
 pub mod strip_fx_workflow;

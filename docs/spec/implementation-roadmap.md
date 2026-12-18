@@ -129,7 +129,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `output_presentation.rs`, `cue_note_workflow.rs`,
   `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
-  `still_input_workflow.rs`, `system_audio_workflow.rs`,
+  `still_input_workflow.rs`, `stinger_presentation.rs`, `system_audio_workflow.rs`,
   `screen_capture_workflow.rs`, `capture_input_workflow.rs`,
   `stream_target_workflow.rs`, `recorder_track_workflow.rs`,
   `media_list_workflow.rs`, `media_presentation.rs`, `title_draft_workflow.rs`,
@@ -190,8 +190,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   extraction and localized fault-detail wording, script save/remove/run gate
   decisions and run validation, cue control/edit/chain/GO/remove blocks and
   cue-list presentation, document page strip/request deduplication, state
-  chips and sentence casing, mixer strip/fader/meter layout geometry and scale
-  math, gain/balance parsing and formatting, loudness readouts, group
+  chips and sentence casing, Stinger slot readiness/card click and tooltip
+  wording, editor media choice, replicated/default slot summaries and
+  details, mixer strip/fader/meter layout geometry and scale math,
+  gain/balance parsing and formatting, loudness readouts, group
   membership/names and stale/clip labels, monitor routing/height/caption/
   freshness helpers,
   top-bar on-air summaries and queued-notice coalescing/localization, and
@@ -285,7 +287,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   monitors module. Mixer strip/fader/meter layout geometry and math,
   loudness/group labels and stale/clip wording are
   `fm_ui_model::mixer_presentation::*`, used/re-exported through the egui
-  mixer module while drawing and state adapters stay in egui. Top-bar on-air
+  mixer module while drawing and state adapters stay in egui. Stinger slot
+  readiness, card click/tooltip wording, editor media choice, summaries and
+  details are `fm_ui_model::stinger_presentation::*`, re-exported through the
+  egui Stingers panel/configuration modules while colors and drawing stay in
+  egui. Top-bar on-air
   summaries and toast notice
   coalescing/localization are `fm_ui_model::chrome_presentation::*`,
   re-exported through the egui chrome/toasts modules. Replay highlight-reel
@@ -342,7 +348,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 572 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 575 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
@@ -351,7 +357,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `document_presentation`, `monitor_presentation`, `chrome_presentation`,
   `output_presentation`, `production_clock_workflow`, `key_profiles`,
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
-  `system_audio_workflow`, `screen_capture_workflow`, `capture_input_workflow`,
+  `stinger_presentation`, `system_audio_workflow`, `screen_capture_workflow`,
+  `capture_input_workflow`,
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
   `media_presentation`, `title_draft_workflow`, `title_presentation`,
   `script_presentation`, `replay_workflow`, `web_access_workflow`,
