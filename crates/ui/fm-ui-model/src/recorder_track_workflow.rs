@@ -8,7 +8,9 @@
 
 use core::fmt::Write as _;
 use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
 
+use crate::RECORDER_SLOT_COUNT;
 use crate::health_presentation::HealthTone;
 use crate::i18n::Msg;
 
@@ -438,6 +440,69 @@ fn clamp_i16(value: i32) -> i16 {
     i16::try_from(value.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)
 }
 
+/// How often the open window asks for live file status.
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The Recorder tracks window's state: whether it is open, one structured
+/// draft per slot, the project's rollover limits and loudness metadata, and
+/// when live status was last asked for.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RecorderTracksWindow {
+    pub open: bool,
+    /// One structured map draft per slot, seeded when the window opens.
+    pub drafts: [MapDraft; RECORDER_SLOT_COUNT],
+    /// The project's rollover limits, seeded when the window opens.
+    pub limits: LimitsDraft,
+    /// The project's loudness metadata, seeded when the window opens.
+    pub loudness: LoudnessDraft,
+    loaded: bool,
+    last_refresh: Option<Instant>,
+}
+
+impl RecorderTracksWindow {
+    /// Seeds the drafts and settings once when the open window has not loaded
+    /// the replicated project data yet.
+    pub fn seed_if_needed(
+        &mut self,
+        maps: &[Option<RecorderTrackMapView>],
+        limits: RecorderTrackLimitsView,
+        loudness: Option<RecorderTrackLoudnessView>,
+    ) {
+        if self.loaded {
+            return;
+        }
+        for (slot, draft) in self.drafts.iter_mut().enumerate() {
+            *draft = MapDraft::from_view(maps.get(slot).and_then(Option::as_ref));
+        }
+        self.limits = LimitsDraft::from_view(limits);
+        self.loudness = LoudnessDraft::from_view(loudness);
+        self.loaded = true;
+    }
+
+    /// Whether an open local-bundle window should ask for live status now,
+    /// throttled to [`REFRESH_INTERVAL`].
+    pub fn refresh_request(&mut self, local: bool, now: Instant) -> bool {
+        if !self.open || !local {
+            return false;
+        }
+        if self
+            .last_refresh
+            .is_some_and(|at| now.saturating_duration_since(at) < REFRESH_INTERVAL)
+        {
+            return false;
+        }
+        self.last_refresh = Some(now);
+        true
+    }
+
+    /// Closes the window and forgets its seeded drafts and refresh time.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.loaded = false;
+        self.last_refresh = None;
+    }
+}
+
 /// The catalog string for a live recording state.
 #[must_use]
 pub const fn recording_label(state: RecorderTrackRecordingState) -> Msg {
@@ -699,6 +764,63 @@ mod tests {
         assert_eq!(draft.tracks[0].name, "Bus A");
         assert_eq!(draft.tracks[0].sources, view.tracks[0].source_refs);
         assert_eq!(MapDraft::from_view(None), MapDraft::stereo_master());
+    }
+
+    #[test]
+    fn window_seeds_once_throttles_refreshes_and_closes() {
+        let mut window = RecorderTracksWindow::default();
+        let now = Instant::now();
+        assert!(!window.refresh_request(true, now));
+        window.open = true;
+        let map = RecorderTrackMapView {
+            slot: 1,
+            layout: RecorderTrackLayout::SplitPerTrack,
+            tracks: vec![RecorderTrackView {
+                name: "Dialogue".into(),
+                channels: 1,
+                source_refs: vec![RecorderTrackSource {
+                    bus: RecorderTrackBus::Master,
+                    channel: 0,
+                }],
+                sources: vec!["master 0".into()],
+            }],
+            channels: 1,
+        };
+        let maps = [Some(map), None];
+        let limits = RecorderTrackLimitsView {
+            max_seconds: Some(120),
+            max_bytes: None,
+        };
+        let loudness = RecorderTrackLoudnessView {
+            integrated_lufs: -2300,
+            range_lu: 750,
+            max_true_peak_dbtp: -120,
+            max_momentary_lufs: -2250,
+            max_short_term_lufs: -2310,
+        };
+        window.seed_if_needed(&maps, limits, Some(loudness));
+        assert_eq!(window.drafts[0].layout, RecorderTrackLayout::SplitPerTrack);
+        assert_eq!(window.drafts[1].layout, RecorderTrackLayout::Interleaved);
+        assert!(window.limits.seconds_on);
+        assert_eq!(window.limits.values(), (Some(120), None));
+        assert!(window.loudness.on);
+        window.drafts[0].layout = RecorderTrackLayout::Interleaved;
+        window.limits.seconds = 30;
+        window.seed_if_needed(&maps, limits, Some(loudness));
+        assert_eq!(window.drafts[0].layout, RecorderTrackLayout::Interleaved);
+        assert_eq!(window.limits.seconds, 30);
+
+        assert!(window.refresh_request(true, now));
+        assert!(!window.refresh_request(true, now + Duration::from_millis(500)));
+        assert!(!window.refresh_request(false, now + REFRESH_INTERVAL));
+        assert!(window.refresh_request(true, now + REFRESH_INTERVAL));
+        window.close();
+        assert!(!window.open);
+        assert!(!window.refresh_request(true, now + REFRESH_INTERVAL * 2));
+        window.open = true;
+        window.seed_if_needed(&maps, limits, Some(loudness));
+        assert_eq!(window.drafts[0].layout, RecorderTrackLayout::SplitPerTrack);
+        assert_eq!(window.limits.seconds, 120);
     }
 
     #[test]

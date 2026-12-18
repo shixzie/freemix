@@ -289,7 +289,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   submission resolution and colliding-add id moves are
   `fm_ui_model::stream_target_workflow::*`, re-exported through the egui
   stream-targets module. Recorder-track drafts, document generation,
-  limits/loudness drafts and labels/tones are
+  limits/loudness drafts, labels/tones and the window's one-time seeding,
+  throttled live-refresh and close/reset state are
   `fm_ui_model::recorder_track_workflow::*`, with the recorder view types
   re-exported from `fm_ui_egui` at their existing public paths. Media-list form
   drafts, playlist expansion, item ordering/filtering, transition options and
@@ -430,7 +431,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 645 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 646 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

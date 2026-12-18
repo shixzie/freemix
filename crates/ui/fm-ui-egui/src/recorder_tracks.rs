@@ -12,17 +12,19 @@
 //! stored map, so an invalid draft never reaches the bundle.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use egui::{Button, ComboBox, DragValue, Label, RichText, TextEdit, Ui};
-use fm_ui_model::recorder_track_workflow::{
-    LimitsDraft, LoudnessDraft, MAX_BUS_CHANNEL, MAX_LIMIT_BYTES, MAX_LIMIT_SECONDS, MAX_TRACKS,
-    MapDraft, RecorderTrackBus, RecorderTrackLayout, RecorderTrackSource, TrackDraft, bus_label,
-    file_label, layout_label, next_source, next_track_name, recording_label, recording_tone,
-};
+pub(crate) use fm_ui_model::recorder_track_workflow::RecorderTracksWindow;
 #[cfg(test)]
 use fm_ui_model::recorder_track_workflow::{
-    RecorderTrackLimitsView, RecorderTrackLoudnessView, RecorderTrackMapView,
+    LimitsDraft, LoudnessDraft, RecorderTrackLimitsView, RecorderTrackLoudnessView,
+    RecorderTrackMapView,
+};
+use fm_ui_model::recorder_track_workflow::{
+    MAX_BUS_CHANNEL, MAX_LIMIT_BYTES, MAX_LIMIT_SECONDS, MAX_TRACKS, MapDraft, REFRESH_INTERVAL,
+    RecorderTrackBus, RecorderTrackLayout, RecorderTrackSource, TrackDraft, bus_label, file_label,
+    layout_label, next_source, next_track_name, recording_label, recording_tone,
 };
 
 use crate::gating::Hint;
@@ -31,23 +33,6 @@ use crate::theme::{Tone, card, muted_color, status_chip};
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 680.0;
-/// How often the open window asks for live file status.
-const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-/// The window's own state: whether it is open, one structured draft per
-/// slot, the project's rollover limits and loudness metadata, and when live
-/// status was last asked for.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct RecorderTracksWindow {
-    pub(crate) open: bool,
-    /// One structured map draft per slot, seeded when the window opens.
-    drafts: [MapDraft; 2],
-    /// The project's rollover limits, seeded when the window opens.
-    limits: LimitsDraft,
-    /// The project's loudness metadata, seeded when the window opens.
-    loudness: LoudnessDraft,
-    loaded: bool,
-    last_refresh: Option<Instant>,
-}
 
 impl StudioShell {
     /// Draws the Recorder tracks window while it is open.
@@ -60,24 +45,18 @@ impl StudioShell {
         if !self.recorder_tracks.open {
             return;
         }
-        if state.recorder_tracks_local
-            && self
-                .recorder_tracks
-                .last_refresh
-                .is_none_or(|at| at.elapsed() >= REFRESH_INTERVAL)
+        if self
+            .recorder_tracks
+            .refresh_request(state.recorder_tracks_local, Instant::now())
         {
             intents.push(StudioIntent::RefreshRecorderTracks);
-            self.recorder_tracks.last_refresh = Some(Instant::now());
             context.request_repaint_after(REFRESH_INTERVAL);
         }
-        if !self.recorder_tracks.loaded {
-            for (slot, draft) in self.recorder_tracks.drafts.iter_mut().enumerate() {
-                *draft = MapDraft::from_view(state.recorder_track_maps[slot].as_ref());
-            }
-            self.recorder_tracks.limits = LimitsDraft::from_view(state.recorder_track_limits);
-            self.recorder_tracks.loudness = LoudnessDraft::from_view(state.recorder_track_loudness);
-            self.recorder_tracks.loaded = true;
-        }
+        self.recorder_tracks.seed_if_needed(
+            &state.recorder_track_maps,
+            state.recorder_track_limits,
+            state.recorder_track_loudness,
+        );
         let l = self.locale;
         let close = crate::menu::help_modal(
             context,
@@ -87,9 +66,7 @@ impl StudioShell {
             |ui| draw_contents(ui, state, &mut self.recorder_tracks, intents),
         );
         if close {
-            self.recorder_tracks.open = false;
-            self.recorder_tracks.loaded = false;
-            self.recorder_tracks.last_refresh = None;
+            self.recorder_tracks.close();
         }
     }
 }
