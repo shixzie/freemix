@@ -128,8 +128,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `screen_capture_workflow.rs`, `capture_input_workflow.rs`,
   `stream_target_workflow.rs`, `recorder_track_workflow.rs`,
   `media_list_workflow.rs`, `title_draft_workflow.rs`, `replay_workflow.rs`,
-  `web_access_workflow.rs` and `playlist_workflow.rs` provide typed intents,
-  gates/refusals, exact
+  `web_access_workflow.rs`, `playlist_workflow.rs` and
+  `transition_workflow.rs` provide typed intents, gates/refusals, exact
   payload mapping and validation, pending/preview/draft/run/feedback state,
   secondary-mix draft defaults/validation/source and live-summary helpers,
   display-scale/contrast preferences and preference entries, safe-area guide
@@ -174,8 +174,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   wording, health-alert threshold unit conversion/bounds, severity labels and
   refused-setting wording, strip-FX preset/band/plugin naming, stage summaries,
   plugin-status request ids, saved trim/softclip state and gain-reduction
-  readouts, display-output source/display/inventory labels, and coalescing
-  policies with headless tests.
+  readouts, display-output source/display/inventory labels, transition
+  mix/overlay names, manual effect/kind conversion, route/travel summaries,
+  T-bar position mapping and manual status labels, and coalescing policies
+  with headless tests.
   egui delegates gating, validation and intent adaptation to these modules for
   the input bank/catalogue/lifecycle and capture forms, overlay channels, media
   transport/settings/paged documents/media lists/playlists, title rows/
@@ -264,7 +266,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::strip_fx_workflow::*`, re-exported through the egui strip-FX
   module. Display-output source/display/inventory labels are part of
   `fm_ui_model::display_output_workflow::*`, re-exported through the egui
-  display-outputs module. Remaining direct glue is keyboard/OSC drawing, OS
+  display-outputs module. Transition mix/overlay naming, manual effect/kind
+  helpers, T-bar summaries and labels are
+  `fm_ui_model::transition_workflow::*`, re-exported through the egui
+  transitions module. Remaining direct glue is keyboard/OSC drawing, OS
   MIDI/HID port discovery and thread plumbing, and remaining panel/form
   presentation helpers; there is still one session, one pending-command queue
   and one reducer.
@@ -290,7 +295,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 527 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 530 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_workflow`, `script_workflow`, `device_workflow`, `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
@@ -301,9 +306,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `system_audio_workflow`, `screen_capture_workflow`, `capture_input_workflow`,
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
   `title_draft_workflow`, `replay_workflow`, `web_access_workflow`,
-  `playlist_workflow`, `health_alert_workflow`, `strip_fx_workflow`, `mixer`,
-  `output_workflow`, `monitor_frames`, `switching`, `fade_to_black`,
-  `manual_transition`, plus shortcut/OSC/MIDI/HID
+  `playlist_workflow`, `health_alert_workflow`, `strip_fx_workflow`,
+  `transition_workflow`, `mixer`, `output_workflow`, `monitor_frames`,
+  `switching`, `fade_to_black`, `manual_transition`, plus
+  shortcut/OSC/MIDI/HID
   and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 593
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
   passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
