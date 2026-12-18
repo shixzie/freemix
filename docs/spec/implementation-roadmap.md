@@ -124,7 +124,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `secondary_mix_workflow.rs`,
   `appearance.rs`, `safe_areas.rs`, `shortcut_keys.rs`, `shortcut_workflow.rs`,
   `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
-  `health_presentation.rs`, `strip_fx_workflow.rs`,
+  `health_presentation.rs`, `health_strip.rs`, `strip_fx_workflow.rs`,
   `chrome_presentation.rs`, `connection_card.rs`, `display_output_workflow.rs`,
   `document_presentation.rs`, `mixer_presentation.rs`, `monitor_presentation.rs`,
   `output_presentation.rs`, `cue_note_workflow.rs`,
@@ -189,7 +189,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   action-count and run-role labels, bound/fault notes, gain/mute mode labels,
   cue action-kind round-tripping/labels and fresh action defaults, input-bank
   grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
-  tile menu notes, title
+  tile menu notes, health-strip throughput tracking and feed/meter/stream/disk
+  lamp wording, title
   locations/display names, operation/rejection
   wording and field validation text, media speed/state/track labels, output
   row clause trimming and extras layout geometry, script run failure-detail
@@ -234,7 +235,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   re-exported through `fm_ui_egui` and used by host preferences. Dock and
   console-layout state are `fm_ui_model::dock::*`/`fm_ui_model::ConsoleLayout`,
   and health, connection, overlay and host-message presentation come from
-  `fm_ui_model::health_presentation`, `fm_ui_model::connection_card`,
+  `fm_ui_model::health_presentation`, `fm_ui_model::health_strip`,
+  `fm_ui_model::connection_card`,
   `fm_ui_model::overlay_workflow` and `fm_ui_model::i18n::host_message`.
   The studio host's MIDI reader/output and Linux HID reader use
   `fm_ui_model::device_io::{NoteParser, feedback_bytes, decode_hid_key,
@@ -365,13 +367,13 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `cargo check --workspace --all-targets --all-features`, `cargo clippy
   --workspace --all-targets --all-features -- -D warnings`, and the three
   `xtask` gates pass. `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 592 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 595 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `script_workflow`, `device_workflow`,
   `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
   `shortcut_workflow`, `selection`, `dock`, `console_layout`,
-  `health_presentation`, `connection_card`, `display_output_workflow`,
+  `health_presentation`, `health_strip`, `connection_card`, `display_output_workflow`,
   `document_presentation`, `monitor_presentation`, `chrome_presentation`,
   `output_presentation`, `production_clock_workflow`, `key_profiles`,
   `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
@@ -385,7 +387,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `mixer_presentation`, `output_workflow`,
   `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
   shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 564
+  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 561
   tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
   passed its 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
   freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --

@@ -66,6 +66,7 @@ pub mod grade_editor;
 mod grading;
 pub mod health_alert_workflow;
 pub mod health_presentation;
+pub mod health_strip;
 pub mod i18n;
 mod input_lifecycle;
 pub mod input_workflow;

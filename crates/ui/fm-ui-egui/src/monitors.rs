@@ -16,6 +16,7 @@ use egui::{
     TextureHandle, TextureId, TextureOptions, Ui, Vec2, pos2,
 };
 use fm_protocol::{MonitorFrameOrigin, MonitorImage, MonitorTap, WireInputId};
+pub(crate) use fm_ui_model::monitor_frames::MonitorTapStatus;
 pub(crate) use fm_ui_model::monitor_presentation::{
     Bus, DEFAULT_CANVAS, FrameFacts, PictureMode, fallback_input_name, input_name, label_for_input,
     monitor_caption_for_state, monitor_video_height,
@@ -25,8 +26,8 @@ pub(crate) use fm_ui_model::monitor_presentation::{
     monitor_caption, monitor_routing, picture_visible,
 };
 use fm_ui_model::{
-    ClientView, FramePicture, FrameRejection, FrameState, FrameStatus, MONITOR_STALE_AFTER_MS,
-    MonitorFrames, StoredFrame,
+    ClientView, FramePicture, FrameRejection, FrameState, MONITOR_STALE_AFTER_MS, MonitorFrames,
+    StoredFrame,
 };
 
 use crate::l10n::{self, Arg, Msg};
@@ -173,25 +174,6 @@ impl MonitorSession {
             connected: true,
             view_epoch,
             sources,
-        }
-    }
-}
-
-/// Classification and dimensions of one monitor tap.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct MonitorTapStatus {
-    pub(crate) status: FrameStatus,
-    pub(crate) width: u16,
-    pub(crate) height: u16,
-}
-
-impl MonitorTapStatus {
-    fn from_frames(frames: &MonitorFrames, tap: MonitorTap, now_ms: u64) -> Self {
-        let (width, height) = frames.latest_dimensions(tap).unwrap_or((0, 0));
-        Self {
-            status: frames.status(tap, now_ms),
-            width,
-            height,
         }
     }
 }

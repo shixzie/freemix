@@ -273,6 +273,27 @@ impl FrameStatus {
     }
 }
 
+/// Classification and dimensions of one monitor tap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MonitorTapStatus {
+    pub status: FrameStatus,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl MonitorTapStatus {
+    /// Reads one tap's classification and latest dimensions from `frames`.
+    #[must_use]
+    pub fn from_frames(frames: &MonitorFrames, tap: MonitorTap, now_ms: u64) -> Self {
+        let (width, height) = frames.latest_dimensions(tap).unwrap_or((0, 0));
+        Self {
+            status: frames.status(tap, now_ms),
+            width,
+            height,
+        }
+    }
+}
+
 /// Why an incoming picture did not become the slot's newest picture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameRejection {
