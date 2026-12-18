@@ -101,6 +101,7 @@ pub mod title_animation;
 pub mod title_draft_workflow;
 pub mod title_editor;
 pub mod title_workflow;
+pub mod web_access_workflow;
 
 pub use device_workflow::{
     ValueIntent, midi_to_monitor_gain_millidb, monitor_gain_to_midi_value, resolve_midi_value,
