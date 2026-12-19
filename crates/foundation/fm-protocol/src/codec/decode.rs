@@ -1481,6 +1481,9 @@ fn decode_command_payload(
         "set_safe_area_guides" => CommandPayload::SetSafeAreaGuides {
             guides: parse_safe_area_guides(fields, "guides")?,
         },
+        "set_scope_monitor" => CommandPayload::SetScopeMonitor {
+            settings: parse_scope_monitor(fields, "settings")?,
+        },
         "set_display_output" => CommandPayload::SetDisplayOutput {
             slot: super::display_output::decode_slot(fields)?,
             config: Box::new(super::display_output::decode_config(fields)?),
@@ -2514,6 +2517,15 @@ fn parse_safe_area_guides(
         .ok_or(CodecError::InvalidField { field: name, value })
 }
 
+fn parse_scope_monitor(
+    fields: &mut dyn FieldSource,
+    name: &'static str,
+) -> Result<crate::WireScopeMonitorSettings, CodecError> {
+    let value = fields.required(name)?;
+    crate::WireScopeMonitorSettings::from_tokens(&value)
+        .ok_or(CodecError::InvalidField { field: name, value })
+}
+
 #[allow(clippy::too_many_lines)] // one arm per input source
 fn decode_live_input_source(fields: &mut Fields) -> Result<LiveInputSource, CodecError> {
     let kind = fields.required("kind")?;
@@ -3084,6 +3096,7 @@ fn decode_snapshot(fields: &mut Fields) -> Result<SnapshotMessage, CodecError> {
         )?,
         fade_to_black_curve: super::audio_mixer::decode_snapshot_curve(fields)?,
         safe_area_guides: parse_safe_area_guides(fields, "safe_area_guides")?,
+        scope_monitor: parse_scope_monitor(fields, "scope_monitor")?,
         logical_outputs: super::logical_output::decode_entries(
             &fields.required("logical_outputs")?,
         )?,
@@ -3884,6 +3897,9 @@ fn decode_event(fields: &mut Fields) -> Result<EventMessage, CodecError> {
         },
         "safe_area_guides_changed" => EventPayload::SafeAreaGuidesChanged {
             guides: parse_safe_area_guides(fields, "guides")?,
+        },
+        "scope_monitor_changed" => EventPayload::ScopeMonitorChanged {
+            settings: parse_scope_monitor(fields, "settings")?,
         },
         "capture_settings_changed" => EventPayload::CaptureSettingsChanged {
             input: fields.canonical_input("input")?,

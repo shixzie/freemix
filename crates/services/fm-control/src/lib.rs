@@ -38,6 +38,7 @@ mod replay;
 mod safe_areas;
 mod scene_animation;
 mod scene_layer;
+mod scope_monitor;
 mod screen_capture;
 mod script;
 mod secondary_mix;
@@ -3709,6 +3710,7 @@ const fn runtime_domain(command: &EngineCommand) -> &'static str {
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
         | EngineCommand::SetFadeToBlackCurve { .. }
         | EngineCommand::SetSafeAreaGuides { .. }
+        | EngineCommand::SetScopeMonitor { .. }
         | EngineCommand::SetDisplayOutput { .. }
         | EngineCommand::SetLogicalOutput { .. }
         | EngineCommand::SetSecondaryMix { .. }
@@ -3846,7 +3848,8 @@ const fn command_class(payload: &CommandPayload) -> CommandClass {
         | CommandPayload::SetStreamTarget { .. }
         | CommandPayload::RemoveStreamTarget { .. }
         | CommandPayload::SetLiveLan { .. }
-        | CommandPayload::SetAlertRule(_) => CommandClass::EditProject,
+        | CommandPayload::SetAlertRule(_)
+        | CommandPayload::SetScopeMonitor { .. } => CommandClass::EditProject,
         CommandPayload::TakeTitle { .. } | CommandPayload::TitleOffAir { .. } => {
             CommandClass::Transition
         }
@@ -4029,6 +4032,9 @@ fn engine_command(payload: &CommandPayload) -> EngineCommand {
         }
         payload @ CommandPayload::SetSafeAreaGuides { .. } => {
             safe_areas::engine_command(payload).expect("a safe-area payload")
+        }
+        payload @ CommandPayload::SetScopeMonitor { .. } => {
+            scope_monitor::engine_command(payload).expect("a scope-monitor payload")
         }
         payload @ (CommandPayload::SetDisplayOutput { .. }
         | CommandPayload::ClearDisplayOutput { .. }) => {
@@ -4738,6 +4744,9 @@ fn wire_edit_payload(command: &EngineCommand) -> Option<CommandPayload> {
         command @ EngineCommand::SetSafeAreaGuides { .. } => {
             return safe_areas::wire_edit_payload(command);
         }
+        command @ EngineCommand::SetScopeMonitor { .. } => {
+            return scope_monitor::wire_edit_payload(command);
+        }
         command @ EngineCommand::SetDisplayOutput { .. } => {
             return display_output::wire_edit_payload(command);
         }
@@ -5262,6 +5271,13 @@ fn accepted_event_payload(
     if let Some(payload) = outcome
         .events
         .iter()
+        .find_map(|event| scope_monitor::changed(&event.payload))
+    {
+        return payload;
+    }
+    if let Some(payload) = outcome
+        .events
+        .iter()
         .find_map(|event| display_output::changed(&event.payload))
     {
         return payload;
@@ -5641,6 +5657,7 @@ fn snapshot_record(
         fade_to_black_output_durations: audio_mixer::wire_output_durations(engine.show()),
         fade_to_black_curve: engine.show().desired_switcher().fade_to_black_curve(),
         safe_area_guides: safe_areas::wire(engine.show().safe_area_guides()),
+        scope_monitor: scope_monitor::wire(engine.show().scope_monitor()),
         logical_outputs: logical_output::wire_entries(engine.show()),
         secondary_mixes: secondary_mix::wire_entries(engine.show()),
         input_video_delays: input_video_delay::wire_entries(engine.show()),

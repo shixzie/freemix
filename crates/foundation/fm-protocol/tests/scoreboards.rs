@@ -65,7 +65,7 @@ fn scoreboard_operations_round_trip() {
 
 #[test]
 fn malformed_scoreboard_commands_are_refused() {
-    let prefix = "command\tprotocol=2.191\tid=a\tidempotency_key=k\tpayload=scoreboard\tinput=9\t";
+    let prefix = "command\tprotocol=2.192\tid=a\tidempotency_key=k\tpayload=scoreboard\tinput=9\t";
     for suffix in [
         "action=init\tpreset=tennis\thome_name=A\thome_abbreviation=A\taway_name=B\taway_abbreviation=B\n",
         "action=action\tscoreboard_revision=1\tentries=!!!\n",
@@ -145,7 +145,7 @@ fn scoreboard_state_requests_and_responses_round_trip() {
 
 #[test]
 fn malformed_scoreboard_state_responses_are_refused() {
-    let base = "scoreboard_state_response\tprotocol=2.191\trequest_id=r\tinput=9\tframe=0\tpresent=1\trevision=1\thome_name=A\thome_abbreviation=A\thome_score=0\thome_roster=\taway_name=B\taway_abbreviation=B\taway_score=0\taway_roster=\tperiod=1\tclock_value_ms=1000\tclock_display=00:01\tclock_running=0\tclock_format=minutes_seconds";
+    let base = "scoreboard_state_response\tprotocol=2.192\trequest_id=r\tinput=9\tframe=0\tpresent=1\trevision=1\thome_name=A\thome_abbreviation=A\thome_score=0\thome_roster=\taway_name=B\taway_abbreviation=B\taway_score=0\taway_roster=\tperiod=1\tclock_value_ms=1000\tclock_display=00:01\tclock_running=0\tclock_format=minutes_seconds";
     for suffix in [
         "\tshot_clock_value_ms=1000\n",
         "\tshot_clock_value_ms=1000\tshot_clock_running=1\n",

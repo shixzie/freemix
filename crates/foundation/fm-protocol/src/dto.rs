@@ -2615,6 +2615,11 @@ pub enum CommandPayload {
     SetSafeAreaGuides {
         guides: crate::WireSafeAreaGuides,
     },
+    /// Replaces the persisted scope monitor session (SW-010, Protocol
+    /// 2.192). A padlocked, undoable project edit.
+    SetScopeMonitor {
+        settings: crate::WireScopeMonitorSettings,
+    },
     /// Configures one fullscreen display-output slot (Protocol 2.42,
     /// OR-011; see [`crate::DisplayOutputConfig`]). A padlocked, undoable
     /// project edit applied live.
@@ -3223,6 +3228,8 @@ pub struct SnapshotMessage {
     /// The operator safe-area guides every console draws (SW-014, Protocol
     /// 2.173).
     pub safe_area_guides: crate::WireSafeAreaGuides,
+    /// The persisted scope monitor session (SW-010, Protocol 2.192).
+    pub scope_monitor: crate::WireScopeMonitorSettings,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<crate::WireLogicalOutputConfig>,
     /// Every configured secondary mix, ascending by number (Protocol 2.158).
@@ -3481,6 +3488,11 @@ pub enum EventPayload {
     /// undo or redo (SW-014, Protocol 2.173).
     SafeAreaGuidesChanged {
         guides: crate::WireSafeAreaGuides,
+    },
+    /// The persisted scope monitor session changed, including through an
+    /// undo or redo (SW-010, Protocol 2.192).
+    ScopeMonitorChanged {
+        settings: crate::WireScopeMonitorSettings,
     },
     /// A display-output slot was configured (`Some`) or cleared (`None`),
     /// or that edit was undone or redone (Protocol 2.42).

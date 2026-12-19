@@ -2179,6 +2179,7 @@ impl Client {
             | CommandPayload::SetFadeToBlackOutputDuration { .. }
             | CommandPayload::SetFadeToBlackCurve { .. }
             | CommandPayload::SetSafeAreaGuides { .. }
+            | CommandPayload::SetScopeMonitor { .. }
             | CommandPayload::SetDisplayOutput { .. }
             | CommandPayload::ClearDisplayOutput { .. }
             | CommandPayload::SetLogicalOutput { .. }

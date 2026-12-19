@@ -654,6 +654,8 @@ pub struct ProjectSnapshot {
     pub fade_to_black_curve: fm_protocol::FadeToBlackCurve,
     /// The operator safe-area guides (Protocol 2.173).
     pub safe_area_guides: fm_protocol::WireSafeAreaGuides,
+    /// The persisted scope monitor session (Protocol 2.192).
+    pub scope_monitor: fm_protocol::WireScopeMonitorSettings,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
     /// Every configured secondary mix, ascending by number (Protocol 2.158).
@@ -803,6 +805,7 @@ impl ProjectSnapshot {
                 .collect(),
             fade_to_black_curve: message.fade_to_black_curve,
             safe_area_guides: message.safe_area_guides,
+            scope_monitor: message.scope_monitor,
             logical_outputs: message.logical_outputs,
             secondary_mixes: message.secondary_mixes,
             secondary_mix_states: message.secondary_mix_states,
@@ -993,6 +996,10 @@ pub enum DurableChange {
     /// The operator safe-area guides changed (Protocol 2.173).
     SafeAreaGuidesChanged {
         guides: fm_protocol::WireSafeAreaGuides,
+    },
+    /// The persisted scope monitor session changed (Protocol 2.192).
+    ScopeMonitorChanged {
+        settings: fm_protocol::WireScopeMonitorSettings,
     },
     /// A display-output slot was configured or cleared (Protocol 2.42).
     DisplayOutputChanged {
@@ -1361,6 +1368,9 @@ impl DurableProjectEvent {
             EventPayload::SafeAreaGuidesChanged { guides } => {
                 DurableChange::SafeAreaGuidesChanged { guides }
             }
+            EventPayload::ScopeMonitorChanged { settings } => {
+                DurableChange::ScopeMonitorChanged { settings }
+            }
             EventPayload::DisplayOutputChanged { slot, config } => {
                 DurableChange::DisplayOutputChanged { slot, config }
             }
@@ -1568,6 +1578,8 @@ pub struct ProjectState {
     fade_to_black_curve: fm_protocol::FadeToBlackCurve,
     /// The operator safe-area guides (Protocol 2.173).
     safe_area_guides: fm_protocol::WireSafeAreaGuides,
+    /// The persisted scope monitor session (Protocol 2.192).
+    scope_monitor: fm_protocol::WireScopeMonitorSettings,
     /// Every configured logical output (Protocol 2.157).
     logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
     /// Every configured secondary mix (Protocol 2.158).
@@ -1816,6 +1828,12 @@ impl ProjectState {
     #[must_use]
     pub const fn safe_area_guides(&self) -> fm_protocol::WireSafeAreaGuides {
         self.safe_area_guides
+    }
+
+    /// Returns the persisted scope monitor session (Protocol 2.192).
+    #[must_use]
+    pub const fn scope_monitor(&self) -> fm_protocol::WireScopeMonitorSettings {
+        self.scope_monitor
     }
 
     /// Returns input `input`'s replicated lifecycle (Protocol 2.38).
@@ -2257,6 +2275,8 @@ pub struct ClientView {
     pub fade_to_black_curve: fm_protocol::FadeToBlackCurve,
     /// The operator safe-area guides (Protocol 2.173).
     pub safe_area_guides: fm_protocol::WireSafeAreaGuides,
+    /// The persisted scope monitor session (Protocol 2.192).
+    pub scope_monitor: fm_protocol::WireScopeMonitorSettings,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
     /// Every configured secondary mix, ascending by number (Protocol 2.158).
@@ -3455,6 +3475,7 @@ impl ClientModel {
             fade_to_black_output_durations: state.fade_to_black_output_durations.clone(),
             fade_to_black_curve: state.fade_to_black_curve,
             safe_area_guides: state.safe_area_guides,
+            scope_monitor: state.scope_monitor,
             logical_outputs: state.logical_outputs.clone(),
             secondary_mixes: state.secondary_mixes.clone(),
             secondary_mix_states: state.secondary_mix_states.clone(),
@@ -3778,6 +3799,7 @@ impl ClientModel {
             fade_to_black_output_durations: snapshot.fade_to_black_output_durations,
             fade_to_black_curve: snapshot.fade_to_black_curve,
             safe_area_guides: snapshot.safe_area_guides,
+            scope_monitor: snapshot.scope_monitor,
             logical_outputs: snapshot.logical_outputs,
             secondary_mixes: snapshot.secondary_mixes,
             secondary_mix_states: snapshot.secondary_mix_states,
@@ -5602,6 +5624,7 @@ fn validate_change(change: &DurableChange, state: &ProjectState) -> Result<(), M
         | DurableChange::ReelRemoved { .. }
         | DurableChange::FadeToBlackCurveChanged { .. }
         | DurableChange::SafeAreaGuidesChanged { .. }
+        | DurableChange::ScopeMonitorChanged { .. }
         | DurableChange::SecondaryMixChanged { .. }
         | DurableChange::InputVideoDelayChanged { .. }
         | DurableChange::InputFreezeChanged { .. }
@@ -6189,6 +6212,9 @@ fn apply_change(state: &mut ProjectState, change: DurableChange) {
         }
         DurableChange::SafeAreaGuidesChanged { guides } => {
             state.safe_area_guides = guides;
+        }
+        DurableChange::ScopeMonitorChanged { settings } => {
+            state.scope_monitor = settings;
         }
         DurableChange::DesiredSwitcher {
             selection,

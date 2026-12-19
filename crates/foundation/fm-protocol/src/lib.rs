@@ -26,6 +26,7 @@ mod reel;
 mod replay;
 mod safe_areas;
 mod scene_layer;
+mod scope_monitor;
 pub mod screen_capture;
 mod script;
 mod secondary_mix;
@@ -293,6 +294,7 @@ pub use scene_layer::{
     WireKeyDespill, WireKeyRefinement, WireLayerCrop, WireLayerEffect, WireLayerGeometry,
     WireLayerKey, WireLayerMask, WireLumaKey,
 };
+pub use scope_monitor::WireScopeMonitorSettings;
 pub use screen_capture::{
     DEFAULT_SCREEN_CAPTURE_FPS, MAX_SCREEN_CAPTURE_APP_BYTES, MAX_SCREEN_CAPTURE_CROP,
     MAX_SCREEN_CAPTURE_ERROR_BYTES, MAX_SCREEN_CAPTURE_FPS, MAX_SCREEN_CAPTURE_INPUTS,

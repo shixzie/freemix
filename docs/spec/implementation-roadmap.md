@@ -1956,10 +1956,19 @@ cadence, and an absent key defaults to Program with all scopes at cadence 1.
 `freemix-cli scope-monitor`/`scope-monitor-set` now read and replace the
 persisted session, and `scope-render` drives the monitor from the persisted
 scope selection and split (requiring the Program point for its single
-Program frame). The live session is still not wired through the protocol,
-daemon, or Studio: no server operator overlay, telemetry, input-point frame
-tap, or Studio scope section reads the setting yet. Item 8 therefore remains
-incomplete, and `SW-007`/`SW-010` remain planned.
+Program frame). Protocol 2.192 now carries it as the snapshot
+`scope_monitor` field, `set_scope_monitor` (a padlocked, undoable
+`EditProject` command), and `scope_monitor_changed` on direct edits and
+undo/redo; the engine holds and validates the session in `ShowState`
+(rejecting an unknown input point or out-of-bounds split/cadence), daemon
+restore and persistence sync seed and save it from `project.json`, and the
+UI model replicates it in its project state and `ClientView`. The live
+session is still not complete: the daemon does not yet tap the selected
+Program/Preview/input frame for scope analysis or emit scope telemetry, the
+operator Web page has no server overlay bound to the session, the CLI has
+no remote `scope-monitor` command, and Studio has no scope controls or
+panel reading the setting. Item 8 therefore remains incomplete, and
+`SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,

@@ -160,6 +160,7 @@ impl EngineCommand {
             | Self::SetFadeToBlackOutputDuration { .. }
             | Self::SetFadeToBlackCurve { .. }
             | Self::SetSafeAreaGuides { .. }
+            | Self::SetScopeMonitor { .. }
             | Self::SetDisplayOutput { .. }
             | Self::SetLogicalOutput { .. }
             | Self::SetSecondaryMix { .. }
@@ -1065,6 +1066,9 @@ fn fade_to_black_inverse(state: &ShowState, command: &EngineCommand) -> Option<E
         EngineCommand::SetSafeAreaGuides { .. } => Some(EngineCommand::SetSafeAreaGuides {
             guides: state.safe_area_guides(),
         }),
+        EngineCommand::SetScopeMonitor { .. } => Some(EngineCommand::SetScopeMonitor {
+            settings: state.scope_monitor(),
+        }),
         _ => None,
     }
 }
@@ -1139,7 +1143,8 @@ pub(crate) fn inverse_for(state: &ShowState, command: &EngineCommand) -> Option<
         EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
         | EngineCommand::SetFadeToBlackCurve { .. }
-        | EngineCommand::SetSafeAreaGuides { .. } => fade_to_black_inverse(state, command),
+        | EngineCommand::SetSafeAreaGuides { .. }
+        | EngineCommand::SetScopeMonitor { .. } => fade_to_black_inverse(state, command),
         EngineCommand::SetLiveLan(_) => Some(EngineCommand::SetLiveLan(Box::new(
             state.live_lan().clone(),
         ))),

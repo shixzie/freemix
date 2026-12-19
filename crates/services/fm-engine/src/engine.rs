@@ -613,6 +613,11 @@ pub enum EngineCommand {
     SetSafeAreaGuides {
         guides: fm_model::SafeAreaGuideSelection,
     },
+    /// Replaces the persisted scope monitor session (SW-010). A padlocked,
+    /// undoable project edit.
+    SetScopeMonitor {
+        settings: fm_types::ScopeMonitorSettings,
+    },
     /// Configures (`Some`) or clears (`None`) one fullscreen display output
     /// slot (OR-011). A project edit, undone by restoring the slot's
     /// previous configuration; the daemon realizes it live.
@@ -1054,6 +1059,11 @@ pub enum EngineEvent {
     /// undo or redo (SW-014).
     SafeAreaGuidesChanged {
         guides: fm_model::SafeAreaGuideSelection,
+    },
+    /// The persisted scope monitor session changed, including through an
+    /// undo or redo (SW-010).
+    ScopeMonitorChanged {
+        settings: fm_types::ScopeMonitorSettings,
     },
     /// A display output slot was configured or cleared (or the edit was
     /// undone or redone) (OR-011); the slot afterwards is read from
@@ -5216,6 +5226,28 @@ impl EngineMutation {
                 target_frame: self.target_frame,
             });
         }
+        if let EngineCommand::SetScopeMonitor { settings } = self.command {
+            if !settings.is_valid() {
+                return Err(Rejection::new(
+                    RejectionCode::InvalidCommand,
+                    "scope monitor settings are invalid".to_owned(),
+                ));
+            }
+            if let fm_types::ScopeMonitorPoint::Input(input) = settings.point
+                && !state.inputs().contains(&input)
+            {
+                return Err(Rejection::new(
+                    RejectionCode::NotFound,
+                    format!("show does not contain input {input}"),
+                )
+                .with_reason(crate::error::unknown_input_reason(input)));
+            }
+            state.set_scope_monitor(settings);
+            events.push(EngineEvent::ScopeMonitorChanged { settings });
+            return Ok(EngineAcceptance {
+                target_frame: self.target_frame,
+            });
+        }
         if let EngineCommand::SetDisplayOutput { slot, config } = self.command {
             state
                 .set_display_output(slot, config.as_deref().cloned())
@@ -5858,6 +5890,7 @@ impl EngineMutation {
             | EngineCommand::SetFadeToBlackOutputDuration { .. }
             | EngineCommand::SetFadeToBlackCurve { .. }
             | EngineCommand::SetSafeAreaGuides { .. }
+            | EngineCommand::SetScopeMonitor { .. }
             | EngineCommand::SetDisplayOutput { .. }
             | EngineCommand::SetLogicalOutput { .. }
             | EngineCommand::SetSecondaryMix { .. }
@@ -6640,6 +6673,9 @@ fn apply_runtime(
     if matches!(command, EngineCommand::SetSafeAreaGuides { .. }) {
         return Ok(Vec::new());
     }
+    if matches!(command, EngineCommand::SetScopeMonitor { .. }) {
+        return Ok(Vec::new());
+    }
     if let EngineCommand::InputLifecycle(edit) = &command {
         return realize_input_lifecycle(switcher, edit);
     }
@@ -6704,6 +6740,9 @@ fn apply_runtime(
         }
         EngineCommand::SetSafeAreaGuides { .. } => {
             unreachable!("safe-area edits return before switcher command mapping")
+        }
+        EngineCommand::SetScopeMonitor { .. } => {
+            unreachable!("scope-monitor edits return before switcher command mapping")
         }
         EngineCommand::SelectPreview(input) => SwitcherCommand::SelectPreview(input),
         EngineCommand::Cut => SwitcherCommand::Cut,
@@ -7035,6 +7074,7 @@ fn runtime_transition_kind(show: &ShowState, command: &EngineCommand) -> Option<
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
         | EngineCommand::SetFadeToBlackCurve { .. }
         | EngineCommand::SetSafeAreaGuides { .. }
+        | EngineCommand::SetScopeMonitor { .. }
         | EngineCommand::SetDisplayOutput { .. }
         | EngineCommand::SetLogicalOutput { .. }
         | EngineCommand::SetSecondaryMix { .. }
@@ -7093,6 +7133,7 @@ fn refused_during_transition(command: &EngineCommand) -> bool {
         && !matches!(command, EngineCommand::SetFadeToBlackOutputDuration { .. })
         && !matches!(command, EngineCommand::SetFadeToBlackCurve { .. })
         && !matches!(command, EngineCommand::SetSafeAreaGuides { .. })
+        && !matches!(command, EngineCommand::SetScopeMonitor { .. })
         && !matches!(command, EngineCommand::SetDisplayOutput { .. })
         && !matches!(command, EngineCommand::SetLogicalOutput { .. })
         && !matches!(command, EngineCommand::SetSecondaryMix { .. })

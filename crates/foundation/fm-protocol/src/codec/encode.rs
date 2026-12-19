@@ -1180,6 +1180,10 @@ fn encode_command(record: &mut Record, message: &CommandMessage) -> Result<(), C
             record.field("payload", "set_safe_area_guides")?;
             record.field("guides", guides.tokens())?;
         }
+        CommandPayload::SetScopeMonitor { settings } => {
+            record.field("payload", "set_scope_monitor")?;
+            record.field("settings", settings.tokens())?;
+        }
         CommandPayload::SetDisplayOutput { slot, config } => {
             record.field("payload", "set_display_output")?;
             record.field("slot", slot)?;
@@ -2711,6 +2715,7 @@ fn encode_snapshot(record: &mut Record, message: &SnapshotMessage) -> Result<(),
     )?;
     record.field("fade_to_black_curve", message.fade_to_black_curve.token())?;
     record.field("safe_area_guides", message.safe_area_guides.tokens())?;
+    record.field("scope_monitor", message.scope_monitor.tokens())?;
     record.field_string(
         "logical_outputs",
         super::logical_output::encode_entries(&message.logical_outputs)?,
@@ -3585,6 +3590,10 @@ fn encode_event(record: &mut Record, message: &EventMessage) -> Result<(), Codec
         EventPayload::SafeAreaGuidesChanged { guides } => {
             record.field("event", "safe_area_guides_changed")?;
             record.field("guides", guides.tokens())?;
+        }
+        EventPayload::ScopeMonitorChanged { settings } => {
+            record.field("event", "scope_monitor_changed")?;
+            record.field("settings", settings.tokens())?;
         }
         EventPayload::ReplayChanged { frame, operation } => {
             record.field("event", "replay_changed")?;

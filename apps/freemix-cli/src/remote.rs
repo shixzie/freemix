@@ -3986,6 +3986,7 @@ impl CommandCompletion {
             | CommandPayload::SetInputVideoDelay { .. }
             | CommandPayload::SetAliasEffects { .. }
             | CommandPayload::SetSafeAreaGuides { .. }
+            | CommandPayload::SetScopeMonitor { .. }
             | CommandPayload::SceneLayer(_) => Self::Project,
             CommandPayload::SetInputAudioStrip { .. } => Self::Audio,
             CommandPayload::AudioMixer(operation) => Self::Mixer {
@@ -4417,7 +4418,8 @@ impl Remote {
                             completion,
                             CommandCompletion::FadeToBlackOutput | CommandCompletion::History
                         ),
-                        EventPayload::SafeAreaGuidesChanged { .. } => matches!(
+                        EventPayload::SafeAreaGuidesChanged { .. }
+                        | EventPayload::ScopeMonitorChanged { .. } => matches!(
                             completion,
                             CommandCompletion::Project | CommandCompletion::History
                         ),

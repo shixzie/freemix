@@ -251,6 +251,8 @@ pub struct ShowState {
     frozen_inputs: BTreeSet<InputId>,
     /// The operator safe-area guides this show's consoles draw (SW-014).
     safe_area_guides: fm_model::SafeAreaGuideSelection,
+    /// The persisted scope monitor session (SW-010).
+    scope_monitor: fm_types::ScopeMonitorSettings,
     input_audio_strips: BTreeMap<InputId, EngineInputAudioStripState>,
     desired_switcher: SwitcherState,
     project_locked: bool,
@@ -402,6 +404,7 @@ impl ShowState {
             input_video_delays: BTreeMap::new(),
             frozen_inputs: BTreeSet::new(),
             safe_area_guides: fm_model::SafeAreaGuideSelection::default(),
+            scope_monitor: fm_types::ScopeMonitorSettings::default(),
             desired_switcher,
             project_locked: false,
             locked_inputs: BTreeSet::new(),
@@ -628,6 +631,17 @@ impl ShowState {
     /// Replaces the operator safe-area guides.
     pub fn set_safe_area_guides(&mut self, guides: fm_model::SafeAreaGuideSelection) {
         self.safe_area_guides = guides;
+    }
+
+    /// The persisted scope monitor session (SW-010).
+    #[must_use]
+    pub const fn scope_monitor(&self) -> fm_types::ScopeMonitorSettings {
+        self.scope_monitor
+    }
+
+    /// Replaces the persisted scope monitor session.
+    pub fn set_scope_monitor(&mut self, settings: fm_types::ScopeMonitorSettings) {
+        self.scope_monitor = settings;
     }
 
     /// The logical output routing, ascending by slot (SW-012).
