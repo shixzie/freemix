@@ -147,9 +147,9 @@ pub(super) struct NativeScenePlan {
     pub(super) followed: Arc<fm_model::Scene>,
     /// Each layer's source token, in scene order.
     pub(super) layer_tokens: Vec<SourceId>,
-    /// Each layer's key/fill key input token (SW-008), in scene order;
-    /// `None` for a layer without a key/fill key or whose key input draws
-    /// no leaf picture (such a key/fill layer is not drawn).
+    /// Each layer's key/fill key input token (SW-008, Protocol 2.194), in
+    /// scene order; `None` for a layer without a key/fill key or whose key
+    /// input draws no picture (such a key/fill layer is not drawn).
     pub(super) key_tokens: Vec<Option<SourceId>>,
     /// Every Scene input showing this scene, ascending.
     pub(super) inputs: Vec<InputId>,
@@ -822,9 +822,10 @@ impl NativeProjectPlan {
                     SourceId::new(0)
                 };
                 layer_tokens.push(token);
-                // A key/fill key's input (SW-008) binds like a leaf source;
-                // one that is missing or renders a scene leaves the layer
-                // undrawn.
+                // A key/fill key's input (SW-008, Protocol 2.194) binds
+                // like a layer source: a leaf, a nested Scene input, or an
+                // alias. One that is missing or draws no picture leaves the
+                // layer undrawn.
                 let key_source = layer
                     .key
                     .and_then(fm_model::LayerKey::key_input)
@@ -835,7 +836,9 @@ impl NativeProjectPlan {
                     .filter(|source| {
                         matches!(
                             source,
-                            NativeSceneSource::Leaf(_) | NativeSceneSource::Alias { .. }
+                            NativeSceneSource::Leaf(_)
+                                | NativeSceneSource::Alias { .. }
+                                | NativeSceneSource::Scene(_)
                         )
                     });
                 let key_token = match key_source {
@@ -1500,9 +1503,11 @@ impl NativeProjectPlan {
                 .into_iter()
                 .map(|token| token.unwrap_or(SourceId::new(0)))
                 .collect();
-            // A key/fill key's leaf input (SW-008) binds like a layer's
-            // leaf source; a key input that is missing or renders a scene
-            // leaves the layer undrawn.
+            // A key/fill key's input (SW-008, Protocol 2.194) binds like a
+            // layer source. A leaf or alias it did not plan takes a new
+            // token; a nested scene must already be in the scene's planned
+            // sources, so its render order and budget hold (a newly named
+            // scene leaves the layer undrawn until the next start).
             let mut key_tokens = Vec::with_capacity(drawn.layers.len());
             for layer in &drawn.layers {
                 let key_input = layer
@@ -1516,12 +1521,17 @@ impl NativeProjectPlan {
                             source: alias.source,
                             crop: alias.crop,
                         })
+                    } else if self.feeds.contains_key(&input) {
+                        None
                     } else {
                         match self.video_routes.get(&input) {
                             Some(NativeVideoRoute::Leaf(leaf)) => {
                                 Some(NativeSceneSource::Leaf(*leaf))
                             }
-                            Some(NativeVideoRoute::Scene(_)) | None => None,
+                            Some(NativeVideoRoute::Scene(scene)) => {
+                                Some(NativeSceneSource::Scene(*scene))
+                            }
+                            None => None,
                         }
                     }
                 });
@@ -1535,14 +1545,31 @@ impl NativeProjectPlan {
                     .chain(&bound)
                     .find(|(_, candidate)| *candidate == source)
                     .map(|(token, _)| *token);
-                let token = known.or_else(|| {
-                    next_source.checked_add(1).map(|after| {
+                let token = match (known, source) {
+                    (Some(token), _) => Some(token),
+                    (
+                        None,
+                        NativeSceneSource::Leaf(_)
+                        | NativeSceneSource::Alias {
+                            source: NativeAliasSource::Leaf(_) | NativeAliasSource::Feed(_),
+                            ..
+                        },
+                    ) => next_source.checked_add(1).map(|after| {
                         let token = SourceId::new(next_source);
                         next_source = after;
                         bound.push((token, source));
                         token
-                    })
-                });
+                    }),
+                    (
+                        None,
+                        NativeSceneSource::Scene(_)
+                        | NativeSceneSource::Alias {
+                            source: NativeAliasSource::Scene(_),
+                            ..
+                        }
+                        | NativeSceneSource::Feed { .. },
+                    ) => None,
+                };
                 key_tokens.push(token);
             }
             let alias_layers = self.alias_layers.clone();
@@ -1865,12 +1892,18 @@ fn visit_native_scene(
     let model = scenes
         .get(&scene)
         .ok_or(NativeProjectPlanError::MissingScene(scene))?;
-    let dependencies = model
-        .layers
-        .iter()
-        .filter(|layer| layer.enabled)
-        .map(|layer| resolve_scene_source(layer.source, inputs, scenes))
-        .collect::<Result<BTreeSet<_>, _>>()?;
+    let mut dependencies = BTreeSet::new();
+    for layer in model.layers.iter().filter(|layer| layer.enabled) {
+        dependencies.insert(resolve_scene_source(layer.source, inputs, scenes)?);
+        // A key/fill key input that draws a nested scene is a dependency
+        // too (Protocol 2.194); a missing or non-scene key input draws
+        // nothing and does not change the render order.
+        if let Some(key_input) = layer.key.and_then(fm_model::LayerKey::key_input)
+            && let Ok(source) = resolve_scene_source(SourceRef::Input(key_input), inputs, scenes)
+        {
+            dependencies.insert(source);
+        }
+    }
     for dependency in dependencies {
         match dependency {
             NativeSceneSource::Scene(dependency)

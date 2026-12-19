@@ -382,15 +382,23 @@ impl<'a> Composer<'a> {
             .find(|candidate| candidate.id == input)
     }
 
-    /// What `source` draws: a nested scene for a scene reference or a
-    /// Scene input, a leaf otherwise; `None` for a missing input.
+    /// What `source` draws: a nested scene for a scene reference or an
+    /// input (directly or through an alias chain) ending at a Scene input,
+    /// a concrete leaf otherwise; `None` for a missing or cyclic input.
     fn feed(&self, source: SourceRef) -> Option<Feed> {
         match source {
             SourceRef::Scene(scene) => Some(Feed::Scene(scene)),
-            SourceRef::Input(input) => Some(match self.input(input)?.kind {
-                InputKind::Scene { scene_id, .. } => Feed::Scene(scene_id),
-                _ => Feed::Leaf(input),
-            }),
+            SourceRef::Input(input) => {
+                let mut current = input;
+                for _ in 0..=self.project.inputs().len() {
+                    match self.input(current)?.kind {
+                        InputKind::Scene { scene_id, .. } => return Some(Feed::Scene(scene_id)),
+                        InputKind::Alias { target, .. } => current = target,
+                        _ => return Some(Feed::Leaf(current)),
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -513,8 +521,9 @@ impl<'a> Composer<'a> {
                     u8::try_from((u16::from(placed.opacity) * u16::from(*opacity)) / 255)
                         .unwrap_or(0);
             }
-            // A key/fill layer (SW-008) also binds its key input's picture;
-            // without a drawable picture input the layer is not drawn.
+            // A key/fill layer (SW-008) also binds its key input's picture
+            // (a leaf or a nested Scene input, Protocol 2.194); without a
+            // drawable picture input the layer is not drawn.
             let key_feed = match layer.key.and_then(fm_model::LayerKey::key_input) {
                 None => None,
                 Some(input) => match self.feed(SourceRef::Input(input)) {
@@ -525,6 +534,7 @@ impl<'a> Composer<'a> {
                     {
                         Some(feed)
                     }
+                    Some(feed @ Feed::Scene(_)) => Some(feed),
                     _ => continue,
                 },
             };
@@ -903,4 +913,161 @@ fn with_layer_key(
         }
     }
     layer.with_key_refinement(compositor)
+}
+
+#[cfg(test)]
+mod tests {
+    use core::num::NonZeroU128;
+
+    use fm_engine::CompiledProjectGrades;
+    use fm_model::{
+        FillLayerKey, Input, InputKind, Layer, LayerGeometry, LayerKey, Project, ProjectSettings,
+        Rgba8, Rotation, Scene, SceneAnimation, SimulatedAudio, SimulatedInput, SimulatedVideo,
+        SolidColor, SourceRef,
+    };
+    use fm_types::{
+        AudioFormat, ChannelLayout, ColorMetadata, FrameRate, InputId, PixelFormat, ProjectId,
+        SampleFormat, SampleRate, ScanMode, SceneId, VideoDimensions, VideoFormat,
+    };
+
+    use super::*;
+
+    fn input(value: u128) -> InputId {
+        InputId::new(NonZeroU128::new(value).unwrap())
+    }
+
+    fn scene(value: u128) -> SceneId {
+        SceneId::new(NonZeroU128::new(value).unwrap())
+    }
+
+    fn nested_key_project(key_background: Rgba8, key_input: InputId) -> Project {
+        let frame_rate = FrameRate::new(25, 1).unwrap();
+        let mut project = Project::new(
+            ProjectId::new(NonZeroU128::new(7).unwrap()),
+            "Nested key",
+            ProjectSettings {
+                frame_rate,
+                video: VideoFormat {
+                    dimensions: VideoDimensions::new(4, 4).unwrap(),
+                    frame_rate,
+                    pixel_format: PixelFormat::Rgba8,
+                    scan: ScanMode::Progressive,
+                    color: ColorMetadata::default(),
+                },
+                audio: AudioFormat {
+                    sample_rate: SampleRate::new(48_000).unwrap(),
+                    sample_format: SampleFormat::F32,
+                    channels: ChannelLayout::stereo(),
+                },
+            },
+        );
+        project.add_input(Input {
+            id: input(1),
+            name: "Fill".into(),
+            kind: InputKind::Simulated(SimulatedInput::new(
+                SimulatedVideo::Solid(SolidColor::new(255, 255, 255, 255)),
+                SimulatedAudio::Silence,
+            )),
+            required_capabilities: Vec::new(),
+        });
+        project.add_input(Input {
+            id: input(3),
+            name: "Key scene input".into(),
+            kind: InputKind::Scene {
+                scene_id: scene(20),
+                audio_source: None,
+            },
+            required_capabilities: Vec::new(),
+        });
+        project.add_input(Input {
+            id: input(4),
+            name: "Fill scene input".into(),
+            kind: InputKind::Scene {
+                scene_id: scene(10),
+                audio_source: None,
+            },
+            required_capabilities: Vec::new(),
+        });
+        project.add_input(Input {
+            id: input(5),
+            name: "Key alias".into(),
+            kind: InputKind::Alias {
+                target: input(3),
+                crop: None,
+                effects: Vec::new(),
+                opacity: u8::MAX,
+                mask: None,
+            },
+            required_capabilities: Vec::new(),
+        });
+        project.add_scene(Scene {
+            id: scene(20),
+            name: "Key scene".into(),
+            background: key_background,
+            layers: Vec::new(),
+            animation: SceneAnimation::default(),
+        });
+        project.add_scene(Scene {
+            id: scene(10),
+            name: "Keyed scene".into(),
+            background: Rgba8::new(0, 0, 255, 255),
+            layers: vec![Layer {
+                id: fm_model::LayerId::new(1).unwrap(),
+                name: "Fill".into(),
+                source: SourceRef::Input(input(1)),
+                enabled: true,
+                geometry: LayerGeometry::new(0, 0, 4, 4, Rotation::Deg0),
+                crop: None,
+                mask: None,
+                key: Some(LayerKey::Fill(FillLayerKey::linear(key_input))),
+                effects: Vec::new(),
+                opacity: u8::MAX,
+                z_order: 0,
+            }],
+            animation: SceneAnimation::default(),
+        });
+        project
+    }
+
+    fn render(input: InputId, key_background: Rgba8, key_input: InputId) -> ImageFrame {
+        let project = nested_key_project(key_background, key_input);
+        let pipeline = simulated_pipeline(&project, 4, 4).unwrap();
+        render_scene(
+            &project,
+            input,
+            &pipeline,
+            0,
+            ClipState::Hold,
+            &CompiledProjectGrades::default(),
+        )
+        .unwrap()
+    }
+
+    fn pixel(image: &ImageFrame, x: u32, y: u32) -> [u8; 4] {
+        let pixel = image.pixel(x, y).unwrap();
+        [pixel.r, pixel.g, pixel.b, pixel.a]
+    }
+
+    /// Protocol 2.194: a key/fill layer takes its matte from a Scene
+    /// input's composed picture (or an alias of one), in the CPU reference
+    /// the monitor tap and scene preview share.
+    #[test]
+    fn key_fill_layers_take_their_matte_from_a_scene_input_or_alias() {
+        let white = Rgba8::new(255, 255, 255, 255);
+        let black = Rgba8::OPAQUE_BLACK;
+        for key_input in [input(3), input(5)] {
+            let shown = render(input(4), white, key_input);
+            for y in 0..4 {
+                for x in 0..4 {
+                    assert_eq!(pixel(&shown, x, y), [255, 255, 255, 255]);
+                }
+            }
+            let keyed = render(input(4), black, key_input);
+            for y in 0..4 {
+                for x in 0..4 {
+                    assert_eq!(pixel(&keyed, x, y), [0, 0, 255, 255]);
+                }
+            }
+        }
+    }
 }

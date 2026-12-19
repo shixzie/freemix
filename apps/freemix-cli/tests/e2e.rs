@@ -13825,7 +13825,7 @@ fn local_scene_layer_effects_author_render_and_clear_exactly() {
             "255",
             "off",
         ]),
-        "key input 3 is a Scene input",
+        "scene layer source would create a cycle",
     );
     assert_failure_contains(
         &invoke(&[
@@ -15380,6 +15380,90 @@ fn render_rejects_non_simulated_inputs_clearly() {
 }
 
 #[test]
+fn local_scene_key_fill_takes_its_matte_from_a_scene_input_and_alias() {
+    let root = unique_test_root();
+    let project = root.join("scene-key.freemix");
+    let image = root.join("scene-key.ppm");
+    fs::create_dir_all(&root).unwrap();
+    let path = project.to_str().unwrap();
+    macro_rules! apply {
+        ($arguments:expr) => {
+            assert_success(&invoke_bounded($arguments));
+        };
+    }
+
+    apply!(&["new", path]);
+    let mut source = manifest(&project);
+    replace_once(&mut source, "\"width\": 1920,", "\"width\": 4,");
+    replace_once(&mut source, "\"height\": 1080,", "\"height\": 4,");
+    fs::write(project.join("project.json"), source).unwrap();
+    apply!(&["input-replace-solid", path, "1", "255", "255", "255", "255"]);
+    apply!(&["input-replace-solid", path, "2", "0", "0", "0", "255"]);
+    apply!(&["scene-input-add", path, "3", "11", "Keyed"]);
+    apply!(&["scene-background", path, "11", "0", "0", "255", "255"]);
+    apply!(&["scene-layer-add", path, "11", "1", "0", "Fill"]);
+    apply!(&["scene-input-add", path, "4", "12", "Key scene"]);
+    apply!(&["scene-background", path, "12", "255", "255", "255", "255"]);
+    apply!(&["alias-input-add", path, "5", "Key alias", "4"]);
+    apply!(&["preview", path, "3"]);
+    apply!(&["cut", path]);
+
+    let render = || {
+        apply!(&[
+            "render",
+            path,
+            image.to_str().unwrap(),
+            "--width",
+            "4",
+            "--height",
+            "4",
+        ]);
+    };
+    for key_input in ["4", "5"] {
+        apply!(&[
+            "scene-layer-key",
+            path,
+            "11",
+            "0",
+            "fill",
+            key_input,
+            "luma",
+            "0",
+            "255",
+            "255",
+            "off",
+        ]);
+        apply!(&["scene-background", path, "12", "255", "255", "255", "255"]);
+        render();
+        assert_solid_ppm(&image, 4, 4, [255, 255, 255]);
+        apply!(&["scene-background", path, "12", "0", "0", "0", "255"]);
+        render();
+        assert_solid_ppm(&image, 4, 4, [0, 0, 255]);
+    }
+    // The Scene input showing the keyed scene itself is refused as a cycle.
+    let before = fs::read(project.join("project.json")).unwrap();
+    assert_failure_contains(
+        &invoke(&[
+            "scene-layer-key",
+            path,
+            "11",
+            "0",
+            "fill",
+            "3",
+            "luma",
+            "0",
+            "255",
+            "255",
+            "off",
+        ]),
+        "scene layer source would create a cycle",
+    );
+    assert_eq!(fs::read(project.join("project.json")).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[allow(clippy::too_many_lines)]
+#[test]
 fn local_scene_program_render_composes_supported_layers_and_rejects_unsupported_states() {
     let root = unique_test_root();
     let project = root.join("scene.freemix");
@@ -15474,9 +15558,17 @@ fn local_scene_program_render_composes_supported_layers_and_rejects_unsupported_
         "6",
         "Nested layer",
     ]);
-    let nested = invoke_bounded(&["render", path, nested_image.to_str().unwrap()]);
-    assert_failure_contains(&nested, "scene source 12 is unsupported");
-    assert!(!nested_image.exists());
+    let nested = invoke_bounded(&[
+        "render",
+        path,
+        nested_image.to_str().unwrap(),
+        "--width",
+        "4",
+        "--height",
+        "4",
+    ]);
+    assert_success(&nested);
+    assert_solid_ppm(&nested_image, 4, 4, [0, 0, 0]);
 
     apply!(&["preview", path, "1"]);
     apply!(&["tbar-start", path, "fade"]);

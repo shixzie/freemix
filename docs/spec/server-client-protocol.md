@@ -2506,9 +2506,11 @@ Protocol 2.70 adds key/fill keys and matte refinements to scene layers
 (SW-008, schema 61).
 
 - A layer key is now `chroma`, `luma`, or `fill`: a key/fill key takes its
-  matte from another input's picture (`key_input`, an input of the show
-  that renders no scene), from its luma or its alpha (`channel`), shaped by
-  `low`, `high`, `softness`, and `invert` like a luma key. Every key also
+  matte from another input's picture (`key_input`, an input of the show;
+  since Protocol 2.194 a Scene input or an alias ending at one is allowed
+  when it does not make the keyed scene draw itself), from its luma or its
+  alpha (`channel`), shaped by `low`, `high`, `softness`, and `invert` like
+  a luma key. Every key also
   carries a refinement: `clip_black < clip_white` (bytes), `choke` in
   `-8..=8` (positive shrinks the kept area, negative grows it),
   `edge_softness` in `0..=8` pixels (a box mean over the matte), and
@@ -2519,9 +2521,9 @@ Protocol 2.70 adds key/fill keys and matte refinements to scene layers
   kind takes the refinement fields `clip_black`, `clip_white`, `choke`,
   `edge_softness`, `despill`, `despill_strength` (all required). A key
   input that does not exist is refused `not_found` (field `key`,
-  `unknown_input`); one that renders a scene `invalid_command` (field `key`,
-  `scene_key_input`). An added layer's key input is checked the same way
-  (field `spec`).
+  `unknown_input`); one that would make the keyed scene draw itself
+  `invalid_command` (field `key`, issue `source_cycle`, Protocol 2.194). An
+  added layer's key input is checked the same way (field `spec`).
 - In the layout encoding each key is followed by
   `refine = clip_black clip_white (bytes) choke (zigzag) edge_softness
   despill (0 off, 1 green, 2 blue) strength (bytes)`, and key kind `2` is
@@ -5267,6 +5269,32 @@ operator Web page validates the same settings, origin, and canonical grids
 with a JavaScript codec checked against the Rust wire codec under Node.js,
 and paints only the selected scopes with platform, frame, origin, and
 sequence metadata. No scope subscription command exists yet.
+
+Protocol 2.194 lets a key/fill key input render a scene (SW-008).
+
+- `scene_layer_key_set` and a layer added through `scene_layer_add` may name
+  any input of the show as `key_input`, including a Scene input or an alias
+  chain ending at one. Its picture at the layer grid in its Hold pose (and
+  its luma or alpha) supplies the matte. A missing input stays `not_found`
+  (field `key` or `spec`, `unknown_input`) and stored validation reports
+  `missing_reference`. An edit that would make the keyed scene draw itself
+  through layer source and key/fill key input edges, through aliases and
+  nested scenes, is refused `invalid_command` with issue `source_cycle`
+  (field `key`, or `spec` for an added layer) and leaves the scene and
+  project unchanged.
+- Validation follows both layer source and key/fill key dependency edges; a
+  cyclic source edge is reported on `layers.source` as `cycle`, and a
+  cyclic key edge on `layers.key.key_input` as `cycle`. Project schema stays
+  116: the stored key shape and wire layout encoding do not change.
+- The CPU reference compositor (monitor tap and exact scene preview), the
+  CLI offline renderer, and the native planner and both daemons compose a
+  Scene key input as a nested scene at the same grid in its Hold pose, with
+  dependencies rendered before the scene they key. Native execution planning
+  counts a key scene as a required dependency and render-order edge; a live
+  native key edit can bind a Scene key input whose source was already
+  planned for the scene, while a newly named nested scene stays undrawn
+  until the next start. Studio's layer designer lists every input as a key
+  choice, and its CLI export and help name the same.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

@@ -104,6 +104,8 @@ there come before any new breadth below.
    (Protocol 2.97), which the CLI's remote auto key now asks for too
    (keeping the layer's matte refinement unless given new options). What
    remains: key/fill is not tied to paired SDI/OMT fill and key inputs.
+   (A Scene input or alias can be a key input, composed in Hold pose when it
+   does not make the scene draw itself; Protocol 2.194.)
    The matte's points, invert flag, and feather animate as scene properties
    (Protocol 2.145, schema 102), and animation may add points up to the
    eight-point bound.
@@ -394,6 +396,8 @@ plan above for sequencing and the [matrix](capability-matrix.md) for status.
    (Protocol 2.97), which the CLI's remote auto key now asks for too
    (keeping the layer's matte refinement unless given new options). What
    remains: key/fill is not tied to paired SDI/OMT fill and key inputs.
+   (A Scene input or alias can be a key input, composed in Hold pose when it
+   does not make the scene draw itself; Protocol 2.194.)
    The matte's points, invert flag, and feather animate as scene properties
    (Protocol 2.145, schema 102), and animation may add points up to the
    eight-point bound.
@@ -3689,9 +3693,16 @@ refinement as a matte chain (pull, clip, choke, soften, then the key stage
 with the mask and despill) and matches the CPU reference within two code
 values (`fm-compositor` `tests/native_keys.rs`). Since Protocol 2.70 and
 schema 61 each persisted layer key carries its refinement and a layer may
-carry a key/fill key naming a non-Scene key input; the engine, both daemon
-renderers, the CLI, and Studio's layer designer handle them, and a key/fill
-layer whose key input draws no picture is not drawn. One-click auto key is a
+carry a key/fill key naming an input of the show; since Protocol 2.194 a key
+input may be a Scene input or an alias ending at one, its nested scene composed
+at the same grid in Hold pose and rendered before the scene it keys, as long as
+the key dependency does not make a scene draw itself (cyclic key edges are
+reported on `layers.key.key_input` and refused at edit time as `source_cycle`).
+The engine, both daemon renderers (CPU reference and native planner/GPU), the
+CLI's offline renderer (which now composes nested scenes in layers and keys),
+and Studio's layer designer handle them: Studio lists every input as a key
+choice. A key/fill layer whose key input draws no picture is not drawn.
+One-click auto key is a
 client-side computation applied through the existing key edit, so it needs
 no wire change: `fm_ui_model::auto_key` reads a layer input's picture
 deterministically (integer-only, subsampled to at most 65,536 pixels),
@@ -3732,8 +3743,9 @@ options it keeps the layer's clip, choke, edge softness, light wrap, and
 matte (`freemix-cli` e2e test against a fake daemon, checked by hand against
 a simulated `freemixd`). Remaining gaps: the `fm-compositor` border/region
 auto key remains a separate CPU
-reference; key/fill is not tied to paired SDI or OMT fill and key inputs,
-and a Scene cannot be a key input; garbage mattes feather up to 64 pixels
+reference; key/fill is not tied to paired SDI or OMT fill and key inputs
+(a Scene input or alias can be a key input, with scene cycles refused);
+garbage mattes feather up to 64 pixels
 to each side (Protocol 2.115, schema 87: an 81-point integer grid per
 pixel, clamped to the layer, so the native compositor matches the CPU
 reference exactly, checked by `native_keys` on llvmpipe), and their points,

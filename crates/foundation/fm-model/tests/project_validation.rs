@@ -2406,7 +2406,8 @@ fn key_fill_keys_and_refinements_are_validated_and_hold_their_key_input() {
         Some(fm_model::InputReference::SceneLayer(scene))
     );
 
-    // A missing or Scene key input is refused; the layer keeps its key.
+    // A missing key input is refused; a Scene key input or alias rendering
+    // another scene is accepted (Protocol 2.194).
     assert_eq!(
         project.set_scene_layer_key(
             scene,
@@ -2415,26 +2416,42 @@ fn key_fill_keys_and_refinements_are_validated_and_hold_their_key_input() {
         ),
         Err(SceneLayerError::MissingInput(input_id(5)))
     );
+    let scene_key = fm_model::FillLayerKey::linear(input_id(97));
+    project
+        .set_scene_layer_key(scene, 0, Some(LayerKey::Fill(scene_key)))
+        .unwrap();
+    assert_eq!(project.validate(), Ok(()));
     assert_eq!(
-        project.set_scene_layer_key(
-            scene,
-            0,
-            Some(LayerKey::Fill(fm_model::FillLayerKey::linear(input_id(97))))
-        ),
-        Err(SceneLayerError::SceneKeyInput(input_id(97)))
+        project.scenes()[0].layers[0].key,
+        Some(LayerKey::Fill(scene_key))
     );
-    // An alias renders its target: an alias of a Scene input is refused too.
+    let alias_key = fm_model::FillLayerKey::linear(input_id(98));
+    project
+        .set_scene_layer_key(scene, 0, Some(LayerKey::Fill(alias_key)))
+        .unwrap();
+    assert_eq!(project.validate(), Ok(()));
+    // A Scene input showing the keyed scene itself is a cycle, refused
+    // leaving the layer's key unchanged.
+    project.add_input(Input {
+        id: input_id(99),
+        name: "Cycle".into(),
+        kind: InputKind::Scene {
+            scene_id: scene_id(97),
+            audio_source: None,
+        },
+        required_capabilities: Vec::new(),
+    });
     assert_eq!(
         project.set_scene_layer_key(
             scene,
             0,
-            Some(LayerKey::Fill(fm_model::FillLayerKey::linear(input_id(98))))
+            Some(LayerKey::Fill(fm_model::FillLayerKey::linear(input_id(99))))
         ),
-        Err(SceneLayerError::SceneKeyInput(input_id(98)))
+        Err(SceneLayerError::SourceCycle)
     );
     assert_eq!(
         project.scenes()[0].layers[0].key,
-        Some(LayerKey::Fill(fill))
+        Some(LayerKey::Fill(alias_key))
     );
 
     // Refinement bounds hold for every key kind.
@@ -2516,15 +2533,9 @@ fn key_fill_keys_and_refinements_are_validated_and_hold_their_key_input() {
         Err(LayerKeyError::EmptyLumaBand)
     );
 
-    // Validation reports a stored key input that is gone or a Scene input.
-    for (key_input, kind) in [
-        (
-            input_id(5),
-            ValidationErrorKind::MissingReference(fm_model::EntityRef::Input(input_id(5))),
-        ),
-        (input_id(97), ValidationErrorKind::OutOfRange),
-        (input_id(98), ValidationErrorKind::OutOfRange),
-    ] {
+    // Validation reports a stored key input that is gone, accepts a Scene
+    // key input that draws another scene, and reports a cyclic key edge.
+    for key_input in [input_id(5), input_id(97), input_id(98), input_id(99)] {
         let mut broken = Project::new(project_id(96), "Broken key input", settings());
         for input in project.inputs() {
             broken.add_input(input.clone());
@@ -2533,14 +2544,85 @@ fn key_fill_keys_and_refinements_are_validated_and_hold_their_key_input() {
         keyed.layers[0].key = Some(LayerKey::Fill(fm_model::FillLayerKey { key_input, ..fill }));
         broken.add_scene(keyed);
         broken.add_scene(project.scenes()[1].clone());
-        let errors = broken.validate().unwrap_err();
-        assert!(
-            errors
-                .iter()
-                .any(|error| error.field == "layers.key.key_input" && error.kind == kind),
-            "{errors:?}"
-        );
+        let result = broken.validate();
+        if key_input == input_id(5) {
+            assert!(result.unwrap_err().iter().any(|error| {
+                error.field == "layers.key.key_input"
+                    && error.kind
+                        == ValidationErrorKind::MissingReference(fm_model::EntityRef::Input(
+                            input_id(5),
+                        ))
+            }));
+        } else if key_input == input_id(99) {
+            assert!(result.unwrap_err().iter().any(|error| {
+                error.field == "layers.key.key_input" && error.kind == ValidationErrorKind::Cycle
+            }));
+        } else {
+            assert_eq!(result, Ok(()));
+        }
     }
+}
+
+#[test]
+fn scene_cycles_through_key_inputs_are_reported_on_the_key_edge() {
+    let mut project = Project::new(project_id(98), "Key cycle", settings());
+    for (id, name, kind) in [
+        (95, "Fill", InputKind::Color),
+        (
+            97,
+            "Nested A",
+            InputKind::Scene {
+                scene_id: scene_id(97),
+                audio_source: None,
+            },
+        ),
+        (
+            98,
+            "Nested B",
+            InputKind::Scene {
+                scene_id: scene_id(98),
+                audio_source: None,
+            },
+        ),
+    ] {
+        project.add_input(Input {
+            id: input_id(id),
+            name: name.into(),
+            kind,
+            required_capabilities: Vec::new(),
+        });
+    }
+    let keyed = Layer {
+        key: Some(LayerKey::Fill(fm_model::FillLayerKey::linear(input_id(98)))),
+        ..layer("Keyed", SourceRef::Input(input_id(95)))
+    };
+    project.add_scene(Scene {
+        id: scene_id(97),
+        name: "A".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![keyed],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    project.add_scene(Scene {
+        id: scene_id(98),
+        name: "B".into(),
+        background: Rgba8::OPAQUE_BLACK,
+        layers: vec![layer("Draws A", SourceRef::Scene(scene_id(97)))],
+        animation: fm_model::SceneAnimation::default(),
+    });
+    let errors = project.validate().unwrap_err();
+    let cycles = errors
+        .iter()
+        .filter(|error| error.kind == ValidationErrorKind::Cycle)
+        .map(|error| (error.entity, error.field))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        cycles,
+        [
+            (Some(EntityRef::Scene(scene_id(97))), "layers.key.key_input"),
+            (Some(EntityRef::Scene(scene_id(98))), "layers.source"),
+        ]
+    );
 }
 
 #[test]
@@ -3585,11 +3667,9 @@ fn next_layer_id() -> fm_model::LayerId {
         .expect("layer ids start at one")
 }
 
-/// A key/fill key input is a leaf picture (SW-008): replacing the source of
-/// an input a key uses so that it renders a scene (an alias re-pointed at a
-/// Scene input, directly or further down its chain, or the input itself
-/// becoming a Scene input) is refused at edit time, leaving the project
-/// valid and unchanged.
+/// A key/fill key input may render a scene (Protocol 2.194), but re-pointing
+/// an input a key uses so that the keyed scene draws itself is refused at
+/// edit time, leaving the project valid and unchanged.
 #[test]
 fn source_replacement_refuses_a_key_input_that_would_render_a_scene() {
     let alias = |target: u128| InputKind::Alias {
@@ -3639,27 +3719,40 @@ fn source_replacement_refuses_a_key_input_that_would_render_a_scene() {
         )
         .unwrap();
     assert_eq!(project.validate(), Ok(()));
-    let before = project.clone();
 
-    // The key's own alias, an alias further down its chain, and the key
-    // input becoming a Scene input are all refused.
-    for (input, kind) in [
-        (98, alias(97)),
-        (99, alias(97)),
-        (
-            98,
+    // The key's alias may be re-pointed at a Scene input drawing another
+    // scene, which validates.
+    project
+        .replace_input_source(input_id(98), alias(97), Vec::new())
+        .unwrap();
+    assert_eq!(project.validate(), Ok(()));
+    let before = project.clone();
+    // Repointing the Scene input at the keyed scene closes the key cycle.
+    assert_eq!(
+        project.replace_input_source(
+            input_id(97),
             InputKind::Scene {
-                scene_id: scene_id(96),
+                scene_id: scene_id(97),
                 audio_source: None,
             },
+            Vec::new()
         ),
-    ] {
-        assert_eq!(
-            project.replace_input_source(input_id(input), kind, Vec::new()),
-            Err(ReplaceInputError::SceneKeyInput(input_id(98)))
-        );
-        assert_eq!(project, before);
-    }
+        Err(ReplaceInputError::SourceCycle)
+    );
+    assert_eq!(project, before);
+    // Making the key input itself a Scene input of the keyed scene does too.
+    assert_eq!(
+        project.replace_input_source(
+            input_id(98),
+            InputKind::Scene {
+                scene_id: scene_id(97),
+                audio_source: None,
+            },
+            Vec::new()
+        ),
+        Err(ReplaceInputError::SourceCycle)
+    );
+    assert_eq!(project, before);
 
     // An alias no key uses may still show a scene, and the key's alias may
     // still be re-pointed at another picture.

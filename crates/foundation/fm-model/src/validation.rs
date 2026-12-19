@@ -1744,22 +1744,14 @@ fn validate_scenes(project: &Project, errors: &mut Vec<ValidationError>) {
             // preserves them and only execution rejects an unrecognized
             // descriptor. The bounds themselves match the compositor plan.
             validate_layer_effects(layer, entity, errors);
-            if let Some(key_input) = layer.key.and_then(crate::LayerKey::key_input) {
-                if !project.inputs().iter().any(|input| input.id == key_input) {
-                    errors.push(ValidationError {
-                        entity,
-                        field: "layers.key.key_input",
-                        kind: ValidationErrorKind::MissingReference(EntityRef::Input(key_input)),
-                    });
-                } else if project.input_renders_scene(key_input) {
-                    // A key/fill key input is a leaf picture, never a scene
-                    // (directly or through an alias).
-                    errors.push(ValidationError {
-                        entity,
-                        field: "layers.key.key_input",
-                        kind: ValidationErrorKind::OutOfRange,
-                    });
-                }
+            if let Some(key_input) = layer.key.and_then(crate::LayerKey::key_input)
+                && !project.inputs().iter().any(|input| input.id == key_input)
+            {
+                errors.push(ValidationError {
+                    entity,
+                    field: "layers.key.key_input",
+                    kind: ValidationErrorKind::MissingReference(EntityRef::Input(key_input)),
+                });
             }
             match layer.source {
                 SourceRef::Input(id) if !project.inputs().iter().any(|input| input.id == id) => {

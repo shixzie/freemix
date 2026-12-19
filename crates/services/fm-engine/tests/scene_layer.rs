@@ -457,9 +457,9 @@ fn key_and_effect_scrubs_fold_into_one_step_each() {
     }
 }
 
-/// SW-008: a key/fill key takes its matte from a picture input of the show;
-/// a missing input or one rendering a scene is refused, and the refined key
-/// is one undoable step.
+/// SW-008: a key/fill key takes its matte from an input of the show; a
+/// missing input or one that would make the scene draw itself is refused,
+/// and the refined key is one undoable step.
 #[test]
 fn key_fill_keys_name_a_picture_input_of_the_show() {
     let mut engine = engine();
@@ -478,7 +478,7 @@ fn key_fill_keys_name_a_picture_input_of_the_show() {
     };
     for (index, (key_input, code, issue)) in [
         (99, RejectionCode::NotFound, "unknown_input"),
-        (SHARED_A, RejectionCode::InvalidCommand, "scene_key_input"),
+        (SHARED_A, RejectionCode::InvalidCommand, "source_cycle"),
     ]
     .into_iter()
     .enumerate()
@@ -506,6 +506,64 @@ fn key_fill_keys_name_a_picture_input_of_the_show() {
     assert_eq!(shown(&engine, 1).layers[1].key, key);
     undo(&mut engine, "undo-fill");
     assert_eq!(shown(&engine, 1), original);
+}
+
+/// Protocol 2.194: a key/fill key may take its matte from a Scene input
+/// that does not make the scene draw itself, and a Scene input reaching the
+/// keyed scene through nested layer sources is refused as a cycle.
+#[test]
+fn key_fill_keys_may_name_a_scene_input_without_a_cycle() {
+    let mut show = ShowState::new(
+        "scene key",
+        [1_u128, 2, 3, 4]
+            .into_iter()
+            .map(|value| (input(value), format!("Input {value}")))
+            .collect(),
+        input(1),
+        input(2),
+    )
+    .unwrap();
+    show.set_scene(scene(1), 1_920, 1_080);
+    let key = |id: u128| {
+        SceneLayerChange::Key(Some(LayerKey::Fill(fm_model::FillLayerKey::linear(input(
+            id,
+        )))))
+    };
+    // Scene 2 first draws scene 1: keying scene 1 by its Scene input cycles.
+    let mut cyclic = scene(2);
+    cyclic.layers = vec![layer(9, 1, LayerGeometry::new(0, 0, 1, 1, Rotation::Deg0))];
+    cyclic.layers[0].source = SourceRef::Scene(scene_id(1));
+    show.set_scene_input(input(3), cyclic, 1_920, 1_080)
+        .unwrap();
+    let mut engine = Engine::new(
+        show.clone(),
+        FrameRate::new(25, 1).unwrap(),
+        ClockDomainId::new(nonzero(100)),
+    );
+    let before = shown(&engine, 1);
+    let refused = execute(&mut engine, "cycle", edit(1, 1, key(3)));
+    let refused = rejection(&refused);
+    assert_eq!(refused.code, RejectionCode::InvalidCommand);
+    assert_eq!(refused.fields[0].field, "key");
+    assert_eq!(refused.fields[0].code, "source_cycle");
+    assert_eq!(shown(&engine, 1), before);
+    // Once scene 2 no longer reaches scene 1, the Scene input is accepted.
+    let mut empty = scene(2);
+    empty.layers.clear();
+    show.set_scene_input(input(3), empty, 1_920, 1_080).unwrap();
+    let mut engine = Engine::new(
+        show,
+        FrameRate::new(25, 1).unwrap(),
+        ClockDomainId::new(nonzero(100)),
+    );
+    let before = shown(&engine, 1);
+    accept(&mut engine, "scene-key", edit(1, 1, key(3)));
+    let Some(LayerKey::Fill(fill)) = shown(&engine, 1).layers[0].key else {
+        panic!("key/fill key should be stored");
+    };
+    assert_eq!(fill.key_input, input(3));
+    undo(&mut engine, "undo-scene-key");
+    assert_eq!(shown(&engine, 1), before);
 }
 
 /// A gesture's later sends fold only into the step its own accepted first

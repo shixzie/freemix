@@ -7003,16 +7003,12 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     ),
     (
         Msg::DesignReasonNoKeyInput,
-        t(
-            "ninguna entrada puede ser la clave: añada una entrada de imagen que no muestre una escena",
-        ),
+        t("ninguna entrada puede ser la clave: añada una entrada de imagen al show"),
     ),
     (Msg::DesignKeyInput, t("Entrada de clave")),
     (
         Msg::DesignKeyInputHover,
-        t(
-            "La entrada cuya imagen es la clave: su brillo, o su alfa, decide dónde se ve esta capa. Las entradas que muestran una escena no pueden ser clave",
-        ),
+        t("La entrada cuya imagen es la clave: su brillo, o su alfa, decide dónde se ve esta capa"),
     ),
     (
         Msg::DesignKeyInputChoiceHover,

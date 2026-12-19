@@ -296,7 +296,8 @@ pub struct WireLumaKey {
 
 /// A key/fill key (Protocol 2.70): the layer's source is the fill and the
 /// matte is the luma-key ramp (`low`, `high`, `softness`, `invert`) of the
-/// non-Scene input `key_input`'s luma, or its alpha when `alpha_channel`.
+/// input `key_input`'s luma, or its alpha when `alpha_channel`; since
+/// Protocol 2.194 `key_input` may name a Scene input or an alias.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct WireFillKey {
     pub key_input: WireInputId,

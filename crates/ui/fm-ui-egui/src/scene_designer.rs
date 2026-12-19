@@ -227,21 +227,15 @@ fn scene_input(state: &StudioUiState, scene: SceneId) -> Option<InputId> {
 }
 
 /// Every input that can be a key/fill key's key input (SW-008), with its
-/// display name, in show order: the show's inputs except Scene inputs.
+/// display name, in show order: every input of the show, Scene inputs
+/// included (Protocol 2.194).
 fn key_input_choices(state: &StudioUiState) -> Vec<(InputId, String)> {
     let Some(view) = state.view.as_ref() else {
         return Vec::new();
     };
-    let scene_inputs: Vec<InputId> = state
-        .project_state
-        .as_ref()
-        .map_or_else(Vec::new, |project| {
-            project.scenes().iter().map(|shown| shown.input).collect()
-        });
     view.inputs
         .iter()
         .zip(&view.input_names)
-        .filter(|(input, _)| !scene_inputs.contains(input))
         .map(|(input, name)| (*input, name.clone()))
         .collect()
 }

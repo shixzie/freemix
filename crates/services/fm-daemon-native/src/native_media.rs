@@ -2630,15 +2630,19 @@ mod tests {
         assert_eq!(mapped.opacity(), 123);
     }
 
-    /// SW-008: a key/fill layer binds its leaf key input as a source token
-    /// and carries the key's channel and refinement; one whose key input
-    /// renders a scene is compiled undrawn.
+    /// SW-008, Protocol 2.194: a key/fill layer binds its leaf or Scene key
+    /// input as a source token and carries the key's channel and refinement;
+    /// the nested scene renders before the scene it keys.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn native_project_plan_binds_key_fill_inputs_and_refinements() {
         let mut project = native_plan_project(4, 2);
         add_leaf(&mut project, input(1));
         add_leaf(&mut project, input(4));
-        add_scene_input(&mut project, input(2), scene(10), None);
+        // Input 2 shows scene 20 for the key; input 3 shows keyed scene 10.
+        add_scene_input(&mut project, input(2), scene(20), None);
+        add_scene_input(&mut project, input(3), scene(10), None);
+        add_scene(&mut project, scene(20), Vec::new());
         let refinement = fm_model::KeyRefinement {
             clip_black: 10,
             clip_white: 240,
@@ -2664,16 +2668,35 @@ mod tests {
             vec![keyed(1, input(4)), keyed(2, input(2))],
         );
 
-        let plan = NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
-        let scene_plan = &plan.scenes[0];
+        let mut plan =
+            NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        assert_eq!(
+            plan.scene_order().collect::<Vec<_>>(),
+            vec![scene(20), scene(10)]
+        );
+        let scene_plan = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
         let key_token = scene_plan.key_tokens[0].unwrap();
+        let scene_key_token = scene_plan.key_tokens[1].unwrap();
         assert!(
             scene_plan
                 .sources
                 .contains(&(key_token, NativeSceneSource::Leaf(input(4))))
         );
-        assert_eq!(scene_plan.key_tokens[1], None);
+        assert!(
+            scene_plan
+                .sources
+                .contains(&(scene_key_token, NativeSceneSource::Scene(scene(20))))
+        );
+        assert_eq!(
+            scene_plan.scene_dependencies().collect::<Vec<_>>(),
+            vec![scene(20)]
+        );
         let layers = scene_plan.composition.layers();
+        assert_eq!(layers.len(), 2);
         let fill = fm_model::FillLayerKey::linear(input(4));
         assert_eq!(
             layers[0].key_fill(),
@@ -2701,8 +2724,57 @@ mod tests {
                     .with_garbage_matte(fm_types::GarbageMatte::inset(100))
             )
         );
-        // The layer keyed by a Scene input is compiled undrawn.
-        assert_eq!(layers.len(), 1);
+        let scene_fill = fm_model::FillLayerKey::linear(input(2));
+        assert_eq!(
+            layers[1].key_fill(),
+            Some(
+                fm_compositor::KeyFill::new(
+                    scene_key_token,
+                    fm_compositor::LumaKey::new(
+                        scene_fill.low,
+                        scene_fill.softness,
+                        scene_fill.invert
+                    )
+                    .with_high(scene_fill.high),
+                )
+                .with_channel(fm_compositor::KeyChannel::Alpha)
+            )
+        );
+        let execution = plan.scene_execution(&[input(3)]).unwrap();
+        assert_eq!(execution.roots, [scene(10)].into());
+        assert!(execution.required.contains(&scene(10)));
+        assert!(execution.required.contains(&scene(20)));
+
+        // A live key edit may bind the already-planned Scene key source; a
+        // newly named nested scene stays undrawn until the next start.
+        let mut updated = project
+            .scenes()
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap()
+            .clone();
+        updated.layers[0].key = Some(fm_model::LayerKey::Fill(fm_model::FillLayerKey::linear(
+            input(2),
+        )));
+        updated.layers[1].key = Some(fm_model::LayerKey::Fill(fm_model::FillLayerKey::linear(
+            input(5),
+        )));
+        let updated = Arc::new(updated);
+        let changed =
+            plan.refresh_scene_models(|id| (id == scene(10)).then(|| Arc::clone(&updated)));
+        assert!(changed);
+        let refreshed = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        assert_eq!(refreshed.key_tokens, vec![Some(scene_key_token), None]);
+        let refreshed_layers = refreshed.composition.layers();
+        assert_eq!(refreshed_layers.len(), 1);
+        assert_eq!(
+            refreshed_layers[0].key_fill().map(|fill| fill.key_source),
+            Some(scene_key_token)
+        );
     }
 
     #[test]

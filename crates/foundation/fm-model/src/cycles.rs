@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use fm_types::InputId;
+use fm_types::{InputId, SceneId};
 
-use crate::{EntityRef, InputKind, Project, SourceRef, ValidationError, ValidationErrorKind};
+use crate::{
+    EntityRef, Input, InputKind, Project, SourceRef, ValidationError, ValidationErrorKind,
+};
 
 // A project decoded from `project.json` can chain thousands of entities, so
 // every search here is iterative and linear in the graph size: no recursion
@@ -17,55 +19,92 @@ pub(crate) fn mark_scene_cycles(project: &Project, errors: &mut Vec<ValidationEr
     // A layer naming an alias depends on whatever the alias chain ends at.
     let terminals = alias_terminals(project, &input_index);
     // A scene's edges come from the first scene carrying its id, which is the
-    // scene any lookup by id resolves to.
-    let edges = scenes
-        .iter()
-        .enumerate()
-        .map(|(index, scene)| {
-            if scene_index.get(&scene.id) != Some(&index) {
-                return Vec::new();
+    // scene any lookup by id resolves to. Each enabled or disabled layer's
+    // source and key/fill key input contributes a dependency.
+    let mut source_dependencies = vec![Vec::new(); scenes.len()];
+    let mut key_dependencies = vec![Vec::new(); scenes.len()];
+    for (index, scene) in scenes.iter().enumerate() {
+        if scene_index.get(&scene.id) != Some(&index) {
+            continue;
+        }
+        for layer in &scene.layers {
+            let source = match layer.source {
+                SourceRef::Scene(next) => scene_index.get(&next).copied(),
+                SourceRef::Input(input) => {
+                    scene_input_dependency(input, inputs, &input_index, &terminals, &scene_index)
+                }
+            };
+            if let Some(next) = source {
+                source_dependencies[index].push(next);
             }
-            scene
-                .layers
-                .iter()
-                .filter_map(|layer| match layer.source {
-                    SourceRef::Scene(next) => Some(next),
-                    SourceRef::Input(input) => input_index
-                        .get(&input)
-                        .and_then(|&input| terminals[input])
-                        .and_then(|input| match inputs[input].kind {
-                            InputKind::Scene { scene_id, .. } => Some(scene_id),
-                            // Leaves end the walk; a mix feed is the explicit
-                            // one-frame delay node, so it never closes a cycle.
-                            InputKind::Color
-                            | InputKind::Media { .. }
-                            | InputKind::Device { .. }
-                            | InputKind::NetworkStream(_)
-                            | InputKind::Replay
-                            | InputKind::SystemAudio(_)
-                            | InputKind::Image(_)
-                            | InputKind::Slideshow(_)
-                            | InputKind::Document(_)
-                            | InputKind::ScreenCapture(_)
-                            | InputKind::Simulated(_)
-                            | InputKind::MixFeed(_)
-                            | InputKind::Title(_)
-                            | InputKind::Alias { .. } => None,
-                        }),
-                })
-                .filter_map(|next| scene_index.get(&next).copied())
-                .collect()
-        })
+            if let Some(input) = layer.key.and_then(crate::LayerKey::key_input)
+                && let Some(next) =
+                    scene_input_dependency(input, inputs, &input_index, &terminals, &scene_index)
+            {
+                key_dependencies[index].push(next);
+            }
+        }
+    }
+    let edges = source_dependencies
+        .iter()
+        .zip(&key_dependencies)
+        .map(|(sources, keys)| sources.iter().chain(keys).copied().collect::<Vec<_>>())
         .collect::<Vec<_>>();
-    let on_cycle = nodes_on_cycles(&edges);
+    let (components, sizes) = components(&edges);
+    let edge_on_cycle = |from: usize, to: usize| {
+        from == to || (components[from] == components[to] && sizes[components[from]] > 1)
+    };
     for scene in scenes {
-        if on_cycle[scene_index[&scene.id]] {
+        let index = scene_index[&scene.id];
+        if let Some(field) = if source_dependencies[index]
+            .iter()
+            .any(|&next| edge_on_cycle(index, next))
+        {
+            Some("layers.source")
+        } else if key_dependencies[index]
+            .iter()
+            .any(|&next| edge_on_cycle(index, next))
+        {
+            Some("layers.key.key_input")
+        } else {
+            None
+        } {
             errors.push(ValidationError {
                 entity: Some(EntityRef::Scene(scene.id)),
-                field: "layers.source",
+                field,
                 kind: ValidationErrorKind::Cycle,
             });
         }
+    }
+}
+
+fn scene_input_dependency(
+    input: InputId,
+    inputs: &[Input],
+    input_index: &HashMap<InputId, usize>,
+    terminals: &[Option<usize>],
+    scene_index: &HashMap<SceneId, usize>,
+) -> Option<usize> {
+    let position = *input_index.get(&input)?;
+    let terminal = terminals[position]?;
+    match inputs[terminal].kind {
+        InputKind::Scene { scene_id, .. } => scene_index.get(&scene_id).copied(),
+        // Leaves end the walk; a mix feed is the explicit one-frame delay
+        // node, so it never closes a cycle.
+        InputKind::Color
+        | InputKind::Media { .. }
+        | InputKind::Device { .. }
+        | InputKind::NetworkStream(_)
+        | InputKind::Replay
+        | InputKind::SystemAudio(_)
+        | InputKind::Image(_)
+        | InputKind::Slideshow(_)
+        | InputKind::Document(_)
+        | InputKind::ScreenCapture(_)
+        | InputKind::Simulated(_)
+        | InputKind::MixFeed(_)
+        | InputKind::Title(_)
+        | InputKind::Alias { .. } => None,
     }
 }
 
@@ -264,6 +303,24 @@ fn first_index<Id: Copy + Eq + Hash>(ids: impl Iterator<Item = Id>) -> HashMap<I
 /// Iterative Tarjan, so the cost is linear in nodes plus edges and the stack
 /// use is constant regardless of how long a reference chain is.
 fn nodes_on_cycles(edges: &[Vec<usize>]) -> Vec<bool> {
+    let (components, sizes) = components(edges);
+    let mut on_cycle = components
+        .iter()
+        .map(|&component| sizes[component] > 1)
+        .collect::<Vec<_>>();
+    for (node, next) in edges.iter().enumerate() {
+        if next.contains(&node) {
+            on_cycle[node] = true;
+        }
+    }
+    on_cycle
+}
+
+/// Each node's strongly connected component id and every component's size.
+///
+/// Iterative Tarjan, so the cost is linear in nodes plus edges and the stack
+/// use is constant regardless of how long a reference chain is.
+fn components(edges: &[Vec<usize>]) -> (Vec<usize>, Vec<usize>) {
     let count = edges.len();
     let mut state = Tarjan {
         order: vec![None; count],
@@ -272,7 +329,8 @@ fn nodes_on_cycles(edges: &[Vec<usize>]) -> Vec<bool> {
         stack: Vec::new(),
         next_order: 0,
     };
-    let mut on_cycle = vec![false; count];
+    let mut components = vec![usize::MAX; count];
+    let mut sizes = Vec::new();
     // Each frame is a node and the index of its next unexplored edge.
     let mut work: Vec<(usize, usize)> = Vec::new();
 
@@ -286,9 +344,7 @@ fn nodes_on_cycles(edges: &[Vec<usize>]) -> Vec<bool> {
             let (node, edge) = *frame;
             frame.1 += 1;
             if let Some(&next) = edges[node].get(edge) {
-                if next == node {
-                    on_cycle[node] = true;
-                } else if let Some(next_order) = state.order[next] {
+                if let Some(next_order) = state.order[next] {
                     if state.on_stack[next] {
                         state.low[node] = state.low[node].min(next_order);
                     }
@@ -309,16 +365,16 @@ fn nodes_on_cycles(edges: &[Vec<usize>]) -> Vec<bool> {
                     .rposition(|&member| member == node)
                     .expect("an unfinished node is on the component stack");
                 let component = state.stack.split_off(start);
+                let id = sizes.len();
+                sizes.push(component.len());
                 for &member in &component {
                     state.on_stack[member] = false;
-                    if component.len() > 1 {
-                        on_cycle[member] = true;
-                    }
+                    components[member] = id;
                 }
             }
         }
     }
-    on_cycle
+    (components, sizes)
 }
 
 struct Tarjan {
