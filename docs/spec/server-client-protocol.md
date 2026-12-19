@@ -5332,7 +5332,8 @@ Protocol 2.196 wires scene flatten modes into the project and layout wire
   `scene-flatten <show> <scene> <auto|precompose>` (`scenes` appends
   `flatten=precompose` only for a non-default scene).
 - The engine seeds each scene's authored mode on restore, and the daemon
-  CPU scene renderer maps project scenes and grades into the compositor's
+  CPU scene renderer and the CLI reference scene renderer (`render` and
+  `scene-render-frame`) map project scenes and grades into the compositor's
   flatten planner with that mode (`auto` may hoist an exact single-layer
   full-frame nested scene; `precompose` keeps an intermediate).
 - `scene_layout_state` gains required `flatten=auto|precompose` between

@@ -11807,6 +11807,120 @@ fn scene_flatten_mode_is_authored_offline_and_reported_by_scenes() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
+/// SW-018: the authored scene flatten mode drives the CLI CPU scene
+/// renderer through both `scene-render-frame` and the Program `render` path.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn local_scene_flatten_mode_renders_through_scene_render_frame_and_render() {
+    let context = ContractContext::new();
+    let path = context.project_path();
+    assert_success(&invoke_bounded(&["new", path]));
+    assert_success(&invoke_bounded(&[
+        "input-replace-solid",
+        path,
+        "1",
+        "255",
+        "255",
+        "255",
+        "255",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-input-add",
+        path,
+        "3",
+        "20",
+        "Nested",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-background",
+        path,
+        "20",
+        "0",
+        "0",
+        "0",
+        "0",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-layer-add",
+        path,
+        "20",
+        "1",
+        "0",
+        "Fill",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-input-add",
+        path,
+        "4",
+        "10",
+        "Parent",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-background",
+        path,
+        "10",
+        "0",
+        "0",
+        "255",
+        "255",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-layer-add-scene",
+        path,
+        "10",
+        "20",
+        "0",
+        "Nested",
+    ]));
+    assert_success(&invoke_bounded(&["preview", path, "4"]));
+    assert_success(&invoke_bounded(&["cut", path]));
+
+    let render_both = |mode: &str, suffix: &str| -> (PathBuf, PathBuf) {
+        assert_success(&invoke_bounded(&["scene-flatten", path, "20", mode]));
+        let frame = context.root.join(format!("hold-{suffix}.ppm"));
+        let program = context.root.join(format!("program-{suffix}.ppm"));
+        assert_success(&invoke_bounded(&[
+            "scene-render-frame",
+            path,
+            "10",
+            "--phase",
+            "hold",
+            "--width",
+            "64",
+            "--height",
+            "36",
+            frame.to_str().unwrap(),
+        ]));
+        assert_success(&invoke_bounded(&[
+            "render",
+            path,
+            program.to_str().unwrap(),
+            "--width",
+            "64",
+            "--height",
+            "36",
+        ]));
+        assert_solid_ppm(&frame, 64, 36, [255, 255, 255]);
+        assert_solid_ppm(&program, 64, 36, [255, 255, 255]);
+        (frame, program)
+    };
+    let (auto_frame, auto_program) = render_both("auto", "auto");
+    let (precompose_frame, precompose_program) = render_both("precompose", "precompose");
+    assert_eq!(
+        fs::read(&auto_frame).unwrap(),
+        fs::read(&precompose_frame).unwrap()
+    );
+    assert_eq!(
+        fs::read(&auto_program).unwrap(),
+        fs::read(&precompose_program).unwrap()
+    );
+    assert_eq!(
+        fs::read(&auto_frame).unwrap(),
+        fs::read(&auto_program).unwrap()
+    );
+    fs::remove_dir_all(context.root).unwrap();
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn scene_rename_persists_exact_name_and_failures_preserve_manifest() {

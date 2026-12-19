@@ -3189,11 +3189,12 @@ and grades into the compositor `SceneGraph`, passes each
 scene's authored mode to `plan_flatten`, and executes it with
 `execute_flatten_cpu`: `auto` hoists an exact full-frame single-layer nested
 scene, `precompose` keeps a deliberate shared intermediate, and nested scene
-pictures use premultiplied alpha. Remaining gaps: the CLI reference scene
-renderer and native GPU scene composition do not consume the mode yet, there
-is no GPU path or cross-tick caching or memory fallback, and the quality
-report still carries counts rather than a numeric error. `SW-018` remains
-planned.
+pictures use premultiplied alpha. The CLI reference scene renderer (`render`
+and `scene-render-frame`) maps reachable project scenes through the same
+planner and authored mode. Remaining gaps: native GPU scene composition does
+not consume the mode yet, there is no GPU path or cross-tick caching or
+memory fallback, and the quality report still carries counts rather than a
+numeric error. `SW-018` remains planned.
 
 
 Current implementation boundary for vertical and arbitrary canvases
