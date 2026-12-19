@@ -1907,6 +1907,24 @@ pub fn run(command: Command) -> AppResult<()> {
             key,
             expected_revision,
         )?,
+        Command::RemoteSceneFlatten { address, scene } => {
+            remote::scene_flatten(address, scene_id(scene)?)?;
+        }
+        Command::RemoteSceneFlattenSet {
+            address,
+            scene,
+            mode,
+            key,
+            expected_revision,
+        } => remote::execute(
+            address,
+            fm_protocol::CommandPayload::SetSceneFlatten {
+                scene: fm_protocol::WireSceneId::from_domain(scene_id(scene)?),
+                flatten: mode,
+            },
+            key,
+            expected_revision,
+        )?,
         Command::FadeToBlack {
             path,
             target,
@@ -9163,6 +9181,9 @@ Usage:
   freemix-cli remote-scope-monitor <127.0.0.1:port>
   freemix-cli remote-scope-monitor-set <127.0.0.1:port> <point>;<scopes>;<split>;<cadence> [--key <key>] [--expect <revision>]
       Prints or replaces the show's persisted scope monitor session.
+  freemix-cli remote-scene-flatten <127.0.0.1:port> <scene>
+  freemix-cli remote-scene-flatten-set <127.0.0.1:port> <scene> <auto|precompose> [--key <key>] [--expect <revision>]
+      Prints or replaces one scene's authored flatten mode (SW-018).
       Renders the Program frame at the requested size and writes a deterministic
       scope sheet (waveform, RGB parade, vectorscope, histogram) for monitoring.
   freemix-cli demo <show.freemix> [output.ppm]

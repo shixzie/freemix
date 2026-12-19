@@ -1348,6 +1348,11 @@ fn encode_command(record: &mut Record, message: &CommandMessage) -> Result<(), C
                 record.field_string(name, value)
             })?;
         }
+        CommandPayload::SetSceneFlatten { scene, flatten } => {
+            record.field("payload", "scene_flatten_set")?;
+            record.field("scene", scene)?;
+            record.field("flatten", flatten.token())?;
+        }
         CommandPayload::InputLifecycle(operation) => {
             record.field("payload", operation.payload())?;
             super::input_lifecycle::encode_lifecycle_operation(operation, &mut |name, value| {
@@ -3693,6 +3698,11 @@ fn encode_event(record: &mut Record, message: &EventMessage) -> Result<(), Codec
             record.field("layout_height", layout.height)?;
             record.field("flatten", layout.flatten.token())?;
             record.field_string("layers", layers)?;
+        }
+        EventPayload::SceneFlattenChanged { scene, flatten } => {
+            record.field("event", "scene_flatten_changed")?;
+            record.field("scene", scene)?;
+            record.field("flatten", flatten.token())?;
         }
         EventPayload::InputLifecycleChanged {
             operation,

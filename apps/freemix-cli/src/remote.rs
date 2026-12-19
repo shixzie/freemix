@@ -719,6 +719,26 @@ pub fn scope_monitor(address: SocketAddr) -> RemoteResult<()> {
     Ok(())
 }
 
+/// Prints scene `scene`'s authored flatten mode from the daemon snapshot
+/// (SW-018, Protocol 2.197).
+pub fn scene_flatten(address: SocketAddr, scene: fm_types::SceneId) -> RemoteResult<()> {
+    let remote = Remote::connect(address, Role::Viewer)?;
+    let state = remote
+        .client
+        .model()
+        .state()
+        .ok_or_else(|| RemoteFailure("remote project state is unavailable".into()))?;
+    let layout = state
+        .scene_layout(scene)
+        .and_then(|status| status.layout.as_deref())
+        .ok_or_else(|| RemoteFailure(format!("scene {scene} is not in the remote snapshot")))?;
+    println!(
+        "scene-flatten: scene={scene} flatten={}",
+        layout.flatten.token()
+    );
+    Ok(())
+}
+
 /// Lists the daemon's configured secondary mixes and their live states
 /// (IN-023, Protocol 2.158/2.159).
 pub fn secondary_mixes(address: SocketAddr) -> RemoteResult<()> {
@@ -4016,6 +4036,7 @@ impl CommandCompletion {
             | CommandPayload::SetAliasEffects { .. }
             | CommandPayload::SetSafeAreaGuides { .. }
             | CommandPayload::SetScopeMonitor { .. }
+            | CommandPayload::SetSceneFlatten { .. }
             | CommandPayload::SceneLayer(_) => Self::Project,
             CommandPayload::SetInputAudioStrip { .. } => Self::Audio,
             CommandPayload::AudioMixer(operation) => Self::Mixer {
@@ -4340,6 +4361,7 @@ impl Remote {
                         | EventPayload::TitleExposureChanged { .. }
                         | EventPayload::SceneAnimationChanged { .. }
                         | EventPayload::SceneLayoutChanged { .. }
+                        | EventPayload::SceneFlattenChanged { .. }
                         | EventPayload::DisplayOutputChanged { .. }
                         | EventPayload::LogicalOutputChanged { .. }
                         | EventPayload::SecondaryMixChanged { .. }

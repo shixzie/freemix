@@ -1567,6 +1567,23 @@ pub enum Command {
     RemoteScopeMonitor {
         address: SocketAddr,
     },
+    /// `remote-scene-flatten <127.0.0.1:port> <scene>`: prints one scene's
+    /// authored flatten mode from the daemon's snapshot (SW-018, Protocol
+    /// 2.197).
+    RemoteSceneFlatten {
+        address: SocketAddr,
+        scene: u128,
+    },
+    /// `remote-scene-flatten-set <127.0.0.1:port> <scene> <auto|precompose>
+    /// [--key <key>] [--expect <revision>]`: sets one scene's authored
+    /// flatten mode live (SW-018, Protocol 2.197).
+    RemoteSceneFlattenSet {
+        address: SocketAddr,
+        scene: u128,
+        mode: SceneFlattenMode,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
     /// `remote-scope-monitor-set <127.0.0.1:port> <tokens> [--key <key>]
     /// [--expect <revision>]`: replaces the daemon's persisted scope monitor
     /// session (SW-010, Protocol 2.192).
@@ -4380,6 +4397,29 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
             Ok(Command::RemoteScopeMonitorSet {
                 address,
                 settings,
+                key,
+                expected_revision,
+            })
+        }
+        "remote-scene-flatten" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let scene = number(&required(&mut arguments, "scene")?, "scene")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteSceneFlatten { address, scene })
+        }
+        "remote-scene-flatten-set" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let scene = number(&required(&mut arguments, "scene")?, "scene")?;
+            let token = required(&mut arguments, "scene flatten mode")?;
+            let mode = SceneFlattenMode::from_token(&token).ok_or(ArgsError::InvalidChoice {
+                field: "scene flatten mode",
+                value: token,
+            })?;
+            let (key, expected_revision) = command_options(arguments)?;
+            Ok(Command::RemoteSceneFlattenSet {
+                address,
+                scene,
+                mode,
                 key,
                 expected_revision,
             })

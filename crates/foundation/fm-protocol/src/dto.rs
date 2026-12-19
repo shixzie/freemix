@@ -2592,6 +2592,13 @@ pub enum CommandPayload {
     /// project padlock and by the padlock of every Scene input showing the
     /// scene.
     SceneLayer(crate::SceneLayerEdit),
+    /// Sets one scene's authored flatten mode (SW-018, Protocol 2.197).
+    /// A padlocked, undoable project edit; `flatten` is `auto` or
+    /// `precompose`. Wire payload `scene_flatten_set`.
+    SetSceneFlatten {
+        scene: WireSceneId,
+        flatten: fm_types::SceneFlattenMode,
+    },
     /// A mixer label, group, or group-level operation (Protocol 2.40,
     /// AU-001; see [`crate::AudioMixerOperation`]).
     AudioMixer(crate::AudioMixerOperation),
@@ -3468,6 +3475,12 @@ pub enum EventPayload {
     SceneLayoutChanged {
         edit: crate::SceneLayerEdit,
         layout: Box<WireSceneLayout>,
+    },
+    /// One scene's authored flatten mode changed, including through an undo
+    /// or redo (SW-018, Protocol 2.197).
+    SceneFlattenChanged {
+        scene: WireSceneId,
+        flatten: fm_types::SceneFlattenMode,
     },
     /// A mixer label, group, or group-level operation (or its undo or
     /// redo) was accepted (Protocol 2.40).

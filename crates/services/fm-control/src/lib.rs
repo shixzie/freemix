@@ -37,6 +37,7 @@ mod reel;
 mod replay;
 mod safe_areas;
 mod scene_animation;
+mod scene_flatten;
 mod scene_layer;
 mod scope_monitor;
 mod screen_capture;
@@ -3706,6 +3707,7 @@ const fn runtime_domain(command: &EngineCommand) -> &'static str {
         | EngineCommand::SetTransitionFavorite { .. }
         | EngineCommand::InputLifecycle(_)
         | EngineCommand::SceneLayer(_)
+        | EngineCommand::SetSceneFlatten { .. }
         | EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
         | EngineCommand::SetFadeToBlackCurve { .. }
@@ -3835,6 +3837,7 @@ const fn command_class(payload: &CommandPayload) -> CommandClass {
         | CommandPayload::RemoveScript { .. }
         | CommandPayload::InputLifecycle(_)
         | CommandPayload::SceneLayer(_)
+        | CommandPayload::SetSceneFlatten { .. }
         | CommandPayload::SetDisplayOutput { .. }
         | CommandPayload::ClearDisplayOutput { .. }
         | CommandPayload::SetLogicalOutput { .. }
@@ -4013,6 +4016,9 @@ fn engine_command(payload: &CommandPayload) -> EngineCommand {
             EngineCommand::InputLifecycle(input_lifecycle::engine_edit(operation))
         }
         CommandPayload::SceneLayer(edit) => scene_layer::scene_layer_engine_command(edit),
+        payload @ CommandPayload::SetSceneFlatten { .. } => {
+            scene_flatten::engine_command(payload).expect("a scene-flatten payload")
+        }
         CommandPayload::AudioMixer(operation) => audio_mixer::engine_command(operation),
         CommandPayload::SetFadeToBlackOutput { output, affected } => {
             EngineCommand::SetFadeToBlackOutput {
@@ -4720,6 +4726,9 @@ fn wire_edit_payload(command: &EngineCommand) -> Option<CommandPayload> {
         EngineCommand::SceneLayer(edit) => {
             CommandPayload::SceneLayer(scene_layer::wire_scene_layer_edit(edit))
         }
+        command @ EngineCommand::SetSceneFlatten { .. } => {
+            return scene_flatten::wire_edit_payload(command);
+        }
         EngineCommand::SetTransitionFavorite { slot, favorite } => {
             CommandPayload::SetTransitionFavorite {
                 slot: *slot,
@@ -5253,6 +5262,13 @@ fn accepted_event_payload(
         Some(edit)
     }) {
         return scene_layer::scene_layout_changed(engine, edit);
+    }
+    if let Some(payload) = outcome
+        .events
+        .iter()
+        .find_map(|event| scene_flatten::changed(&event.payload))
+    {
+        return payload;
     }
     if let Some(payload) = outcome
         .events

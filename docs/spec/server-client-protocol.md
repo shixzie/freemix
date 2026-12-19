@@ -5335,9 +5335,25 @@ Protocol 2.196 wires scene flatten modes into the project and layout wire
 - `scene_layout_state` gains required `flatten=auto|precompose` between
   `height` and `layers`; `event=scene_layout_changed` gains the same field
   between `layout_height` and `layers`. A missing or unknown token is
-  refused in either direction; there is no live flatten-mode edit command
-  yet, so the value changes only by restoring a project.
+  refused in either direction.
 - 2.195 is refused.
+
+Protocol 2.197 makes the authored scene flatten mode editable live (SW-018).
+
+- `payload=scene_flatten_set` (`scene`, `flatten=auto|precompose`) is an
+  `EditProject` command: a padlocked, undoable project edit, refused under
+  the project padlock or the padlock of any Scene input showing the scene.
+  A zero scene id, missing field, or unknown flatten token is refused by
+  the codec; an unknown scene is `not_found` with the typed unknown-scene
+  reason.
+- `event=scene_flatten_changed` (`scene`, `flatten`) announces every
+  accepted edit and its undo or redo; each snapshot's `scene_layout_state`
+  carries the current mode, the client model updates the scene's
+  replicated layout from the event, and the daemon persists non-default
+  modes in `scene_flatten` when saving. `freemix-cli remote-scene-flatten`
+  reads a scene's mode from the daemon snapshot and
+  `remote-scene-flatten-set` sends the edit.
+- 2.196 is refused.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

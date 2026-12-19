@@ -947,6 +947,12 @@ pub enum DurableChange {
         edit: fm_protocol::SceneLayerEdit,
         layout: Arc<WireSceneLayout>,
     },
+    /// A scene's authored flatten mode after a live edit, undo, or redo
+    /// (SW-018, Protocol 2.197).
+    SceneFlattenChanged {
+        scene: SceneId,
+        flatten: fm_protocol::SceneFlattenMode,
+    },
     /// One accepted animation preset library edit (Protocol 2.34).
     AnimationPresetChanged(AnimationPresetChange),
     /// One favourite transition button after an assignment, undo, or redo
@@ -1344,6 +1350,12 @@ impl DurableProjectEvent {
                     scene: edit.scene.to_domain(),
                     edit,
                     layout: Arc::from(layout),
+                }
+            }
+            EventPayload::SceneFlattenChanged { scene, flatten } => {
+                DurableChange::SceneFlattenChanged {
+                    scene: scene.to_domain(),
+                    flatten,
                 }
             }
             EventPayload::AudioMixerChanged(operation) => {
@@ -5478,7 +5490,8 @@ fn validate_change(change: &DurableChange, state: &ProjectState) -> Result<(), M
         DurableChange::SceneAnimationChanged { inputs, animation } => {
             return validate_scene_animation_change(inputs, animation, state);
         }
-        DurableChange::SceneLayoutChanged { scene, .. } => {
+        DurableChange::SceneLayoutChanged { scene, .. }
+        | DurableChange::SceneFlattenChanged { scene, .. } => {
             return if state
                 .scene_layouts
                 .iter()
@@ -6412,6 +6425,25 @@ fn apply_change(state: &mut ProjectState, change: DurableChange) {
             for shown in &mut state.scenes {
                 if shown.scene == Some(scene) {
                     shown.layout = Some(Arc::clone(&layout));
+                }
+            }
+        }
+        DurableChange::SceneFlattenChanged { scene, flatten } => {
+            let update = |layout: &mut Option<Arc<WireSceneLayout>>| {
+                if let Some(current) = layout {
+                    let mut changed = (**current).clone();
+                    changed.flatten = flatten;
+                    *layout = Some(Arc::new(changed));
+                }
+            };
+            for entry in &mut state.scene_layouts {
+                if entry.scene == scene {
+                    update(&mut entry.layout);
+                }
+            }
+            for shown in &mut state.scenes {
+                if shown.scene == Some(scene) {
+                    update(&mut shown.layout);
                 }
             }
         }

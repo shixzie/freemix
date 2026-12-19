@@ -227,8 +227,8 @@ commands = ["cargo test -p fm-engine --test undo_lock"]
 [[tests]]
 id = "accept-sw-018"
 state = "present"
-paths = ["crates/gpu/fm-compositor/tests/flatten.rs", "crates/foundation/fm-model/tests/project_validation.rs", "crates/services/fm-persistence/tests/current_model.rs", "crates/foundation/fm-protocol/tests/scene_animation.rs", "crates/foundation/fm-protocol/tests/scene_layer.rs", "apps/freemix-cli/tests/e2e.rs"]
-commands = ["cargo test -p fm-compositor --test flatten", "cargo test -p fm-model --test project_validation", "cargo test -p fm-persistence --test current_model", "cargo test -p fm-protocol --test scene_animation", "cargo test -p fm-protocol --test scene_layer", "cargo test -p freemix-cli --test e2e"]
+paths = ["crates/gpu/fm-compositor/tests/flatten.rs", "crates/foundation/fm-model/tests/project_validation.rs", "crates/services/fm-persistence/tests/current_model.rs", "crates/foundation/fm-protocol/tests/scene_animation.rs", "crates/foundation/fm-protocol/tests/scene_layer.rs", "crates/foundation/fm-protocol/tests/scene_flatten.rs", "crates/services/fm-engine/tests/scene_flatten.rs", "crates/services/fm-control/tests/scene_flatten.rs", "apps/freemixd/src/restore.rs", "apps/freemix-cli/tests/e2e.rs"]
+commands = ["cargo test -p fm-compositor --test flatten", "cargo test -p fm-model --test project_validation", "cargo test -p fm-persistence --test current_model", "cargo test -p fm-protocol --test scene_animation", "cargo test -p fm-protocol --test scene_layer", "cargo test -p fm-protocol --test scene_flatten", "cargo test -p fm-engine --test scene_flatten", "cargo test -p fm-control --test scene_flatten", "cargo test -p freemix-cli --test e2e"]
 [[tests]]
 id = "accept-sw-019"
 state = "present"

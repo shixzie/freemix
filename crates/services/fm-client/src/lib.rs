@@ -2175,6 +2175,7 @@ impl Client {
             | CommandPayload::PageNavigate { .. }
             | CommandPayload::InputLifecycle(_)
             | CommandPayload::SceneLayer(_)
+            | CommandPayload::SetSceneFlatten { .. }
             | CommandPayload::AudioMixer(_)
             | CommandPayload::SetFadeToBlackOutput { .. }
             | CommandPayload::SetFadeToBlackOutputDuration { .. }

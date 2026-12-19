@@ -586,6 +586,13 @@ pub enum EngineCommand {
     /// Edits one layer of a scene live (SW-006; see
     /// [`crate::EngineSceneLayerEdit`]). A project edit.
     SceneLayer(crate::EngineSceneLayerEdit),
+    /// Sets one scene's authored flatten mode (SW-018, Protocol 2.197). A
+    /// padlocked, undoable project edit, undone by restoring the previous
+    /// mode.
+    SetSceneFlatten {
+        scene: fm_types::SceneId,
+        mode: fm_model::SceneFlattenMode,
+    },
     /// Labels a mixer strip, assigns it to a group, renames a group (project
     /// edits), or moves a group fader or mute (a live operation) (AU-001;
     /// see [`crate::EngineAudioMixerEdit`]).
@@ -1036,6 +1043,13 @@ pub enum EngineEvent {
     /// A live scene layer edit (or its undo or redo) was accepted (SW-006);
     /// the scene afterwards is read from [`ShowState::scene`].
     SceneLayoutChanged(crate::EngineSceneLayerEdit),
+    /// One scene's authored flatten mode changed, including through an undo
+    /// or redo (SW-018, Protocol 2.197); it is read from
+    /// [`ShowState::scene`].
+    SceneFlattenChanged {
+        scene: fm_types::SceneId,
+        mode: fm_model::SceneFlattenMode,
+    },
     /// A mixer label, group, or group level edit (or its undo or redo) was
     /// accepted (AU-001); the mixer afterwards is read from [`ShowState`].
     AudioMixerChanged(crate::EngineAudioMixerEdit),
@@ -5156,6 +5170,22 @@ impl EngineMutation {
                 target_frame: self.target_frame,
             });
         }
+        if let EngineCommand::SetSceneFlatten { scene, mode } = self.command {
+            if !state.set_scene_flatten_mode(scene, mode) {
+                return Err(Rejection::new(
+                    RejectionCode::NotFound,
+                    format!("show does not contain scene {scene}"),
+                )
+                .with_reason(fm_command::RefusalReason::UnknownId {
+                    kind: fm_command::IdKind::Scene,
+                    id: scene.get().get(),
+                }));
+            }
+            events.push(EngineEvent::SceneFlattenChanged { scene, mode });
+            return Ok(EngineAcceptance {
+                target_frame: self.target_frame,
+            });
+        }
         if let EngineCommand::AudioMixer(edit) = self.command {
             crate::audio_mixer::apply(state, &edit)?;
             events.push(EngineEvent::AudioMixerChanged(edit));
@@ -5885,6 +5915,7 @@ impl EngineMutation {
             | EngineCommand::TitleExposure(_)
             | EngineCommand::SceneAnimation(_)
             | EngineCommand::SceneLayer(_)
+            | EngineCommand::SetSceneFlatten { .. }
             | EngineCommand::AudioMixer(_)
             | EngineCommand::SetFadeToBlackOutput { .. }
             | EngineCommand::SetFadeToBlackOutputDuration { .. }
@@ -6625,6 +6656,7 @@ fn apply_runtime(
             | EngineCommand::TitleExposure(_)
             | EngineCommand::SceneAnimation(_)
             | EngineCommand::SceneLayer(_)
+            | EngineCommand::SetSceneFlatten { .. }
             | EngineCommand::AudioMixer(_)
             | EngineCommand::SetDisplayOutput { .. }
             | EngineCommand::SetLogicalOutput { .. }
@@ -6855,6 +6887,7 @@ fn apply_runtime(
         | EngineCommand::TitleExposure(_)
         | EngineCommand::SceneAnimation(_)
         | EngineCommand::SceneLayer(_)
+        | EngineCommand::SetSceneFlatten { .. }
         | EngineCommand::AudioMixer(_)
         | EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
@@ -7069,6 +7102,7 @@ fn runtime_transition_kind(show: &ShowState, command: &EngineCommand) -> Option<
         | EngineCommand::TitleExposure(_)
         | EngineCommand::SceneAnimation(_)
         | EngineCommand::SceneLayer(_)
+        | EngineCommand::SetSceneFlatten { .. }
         | EngineCommand::AudioMixer(_)
         | EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
@@ -7128,6 +7162,7 @@ fn refused_during_transition(command: &EngineCommand) -> bool {
         && !matches!(command, EngineCommand::TitleAnimation(_))
         && !matches!(command, EngineCommand::SceneAnimation(_))
         && !matches!(command, EngineCommand::SceneLayer(_))
+        && !matches!(command, EngineCommand::SetSceneFlatten { .. })
         && !matches!(command, EngineCommand::AudioMixer(_))
         && !matches!(command, EngineCommand::SetFadeToBlackOutput { .. })
         && !matches!(command, EngineCommand::SetFadeToBlackOutputDuration { .. })

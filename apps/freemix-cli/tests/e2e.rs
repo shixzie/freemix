@@ -198,6 +198,43 @@ impl FakeRemoteServer {
         })
     }
 
+    /// Serves a Viewer snapshot carrying one scene layout with its authored
+    /// flatten mode (SW-018, Protocol 2.197), then ends.
+    fn start_scene_flatten(
+        scene: fm_protocol::WireSceneId,
+        layout: fm_protocol::WireSceneLayout,
+    ) -> Self {
+        Self::start_test_peer(move |stream| {
+            let engine = EngineIdentity {
+                engine_id: "project-42".into(),
+                state_epoch: 1,
+                log_id: "fake-remote-log".into(),
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_handshake_request_viewer(read_message(&mut reader));
+            SNAPSHOT_LAYOUTS.with(|cell| *cell.borrow_mut() = vec![(scene, layout)]);
+            write_handshake_role(&mut writer, &engine, 0, Role::Viewer);
+        })
+    }
+
+    /// Serves one flatten-mode edit with its scene layout in the snapshot, so
+    /// the `scene_flatten_changed` event names a replicated scene (SW-018,
+    /// Protocol 2.197).
+    fn start_scene_flatten_edit(
+        edit: RemoteEdit,
+        scene: fm_protocol::WireSceneId,
+        layout: fm_protocol::WireSceneLayout,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            SNAPSHOT_LAYOUTS.with(|cell| *cell.borrow_mut() = vec![(scene, layout)]);
+            serve_edit(&listener, &edit);
+        });
+        Self { address, worker }
+    }
+
     /// Serves one alias-effect read (IN-024, Protocol 2.168).
     fn start_alias_effects(effects: Vec<fm_protocol::WireLayerEffect>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -15471,6 +15508,69 @@ fn remote_scope_monitor_reads_snapshot_and_set_sends_the_exact_session() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("scope monitor"));
     let non_loopback = invoke(&["remote-scope-monitor", "192.0.2.1:9123"]);
     assert_failure_contains(&non_loopback, "requires a loopback address");
+}
+
+/// SW-018, Protocol 2.197: `remote-scene-flatten` reads a scene's authored
+/// flatten mode from the daemon snapshot and `remote-scene-flatten-set`
+/// sends the exact `scene_flatten_set` project edit under a Graphics session.
+#[test]
+fn remote_scene_flatten_reads_snapshot_and_set_sends_the_exact_edit() {
+    let scene = fm_protocol::WireSceneId::new(core::num::NonZeroU128::new(40).unwrap());
+    let layout = fm_protocol::WireSceneLayout {
+        width: 1_920,
+        height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Precompose,
+        layers: Vec::new(),
+    };
+    let server = FakeRemoteServer::start_scene_flatten(scene, layout.clone());
+    let listed = invoke(&["remote-scene-flatten", &server.address(), "40"]);
+    assert_success(&listed);
+    assert_eq!(
+        stdout(&listed),
+        "scene-flatten: scene=40 flatten=precompose"
+    );
+    server.finish();
+
+    let server = FakeRemoteServer::start_scene_flatten_edit(
+        RemoteEdit {
+            role: Role::Graphics,
+            key: "remote-scene-flatten-set",
+            payload: CommandPayload::SetSceneFlatten {
+                scene,
+                flatten: fm_protocol::SceneFlattenMode::Precompose,
+            },
+            event: EventPayload::SceneFlattenChanged {
+                scene,
+                flatten: fm_protocol::SceneFlattenMode::Precompose,
+            },
+            domain: "project",
+        },
+        scene,
+        layout,
+    );
+    let output = invoke(&[
+        "remote-scene-flatten-set",
+        &server.address(),
+        "40",
+        "precompose",
+        "--key",
+        "remote-scene-flatten-set",
+        "--expect",
+        "0",
+    ]);
+    assert_success(&output);
+    server.finish();
+
+    let bad = invoke(&[
+        "remote-scene-flatten-set",
+        "127.0.0.1:9",
+        "40",
+        "pre-compose",
+    ]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("scene flatten mode"));
+    let zero = invoke(&["remote-scene-flatten-set", "127.0.0.1:9", "0", "auto"]);
+    assert!(!zero.status.success());
 }
 
 #[test]

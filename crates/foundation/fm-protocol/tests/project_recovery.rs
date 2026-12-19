@@ -35,7 +35,7 @@ fn message(status: ProjectRecoveryStatusMessage) -> WireMessage {
 
 #[test]
 fn project_recovery_status_is_exact_and_optional_fields_are_omitted() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 196));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 197));
     let full = message(status());
     let line = encode_line(&full).unwrap();
     assert_eq!(
@@ -148,7 +148,7 @@ fn project_recovery_request_and_response_are_exact() {
     let line = encode_line(&request).unwrap();
     assert_eq!(
         line,
-        "project_recovery_request\tprotocol=2.196\trequest_id=cli-project-recovery-1\toperation=autosave\n"
+        "project_recovery_request\tprotocol=2.197\trequest_id=cli-project-recovery-1\toperation=autosave\n"
     );
     assert_eq!(decode_line(&line).unwrap(), request);
 
@@ -162,7 +162,7 @@ fn project_recovery_request_and_response_are_exact() {
     let line = encode_line(&response).unwrap();
     assert_eq!(
         line,
-        "project_recovery_response\tprotocol=2.196\trequest_id=cli-project-recovery-1\tengine_id=engine-a\tproject_id=project-a\tstate_epoch=7\tlog_id=log-a\tautosave_interval_seconds=300\tautosave_generations=2\tlatest_autosave_generation=2\tstartup_recovered_generation=1\tstartup_recovered_revision=4\tstartup_rejected_generations=1\twritten_generation=3\n"
+        "project_recovery_response\tprotocol=2.197\trequest_id=cli-project-recovery-1\tengine_id=engine-a\tproject_id=project-a\tstate_epoch=7\tlog_id=log-a\tautosave_interval_seconds=300\tautosave_generations=2\tlatest_autosave_generation=2\tstartup_recovered_generation=1\tstartup_recovered_revision=4\tstartup_rejected_generations=1\twritten_generation=3\n"
     );
     assert_eq!(decode_line(&line).unwrap(), response);
 
@@ -184,7 +184,7 @@ fn project_recovery_request_and_response_are_exact() {
     let line = encode_line(&fresh).unwrap();
     assert_eq!(
         line,
-        "project_recovery_response\tprotocol=2.196\trequest_id=cli-project-recovery-2\tengine_id=engine-a\tproject_id=project-a\tstate_epoch=7\tlog_id=log-a\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\tsaved_revision=9\n"
+        "project_recovery_response\tprotocol=2.197\trequest_id=cli-project-recovery-2\tengine_id=engine-a\tproject_id=project-a\tstate_epoch=7\tlog_id=log-a\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\tsaved_revision=9\n"
     );
     assert_eq!(decode_line(&line).unwrap(), fresh);
 }
@@ -192,22 +192,22 @@ fn project_recovery_request_and_response_are_exact() {
 #[test]
 fn project_recovery_request_and_response_refuse_malformed_fields() {
     let server = "engine_id=engine-a\tproject_id=project-a\tstate_epoch=7\tlog_id=log-a";
-    let valid_request = "protocol=2.196\trequest_id=rec-1\toperation=status\n";
+    let valid_request = "protocol=2.197\trequest_id=rec-1\toperation=status\n";
     assert!(decode_line(&format!("project_recovery_request\t{valid_request}")).is_ok());
     for bad in [
         "project_recovery_request\trequest_id=rec-1\toperation=status\n",
-        "project_recovery_request\tprotocol=2.196\toperation=status\n",
-        "project_recovery_request\tprotocol=2.196\trequest_id=rec-1\n",
-        "project_recovery_request\tprotocol=2.196\trequest_id=bad id\toperation=status\n",
-        "project_recovery_request\tprotocol=2.196\trequest_id=rec-1\toperation=restore\n",
+        "project_recovery_request\tprotocol=2.197\toperation=status\n",
+        "project_recovery_request\tprotocol=2.197\trequest_id=rec-1\n",
+        "project_recovery_request\tprotocol=2.197\trequest_id=bad id\toperation=status\n",
+        "project_recovery_request\tprotocol=2.197\trequest_id=rec-1\toperation=restore\n",
         "project_recovery_request\tprotocol=x\trequest_id=rec-1\toperation=status\n",
-        "project_recovery_request\tprotocol=2.196\trequest_id=rec-1\toperation=status\textra=1\n",
+        "project_recovery_request\tprotocol=2.197\trequest_id=rec-1\toperation=status\textra=1\n",
     ] {
         assert!(decode_line(bad).is_err(), "{bad:?}");
     }
 
     let valid_response = format!(
-        "project_recovery_response\tprotocol=2.196\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\n"
+        "project_recovery_response\tprotocol=2.197\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\n"
     );
     assert!(decode_line(&valid_response).is_ok());
     for bad in [
@@ -215,16 +215,16 @@ fn project_recovery_request_and_response_refuse_malformed_fields() {
             "project_recovery_response\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\n"
         ),
         format!(
-            "project_recovery_response\tprotocol=2.196\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\n"
+            "project_recovery_response\tprotocol=2.197\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\n"
         ),
         format!(
-            "project_recovery_response\tprotocol=2.196\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\n"
+            "project_recovery_response\tprotocol=2.197\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\n"
         ),
         format!(
-            "project_recovery_response\tprotocol=2.196\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\twritten_generation=03\n"
+            "project_recovery_response\tprotocol=2.197\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\twritten_generation=03\n"
         ),
         format!(
-            "project_recovery_response\tprotocol=2.196\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\tsaved_revision=03\n"
+            "project_recovery_response\tprotocol=2.197\trequest_id=rec-1\t{server}\tautosave_interval_seconds=0\tautosave_generations=0\tstartup_rejected_generations=0\tsaved_revision=03\n"
         ),
     ] {
         assert!(decode_line(&bad).is_err(), "{bad:?}");

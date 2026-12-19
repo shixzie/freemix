@@ -1639,6 +1639,10 @@ fn decode_command_payload(
                 }
             })?,
         ),
+        "scene_flatten_set" => CommandPayload::SetSceneFlatten {
+            scene: fields.canonical_scene("scene")?,
+            flatten: flatten_mode(fields)?,
+        },
         "page_navigate" => CommandPayload::PageNavigate {
             input: fields.canonical_input("input")?,
             navigation: super::still::decode_navigation(fields)?,
@@ -3977,6 +3981,10 @@ fn decode_event(fields: &mut Fields) -> Result<EventMessage, CodecError> {
         "input_alias_effects_changed" => EventPayload::InputAliasEffectsChanged {
             input: fields.input("input")?,
             effects: super::scene_layout::decode_effect_list(&fields.required("effects")?)?,
+        },
+        "scene_flatten_changed" => EventPayload::SceneFlattenChanged {
+            scene: fields.canonical_scene("scene")?,
+            flatten: flatten_mode(fields)?,
         },
         "scene_layout_changed" => {
             let operation = fields.required("operation")?;

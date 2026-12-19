@@ -154,6 +154,7 @@ impl EngineCommand {
             | Self::TitleExposure(_)
             | Self::SceneAnimation(_)
             | Self::SceneLayer(_)
+            | Self::SetSceneFlatten { .. }
             | Self::AnimationPreset(_)
             | Self::SetTransitionFavorite { .. }
             | Self::SetFadeToBlackOutput { .. }
@@ -1137,6 +1138,14 @@ pub(crate) fn inverse_for(state: &ShowState, command: &EngineCommand) -> Option<
         EngineCommand::SceneLayer(edit) => {
             crate::scene_layer::inverse(state, edit).map(EngineCommand::SceneLayer)
         }
+        EngineCommand::SetSceneFlatten { scene, .. } => {
+            state
+                .scene(*scene)
+                .map(|current| EngineCommand::SetSceneFlatten {
+                    scene: *scene,
+                    mode: current.flatten,
+                })
+        }
         EngineCommand::AudioMixer(edit) => {
             crate::audio_mixer::inverse(state, edit).map(EngineCommand::AudioMixer)
         }
@@ -1370,9 +1379,10 @@ pub(crate) fn check_edit_locks(
                 None => Ok(()),
             }
         }
-        // Every Scene input showing the edited layer's scene shows the edit.
+        // Every Scene input showing the edited scene shows the edit.
         EngineCommand::Grade(EngineGradeEdit::SetLayer { scene, .. })
-        | EngineCommand::SceneLayer(crate::EngineSceneLayerEdit { scene, .. }) => {
+        | EngineCommand::SceneLayer(crate::EngineSceneLayerEdit { scene, .. })
+        | EngineCommand::SetSceneFlatten { scene, .. } => {
             match state
                 .scene_inputs()
                 .iter()
