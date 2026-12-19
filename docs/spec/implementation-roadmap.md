@@ -1942,10 +1942,16 @@ codec under Node.js and its strings are in English and Spanish. `fm-scopes` now 
 vectorscope, and histogram, with fixed integer occupancy scaling), and
 `freemix-cli scope-render <show.freemix> <out.ppm|png> [--width] [--height]`
 renders the Program frame through a default `ScopeMonitor` and writes that
-sheet. The scope session is still unsurfaced live: no monitoring-point frame
-tap, operator overlay, telemetry, or scope persistence exists, and the CLI
-uses the default Program point and all four scopes. Item 8 therefore remains
-incomplete, and `SW-007`/`SW-010` remain planned.
+sheet. The operator page's live Scopes section now reads the Program or Preview
+`monitor_frame` feed frames (selectable monitoring point), analyses each
+new frame with a JavaScript mirror of `fm-scopes`' 64-bin BT.709
+limited-range waveform, RGB parade, vectorscope, and histogram (checked
+against the Rust reference functions under Node.js), and draws the four
+scope panels. The scope session is still not persisted and has no server
+operator overlay, telemetry, input-point frame tap, split view, cadence
+control, or Studio section; the CLI uses the default Program point and all
+four scopes. Item 8 therefore remains incomplete, and `SW-007`/`SW-010`
+remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,

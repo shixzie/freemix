@@ -63,6 +63,12 @@
   .monitors figure { margin: 0; }
   .monitors figcaption { display: flex; align-items: center; gap: .4rem; font-size: .85rem; font-weight: 650; margin-bottom: .25rem; }
   .monitors canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border: 1px solid var(--line); border-radius: 8px; object-fit: contain; }
+  /* Live scopes (SW-010): four panels from the monitored monitor frame. */
+  .scopes { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .75rem; margin-top: .5rem; }
+  .scopes figure { margin: 0; }
+  .scopes figcaption { font-size: .8rem; font-weight: 650; color: var(--muted); margin-bottom: .25rem; }
+  .scopes canvas { display: block; width: 100%; aspect-ratio: 4 / 3; background: #0e0e12;
+    border: 1px solid var(--line); border-radius: 8px; }
   #auto { background: #10301a; border-color: #6fe08d; }
   fieldset { border: 0; padding: 0; margin: .6rem 0 0; }
   legend { font-size: .85rem; color: var(--muted); margin-bottom: .35rem; padding: 0; }
@@ -278,6 +284,28 @@
       </figure>
     </div>
     <p id="monitor-note" class="why" style="color:var(--muted)" data-i18n="monitorNote">Low-rate monitor previews; simulated frames are marked SIMULATED.</p>
+  </section>
+
+  <section id="scopes-panel" class="wide" aria-labelledby="scopes-heading">
+    <h2 id="scopes-heading" data-i18n="scopes">Scopes</h2>
+    <fieldset id="scope-point">
+      <legend data-i18n="scopePoint">Monitoring point</legend>
+      <div class="choices">
+        <label><input type="radio" name="scope-point" value="program" checked><span data-i18n="programMonitor">Program</span></label>
+        <label><input type="radio" name="scope-point" value="preview"><span data-i18n="previewMonitor">Preview</span></label>
+      </div>
+    </fieldset>
+    <div class="scopes">
+      <figure><figcaption data-i18n="scopeWaveform">Waveform</figcaption>
+        <canvas id="scope-waveform" width="256" height="192" role="img" aria-label="Waveform"></canvas></figure>
+      <figure><figcaption data-i18n="scopeParade">Parade</figcaption>
+        <canvas id="scope-parade" width="256" height="192" role="img" aria-label="Parade"></canvas></figure>
+      <figure><figcaption data-i18n="scopeVectorscope">Vectorscope</figcaption>
+        <canvas id="scope-vectorscope" width="256" height="192" role="img" aria-label="Vectorscope"></canvas></figure>
+      <figure><figcaption data-i18n="scopeHistogram">Histogram</figcaption>
+        <canvas id="scope-histogram" width="256" height="192" role="img" aria-label="Histogram"></canvas></figure>
+    </div>
+    <p id="scope-note" class="why" style="color:var(--muted)" data-i18n="scopeNote">Live from the monitored Program or Preview frame; simulated frames are marked SIMULATED.</p>
   </section>
 
   <section class="wide" aria-labelledby="program-heading">
@@ -693,6 +721,15 @@
       monitorSimulated: "SIMULATED",
       monitorNative: "NATIVE",
       monitorNote: "Low-rate monitor previews; simulated frames are marked SIMULATED.",
+      scopes: "Scopes",
+      scopePoint: "Monitoring point",
+      scopeWaveform: "Waveform",
+      scopeParade: "Parade",
+      scopeVectorscope: "Vectorscope",
+      scopeHistogram: "Histogram",
+      scopeWaiting: "Waiting for the {point} frame",
+      scopeActive: "{point} · {origin}",
+      scopeNote: "Live from the monitored Program or Preview frame; simulated frames are marked SIMULATED.",
       preview: "Preview",
       previewHint: "(tap an input to put it on Preview)",
       previewBus: "Preview bus",
@@ -1151,6 +1188,15 @@
       monitorSimulated: "SIMULADO",
       monitorNative: "NATIVO",
       monitorNote: "Vistas previas de monitor a baja frecuencia; los fotogramas simulados se marcan como SIMULADO.",
+      scopes: "Visores",
+      scopePoint: "Punto de monitoreo",
+      scopeWaveform: "Forma de onda",
+      scopeParade: "Desfile RGB",
+      scopeVectorscope: "Vectorscopio",
+      scopeHistogram: "Histograma",
+      scopeWaiting: "Esperando el fotograma de {point}",
+      scopeActive: "{point} · {origin}",
+      scopeNote: "En vivo desde el fotograma monitoreado de Programa o Previo; los fotogramas simulados se marcan como SIMULADO.",
       preview: "Previo",
       previewHint: "(toque una entrada para ponerla en Previo)",
       previewBus: "Bus de Previo",
@@ -1567,6 +1613,9 @@
     programBus: $("program-bus"), previewBus: $("preview-bus"),
     programMonitor: $("program-monitor"), previewMonitor: $("preview-monitor"),
     programMonitorState: $("program-monitor-state"), previewMonitorState: $("preview-monitor-state"),
+    scopeCanvases: { waveform: $("scope-waveform"), parade: $("scope-parade"),
+      vectorscope: $("scope-vectorscope"), histogram: $("scope-histogram") },
+    scopeNote: $("scope-note"),
     cut: $("cut"), auto: $("auto"), autoKind: $("auto-kind"), ftb: $("ftb"), ftbState: $("ftb-state"),
     tbar: $("tbar"), tbarPosition: $("tbar-position"),
     kindChoices: $("kind-choices"), durationChoices: $("duration-choices"),
@@ -1703,6 +1752,7 @@
   const alertsSent = new Map();
   // Per-channel peak hold and CLIP lamp: { holdDb, holdAt, clipAt }.
   let meterHolds = [];
+  let scopePoint = store.getItem("freemix.operator.scopePoint") === "preview" ? "preview" : "program";
   const choice = {
     kind: store.getItem("freemix.operator.kind") || "fade",
     durationMs: Number(store.getItem("freemix.operator.duration")) || 1000,
@@ -1812,6 +1862,172 @@
     if (at !== end || bytes[end] !== 0 || bytes[end + 7] !== 1) throw new Error("invalid monitor end marker");
     return out;
   }
+  // ---- Live scope analysis (SW-010) begin ----
+  // Mirrors fm-scopes' 64-bin BT.709 limited-range analysis: luma waveform
+  // [level][horizontal], RGB parade planes, U/V vectorscope, and luma/RGB
+  // histograms. Pure pixel analysis so the daemon's tests can compare it
+  // under Node.js against the Rust reference functions.
+  const SCOPES = (() => {
+    const BINS = 64;
+    function clamp(value) { return value < 0 ? 0 : value > 255 ? 255 : value; }
+    function analyse(rgba, width, height) {
+      const waveform = new Uint32Array(BINS * BINS);
+      const parade = [new Uint32Array(BINS * BINS), new Uint32Array(BINS * BINS), new Uint32Array(BINS * BINS)];
+      const vectorscope = new Uint32Array(BINS * BINS);
+      const histogram = [new Uint32Array(BINS), new Uint32Array(BINS), new Uint32Array(BINS), new Uint32Array(BINS)];
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const at = (y * width + x) * 4;
+          const red = rgba[at], green = rgba[at + 1], blue = rgba[at + 2];
+          const bx = Math.floor(x * BINS / width);
+          const luma = clamp(16 + ((47 * red + 157 * green + 16 * blue + 128) >> 8));
+          const u = clamp(128 + ((-26 * red - 86 * green + 112 * blue + 128) >> 8));
+          const v = clamp(128 + ((112 * red - 102 * green - 10 * blue + 128) >> 8));
+          const lumaBin = Math.floor(luma * BINS / 256);
+          waveform[lumaBin * BINS + bx] += 1;
+          const channels = [red, green, blue];
+          for (let c = 0; c < 3; c += 1) {
+            const bin = Math.floor(channels[c] * BINS / 256);
+            parade[c][bin * BINS + bx] += 1;
+          }
+          const ub = Math.floor(u * BINS / 256);
+          const vb = Math.floor(v * BINS / 256);
+          vectorscope[vb * BINS + ub] += 1;
+          histogram[0][lumaBin] += 1;
+          histogram[1][Math.floor(red * BINS / 256)] += 1;
+          histogram[2][Math.floor(green * BINS / 256)] += 1;
+          histogram[3][Math.floor(blue * BINS / 256)] += 1;
+        }
+      }
+      return { waveform, parade, vectorscope, histogram };
+    }
+    return { BINS, analyse };
+  })();
+  // ---- Live scope analysis (SW-010) end ----
+  function rgb(red, green, blue) { return (red << 16) | (green << 8) | blue; }
+  function fillScopeImage(canvas, pixel) {
+    const width = canvas.width, height = canvas.height;
+    const ctx = canvas.getContext("2d");
+    const image = ctx.createImageData(width, height);
+    const data = image.data;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const color = pixel(x, y);
+        const at = (y * width + x) * 4;
+        data[at] = (color >> 16) & 255;
+        data[at + 1] = (color >> 8) & 255;
+        data[at + 2] = color & 255;
+        data[at + 3] = 255;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+  function paintWaveform(result, canvas) {
+    let peak = 0;
+    for (const value of result.waveform) peak = Math.max(peak, value);
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      if (peak > 0 && !edge) {
+        const bx = Math.floor(x * 64 / 256);
+        const level = Math.floor((191 - y) * 64 / 192);
+        const count = result.waveform[level * 64 + bx];
+        if (count > 0) {
+          const intensity = 64 + Math.floor(Math.min(count, peak) * 191 / peak);
+          return rgb(Math.floor(intensity / 3), intensity, Math.floor(intensity / 2));
+        }
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function paintParade(result, canvas) {
+    const peaks = result.parade.map((plane) => plane.reduce((peak, value) => Math.max(peak, value), 0));
+    const starts = [0, 85, 170], ends = [85, 170, 256];
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      const channel = Math.min(2, Math.floor(x * 3 / 256));
+      const start = starts[channel], end = ends[channel];
+      if (!edge && peaks[channel] > 0 && x >= start && x < end) {
+        const span = end - start;
+        const local = Math.min(Math.max(x - start, 0), span - 1);
+        const bx = Math.floor(local * 64 / span);
+        const level = Math.floor((191 - y) * 64 / 192);
+        const count = result.parade[channel][level * 64 + bx];
+        if (count > 0) {
+          const intensity = 64 + Math.floor(Math.min(count, peaks[channel]) * 191 / peaks[channel]);
+          if (channel === 0) return rgb(intensity, Math.floor(intensity / 4), Math.floor(intensity / 5));
+          if (channel === 1) return rgb(Math.floor(intensity / 5), intensity, Math.floor(intensity / 4));
+          return rgb(Math.floor(intensity / 4), Math.floor(intensity / 3), intensity);
+        }
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function paintVectorscope(result, canvas) {
+    let peak = 0;
+    for (const value of result.vectorscope) peak = Math.max(peak, value);
+    const side = 192, left = 32;
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      if (peak > 0 && !edge && x >= left && x < left + side && y < side) {
+        const lx = x - left;
+        const u = Math.floor(lx * 64 / side);
+        const v = Math.floor((191 - y) * 64 / side);
+        const count = result.vectorscope[v * 64 + u];
+        if (count > 0) {
+          const intensity = 64 + Math.floor(Math.min(count, peak) * 191 / peak);
+          return rgb(Math.floor(intensity / 4), intensity, intensity);
+        }
+        if (lx === side / 2 && y === side / 2) return rgb(60, 60, 70);
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function paintHistogram(result, canvas) {
+    const peaks = result.histogram.map((plane) => plane.reduce((peak, value) => Math.max(peak, value), 0));
+    const colors = [rgb(225, 225, 225), rgb(255, 90, 90), rgb(90, 255, 130), rgb(110, 160, 255)];
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      if (!edge) {
+        const channel = Math.min(3, Math.floor(x * 4 / 256));
+        const start = channel * 64, end = start + 64;
+        const bin = Math.floor((x - start) * 64 / (end - start));
+        const count = result.histogram[channel][bin];
+        if (peaks[channel] > 0 && count > 0) {
+          const bar = Math.min(190, Math.floor(count * 192 / peaks[channel]));
+          if (191 - y <= bar) return colors[channel];
+        }
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function paintScopes() {
+    const canvases = ui.scopeCanvases;
+    const clear = () => {
+      for (const canvas of Object.values(canvases)) {
+        canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+      }
+    };
+    if (link.phase !== "live") {
+      clear();
+      ui.scopeNote.textContent = tr("notLive");
+      return;
+    }
+    const seen = show.monitorSeen.get(scopePoint);
+    const point = tr(scopePoint === "program" ? "programMonitor" : "previewMonitor");
+    if (!seen || !seen.pixels) {
+      clear();
+      ui.scopeNote.textContent = tr("scopeWaiting", { point });
+      return;
+    }
+    const result = SCOPES.analyse(seen.pixels, seen.width, seen.height);
+    paintWaveform(result, canvases.waveform);
+    paintParade(result, canvases.parade);
+    paintVectorscope(result, canvases.vectorscope);
+    paintHistogram(result, canvases.histogram);
+    const origin = seen.origin === "simulated" ? tr("monitorSimulated") : tr("monitorNative");
+    ui.scopeNote.textContent = tr("scopeActive", { point, origin });
+  }
+
   function monitorTarget(tap) {
     return tap === "program"
       ? { canvas: ui.programMonitor, state: ui.programMonitorState, label: "programMonitorLabel" }
@@ -1837,6 +2053,7 @@
       delete canvas.dataset.origin;
     }
     paintMonitorState();
+    paintScopes();
   }
   function acceptMonitorFrame(record) {
     if (link.phase !== "live" || !sameServer(record)) return;
@@ -1877,8 +2094,12 @@
     target.canvas.width = width;
     target.canvas.height = height;
     target.canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
-    show.monitorSeen.set(tap, { origin: required(record, "origin"), sequence: required(record, "sequence") });
+    show.monitorSeen.set(tap, {
+      origin: required(record, "origin"), sequence: required(record, "sequence"),
+      width, height, pixels,
+    });
     paintMonitorState();
+    if (tap === scopePoint) paintScopes();
   }
 
   // `id~name~category:color:paused:closed:offline`, comma separated.
@@ -3017,6 +3238,7 @@
     ui.setupPanel.hidden = link.phase !== "idle" && link.phase !== "stopped";
     renderPairing();
     paintMonitorState();
+    paintScopes();
     ui.status.textContent = statusText() + (lastNote && Date.now() - lastNoteAt < 8000 ? " · " + lastNote : "");
 
     const ids = live ? show.inputs.map((input) => input.id) : [];
@@ -5068,6 +5290,15 @@
     store.setItem("freemix.operator.titleChannel", String(titleChannel));
     render();
   });
+  for (const radio of document.querySelectorAll("input[name='scope-point']")) {
+    radio.checked = radio.value === scopePoint;
+    radio.addEventListener("change", () => {
+      if (!radio.checked) return;
+      scopePoint = radio.value === "preview" ? "preview" : "program";
+      store.setItem("freemix.operator.scopePoint", scopePoint);
+      paintScopes();
+    });
+  }
   ui.cut.addEventListener("click", cut);
   ui.auto.addEventListener("click", auto);
   ui.ftb.addEventListener("click", fadeToBlack);

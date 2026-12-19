@@ -837,11 +837,27 @@ fn browser_tally_follows_realized_cuts_with_role_limits_and_reconnects() {
             last_applied: None,
         }),
     );
-    assert!(matches!(
-        receive(&mut tally),
-        WireMessage::HeartbeatAcknowledgement(ack)
-            if ack.heartbeat_sequence == 1 && ack.server == server
-    ));
+    loop {
+        match receive(&mut tally) {
+            WireMessage::HeartbeatAcknowledgement(ack)
+                if ack.heartbeat_sequence == 1 && ack.server == server =>
+            {
+                break;
+            }
+            WireMessage::HeartbeatAcknowledgement(_) => {
+                panic!("unexpected heartbeat acknowledgement");
+            }
+            WireMessage::MonitorFrame(_)
+            | WireMessage::AudioMeters(_)
+            | WireMessage::HealthStatus(_)
+            | WireMessage::RecorderStatus(_)
+            | WireMessage::SourceSyncStatus(_)
+            | WireMessage::StreamStatus(_)
+            | WireMessage::ReplayStatus(_)
+            | WireMessage::TitlePhases(_) => {}
+            other => panic!("expected heartbeat acknowledgement, got {other:?}"),
+        }
+    }
 
     // Drop the phone's connection; a fresh one resynchronizes the new air state.
     tally.close(None).unwrap();
@@ -1378,6 +1394,27 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "applyEffectsHover: \"Replace this layer's effects with these tokens (one undo step)\"",
         "clearEffectsHover: \"Quita todos los efectos de esta capa (un solo paso de deshacer)\"",
         "ui.effectNote.hidden = !live;",
+        // Live scopes (SW-010): Program/Preview monitor taps analyzed into
+        // the four scope canvases.
+        "id=\"scopes-panel\"",
+        "id=\"scope-point\"",
+        "name=\"scope-point\"",
+        "id=\"scope-waveform\"",
+        "id=\"scope-parade\"",
+        "id=\"scope-vectorscope\"",
+        "id=\"scope-histogram\"",
+        "const SCOPES = (() => {",
+        "SCOPES.analyse(seen.pixels, seen.width, seen.height)",
+        "width, height, pixels,",
+        "if (tap === scopePoint) paintScopes();",
+        "scopes: \"Scopes\"",
+        "scopes: \"Visores\"",
+        "scopeWaveform: \"Forma de onda\"",
+        "scopeParade: \"Desfile RGB\"",
+        "scopeVectorscope: \"Vectorscopio\"",
+        "scopeHistogram: \"Histograma\"",
+        "scopeWaiting: \"Waiting for the {point} frame\"",
+        "scopeWaiting: \"Esperando el fotograma de {point}\"",
     ] {
         assert!(page.contains(source), "{source}");
     }
@@ -5569,6 +5606,122 @@ fn tally_page_monitor_frame_codec_matches_protocol_qoi() {
     }
     let directory = TestDirectory::new("tally-monitor");
     let path = directory.0.join("tally_monitor.js");
+    fs::write(&path, script).unwrap();
+    let output = ProcessCommand::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}
+
+/// The operator page's live scope analysis block (SW-010), which uses
+/// nothing else on the page.
+fn page_live_scope_codec(page: &str) -> &str {
+    let begin = "  // ---- Live scope analysis (SW-010) begin ----\n";
+    let start = page.find(begin).expect("live scope block begin");
+    let end = page[start..]
+        .find("  // ---- Live scope analysis (SW-010) end ----")
+        .expect("live scope block end");
+    &page[start..start + end]
+}
+
+/// SW-010: the operator page's live scope analysis matches `fm-scopes` for
+/// the default 64-bin BT.709 limited-range waveform, RGB parade,
+/// vectorscope, and histogram planes.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn operator_page_live_scope_analysis_matches_fm_scopes() {
+    use fm_scopes::{ScopeMonitorConfig, histogram, luma_waveform, rgb_parade, vectorscope};
+    use fm_video::ImageFrame;
+
+    let page = include_str!("../../../crates/services/fm-daemon-web/src/operator.html");
+    let codec = page_live_scope_codec(page);
+    for outside in [
+        "tr(", "show.", "link.", "ui.", "document", "send(", "render(",
+    ] {
+        assert!(
+            !codec.contains(outside),
+            "the live scope block uses {outside}"
+        );
+    }
+    let width = 6_u32;
+    let height = 4_u32;
+    let mut bytes = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let red = u8::try_from(x * 37 + y * 11).unwrap();
+            let green = u8::try_from(y * 53 + x * 7).unwrap();
+            let blue = u8::try_from((x + y) * 29).unwrap();
+            bytes.extend_from_slice(&[red, green, blue, 255]);
+        }
+    }
+    let frame = ImageFrame::new(width, height, (width * 4) as usize, bytes.clone()).unwrap();
+    let config = ScopeMonitorConfig::default();
+    let wave = luma_waveform(&frame, config.waveform).unwrap();
+    let parade = rgb_parade(&frame, config.parade).unwrap();
+    let vector = vectorscope(&frame, config.vectorscope).unwrap();
+    let hist = histogram(&frame, config.histogram).unwrap();
+    let array = |values: &[u32]| {
+        format!(
+            "[{}]",
+            values
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    };
+    let rgba = format!(
+        "[{}]",
+        bytes
+            .iter()
+            .map(u8::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let plane = |channel: fm_scopes::RgbChannel| array(parade.bins(channel));
+    let hist_plane = |channel: fm_scopes::HistogramChannel| array(hist.bins(channel));
+    let script = format!(
+        "{codec}\n\
+         const failures = [];\n\
+         const check = (what, ok) => {{ if (!ok) failures.push(what); }};\n\
+         const rgba = new Uint8ClampedArray({rgba});\n\
+         const out = SCOPES.analyse(rgba, {width}, {height});\n\
+         check(\"waveform\", JSON.stringify(Array.from(out.waveform)) === JSON.stringify({wave}));\n\
+         check(\"parade red\", JSON.stringify(Array.from(out.parade[0])) === JSON.stringify({red}));\n\
+         check(\"parade green\", JSON.stringify(Array.from(out.parade[1])) === JSON.stringify({green}));\n\
+         check(\"parade blue\", JSON.stringify(Array.from(out.parade[2])) === JSON.stringify({blue}));\n\
+         check(\"vectorscope\", JSON.stringify(Array.from(out.vectorscope)) === JSON.stringify({vector}));\n\
+         check(\"histogram luma\", JSON.stringify(Array.from(out.histogram[0])) === JSON.stringify({hl}));\n\
+         check(\"histogram red\", JSON.stringify(Array.from(out.histogram[1])) === JSON.stringify({hr}));\n\
+         check(\"histogram green\", JSON.stringify(Array.from(out.histogram[2])) === JSON.stringify({hg}));\n\
+         check(\"histogram blue\", JSON.stringify(Array.from(out.histogram[3])) === JSON.stringify({hb}));\n\
+         if (failures.length) {{ console.error(failures.join(\"\\n\")); process.exit(1); }}\n\
+         console.log(\"ok\");\n",
+        wave = array(wave.bins()),
+        red = plane(fm_scopes::RgbChannel::Red),
+        green = plane(fm_scopes::RgbChannel::Green),
+        blue = plane(fm_scopes::RgbChannel::Blue),
+        vector = array(vector.bins()),
+        hl = hist_plane(fm_scopes::HistogramChannel::Luma),
+        hr = hist_plane(fm_scopes::HistogramChannel::Red),
+        hg = hist_plane(fm_scopes::HistogramChannel::Green),
+        hb = hist_plane(fm_scopes::HistogramChannel::Blue),
+    );
+    if ProcessCommand::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("node unavailable: the live scope analysis check skipped");
+        return;
+    }
+    let directory = TestDirectory::new("live-scopes");
+    let path = directory.0.join("live_scopes.js");
     fs::write(&path, script).unwrap();
     let output = ProcessCommand::new("node").arg(&path).output().unwrap();
     assert!(
