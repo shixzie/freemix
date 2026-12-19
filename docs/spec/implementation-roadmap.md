@@ -1962,12 +1962,21 @@ Program frame). Protocol 2.192 now carries it as the snapshot
 undo/redo; the engine holds and validates the session in `ShowState`
 (rejecting an unknown input point or out-of-bounds split/cadence), daemon
 restore and persistence sync seed and save it from `project.json`, and the
-UI model replicates it in its project state and `ClientView`. The live
-session is still not complete: the daemon does not yet tap the selected
-Program/Preview/input frame for scope analysis or emit scope telemetry, the
-operator Web page has no server overlay bound to the session, the CLI has
-no remote `scope-monitor` command, and Studio has no scope controls or
-panel reading the setting. Item 8 therefore remains incomplete, and
+UI model replicates it in its project state and `ClientView`. Protocol
+2.193 adds `scope_report`, a lossy latest-wins telemetry record with its
+own strictly increasing sequence, engine frame, canonical session token,
+origin, and fixed 64-bin grids for the selected waveform, RGB parade,
+vectorscope, and histogram (lossy 16-bit saturated counts). The simulated
+daemon now renders the persisted Program, Preview, or full-width input
+monitoring point once per cadence bucket, analyses it through `fm-scopes`
+(`ScopeMonitorConfig::from_settings`), and publishes `scope_report` in its
+own slot to eligible raw Studio peers; the client validates and retains
+the latest report, and Studio's UI state carries it. The live session is
+still not complete: the native daemon has no scope readback tap, the
+operator Web page has no server overlay or input monitoring point bound
+to the session, the CLI has no remote `scope-monitor` command, and Studio
+has no scope controls, split/cadence editing, pixel sampler, or scope
+panel reading the report yet. Item 8 therefore remains incomplete, and
 `SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a

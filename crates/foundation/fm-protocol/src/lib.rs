@@ -27,6 +27,7 @@ mod replay;
 mod safe_areas;
 mod scene_layer;
 mod scope_monitor;
+mod scope_report;
 pub mod screen_capture;
 mod script;
 mod secondary_mix;
@@ -295,6 +296,11 @@ pub use scene_layer::{
     WireLayerKey, WireLayerMask, WireLumaKey,
 };
 pub use scope_monitor::WireScopeMonitorSettings;
+pub use scope_report::{
+    SCOPE_REPORT_BINS, SCOPE_REPORT_HISTOGRAM_CELLS, SCOPE_REPORT_PARADE_CELLS,
+    SCOPE_REPORT_VECTORSCOPE_CELLS, SCOPE_REPORT_WAVEFORM_CELLS, ScopeReportError,
+    ScopeReportMessage,
+};
 pub use screen_capture::{
     DEFAULT_SCREEN_CAPTURE_FPS, MAX_SCREEN_CAPTURE_APP_BYTES, MAX_SCREEN_CAPTURE_CROP,
     MAX_SCREEN_CAPTURE_ERROR_BYTES, MAX_SCREEN_CAPTURE_FPS, MAX_SCREEN_CAPTURE_INPUTS,

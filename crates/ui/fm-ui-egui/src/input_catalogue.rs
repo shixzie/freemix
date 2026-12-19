@@ -1341,6 +1341,7 @@ mod tests {
 
     /// Inputs 1 (Program), 2 (Preview), 3, and 4 named `Cam`, `Slides`,
     /// `Solid Colour 1`, and `Guest`.
+    #[allow(clippy::too_many_lines)] // one snapshot literal with every protocol field
     fn snapshot() -> fm_protocol::SnapshotMessage {
         fm_protocol::SnapshotMessage {
             production_clocks: Vec::new(),

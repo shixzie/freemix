@@ -64,7 +64,7 @@ mod io;
 use io::{
     ReelStatusPacer, ReplayStatusPacer, ShutdownQueue, WriteOutcome, close_all, close_peer,
     drain_live, publish_audio_meters, publish_health_status, publish_monitor_frame,
-    publish_recorder_status, publish_reel_status, publish_replay_status,
+    publish_recorder_status, publish_reel_status, publish_replay_status, publish_scope_report,
     publish_source_sync_status, publish_stream_status, publish_title_phases, reel_status_reply,
     shutdown_for_reason, shutdown_peers, write_peer_pass,
 };
@@ -303,10 +303,12 @@ enum LossySlot {
     ReelStatus,
     /// The latest live multiview output frame (SW-011, Protocol 2.184).
     MultiviewFrame,
+    /// The latest scope monitor report (SW-010, Protocol 2.193).
+    ScopeReport,
 }
 
 impl LossySlot {
-    const COUNT: usize = 13;
+    const COUNT: usize = 14;
 
     const fn index(self) -> usize {
         match self {
@@ -323,6 +325,7 @@ impl LossySlot {
             Self::ReplayStatus => 10,
             Self::ReelStatus => 11,
             Self::MultiviewFrame => 12,
+            Self::ScopeReport => 13,
         }
     }
 
@@ -675,6 +678,20 @@ impl Peer {
         } else if self.monitor_frames {
             self.lossy.replace(LossySlot::monitor(tap), bytes.to_vec());
         }
+    }
+
+    /// Coalesces the newest scope monitor report in its own latest-wins
+    /// slot for a raw Studio peer permitted to view status.
+    fn replace_scope_report(&mut self, bytes: Vec<u8>) {
+        if self.phase == Phase::Active && self.monitor_frames {
+            self.lossy.replace(LossySlot::ScopeReport, bytes);
+        }
+    }
+
+    /// Whether this session takes scope monitor reports (raw Studio peers
+    /// permitted to view status, like monitor frames).
+    fn wants_scope_report(&self) -> bool {
+        self.phase == Phase::Active && self.monitor_frames
     }
 
     /// Coalesces the latest exact title or scene preview answer (its
@@ -1799,15 +1816,24 @@ pub(super) fn run(
                 .any(|input| matches!(input.kind, fm_model::InputKind::MixFeed(_)));
         let monitor_demand =
             peers.iter().any(Peer::is_active_monitor_peer) || feed_thumbnail_demand;
+        let scope_demand = peers.iter().any(Peer::wants_scope_report);
         if let Some(native) = native.as_deref_mut() {
             native.set_monitor_demand(monitor_demand);
             for (tap, bytes) in native.take_monitor_frames() {
                 publish_monitor_frame(&mut peers, tap, &bytes);
             }
         } else if let Some(monitor) = simulated_monitor.as_mut() {
-            let frames = monitor.poll(&control.borrow(), durable.project(), monitor_demand);
+            let frames = monitor.poll_scoped(
+                &control.borrow(),
+                durable.project(),
+                monitor_demand,
+                scope_demand,
+            );
             for (tap, bytes) in frames {
                 publish_monitor_frame(&mut peers, tap, &bytes);
+            }
+            if let Some(report) = monitor.take_scope_report() {
+                publish_scope_report(&mut peers, report);
             }
         }
         let thumbnail_refresh = runtime.thumbnail_refresh.replace(false);
@@ -4642,7 +4668,7 @@ mod tests {
         WireStreamTargetId,
     };
 
-    use super::io::{discard_unstarted_lossy_records, write_peer};
+    use super::io::{discard_unstarted_lossy_records, publish_scope_report, write_peer};
     use super::*;
 
     fn identity() -> ServerIdentity {
@@ -4762,6 +4788,40 @@ mod tests {
         // The drained line is a well-formed stream_status record.
         let decoded = LineDecoder::new().push(&expected_status).unwrap().remove(0);
         assert!(matches!(decoded, WireMessage::StreamStatus(_)));
+    }
+
+    fn scope_report_for_test(sequence: u64) -> fm_protocol::ScopeReportMessage {
+        fm_protocol::ScopeReportMessage {
+            server: identity(),
+            sequence,
+            frame: sequence * 4,
+            settings: fm_protocol::WireScopeMonitorSettings::from_tokens("program;-;-;1").unwrap(),
+            origin: fm_protocol::MonitorFrameOrigin::Simulated,
+            waveform: None,
+            parade: None,
+            vectorscope: None,
+            histogram: None,
+        }
+    }
+
+    #[test]
+    fn scope_reports_use_a_latest_wins_slot_for_eligible_studio_peers() {
+        let report = scope_report_for_test(3);
+        let (mut peer, mut client) = active_eligible_peer();
+        publish_scope_report(std::slice::from_mut(&mut peer), report.clone());
+        assert!(!peer.lossy.slot(LossySlot::ScopeReport).is_empty());
+        let expected = encode_line(&WireMessage::ScopeReport(report))
+            .unwrap()
+            .into_bytes();
+        while !peer.lossy.slot(LossySlot::ScopeReport).is_empty() {
+            assert!(!matches!(write_peer(&mut peer), WriteOutcome::Failed));
+        }
+        assert_eq!(read_exact(&mut client, expected.len()), expected);
+
+        let (mut peer, _client) = raw_peer();
+        peer.phase = Phase::Active;
+        publish_scope_report(std::slice::from_mut(&mut peer), scope_report_for_test(4));
+        assert!(peer.lossy.slot(LossySlot::ScopeReport).is_empty());
     }
 
     #[test]

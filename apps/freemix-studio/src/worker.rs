@@ -998,6 +998,7 @@ pub(crate) fn run_worker(
                     | SessionEvent::TitlePhases { .. }
                     | SessionEvent::SourceSyncStatus { .. }
                     | SessionEvent::HealthStatus { .. }
+                    | SessionEvent::ScopeReport { .. }
                     | SessionEvent::ProjectRecoveryStatus { .. }
                     | SessionEvent::DisplayInventory { .. }
                     | SessionEvent::CaptureDevices { .. }
@@ -2003,6 +2004,7 @@ pub(crate) fn handle_heartbeat_timeout(
                                 | SessionEvent::TitlePhases { .. }
                                 | SessionEvent::SourceSyncStatus { .. }
                                 | SessionEvent::HealthStatus { .. }
+                                | SessionEvent::ScopeReport { .. }
                                 | SessionEvent::ProjectRecoveryStatus { .. }
                                 | SessionEvent::DisplayInventory { .. }
                                 | SessionEvent::CaptureDevices { .. }
@@ -3065,6 +3067,7 @@ pub(crate) fn receive_command_event(
                 | SessionEvent::TitlePhases { .. }
                 | SessionEvent::SourceSyncStatus { .. }
                 | SessionEvent::HealthStatus { .. }
+                | SessionEvent::ScopeReport { .. }
                 | SessionEvent::ProjectRecoveryStatus { .. }
                 | SessionEvent::DisplayInventory { .. }
                 | SessionEvent::CaptureDevices { .. }
@@ -4231,6 +4234,7 @@ pub(crate) fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) 
             state.recorder_tracks_local = runtime.record_tracks_local();
             state.recorder_track_error = runtime.record_track_error().map(str::to_owned);
             state.source_sync = runtime.session().latest_source_sync_status().cloned();
+            state.scope_report = runtime.session().latest_scope_report().cloned();
             state.replay = runtime
                 .session()
                 .latest_replay_status()

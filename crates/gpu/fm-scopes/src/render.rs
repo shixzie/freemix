@@ -223,9 +223,9 @@ fn render_histogram(histogram: &crate::Histogram) -> Vec<Rgba8> {
         HistogramChannel::Blue,
     ];
     let width = SCOPE_PANEL_WIDTH / 4;
-    for (index, channel) in channels.into_iter().enumerate() {
-        let start = index as u32 * width;
-        let end = if index == 3 {
+    let starts = [0, width, width * 2, width * 3];
+    for (start, channel) in starts.into_iter().zip(channels) {
+        let end = if start == width * 3 {
             SCOPE_PANEL_WIDTH
         } else {
             start + width

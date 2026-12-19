@@ -757,6 +757,7 @@ impl Client {
             | WireMessage::ProjectSwitchRequest(_)
             | WireMessage::ProjectSwitchResponse(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::AliasEffectsRequest(_)
             | WireMessage::AliasEffectsResponse(_)
             | WireMessage::TitleRowSourceRequest(_)

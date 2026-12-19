@@ -6,6 +6,7 @@ use fm_scopes::{
 };
 use fm_video::{ImageFrame, Rgba8};
 
+#[allow(clippy::cast_possible_truncation)] // sample channels stay in 0..=255
 fn sample_frame() -> ImageFrame {
     let width = 32_u32;
     let height = 18_u32;

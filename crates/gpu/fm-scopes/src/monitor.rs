@@ -436,6 +436,53 @@ pub struct ScopeMonitorConfig {
 }
 
 impl ScopeMonitorConfig {
+    /// Builds a canonical 64-bin BT.709 scope monitor configuration from the
+    /// persisted [`fm_types::ScopeMonitorSettings`] session.
+    ///
+    /// The monitoring point, selected scopes, split orientation and shares,
+    /// cadence, and default 64-bin scope geometry map one-to-one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MonitorError::CadenceOutOfRange`], [`MonitorError::InvalidSplit`],
+    /// or an embedded scope validation error when the settings are invalid.
+    pub fn from_settings(settings: fm_types::ScopeMonitorSettings) -> Result<Self, MonitorError> {
+        let mut scopes = MonitorScopeSelection::none();
+        for (selected, kind) in settings.scopes.into_iter().zip(MonitorScopeKind::ALL) {
+            if selected {
+                let _ = scopes.insert(kind);
+            }
+        }
+        let point = match settings.point {
+            fm_types::ScopeMonitorPoint::Program => MonitoringPoint::Program,
+            fm_types::ScopeMonitorPoint::Preview => MonitoringPoint::Preview,
+            fm_types::ScopeMonitorPoint::Input(input) => MonitoringPoint::Input(input),
+        };
+        let split = settings
+            .split
+            .map(|split| {
+                let orientation = match split.orientation {
+                    fm_types::ScopeSplitOrientation::Horizontal => SplitOrientation::Horizontal,
+                    fm_types::ScopeSplitOrientation::Vertical => SplitOrientation::Vertical,
+                };
+                ScopeSplitView::new(
+                    orientation,
+                    split.video_basis_points,
+                    split.scope_basis_points,
+                )
+            })
+            .transpose()?;
+        let config = Self {
+            point,
+            scopes,
+            split,
+            cadence_frames: settings.cadence_frames,
+            ..Self::default()
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
     /// Validates the cadence, the optional split view, and every embedded scope
     /// configuration.
     ///

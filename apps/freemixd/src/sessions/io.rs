@@ -524,6 +524,17 @@ pub(super) fn publish_monitor_frame(peers: &mut [Peer], tap: MonitorTap, bytes: 
     }
 }
 
+/// Publishes one scope monitor analysis report to every eligible raw Studio
+/// peer in its own latest-wins slot (SW-010, Protocol 2.193).
+pub(super) fn publish_scope_report(peers: &mut [Peer], report: fm_protocol::ScopeReportMessage) {
+    let Ok(bytes) = encode_line(&WireMessage::ScopeReport(report)).map(String::into_bytes) else {
+        return;
+    };
+    for peer in peers {
+        peer.replace_scope_report(bytes.clone());
+    }
+}
+
 /// Drops lossy records that never reached the wire so shutdown cannot flush
 /// stale telemetry or monitor frames after its goodbye; in-flight records keep
 /// draining.

@@ -187,8 +187,8 @@ commands = ["cargo test -p fm-color --test reference", "cargo test -p fm-types -
 [[tests]]
 id = "accept-sw-010"
 state = "present"
-paths = ["crates/gpu/fm-scopes/tests/monitor.rs", "crates/gpu/fm-scopes/tests/reference.rs", "crates/services/fm-persistence/tests/scope_monitor.rs", "crates/foundation/fm-protocol/tests/scope_monitor.rs", "crates/services/fm-engine/tests/scope_monitor.rs", "crates/services/fm-control/tests/scope_monitor.rs"]
-commands = ["cargo test -p fm-scopes --test monitor", "cargo test -p fm-scopes --test reference", "cargo test -p fm-persistence --test scope_monitor", "cargo test -p fm-protocol --test scope_monitor", "cargo test -p fm-engine --test scope_monitor", "cargo test -p fm-control --test scope_monitor"]
+paths = ["crates/gpu/fm-scopes/tests/monitor.rs", "crates/gpu/fm-scopes/tests/reference.rs", "crates/gpu/fm-scopes/src/monitor.rs", "crates/services/fm-persistence/tests/scope_monitor.rs", "crates/foundation/fm-protocol/tests/scope_monitor.rs", "crates/foundation/fm-protocol/tests/scope_report.rs", "crates/foundation/fm-protocol/src/scope_report.rs", "crates/services/fm-engine/tests/scope_monitor.rs", "crates/services/fm-control/tests/scope_monitor.rs", "crates/services/fm-daemon-render/src/monitor_tap.rs", "crates/services/fm-client/tests/tcp.rs", "apps/freemixd/src/sessions.rs", "apps/freemixd/src/sessions/io.rs"]
+commands = ["cargo test -p fm-scopes --test monitor", "cargo test -p fm-scopes --test reference", "cargo test -p fm-persistence --test scope_monitor", "cargo test -p fm-protocol --test scope_monitor", "cargo test -p fm-protocol --test scope_report", "cargo test -p fm-engine --test scope_monitor", "cargo test -p fm-control --test scope_monitor", "cargo test -p fm-client --features std-tcp --test tcp"]
 [[tests]]
 id = "accept-sw-011"
 state = "present"

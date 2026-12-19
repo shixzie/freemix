@@ -5219,6 +5219,34 @@ field, English and Spanish hover help, a pending state, the target identity
 and revision outcome, and typed `code: message` refusals; the worker sends the
 same request on raw TCP and reconnects for a fresh snapshot after acceptance.
 
+Protocol 2.192 adds the persisted scope monitor session (SW-010): the snapshot
+carries `scope_monitor`, `set_scope_monitor` replaces it as a padlocked,
+undoable `EditProject` command, and `scope_monitor_changed` publishes every
+accepted edit, undo, and redo. The value is the canonical token
+`<point>;<scopes>;<split>;<cadence>`: `point` is `program`, `preview`, or
+`input:<id>`; `scopes` is `-` or comma-separated `waveform`, `parade`,
+`vectorscope`, `histogram` in that order; `split` is `-` or
+`horizontal|vertical:<video>:<scope>` with nonzero basis points summing to
+10,000; and cadence is 1–3,600 frames. Parameters in JSON project schema 116
+are the same token, and validation rejects an unknown input point, bad
+split, or out-of-range cadence.
+
+Protocol 2.193 adds `scope_report`, a lossy, non-resumable, latest-wins
+telemetry record like `audio_meters`: server identity, an independent
+strictly increasing `sequence`, the realized engine `frame`, the canonical
+`settings` token, `origin=simulated|native`, and one field per scope —
+`waveform`, `parade`, `vectorscope`, `histogram` — each `-` when unselected or
+canonical unpadded base64url of big-endian 16-bit saturated counts when
+selected. Grids are fixed: waveform 64x64 (`[level][horizontal]`), parade
+three 64x64 planes (red, green, blue), vectorscope 64x64 (`[V][U]`), and
+histogram four 64-bin channels (luma, red, green, blue). The worst case fits
+one record under the line bound. The simulated daemon emits it to raw Studio
+peers granted `view_status`, once per persisted cadence bucket, from the
+selected Program, Preview, or simulated input picture; unrenderable points
+produce no report. The client validates identity, strict sequence, and grid
+shapes, retains only the latest report, and clears it on disconnect. No
+native-daemon scope readback or subscription command exists yet.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

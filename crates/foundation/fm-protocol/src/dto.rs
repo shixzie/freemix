@@ -4615,6 +4615,8 @@ pub enum WireMessage {
     /// One part of a [`crate::MultiviewFrameRequest`]'s answer (SW-011,
     /// Protocol 2.184).
     MultiviewFrame(crate::MultiviewFrameMessage),
+    /// Lossy scope monitor analysis telemetry (SW-010, Protocol 2.193).
+    ScopeReport(crate::ScopeReportMessage),
     /// Lossy highlight reel status (Protocol 2.107, OR-013).
     ReelStatus(Box<crate::ReelStatusMessage>),
     /// Asks for a [`crate::ReelStatusMessage`] (Protocol 2.107, OR-013).

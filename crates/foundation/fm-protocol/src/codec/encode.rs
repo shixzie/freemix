@@ -132,6 +132,7 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
             }
         }
         WireMessage::MonitorFrame(message) => encode_monitor_frame(&mut record, message)?,
+        WireMessage::ScopeReport(message) => encode_scope_report(&mut record, message)?,
         WireMessage::AliasEffectsRequest(message) => {
             validate_request_id(&message.request_id)?;
             record.kind("alias_effects_request");
@@ -4244,6 +4245,45 @@ fn encode_stream_status(
     encode_server_identity(record, &message.server)?;
     record.field("sequence", message.sequence)?;
     record.field_string("samples", samples.join(";"))
+}
+
+fn encode_scope_report(
+    record: &mut Record,
+    message: &crate::ScopeReportMessage,
+) -> Result<(), CodecError> {
+    if let Err(error) = message.validate() {
+        return Err(CodecError::InvalidField {
+            field: "scope_report",
+            value: error.to_string(),
+        });
+    }
+    record.kind("scope_report");
+    encode_server_identity(record, &message.server)?;
+    record.field("sequence", message.sequence)?;
+    record.field("frame", message.frame)?;
+    record.field("settings", message.settings.tokens())?;
+    record.field_str("origin", message.origin.as_str())?;
+    encode_scope_grid(record, "waveform", message.waveform.as_deref())?;
+    encode_scope_grid(record, "parade", message.parade.as_deref())?;
+    encode_scope_grid(record, "vectorscope", message.vectorscope.as_deref())?;
+    encode_scope_grid(record, "histogram", message.histogram.as_deref())?;
+    Ok(())
+}
+
+fn encode_scope_grid(
+    record: &mut Record,
+    name: &'static str,
+    grid: Option<&[u16]>,
+) -> Result<(), CodecError> {
+    let Some(grid) = grid else {
+        record.field_str(name, "-")?;
+        return Ok(());
+    };
+    let mut bytes = Vec::with_capacity(grid.len() * 2);
+    for &cell in grid {
+        bytes.extend_from_slice(&cell.to_be_bytes());
+    }
+    record.field_string(name, crate::monitor_image::base64url_encode(&bytes))
 }
 
 fn encode_monitor_frame(

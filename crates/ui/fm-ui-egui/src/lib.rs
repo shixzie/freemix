@@ -1154,6 +1154,9 @@ pub struct StudioUiState {
     /// The daemon's latest utilization and alerts (`health_status`,
     /// RC-015). `None` when the daemon reports none.
     pub health: Option<Box<fm_protocol::HealthStatusMessage>>,
+    /// The latest scope monitor analysis report (`scope_report`, SW-010,
+    /// Protocol 2.193). `None` until the daemon reports one.
+    pub scope_report: Option<fm_protocol::ScopeReportMessage>,
     /// Every project production clock's latest reading (SW-013), in name
     /// order. Empty until the daemon answers.
     pub clocks: Vec<fm_protocol::ProductionClockStatus>,
@@ -1376,6 +1379,7 @@ impl StudioUiState {
             recorder_track_error: None,
             source_sync: None,
             health: None,
+            scope_report: None,
             clocks: Vec::new(),
             clocks_error: None,
             project_recovery: None,

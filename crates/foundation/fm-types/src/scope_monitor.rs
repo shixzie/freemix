@@ -146,7 +146,7 @@ impl ScopeMonitorSettings {
     /// Whether the split and cadence satisfy the session bounds.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.split.is_none_or(|split| split.is_valid())
+        self.split.is_none_or(ScopeMonitorSplit::is_valid)
             && (MIN_SCOPE_CADENCE_FRAMES..=MAX_SCOPE_CADENCE_FRAMES).contains(&self.cadence_frames)
     }
 

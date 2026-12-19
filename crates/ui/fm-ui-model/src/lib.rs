@@ -1578,7 +1578,7 @@ pub struct ProjectState {
     fade_to_black_curve: fm_protocol::FadeToBlackCurve,
     /// The operator safe-area guides (Protocol 2.173).
     safe_area_guides: fm_protocol::WireSafeAreaGuides,
-    /// The persisted scope monitor session (Protocol 2.192).
+    /// The persisted scope monitor session (Protocol 2.193).
     scope_monitor: fm_protocol::WireScopeMonitorSettings,
     /// Every configured logical output (Protocol 2.157).
     logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
@@ -1830,7 +1830,7 @@ impl ProjectState {
         self.safe_area_guides
     }
 
-    /// Returns the persisted scope monitor session (Protocol 2.192).
+    /// Returns the persisted scope monitor session (Protocol 2.193).
     #[must_use]
     pub const fn scope_monitor(&self) -> fm_protocol::WireScopeMonitorSettings {
         self.scope_monitor

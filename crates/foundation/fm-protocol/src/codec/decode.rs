@@ -137,6 +137,7 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
             WireMessage::HealthAlertRequest(decode_health_alert_request(&mut fields)?)
         }
         "monitor_frame" => WireMessage::MonitorFrame(decode_monitor_frame(&mut fields)?),
+        "scope_report" => WireMessage::ScopeReport(decode_scope_report(&mut fields)?),
         "input_thumbnail_subscription" => {
             WireMessage::InputThumbnailSubscription(crate::InputThumbnailSubscription {
                 enabled: fields.boolean("enabled")?,
@@ -4804,6 +4805,96 @@ fn decode_stream_status_sample(
         failure,
         local,
     })
+}
+
+fn decode_scope_report(fields: &mut Fields) -> Result<crate::ScopeReportMessage, CodecError> {
+    let server = decode_server_identity(fields)?;
+    let sequence = fields.parse_required("sequence")?;
+    let frame = fields.parse_required("frame")?;
+    let settings = parse_scope_monitor(fields, "settings")?;
+    let origin_value = fields.required("origin")?;
+    let origin = match origin_value.as_str() {
+        "simulated" => crate::MonitorFrameOrigin::Simulated,
+        "native" => crate::MonitorFrameOrigin::Native,
+        _ => {
+            return Err(CodecError::InvalidField {
+                field: "origin",
+                value: origin_value,
+            });
+        }
+    };
+    let waveform = decode_scope_grid(
+        fields,
+        "waveform",
+        settings.scopes[0],
+        crate::SCOPE_REPORT_WAVEFORM_CELLS,
+    )?;
+    let parade = decode_scope_grid(
+        fields,
+        "parade",
+        settings.scopes[1],
+        crate::SCOPE_REPORT_PARADE_CELLS,
+    )?;
+    let vectorscope = decode_scope_grid(
+        fields,
+        "vectorscope",
+        settings.scopes[2],
+        crate::SCOPE_REPORT_VECTORSCOPE_CELLS,
+    )?;
+    let histogram = decode_scope_grid(
+        fields,
+        "histogram",
+        settings.scopes[3],
+        crate::SCOPE_REPORT_HISTOGRAM_CELLS,
+    )?;
+    let message = crate::ScopeReportMessage {
+        server,
+        sequence,
+        frame,
+        settings,
+        origin,
+        waveform,
+        parade,
+        vectorscope,
+        histogram,
+    };
+    message
+        .validate()
+        .map_err(|error| CodecError::InvalidField {
+            field: "scope_report",
+            value: error.to_string(),
+        })?;
+    Ok(message)
+}
+
+fn decode_scope_grid(
+    fields: &mut Fields,
+    name: &'static str,
+    selected: bool,
+    expected: usize,
+) -> Result<Option<Vec<u16>>, CodecError> {
+    let value = fields.required(name)?;
+    if !selected {
+        if value == "-" {
+            return Ok(None);
+        }
+        return Err(CodecError::InvalidField { field: name, value });
+    }
+    if value == "-" {
+        return Err(CodecError::InvalidField { field: name, value });
+    }
+    let Some(bytes) = crate::monitor_image::base64url_decode(&value) else {
+        return Err(CodecError::InvalidField { field: name, value });
+    };
+    if bytes.len() != expected * 2 {
+        return Err(CodecError::InvalidField { field: name, value });
+    }
+    Ok(Some(
+        bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect(),
+    ))
 }
 
 fn decode_monitor_frame(fields: &mut Fields) -> Result<MonitorFrameMessage, CodecError> {
