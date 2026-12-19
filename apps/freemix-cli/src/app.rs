@@ -3623,6 +3623,30 @@ pub fn run(command: Command) -> AppResult<()> {
             width,
             height,
         } => scope_render(&path, &output, width, height)?,
+        Command::ScopeMonitor { path } => {
+            let stored = inspect_stored_project(&path)?;
+            println!(
+                "scope-monitor={}",
+                stored.project().scope_monitor().tokens()
+            );
+        }
+        Command::ScopeMonitorSet { path, settings } => {
+            let store = ProjectStore::new(&path)?;
+            let stored = load_stored_project(&path)?;
+            let mut project = stored.project().clone();
+            project.set_scope_monitor(settings);
+            let configured = StoredProject::from_project_with_complete_runtime_state(
+                project,
+                stored.runtime_routing(),
+                stored.runtime_manual_transitions(),
+                stored.runtime_fade_to_black(),
+                stored.runtime_overlays().clone(),
+                stored.position(),
+                stored.idempotency_receipts().to_vec(),
+            )?;
+            store.save(&configured)?;
+            println!("scope-monitor={}", settings.tokens());
+        }
         Command::Demo { path, output } => demo(&path, output.as_deref())?,
         Command::ProjectExportBundle {
             source,
@@ -7686,9 +7710,69 @@ fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> 
     Ok(())
 }
 
+fn scope_monitor_config(path: &Path) -> AppResult<fm_scopes::ScopeMonitorConfig> {
+    let stored = inspect_stored_project(path)?;
+    let settings = stored.project().scope_monitor();
+    if settings.point != fm_types::ScopeMonitorPoint::Program {
+        return Err(AppFailure(
+            "scope-render renders the Program frame; the persisted monitoring point must be program"
+                .into(),
+        )
+        .into());
+    }
+    let mut selection = fm_scopes::MonitorScopeSelection::none();
+    if settings.scopes[0] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Waveform);
+    }
+    if settings.scopes[1] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Parade);
+    }
+    if settings.scopes[2] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Vectorscope);
+    }
+    if settings.scopes[3] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Histogram);
+    }
+    let split = settings
+        .split
+        .map(|split| {
+            fm_scopes::ScopeSplitView::new(
+                match split.orientation {
+                    fm_types::ScopeSplitOrientation::Horizontal => {
+                        fm_scopes::SplitOrientation::Horizontal
+                    }
+                    fm_types::ScopeSplitOrientation::Vertical => {
+                        fm_scopes::SplitOrientation::Vertical
+                    }
+                },
+                split.video_basis_points,
+                split.scope_basis_points,
+            )
+        })
+        .transpose()
+        .map_err(|error| AppFailure(format!("scope split is invalid: {error}")))?;
+    fm_scopes::ScopeMonitorConfig {
+        point: fm_scopes::MonitoringPoint::Program,
+        scopes: selection,
+        split,
+        cadence_frames: settings.cadence_frames,
+        ..fm_scopes::ScopeMonitorConfig::default()
+    }
+    .validate()
+    .map_err(|error| AppFailure(format!("scope monitor configuration is invalid: {error}")))?;
+    Ok(fm_scopes::ScopeMonitorConfig {
+        point: fm_scopes::MonitoringPoint::Program,
+        scopes: selection,
+        split,
+        cadence_frames: settings.cadence_frames,
+        ..fm_scopes::ScopeMonitorConfig::default()
+    })
+}
+
 fn scope_render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> {
     let (frame, program) = render_program_frame(path, width, height)?;
-    let monitor = fm_scopes::ScopeMonitor::new(fm_scopes::ScopeMonitorConfig::default())
+    let config = scope_monitor_config(path)?;
+    let monitor = fm_scopes::ScopeMonitor::new(config)
         .map_err(|error| AppFailure(format!("scope monitor configuration is invalid: {error}")))?;
     let report = monitor
         .analyse(0, &frame)
@@ -9024,6 +9108,9 @@ Usage:
   freemix-cli remote-record-stop <127.0.0.1:port> [--recorder <1|2>] [--key <key>] [--expect <revision>]
   freemix-cli render <show.freemix> <output.ppm> [--width <px>] [--height <px>]
   freemix-cli scope-render <show.freemix> <output.ppm|png> [--width <px>] [--height <px>]
+  freemix-cli scope-monitor <show.freemix>
+  freemix-cli scope-monitor-set <show.freemix> <point>;<scopes>;<split>;<cadence>
+      Prints or replaces the show's persisted scope monitor session.
       Renders the Program frame at the requested size and writes a deterministic
       scope sheet (waveform, RGB parade, vectorscope, histogram) for monitoring.
   freemix-cli demo <show.freemix> [output.ppm]

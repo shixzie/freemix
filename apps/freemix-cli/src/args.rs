@@ -2529,6 +2529,15 @@ pub enum Command {
         width: u32,
         height: u32,
     },
+    /// Prints the persisted scope monitor session.
+    ScopeMonitor {
+        path: PathBuf,
+    },
+    /// Replaces the persisted scope monitor session.
+    ScopeMonitorSet {
+        path: PathBuf,
+        settings: fm_types::ScopeMonitorSettings,
+    },
     Demo {
         path: PathBuf,
         output: Option<PathBuf>,
@@ -4308,6 +4317,23 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 width,
                 height,
             })
+        }
+        "scope-monitor" => {
+            let path = required_path(&mut arguments, "project path")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::ScopeMonitor { path })
+        }
+        "scope-monitor-set" => {
+            let path = required_path(&mut arguments, "project path")?;
+            let tokens = required(&mut arguments, "scope monitor tokens")?;
+            reject_extra(&mut arguments)?;
+            let settings = fm_types::ScopeMonitorSettings::from_tokens(&tokens).ok_or(
+                ArgsError::InvalidChoice {
+                    field: "scope monitor",
+                    value: tokens,
+                },
+            )?;
+            Ok(Command::ScopeMonitorSet { path, settings })
         }
         "demo" => {
             let path = required_path(&mut arguments, "project path")?;

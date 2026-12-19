@@ -15219,6 +15219,68 @@ fn scope_render_writes_a_deterministic_scope_sheet_from_the_program_frame() {
 }
 
 #[test]
+fn local_scope_monitor_settings_persist_and_drive_scope_render() {
+    let root = unique_test_root();
+    let project = root.join("scopes.freemix");
+    let sheet = root.join("sheet.ppm");
+    fs::create_dir_all(&root).unwrap();
+    assert_success(&invoke(&["new", project.to_str().unwrap()]));
+    let path = project.to_str().unwrap();
+
+    let listed = invoke(&["scope-monitor", path]);
+    assert_success(&listed);
+    assert_eq!(
+        stdout(&listed),
+        "scope-monitor=program;waveform,parade,vectorscope,histogram;-;1"
+    );
+
+    let tokens = "program;waveform,vectorscope;horizontal:6000:4000;15";
+    let set = invoke(&["scope-monitor-set", path, tokens]);
+    assert_success(&set);
+    assert_eq!(stdout(&set), format!("scope-monitor={tokens}"));
+    let listed = invoke(&["scope-monitor", path]);
+    assert_success(&listed);
+    assert_eq!(stdout(&listed), format!("scope-monitor={tokens}"));
+    let manifest = fs::read_to_string(project.join("project.json")).unwrap();
+    assert!(manifest.contains("\"schema_version\": 116"));
+    assert!(manifest.contains(&format!("\"scope_monitor\": \"{tokens}\"")));
+
+    // The persisted two-scope selection drives the rendered sheet size.
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        sheet.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    let bytes = fs::read(&sheet).unwrap();
+    assert!(bytes.starts_with(b"P6\n520 192\n255\n"));
+
+    let bad = invoke(&["scope-monitor-set", path, "program;bogus;-;1"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("scope monitor"));
+
+    assert_success(&invoke(&[
+        "scope-monitor-set",
+        path,
+        "preview;waveform;-;1",
+    ]));
+    let refused = invoke(&[
+        "scope-render",
+        path,
+        sheet.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]);
+    assert_failure_contains(&refused, "persisted monitoring point must be program");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn render_rejects_non_simulated_inputs_clearly() {
     let root = unique_test_root();
     let project = root.join("unsupported.freemix");

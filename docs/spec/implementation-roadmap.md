@@ -1953,11 +1953,13 @@ point program/preview/input, ordered scope flags, optional horizontal or
 vertical video/scope split summing to 10,000 basis points, and a 1–3,600
 frame cadence); validation rejects an unknown input point, split, or
 cadence, and an absent key defaults to Program with all scopes at cadence 1.
-The live session is still not wired through the protocol, daemon, or
-Studio: no server operator overlay, telemetry, input-point frame tap, or
-Studio scope section reads the setting yet; the CLI uses the default
-Program point and all four scopes. Item 8 therefore remains incomplete,
-and `SW-007`/`SW-010` remain planned.
+`freemix-cli scope-monitor`/`scope-monitor-set` now read and replace the
+persisted session, and `scope-render` drives the monitor from the persisted
+scope selection and split (requiring the Program point for its single
+Program frame). The live session is still not wired through the protocol,
+daemon, or Studio: no server operator overlay, telemetry, input-point frame
+tap, or Studio scope section reads the setting yet. Item 8 therefore remains
+incomplete, and `SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,
