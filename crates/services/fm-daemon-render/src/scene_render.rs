@@ -18,12 +18,18 @@
 //! composed on its own canvas at the same grid in its Hold pose, as the
 //! compositor's reference meaning of a nested scene defines it
 //! (`fm_compositor::flatten`): background, layers, clipped to the canvas,
-//! and the premultiplied picture then used as the layer's source. Nesting is
-//! bounded ([`MAX_NESTED_SCENE_DEPTH`] levels, [`MAX_NESTED_SCENES`]
-//! distinct scenes per composition, each composed once). A source the
-//! [`SceneSources`] cannot draw, effects the CPU reference rejects, crops and
-//! masks outside the project-size source, or nesting past those bounds yield
-//! `None` rather than an invented picture, exactly as at the project size.
+//! and the premultiplied picture then used as the layer's source. The
+//! daemon's CPU scene path maps the reachable project scenes into the
+//! compositor's flatten planner ([`plan_flatten`]) with each scene's authored
+//! [`SceneFlattenMode`]: `auto` may hoist an exact single-layer full-frame
+//! nested scene into its consumer, while `precompose` keeps a deliberate
+//! shared intermediate. The planner bounds nesting
+//! ([`MAX_NESTED_SCENE_DEPTH`] levels, [`MAX_NESTED_SCENES`] distinct scenes
+//! per composition), live intermediates, and peak intermediate bytes; every
+//! nested scene is still composed once. A source the [`SceneSources`] cannot
+//! draw, effects the CPU reference rejects, crops and masks outside the
+//! project-size source, or composition past those bounds yield `None` rather
+//! than an invented picture, exactly as at the project size.
 //!
 //! A composition grades like the native path (SW-019) when given the
 //! project's compiled grades: each leaf layer's source carries its input
@@ -37,16 +43,18 @@
 //! [`render_scene_model`] with `shown_by`) is graded with that input's
 //! grade after its layers are composed.
 
-use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fm_compositor::{
-    CompositionPlan, CpuSourceFrame, CropRect, Effect, FlattenLimits, ImageFrame, OutputTarget,
-    RectMask, Rgba8, Rotation, Scene, SourceId, SourceLayer, Transform, compile_scene, execute_cpu,
+    AlphaMode, CompositionPlan, CpuSourceFrame, CropRect, Effect, FlattenLimits, FlattenMode,
+    FlattenPlan, ImageFrame, OutputTarget, RectMask, Rgba8, Rotation, Scene, SceneGraph, SourceId,
+    SourceLayer, Transform, execute_flatten_cpu, plan_flatten,
 };
 use fm_engine::CompiledProjectGrades;
 use fm_model::fm_animation::ClipState;
-use fm_model::{Input, InputKind, Project, SceneLayerRef, SimulatedVideo, SourceRef};
+use fm_model::{
+    Input, InputKind, Project, SceneFlattenMode, SceneLayerRef, SimulatedVideo, SourceRef,
+};
 use fm_sim::SimulatedPipeline;
 use fm_types::{InputId, SceneId};
 
@@ -55,6 +63,8 @@ use fm_types::{InputId, SceneId};
 pub const MAX_NESTED_SCENE_DEPTH: usize = FlattenLimits::DEFAULT_MAX_DEPTH;
 
 /// Most distinct nested scenes one composition draws, each composed once.
+/// The planner counts the root among its bounded scene total, so the daemon
+/// passes one more than this constant as its scene bound.
 pub const MAX_NESTED_SCENES: usize = FlattenLimits::DEFAULT_MAX_SCENES;
 
 /// Where a composed scene's leaf (non-scene) pictures come from.
@@ -192,7 +202,7 @@ pub fn render_scene_model(
     let place = |layer: &fm_model::Layer| grid.layer(layer);
     let composed = Composer::new(project, sources, (width, height), frame_number, &place)
         .with_grades(grades)
-        .compose(scene, pose, 0)?;
+        .compose(scene, pose)?;
     match grades
         .zip(shown_by)
         .and_then(|(grades, input)| grades.input(input))
@@ -262,7 +272,7 @@ pub fn render_scene_at_project_size(
         frame_number,
         &place,
     )
-    .compose(scene, pose, 0)?;
+    .compose(scene, pose)?;
     if composed.width() == width && composed.height() == height {
         return Some(composed);
     }
@@ -311,9 +321,203 @@ enum Feed {
 /// Maps one project-pixel layer onto the grid; `None` refuses the scene.
 type Place<'a> = &'a dyn Fn(&fm_model::Layer) -> Option<Placement>;
 
+const LEAF_SOURCE_BASE: u64 = 1 << 63;
+
+const SCENE_FLATTEN_LIMITS: FlattenLimits = FlattenLimits {
+    max_depth: MAX_NESTED_SCENE_DEPTH,
+    max_scenes: MAX_NESTED_SCENES + 1,
+    max_live_intermediates: MAX_NESTED_SCENES,
+    max_intermediate_bytes: FlattenLimits::DEFAULT_MAX_INTERMEDIATE_BYTES,
+};
+
+#[derive(Default)]
+struct GraphIds {
+    scenes: BTreeMap<SceneId, SourceId>,
+    leaves: BTreeMap<InputId, SourceId>,
+    next_scene: u64,
+    next_leaf: u64,
+}
+
+impl GraphIds {
+    fn scene(&mut self, scene: SceneId) -> Option<SourceId> {
+        if let Some(&source) = self.scenes.get(&scene) {
+            return Some(source);
+        }
+        let source = SourceId::new(self.next_scene);
+        self.next_scene = self.next_scene.checked_add(1)?;
+        self.scenes.insert(scene, source);
+        Some(source)
+    }
+
+    fn leaf(&mut self, input: InputId) -> Option<SourceId> {
+        if let Some(&source) = self.leaves.get(&input) {
+            return Some(source);
+        }
+        let offset = self.next_leaf;
+        self.next_leaf = self.next_leaf.checked_add(1)?;
+        let source = SourceId::new(LEAF_SOURCE_BASE.checked_add(offset)?);
+        self.leaves.insert(input, source);
+        Some(source)
+    }
+}
+
+struct GraphBuilder<'b, 'a> {
+    composer: &'b Composer<'a>,
+    graph: SceneGraph,
+    ids: GraphIds,
+    mapped: BTreeSet<SceneId>,
+    leaves: BTreeMap<SourceId, InputId>,
+}
+
+struct PreparedComposition {
+    plan: FlattenPlan,
+    leaves: BTreeMap<SourceId, InputId>,
+}
+
+impl GraphBuilder<'_, '_> {
+    fn map_scene(&mut self, scene: &fm_model::Scene, pose: ClipState) -> Option<SourceId> {
+        let source = self.ids.scene(scene.id)?;
+        if !self.mapped.insert(scene.id) {
+            return Some(source);
+        }
+        let mode = match self.composer.project.scene_flatten_mode(scene.id) {
+            SceneFlattenMode::Auto => FlattenMode::Auto,
+            SceneFlattenMode::Precompose => FlattenMode::Precompose,
+        };
+        let composed = self.build_scene(scene, pose)?;
+        self.graph.insert_with_mode(source, composed, mode).ok()?;
+        Some(source)
+    }
+
+    fn feed_source(&mut self, feed: Feed) -> Option<SourceId> {
+        match feed {
+            Feed::Leaf(input) => {
+                let source = self.ids.leaf(input)?;
+                self.leaves.insert(source, input);
+                Some(source)
+            }
+            Feed::Scene(scene) => {
+                if let Some(&source) = self.ids.scenes.get(&scene) {
+                    return Some(source);
+                }
+                let project = self.composer.project;
+                let model = project
+                    .scenes()
+                    .iter()
+                    .find(|candidate| candidate.id == scene)?;
+                self.map_scene(model, ClipState::Hold)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)] // one pass over layers, sources, and alias state
+    fn build_scene(&mut self, scene: &fm_model::Scene, pose: ClipState) -> Option<Scene> {
+        let composer = self.composer;
+        let dimensions = composer.project.settings().video.dimensions;
+        let model = scene.posed(pose, dimensions.width(), dimensions.height());
+        let model = &model;
+        let background = model.background;
+        let mut composition = Scene::new(
+            composer.width,
+            composer.height,
+            Rgba8::new(
+                background.red,
+                background.green,
+                background.blue,
+                background.alpha,
+            ),
+        )
+        .ok()?;
+        let mut enabled = 0_usize;
+        for layer in &model.layers {
+            if !layer.enabled {
+                continue;
+            }
+            if enabled == CompositionPlan::MAX_LAYERS {
+                return None;
+            }
+            enabled += 1;
+            let feed = composer.feed(layer.source)?;
+            // Acceptance is decided in project pixels, independent of the grid.
+            if let Feed::Leaf(input) = feed
+                && !composer.sources.draws(composer.input(input)?)
+            {
+                return None;
+            }
+            if !bounds_fit(
+                layer.crop,
+                layer.mask,
+                dimensions.width(),
+                dimensions.height(),
+            ) {
+                return None;
+            }
+            let Placement::Draw(mut placed) = (composer.place)(layer)? else {
+                continue;
+            };
+            // An alias's own effects apply after its crop and before the
+            // effects of a layer that draws it (IN-024).
+            if let SourceRef::Input(input) = layer.source
+                && let Some(Input {
+                    kind:
+                        InputKind::Alias {
+                            effects,
+                            opacity,
+                            mask,
+                            ..
+                        },
+                    ..
+                }) = composer.input(input)
+            {
+                let mut merged = effects.clone();
+                merged.append(&mut placed.effects);
+                placed.effects = merged;
+                if let Some(mask) = mask {
+                    if placed.mask.is_some() {
+                        return None;
+                    }
+                    placed.mask = Some(*mask);
+                }
+                placed.opacity =
+                    u8::try_from((u16::from(placed.opacity) * u16::from(*opacity)) / 255)
+                        .unwrap_or(0);
+            }
+            // A key/fill layer (SW-008) also binds its key input's picture
+            // (a leaf or a nested Scene input, Protocol 2.194); without a
+            // drawable picture input the layer is not drawn.
+            let key_feed = match layer.key.and_then(fm_model::LayerKey::key_input) {
+                None => None,
+                Some(input) => match composer.feed(SourceRef::Input(input)) {
+                    Some(feed @ Feed::Leaf(leaf))
+                        if composer
+                            .input(leaf)
+                            .is_some_and(|input| composer.sources.draws(input)) =>
+                    {
+                        Some(feed)
+                    }
+                    Some(feed @ Feed::Scene(_)) => Some(feed),
+                    _ => continue,
+                },
+            };
+            let token = self.feed_source(feed)?;
+            let key_token = match key_feed {
+                Some(key_feed) => Some(self.feed_source(key_feed)?),
+                None => None,
+            };
+            let mut built = compositor_layer(token, &placed, key_token);
+            // A nested scene is composed by the planner into a premultiplied
+            // RGBA8 intermediate; leaf sources are straight RGBA8.
+            if matches!(feed, Feed::Scene(_)) {
+                built = built.with_alpha_mode(AlphaMode::Premultiplied);
+            }
+            composition.push_layer(composer.graded(built, model.id, layer));
+        }
+        Some(composition)
+    }
+}
+
 /// One composition: its grid, its leaf sources, the grades it applies, and
-/// the nested scenes it already composed (each at most once,
-/// [`MAX_NESTED_SCENES`] at most).
+/// the authored flatten mode mapped into the compositor planner.
 struct Composer<'a> {
     project: &'a Project,
     sources: &'a dyn SceneSources,
@@ -322,7 +526,6 @@ struct Composer<'a> {
     height: u32,
     frame_number: u64,
     place: Place<'a>,
-    nested: RefCell<BTreeMap<SceneId, Option<ImageFrame>>>,
 }
 
 impl<'a> Composer<'a> {
@@ -341,7 +544,6 @@ impl<'a> Composer<'a> {
             height,
             frame_number,
             place,
-            nested: RefCell::new(BTreeMap::new()),
         }
     }
 
@@ -402,168 +604,47 @@ impl<'a> Composer<'a> {
         }
     }
 
-    /// The picture `feed` draws at the grid size, for a scene `depth`
-    /// scenes below the composed one.
-    fn picture(&self, feed: Feed, depth: usize) -> Option<ImageFrame> {
-        let scene = match feed {
-            Feed::Leaf(input) => {
-                return self.sources.leaf(
-                    self.input(input)?,
-                    self.frame_number,
-                    self.width,
-                    self.height,
-                );
-            }
-            Feed::Scene(scene) => scene,
+    /// Maps the reachable project scenes and grades into the compositor's
+    /// graph and plans the root with the authored flatten modes.
+    fn prepare(&self, scene: &fm_model::Scene, pose: ClipState) -> Option<PreparedComposition> {
+        let mut builder = GraphBuilder {
+            composer: self,
+            graph: SceneGraph::new(),
+            ids: GraphIds::default(),
+            mapped: BTreeSet::new(),
+            leaves: BTreeMap::new(),
         };
-        if depth >= MAX_NESTED_SCENE_DEPTH {
-            return None;
-        }
-        if let Some(composed) = self.nested.borrow().get(&scene) {
-            return composed.clone();
-        }
-        if self.nested.borrow().len() >= MAX_NESTED_SCENES {
-            return None;
-        }
-        // Reserve the slot first: a scene reached again while it is being
-        // composed (a cycle validation refuses) draws nothing instead of
-        // recursing.
-        self.nested.borrow_mut().insert(scene, None);
-        let model = self
-            .project
-            .scenes()
-            .iter()
-            .find(|candidate| candidate.id == scene)?;
-        // Nested scenes hold: the engine plays In and Out only for the
-        // scene a Scene input shows on Program or Preview.
-        let composed = self.compose(model, ClipState::Hold, depth + 1);
-        self.nested.borrow_mut().insert(scene, composed.clone());
-        composed
-    }
-
-    /// Composes `scene` posed at `pose` on the grid, `depth` scenes below
-    /// the composed one.
-    #[allow(clippy::too_many_lines)] // one pass over layers, sources, and alias state
-    fn compose(
-        &self,
-        scene: &fm_model::Scene,
-        pose: ClipState,
-        depth: usize,
-    ) -> Option<ImageFrame> {
-        let dimensions = self.project.settings().video.dimensions;
-        // The scene as the engine poses it at this frame (GX-011 stage 5).
-        let model = scene.posed(pose, dimensions.width(), dimensions.height());
-        let model = &model;
-        let background = model.background;
-        let mut composition = Scene::new(
-            self.width,
-            self.height,
-            Rgba8::new(
-                background.red,
-                background.green,
-                background.blue,
-                background.alpha,
-            ),
+        let root = builder.map_scene(scene, pose)?;
+        let plan = plan_flatten(
+            &builder.graph,
+            root,
+            OutputTarget::Program,
+            SCENE_FLATTEN_LIMITS,
         )
         .ok()?;
-        let mut sources = BTreeMap::new();
-        let mut enabled = 0_usize;
-        for layer in &model.layers {
-            if !layer.enabled {
-                continue;
-            }
-            if enabled == CompositionPlan::MAX_LAYERS {
-                return None;
-            }
-            enabled += 1;
-            let feed = self.feed(layer.source)?;
-            // Acceptance is decided in project pixels, independent of the grid.
-            if let Feed::Leaf(input) = feed
-                && !self.sources.draws(self.input(input)?)
-            {
-                return None;
-            }
-            if !bounds_fit(
-                layer.crop,
-                layer.mask,
-                dimensions.width(),
-                dimensions.height(),
-            ) {
-                return None;
-            }
-            let Placement::Draw(mut placed) = (self.place)(layer)? else {
-                continue;
-            };
-            // An alias's own effects apply after its crop and before the
-            // effects of a layer that draws it (IN-024).
-            if let SourceRef::Input(input) = layer.source
-                && let Some(Input {
-                    kind:
-                        InputKind::Alias {
-                            effects,
-                            opacity,
-                            mask,
-                            ..
-                        },
-                    ..
-                }) = self.input(input)
-            {
-                let mut merged = effects.clone();
-                merged.append(&mut placed.effects);
-                placed.effects = merged;
-                if let Some(mask) = mask {
-                    if placed.mask.is_some() {
-                        return None;
-                    }
-                    placed.mask = Some(*mask);
-                }
-                placed.opacity =
-                    u8::try_from((u16::from(placed.opacity) * u16::from(*opacity)) / 255)
-                        .unwrap_or(0);
-            }
-            // A key/fill layer (SW-008) also binds its key input's picture
-            // (a leaf or a nested Scene input, Protocol 2.194); without a
-            // drawable picture input the layer is not drawn.
-            let key_feed = match layer.key.and_then(fm_model::LayerKey::key_input) {
-                None => None,
-                Some(input) => match self.feed(SourceRef::Input(input)) {
-                    Some(feed @ Feed::Leaf(leaf))
-                        if self
-                            .input(leaf)
-                            .is_some_and(|input| self.sources.draws(input)) =>
-                    {
-                        Some(feed)
-                    }
-                    Some(feed @ Feed::Scene(_)) => Some(feed),
-                    _ => continue,
-                },
-            };
-            let next = SourceId::new(u64::try_from(sources.len()).ok()?);
-            let token = *sources.entry(feed).or_insert(next);
-            let key_token = match key_feed {
-                Some(key_feed) => {
-                    let next = SourceId::new(u64::try_from(sources.len()).ok()?);
-                    Some(*sources.entry(key_feed).or_insert(next))
-                }
-                None => None,
-            };
-            composition.push_layer(self.graded(
-                compositor_layer(token, &placed, key_token),
-                model.id,
-                layer,
-            ));
-        }
+        Some(PreparedComposition {
+            plan,
+            leaves: builder.leaves,
+        })
+    }
 
-        let (plan, _) = compile_scene(&composition, OutputTarget::Program).ok()?;
-        let frames = sources
-            .into_iter()
-            .map(|(feed, source)| self.picture(feed, depth).map(|frame| (source, frame)))
-            .collect::<Option<Vec<_>>>()?;
+    /// Composes `scene` posed at `pose` on the grid.
+    fn compose(&self, scene: &fm_model::Scene, pose: ClipState) -> Option<ImageFrame> {
+        let prepared = self.prepare(scene, pose)?;
+        let mut frames = Vec::with_capacity(prepared.leaves.len());
+        for (&source, &input) in &prepared.leaves {
+            let input = self.input(input)?;
+            let frame = self
+                .sources
+                .leaf(input, self.frame_number, self.width, self.height)?;
+            frames.push((source, frame));
+        }
         let bindings = frames
             .iter()
             .map(|(source, frame)| CpuSourceFrame::new(*source, frame))
             .collect::<Vec<_>>();
-        execute_cpu(&plan, &bindings).ok()
+        let output = execute_flatten_cpu(&prepared.plan, &bindings).ok()?;
+        Some(output.frame)
     }
 }
 
@@ -1067,6 +1148,121 @@ mod tests {
                 for x in 0..4 {
                     assert_eq!(pixel(&keyed, x, y), [0, 0, 255, 255]);
                 }
+            }
+        }
+    }
+
+    /// SW-018: the project's authored flatten mode reaches the compositor
+    /// planner in the daemon CPU scene path. An exact full-frame nested
+    /// scene is hoisted under Auto and precomposed under Precompose; both
+    /// render identically.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authored_flatten_mode_reaches_the_plan_and_both_modes_render_identically() {
+        let frame_rate = FrameRate::new(25, 1).unwrap();
+        let mut project = Project::new(
+            ProjectId::new(NonZeroU128::new(7).unwrap()),
+            "Flatten",
+            ProjectSettings {
+                frame_rate,
+                video: VideoFormat {
+                    dimensions: VideoDimensions::new(4, 4).unwrap(),
+                    frame_rate,
+                    pixel_format: PixelFormat::Rgba8,
+                    scan: ScanMode::Progressive,
+                    color: ColorMetadata::default(),
+                },
+                audio: AudioFormat {
+                    sample_rate: SampleRate::new(48_000).unwrap(),
+                    sample_format: SampleFormat::F32,
+                    channels: ChannelLayout::stereo(),
+                },
+            },
+        );
+        project.add_input(Input {
+            id: input(1),
+            name: "Fill".into(),
+            kind: InputKind::Simulated(SimulatedInput::new(
+                SimulatedVideo::Solid(SolidColor::new(255, 255, 255, 255)),
+                SimulatedAudio::Silence,
+            )),
+            required_capabilities: Vec::new(),
+        });
+        let layer = |id: u32, source: SourceRef| Layer {
+            id: fm_model::LayerId::new(id).unwrap(),
+            name: format!("Layer {id}"),
+            source,
+            enabled: true,
+            geometry: LayerGeometry::new(0, 0, 4, 4, Rotation::Deg0),
+            crop: None,
+            mask: None,
+            key: None,
+            effects: Vec::new(),
+            opacity: u8::MAX,
+            z_order: 0,
+        };
+        project.add_scene(Scene {
+            id: scene(20),
+            name: "Nested".into(),
+            background: Rgba8::new(0, 0, 0, 0),
+            layers: vec![layer(1, SourceRef::Input(input(1)))],
+            animation: SceneAnimation::default(),
+        });
+        project.add_scene(Scene {
+            id: scene(10),
+            name: "Parent".into(),
+            background: Rgba8::new(0, 0, 255, 255),
+            layers: vec![layer(2, SourceRef::Scene(scene(20)))],
+            animation: SceneAnimation::default(),
+        });
+        let pipeline = simulated_pipeline(&project, 4, 4).unwrap();
+        let model = project.scene(scene(10)).unwrap().clone();
+        let render = |project: &Project| {
+            render_scene_model(
+                project,
+                &model,
+                &pipeline,
+                (4, 4),
+                0,
+                ClipState::Hold,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let plan = |project: &Project| {
+            let grid = MonitorGrid {
+                project_width: 4,
+                project_height: 4,
+                width: 4,
+                height: 4,
+            };
+            let place = |layer: &fm_model::Layer| grid.layer(layer);
+            Composer::new(project, &pipeline, (4, 4), 0, &place)
+                .prepare(&model, ClipState::Hold)
+                .unwrap()
+                .plan
+        };
+
+        let auto = plan(&project);
+        assert_eq!(auto.hoisted().len(), 1);
+        assert!(auto.intermediates().is_empty());
+        project
+            .set_scene_flatten_mode(scene(20), SceneFlattenMode::Precompose)
+            .unwrap();
+        let precompose = plan(&project);
+        assert!(precompose.hoisted().is_empty());
+        assert_eq!(precompose.intermediates().len(), 1);
+        let auto_image = render(&project);
+        project
+            .set_scene_flatten_mode(scene(20), SceneFlattenMode::Auto)
+            .unwrap();
+        let precompose_image = render(&project);
+        assert_eq!(auto_image.pixels(), precompose_image.pixels());
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(pixel(&auto_image, x, y), [255, 255, 255, 255]);
+                assert_eq!(pixel(&precompose_image, x, y), [255, 255, 255, 255]);
             }
         }
     }

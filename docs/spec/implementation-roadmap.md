@@ -3183,11 +3183,17 @@ and Protocol 2.196 carries the mode as `flatten=auto|precompose` in
 live padlocked, undoable project edit `scene_flatten_set`, the durable
 `scene_flatten_changed` event with client layout replication, daemon save
 persistence, and `freemix-cli remote-scene-flatten` /
-`remote-scene-flatten-set`. Remaining gaps: no renderer or planner consumes
-the authored mode yet (no project-model mapping into the flatten planner,
-CPU/native renderer, or `freemixd` rendering), no GPU path, no cross-tick
-caching or memory fallback, and counts rather than numeric error in the
-quality report. `SW-018` remains planned.
+`remote-scene-flatten-set`. The daemon CPU scene render path (monitor tap,
+exact scene previews, and input thumbnails) maps reachable project scenes
+and grades into the compositor `SceneGraph`, passes each
+scene's authored mode to `plan_flatten`, and executes it with
+`execute_flatten_cpu`: `auto` hoists an exact full-frame single-layer nested
+scene, `precompose` keeps a deliberate shared intermediate, and nested scene
+pictures use premultiplied alpha. Remaining gaps: the CLI reference scene
+renderer and native GPU scene composition do not consume the mode yet, there
+is no GPU path or cross-tick caching or memory fallback, and the quality
+report still carries counts rather than a numeric error. `SW-018` remains
+planned.
 
 
 Current implementation boundary for vertical and arbitrary canvases
