@@ -62,6 +62,12 @@ pub(crate) enum SceneRenderError {
     NestedSceneCount {
         scene: SceneId,
     },
+    FrameSizeMismatch {
+        flattened_width: u32,
+        flattened_height: u32,
+        reference_width: u32,
+        reference_height: u32,
+    },
 }
 
 impl fmt::Display for SceneRenderError {
@@ -121,6 +127,16 @@ impl fmt::Display for SceneRenderError {
             Self::NestedSceneCount { scene } => write!(
                 formatter,
                 "scene {scene} exceeds the nested scene count limit"
+            ),
+            Self::FrameSizeMismatch {
+                flattened_width,
+                flattened_height,
+                reference_width,
+                reference_height,
+            } => write!(
+                formatter,
+                "flattened frame {flattened_width}x{flattened_height} differs from reference \
+                 {reference_width}x{reference_height}"
             ),
         }
     }
@@ -654,6 +670,17 @@ fn map_flatten_execution_error(error: FlattenExecutionError) -> SceneRenderError
         FlattenExecutionError::AmbiguousSource(source) => {
             SceneRenderError::Cpu(CpuExecutionError::DuplicateSource(source))
         }
+        FlattenExecutionError::FrameSizeMismatch {
+            flattened_width,
+            flattened_height,
+            reference_width,
+            reference_height,
+        } => SceneRenderError::FrameSizeMismatch {
+            flattened_width,
+            flattened_height,
+            reference_width,
+            reference_height,
+        },
     }
 }
 

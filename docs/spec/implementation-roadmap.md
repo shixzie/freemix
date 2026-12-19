@@ -3189,9 +3189,15 @@ and grades into the compositor `SceneGraph`, passes each
 scene's authored mode to `plan_flatten`, and executes it with
 `execute_flatten_cpu`: `auto` hoists an exact full-frame single-layer nested
 scene, `precompose` keeps a deliberate shared intermediate, and nested scene
-pictures use premultiplied alpha. The CLI reference scene renderer (`render`
-and `scene-render-frame`) maps reachable project scenes through the same
-planner and authored mode. The native GPU scene planner maps reachable
+pictures use premultiplied alpha. Plan intermediates report their bytes,
+consumer scenes and layers, rescales, and straight-alpha reads, and
+`execute_flatten_cpu_with_quality` also measures the numeric pixel error of
+a flattened run against the unflattened recursive reference for the same
+leaf frames (maximum channel error, mean channel error in thousandths, and
+differing pixels), alongside the flattened output. The CLI reference scene
+renderer (`render` and `scene-render-frame`) maps reachable project scenes
+through the same planner and authored mode. The native GPU scene planner
+maps reachable
 project scenes and grades into the compositor `SceneGraph` with each scene's
 authored mode: a static scene draws its flattened plan (`auto` hoists an
 exact full-frame transparent single-layer nested scene using its source
@@ -3201,10 +3207,9 @@ hoisted child recompiles that frame, draws its unflattened composition and
 requires the child output. Live scene-model and flatten-mode edits re-plan
 or fall back to the unflattened composition so a hoisted copy never goes
 stale. Remaining gaps: the native GPU path has plan-level coverage only
-(no real-adapter execution/readback evidence), there is no GPU execution of
-the flatten schedule or cross-tick caching or memory fallback, and the
-quality report still carries counts rather than a numeric error. `SW-018`
-remains planned.
+(no real-adapter execution/readback evidence), and there is no GPU
+execution of the flatten schedule or cross-tick caching or memory fallback.
+`SW-018` remains planned.
 
 
 Current implementation boundary for vertical and arbitrary canvases
