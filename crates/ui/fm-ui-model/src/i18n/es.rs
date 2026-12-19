@@ -12879,4 +12879,23 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::ScopesNoSelection,
         t("No hay visores seleccionados, así que los informes no llevan rejillas"),
     ),
+    (Msg::ScopesSampler, t("Muestreador de píxeles")),
+    (
+        Msg::ScopesSamplerHover,
+        t(
+            "Pase el puntero sobre una imagen en vivo de Programa o Previo para leer el píxel bajo el puntero; al mover el puntero se actualiza la lectura",
+        ),
+    ),
+    (
+        Msg::ScopesSamplerHint,
+        t("Pase el puntero sobre una imagen de monitor en vivo para muestrear un píxel"),
+    ),
+    (
+        Msg::ScopesSample,
+        t("{point} píxel {x},{y} · RGB {red},{green},{blue} · Y {luma} Cb {cb} Cr {cr} · {hex}"),
+    ),
+    (
+        Msg::ScopesNoPicture,
+        t("No hay imagen en vivo para el punto de monitoreo"),
+    ),
 ];

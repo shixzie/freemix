@@ -33,6 +33,7 @@ use fm_ui_model::{
 };
 
 use crate::l10n::{self, Arg, Msg};
+use crate::pixel_sampler::{paint_sampler_crosshair, pixel_coordinates};
 use crate::theme::{
     AMBER, MONITOR_BLACK, PREVIEW, PROGRAM, border_color, muted_color, raised_color, routing_color,
     text_color, text_dim_color,
@@ -485,6 +486,7 @@ pub(crate) struct WellShape {
 /// Draws one monitor well: its header plus a video area of
 /// `shape.video_height`, with the canvas pillar- or letterboxed inside it.
 #[allow(clippy::too_many_lines)] // one immediate-mode region
+#[allow(clippy::too_many_arguments)] // monitor shape, picture, routing, guides, and sampler
 pub(crate) fn draw_monitor(
     ui: &mut Ui,
     bus: Bus,
@@ -493,7 +495,8 @@ pub(crate) fn draw_monitor(
     picture: Option<MonitorPicture>,
     native_runtime: bool,
     safe_areas: crate::safe_areas::SafeAreaGuides,
-) {
+    sampler_active: bool,
+) -> Option<(u16, u16)> {
     let WellShape {
         width,
         video_height,
@@ -507,7 +510,7 @@ pub(crate) fn draw_monitor(
         Sense::hover(),
     );
     if !ui.is_rect_visible(rect) {
-        return;
+        return None;
     }
     let l = l10n::locale(ui.ctx());
     let painter = ui.painter_at(rect.expand(1.0));
@@ -642,6 +645,26 @@ pub(crate) fn draw_monitor(
     }
     crate::safe_areas::draw_guides(&painter, canvas_area, safe_areas, canvas);
     let live = caption.picture == PictureMode::Live;
+    let mut sampled = None;
+    let mut sampler_pointer = None;
+    if sampler_active
+        && live
+        && let Some(picture) = picture
+    {
+        let image_rect = letterbox(canvas_area, picture.facts.width, picture.facts.height);
+        if let Some(pointer) = response.hover_pos()
+            && image_rect.contains(pointer)
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            sampler_pointer = Some(pointer);
+            sampled = pixel_coordinates(
+                pointer,
+                image_rect,
+                picture.facts.width,
+                picture.facts.height,
+            );
+        }
+    }
     let center = video.center();
     let title_size = (width / 22.0).clamp(15.0, 30.0);
     if !live {
@@ -767,6 +790,9 @@ pub(crate) fn draw_monitor(
             Color32::WHITE,
         );
     }
+    if let Some(pointer) = sampler_pointer {
+        paint_sampler_crosshair(&painter, pointer);
+    }
     painter.rect_stroke(
         rect,
         CornerRadius::same(4),
@@ -786,6 +812,7 @@ pub(crate) fn draw_monitor(
         None => caption.note,
     };
     response.on_hover_text(tooltip);
+    sampled
 }
 
 /// The dB marks along a monitor's level strip.

@@ -4621,4 +4621,9 @@ messages! {
     ScopesOriginSimulated => t("SIMULATED REPORT"),
     ScopesOriginNative => t("NATIVE"),
     ScopesNoSelection => t("No scopes are selected, so reports carry no grids"),
+    ScopesSampler => t("Pixel sampler"),
+    ScopesSamplerHover => t("Hover over a live Program or Preview picture to read the pixel under the pointer; moving the pointer updates the reading"),
+    ScopesSamplerHint => t("Hover over a live monitor picture to sample a pixel"),
+    ScopesSample => t("{point} pixel {x},{y} · RGB {red},{green},{blue} · Y {luma} Cb {cb} Cr {cr} · {hex}"),
+    ScopesNoPicture => t("No live picture for the monitoring point"),
 }

@@ -1998,11 +1998,17 @@ readback, or from a monitoring input's newest source picture with its
 input grade at the fitted monitor size (composing a Scene input exactly),
 at most once per cadence bucket and readback tick; its report scheduler is
 unit-tested under `native-media` and both builds compile, while GPU
-end-to-end readback needs a capable native host. The live session is
-still not complete: Studio still has no pixel sampler on the live monitor
-pictures, and the persisted video/scope split is not yet drawn as a split
-surface. Item 8 therefore remains incomplete, and `SW-007`/`SW-010` remain
-planned.
+end-to-end readback needs a capable native host. Studio's Scopes window
+renders the persisted video/scope split as a live picture and fitted
+scope-panel surface in the chosen orientation and share, and its Pixel
+sampler toggle reads the hovered live Program/Preview monitor picture or
+split picture (image coordinate, RGB, BT.709 limited luma/chroma, and the
+sampled frame identity), marks the pointer with a crosshair, and shows a
+colour swatch and exact readout. The live scope session is now complete
+for the simulated and native paths across the daemon, Web operator, CLI,
+and Studio; Item 8 remains incomplete where its broader platform and
+hardware contract still needs the profiles and evidence it lists, so
+`SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,

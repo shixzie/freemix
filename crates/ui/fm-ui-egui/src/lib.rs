@@ -133,6 +133,7 @@ mod outputs;
 mod overlay_status;
 mod overlays;
 mod panels;
+mod pixel_sampler;
 mod playlist;
 mod preferences;
 mod preset_files;

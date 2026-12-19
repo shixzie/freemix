@@ -5231,7 +5231,10 @@ accepted edit, undo, and redo. The value is the canonical token
 10,000; and cadence is 1–3,600 frames. Parameters in JSON project schema 116
 are the same token, and validation rejects an unknown input point, bad
 split, or out-of-range cadence. Studio's Scopes tool window edits this
-session with edit-project gating and draws the scope report below. The
+session with edit-project gating, draws the persisted video/scope split as
+a live picture and scope-panel surface, and samples pixels under the
+pointer from live Program/Preview monitor pictures and its split picture.
+The
 operator Web page reads the same persisted session from its snapshot,
 follows `scope_monitor_changed`, and edits the monitoring point (Program,
 Preview, or a project input), scope selection, split, and cadence under

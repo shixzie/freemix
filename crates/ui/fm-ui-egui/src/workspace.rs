@@ -1233,7 +1233,7 @@ impl StudioShell {
     }
 
     fn draw_monitor_panel(
-        &self,
+        &mut self,
         ui: &mut Ui,
         panel: PanelId,
         state: &StudioUiState,
@@ -1262,7 +1262,7 @@ impl StudioShell {
             ui.add_space(left);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                monitors::draw_monitor(
+                let sampled = monitors::draw_monitor(
                     ui,
                     bus,
                     state.view.as_ref(),
@@ -1276,7 +1276,11 @@ impl StudioShell {
                     state.view.as_ref().map_or(self.safe_area_guides(), |view| {
                         crate::safe_areas::from_wire(view.safe_area_guides)
                     }),
+                    self.scopes.sampler_active,
                 );
+                if let Some((x, y)) = sampled {
+                    self.scopes.sample_at(bus.tap(), state, x, y);
+                }
                 if meters {
                     monitors::draw_monitor_meters(ui, bus, width, bus_meters(state, bus));
                 }
