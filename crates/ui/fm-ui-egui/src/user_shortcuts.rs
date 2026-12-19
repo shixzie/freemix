@@ -29,21 +29,30 @@
 //! the server.
 
 use core::fmt::Write as _;
+use core::ops::{Deref, DerefMut};
 
 use egui::{Button, ComboBox, Event, Key, Modifiers, PointerButton, RichText, TextEdit, Ui};
 use fm_preset_file::shortcuts::{ShortcutImportError, ShortcutImportPlan, plan_shortcut_import};
 use fm_protocol::{
-    CueListSpec, CueListStatus, CueRunStatus, MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_NAME_BYTES,
-    MAX_SHORTCUT_OSC_BYTES, MAX_SHORTCUTS, ShortcutSpec, ShortcutStatus, WireCue, WireCueAction,
-    WireShortcutAction, WireShortcutCueOperation, WireShortcutKey,
+    MAX_SHORTCUT_ACTIONS, MAX_SHORTCUT_NAME_BYTES, MAX_SHORTCUT_OSC_BYTES, MAX_SHORTCUTS,
+    ShortcutSpec, ShortcutStatus, WireCueAction, WireShortcutAction, WireShortcutCueOperation,
+    WireShortcutKey,
 };
 use fm_types::{InputId, ProjectId};
+use fm_ui_model::device_workflow::{
+    self, ConsoleKey, DeviceRefusal, KeyStroke, ShortcutFireContext, ShortcutSaveContext,
+    resolve_shortcut_fire, resolve_shortcut_osc_fire, validate_shortcut_save,
+};
+pub use fm_ui_model::shortcut_workflow::ShortcutIntent;
+pub(crate) use fm_ui_model::shortcut_workflow::{AnswerScope, LocalRefusal, key_words};
+use fm_ui_model::{ControlGate, ControlPermission};
 
 use crate::{ConsoleKeymap, ConsoleStroke};
 
 use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::preset_files::PresetFileRequest;
+pub use crate::shortcut_keys::key_text;
 use crate::shortcut_keys::{MAX_KEY_OVERRIDES, ShortcutKeyOverrides};
 use crate::theme::{
     ACCENT_FILL, ERROR, accent_color, caption, empty_state, field_label, muted_color,
@@ -73,32 +82,12 @@ fn form_label(ui: &mut Ui, text: &str) {
     );
 }
 
-/// A project shortcut action. Studio maps each to one protocol command.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ShortcutIntent {
-    /// Creates or replaces one shortcut (`shortcut_set`): an undoable
-    /// project edit.
-    Set {
-        shortcut: u64,
-        spec: Box<ShortcutSpec>,
-    },
-    /// Deletes one shortcut (`shortcut_remove`): an undoable project edit.
-    Remove { shortcut: u64 },
-    /// Fires one shortcut (`shortcut_fire`): an operator control. The
-    /// console's selected input rides along in `targets` (RC-004), and an
-    /// OSC control's value in `value` (RC-004 dynamic values).
-    Fire {
-        shortcut: u64,
-        targets: fm_protocol::WireTargetBindings,
-        value: Option<fm_protocol::FireValue>,
-    },
-}
-
 // ---------------------------------------------------------------------------
 // Keys
 // ---------------------------------------------------------------------------
 
 /// A key the console handles itself, which no shortcut may take.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ReservedKey {
     pub(crate) key: Key,
@@ -110,6 +99,7 @@ pub(crate) struct ReservedKey {
     pub(crate) keys: &'static str,
 }
 
+#[cfg(test)]
 const fn reserved(
     key: Key,
     modifiers: Modifiers,
@@ -124,8 +114,11 @@ const fn reserved(
     }
 }
 
+#[cfg(test)]
 const NONE: Modifiers = Modifiers::NONE;
+#[cfg(test)]
 const CMD: Modifiers = Modifiers::COMMAND;
+#[cfg(test)]
 const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 
 /// Every key the console reads in every context (the help, preference,
@@ -134,6 +127,7 @@ const CMD_SHIFT: Modifiers = Modifiers::COMMAND.plus(Modifiers::SHIFT);
 /// lists them (a unit test there keeps the two in step), then the keys
 /// that move and press the keyboard focus. The active profile's keys
 /// ([`crate::console_keymap`]) are reserved besides these.
+#[cfg(test)]
 pub(crate) const RESERVED_KEYS: &[ReservedKey] = &[
     reserved(
         Key::Comma,
@@ -214,6 +208,29 @@ pub(crate) const RESERVED_KEYS: &[ReservedKey] = &[
 #[cfg(test)]
 pub(crate) const MIRRORED_KEYS: usize = RESERVED_KEYS.len() - 3;
 
+/// The shared model's stroke for an egui console stroke, when it names a
+/// key the model represents.
+fn model_stroke(stroke: ConsoleStroke) -> Option<KeyStroke> {
+    Some(KeyStroke {
+        key: ConsoleKey::from_name(stroke.key.name())?,
+        command: stroke.command,
+        shift: stroke.shift,
+        alt: stroke.alt,
+    })
+}
+
+/// The shared model's key map for an egui profile, skipping bindings on
+/// keys the model does not name; those keys are checked through the egui
+/// profile when needed.
+fn model_keymap(keymap: &ConsoleKeymap) -> Option<device_workflow::ConsoleKeymap> {
+    let bindings = keymap
+        .bindings()
+        .iter()
+        .filter_map(|(action, stroke)| Some((*action, model_stroke(*stroke)?)))
+        .collect();
+    device_workflow::ConsoleKeymap::from_bindings(bindings).ok()
+}
+
 /// The press a shortcut key stands for, as egui reports it on Linux and
 /// Windows (Ctrl is the command key).
 const fn press(key: &WireShortcutKey) -> Modifiers {
@@ -237,28 +254,30 @@ const fn pattern(key: &WireShortcutKey) -> Modifiers {
     }
 }
 
-/// The fixed console key a press of `named` with `pressed` modifiers
-/// reaches, by its reference text.
-fn fixed_key(named: Key, pressed: Modifiers) -> Option<&'static ReservedKey> {
-    RESERVED_KEYS.iter().find(|reserved| {
-        reserved.key == named
-            && if reserved.logical {
-                pressed.matches_logically(reserved.modifiers)
-            } else {
-                pressed.matches_exact(reserved.modifiers)
-            }
-    })
+/// An empty shared model key map, so [`device_workflow::reserved_by`]
+/// answers the fixed console keys (including the focus keys Space and
+/// Enter) without rebuilding the active profile.
+fn empty_model_keymap() -> &'static device_workflow::ConsoleKeymap {
+    static EMPTY: std::sync::LazyLock<device_workflow::ConsoleKeymap> =
+        std::sync::LazyLock::new(|| {
+            device_workflow::ConsoleKeymap::from_bindings(Vec::new())
+                .expect("an empty keymap is valid")
+        });
+    &EMPTY
 }
 
 /// The console key a shortcut key would shadow, by its reference text: a
 /// fixed console key, or a key of the active key profile `keymap`.
 #[must_use]
 pub(crate) fn reserved_by(key: &WireShortcutKey, keymap: &ConsoleKeymap) -> Option<String> {
+    // The shared model resolves the fixed console keys; the active profile
+    // answers through `ConsoleKeymap`, which uses the shared keymap model
+    // when its bindings are representable.
+    if let Some(reserved) = device_workflow::reserved_by(key, empty_model_keymap()) {
+        return Some(reserved);
+    }
     let named = Key::from_name(&key.key)?;
     let pressed = press(key);
-    if let Some(reserved) = fixed_key(named, pressed) {
-        return Some(reserved.keys.to_owned());
-    }
     keymap
         .action(named, pressed)
         .and_then(|action| keymap.stroke(action))
@@ -271,124 +290,13 @@ pub(crate) fn reserved_by(key: &WireShortcutKey, keymap: &ConsoleKeymap) -> Opti
 /// only while no control has focus.
 #[must_use]
 pub(crate) fn fixed_console_key(stroke: ConsoleStroke) -> Option<&'static str> {
-    if stroke.presses_focus() {
-        return None;
-    }
-    let pressed = Modifiers {
-        ctrl: stroke.command,
-        ..stroke.modifiers()
-    };
-    fixed_key(stroke.key, pressed).map(|reserved| reserved.keys)
-}
-
-/// `Ctrl+Shift+Alt+F9`, or a chord `Ctrl+K, 1`: a shortcut key's strokes
-/// as the keyboard reference writes a combination (see [`Locale::keys`] for
-/// the console's words); its scope is shown apart.
-#[must_use]
-pub fn key_text(key: &WireShortcutKey) -> String {
-    let mut text = stroke_text(key);
-    if let Some(then) = &key.then {
-        text.push_str(", ");
-        text.push_str(&stroke_text(then));
-    }
-    text
-}
-
-/// One stroke of a key: `Ctrl+Shift+Alt+F9`.
-fn stroke_text(key: &WireShortcutKey) -> String {
-    let mut text = String::new();
-    for (held, name) in [
-        (key.command, "Ctrl"),
-        (key.shift, "Shift"),
-        (key.alt, "Alt"),
-    ] {
-        if held {
-            text.push_str(name);
-            text.push('+');
-        }
-    }
-    text.push_str(&key.key);
-    text
-}
-
-/// Where a scoped key answers: one console panel, that panel's pop-out
-/// window, or one of the tool windows (Colour, Animation, Designer).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AnswerScope {
-    Panel(crate::dock::PanelId),
-    Window(crate::dock::PanelId),
-    Tool(crate::dock::ToolWindow),
-}
-
-impl AnswerScope {
-    /// Every scope the editor offers: each panel, then each panel's
-    /// window, then each tool window.
-    pub(crate) fn all() -> impl Iterator<Item = Self> {
-        crate::dock::PanelId::ALL
-            .into_iter()
-            .map(Self::Panel)
-            .chain(crate::dock::PanelId::ALL.into_iter().map(Self::Window))
-            .chain(crate::dock::ToolWindow::ALL.into_iter().map(Self::Tool))
-    }
-
-    /// The scope a key's `scope` names.
-    pub(crate) fn of(scope: &str) -> Option<Self> {
-        match scope.strip_suffix(fm_protocol::SHORTCUT_WINDOW_SUFFIX) {
-            Some(window) => crate::dock::PanelId::from_key(window)
-                .map(Self::Window)
-                .or_else(|| {
-                    crate::dock::ToolWindow::ALL
-                        .into_iter()
-                        .find(|tool| tool.key() == window)
-                        .map(Self::Tool)
-                }),
-            None => crate::dock::PanelId::from_key(scope).map(Self::Panel),
-        }
-    }
-
-    /// The key's `scope` text.
-    pub(crate) fn key(self) -> String {
-        let window = match self {
-            Self::Panel(panel) => return panel.key().to_owned(),
-            Self::Window(panel) => panel.key(),
-            Self::Tool(tool) => tool.key(),
-        };
-        format!("{window}{}", fm_protocol::SHORTCUT_WINDOW_SUFFIX)
-    }
-
-    /// The scope as the editor's picker names it.
-    fn label(self, l: Locale) -> String {
-        match self {
-            Self::Panel(panel) => l.text(panel.title()).to_owned(),
-            Self::Window(panel) => l.format(
-                Msg::UserShortcutScopeWindow,
-                &[("panel", Arg::Str(l.text(panel.title())))],
-            ),
-            Self::Tool(tool) => l.format(
-                Msg::UserShortcutScopeTool,
-                &[("tool", Arg::Str(l.text(tool.title())))],
-            ),
-        }
-    }
-
-    /// The picker's hover help for `scope` (`None` answers anywhere):
-    /// `general` for anywhere and a panel, else the window's own.
-    const fn hover(scope: Option<Self>, general: Msg) -> Msg {
-        match scope {
-            Some(Self::Window(_)) => Msg::UserShortcutScopeWindowHover,
-            Some(Self::Tool(_)) => Msg::UserShortcutScopeToolHover,
-            Some(Self::Panel(_)) | None => general,
-        }
-    }
-
-    /// The name the key's words give the scope's panel or window.
-    fn words(self, l: Locale) -> (Msg, &'static str) {
-        match self {
-            Self::Panel(panel) => (Msg::UserShortcutInPanel, l.text(panel.title())),
-            Self::Window(panel) => (Msg::UserShortcutInWindow, l.text(panel.title())),
-            Self::Tool(tool) => (Msg::UserShortcutInWindow, l.text(tool.title())),
-        }
-    }
+    let key = ConsoleKey::from_name(stroke.key.name())?;
+    device_workflow::fixed_console_key(KeyStroke {
+        key,
+        command: stroke.command,
+        shift: stroke.shift,
+        alt: stroke.alt,
+    })
 }
 
 /// The shortcut key name of a mouse button a shortcut may take: the
@@ -770,22 +678,55 @@ pub(crate) fn replicated(state: &StudioUiState) -> &[ShortcutStatus] {
         .map_or(&[][..], fm_ui_model::ProjectState::shortcuts)
 }
 
-/// The cue list a cue action list stands in for, so the cue GO's
-/// permission check applies to it.
-fn as_list(actions: Vec<WireCueAction>) -> CueListStatus {
-    CueListStatus {
-        id: 0,
-        spec: CueListSpec {
-            name: String::new(),
-            cues: vec![WireCue {
-                id: 1,
-                name: String::new(),
-                auto_follow: false,
-                actions,
-            }],
-        },
-        state: CueRunStatus::default(),
-    }
+/// The session gate the shortcut helpers use: connection, synchronized
+/// view, and session permissions, without switching transition in-flight
+/// state (shortcut fires follow the cue gate's session checks).
+fn shortcut_gate(state: &StudioUiState) -> ControlGate {
+    ControlGate::new(
+        state.connection_status,
+        state.view.is_some(),
+        state.permissions(),
+    )
+}
+
+/// Runs `f` over the shared shortcut fire context: the replicated shortcuts,
+/// cue lists, and scripts (hidden script sources treated as verb-less, as
+/// the cue chain permission scan does).
+fn with_shortcut_fire_context<R>(
+    state: &StudioUiState,
+    shortcuts: &[ShortcutStatus],
+    f: impl FnOnce(ShortcutFireContext<'_>) -> R,
+) -> R {
+    let project = state.project_state.as_ref();
+    let scripts = project.map_or(&[][..], fm_ui_model::ProjectState::scripts);
+    let sanitized: Vec<fm_protocol::ScriptStatus>;
+    let scripts = if scripts.iter().any(|script| script.source_hidden) {
+        sanitized = scripts
+            .iter()
+            .map(|script| {
+                if script.source_hidden {
+                    fm_protocol::ScriptStatus {
+                        spec: fm_protocol::ScriptSpec {
+                            source: String::new(),
+                            ..script.spec.clone()
+                        },
+                        ..script.clone()
+                    }
+                } else {
+                    script.clone()
+                }
+            })
+            .collect();
+        &sanitized
+    } else {
+        scripts
+    };
+    let context = ShortcutFireContext {
+        shortcuts,
+        cue_lists: project.map_or(&[][..], fm_ui_model::ProjectState::cue_lists),
+        scripts,
+    };
+    f(context)
 }
 
 /// Why this session may not fire `shortcut`, if it may not: the session's
@@ -794,37 +735,21 @@ fn as_list(actions: Vec<WireCueAction>) -> CueListStatus {
 /// GO, every cue the GO runs; for a script, every verb it holds).
 #[must_use]
 pub fn fire_block(state: &StudioUiState, shortcut: &ShortcutStatus) -> Option<&'static str> {
-    crate::cues::control_block(state).or_else(|| {
-        if !shortcut.spec.enabled {
-            return Some(Msg::UserShortcutReasonDisabled.en());
-        }
-        let project = state.project_state.as_ref()?;
-        let scripts = project.scripts();
-        match &shortcut.spec.action {
-            WireShortcutAction::Actions(actions) => {
-                crate::cues::chain_block(state, scripts, &as_list(actions.clone()), 1)
-            }
-            WireShortcutAction::Cue { list, operation } => {
-                let Some(found) = project.cue_lists().iter().find(|found| found.id == *list) else {
-                    return Some(Msg::UserShortcutReasonNoList.en());
-                };
-                match operation {
-                    WireShortcutCueOperation::Go { cue } => {
-                        let cue = cue.or(found.state.standby)?;
-                        crate::cues::chain_block(state, scripts, found, cue)
-                    }
-                    _ => None,
-                }
-            }
-            WireShortcutAction::Script { script } => {
-                if scripts.iter().any(|found| found.id == *script) {
-                    let run = vec![WireCueAction::RunScript { script: *script }];
-                    crate::cues::chain_block(state, scripts, &as_list(run), 1)
-                } else {
-                    Some(Msg::UserShortcutReasonNoScript.en())
-                }
-            }
-        }
+    let gate = shortcut_gate(state);
+    if let Some(refusal) = gate.control_refusal(ControlPermission::Transition) {
+        return Some(DeviceRefusal::Session(refusal).english());
+    }
+    if !shortcut.spec.enabled {
+        return Some(DeviceRefusal::ShortcutDisabled.english());
+    }
+    state.project_state.as_ref()?;
+    // A present value skips only the value gate: `fire_block` has always
+    // left the firing-control value to `value_block`.
+    let value = fm_protocol::FireValue::new(fm_protocol::FireValue::MAX)?;
+    with_shortcut_fire_context(state, core::slice::from_ref(shortcut), |context| {
+        resolve_shortcut_fire(gate, context, shortcut.id, None, Some(value))
+            .err()
+            .map(DeviceRefusal::english)
     })
 }
 
@@ -836,30 +761,13 @@ pub fn value_block(
     shortcut: &ShortcutStatus,
     value: Option<fm_protocol::FireValue>,
 ) -> Option<&'static str> {
-    let WireShortcutAction::Actions(actions) = &shortcut.spec.action else {
-        return None;
-    };
-    (value.is_none() && actions.iter().any(reads_fire_value))
-        .then(|| Msg::UserShortcutReasonNeedsValue.en())
-}
-
-/// Whether `action` takes its value from the firing control.
-fn reads_fire_value(action: &WireCueAction) -> bool {
-    matches!(
-        action,
-        WireCueAction::AudioGain {
-            gain: fm_protocol::CueGain::Fired { .. },
-            ..
-        }
-    )
+    device_workflow::value_block(shortcut, value).map(DeviceRefusal::english)
 }
 
 /// The shortcut OSC name `name` answers to.
 #[must_use]
 pub fn by_osc<'a>(shortcuts: &'a [ShortcutStatus], name: &str) -> Option<&'a ShortcutStatus> {
-    shortcuts
-        .iter()
-        .find(|shortcut| shortcut.spec.osc.as_deref() == Some(name))
+    device_workflow::by_osc(shortcuts, name)
 }
 
 /// Which other shortcut already uses `key`, if one does.
@@ -919,6 +827,52 @@ fn action_block(action: &WireShortcutAction) -> Option<&'static str> {
 /// limit.
 #[must_use]
 pub fn save_block(
+    state: &StudioUiState,
+    shortcuts: &[ShortcutStatus],
+    shortcut: u64,
+    spec: &ShortcutSpec,
+    dirty: bool,
+) -> Option<&'static str> {
+    let gate = shortcut_gate(state);
+    let locked = state
+        .view
+        .as_ref()
+        .is_some_and(|view| view.edit_locks.project);
+    let Some(keymap) = model_keymap(state.console_keymap()) else {
+        return save_block_unconverted(state, shortcuts, shortcut, spec, dirty);
+    };
+    let context = ShortcutSaveContext {
+        shortcuts,
+        keymap: &keymap,
+    };
+    let result = validate_shortcut_save(gate, locked, context, shortcut, spec, dirty);
+    // The shared model names fewer keys than egui (F13 and above); when the
+    // draft's key is one of those, answer its reservation through the egui
+    // profile at the point the shared validation passed the reserved-key
+    // check.
+    let egui_only_reserved = spec
+        .key
+        .as_ref()
+        .filter(|key| KeyStroke::from_wire(key).is_none())
+        .is_some_and(|key| reserved_by(key, state.console_keymap()).is_some());
+    let early = matches!(
+        &result,
+        Err(DeviceRefusal::Session(_)
+            | DeviceRefusal::ProjectLocked
+            | DeviceRefusal::ShortcutUnchanged
+            | DeviceRefusal::ShortcutInvalidName)
+    );
+    let result = if egui_only_reserved && !early {
+        Err(DeviceRefusal::ShortcutKeyReserved)
+    } else {
+        result
+    };
+    result.err().map(DeviceRefusal::english)
+}
+
+/// The save gate over the egui profile directly, when the profile cannot be
+/// represented in the shared key map.
+fn save_block_unconverted(
     state: &StudioUiState,
     shortcuts: &[ShortcutStatus],
     shortcut: u64,
@@ -1049,145 +1003,33 @@ pub fn import_plan(
 // The window
 // ---------------------------------------------------------------------------
 
-/// The window's open state and the draft being edited.
-#[allow(clippy::struct_excessive_bools)] // the open window and its two captures
+/// The window's shared draft state and the host file requests it owns.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ShortcutsWindow {
-    pub(crate) open: bool,
-    /// The shortcut the draft edits; a new shortcut's id until it is saved.
-    pub(crate) selected: Option<u64>,
-    pub(crate) draft: Option<ShortcutSpec>,
-    /// The replicated definition the draft was loaded from (`None` for a
-    /// new shortcut), so an unchanged draft follows the project.
-    loaded: Option<ShortcutSpec>,
-    /// Whether the next key press binds the draft's key.
-    pub(crate) capturing: bool,
-    /// Whether that capture binds the key's second stroke (a chord).
-    pub(crate) capturing_then: bool,
-    /// The last capture pressed a key a shortcut cannot name.
-    unsupported: bool,
-    /// Whether the next key press binds the selected shortcut's key on
-    /// this console.
-    pub(crate) capturing_local: bool,
-    /// Whether that capture binds the console key's second stroke (a
-    /// chord).
-    pub(crate) capturing_local_then: bool,
-    /// Why the last console key capture bound nothing.
-    pub(crate) local_refusal: Option<LocalRefusal>,
-    /// The `.fmshortcuts` path typed in the set file row.
-    pub(crate) file_path: String,
+    core: fm_ui_model::shortcut_workflow::ShortcutsWindow,
     /// Set exports and imports waiting for the host.
     pub(crate) file_requests: Vec<PresetFileRequest>,
 }
 
 impl ShortcutsWindow {
-    /// Edits `shortcut` (or nothing when the project has none).
-    pub(crate) fn select(&mut self, shortcuts: &[ShortcutStatus], shortcut: Option<u64>) {
-        let found = shortcut.and_then(|id| shortcuts.iter().find(|found| found.id == id));
-        self.selected = found.map(|found| found.id);
-        self.draft = found.map(|found| found.spec.clone());
-        self.loaded.clone_from(&self.draft);
-        self.capturing = false;
-        self.capturing_then = false;
-        self.unsupported = false;
-        self.capturing_local = false;
-        self.capturing_local_then = false;
-        self.local_refusal = None;
+    /// Whether the window is open (available in const dialog gates).
+    #[must_use]
+    pub(crate) const fn is_open(&self) -> bool {
+        self.core.open
     }
+}
 
-    /// Starts a new draft under the next free id (the lowest free one once
-    /// the largest id is taken): cue actions, none yet.
-    pub(crate) fn new_draft(&mut self, l: Locale, shortcuts: &[ShortcutStatus]) {
-        let taken = |id: u64| shortcuts.iter().any(|found| found.id == id);
-        let next = shortcuts
-            .iter()
-            .map(|found| found.id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .or_else(|| (1..=u64::MAX).find(|id| !taken(*id)))
-            .unwrap_or(1);
-        self.selected = Some(next);
-        self.draft = Some(ShortcutSpec {
-            name: l.format(Msg::IdKindShortcut, &[("id", Arg::Plain(next))]),
-            enabled: true,
-            key: None,
-            osc: None,
-            action: WireShortcutAction::Actions(Vec::new()),
-        });
-        self.loaded = None;
-        self.capturing = false;
-        self.capturing_then = false;
-        self.unsupported = false;
-        self.capturing_local = false;
-        self.capturing_local_then = false;
-        self.local_refusal = None;
+impl Deref for ShortcutsWindow {
+    type Target = fm_ui_model::shortcut_workflow::ShortcutsWindow;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
     }
+}
 
-    /// Starts a new draft that puts `input` on Preview when fired: the
-    /// first step of an alias's or any input's independent shortcut
-    /// (IN-024). The operator sets the key or OSC name and saves.
-    pub(crate) fn new_input_draft(
-        &mut self,
-        l: Locale,
-        shortcuts: &[ShortcutStatus],
-        input: InputId,
-        input_name: &str,
-    ) {
-        self.new_draft(l, shortcuts);
-        let Some(draft) = &mut self.draft else {
-            return;
-        };
-        draft.name = l.format(Msg::InputShortcutName, &[("name", Arg::Str(input_name))]);
-        draft.action = WireShortcutAction::Actions(vec![WireCueAction::Preview {
-            input: fm_protocol::WireInputTarget::Fixed(fm_protocol::WireInputId::from_domain(
-                input,
-            )),
-        }]);
-    }
-
-    /// Whether the draft differs from what it was loaded from.
-    pub(crate) fn dirty(&self) -> bool {
-        self.draft != self.loaded
-    }
-
-    /// Keeps the draft in step with the replicated shortcuts: an unchanged
-    /// draft follows its shortcut, a removed one moves to the first, and a
-    /// just-saved draft becomes the loaded one.
-    pub(crate) fn follow(&mut self, shortcuts: &[ShortcutStatus]) {
-        let Some(id) = self.selected else {
-            if let Some(first) = shortcuts.first() {
-                self.select(shortcuts, Some(first.id));
-            }
-            return;
-        };
-        let replicated = shortcuts
-            .iter()
-            .find(|found| found.id == id)
-            .map(|found| found.spec.clone());
-        if self.loaded == replicated {
-            return;
-        }
-        match (&self.loaded, replicated) {
-            (Some(_), None) => {
-                let first = shortcuts.first().map(|found| found.id);
-                self.select(shortcuts, first);
-            }
-            (_, Some(replicated)) if Some(&replicated) == self.draft.as_ref() => {
-                self.loaded = Some(replicated);
-            }
-            (Some(_), Some(_)) if !self.dirty() => {
-                let (capturing, capturing_then) = (self.capturing, self.capturing_then);
-                let (capturing_local, capturing_local_then) =
-                    (self.capturing_local, self.capturing_local_then);
-                self.select(shortcuts, Some(id));
-                self.capturing = capturing;
-                self.capturing_then = capturing_then;
-                self.capturing_local = capturing_local;
-                self.capturing_local_then = capturing_local_then;
-            }
-            _ => {}
-        }
+impl DerefMut for ShortcutsWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
     }
 }
 
@@ -1237,8 +1079,9 @@ impl StudioShell {
         if window.capturing {
             match context.input_mut(|input| capture(&mut input.events)) {
                 Some(Captured::Key(stroke)) => {
+                    let then = window.capturing_then;
                     if let Some(draft) = &mut window.draft {
-                        draft.key = Some(match (draft.key.take(), window.capturing_then) {
+                        draft.key = Some(match (draft.key.take(), then) {
                             // The second stroke of a chord.
                             (Some(mut key), true) => {
                                 key.then = Some(Box::new(stroke));
@@ -1414,6 +1257,7 @@ impl StudioShell {
             crate::dock::ToolWindow::Color => self.color.open,
             crate::dock::ToolWindow::Animation => self.animation.open,
             crate::dock::ToolWindow::Designer => self.designer.open,
+            crate::dock::ToolWindow::Scopes => self.scopes.open,
         }
     }
 
@@ -1423,6 +1267,7 @@ impl StudioShell {
             crate::dock::ToolWindow::Color => self.color_owns_keyboard(),
             crate::dock::ToolWindow::Animation => self.animation_owns_keyboard(),
             crate::dock::ToolWindow::Designer => self.designer_owns_keyboard(),
+            crate::dock::ToolWindow::Scopes => false,
         }
     }
 
@@ -1528,6 +1373,19 @@ impl StudioShell {
         }
     }
 
+    /// Announces why `found` cannot fire, in the console language.
+    fn announce_shortcut_not_fired(&mut self, found: &ShortcutStatus, reason: &'static str) {
+        let l = self.locale;
+        let message = l.format(
+            Msg::UserShortcutNotFired,
+            &[
+                ("name", Arg::Str(&found.spec.name)),
+                ("reason", Arg::Str(l.tr(reason))),
+            ],
+        );
+        self.toasts.push(ToastKind::Error, message);
+    }
+
     /// The intent that fires `shortcut` with the firing control's `value`,
     /// or `None` after announcing why this session cannot.
     fn user_shortcut_intent(
@@ -1536,25 +1394,21 @@ impl StudioShell {
         shortcut: u64,
         value: Option<fm_protocol::FireValue>,
     ) -> Option<StudioIntent> {
-        let found = replicated(state)
-            .iter()
-            .find(|found| found.id == shortcut)?;
-        match fire_block(state, found).or_else(|| value_block(found, value)) {
-            None => Some(StudioIntent::Shortcut(ShortcutIntent::Fire {
-                shortcut,
-                targets: fm_protocol::WireTargetBindings::default(),
-                value,
+        let shortcuts = replicated(state);
+        let found = shortcuts.iter().find(|found| found.id == shortcut)?;
+        let gate = shortcut_gate(state);
+        let resolved = with_shortcut_fire_context(state, shortcuts, |context| {
+            resolve_shortcut_fire(gate, context, shortcut, None, value)
+        });
+        match resolved {
+            Ok(intent) => Some(StudioIntent::Shortcut(ShortcutIntent::Fire {
+                shortcut: intent.shortcut,
+                targets: intent.targets,
+                value: intent.value,
             })),
-            Some(reason) => {
-                let l = self.locale;
-                let message = l.format(
-                    Msg::UserShortcutNotFired,
-                    &[
-                        ("name", Arg::Str(&found.spec.name)),
-                        ("reason", Arg::Str(l.tr(reason))),
-                    ],
-                );
-                self.toasts.push(ToastKind::Error, message);
+            Err(DeviceRefusal::ShortcutMissing) => None,
+            Err(refusal) => {
+                self.announce_shortcut_not_fired(found, refusal.english());
                 None
             }
         }
@@ -1573,10 +1427,26 @@ impl StudioShell {
         name: &str,
         value: Option<fm_protocol::FireValue>,
     ) -> Option<StudioIntent> {
-        let shortcut = by_osc(replicated(state), name)?.id;
-        let mut intent = self.user_shortcut_intent(state, shortcut, value)?;
-        crate::selection::bind(self.selected_input, core::slice::from_mut(&mut intent));
-        Some(intent)
+        let shortcuts = replicated(state);
+        let gate = shortcut_gate(state);
+        let selected = self.selected_input;
+        let resolved = with_shortcut_fire_context(state, shortcuts, |context| {
+            resolve_shortcut_osc_fire(gate, context, name, selected, value)
+        });
+        match resolved {
+            Ok(intent) => Some(StudioIntent::Shortcut(ShortcutIntent::Fire {
+                shortcut: intent.shortcut,
+                targets: intent.targets,
+                value: intent.value,
+            })),
+            Err(DeviceRefusal::ShortcutMissing) => None,
+            Err(refusal) => {
+                if let Some(found) = by_osc(shortcuts, name) {
+                    self.announce_shortcut_not_fired(found, refusal.english());
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1823,37 +1693,6 @@ fn draw_list(
 // ---------------------------------------------------------------------------
 // This console's key
 // ---------------------------------------------------------------------------
-
-/// Why a console key capture bound nothing.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum LocalRefusal {
-    /// A key a shortcut cannot name.
-    Unsupported,
-    /// One of the console's own keys, by its reference text.
-    Reserved(String),
-    /// The key another shortcut already answers here.
-    Taken(String),
-    /// The console keeps [`MAX_KEY_OVERRIDES`] overrides already.
-    Limit,
-}
-
-/// A key in the console's words with the panel or window it answers in, marked
-/// when it is this console's own.
-fn key_words(l: Locale, key: &WireShortcutKey, local: bool) -> String {
-    let mut keys = l.keys(&key_text(key));
-    if let Some(scope) = key.scope.as_deref().and_then(AnswerScope::of) {
-        let (message, panel) = scope.words(l);
-        keys = l.format(
-            message,
-            &[("keys", Arg::Str(&keys)), ("panel", Arg::Str(panel))],
-        );
-    }
-    if local {
-        l.format(Msg::UserShortcutListLocal, &[("keys", Arg::Str(&keys))])
-    } else {
-        keys
-    }
-}
 
 /// What a console key capture for `shortcut` binds: the key, or why it
 /// binds nothing; `None` for Esc (nothing changes).

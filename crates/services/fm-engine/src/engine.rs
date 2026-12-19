@@ -586,6 +586,13 @@ pub enum EngineCommand {
     /// Edits one layer of a scene live (SW-006; see
     /// [`crate::EngineSceneLayerEdit`]). A project edit.
     SceneLayer(crate::EngineSceneLayerEdit),
+    /// Sets one scene's authored flatten mode (SW-018, Protocol 2.197). A
+    /// padlocked, undoable project edit, undone by restoring the previous
+    /// mode.
+    SetSceneFlatten {
+        scene: fm_types::SceneId,
+        mode: fm_model::SceneFlattenMode,
+    },
     /// Labels a mixer strip, assigns it to a group, renames a group (project
     /// edits), or moves a group fader or mute (a live operation) (AU-001;
     /// see [`crate::EngineAudioMixerEdit`]).
@@ -612,6 +619,11 @@ pub enum EngineCommand {
     /// undoable project edit.
     SetSafeAreaGuides {
         guides: fm_model::SafeAreaGuideSelection,
+    },
+    /// Replaces the persisted scope monitor session (SW-010). A padlocked,
+    /// undoable project edit.
+    SetScopeMonitor {
+        settings: fm_types::ScopeMonitorSettings,
     },
     /// Configures (`Some`) or clears (`None`) one fullscreen display output
     /// slot (OR-011). A project edit, undone by restoring the slot's
@@ -1031,6 +1043,13 @@ pub enum EngineEvent {
     /// A live scene layer edit (or its undo or redo) was accepted (SW-006);
     /// the scene afterwards is read from [`ShowState::scene`].
     SceneLayoutChanged(crate::EngineSceneLayerEdit),
+    /// One scene's authored flatten mode changed, including through an undo
+    /// or redo (SW-018, Protocol 2.197); it is read from
+    /// [`ShowState::scene`].
+    SceneFlattenChanged {
+        scene: fm_types::SceneId,
+        mode: fm_model::SceneFlattenMode,
+    },
     /// A mixer label, group, or group level edit (or its undo or redo) was
     /// accepted (AU-001); the mixer afterwards is read from [`ShowState`].
     AudioMixerChanged(crate::EngineAudioMixerEdit),
@@ -1054,6 +1073,11 @@ pub enum EngineEvent {
     /// undo or redo (SW-014).
     SafeAreaGuidesChanged {
         guides: fm_model::SafeAreaGuideSelection,
+    },
+    /// The persisted scope monitor session changed, including through an
+    /// undo or redo (SW-010).
+    ScopeMonitorChanged {
+        settings: fm_types::ScopeMonitorSettings,
     },
     /// A display output slot was configured or cleared (or the edit was
     /// undone or redone) (OR-011); the slot afterwards is read from
@@ -5146,6 +5170,22 @@ impl EngineMutation {
                 target_frame: self.target_frame,
             });
         }
+        if let EngineCommand::SetSceneFlatten { scene, mode } = self.command {
+            if !state.set_scene_flatten_mode(scene, mode) {
+                return Err(Rejection::new(
+                    RejectionCode::NotFound,
+                    format!("show does not contain scene {scene}"),
+                )
+                .with_reason(fm_command::RefusalReason::UnknownId {
+                    kind: fm_command::IdKind::Scene,
+                    id: scene.get().get(),
+                }));
+            }
+            events.push(EngineEvent::SceneFlattenChanged { scene, mode });
+            return Ok(EngineAcceptance {
+                target_frame: self.target_frame,
+            });
+        }
         if let EngineCommand::AudioMixer(edit) = self.command {
             crate::audio_mixer::apply(state, &edit)?;
             events.push(EngineEvent::AudioMixerChanged(edit));
@@ -5212,6 +5252,28 @@ impl EngineMutation {
         if let EngineCommand::SetSafeAreaGuides { guides } = self.command {
             state.set_safe_area_guides(guides);
             events.push(EngineEvent::SafeAreaGuidesChanged { guides });
+            return Ok(EngineAcceptance {
+                target_frame: self.target_frame,
+            });
+        }
+        if let EngineCommand::SetScopeMonitor { settings } = self.command {
+            if !settings.is_valid() {
+                return Err(Rejection::new(
+                    RejectionCode::InvalidCommand,
+                    "scope monitor settings are invalid".to_owned(),
+                ));
+            }
+            if let fm_types::ScopeMonitorPoint::Input(input) = settings.point
+                && !state.inputs().contains(&input)
+            {
+                return Err(Rejection::new(
+                    RejectionCode::NotFound,
+                    format!("show does not contain input {input}"),
+                )
+                .with_reason(crate::error::unknown_input_reason(input)));
+            }
+            state.set_scope_monitor(settings);
+            events.push(EngineEvent::ScopeMonitorChanged { settings });
             return Ok(EngineAcceptance {
                 target_frame: self.target_frame,
             });
@@ -5853,11 +5915,13 @@ impl EngineMutation {
             | EngineCommand::TitleExposure(_)
             | EngineCommand::SceneAnimation(_)
             | EngineCommand::SceneLayer(_)
+            | EngineCommand::SetSceneFlatten { .. }
             | EngineCommand::AudioMixer(_)
             | EngineCommand::SetFadeToBlackOutput { .. }
             | EngineCommand::SetFadeToBlackOutputDuration { .. }
             | EngineCommand::SetFadeToBlackCurve { .. }
             | EngineCommand::SetSafeAreaGuides { .. }
+            | EngineCommand::SetScopeMonitor { .. }
             | EngineCommand::SetDisplayOutput { .. }
             | EngineCommand::SetLogicalOutput { .. }
             | EngineCommand::SetSecondaryMix { .. }
@@ -6592,6 +6656,7 @@ fn apply_runtime(
             | EngineCommand::TitleExposure(_)
             | EngineCommand::SceneAnimation(_)
             | EngineCommand::SceneLayer(_)
+            | EngineCommand::SetSceneFlatten { .. }
             | EngineCommand::AudioMixer(_)
             | EngineCommand::SetDisplayOutput { .. }
             | EngineCommand::SetLogicalOutput { .. }
@@ -6638,6 +6703,9 @@ fn apply_runtime(
         return switcher.apply(SwitcherCommand::SetFadeToBlackCurve(curve));
     }
     if matches!(command, EngineCommand::SetSafeAreaGuides { .. }) {
+        return Ok(Vec::new());
+    }
+    if matches!(command, EngineCommand::SetScopeMonitor { .. }) {
         return Ok(Vec::new());
     }
     if let EngineCommand::InputLifecycle(edit) = &command {
@@ -6704,6 +6772,9 @@ fn apply_runtime(
         }
         EngineCommand::SetSafeAreaGuides { .. } => {
             unreachable!("safe-area edits return before switcher command mapping")
+        }
+        EngineCommand::SetScopeMonitor { .. } => {
+            unreachable!("scope-monitor edits return before switcher command mapping")
         }
         EngineCommand::SelectPreview(input) => SwitcherCommand::SelectPreview(input),
         EngineCommand::Cut => SwitcherCommand::Cut,
@@ -6816,6 +6887,7 @@ fn apply_runtime(
         | EngineCommand::TitleExposure(_)
         | EngineCommand::SceneAnimation(_)
         | EngineCommand::SceneLayer(_)
+        | EngineCommand::SetSceneFlatten { .. }
         | EngineCommand::AudioMixer(_)
         | EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
@@ -7030,11 +7102,13 @@ fn runtime_transition_kind(show: &ShowState, command: &EngineCommand) -> Option<
         | EngineCommand::TitleExposure(_)
         | EngineCommand::SceneAnimation(_)
         | EngineCommand::SceneLayer(_)
+        | EngineCommand::SetSceneFlatten { .. }
         | EngineCommand::AudioMixer(_)
         | EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
         | EngineCommand::SetFadeToBlackCurve { .. }
         | EngineCommand::SetSafeAreaGuides { .. }
+        | EngineCommand::SetScopeMonitor { .. }
         | EngineCommand::SetDisplayOutput { .. }
         | EngineCommand::SetLogicalOutput { .. }
         | EngineCommand::SetSecondaryMix { .. }
@@ -7088,11 +7162,13 @@ fn refused_during_transition(command: &EngineCommand) -> bool {
         && !matches!(command, EngineCommand::TitleAnimation(_))
         && !matches!(command, EngineCommand::SceneAnimation(_))
         && !matches!(command, EngineCommand::SceneLayer(_))
+        && !matches!(command, EngineCommand::SetSceneFlatten { .. })
         && !matches!(command, EngineCommand::AudioMixer(_))
         && !matches!(command, EngineCommand::SetFadeToBlackOutput { .. })
         && !matches!(command, EngineCommand::SetFadeToBlackOutputDuration { .. })
         && !matches!(command, EngineCommand::SetFadeToBlackCurve { .. })
         && !matches!(command, EngineCommand::SetSafeAreaGuides { .. })
+        && !matches!(command, EngineCommand::SetScopeMonitor { .. })
         && !matches!(command, EngineCommand::SetDisplayOutput { .. })
         && !matches!(command, EngineCommand::SetLogicalOutput { .. })
         && !matches!(command, EngineCommand::SetSecondaryMix { .. })

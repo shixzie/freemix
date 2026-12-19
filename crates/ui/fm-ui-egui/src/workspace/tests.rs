@@ -797,7 +797,7 @@ fn esc_cancels_a_manual_transition_before_it_restores_tiles() {
     frame(&context, &mut shell, &state, Vec::new());
     let (intents, _) = frame_at(&context, &mut shell, &state, SCREEN, escape());
     assert!(
-        intents.contains(&StudioIntent::CancelManualTransition),
+        intents.contains(&StudioIntent::cancel_manual_transition()),
         "{intents:?}"
     );
     assert_eq!(shell.dock_ui.maximized, Some(PanelId::Program));
@@ -1520,6 +1520,7 @@ fn tool_window_id(tool: ToolWindow) -> Id {
         ToolWindow::Color => "studio-color-window",
         ToolWindow::Animation => "studio-animation-window",
         ToolWindow::Designer => "studio-designer-window",
+        ToolWindow::Scopes => "studio-scopes-window",
     })
 }
 
@@ -1528,6 +1529,7 @@ fn open_tool(shell: &mut StudioShell, tool: ToolWindow) {
         ToolWindow::Color => shell.open_color(None),
         ToolWindow::Animation => shell.open_animation(None),
         ToolWindow::Designer => shell.open_designer(None),
+        ToolWindow::Scopes => shell.open_scopes(),
     }
 }
 

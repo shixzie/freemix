@@ -22,9 +22,13 @@
 
 use egui::{Button, Color32, ComboBox, RichText, ScrollArea, Sense, Ui, Vec2};
 use fm_protocol::{
-    WebAccessAction, WebAccessMessage, WebAccessRefusal, WebCertProblem, WebDeviceEntry,
-    WebDeviceRole, WebGatewayStatus, WebTrust,
+    WebAccessAction, WebAccessMessage, WebDeviceEntry, WebDeviceRole, WebGatewayStatus, WebTrust,
 };
+pub(crate) use fm_ui_model::web_access_workflow::{
+    POLL_SECONDS, WebAccessWindow, chosen_url, grouped_code, problem_message, reach_urls,
+    refusal_message, role_message, trust_message, when,
+};
+use fm_ui_model::web_access_workflow::{action_allowed, block_reason as model_block_reason};
 use qrcodegen::{QrCode, QrCodeEcc};
 
 use crate::gating::Hint;
@@ -36,129 +40,12 @@ use crate::theme::{
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 720.0;
-/// How often the open window asks for the gateway status, in seconds.
-pub(crate) const POLL_SECONDS: f64 = 1.0;
 /// The QR code's side, in points.
 const QR_SIDE: f32 = 208.0;
 /// Light modules around the code, as the QR specification asks.
 const QR_QUIET_ZONE: i32 = 4;
 /// The smaller QR codes of the address and certificate cards, in points.
 const SMALL_QR_SIDE: f32 = 160.0;
-
-/// The window's open state, the role the next pairing grants, and when it
-/// last asked for the status.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WebAccessWindow {
-    pub(crate) open: bool,
-    pub(crate) role: WebDeviceRole,
-    /// The egui time of the latest status poll, in milliseconds.
-    last_poll_ms: Option<u64>,
-    /// The address the reach card shows as a QR code (the mDNS one, else
-    /// the main one, when none was picked or the picked one is gone).
-    pub(crate) reach: Option<String>,
-    /// Whether the certificate install card is expanded.
-    pub(crate) install_open: bool,
-}
-
-impl Default for WebAccessWindow {
-    fn default() -> Self {
-        Self {
-            open: false,
-            role: WebDeviceRole::Operator,
-            last_poll_ms: None,
-            reach: None,
-            install_open: false,
-        }
-    }
-}
-
-impl WebAccessWindow {
-    /// Whether a status poll is due at `now_seconds` (egui time); records it
-    /// when it is.
-    pub(crate) fn poll_due(&mut self, now_seconds: f64) -> bool {
-        // Whole milliseconds keep the window state comparable.
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let now_ms = (now_seconds.max(0.0) * 1_000.0) as u64;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let period_ms = (POLL_SECONDS * 1_000.0) as u64;
-        let due = self
-            .last_poll_ms
-            .is_none_or(|last| now_ms.saturating_sub(last) >= period_ms);
-        if due {
-            self.last_poll_ms = Some(now_ms);
-        }
-        due
-    }
-}
-
-/// The catalog message wording a refusal for the operator.
-#[must_use]
-pub(crate) const fn refusal_message(refusal: WebAccessRefusal) -> Msg {
-    match refusal {
-        WebAccessRefusal::PermissionDenied => Msg::WebAccessRefusedPermission,
-        WebAccessRefusal::WebSession => Msg::WebAccessRefusedWebSession,
-        WebAccessRefusal::Unavailable => Msg::WebAccessRefusedUnavailable,
-        WebAccessRefusal::UnknownDevice => Msg::WebAccessRefusedUnknownDevice,
-        WebAccessRefusal::TooManyDevices => Msg::WebAccessRefusedTooMany,
-        WebAccessRefusal::StorageFailed => Msg::WebAccessRefusedStorage,
-    }
-}
-
-/// The trust's label in the gateway card.
-#[must_use]
-pub(crate) const fn trust_message(trust: WebTrust) -> Msg {
-    match trust {
-        WebTrust::Plain => Msg::WebAccessTrustPlain,
-        WebTrust::LocalCa => Msg::WebAccessTrustLocalCa,
-        WebTrust::Operator => Msg::WebAccessTrustOperator,
-    }
-}
-
-/// The catalog message explaining a certificate problem.
-#[must_use]
-pub(crate) const fn problem_message(problem: WebCertProblem) -> Msg {
-    match problem {
-        WebCertProblem::ReloadFailed => Msg::WebAccessProblemReloadFailed,
-        WebCertProblem::HostMismatch => Msg::WebAccessProblemHostMismatch,
-        WebCertProblem::Expiring => Msg::WebAccessProblemExpiring,
-    }
-}
-
-/// Every address that reaches the pages: the advertised mDNS one first,
-/// then the main one, then the others.
-#[must_use]
-pub(crate) fn reach_urls(gateway: &WebGatewayStatus) -> Vec<&str> {
-    let mut urls: Vec<&str> = Vec::with_capacity(gateway.urls.len() + 1);
-    urls.extend(gateway.mdns_url());
-    urls.push(gateway.url.as_str());
-    for url in &gateway.urls {
-        if !urls.contains(&url.as_str()) {
-            urls.push(url);
-        }
-    }
-    urls
-}
-
-/// The address the reach card shows: the picked one while it is listed,
-/// else the first of [`reach_urls`].
-#[must_use]
-pub(crate) fn chosen_url<'a>(picked: Option<&str>, gateway: &'a WebGatewayStatus) -> &'a str {
-    let urls = reach_urls(gateway);
-    picked
-        .and_then(|picked| urls.iter().copied().find(|url| *url == picked))
-        .unwrap_or(urls[0])
-}
-
-/// The role's label in the role picker and the device table.
-#[must_use]
-pub(crate) const fn role_message(role: WebDeviceRole) -> Msg {
-    match role {
-        WebDeviceRole::Viewer => Msg::WebAccessRoleViewer,
-        WebDeviceRole::Audio => Msg::WebAccessRoleAudio,
-        WebDeviceRole::Operator => Msg::WebAccessRoleOperator,
-        WebDeviceRole::Graphics => Msg::WebAccessRoleGraphics,
-    }
-}
 
 /// The latest web access answer, if the daemon gave one.
 fn answer(state: &StudioUiState) -> Option<&WebAccessMessage> {
@@ -169,63 +56,14 @@ fn answer(state: &StudioUiState) -> Option<&WebAccessMessage> {
 /// first, then the daemon's answer (none yet, refused, or no gateway).
 #[must_use]
 pub fn web_access_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled() || state.view.is_none() {
-        // Not connected or not synchronized: the session gate names why
-        // before any permission.
-        return Some(crate::gating::unavailable_reason(
-            state,
-            crate::gating::Capability::EditProject,
-        ));
-    }
-    let Some(answer) = answer(state) else {
-        return Some(Msg::WebAccessReasonNoAnswer.en());
-    };
-    if answer.gateway.is_some() {
-        return None;
-    }
-    Some(match answer.refusal {
-        Some(refusal @ (WebAccessRefusal::PermissionDenied | WebAccessRefusal::WebSession)) => {
-            refusal_message(refusal).en()
-        }
-        _ => Msg::WebAccessReasonNoGateway.en(),
-    })
+    model_block_reason(state.control_gate(), answer(state))
 }
 
 /// The intent that performs `action`, when web access can be managed.
 #[must_use]
 pub fn web_access_intent(state: &StudioUiState, action: WebAccessAction) -> Option<StudioIntent> {
-    if matches!(action, WebAccessAction::Status) {
-        return state
-            .connection_status
-            .controls_enabled()
-            .then_some(StudioIntent::WebAccess(action));
-    }
-    web_access_block_reason(state)
-        .is_none()
+    action_allowed(state.control_gate(), answer(state), &action)
         .then_some(StudioIntent::WebAccess(action))
-}
-
-/// `042 137`: the code in two groups of three for reading aloud.
-#[must_use]
-pub(crate) fn grouped_code(code: &str) -> String {
-    if code.len() == 6 && code.is_ascii() {
-        format!("{} {}", &code[..3], &code[3..])
-    } else {
-        code.to_owned()
-    }
-}
-
-/// `Oct 14, 2026, 09:41:07 UTC` for Unix milliseconds.
-fn when(l: Locale, unix_ms: u64) -> String {
-    let seconds = unix_ms / 1_000;
-    let days = i64::try_from(seconds / 86_400).unwrap_or(i64::MAX);
-    l.format(
-        Msg::WebAccessWhen,
-        &[
-            ("date", Arg::Str(&l.date(days))),
-            ("time", Arg::Str(&l.time_of_day(seconds))),
-        ],
-    )
 }
 
 impl StudioShell {
@@ -257,8 +95,7 @@ impl StudioShell {
             |ui| draw_contents(ui, state, window, intents),
         );
         if close {
-            self.web_access.open = false;
-            self.web_access.last_poll_ms = None;
+            self.web_access.close();
         }
     }
 }

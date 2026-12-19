@@ -2506,9 +2506,11 @@ Protocol 2.70 adds key/fill keys and matte refinements to scene layers
 (SW-008, schema 61).
 
 - A layer key is now `chroma`, `luma`, or `fill`: a key/fill key takes its
-  matte from another input's picture (`key_input`, an input of the show
-  that renders no scene), from its luma or its alpha (`channel`), shaped by
-  `low`, `high`, `softness`, and `invert` like a luma key. Every key also
+  matte from another input's picture (`key_input`, an input of the show;
+  since Protocol 2.194 a Scene input or an alias ending at one is allowed
+  when it does not make the keyed scene draw itself), from its luma or its
+  alpha (`channel`), shaped by `low`, `high`, `softness`, and `invert` like
+  a luma key. Every key also
   carries a refinement: `clip_black < clip_white` (bytes), `choke` in
   `-8..=8` (positive shrinks the kept area, negative grows it),
   `edge_softness` in `0..=8` pixels (a box mean over the matte), and
@@ -2519,9 +2521,9 @@ Protocol 2.70 adds key/fill keys and matte refinements to scene layers
   kind takes the refinement fields `clip_black`, `clip_white`, `choke`,
   `edge_softness`, `despill`, `despill_strength` (all required). A key
   input that does not exist is refused `not_found` (field `key`,
-  `unknown_input`); one that renders a scene `invalid_command` (field `key`,
-  `scene_key_input`). An added layer's key input is checked the same way
-  (field `spec`).
+  `unknown_input`); one that would make the keyed scene draw itself
+  `invalid_command` (field `key`, issue `source_cycle`, Protocol 2.194). An
+  added layer's key input is checked the same way (field `spec`).
 - In the layout encoding each key is followed by
   `refine = clip_black clip_white (bytes) choke (zigzag) edge_softness
   despill (0 off, 1 green, 2 blue) strength (bytes)`, and key kind `2` is
@@ -4137,10 +4139,11 @@ schema 81).
 
 - A `scope` may also name one of Studio's tool windows, the tool's name
   followed by `-window`: `color-window` (the Colour window),
-  `animation-window` (the keyframe Animation editor), or `designer-window`
-  (the scene Designer), as in `K.1.0.0@color-window`. The key answers only
-  while that window has the focus. A tool has no panel scope: `@color`
-  and any other name are refused.
+  `animation-window` (the keyframe Animation editor), `designer-window`
+  (the scene Designer), or `scopes-window` (the live scope monitor), as in
+  `K.1.0.0@color-window`. The key answers only while that window has the
+  focus. A tool has no panel scope: `@color` and any other name are
+  refused.
 - A tool window scope overlaps only itself and an unscoped key: `F9` and
   `F9@color-window` clash; `F9@color-window`, `F9@animation-window`,
   `F9@mixer`, and `F9@mixer-window` do not.
@@ -5218,6 +5221,146 @@ restart. Studio's File ▸ Project switch dialog offers permission-gated
 field, English and Spanish hover help, a pending state, the target identity
 and revision outcome, and typed `code: message` refusals; the worker sends the
 same request on raw TCP and reconnects for a fresh snapshot after acceptance.
+
+Protocol 2.192 adds the persisted scope monitor session (SW-010): the snapshot
+carries `scope_monitor`, `set_scope_monitor` replaces it as a padlocked,
+undoable `EditProject` command, and `scope_monitor_changed` publishes every
+accepted edit, undo, and redo. The value is the canonical token
+`<point>;<scopes>;<split>;<cadence>`: `point` is `program`, `preview`, or
+`input:<id>`; `scopes` is `-` or comma-separated `waveform`, `parade`,
+`vectorscope`, `histogram` in that order; `split` is `-` or
+`horizontal|vertical:<video>:<scope>` with nonzero basis points summing to
+10,000; and cadence is 1–3,600 frames. Parameters in JSON project schema 116
+are the same token, and validation rejects an unknown input point, bad
+split, or out-of-range cadence. Studio's Scopes tool window edits this
+session with edit-project gating, draws the persisted video/scope split as
+a live picture and scope-panel surface, and samples pixels under the
+pointer from live Program/Preview monitor pictures and its split picture.
+The
+operator Web page reads the same persisted session from its snapshot,
+follows `scope_monitor_changed`, and edits the monitoring point (Program,
+Preview, or a project input), scope selection, split, and cadence under
+`edit_project`, sending `set_scope_monitor`; its Scopes section draws the
+server's `scope_report` below. `freemix-cli remote-scope-monitor` reads the
+session from the daemon's snapshot and `remote-scope-monitor-set` sends
+`set_scope_monitor` with an idempotency key and expected revision.
+
+Protocol 2.193 adds `scope_report`, a lossy, non-resumable, latest-wins
+telemetry record like `audio_meters`: server identity, an independent
+strictly increasing `sequence`, the realized engine `frame`, the canonical
+`settings` token, `origin=simulated|native`, and one field per scope —
+`waveform`, `parade`, `vectorscope`, `histogram` — each `-` when unselected or
+canonical unpadded base64url of big-endian 16-bit saturated counts when
+selected. Grids are fixed: waveform 64x64 (`[level][horizontal]`), parade
+three 64x64 planes (red, green, blue), vectorscope 64x64 (`[V][U]`), and
+histogram four 64-bin channels (luma, red, green, blue). The worst case fits
+one record under the line bound. Both daemons emit it to raw Studio
+peers granted `view_status` in their latest-wins slot and to Web peers
+granted `view_status` through their lossy status feed (latest-wins, paced at
+most 4 Hz), once per persisted cadence bucket; unrenderable points produce
+no report. The simulated daemon analyses the selected Program, Preview, or
+simulated input picture. The native daemon analyses its newest Program or
+Preview monitor-tap readback, or a monitoring input's newest source picture
+with its input grade at the fitted monitor size (a composed scene for a
+Scene input), at most once per cadence bucket and readback tick, with
+`origin=native`. The client validates identity, strict sequence, and grid
+shapes, retains only the latest report, and clears it on disconnect. The
+operator Web page validates the same settings, origin, and canonical grids
+with a JavaScript codec checked against the Rust wire codec under Node.js,
+and paints only the selected scopes with platform, frame, origin, and
+sequence metadata. No scope subscription command exists yet.
+
+Protocol 2.194 lets a key/fill key input render a scene (SW-008).
+
+- `scene_layer_key_set` and a layer added through `scene_layer_add` may name
+  any input of the show as `key_input`, including a Scene input or an alias
+  chain ending at one. Its picture at the layer grid in its Hold pose (and
+  its luma or alpha) supplies the matte. A missing input stays `not_found`
+  (field `key` or `spec`, `unknown_input`) and stored validation reports
+  `missing_reference`. An edit that would make the keyed scene draw itself
+  through layer source and key/fill key input edges, through aliases and
+  nested scenes, is refused `invalid_command` with issue `source_cycle`
+  (field `key`, or `spec` for an added layer) and leaves the scene and
+  project unchanged.
+- Validation follows both layer source and key/fill key dependency edges; a
+  cyclic source edge is reported on `layers.source` as `cycle`, and a
+  cyclic key edge on `layers.key.key_input` as `cycle`. Project schema stays
+  116: the stored key shape and wire layout encoding do not change.
+- The CPU reference compositor (monitor tap and exact scene preview), the
+  CLI offline renderer, and the native planner and both daemons compose a
+  Scene key input as a nested scene at the same grid in its Hold pose, with
+  dependencies rendered before the scene they key. Native execution planning
+  counts a key scene as a required dependency and render-order edge; a live
+  native key edit can bind a Scene key input whose source was already
+  planned for the scene, while a newly named nested scene stays undrawn
+  until the next start. Studio's layer designer lists every input as a key
+  choice, and its CLI export and help name the same.
+
+Protocol 2.195 adds SRT destination connection modes (OR-006, IN-017).
+
+- `payload=stream_target_set` adds `srt_mode` (`caller`, `listener`, or
+  `rendezvous`), present exactly when `stream_protocol=srt` (default `caller`
+  for a new SRT destination in Studio and the CLI). A mode off SRT or an
+  unknown token is refused at the codec (field issue `srt_mode`); a missing
+  mode on an SRT destination is refused too.
+- `event=stream_target_changed` and each snapshot `stream_targets` item carry
+  `srt_mode`; the snapshot item becomes
+  `...~<srt latency ms or empty>~<srt mode or empty>~<has_passphrase>`.
+- Durability: each stream target gains required `srt_mode` (a string exactly
+  for SRT, otherwise `null`) (schema 117).
+- The native daemon passes the authored mode to the stream sink as libsrt's
+  `-mode caller|listener|rendezvous` beside `-latency` and the optional
+  passphrase, under the same per-destination reconnect policy: a caller
+  connects out, a listener waits on the authored address and port for a
+  caller, and rendezvous meets its peer on the same port. On Unix the
+  stream id and passphrase still travel only through the child's stdin
+  preset, never argv.
+- Studio's destination dialog adds the three mode keys with English and
+  Spanish hover help; `stream-add` and `stream-update` take `--srt-mode`, and
+  `remote-stream-set` also takes `--srt-mode`. `streams` and `remote-streams`
+  print `srt_mode=...` beside the latency and passphrase presence.
+- 2.194 is refused.
+
+Protocol 2.196 wires scene flatten modes into the project and layout wire
+(SW-018).
+
+- Project schema 118 adds the sparse optional `scene_flatten` list:
+  `[{"scene": <nonzero scene id>, "mode": "auto"|"precompose"}]` in strictly
+  ascending scene order; canonical output writes only non-default
+  `precompose` entries. The model defaults every scene to `auto`, validates
+  that each named scene exists, and the CLI authors the mode offline with
+  `scene-flatten <show> <scene> <auto|precompose>` (`scenes` appends
+  `flatten=precompose` only for a non-default scene).
+- The engine seeds each scene's authored mode on restore, and the daemon
+  CPU scene renderer and the CLI reference scene renderer (`render` and
+  `scene-render-frame`) map project scenes and grades into the compositor's
+  flatten planner with that mode (`auto` may hoist an exact single-layer
+  full-frame nested scene; `precompose` keeps an intermediate). The daemon
+  native GPU scene planner consumes the same mode in its project plan, and
+  falls back to the unflattened composition when a hoisted child recompiles.
+- `scene_layout_state` gains required `flatten=auto|precompose` between
+  `height` and `layers`; `event=scene_layout_changed` gains the same field
+  between `layout_height` and `layers`. A missing or unknown token is
+  refused in either direction.
+- 2.195 is refused.
+
+Protocol 2.197 makes the authored scene flatten mode editable live (SW-018).
+
+- `payload=scene_flatten_set` (`scene`, `flatten=auto|precompose`) is an
+  `EditProject` command: a padlocked, undoable project edit, refused under
+  the project padlock or the padlock of any Scene input showing the scene.
+  A zero scene id, missing field, or unknown flatten token is refused by
+  the codec; an unknown scene is `not_found` with the typed unknown-scene
+  reason.
+- `event=scene_flatten_changed` (`scene`, `flatten`) announces every
+  accepted edit and its undo or redo; each snapshot's `scene_layout_state`
+  carries the current mode, the client model updates the scene's
+  replicated layout from the event, and the daemon persists non-default
+  modes in `scene_flatten` when saving. `freemix-cli remote-scene-flatten`
+  reads a scene's mode from the daemon snapshot and
+  `remote-scene-flatten-set` sends the edit. A live edit also re-plans the
+  daemon native GPU scene flattening on the next frame.
+- 2.196 is refused.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.

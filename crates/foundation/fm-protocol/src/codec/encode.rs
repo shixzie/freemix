@@ -132,6 +132,7 @@ pub fn encode_line(message: &WireMessage) -> Result<String, CodecError> {
             }
         }
         WireMessage::MonitorFrame(message) => encode_monitor_frame(&mut record, message)?,
+        WireMessage::ScopeReport(message) => encode_scope_report(&mut record, message)?,
         WireMessage::AliasEffectsRequest(message) => {
             validate_request_id(&message.request_id)?;
             record.kind("alias_effects_request");
@@ -1180,6 +1181,10 @@ fn encode_command(record: &mut Record, message: &CommandMessage) -> Result<(), C
             record.field("payload", "set_safe_area_guides")?;
             record.field("guides", guides.tokens())?;
         }
+        CommandPayload::SetScopeMonitor { settings } => {
+            record.field("payload", "set_scope_monitor")?;
+            record.field("settings", settings.tokens())?;
+        }
         CommandPayload::SetDisplayOutput { slot, config } => {
             record.field("payload", "set_display_output")?;
             record.field("slot", slot)?;
@@ -1342,6 +1347,11 @@ fn encode_command(record: &mut Record, message: &CommandMessage) -> Result<(), C
             super::scene_layer::encode_scene_layer_edit(edit, &mut |name, value| {
                 record.field_string(name, value)
             })?;
+        }
+        CommandPayload::SetSceneFlatten { scene, flatten } => {
+            record.field("payload", "scene_flatten_set")?;
+            record.field("scene", scene)?;
+            record.field("flatten", flatten.token())?;
         }
         CommandPayload::InputLifecycle(operation) => {
             record.field("payload", operation.payload())?;
@@ -1977,6 +1987,7 @@ fn encode_scene_layout_state(
     record.field_string("name", message.name.clone())?;
     record.field("width", message.layout.width)?;
     record.field("height", message.layout.height)?;
+    record.field("flatten", message.layout.flatten.token())?;
     record.field_string("layers", layers)
 }
 
@@ -2711,6 +2722,7 @@ fn encode_snapshot(record: &mut Record, message: &SnapshotMessage) -> Result<(),
     )?;
     record.field("fade_to_black_curve", message.fade_to_black_curve.token())?;
     record.field("safe_area_guides", message.safe_area_guides.tokens())?;
+    record.field("scope_monitor", message.scope_monitor.tokens())?;
     record.field_string(
         "logical_outputs",
         super::logical_output::encode_entries(&message.logical_outputs)?,
@@ -3586,6 +3598,10 @@ fn encode_event(record: &mut Record, message: &EventMessage) -> Result<(), Codec
             record.field("event", "safe_area_guides_changed")?;
             record.field("guides", guides.tokens())?;
         }
+        EventPayload::ScopeMonitorChanged { settings } => {
+            record.field("event", "scope_monitor_changed")?;
+            record.field("settings", settings.tokens())?;
+        }
         EventPayload::ReplayChanged { frame, operation } => {
             record.field("event", "replay_changed")?;
             record.field("frame", frame)?;
@@ -3680,7 +3696,13 @@ fn encode_event(record: &mut Record, message: &EventMessage) -> Result<(), Codec
             })?;
             record.field("layout_width", layout.width)?;
             record.field("layout_height", layout.height)?;
+            record.field("flatten", layout.flatten.token())?;
             record.field_string("layers", layers)?;
+        }
+        EventPayload::SceneFlattenChanged { scene, flatten } => {
+            record.field("event", "scene_flatten_changed")?;
+            record.field("scene", scene)?;
+            record.field("flatten", flatten.token())?;
         }
         EventPayload::InputLifecycleChanged {
             operation,
@@ -4235,6 +4257,45 @@ fn encode_stream_status(
     encode_server_identity(record, &message.server)?;
     record.field("sequence", message.sequence)?;
     record.field_string("samples", samples.join(";"))
+}
+
+fn encode_scope_report(
+    record: &mut Record,
+    message: &crate::ScopeReportMessage,
+) -> Result<(), CodecError> {
+    if let Err(error) = message.validate() {
+        return Err(CodecError::InvalidField {
+            field: "scope_report",
+            value: error.to_string(),
+        });
+    }
+    record.kind("scope_report");
+    encode_server_identity(record, &message.server)?;
+    record.field("sequence", message.sequence)?;
+    record.field("frame", message.frame)?;
+    record.field("settings", message.settings.tokens())?;
+    record.field_str("origin", message.origin.as_str())?;
+    encode_scope_grid(record, "waveform", message.waveform.as_deref())?;
+    encode_scope_grid(record, "parade", message.parade.as_deref())?;
+    encode_scope_grid(record, "vectorscope", message.vectorscope.as_deref())?;
+    encode_scope_grid(record, "histogram", message.histogram.as_deref())?;
+    Ok(())
+}
+
+fn encode_scope_grid(
+    record: &mut Record,
+    name: &'static str,
+    grid: Option<&[u16]>,
+) -> Result<(), CodecError> {
+    let Some(grid) = grid else {
+        record.field_str(name, "-")?;
+        return Ok(());
+    };
+    let mut bytes = Vec::with_capacity(grid.len() * 2);
+    for &cell in grid {
+        bytes.extend_from_slice(&cell.to_be_bytes());
+    }
+    record.field_string(name, crate::monitor_image::base64url_encode(&bytes))
 }
 
 fn encode_monitor_frame(

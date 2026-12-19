@@ -325,8 +325,8 @@ pub(crate) fn stream_record_format(
     )?)
 }
 
-/// Compiles one SRT target's authored latency and optional passphrase into
-/// the sink's caller-mode options; `None` for every other protocol.
+/// Compiles one SRT target's authored latency, connection mode, and optional
+/// passphrase into the sink's options; `None` for every other protocol.
 ///
 /// `fm-model` and the sink validate the same bounds, so a rejected conversion
 /// is unreachable; dropping the passphrase instead would publish an
@@ -341,6 +341,13 @@ pub(crate) fn stream_srt_options(target: &fm_model::StreamTarget) -> Option<SrtO
             .map(fm_model::SrtPassphrase::expose_secret),
     )
     .ok()
+    .map(|options| {
+        options.with_mode(
+            target
+                .srt_mode()
+                .unwrap_or(fm_types::network_stream::StreamMode::Caller),
+        )
+    })
 }
 
 /// Compiles one target's authored HLS ladder into the sink's own rung type.
@@ -1101,20 +1108,25 @@ impl NativeProgramStream {
         output_set
             .add_destination(config)
             .map_err(|error| AppFailure(format!("output set: {error}")))?;
+        let redacted_destination = redacted_destination_url(
+            split.protocol,
+            &split.endpoint,
+            sink_config.stream_key.is_some(),
+        );
+        let sink = if split.protocol == OutputProtocol::Omt {
+            ProgramStreamSink::Omt(
+                OmtTransportSink::new(sink_config)
+                    .with_discovery_source(split.target.name().to_owned()),
+            )
+        } else {
+            ProgramStreamSink::Ffmpeg(FfmpegRtmpSink::new(sink_config))
+        };
         Ok(Self {
             target: SwitcherStreamTargetId::from_non_zero(split.target.id().get()),
             destination_id,
-            redacted_destination: redacted_destination_url(
-                split.protocol,
-                &split.endpoint,
-                sink_config.stream_key.is_some(),
-            ),
+            redacted_destination,
             sink: stream_transport::BackgroundTransport::new(
-                if split.protocol == OutputProtocol::Omt {
-                    ProgramStreamSink::Omt(OmtTransportSink::new(sink_config))
-                } else {
-                    ProgramStreamSink::Ffmpeg(FfmpegRtmpSink::new(sink_config))
-                },
+                sink,
                 format!("freemix-native-stream-{}", destination_id.get()),
             ),
             ledger: StreamPairLedger {
@@ -2110,5 +2122,37 @@ mod display_source_tests {
             multiview_display_texture_index(DisplayOutputSource::Program),
             None
         );
+    }
+}
+
+#[cfg(all(test, feature = "native-media"))]
+mod srt_options_tests {
+    use core::num::NonZeroU128;
+
+    use fm_types::OutputId;
+    use fm_types::network_stream::StreamMode;
+
+    use super::stream_srt_options;
+
+    #[test]
+    fn srt_target_mode_reaches_the_sink_options() {
+        let target = fm_model::StreamTarget::new(
+            fm_model::StreamTargetId::new(NonZeroU128::new(7).unwrap()),
+            "Relay".into(),
+            fm_model::StreamProtocol::Srt,
+            fm_model::StreamEndpoint::parse_for(fm_model::StreamProtocol::Srt, "127.0.0.1:9000")
+                .unwrap(),
+            Some(fm_model::StreamKey::parse("srt-live-key").unwrap()),
+            OutputId::new(NonZeroU128::new(30).unwrap()),
+        )
+        .unwrap()
+        .with_srt_latency_ms(450)
+        .unwrap()
+        .with_srt_mode(StreamMode::Rendezvous)
+        .unwrap();
+        let options = stream_srt_options(&target).expect("SRT options");
+        assert_eq!(options.mode(), StreamMode::Rendezvous);
+        assert_eq!(options.latency_ms(), 450);
+        assert!(!options.is_encrypted());
     }
 }

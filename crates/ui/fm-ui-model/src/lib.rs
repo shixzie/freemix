@@ -33,6 +33,8 @@ pub use fm_protocol::{
 use fm_types::{FrameRate, InputId, MAX_INPUT_NAME_BYTES, OutputId, ProjectId, SceneId};
 
 pub use animation_presets::AnimationPresetsStatus;
+pub use appearance::Appearance;
+pub use console_layout::ConsoleLayout;
 pub use cue_lists::CueRunUpdate;
 pub use grading::{GradeLutStatus, GradingStatus, LibraryGradeStatus};
 pub use scripts::{
@@ -43,22 +45,164 @@ pub use title_animation::{SceneAnimationStatus, TitleAnimationStatus};
 
 pub mod animation_editor;
 mod animation_presets;
+pub mod appearance;
 pub mod auto_key;
+pub mod bundle_ops_workflow;
+pub mod capture_input_workflow;
+pub mod chrome_presentation;
+pub mod command_queue;
+pub mod connection_card;
+pub mod console_layout;
+pub mod cue_action_workflow;
 pub mod cue_lists;
+pub mod cue_note_workflow;
+pub mod cue_panel;
+pub mod cue_preview;
+pub mod cue_workflow;
+pub mod device_io;
+pub mod device_workflow;
+pub mod display_output_workflow;
+pub mod dock;
+pub mod document_presentation;
+pub mod edit_history;
+pub mod fade_to_black;
 pub mod grade_editor;
 mod grading;
+pub mod health_alert_workflow;
+pub mod health_presentation;
+pub mod health_strip;
 pub mod i18n;
+pub mod input_catalogue;
 mod input_lifecycle;
+pub mod input_workflow;
+pub mod key_profiles;
+pub mod keymap;
+pub mod live_lan_workflow;
+pub mod manual_transition;
+pub mod media_list_workflow;
 mod media_lists;
+pub mod media_presentation;
 pub mod meter_ballistics;
+pub mod mixer;
+pub mod mixer_presentation;
+pub mod monitor_frames;
+pub mod monitor_presentation;
+pub mod multiview_workflow;
+pub mod network_stream_workflow;
+pub mod output_presentation;
+pub mod output_workflow;
+pub mod overlay_workflow;
 
 mod paged;
+pub mod playback_workflow;
+pub mod playlist_workflow;
+pub mod production_clock_workflow;
+pub mod project_switch_workflow;
+pub mod recorder_track_workflow;
+pub mod replay_workflow;
+pub mod safe_areas;
 pub mod scene_designer;
+pub mod screen_capture_workflow;
+pub mod script_presentation;
+pub mod script_window;
+pub mod script_workflow;
 pub mod scripts;
+pub mod secondary_mix_workflow;
+pub mod selection;
+pub mod shortcut_keys;
+pub mod shortcut_workflow;
 pub mod shortcuts;
+pub mod still_input_workflow;
+pub mod stinger_presentation;
+pub mod stream_target_workflow;
 pub mod strip_dsp;
+pub mod strip_fx_workflow;
+pub mod switching;
+pub mod system_audio_workflow;
 pub mod title_animation;
+pub mod title_draft_workflow;
 pub mod title_editor;
+pub mod title_panel;
+pub mod title_presentation;
+pub mod title_workflow;
+pub mod toast_queue;
+pub mod transition_workflow;
+pub mod web_access_workflow;
+pub mod workspace_presentation;
+
+pub use device_workflow::{
+    ValueIntent, midi_to_monitor_gain_millidb, monitor_gain_to_midi_value, resolve_midi_value,
+};
+pub use fade_to_black::{
+    FadeToBlackAvailability, FadeToBlackGate, FadeToBlackIntent, fade_to_black_availability,
+};
+pub use input_workflow::{
+    InputGate, InputIntent, InputMoveDirection, InputRefusal, InputUsage, InputWorkflowState,
+    MAX_LIVE_INPUTS, allocate_input_ids, check_input_lifecycle,
+    coalesce_adjacent as coalesce_adjacent_input, input_move_payload, input_usage,
+    next_free_input_id,
+};
+pub use manual_transition::{
+    ManualTransitionAvailability, ManualTransitionGate, ManualTransitionIntent, TBarGesture,
+    desired_manual_position, manual_transition_availability, t_bar_intents,
+};
+pub use mixer::{
+    InputAudioStripUpdate, MixerAvailability, MixerGate, MixerIntent, mixer_availability,
+};
+pub use monitor_frames::{
+    DEFAULT_UPLOAD_BYTE_BUDGET, FrameIdentity, FramePicture, FrameRejection, FrameState,
+    FrameStatus, FrameStore, IngestOutcome, MAX_MONITOR_FRAME_RGBA_BYTES, MONITOR_STALE_AFTER_MS,
+    MonitorFrames, StoredFrame,
+};
+pub use output_workflow::{
+    OutputGate, OutputIntent, OutputRefusal, RecorderSlotState, RecordingAction,
+    RecordingAvailability, RecordingSlotAvailability, RecordingState, StreamAction,
+    StreamGroupAction, StreamRowAvailability, StreamTargetIntent, StreamWorkflowState,
+    StreamingAvailability, coalesce_adjacent as coalesce_adjacent_output, recording_availability,
+    streaming_availability,
+};
+pub use overlay_workflow::{
+    MAX_OVERLAY_QUEUE_DEPTH, MAX_OVERLAY_TRANSITION_DURATION_FRAMES,
+    MIN_OVERLAY_TRANSITION_DURATION_FRAMES, OVERLAY_CHANNEL_COUNT, OverlayChannelAvailability,
+    OverlayGate, OverlayIntent, OverlayRefusal, coalesce_adjacent as coalesce_adjacent_overlay,
+    desired_overlay, desired_overlay_output_included, next_overlay_border, next_overlay_position,
+    next_overlay_transition, overlay_channel_availability, overlay_queue_depth_valid,
+    overlay_queue_has_room, preview_source, queue_depth, queued_sources, realized_overlay,
+    toggle_intent,
+};
+pub use playback_workflow::{
+    MAX_PLAYLIST_SCHEDULE_FRAMES, MediaAction, MediaIntent, MediaListIntent, PageIntent,
+    PlaybackAvailability, PlaybackContext, PlaybackGate, PlaybackIntent, PlaybackRefusal,
+    PlaylistEdit, PlaylistIntent, PlaylistPhase, SlideshowWindowIntent,
+    coalesce_adjacent as coalesce_adjacent_playback,
+};
+pub use safe_areas::{SafeAreaGuides, SafeAreaKind};
+pub use secondary_mix_workflow::SecondaryMixDraft;
+pub use selection::{
+    bind_cue_selection, bind_shortcut_selection, bind_target_selection, set_cue_selection,
+    set_shortcut_selection, set_target_selection,
+};
+pub use shortcut_keys::{MAX_KEY_OVERRIDES, ShortcutKeyOverrides};
+pub use shortcut_workflow::ShortcutIntent;
+pub use switching::{
+    ControlGate, ControlPermission, ReconnectStatus, Refusal, SessionPermissions,
+    StudioConnectionStatus, SwitchingAvailability, SwitchingIntent, switching_availability,
+};
+pub use title_workflow::{
+    CrawlValidationError, MAX_CRAWL_DOCUMENT_BYTES, MAX_CRAWL_TEXT_CHARS, MAX_CRAWL_TEXTS,
+    MAX_REQUEST_ID_BYTES, MAX_SCOREBOARD_ENTRIES, MAX_SCOREBOARD_KEY_BYTES,
+    MAX_SCOREBOARD_TEXT_CHARS, MAX_SCOREBOARD_VALUE_BYTES, MAX_SUPERSEDED_PREVIEWS,
+    MAX_TITLE_ROW_BYTES, MAX_TITLE_ROW_CURSOR_BYTES, MAX_TITLE_ROW_CURSOR_ROWS,
+    MAX_TITLE_ROW_FIELD_BYTES, MAX_TITLE_ROW_VALUE_BYTES, MAX_TITLE_ROW_VALUES, ObservedTitle,
+    ObservedTitleField, PendingTitleRead, ScoreboardEntryError, ScoreboardInitError,
+    ScoreboardTeamField, TitleAvailability, TitleCommandKind, TitleCursorError, TitleGate,
+    TitleIntent, TitlePreviewAnswer, TitlePreviewError, TitlePreviewTicket, TitleRefusal,
+    TitleRequest, TitleRequestKind, TitleRowError, TitleState,
+    coalesce_adjacent as coalesce_adjacent_title, request_id_is_valid, title_on_air,
+    validate_crawl_document, validate_crawl_texts, validate_scoreboard_entries,
+    validate_scoreboard_team_texts, validate_title_cursor_rows, validate_title_preview_request,
+    validate_title_row, validate_title_row_cursor_operation,
+};
 
 /// Maximum number of replicated stream statuses accepted in one snapshot.
 pub const MAX_STREAM_STATUSES: usize = 64;
@@ -510,6 +654,8 @@ pub struct ProjectSnapshot {
     pub fade_to_black_curve: fm_protocol::FadeToBlackCurve,
     /// The operator safe-area guides (Protocol 2.173).
     pub safe_area_guides: fm_protocol::WireSafeAreaGuides,
+    /// The persisted scope monitor session (Protocol 2.192).
+    pub scope_monitor: fm_protocol::WireScopeMonitorSettings,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
     /// Every configured secondary mix, ascending by number (Protocol 2.158).
@@ -659,6 +805,7 @@ impl ProjectSnapshot {
                 .collect(),
             fade_to_black_curve: message.fade_to_black_curve,
             safe_area_guides: message.safe_area_guides,
+            scope_monitor: message.scope_monitor,
             logical_outputs: message.logical_outputs,
             secondary_mixes: message.secondary_mixes,
             secondary_mix_states: message.secondary_mix_states,
@@ -800,6 +947,12 @@ pub enum DurableChange {
         edit: fm_protocol::SceneLayerEdit,
         layout: Arc<WireSceneLayout>,
     },
+    /// A scene's authored flatten mode after a live edit, undo, or redo
+    /// (SW-018, Protocol 2.197).
+    SceneFlattenChanged {
+        scene: SceneId,
+        flatten: fm_protocol::SceneFlattenMode,
+    },
     /// One accepted animation preset library edit (Protocol 2.34).
     AnimationPresetChanged(AnimationPresetChange),
     /// One favourite transition button after an assignment, undo, or redo
@@ -849,6 +1002,10 @@ pub enum DurableChange {
     /// The operator safe-area guides changed (Protocol 2.173).
     SafeAreaGuidesChanged {
         guides: fm_protocol::WireSafeAreaGuides,
+    },
+    /// The persisted scope monitor session changed (Protocol 2.192).
+    ScopeMonitorChanged {
+        settings: fm_protocol::WireScopeMonitorSettings,
     },
     /// A display-output slot was configured or cleared (Protocol 2.42).
     DisplayOutputChanged {
@@ -1195,6 +1352,12 @@ impl DurableProjectEvent {
                     layout: Arc::from(layout),
                 }
             }
+            EventPayload::SceneFlattenChanged { scene, flatten } => {
+                DurableChange::SceneFlattenChanged {
+                    scene: scene.to_domain(),
+                    flatten,
+                }
+            }
             EventPayload::AudioMixerChanged(operation) => {
                 DurableChange::AudioMixerChanged(operation)
             }
@@ -1216,6 +1379,9 @@ impl DurableProjectEvent {
             }
             EventPayload::SafeAreaGuidesChanged { guides } => {
                 DurableChange::SafeAreaGuidesChanged { guides }
+            }
+            EventPayload::ScopeMonitorChanged { settings } => {
+                DurableChange::ScopeMonitorChanged { settings }
             }
             EventPayload::DisplayOutputChanged { slot, config } => {
                 DurableChange::DisplayOutputChanged { slot, config }
@@ -1424,6 +1590,8 @@ pub struct ProjectState {
     fade_to_black_curve: fm_protocol::FadeToBlackCurve,
     /// The operator safe-area guides (Protocol 2.173).
     safe_area_guides: fm_protocol::WireSafeAreaGuides,
+    /// The persisted scope monitor session (Protocol 2.193).
+    scope_monitor: fm_protocol::WireScopeMonitorSettings,
     /// Every configured logical output (Protocol 2.157).
     logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
     /// Every configured secondary mix (Protocol 2.158).
@@ -1672,6 +1840,12 @@ impl ProjectState {
     #[must_use]
     pub const fn safe_area_guides(&self) -> fm_protocol::WireSafeAreaGuides {
         self.safe_area_guides
+    }
+
+    /// Returns the persisted scope monitor session (Protocol 2.193).
+    #[must_use]
+    pub const fn scope_monitor(&self) -> fm_protocol::WireScopeMonitorSettings {
+        self.scope_monitor
     }
 
     /// Returns input `input`'s replicated lifecycle (Protocol 2.38).
@@ -2113,6 +2287,8 @@ pub struct ClientView {
     pub fade_to_black_curve: fm_protocol::FadeToBlackCurve,
     /// The operator safe-area guides (Protocol 2.173).
     pub safe_area_guides: fm_protocol::WireSafeAreaGuides,
+    /// The persisted scope monitor session (Protocol 2.192).
+    pub scope_monitor: fm_protocol::WireScopeMonitorSettings,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<fm_protocol::WireLogicalOutputConfig>,
     /// Every configured secondary mix, ascending by number (Protocol 2.158).
@@ -3311,6 +3487,7 @@ impl ClientModel {
             fade_to_black_output_durations: state.fade_to_black_output_durations.clone(),
             fade_to_black_curve: state.fade_to_black_curve,
             safe_area_guides: state.safe_area_guides,
+            scope_monitor: state.scope_monitor,
             logical_outputs: state.logical_outputs.clone(),
             secondary_mixes: state.secondary_mixes.clone(),
             secondary_mix_states: state.secondary_mix_states.clone(),
@@ -3634,6 +3811,7 @@ impl ClientModel {
             fade_to_black_output_durations: snapshot.fade_to_black_output_durations,
             fade_to_black_curve: snapshot.fade_to_black_curve,
             safe_area_guides: snapshot.safe_area_guides,
+            scope_monitor: snapshot.scope_monitor,
             logical_outputs: snapshot.logical_outputs,
             secondary_mixes: snapshot.secondary_mixes,
             secondary_mix_states: snapshot.secondary_mix_states,
@@ -5312,7 +5490,8 @@ fn validate_change(change: &DurableChange, state: &ProjectState) -> Result<(), M
         DurableChange::SceneAnimationChanged { inputs, animation } => {
             return validate_scene_animation_change(inputs, animation, state);
         }
-        DurableChange::SceneLayoutChanged { scene, .. } => {
+        DurableChange::SceneLayoutChanged { scene, .. }
+        | DurableChange::SceneFlattenChanged { scene, .. } => {
             return if state
                 .scene_layouts
                 .iter()
@@ -5458,6 +5637,7 @@ fn validate_change(change: &DurableChange, state: &ProjectState) -> Result<(), M
         | DurableChange::ReelRemoved { .. }
         | DurableChange::FadeToBlackCurveChanged { .. }
         | DurableChange::SafeAreaGuidesChanged { .. }
+        | DurableChange::ScopeMonitorChanged { .. }
         | DurableChange::SecondaryMixChanged { .. }
         | DurableChange::InputVideoDelayChanged { .. }
         | DurableChange::InputFreezeChanged { .. }
@@ -6046,6 +6226,9 @@ fn apply_change(state: &mut ProjectState, change: DurableChange) {
         DurableChange::SafeAreaGuidesChanged { guides } => {
             state.safe_area_guides = guides;
         }
+        DurableChange::ScopeMonitorChanged { settings } => {
+            state.scope_monitor = settings;
+        }
         DurableChange::DesiredSwitcher {
             selection,
             manual_transition,
@@ -6242,6 +6425,25 @@ fn apply_change(state: &mut ProjectState, change: DurableChange) {
             for shown in &mut state.scenes {
                 if shown.scene == Some(scene) {
                     shown.layout = Some(Arc::clone(&layout));
+                }
+            }
+        }
+        DurableChange::SceneFlattenChanged { scene, flatten } => {
+            let update = |layout: &mut Option<Arc<WireSceneLayout>>| {
+                if let Some(current) = layout {
+                    let mut changed = (**current).clone();
+                    changed.flatten = flatten;
+                    *layout = Some(Arc::new(changed));
+                }
+            };
+            for entry in &mut state.scene_layouts {
+                if entry.scene == scene {
+                    update(&mut entry.layout);
+                }
+            }
+            for shown in &mut state.scenes {
+                if shown.scene == Some(scene) {
+                    update(&mut shown.layout);
                 }
             }
         }

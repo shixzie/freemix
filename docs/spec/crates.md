@@ -158,9 +158,9 @@ adapters into narrow registries and owns process lifecycle.
 
 | Package | Responsibility |
 |---|---|
-| `fm-ui-model` | Replicated snapshot, ordered event reduction, drafts, optimistic state, command intents |
+| `fm-ui-model` | Replicated snapshot, ordered event reduction, drafts, optimistic state, toolkit-free switching/transition/mixer/output/monitor/input/overlay/playback/title/cue/script/device workflow gates and intents, bounded pending queue |
 | `fm-ui-egui` | Native immediate-mode panels, docking, input handling, GPU preview widgets |
-| `freemix-studio` | Windowing, native menu/dialog integration, engine supervision/connect flow |
+| `freemix-studio` | Windowing, worker/reconnect ownership, device bindings, engine supervision/connect flow |
 | `freemix-web` | Transport-free semantic control model used by the served pages and tests |
 | `freemixd` | Headless composition and service lifecycle, including the served HTML pages |
 | `freemix-cli` | Discovery, project validation, commands, diagnostics, support bundles |
@@ -169,10 +169,9 @@ adapters into narrow registries and owns process lifecycle.
 | `freemix-capture-node` | Per-user-session permission broker and camera/screen/application-audio publisher |
 
 Studio consumes monitor renditions. Keep texture upload local to the selected
-shell. UI crates never link capture card SDKs or FFmpeg. The
-[Rune plan](implementation-roadmap.md#whats-next) moves reusable state into
-`fm-ui-model` and retires `fm-ui-egui` after workflow verification. It adds
-no shared widget crate.
+shell. UI crates never link capture card SDKs or FFmpeg. Reusable state lives
+in `fm-ui-model`; `fm-ui-egui` keeps the presentation. It adds no shared
+widget crate.
 
 ## 9. Dependency direction
 

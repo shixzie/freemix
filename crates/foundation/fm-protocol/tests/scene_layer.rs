@@ -18,7 +18,7 @@ use fm_protocol::{
     encode_line,
 };
 
-const PREFIX: &str = "command\tprotocol=2.191\tid=a\tidempotency_key=k";
+const PREFIX: &str = "command\tprotocol=2.197\tid=a\tidempotency_key=k";
 
 fn scene(value: u128) -> WireSceneId {
     WireSceneId::new(NonZeroU128::new(value).unwrap())
@@ -225,7 +225,7 @@ fn blur_is_the_seventh_effect_kind_and_round_trips() {
 
 #[test]
 fn protocol_is_2_43() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 191));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 197));
 }
 
 #[test]
@@ -479,6 +479,7 @@ fn layout() -> WireSceneLayout {
     WireSceneLayout {
         width: 1_920,
         height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Auto,
         layers: vec![outline(2)],
     }
 }
@@ -522,16 +523,38 @@ fn layout_changes_carry_the_edit_and_the_whole_new_layout() {
             )),
             "{line}"
         );
-        assert!(line.contains("\tlayout_width=1920\tlayout_height=1080\tlayers="));
+        assert!(
+            line.contains("\tlayout_width=1920\tlayout_height=1080\tflatten=auto\tlayers="),
+            "{line}"
+        );
     }
     let line = round_trip(&event(edit(SceneLayerOperation::Remove)));
     for bad in [
         line.replace("\toperation=scene_layer_remove", ""),
         line.replace("operation=scene_layer_remove", "operation=scene_layer_drop"),
         line.replace("layout_height=1080", "layout_height=0"),
+        line.replace("flatten=auto", "flatten=never"),
+        line.replace("\tflatten=auto", ""),
     ] {
         assert!(decode_line(&bad).is_err(), "{bad}");
     }
+}
+
+#[test]
+fn scene_layout_changed_carries_a_precompose_flatten_mode() {
+    let mut message = event(edit(SceneLayerOperation::Remove));
+    let WireMessage::Event(event_message) = &mut message else {
+        unreachable!()
+    };
+    let EventPayload::SceneLayoutChanged { layout, .. } = &mut event_message.payload else {
+        unreachable!()
+    };
+    layout.flatten = fm_protocol::SceneFlattenMode::Precompose;
+    let line = round_trip(&message);
+    assert!(
+        line.contains("\tlayout_height=1080\tflatten=precompose\tlayers="),
+        "{line}"
+    );
 }
 
 #[allow(clippy::too_many_lines)] // one record: every layout field and key kind

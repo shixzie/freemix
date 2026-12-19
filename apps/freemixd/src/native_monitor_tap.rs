@@ -53,6 +53,8 @@ pub(crate) struct NativeTapImage {
     pub(crate) height: u16,
     pub(crate) stride: usize,
     pub(crate) pixels: Vec<u8>,
+    /// The engine frame this readback shows.
+    pub(crate) frame: u64,
 }
 
 /// One native monitor tap's readback target, readback in flight, and latest
@@ -198,6 +200,7 @@ impl NativeMonitorTap {
                             height,
                             stride,
                             pixels: pixels.bytes.clone(),
+                            frame: started.frame,
                         });
                     }
                     slot.encode(

@@ -137,6 +137,7 @@ mod native_telemetry;
 // the test module names these through its parent glob
 use native_telemetry::*;
 mod native_monitor_tap;
+mod native_scope;
 #[allow(unused_imports, clippy::wildcard_imports)]
 // the test module names these through its parent glob
 use native_monitor_tap::*;

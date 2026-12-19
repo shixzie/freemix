@@ -4,7 +4,9 @@
 //! audio, converts them to the OMT frame for the opened format, and hands
 //! them to the [`Sender`]. Receivers subscribe over OMT; a sink with no
 //! receivers accepts frames and sends them nowhere, exactly as a sender with
-//! no subscribers does.
+//! no subscribers does. When [`OmtSinkConfig::hostname`] is non-empty, opening
+//! advertises `HOSTNAME (Source Name)` on `_omt._tcp` DNS-SD and closing or
+//! dropping withdraws it.
 
 use std::net::SocketAddr;
 use std::num::{NonZeroU128, NonZeroUsize};
@@ -18,7 +20,9 @@ use fm_io_api::{
 };
 use fm_types::{MemoryDomain, PixelFormat};
 
-use crate::{AudioFrame, OmtError, Sender, SenderInfo, VideoCodec, VideoFlags, VideoFrame};
+use crate::{
+    AudioFrame, OmtAdvertiser, OmtError, Sender, SenderInfo, VideoCodec, VideoFlags, VideoFrame,
+};
 
 /// The format kind an OMT sink advertises.
 pub const OMT_FORMAT_KIND: &str = "video.omt";
@@ -75,6 +79,7 @@ pub struct OmtSink {
     lifecycle: LifecycleState,
     health: EndpointHealth,
     sender: Option<Sender>,
+    advertiser: Option<OmtAdvertiser>,
     advertised_port: Option<u16>,
     resume_running: bool,
     options: Option<OpenOptions>,
@@ -121,6 +126,7 @@ impl OmtSink {
             lifecycle: LifecycleState::Closed,
             health: EndpointHealth::HEALTHY,
             sender: None,
+            advertiser: None,
             advertised_port: None,
             resume_running: false,
             options: None,
@@ -143,6 +149,13 @@ impl OmtSink {
     #[must_use]
     pub const fn source_port(&self) -> Option<u16> {
         self.advertised_port
+    }
+
+    /// The DNS-SD instance name advertised while open, when `hostname` in
+    /// the configuration is non-empty.
+    #[must_use]
+    pub fn advertised_name(&self) -> Option<&str> {
+        self.advertiser.as_ref().map(OmtAdvertiser::fullname)
     }
 
     /// How many receivers subscribed to `kind`.
@@ -214,8 +227,18 @@ impl MediaSink for OmtSink {
                 .set_info(info)
                 .map_err(|error| adapter(error.to_string()))?;
         }
-        self.advertised_port = Some(sender.local_addr().port());
+        let port = sender.local_addr().port();
+        let advertiser = if self.config.hostname.is_empty() {
+            None
+        } else {
+            Some(
+                OmtAdvertiser::start(&self.config.hostname, &self.config.source, port, &[])
+                    .map_err(|error| adapter(error.to_string()))?,
+            )
+        };
+        self.advertised_port = Some(port);
         self.sender = Some(sender);
+        self.advertiser = advertiser;
         self.options = Some(options);
         self.lifecycle = LifecycleState::Open;
         Ok(())
@@ -249,6 +272,7 @@ impl MediaSink for OmtSink {
         if self.lifecycle == LifecycleState::Closed {
             return Ok(());
         }
+        self.advertiser = None;
         self.sender = None;
         self.advertised_port = None;
         self.options = None;

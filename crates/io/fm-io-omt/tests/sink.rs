@@ -110,6 +110,59 @@ fn the_sink_advertises_the_omt_format() {
     );
 }
 
+fn discover_source(name: &str, port: u16) -> Option<fm_io_omt::OmtAddress> {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let found = fm_io_omt::browse(Duration::from_millis(900)).unwrap_or_default();
+        if let Some(address) = found
+            .into_iter()
+            .find(|address| address.name == name && address.port == port)
+        {
+            return Some(address);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+    }
+}
+
+#[test]
+fn the_local_hostname_is_a_dns_label() {
+    let hostname = fm_io_omt::local_hostname();
+    assert!(!hostname.is_empty());
+    assert!(hostname.len() <= 63);
+    assert!(
+        hostname
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    );
+    assert!(!hostname.starts_with('-') && !hostname.ends_with('-'));
+}
+
+#[test]
+fn the_sink_advertises_its_source_on_dns_sd_while_open() {
+    let mut sink = OmtSink::new(OmtSinkConfig {
+        hostname: "studio".to_owned(),
+        source: "Program sink".to_owned(),
+        ..config()
+    })
+    .unwrap();
+    assert_eq!(sink.advertised_name(), None);
+    let format = sink.format().clone();
+    sink.open(options(format)).unwrap();
+    let port = sink.local_addr().unwrap().port();
+    assert_eq!(
+        sink.advertised_name(),
+        Some("studio (Program sink)._omt._tcp.local.")
+    );
+    let found = discover_source("studio (Program sink)", port)
+        .expect("the open OMT sink was not advertised on _omt._tcp");
+    assert!(!found.addresses.is_empty(), "{found:?}");
+    assert!(!found.removed, "{found:?}");
+    sink.close().unwrap();
+    assert_eq!(sink.advertised_name(), None);
+}
+
 #[test]
 fn the_sink_publishes_video_and_audio_to_a_receiver() {
     let mut sink = OmtSink::new(config()).unwrap();

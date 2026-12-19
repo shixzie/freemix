@@ -1088,10 +1088,7 @@ fn run_console_frame(
             .layer_id(egui::LayerId::background())
             .max_rect(context.viewport_rect()),
     );
-    let manual = crate::manual_transition_availability(
-        crate::ManualTransitionGate::from_state(state),
-        false,
-    );
+    let manual = crate::manual_transition_availability(state.manual_transition_gate(), false);
     let mut intents = Vec::new();
     shell.console_and_user_keys(&mut ui, state, None, manual, &mut intents);
     drop(ui);
@@ -1124,10 +1121,12 @@ fn a_chord_takes_its_second_stroke_before_the_console_keys() {
     };
 
     // The console's own keys act alone.
-    assert_eq!(frame(vec![c.clone()], 0.0), vec![StudioIntent::Cut]);
+    assert_eq!(frame(vec![c.clone()], 0.0), vec![StudioIntent::cut()]);
     assert!(matches!(
         frame(vec![one.clone()], 0.1).as_slice(),
-        [StudioIntent::SelectPreview(_)]
+        [StudioIntent::Switching(
+            crate::SwitchingIntent::SelectPreview(_)
+        )]
     ));
 
     assert_eq!(frame(vec![ctrl_k.clone()], 1.0), Vec::new());
@@ -1135,13 +1134,13 @@ fn a_chord_takes_its_second_stroke_before_the_console_keys() {
     assert_eq!(frame(vec![ctrl_k.clone()], 2.0), Vec::new());
     assert_eq!(frame(vec![one.clone()], 2.5), vec![fire(5)]);
     // The chord is over: C cuts again.
-    assert_eq!(frame(vec![c.clone()], 3.0), vec![StudioIntent::Cut]);
+    assert_eq!(frame(vec![c.clone()], 3.0), vec![StudioIntent::cut()]);
 
     // A lapsed wait leaves the key to the console.
     assert_eq!(frame(vec![ctrl_k], 4.0), Vec::new());
     assert_eq!(
         frame(vec![c], 4.0 + CHORD_TIMEOUT + 0.1),
-        vec![StudioIntent::Cut]
+        vec![StudioIntent::cut()]
     );
 }
 
@@ -2291,5 +2290,90 @@ fn an_input_shortcut_draft_previews_that_input() {
                 input
             )),
         }])
+    );
+}
+
+#[test]
+fn reserved_reference_table_mirrors_the_shared_model() {
+    assert_eq!(
+        RESERVED_KEYS.len(),
+        device_workflow::FIXED_CONSOLE_KEYS.len()
+    );
+    for (row, shared) in RESERVED_KEYS
+        .iter()
+        .zip(device_workflow::FIXED_CONSOLE_KEYS)
+    {
+        assert_eq!(
+            ConsoleKey::from_name(row.key.name()),
+            Some(shared.stroke.key),
+            "{row:?}"
+        );
+        assert_eq!(row.modifiers.command, shared.stroke.command, "{row:?}");
+        assert_eq!(row.modifiers.shift, shared.stroke.shift, "{row:?}");
+        assert_eq!(row.modifiers.alt, shared.stroke.alt, "{row:?}");
+        assert_eq!(row.logical, shared.logical, "{row:?}");
+        assert_eq!(row.keys, shared.keys, "{row:?}");
+    }
+}
+
+#[test]
+fn model_delegated_fire_and_save_preserve_value_lock_and_unmodelled_profile_keys() {
+    let mut state = shortcuts_fixture(true);
+    let shortcuts = audit_shortcuts();
+    let fader = ShortcutStatus {
+        spec: ShortcutSpec {
+            name: "Fader".into(),
+            enabled: true,
+            key: Some(key("F13", false, false, false)),
+            osc: Some("fader".into()),
+            action: WireShortcutAction::Actions(vec![WireCueAction::AudioGain {
+                input: fm_types::InputTarget::Selected,
+                gain: fm_protocol::CueGain::Fired {
+                    min: -60_000,
+                    max: 0,
+                },
+            }]),
+        },
+        id: 9,
+    };
+    // The value gate stays separate from the permission gate.
+    assert_eq!(fire_block(&state, &fader), None);
+    assert_eq!(
+        value_block(&fader, None),
+        Some(Msg::UserShortcutReasonNeedsValue.en())
+    );
+    // A project padlock holds Save through the shared model.
+    let mut locked = shortcuts_fixture(true);
+    locked.view.as_mut().unwrap().edit_locks.project = true;
+    assert_eq!(
+        save_block(&locked, &shortcuts, 1, &shortcuts[0].spec, true),
+        Some(Msg::ReasonProjectLocked.en())
+    );
+    // A custom profile key outside the shared model still reserves a key.
+    let mut profiles = crate::ConsoleKeyProfiles::default();
+    let custom = profiles
+        .add("F13 profile", crate::ProfileChoice::default())
+        .expect("room for a profile");
+    let crate::ProfileChoice::Custom(index) = custom else {
+        panic!("a custom profile");
+    };
+    profiles
+        .set_key(
+            index,
+            crate::ConsoleAction::Cut,
+            Some(ConsoleStroke::plain(Key::F13)),
+        )
+        .expect("F13 is free in the profile");
+    let keymap = profiles.keymap(custom).expect("the profile exists");
+    assert_eq!(
+        reserved_by(&key("F13", false, false, false), &keymap).as_deref(),
+        Some("F13")
+    );
+    state.console_keys = Some(keymap);
+    let mut f13_spec = shortcuts[0].spec.clone();
+    f13_spec.key = Some(key("F13", false, false, false));
+    assert_eq!(
+        save_block(&state, &shortcuts, 1, &f13_spec, true),
+        Some(Msg::UserShortcutReasonReserved.en())
     );
 }

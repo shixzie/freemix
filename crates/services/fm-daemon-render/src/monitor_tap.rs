@@ -66,13 +66,17 @@ use fm_model::{InputKind, MixFeed, Project, SimulatedVideo};
 use fm_overlay_layout::{overlay_border_width, overlay_transform};
 use fm_protocol::{
     MAX_MONITOR_FRAME_HEIGHT, MAX_MONITOR_FRAME_WIDTH, MonitorFrameMessage, MonitorFrameOrigin,
-    MonitorTap, ServerIdentity, WireInputId, WireMessage, encode_line, encode_qoi_rgb,
-    monitor_frame_parts,
+    MonitorTap, SCOPE_REPORT_HISTOGRAM_CELLS, SCOPE_REPORT_PARADE_CELLS,
+    SCOPE_REPORT_VECTORSCOPE_CELLS, SCOPE_REPORT_WAVEFORM_CELLS, ScopeReportMessage,
+    ServerIdentity, WireInputId, WireMessage, encode_line, encode_qoi_rgb, monitor_frame_parts,
+};
+use fm_scopes::{
+    HistogramChannel, RgbChannel, ScopeMonitor, ScopeMonitorConfig, ScopeMonitorReport,
 };
 use fm_sim::{ImageFrame, Rgba8, SimulatedPipeline, SimulatedSource, SourcePattern};
 use fm_switcher::{OverlayBorderPreset, OverlayPositionPreset};
 use fm_titles::{AnimSample, TitleAir};
-use fm_types::{InputId, VideoDimensions};
+use fm_types::{InputId, ScopeMonitorPoint, ScopeMonitorSettings, VideoDimensions};
 
 use crate::grading::GradeCache;
 use crate::scene_render;
@@ -171,6 +175,97 @@ pub fn encode_picture(server: &ServerIdentity, picture: &MonitorPicture<'_>) -> 
         picture.height,
         &qoi,
     ))
+}
+
+/// Analyses one RGBA frame at the persisted monitoring session's point,
+/// selection, split, and origin, returning a canonical bounded wire report.
+///
+/// The frame index is the reported engine frame; the caller gates cadence.
+/// Grid counts are saturated to the wire's 16-bit lossy representation.
+/// Returns `None` when the session settings are invalid, the selected point
+/// has no picture, or the report does not fit its canonical layout.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn scope_report(
+    server: &ServerIdentity,
+    sequence: u64,
+    frame: u64,
+    settings: ScopeMonitorSettings,
+    origin: MonitorFrameOrigin,
+    image: &ImageFrame,
+) -> Option<ScopeReportMessage> {
+    let mut config = ScopeMonitorConfig::from_settings(settings).ok()?;
+    // The daemon gates cadence by frame bucket before calling this helper.
+    config.cadence_frames = 1;
+    let monitor = ScopeMonitor::new(config).ok()?;
+    let report = monitor.analyse(frame, image)?;
+    let message = scope_report_message(server, sequence, frame, settings, origin, &report);
+    message.validate().ok()?;
+    Some(message)
+}
+
+fn scope_report_message(
+    server: &ServerIdentity,
+    sequence: u64,
+    frame: u64,
+    settings: ScopeMonitorSettings,
+    origin: MonitorFrameOrigin,
+    report: &ScopeMonitorReport,
+) -> ScopeReportMessage {
+    let saturate = |cells: &[u32]| -> Vec<u16> {
+        cells
+            .iter()
+            .map(|&count| u16::try_from(count).unwrap_or(u16::MAX))
+            .collect()
+    };
+    let waveform = report
+        .waveform()
+        .map(|waveform| saturate(waveform.bins()))
+        .filter(|cells| cells.len() == SCOPE_REPORT_WAVEFORM_CELLS);
+    let parade = report
+        .parade()
+        .map(|parade| {
+            let mut cells = Vec::with_capacity(SCOPE_REPORT_PARADE_CELLS);
+            for channel in [RgbChannel::Red, RgbChannel::Green, RgbChannel::Blue] {
+                cells.extend(saturate(parade.bins(channel)));
+            }
+            cells
+        })
+        .filter(|cells| cells.len() == SCOPE_REPORT_PARADE_CELLS);
+    let vectorscope = report
+        .vectorscope()
+        .map(|vectorscope| saturate(vectorscope.bins()))
+        .filter(|cells| cells.len() == SCOPE_REPORT_VECTORSCOPE_CELLS);
+    let histogram = report
+        .histogram()
+        .map(|histogram| {
+            let mut cells = Vec::with_capacity(SCOPE_REPORT_HISTOGRAM_CELLS);
+            for channel in [
+                HistogramChannel::Luma,
+                HistogramChannel::Red,
+                HistogramChannel::Green,
+                HistogramChannel::Blue,
+            ] {
+                cells.extend(saturate(histogram.bins(channel)));
+            }
+            cells
+        })
+        .filter(|cells| cells.len() == SCOPE_REPORT_HISTOGRAM_CELLS);
+    ScopeReportMessage {
+        server: server.clone(),
+        sequence,
+        frame,
+        settings,
+        origin,
+        waveform: if settings.scopes[0] { waveform } else { None },
+        parade: if settings.scopes[1] { parade } else { None },
+        vectorscope: if settings.scopes[2] {
+            vectorscope
+        } else {
+            None
+        },
+        histogram: if settings.scopes[3] { histogram } else { None },
+    }
 }
 
 /// One realized active overlay the Program tap composites, in channel order.
@@ -450,6 +545,11 @@ pub struct SimulatedMonitorTap {
     last_key: Option<ChangeKey>,
     last_emit: Option<Instant>,
     sequences: [u64; 2],
+    /// Strictly increasing sequence of scope telemetry reports.
+    scope_sequence: u64,
+    /// The settings and cadence bucket of the last emitted scope report, so
+    /// the lens analyses at most once per cadence bucket.
+    scope_last: Option<(ScopeMonitorSettings, u64)>,
 }
 
 /// Burns an explicitly routed safe-area selection into one simulated
@@ -547,9 +647,39 @@ impl SimulatedMonitorTap {
         demand: bool,
         emit: &mut dyn FnMut(MonitorTap, Vec<u8>),
     ) {
+        self.poll_state_scoped_into(
+            state,
+            project,
+            server,
+            now,
+            demand,
+            false,
+            emit,
+            &mut |_| {},
+        );
+    }
+
+    /// Renders monitor frames and, when `scope_demand` is set, emits the
+    /// monitoring session's next scope report from the chosen Program,
+    /// Preview, or full-width input picture.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn poll_state_scoped_into(
+        &mut self,
+        state: &RealizedMonitorState,
+        project: &Project,
+        server: &ServerIdentity,
+        now: Instant,
+        demand: bool,
+        scope_demand: bool,
+        emit: &mut dyn FnMut(MonitorTap, Vec<u8>),
+        emit_scope: &mut dyn FnMut(ScopeReportMessage),
+    ) {
         if !demand {
             self.idle();
             return;
+        }
+        if !scope_demand {
+            self.scope_last = None;
         }
         if self.built_revision != Some(state.revision) {
             self.pipeline = simulated_pipeline(project);
@@ -578,6 +708,7 @@ impl SimulatedMonitorTap {
             return;
         };
         let mut used_scenes = Vec::new();
+        let mut bus_images: [Option<Arc<ImageFrame>>; 2] = [None, None];
         for tap in MONITOR_TAP_ORDER {
             let input = state.input(tap);
             let mut image = self.input_picture(input, state, project, &mut used_scenes);
@@ -600,6 +731,7 @@ impl SimulatedMonitorTap {
             let Some(image) = image else {
                 continue;
             };
+            bus_images[tap.index()] = Some(Arc::clone(&image));
             self.latest.lock().unwrap_or_else(PoisonError::into_inner)[tap.index()] =
                 Some(Arc::clone(&image));
             let Some(sequence) = self.sequences[tap.index()].checked_add(1) else {
@@ -622,6 +754,37 @@ impl SimulatedMonitorTap {
                 emit(tap, bytes);
             }
         }
+        if scope_demand {
+            let settings = project.scope_monitor();
+            let cadence = u64::from(settings.cadence_frames.max(1));
+            let bucket = state.frame / cadence;
+            if settings.is_valid()
+                && self.scope_last != Some((settings, bucket))
+                && let Some(sequence) = self.scope_sequence.checked_add(1)
+            {
+                let image = match settings.point {
+                    ScopeMonitorPoint::Program => bus_images[MonitorTap::Program.index()].clone(),
+                    ScopeMonitorPoint::Preview => bus_images[MonitorTap::Preview.index()].clone(),
+                    ScopeMonitorPoint::Input(input) => {
+                        self.input_picture(input, state, project, &mut used_scenes)
+                    }
+                };
+                if let Some(image) = image
+                    && let Some(report) = scope_report(
+                        server,
+                        sequence,
+                        state.frame,
+                        settings,
+                        MonitorFrameOrigin::Simulated,
+                        &image,
+                    )
+                {
+                    self.scope_sequence = sequence;
+                    self.scope_last = Some((settings, bucket));
+                    emit_scope(report);
+                }
+            }
+        }
         // Keep only the compositions this step showed: memory stays bounded
         // by the scenes on air, and an unchanged step reuses all of them.
         self.composed
@@ -629,6 +792,11 @@ impl SimulatedMonitorTap {
         self.rendered_titles.retain(|input, _| {
             state.program == *input
                 || state.preview == *input
+                || (scope_demand
+                    && matches!(
+                        project.scope_monitor().point,
+                        ScopeMonitorPoint::Input(selected) if selected == *input
+                    ))
                 || state
                     .overlays
                     .iter()
@@ -1124,6 +1292,7 @@ impl SimulatedMonitorTap {
         self.last_emit = None;
         self.last_key = None;
         self.watching = false;
+        self.scope_last = None;
         self.title_replays.clear();
     }
 
@@ -1243,9 +1412,10 @@ fn composite_overlays(
     execute_cpu(&plan, &bindings).ok()
 }
 
-/// What the composition worker renders: the realized state and the project
-/// it depicts, or `None` when no peer wants frames.
-type MonitorWork = Option<(RealizedMonitorState, Arc<MonitorProject>)>;
+/// What the composition worker renders: the realized state, the project it
+/// depicts, and whether scope telemetry is demanded, or `None` when no peer
+/// wants frames or scopes.
+type MonitorWork = Option<(RealizedMonitorState, Arc<MonitorProject>, bool)>;
 
 /// The project a realized state depicts and its compiled grades.
 pub struct MonitorProject {
@@ -1304,6 +1474,8 @@ pub struct SimulatedMonitorWorker {
     grades: Arc<CompiledProjectGrades>,
     /// Each tap's latest composed picture, for feed-input thumbnails.
     latest: Arc<Mutex<[Option<Arc<ImageFrame>>; 2]>>,
+    /// The newest scope telemetry report made ready by the worker.
+    latest_scope: Arc<Mutex<Option<ScopeReportMessage>>>,
 }
 
 /// The last work handed to the worker, so unchanged polls skip the lock.
@@ -1312,7 +1484,7 @@ pub struct SimulatedMonitorWorker {
 enum Published {
     Nothing,
     Idle,
-    State(RealizedMonitorState),
+    State(RealizedMonitorState, bool),
 }
 
 impl SimulatedMonitorWorker {
@@ -1327,25 +1499,49 @@ impl SimulatedMonitorWorker {
         documents: Arc<DocumentPages>,
     ) -> std::io::Result<Self> {
         let latest = Arc::new(Mutex::new([None, None]));
+        let latest_scope = Arc::new(Mutex::new(None));
+        let scope_sink = Arc::clone(&latest_scope);
         let mut tap = SimulatedMonitorTap::with_titles(titles)
             .with_documents(documents)
             .with_latest(Arc::clone(&latest));
-        Self::spawn_with(
+        Self::spawn_with_scope(
             Box::new(move |work, now, emit| {
-                if let Some((state, work)) = work {
+                if let Some((state, work, scope_demand)) = work {
                     tap.grades = Arc::clone(&work.grades);
-                    tap.poll_state_into(&state, &work.project, &server, now, true, emit);
+                    tap.poll_state_scoped_into(
+                        &state,
+                        &work.project,
+                        &server,
+                        now,
+                        true,
+                        scope_demand,
+                        emit,
+                        &mut |report| {
+                            *scope_sink.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(report);
+                        },
+                    );
                 } else {
                     tap.idle();
                 }
             }),
             latest,
+            latest_scope,
         )
     }
 
+    #[cfg(test)]
     fn spawn_with(
+        render: MonitorRenderer,
+        latest: Arc<Mutex<[Option<Arc<ImageFrame>>; 2]>>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_with_scope(render, latest, Arc::new(Mutex::new(None)))
+    }
+
+    fn spawn_with_scope(
         mut render: MonitorRenderer,
         latest: Arc<Mutex<[Option<Arc<ImageFrame>>; 2]>>,
+        latest_scope: Arc<Mutex<Option<ScopeReportMessage>>>,
     ) -> std::io::Result<Self> {
         let shared = Arc::new(WorkerShared {
             slot: Mutex::new(WorkerSlot {
@@ -1368,6 +1564,7 @@ impl SimulatedMonitorWorker {
             grade_cache: GradeCache::default(),
             grades: Arc::default(),
             latest,
+            latest_scope,
         })
     }
 
@@ -1380,23 +1577,63 @@ impl SimulatedMonitorWorker {
         project: &Project,
         demand: bool,
     ) -> Vec<(MonitorTap, Vec<u8>)> {
+        self.poll_scoped(control, project, demand, false)
+    }
+
+    /// Polls monitor frames and scope telemetry independently: frames render
+    /// for monitor demand, while scope reports follow `scope_demand` and the
+    /// persisted monitor session's point, selection, and cadence.
+    pub fn poll_scoped(
+        &mut self,
+        control: &ControlService<Policy>,
+        project: &Project,
+        monitor_demand: bool,
+        scope_demand: bool,
+    ) -> Vec<(MonitorTap, Vec<u8>)> {
+        let demand = monitor_demand || scope_demand;
         let state = demand.then(|| RealizedMonitorState::from_control(control));
         if demand {
             self.grades = self.grade_cache.at(control);
         }
-        self.poll_state(state, project)
+        if !scope_demand {
+            *self
+                .latest_scope
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        self.poll_state_scoped(state.map(|state| (state, scope_demand)), project)
     }
 
+    /// Removes the newest finished scope report, if one is ready.
+    #[must_use]
+    pub fn take_scope_report(&mut self) -> Option<ScopeReportMessage> {
+        self.latest_scope
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    #[cfg(test)]
     fn poll_state(
         &mut self,
         state: Option<RealizedMonitorState>,
         project: &Project,
     ) -> Vec<(MonitorTap, Vec<u8>)> {
-        let published = state.clone().map_or(Published::Idle, Published::State);
+        self.poll_state_scoped(state.map(|state| (state, false)), project)
+    }
+
+    fn poll_state_scoped(
+        &mut self,
+        state: Option<(RealizedMonitorState, bool)>,
+        project: &Project,
+    ) -> Vec<(MonitorTap, Vec<u8>)> {
+        let published = state.as_ref().map_or(Published::Idle, |(state, scope)| {
+            Published::State(state.clone(), *scope)
+        });
         let work = (self.published != published).then(|| {
-            state.map(|state| {
+            state.map(|(state, scope_demand)| {
                 let project = self.project_at(state.revision, project);
-                (state, project)
+                (state, project, scope_demand)
             })
         });
         let mut slot = self.shared.lock();
@@ -2701,7 +2938,7 @@ mod tests {
         let latest = Arc::new(Mutex::new([None, None]));
         let mut worker = SimulatedMonitorWorker::spawn_with(
             Box::new(move |work, _, emit| {
-                let Some((state, _)) = work else {
+                let Some((state, _, _)) = work else {
                     return;
                 };
                 let _ = rendering.send(state.revision);
@@ -2763,7 +3000,7 @@ mod tests {
         let latest = Arc::new(Mutex::new([None, None]));
         let mut worker = SimulatedMonitorWorker::spawn_with(
             Box::new(move |work, _, emit| {
-                let Some((state, _)) = work else {
+                let Some((state, _, _)) = work else {
                     return;
                 };
                 emit(
@@ -3181,5 +3418,139 @@ mod tests {
         );
         // The transparent background stays transparent under the grade.
         assert_rectangle(&decode(&frames[1].1), TITLE_BAR, darker, [7, 11, 13, 255]);
+    }
+    #[test]
+    #[allow(clippy::too_many_lines)] // one end-to-end cadence and point scenario
+    fn simulated_scope_reports_follow_point_cadence_and_input_selection() {
+        let mut project = project(320, 180);
+        let mut settings = ScopeMonitorSettings {
+            cadence_frames: 15,
+            ..ScopeMonitorSettings::default()
+        };
+        project.set_scope_monitor(settings);
+        let server = server();
+        let mut tap = SimulatedMonitorTap::default();
+        let start = Instant::now();
+        let mut reports = Vec::new();
+        let mut frames = Vec::new();
+
+        let render = |tap: &mut SimulatedMonitorTap,
+                      project: &Project,
+                      state: &RealizedMonitorState,
+                      at: Instant,
+                      reports: &mut Vec<ScopeReportMessage>,
+                      frames: &mut Vec<(MonitorTap, Vec<u8>)>| {
+            tap.poll_state_scoped_into(
+                state,
+                project,
+                &server,
+                at,
+                true,
+                true,
+                &mut |tap, bytes| frames.push((tap, bytes)),
+                &mut |report| reports.push(report),
+            );
+        };
+
+        let mut current = state(1, 1, 2);
+        render(
+            &mut tap,
+            &project,
+            &current,
+            start,
+            &mut reports,
+            &mut frames,
+        );
+        assert_eq!(frames.len(), 2);
+        assert_eq!(reports.len(), 1);
+        let report = &reports[0];
+        assert_eq!(report.settings, settings);
+        assert_eq!(report.frame, 4);
+        assert_eq!(report.sequence, 1);
+        assert_eq!(report.origin, MonitorFrameOrigin::Simulated);
+        report.validate().unwrap();
+        assert!(report.waveform.as_ref().is_some_and(|grid| {
+            grid.len() == SCOPE_REPORT_WAVEFORM_CELLS && grid.iter().any(|&count| count > 0)
+        }));
+        assert!(report.parade.as_ref().is_some_and(|grid| {
+            grid.len() == SCOPE_REPORT_PARADE_CELLS && grid.iter().any(|&count| count > 0)
+        }));
+        assert!(report.vectorscope.as_ref().is_some_and(|grid| {
+            grid.len() == SCOPE_REPORT_VECTORSCOPE_CELLS && grid.iter().any(|&count| count > 0)
+        }));
+        assert!(report.histogram.as_ref().is_some_and(|grid| {
+            grid.len() == SCOPE_REPORT_HISTOGRAM_CELLS && grid.iter().any(|&count| count > 0)
+        }));
+
+        // Another frame in the same cadence bucket is not analysed again.
+        current.frame = 14;
+        render(
+            &mut tap,
+            &project,
+            &current,
+            start + Duration::from_secs(1),
+            &mut reports,
+            &mut frames,
+        );
+        assert_eq!(reports.len(), 1);
+
+        // The next cadence bucket analyses frame 15 and advances the sequence.
+        current.frame = 15;
+        render(
+            &mut tap,
+            &project,
+            &current,
+            start + Duration::from_secs(2),
+            &mut reports,
+            &mut frames,
+        );
+        assert_eq!(reports.len(), 2);
+        assert_eq!(reports[1].frame, 15);
+        assert_eq!(reports[1].sequence, 2);
+
+        // An input point not on either bus renders its own picture.
+        settings.point = ScopeMonitorPoint::Input(input_id(2));
+        settings.cadence_frames = 1;
+        project.set_scope_monitor(settings);
+        current.revision = 2;
+        render(
+            &mut tap,
+            &project,
+            &current,
+            start + Duration::from_secs(3),
+            &mut reports,
+            &mut frames,
+        );
+        assert_eq!(reports.len(), 3);
+        assert_eq!(
+            reports[2].settings.point,
+            ScopeMonitorPoint::Input(input_id(2))
+        );
+        assert_eq!(reports[2].sequence, 3);
+        reports[2].validate().unwrap();
+        assert!(
+            reports[2]
+                .histogram
+                .as_ref()
+                .is_some_and(|grid| grid.iter().any(|&count| count > 0))
+        );
+
+        // A non-simulated input has no honest picture, so no report is made.
+        settings.point = ScopeMonitorPoint::Input(input_id(3));
+        project.set_scope_monitor(settings);
+        current.revision = 3;
+        render(
+            &mut tap,
+            &project,
+            &current,
+            start + Duration::from_secs(4),
+            &mut reports,
+            &mut frames,
+        );
+        assert_eq!(reports.len(), 3);
+        assert!(matches!(
+            project.scope_monitor().point,
+            ScopeMonitorPoint::Input(_)
+        ));
     }
 }

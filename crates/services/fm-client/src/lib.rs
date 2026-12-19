@@ -757,6 +757,7 @@ impl Client {
             | WireMessage::ProjectSwitchRequest(_)
             | WireMessage::ProjectSwitchResponse(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::AliasEffectsRequest(_)
             | WireMessage::AliasEffectsResponse(_)
             | WireMessage::TitleRowSourceRequest(_)
@@ -2174,11 +2175,13 @@ impl Client {
             | CommandPayload::PageNavigate { .. }
             | CommandPayload::InputLifecycle(_)
             | CommandPayload::SceneLayer(_)
+            | CommandPayload::SetSceneFlatten { .. }
             | CommandPayload::AudioMixer(_)
             | CommandPayload::SetFadeToBlackOutput { .. }
             | CommandPayload::SetFadeToBlackOutputDuration { .. }
             | CommandPayload::SetFadeToBlackCurve { .. }
             | CommandPayload::SetSafeAreaGuides { .. }
+            | CommandPayload::SetScopeMonitor { .. }
             | CommandPayload::SetDisplayOutput { .. }
             | CommandPayload::ClearDisplayOutput { .. }
             | CommandPayload::SetLogicalOutput { .. }

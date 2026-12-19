@@ -46,7 +46,7 @@ use std::sync::Arc;
 
 use fm_command::{FieldIssue, Rejection, RejectionCode};
 use fm_model::{
-    LayerId, Scene, SceneAnimation, SceneAnimationError, SceneClip,
+    LayerId, Scene, SceneAnimation, SceneAnimationError, SceneClip, SceneFlattenMode,
     fm_animation::{AnimationPreset, ClipError, ClipPosition, ClipState, Phase},
 };
 use fm_titles::{TitleAir, TitleAirFrame, TitleAirPhase, TitleAirTiming};
@@ -62,6 +62,9 @@ pub struct EngineScene {
     pub scene: Arc<Scene>,
     pub canvas_width: u32,
     pub canvas_height: u32,
+    /// The scene's authored flatten mode when another scene references it
+    /// (SW-018).
+    pub flatten: SceneFlattenMode,
 }
 
 impl EngineScene {
@@ -71,6 +74,7 @@ impl EngineScene {
             scene: Arc::new(scene),
             canvas_width,
             canvas_height,
+            flatten: SceneFlattenMode::Auto,
         }
     }
 

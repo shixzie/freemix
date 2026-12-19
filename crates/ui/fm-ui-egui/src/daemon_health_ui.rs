@@ -1,225 +1,56 @@
 //! The daemon's utilization and alerts in the status bar's health strip
-//! (`RC-015`).
+//! (`RC-015`), painted from the shared toolkit-free presentation helpers.
 //!
 //! A daemon that reports `health_status` (Protocol 2.100) gets three more
 //! lamps: `CPU` (the daemon process's share of every logical CPU), `GPU` (the
 //! proxy: timestamped compositor render-pass time per wall second), and an
 //! alert lamp that is green while nothing fires and names every firing alert
 //! otherwise, with the most recent notification in its help. Once no
-//! `health_status` has arrived for [`HEALTH_STALE_AFTER`] while connected,
+//! `health_status` has arrived for
+//! [`fm_ui_model::health_presentation::HEALTH_STALE_AFTER`] while connected,
 //! all three read stale (amber) rather than showing the last report as
 //! current.
 
+#[cfg(test)]
 use std::time::Duration;
 
-use fm_protocol::{
-    DaemonHealth, HealthAlert, HealthAlertRule, HealthNotification, HealthNotificationKind,
-    HealthSeverity,
-};
-
+#[cfg(test)]
 use crate::StudioUiState;
+#[cfg(test)]
 use crate::health::HealthItem;
-use crate::l10n::{Arg, Locale, Msg};
-use crate::theme::Tone;
+#[cfg(test)]
+use crate::l10n::Locale;
 
-/// Utilization at or above this permille reads amber.
-const BUSY_PERMILLE: u16 = 750;
-
-/// The daemon samples its health every second; a report older than this
-/// reads stale.
-pub(crate) const HEALTH_STALE_AFTER: Duration = Duration::from_secs(5);
+pub(crate) use fm_ui_model::health_presentation::{alert_text, rule_word};
 
 /// The health strip's daemon lamps, when the daemon reports its health;
 /// `age` is how long ago the latest report arrived.
+#[cfg(test)]
 pub(crate) fn health_items(
     l: Locale,
     state: &StudioUiState,
     age: Option<Duration>,
 ) -> Vec<HealthItem> {
-    let Some(status) = state.health.as_ref() else {
-        return Vec::new();
-    };
-    if let Some(age) = age.filter(|age| *age > HEALTH_STALE_AFTER) {
-        let hover = l.format(
-            Msg::HealthDaemonStaleHover,
-            &[(
-                "age",
-                Arg::Str(&l.seconds_tenths(u64::try_from(age.as_millis()).unwrap_or(u64::MAX))),
-            )],
-        );
-        return [
-            Msg::HealthCpuStale,
-            Msg::HealthGpuStale,
-            Msg::HealthAlertsStale,
-        ]
-        .into_iter()
-        .map(|label| HealthItem {
-            label: l.text(label).to_owned(),
-            tone: Tone::Pending,
-            hover: hover.clone(),
-        })
-        .collect();
-    }
-    let health = &status.health;
-    vec![
-        utilization_item(l, health, Utilization::Cpu),
-        utilization_item(l, health, Utilization::Gpu),
-        alerts_item(l, health),
-    ]
-}
-
-#[derive(Clone, Copy)]
-enum Utilization {
-    Cpu,
-    Gpu,
-}
-
-/// One utilization lamp: unlit while unavailable, green when idle enough,
-/// amber from 75%, red while its saturation alert fires.
-fn utilization_item(l: Locale, health: &DaemonHealth, which: Utilization) -> HealthItem {
-    let (permille, label, none, hover, none_hover, rule) = match which {
-        Utilization::Cpu => (
-            health.cpu_permille,
-            Msg::HealthCpu,
-            Msg::HealthCpuUnavailable,
-            Msg::HealthCpuHover,
-            Msg::HealthCpuUnavailableHover,
-            HealthAlertRule::CpuSaturated,
-        ),
-        Utilization::Gpu => (
-            health.gpu_permille,
-            Msg::HealthGpu,
-            Msg::HealthGpuUnavailable,
-            Msg::HealthGpuHover,
-            Msg::HealthGpuUnavailableHover,
-            HealthAlertRule::GpuSaturated,
-        ),
-    };
-    let Some(permille) = permille else {
-        return HealthItem {
-            label: l.text(none).to_owned(),
-            tone: Tone::Idle,
-            hover: l.text(none_hover).to_owned(),
-        };
-    };
-    let value = l.percent(i64::from(permille.saturating_add(5) / 10));
-    HealthItem {
-        label: l.format(label, &[("value", Arg::Str(&value))]),
-        tone: if health.alert(rule).is_some() {
-            Tone::Fault
-        } else if permille >= BUSY_PERMILLE {
-            Tone::Pending
-        } else {
-            Tone::Ready
-        },
-        hover: l.format(hover, &[("value", Arg::Str(&value))]),
-    }
-}
-
-pub(crate) const fn rule_word(rule: HealthAlertRule) -> Msg {
-    match rule {
-        HealthAlertRule::CpuSaturated => Msg::AlertRuleCpuSaturated,
-        HealthAlertRule::DiskLow => Msg::AlertRuleDiskLow,
-        HealthAlertRule::FrameLate => Msg::AlertRuleFrameLate,
-        HealthAlertRule::FramesDropped => Msg::AlertRuleFramesDropped,
-        HealthAlertRule::GpuSaturated => Msg::AlertRuleGpuSaturated,
-        HealthAlertRule::OutputFailed => Msg::AlertRuleOutputFailed,
-        HealthAlertRule::EncoderSaturated => Msg::AlertRuleEncoderSaturated,
-        HealthAlertRule::StreamReconnecting => Msg::AlertRuleStreamReconnecting,
-        HealthAlertRule::SyncDegraded => Msg::AlertRuleSyncDegraded,
-    }
-}
-
-const fn severity_word(severity: HealthSeverity) -> Msg {
-    match severity {
-        HealthSeverity::Info => Msg::AlertSeverityInfo,
-        HealthSeverity::Warning => Msg::AlertSeverityWarning,
-        HealthSeverity::Critical => Msg::AlertSeverityCritical,
-    }
-}
-
-const fn kind_word(kind: HealthNotificationKind) -> Msg {
-    match kind {
-        HealthNotificationKind::Firing => Msg::AlertKindFiring,
-        HealthNotificationKind::Resolved => Msg::AlertKindResolved,
-        HealthNotificationKind::Reminder => Msg::AlertKindReminder,
-    }
-}
-
-/// `CPU saturated (warning) for 12.0 s`.
-pub(crate) fn alert_text(l: Locale, health: &DaemonHealth, alert: &HealthAlert) -> String {
-    l.format(
-        Msg::AlertLine,
-        &[
-            ("rule", Arg::Str(l.text(rule_word(alert.rule)))),
-            ("severity", Arg::Str(l.text(severity_word(alert.severity)))),
-            (
-                "age",
-                Arg::Str(&l.seconds_tenths(health.uptime_ms.saturating_sub(alert.since_ms))),
-            ),
-        ],
+    fm_ui_model::health_presentation::daemon_health_items(
+        l,
+        state.health.as_deref().map(|status| &status.health),
+        age,
     )
-}
-
-/// `Last: output failed cleared 3.0 s ago`.
-fn notification_text(
-    l: Locale,
-    health: &DaemonHealth,
-    notification: &HealthNotification,
-) -> String {
-    l.format(
-        Msg::AlertLastNotification,
-        &[
-            ("rule", Arg::Str(l.text(rule_word(notification.rule)))),
-            ("kind", Arg::Str(l.text(kind_word(notification.kind)))),
-            (
-                "age",
-                Arg::Str(&l.seconds_tenths(health.uptime_ms.saturating_sub(notification.at_ms))),
-            ),
-        ],
-    )
-}
-
-/// Green `NO ALERTS`, or `N ALERTS` amber for warnings and red once any is
-/// critical; the help names each firing alert on one line and the most
-/// recent notification on the next.
-fn alerts_item(l: Locale, health: &DaemonHealth) -> HealthItem {
-    let mut hover = if health.alerts.is_empty() {
-        l.text(Msg::HealthAlertsNoneHover).to_owned()
-    } else {
-        let firing: Vec<_> = health
-            .alerts
-            .iter()
-            .map(|alert| alert_text(l, health, alert))
-            .collect();
-        format!("{}\n{}", l.text(Msg::HealthAlertsHover), firing.join(" · "))
-    };
-    if let Some(last) = health.notifications.last() {
-        hover.push('\n');
-        hover.push_str(&notification_text(l, health, last));
-    }
-    let count = u64::try_from(health.alerts.len()).unwrap_or(u64::MAX);
-    HealthItem {
-        label: if count == 0 {
-            l.text(Msg::HealthAlertsNone).to_owned()
-        } else {
-            l.format(Msg::HealthAlerts, &[("count", Arg::Count(count))])
-        },
-        tone: match health.worst_severity() {
-            None => Tone::Ready,
-            Some(HealthSeverity::Critical) => Tone::Fault,
-            Some(HealthSeverity::Warning | HealthSeverity::Info) => Tone::Pending,
-        },
-        hover,
-    }
+    .into_iter()
+    .map(HealthItem::from)
+    .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use fm_protocol::{HealthStatusMessage, ServerIdentity};
+    use fm_protocol::{
+        DaemonHealth, HealthAlert, HealthAlertRule, HealthNotification, HealthNotificationKind,
+        HealthSeverity, HealthStatusMessage, ServerIdentity,
+    };
     use fm_ui_model::i18n::Language;
 
     use super::*;
+    use crate::theme::Tone;
 
     fn state(health: DaemonHealth) -> StudioUiState {
         let mut state = StudioUiState::new(crate::StudioConnectionStatus::Ready);

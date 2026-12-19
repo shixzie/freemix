@@ -40,13 +40,12 @@ pub(crate) struct NativeDaemon {
     pub(crate) pacing_trace: Option<pacing_trace::PacingTrace>,
     pub(crate) latest_output: Option<NativeTexture>,
     pub(crate) latest_project_outputs: Vec<NativeOutputFrame>,
-    /// The project and configured multiview definitions for fullscreen
-    /// multiview display routing (SW-011), kept current by the session loop.
-    pub(crate) display_project: Option<fm_model::Project>,
-    pub(crate) display_project_revision: Option<u64>,
+    /// The configured multiview definitions for fullscreen multiview display
+    /// routing (SW-011), kept current by the session loop.
     pub(crate) display_multiviews: [Option<fm_compositor::MultiviewDefinition>; 2],
-    /// The newest thrown audio meters, for live multiview meter overlays.
-    pub(crate) latest_audio_meters: Option<AudioMetersMessage>,
+    /// The session loop's single published Master-meter slot, read here for
+    /// display multiview meter overlays.
+    pub(crate) published_audio_meters: PublishedAudioMeters,
     /// Realized multiview display textures in `[slot 1 multiview, slot 1
     /// confidence, slot 2 multiview, slot 2 confidence]` order, rendered by
     /// the shared per-frame project-output pass.
@@ -226,6 +225,8 @@ pub(crate) struct NativeDaemon {
     pub(crate) monitor_control_skips: u64,
     /// Encoded monitor frames the realizer produced, waiting to be published.
     pub(crate) pending_monitor_frames: Vec<(MonitorTap, Vec<u8>)>,
+    /// Latest scope monitor report scheduling state (SW-010, Protocol 2.193).
+    pub(crate) scope_tracker: native_scope::NativeScopeTracker,
     /// Title inputs realized as live source frames rendered off the loop;
     /// see [`native_titles`].
     pub(crate) titles: native_titles::NativeTitleSources,
@@ -538,10 +539,8 @@ impl NativeDaemon {
             pacing_trace: pacing_trace::PacingTrace::from_environment(),
             latest_output: None,
             latest_project_outputs: Vec::new(),
-            display_project: Some(stored.project().clone()),
-            display_project_revision: Some(stored.position().revision),
             display_multiviews,
-            latest_audio_meters: None,
+            published_audio_meters: PublishedAudioMeters::new(),
             latest_multiview_textures: [None, None, None, None],
             audio,
             project_plan,
@@ -622,6 +621,7 @@ impl NativeDaemon {
             preview_pacing: display_outputs::PresentationPacing::default(),
             monitor_control_skips: 0,
             pending_monitor_frames: Vec::new(),
+            scope_tracker: native_scope::NativeScopeTracker::default(),
             titles,
             documents: native_documents::NativeDocumentSources::start(native_clock_domain())?,
             files,
@@ -743,14 +743,8 @@ impl NativeDaemon {
         &mut self,
         control: &mut ControlService<Policy>,
         server: &ServerIdentity,
-        project: &fm_model::Project,
         definitions: &[Option<fm_compositor::MultiviewDefinition>; 2],
     ) -> AppResult<()> {
-        let revision = control.revision();
-        if self.display_project_revision != Some(revision) {
-            self.display_project = Some(project.clone());
-            self.display_project_revision = Some(revision);
-        }
         self.display_multiviews.clone_from(definitions);
         let desired = control.snapshot().snapshot.display_outputs.clone();
         for (slot, config) in self.display_sync.changes(&desired) {
@@ -1874,6 +1868,11 @@ impl NativeDaemon {
         self.pending_audio_meters.take()
     }
 
+    /// The published Master-meter slot shared with the session runtime.
+    pub(crate) fn published_audio_meters(&self) -> PublishedAudioMeters {
+        self.published_audio_meters.clone()
+    }
+
     /// Consumes the latest-wins stream status record built at the last frame
     /// boundary, mirroring [`Self::take_audio_meters`].
     pub(crate) fn take_stream_status(&mut self) -> Option<StreamStatusMessage> {
@@ -2033,6 +2032,99 @@ impl NativeDaemon {
     /// first.
     pub(crate) fn take_monitor_frames(&mut self) -> Vec<(MonitorTap, Vec<u8>)> {
         std::mem::take(&mut self.pending_monitor_frames)
+    }
+
+    /// A tap's newest composed readback as an sRGB RGBA frame and the
+    /// engine frame it shows (for the scope monitor, Protocol 2.193).
+    fn scope_tap_picture(&self, tap: MonitorTap) -> Option<(u64, fm_video::ImageFrame)> {
+        let latest = self
+            .feed_taps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let image = latest[tap.index()].as_ref()?;
+        let picture = fm_video::ImageFrame::new(
+            u32::from(image.width),
+            u32::from(image.height),
+            image.stride,
+            image.pixels.clone(),
+        )
+        .ok()?;
+        Some((image.frame, picture))
+    }
+
+    /// The latest monitor readback tick (Program first, then Preview).
+    fn scope_tick(&self) -> Option<u64> {
+        let latest = self
+            .feed_taps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        latest[MonitorTap::Program.index()]
+            .as_ref()
+            .map(|image| image.frame)
+            .or_else(|| {
+                latest[MonitorTap::Preview.index()]
+                    .as_ref()
+                    .map(|image| image.frame)
+            })
+    }
+
+    /// One monitoring input's newest source picture at the fitted monitor
+    /// size, with its input grade (SW-010, Protocol 2.193).
+    fn scope_input_picture(
+        &mut self,
+        control: &ControlService<Policy>,
+        project: &fm_model::Project,
+        input: InputId,
+        server: &ServerIdentity,
+    ) -> Option<fm_video::ImageFrame> {
+        let dimensions = project.settings().video.dimensions;
+        let (width, height) = monitor_tap::fit_monitor(dimensions.width(), dimensions.height())?;
+        let grades = self.grade_cache.at(control);
+        let live = Some(scene_preview::LiveSourceFrames::snapshot(
+            &self.latest_frames,
+        ));
+        scene_preview::input_picture(
+            control, project, server, input, width, height, &grades, live,
+        )
+    }
+
+    /// Produces the newest native scope monitor report for the persisted
+    /// session, analysing Program or Preview readbacks or a monitoring
+    /// input's newest source picture once per cadence bucket and readback
+    /// tick (SW-010, Protocol 2.193).
+    pub(crate) fn poll_scope_report(
+        &mut self,
+        control: &ControlService<Policy>,
+        project: &fm_model::Project,
+        demand: bool,
+        server: &ServerIdentity,
+    ) -> Option<fm_protocol::ScopeReportMessage> {
+        if !demand {
+            self.scope_tracker.suspend();
+            return None;
+        }
+        let settings = control.show().scope_monitor();
+        let tick = self.scope_tick()?;
+        let (frame, picture) = match settings.point {
+            fm_types::ScopeMonitorPoint::Program => {
+                let (frame, picture) = self.scope_tap_picture(MonitorTap::Program)?;
+                (frame, Some(picture))
+            }
+            fm_types::ScopeMonitorPoint::Preview => {
+                let (frame, picture) = self.scope_tap_picture(MonitorTap::Preview)?;
+                (frame, Some(picture))
+            }
+            fm_types::ScopeMonitorPoint::Input(_) => (control.frame_cursor(), None),
+        };
+        let bucket = self.scope_tracker.begin(tick, frame, settings)?;
+        let picture = match settings.point {
+            fm_types::ScopeMonitorPoint::Input(input) => {
+                self.scope_input_picture(control, project, input, server)
+            }
+            fm_types::ScopeMonitorPoint::Program | fm_types::ScopeMonitorPoint::Preview => picture,
+        };
+        self.scope_tracker
+            .finish(server, frame, settings, bucket, picture)
     }
 
     /// Applies one realizer outcome's monitor frames and counters, folding in
@@ -3142,6 +3234,12 @@ impl NativeDaemon {
             self.display_shows_preview() || self.project_plan.has_feed(fm_model::MixFeed::Preview);
         self.project_plan
             .refresh_scene_models(|scene| control.scene_model(scene));
+        self.project_plan.refresh_scene_flatten_modes(|scene| {
+            control
+                .show()
+                .scene(scene)
+                .map_or(fm_model::SceneFlattenMode::Auto, |shown| shown.flatten)
+        });
         let video = &mut self.video;
         let audio_handle = &mut self.audio;
         let monitor_output = &mut self.monitor_output;
@@ -3150,9 +3248,8 @@ impl NativeDaemon {
         let project_plan = &mut self.project_plan;
         let applied_audio_strips = &mut self.applied_audio_strips;
         let applied_frozen_inputs = &self.applied_frozen_inputs;
-        let display_project = self.display_project.as_ref();
-        let display_multiviews = &self.display_multiviews;
-        let latest_audio_meters = self.latest_audio_meters.as_ref();
+        let display_definitions = &self.display_multiviews;
+        let published_audio_meters = &self.published_audio_meters;
         let projected_frame = self.projected_frame.as_ref();
         let mut fade_to_black_excluded = Vec::new();
         let monitor_interval = self.monitor_interval;
@@ -3261,12 +3358,13 @@ impl NativeDaemon {
                     frozen_inputs: applied_frozen_inputs.clone(),
                 })
                 .map_err(NativeRealizationError::RealizerThread)?;
-            let display_multiviews = crate::multiview_output::display_multiview_requests(
-                control,
-                display_project,
-                display_multiviews,
-                latest_audio_meters,
-            );
+            let display_multiviews = published_audio_meters.with_latest(|latest_audio_meters| {
+                crate::multiview_output::display_multiview_requests(
+                    control,
+                    display_definitions,
+                    latest_audio_meters,
+                )
+            });
             video
                 .submit(native_video_realizer::VideoRenderJob {
                     frame: frame.clone(),
@@ -3407,10 +3505,12 @@ impl NativeDaemon {
                 }
             }
             let output = self.monitor_output.state();
-            let message =
-                audio_meters_message(server, sequence, &AudioMeterView::from(meters), output);
-            self.latest_audio_meters = Some(message.clone());
-            self.pending_audio_meters = Some(message);
+            self.pending_audio_meters = Some(audio_meters_message(
+                server,
+                sequence,
+                &AudioMeterView::from(meters),
+                output,
+            ));
             self.audio_meter_sequence = sequence;
         }
         self.install_stinger_mutation()?;
@@ -3990,7 +4090,6 @@ impl NativeDaemon {
         &mut self,
         _control: &mut ControlService<Policy>,
         _server: &ServerIdentity,
-        _project: &fm_model::Project,
         _definitions: &[Option<fm_compositor::MultiviewDefinition>; 2],
     ) -> AppResult<()> {
         Ok(())
@@ -4008,6 +4107,11 @@ impl NativeDaemon {
     #[allow(clippy::unused_self)]
     pub(crate) fn take_audio_meters(&mut self) -> Option<AudioMetersMessage> {
         None
+    }
+
+    #[allow(clippy::unused_self)]
+    pub(crate) fn published_audio_meters(&self) -> PublishedAudioMeters {
+        PublishedAudioMeters::new()
     }
 
     #[allow(clippy::unused_self)]
@@ -4056,6 +4160,17 @@ impl NativeDaemon {
 
     #[allow(clippy::unused_self)]
     pub(crate) fn set_monitor_demand(&mut self, _demand: bool) {}
+
+    #[allow(clippy::unused_self, clippy::needless_pass_by_value)]
+    pub(crate) fn poll_scope_report(
+        &mut self,
+        _control: &ControlService<Policy>,
+        _project: &fm_model::Project,
+        _demand: bool,
+        _server: &ServerIdentity,
+    ) -> Option<fm_protocol::ScopeReportMessage> {
+        None
+    }
 
     #[allow(clippy::unused_self)]
     pub(crate) fn composed_feed_frames(

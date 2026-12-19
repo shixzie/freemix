@@ -20,6 +20,7 @@ use fm_model::{
 };
 use fm_switcher::{MAX_STREAM_COUNT, StreamTargetId};
 use fm_types::OutputId;
+use fm_types::network_stream::StreamMode;
 
 use crate::ShowState;
 
@@ -45,6 +46,8 @@ pub struct EngineStreamTargetSpec {
     pub ladder: Option<StreamLadder>,
     /// The SRT send latency, `Some` exactly for SRT (schema 51).
     pub srt_latency_ms: Option<u32>,
+    /// The SRT connection mode, `Some` for SRT (Protocol 2.195).
+    pub srt_mode: Option<StreamMode>,
     /// The exact SRT passphrase the destination will hold, resolved like
     /// `key`. `Debug` masks it.
     pub srt_passphrase: Option<String>,
@@ -65,6 +68,7 @@ impl fmt::Debug for EngineStreamTargetSpec {
             .field("output", &self.output)
             .field("video_bitrate_kbps", &self.video_bitrate_kbps)
             .field("srt_latency_ms", &self.srt_latency_ms)
+            .field("srt_mode", &self.srt_mode)
             .field(
                 "srt_passphrase",
                 &self
@@ -97,6 +101,7 @@ impl EngineStreamTargetSpec {
             reconnect_max_attempts: reconnect.max_attempts(),
             ladder: target.ladder().cloned(),
             srt_latency_ms: target.srt_latency_ms(),
+            srt_mode: target.srt_mode(),
             srt_passphrase: target
                 .srt_passphrase()
                 .map(|passphrase| passphrase.expose_secret().to_owned()),
@@ -191,11 +196,19 @@ impl EngineStreamTargetSpec {
                 }
                 None => Ok(target),
             })
-            .map_err(target_error)?
-            .with_srt_passphrase(passphrase)
-            .map_err(|error| {
-                invalid("srt_passphrase", "invalid_stream_target", error.to_string())
-            })?;
+            .map_err(target_error)?;
+        let target = match self.srt_mode {
+            Some(mode) => target
+                .with_srt_mode(mode)
+                .map_err(|error| invalid("srt_mode", "invalid_srt_mode", error.to_string()))?,
+            None if self.protocol == StreamProtocol::Srt => target
+                .with_srt_mode(StreamMode::Caller)
+                .map_err(|error| invalid("srt_mode", "invalid_srt_mode", error.to_string()))?,
+            None => target,
+        };
+        let target = target.with_srt_passphrase(passphrase).map_err(|error| {
+            invalid("srt_passphrase", "invalid_stream_target", error.to_string())
+        })?;
         Ok(target.with_startup(self.startup).with_reconnect(reconnect))
     }
 }

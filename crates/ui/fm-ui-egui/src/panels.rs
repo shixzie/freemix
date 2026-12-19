@@ -1,28 +1,30 @@
 //! The Recording & streams and Stingers panels' parts: recorder status,
 //! Stinger slot cards, and their pure presentation helpers.
 
-use core::fmt::Write as _;
-use core::num::NonZeroU128;
-
 use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
 };
-use fm_protocol::{StingerReadiness, StreamStatusMessage, StreamStatusSample, WireStingerSlotId};
-use fm_ui_model::{StingerStatus, StreamStatus};
+use fm_protocol::WireStingerSlotId;
+pub(crate) use fm_ui_model::stinger_presentation::{
+    StingerCardClick, StingerSlotState, stinger_card_click, stinger_slot_state,
+};
+use fm_ui_model::stinger_presentation::{
+    stinger_card_tooltip, stinger_slot_presentation as model_slot_presentation,
+    stinger_slot_tone as model_slot_tone,
+};
 
 use crate::gating::{Capability, unavailable_reason};
-use crate::l10n::{self, Arg, Locale, Msg, frames};
+use crate::l10n::{self, Msg, frames};
 use crate::stinger_config::{self, StingerEditor};
 use crate::theme::{
-    AMBER, ERROR, PREVIEW, Tone, accent_color, border_color, border_strong_color, caption, elided,
+    PREVIEW, Tone, accent_color, border_color, border_strong_color, caption, elided,
     graphite_color, mono, muted_color, paint_lamp, section_label, text_color, text_dim_color,
     widget_hover_color,
 };
 use crate::{
-    RecordingAction, StudioConnectionStatus, StudioIntent, StudioShell, StudioUiState,
-    TransitionGate, outputs, transition_availability,
+    RecordingAction, StudioIntent, StudioShell, StudioUiState, TransitionGate, outputs,
+    transition_availability,
 };
-use fm_ui_model::i18n::FailedOutput;
 
 pub(crate) const STREAMS_NONE_CONFIGURED: &str = Msg::StreamsNoneConfigured.en();
 
@@ -41,84 +43,9 @@ impl StudioShell {
     }
 }
 
-/// Operator-facing recording status derived only from the replicated desired
-/// flag; it is never an optimistic local guess.
-pub(crate) const fn recording_status_label(desired: bool) -> &'static str {
-    if desired {
-        Msg::Recording.en()
-    } else {
-        Msg::Stopped.en()
-    }
-}
-
-/// Pure placeholder decision: connected with a view but no configured streams.
-pub(crate) const fn streams_show_none_configured(
-    connection_status: StudioConnectionStatus,
-    has_view: bool,
-    streams: &[StreamStatus],
-) -> bool {
-    matches!(connection_status, StudioConnectionStatus::Ready) && has_view && streams.is_empty()
-}
-
-/// Finds the latest lossy status sample for one roster target, if any.
-pub(crate) fn latest_stream_sample(
-    status: Option<&StreamStatusMessage>,
-    target: NonZeroU128,
-) -> Option<&StreamStatusSample> {
-    status.and_then(|message| {
-        message
-            .samples
-            .iter()
-            .find(|sample| sample.target.get() == target)
-    })
-}
-
-/// The transport diagnostics under a stream row's tooltip, in the console
-/// language: link state and counters from the latest sample, any failure
-/// code, and local HLS playlist health. Without a sample it says so; the
-/// row's own first tooltip line already names the desired and realized
-/// state.
-pub(crate) fn stream_row_text(l: Locale, sample: Option<&StreamStatusSample>) -> String {
-    let Some(sample) = sample else {
-        return l.text(Msg::StreamDiagNoSample).to_owned();
-    };
-    let mut text = l.format(
-        Msg::StreamDiagTransport,
-        &[
-            (
-                "link",
-                Arg::Str(l.text(if sample.connected {
-                    Msg::StreamDiagConnected
-                } else {
-                    Msg::StreamDiagDisconnected
-                })),
-            ),
-            ("bytes", Arg::Str(&l.bytes(sample.muxed_bytes))),
-            ("queued", Arg::Count(sample.enqueued_pairs)),
-            ("dropped", Arg::Count(sample.dropped_pairs)),
-        ],
-    );
-    if let Some(failure) = &sample.failure {
-        text.push('\n');
-        let reason = l.output_failure(failure, FailedOutput::Stream);
-        text.push_str(&l.format(Msg::StreamDiagFailure, &[("failure", Arg::Str(&reason))]));
-    }
-    if let Some(local) = sample.local {
-        text.push('\n');
-        text.push_str(&l.format(
-            Msg::StreamDiagLocal,
-            &[
-                ("count", Arg::from(local.segments)),
-                (
-                    "target",
-                    Arg::Str(&l.seconds_tenths(u64::from(local.target_duration_ms))),
-                ),
-                ("free", Arg::Str(&l.bytes(local.free_bytes))),
-            ],
-        ));
-    }
-    text
-}
+pub(crate) use fm_ui_model::output_presentation::{
+    latest_stream_sample, stream_diagnostics_text as stream_row_text, streams_show_none_configured,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct StingerSlotPresentation {
@@ -127,82 +54,18 @@ pub(crate) struct StingerSlotPresentation {
     pub(crate) ready: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StingerSlotState {
-    Unavailable,
-    Unconfigured,
-    Readiness(StingerReadiness),
-}
-
 pub(crate) fn stinger_slot_presentation(state: StingerSlotState) -> StingerSlotPresentation {
-    match state {
-        StingerSlotState::Unavailable => StingerSlotPresentation {
-            label: Msg::StingerStateUnavailable.en(),
-            color: muted_color(),
-            ready: false,
-        },
-        StingerSlotState::Unconfigured => StingerSlotPresentation {
-            label: Msg::StingerUnconfigured.en(),
-            color: muted_color(),
-            ready: false,
-        },
-        StingerSlotState::Readiness(StingerReadiness::NotRequested) => StingerSlotPresentation {
-            label: Msg::StingerNotRequested.en(),
-            color: AMBER,
-            ready: false,
-        },
-        StingerSlotState::Readiness(StingerReadiness::Ready) => StingerSlotPresentation {
-            label: Msg::StingerReady.en(),
-            color: PREVIEW,
-            ready: true,
-        },
-        StingerSlotState::Readiness(StingerReadiness::Missing) => StingerSlotPresentation {
-            label: Msg::StingerMissing.en(),
-            color: ERROR,
-            ready: false,
-        },
+    let model = model_slot_presentation(state);
+    StingerSlotPresentation {
+        label: model.label,
+        color: Tone::from(model.tone).color(),
+        ready: model.ready,
     }
-}
-
-pub(crate) fn stinger_slot_state(stingers: Option<&[StingerStatus]>, slot: u8) -> StingerSlotState {
-    let Some(stingers) = stingers else {
-        return StingerSlotState::Unavailable;
-    };
-    stingers
-        .iter()
-        .find(|status| status.slot == slot)
-        .map_or(StingerSlotState::Unconfigured, |status| {
-            StingerSlotState::Readiness(status.readiness)
-        })
 }
 
 /// Lamp tone of one Stinger slot state.
-pub(crate) const fn stinger_slot_tone(state: StingerSlotState) -> Tone {
-    match state {
-        StingerSlotState::Unavailable | StingerSlotState::Unconfigured => Tone::Idle,
-        StingerSlotState::Readiness(StingerReadiness::Ready) => Tone::Ready,
-        StingerSlotState::Readiness(StingerReadiness::NotRequested) => Tone::Pending,
-        StingerSlotState::Readiness(StingerReadiness::Missing) => Tone::Fault,
-    }
-}
-
-/// What a click on one Stinger slot card does.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StingerCardClick {
-    /// Fire the slot from Preview to Program.
-    Fire,
-    /// Select the slot in the Configure section below the grid.
-    Configure,
-}
-
-/// A ready slot fires when the transition gates allow it; any other click
-/// only selects the slot for configuration, which is local and harmless.
-pub(crate) const fn stinger_card_click(ready: bool, can_fire: bool) -> StingerCardClick {
-    if ready && can_fire {
-        StingerCardClick::Fire
-    } else {
-        StingerCardClick::Configure
-    }
+pub(crate) fn stinger_slot_tone(state: StingerSlotState) -> Tone {
+    model_slot_tone(state).into()
 }
 
 const STINGER_CARD_HEIGHT: f32 = 50.0;
@@ -366,55 +229,14 @@ fn draw_stinger_card(ui: &mut Ui, card: &StingerCard<'_>) -> Option<StingerCardC
         painter.galley(pos2(rect.min.x + 9.0, rect.max.y - 20.0), media, color);
     }
     response
-        .on_hover_text(stinger_card_tooltip(card, presentation, click, l))
+        .on_hover_text(stinger_card_tooltip(
+            l,
+            card.slot,
+            card.state,
+            card.media,
+            card.reason,
+            click,
+        ))
         .clicked()
         .then_some(click)
-}
-
-/// The card's tooltip: slot and readiness, media, and what a click does.
-fn stinger_card_tooltip(
-    card: &StingerCard<'_>,
-    presentation: StingerSlotPresentation,
-    click: StingerCardClick,
-    l: crate::l10n::Locale,
-) -> String {
-    let mut tooltip = l.format(
-        Msg::StingerCardTitle,
-        &[
-            ("slot", Arg::Plain(u64::from(card.slot))),
-            ("state", Arg::Str(l.tr(presentation.label))),
-        ],
-    );
-    if let Some(media) = card.media {
-        let _ = write!(
-            tooltip,
-            "\n{}",
-            l.format(Msg::StingerCardMedia, &[("name", Arg::Str(media))])
-        );
-    }
-    match click {
-        StingerCardClick::Fire => {
-            let _ = write!(tooltip, "\n{}", l.text(Msg::StingerCardFire));
-        }
-        StingerCardClick::Configure if presentation.ready => {
-            let _ = write!(
-                tooltip,
-                "\n{}\n{}",
-                l.format(
-                    Msg::StingerCardCannotFire,
-                    &[("reason", Arg::Str(l.tr(card.reason)))]
-                ),
-                l.text(Msg::StingerCardConfigure)
-            );
-        }
-        StingerCardClick::Configure => {
-            let _ = write!(
-                tooltip,
-                "\n{} · {}",
-                l.text(Msg::StingerCardNotReady),
-                l.text(Msg::StingerCardConfigure)
-            );
-        }
-    }
-    tooltip
 }

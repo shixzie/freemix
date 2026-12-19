@@ -15,12 +15,14 @@
 //! into one undo step, and the window shows the draft until the authority
 //! reports it.
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use egui::{
     Align2, Color32, CornerRadius, DragValue, FontFamily, FontId, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2,
 };
+#[cfg(test)]
+use fm_types::strip_dsp::StripDspPreset;
 use fm_types::strip_dsp::{
     EqBandKind, MAX_COMPRESSOR_KNEE_MILLIDB, MAX_COMPRESSOR_MAKEUP_MILLIDB,
     MAX_COMPRESSOR_RATIO_MILLI, MAX_DELAY_US, MAX_EQ_FREQUENCY_HZ, MAX_EQ_GAIN_MILLIDB,
@@ -29,11 +31,19 @@ use fm_types::strip_dsp::{
     MIN_COMPRESSOR_RATIO_MILLI, MIN_COMPRESSOR_THRESHOLD_MILLIDB, MIN_EQ_FREQUENCY_HZ,
     MIN_EQ_Q_MILLI, MIN_EXPANDER_RATIO_MILLI, MIN_EXPANDER_THRESHOLD_MILLIDB,
     MIN_GATE_THRESHOLD_MILLIDB, MIN_HIGH_PASS_HZ, MIN_LIMITER_CEILING_MILLIDB, MIN_TIME_US,
-    StripDsp, StripDspPreset, StripDspTarget,
+    StripDsp, StripDspTarget,
 };
-use fm_ui_model::strip_dsp::{DRAG_SEND_INTERVAL, StripDspBinding, response_db};
+use fm_ui_model::mixer::{
+    MAX_GAIN_MILLIDB, MIN_GAIN_MILLIDB, MixerGate, MixerIntent, mixer_availability,
+};
+pub(crate) use fm_ui_model::strip_dsp::StripFxPanel;
+use fm_ui_model::strip_dsp::{DRAG_SEND_INTERVAL, response_db};
+pub(crate) use fm_ui_model::strip_fx_workflow::{
+    PRESETS, gr_readout, kind_name, plugin_status_request_id, preset_name, short_plugin,
+    softclip_millidb, stage_summary, trim_millidb,
+};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::theme::{
     AMBER, KeyIcon, MONITOR_BLACK, PROGRAM, accent_color, add_icon_button, border_color,
@@ -64,141 +74,6 @@ const BAND_COLORS: [Color32; 5] = [
     Color32::from_rgb(82, 168, 232),
     Color32::from_rgb(178, 124, 232),
 ];
-/// The presets in menu order.
-const PRESETS: [StripDspPreset; 5] = [
-    StripDspPreset::Flat,
-    StripDspPreset::Voice,
-    StripDspPreset::Podcast,
-    StripDspPreset::Music,
-    StripDspPreset::Master,
-];
-
-/// The FX window's local state: the chain it edits, the copied chain, and
-/// when its plugin status was last asked for.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StripFxPanel {
-    binding: Option<StripDspBinding>,
-    clipboard: Option<StripDsp>,
-    /// The target and time of the last plugin status request, so a repaint
-    /// does not flood the server.
-    plugin_status: Option<(StripDspTarget, Instant)>,
-}
-
-impl StripFxPanel {
-    /// Opens the window on `target`'s chain (keeping a draft of the same
-    /// chain).
-    pub(crate) fn open(&mut self, target: StripDspTarget) {
-        if self
-            .binding
-            .as_ref()
-            .is_none_or(|binding| binding.target() != target)
-        {
-            self.binding = Some(StripDspBinding::new(target));
-        }
-    }
-
-    /// The chain the window edits, while open.
-    #[must_use]
-    pub(crate) fn target(&self) -> Option<StripDspTarget> {
-        self.binding.as_ref().map(StripDspBinding::target)
-    }
-
-    /// Asks for `target`'s plugin status when the panel opens or after an
-    /// edit; a two-second throttle refreshes an open panel without flooding
-    /// the server.
-    pub(crate) fn request_plugin_status(
-        &mut self,
-        target: StripDspTarget,
-        intents: &mut Vec<StudioIntent>,
-    ) {
-        let now = Instant::now();
-        let due = self.plugin_status.is_none_or(|(sent_target, sent_at)| {
-            sent_target != target || now.duration_since(sent_at) >= Duration::from_secs(2)
-        });
-        if !due {
-            return;
-        }
-        self.plugin_status = Some((target, now));
-        intents.push(StudioIntent::AudioPluginStatus(
-            fm_protocol::AudioPluginStatusRequest {
-                request_id: plugin_status_request_id(target),
-                target: fm_ui_model::strip_dsp::wire_target(target),
-            },
-        ));
-    }
-
-    /// Copies `chain` for a later paste.
-    pub(crate) const fn copy(&mut self, chain: StripDsp) {
-        self.clipboard = Some(chain);
-    }
-
-    /// The copied chain, if any.
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn clipboard(&self) -> Option<&StripDsp> {
-        self.clipboard.as_ref()
-    }
-}
-
-/// The name of a preset in the console language.
-pub(crate) fn preset_name(l: Locale, preset: StripDspPreset) -> &'static str {
-    l.text(match preset {
-        StripDspPreset::Flat => Msg::FxPresetFlat,
-        StripDspPreset::Voice => Msg::FxPresetVoice,
-        StripDspPreset::Podcast => Msg::FxPresetPodcast,
-        StripDspPreset::Music => Msg::FxPresetMusic,
-        StripDspPreset::Master => Msg::FxPresetMaster,
-    })
-}
-
-/// The chain's engaged stages in processing order: `DLY`, `POL`, `HPF`,
-/// `EQ`, `GATE`, `EXP`, `COMP`, and `LIM`, space separated, `BYPASS` for a
-/// bypassed chain, or `-` when every stage is off.
-pub(crate) fn stage_summary(chain: &StripDsp) -> String {
-    if chain.bypass {
-        return "BYPASS".to_owned();
-    }
-    let mut stages = Vec::new();
-    if chain.delay.enabled {
-        stages.push("DLY");
-    }
-    if chain.invert_polarity {
-        stages.push("POL");
-    }
-    if chain.high_pass.enabled {
-        stages.push("HPF");
-    }
-    if chain.eq.enabled {
-        stages.push("EQ");
-    }
-    if chain.gate.enabled {
-        stages.push("GATE");
-    }
-    if chain.expander.enabled {
-        stages.push("EXP");
-    }
-    if chain.compressor.enabled {
-        stages.push("COMP");
-    }
-    if chain.limiter.enabled {
-        stages.push("LIM");
-    }
-    if stages.is_empty() {
-        "-".to_owned()
-    } else {
-        stages.join(" ")
-    }
-}
-
-fn kind_name(l: Locale, kind: EqBandKind) -> &'static str {
-    l.text(match kind {
-        EqBandKind::LowShelf => Msg::FxKindLowShelf,
-        EqBandKind::Peak => Msg::FxKindPeak,
-        EqBandKind::HighShelf => Msg::FxKindHighShelf,
-    })
-}
-
-/// The strip name the window title shows.
 fn target_name(l: Locale, state: &StudioUiState, target: StripDspTarget) -> String {
     match target {
         StripDspTarget::Master => l.text(Msg::FxMasterName).to_owned(),
@@ -227,13 +102,10 @@ fn target_name(l: Locale, state: &StudioUiState, target: StripDspTarget) -> Stri
 
 /// Whether `target` still names a chain of the replicated show.
 fn target_exists(state: &StudioUiState, target: StripDspTarget) -> bool {
-    match target {
-        StripDspTarget::Master | StripDspTarget::Aux(_) => state.view.is_some(),
-        StripDspTarget::Input(input) => state
-            .view
-            .as_ref()
-            .is_some_and(|view| view.inputs.contains(&input)),
-    }
+    state
+        .view
+        .as_ref()
+        .is_some_and(|view| fm_ui_model::mixer::strip_dsp_target_known(view, target))
 }
 
 /// The latest gain reduction `audio_meters` reports for `target`:
@@ -282,16 +154,17 @@ impl StudioShell {
         }
         let l = self.locale;
         let authority = project.audio_dsp(target);
-        let enabled = state.connection_status.controls_enabled()
-            && state.can_control_audio
-            && state.view.is_some();
-        let reason = unavailable_reason(state, Capability::Audio);
+        let mixer = MixerGate::from_control(state.control_gate());
+        let enabled = mixer_availability(mixer).audio;
+        let reason = crate::mixer::refusal_reason(mixer.audio_refusal());
         let area = crate::workspace::tool_area(self, context);
         let title = l.format(
             Msg::FxWindowTitle,
             &[("strip", Arg::Str(&target_name(l, state, target)))],
         );
-        self.strip_fx.request_plugin_status(target, intents);
+        if let Some(request) = self.strip_fx.plugin_status_request(target, Instant::now()) {
+            intents.push(StudioIntent::AudioPluginStatus(request));
+        }
         let gr = reductions(state, target);
         let loudness = crate::mixer::loudness_for(state, target);
         let clipboard = self.strip_fx.clipboard;
@@ -355,12 +228,16 @@ impl StudioShell {
                 );
                 header.close |= close;
             });
-        if reset_loudness {
-            intents.push(StudioIntent::AudioMixer(
-                fm_protocol::AudioMixerOperation::ResetLoudness {
+        if reset_loudness
+            && let Some(intent) = crate::mixer::resolved_intent(
+                mixer,
+                state.view.as_ref(),
+                MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::ResetLoudness {
                     target: fm_ui_model::strip_dsp::wire_target(target),
-                },
-            ));
+                }),
+            )
+        {
+            intents.push(intent);
         }
         if header.copy {
             self.strip_fx.copy(shown);
@@ -373,8 +250,14 @@ impl StudioShell {
             binding.edit(chain);
         }
         let dragging = context.input(|input| input.pointer.any_down());
-        if let Some(operation) = binding.poll(&authority, dragging, Instant::now()) {
-            intents.push(StudioIntent::AudioMixer(operation));
+        if let Some(operation) = binding.poll(&authority, dragging, Instant::now())
+            && let Some(intent) = crate::mixer::resolved_intent(
+                mixer,
+                state.view.as_ref(),
+                MixerIntent::AudioMixer(operation),
+            )
+        {
+            intents.push(intent);
         }
         if binding.is_pending() {
             context.request_repaint_after(DRAG_SEND_INTERVAL);
@@ -502,63 +385,30 @@ fn whole_hz(frequency_hz: f64, (low, high): (u32, u32)) -> u32 {
 
 /// The EQ response display with its draggable band and high-pass points.
 #[allow(clippy::too_many_lines)] // one painter pass and its handles
-/// The request id a target's plugin status answer carries.
-fn plugin_status_request_id(target: StripDspTarget) -> String {
-    match target {
-        StripDspTarget::Master => "plugin-status-master".to_owned(),
-        StripDspTarget::Input(input) => format!("plugin-status-{input}"),
-        StripDspTarget::Aux(bus) => format!("plugin-status-aux-{}", bus.letter()),
-    }
-}
-
-/// The saved trim level in a reference slot, when the slot is a trim.
-fn trim_millidb(slot: &fm_protocol::PluginChainSlot) -> Option<i32> {
-    if slot.plugin != fm_plugin_host_api_ids::TRIM {
-        return None;
-    }
-    match slot.state.as_slice() {
-        [] => Some(0),
-        [a, b, c, d] => Some(i32::from_le_bytes([*a, *b, *c, *d])),
-        _ => None,
-    }
-}
-
-/// A soft clipper's saved threshold in millidB, or `None` when the slot is
-/// another plugin or its state is not one little-endian `i32`.
-fn softclip_millidb(slot: &fm_protocol::PluginChainSlot) -> Option<i32> {
-    if slot.plugin != fm_plugin_host_api_ids::SOFTCLIP {
-        return None;
-    }
-    match slot.state.as_slice() {
-        [] => Some(0),
-        [a, b, c, d] => Some(i32::from_le_bytes([*a, *b, *c, *d])),
-        _ => None,
-    }
-}
-
 fn send_plugin_chain(
+    state: &StudioUiState,
     target: StripDspTarget,
     slots: Vec<fm_protocol::PluginChainSlot>,
     intents: &mut Vec<StudioIntent>,
 ) {
-    intents.push(StudioIntent::AudioMixer(
-        fm_protocol::AudioMixerOperation::SetPluginChain {
-            target: fm_ui_model::strip_dsp::wire_target(target),
-            slots,
-        },
-    ));
-    intents.push(StudioIntent::AudioPluginStatus(
-        fm_protocol::AudioPluginStatusRequest {
-            request_id: plugin_status_request_id(target),
-            target: fm_ui_model::strip_dsp::wire_target(target),
-        },
-    ));
-}
-
-/// The reference plugin identifiers the wire reports, without the shared
-/// `freemix.reference.` prefix where there is one.
-fn short_plugin(plugin: &str) -> &str {
-    plugin.strip_prefix("freemix.reference.").unwrap_or(plugin)
+    let mixer = MixerGate::from_control(state.control_gate());
+    let operation = fm_protocol::AudioMixerOperation::SetPluginChain {
+        target: fm_ui_model::strip_dsp::wire_target(target),
+        slots,
+    };
+    if let Some(intent) = crate::mixer::resolved_intent(
+        mixer,
+        state.view.as_ref(),
+        MixerIntent::AudioMixer(operation),
+    ) {
+        intents.push(intent);
+        intents.push(StudioIntent::AudioPluginStatus(
+            fm_protocol::AudioPluginStatusRequest {
+                request_id: plugin_status_request_id(target),
+                target: fm_ui_model::strip_dsp::wire_target(target),
+            },
+        ));
+    }
 }
 
 /// The PLUGINS section: the target's ordered reference slots, bypass,
@@ -611,7 +461,7 @@ fn draw_plugins(
                                 state: Vec::new(),
                                 parameters: Vec::new(),
                             });
-                            send_plugin_chain(target, slots, intents);
+                            send_plugin_chain(state, target, slots, intents);
                         }
                     }
                 })
@@ -656,7 +506,7 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots[index].bypassed = bypassed;
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
             if let Some(millidb) = trim_millidb(slot) {
                 #[allow(clippy::cast_precision_loss)] // display only
@@ -669,10 +519,10 @@ fn draw_plugins(
                     let mut slots = status.slots.clone();
                     slots[index].state = millidb
                         .saturating_sub(1_000)
-                        .max(-96_000)
+                        .max(MIN_GAIN_MILLIDB)
                         .to_le_bytes()
                         .to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    send_plugin_chain(state, target, slots, intents);
                 }
                 ui.label(RichText::new(format!("{db:+.1} dB")).monospace())
                     .on_hover_text(l.text(Msg::FxPluginTrimHover));
@@ -682,8 +532,11 @@ fn draw_plugins(
                     .clicked()
                 {
                     let mut slots = status.slots.clone();
-                    slots[index].state = (millidb + 1_000).min(24_000).to_le_bytes().to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    slots[index].state = (millidb + 1_000)
+                        .min(MAX_GAIN_MILLIDB)
+                        .to_le_bytes()
+                        .to_vec();
+                    send_plugin_chain(state, target, slots, intents);
                 }
             } else if let Some(millidb) = softclip_millidb(slot) {
                 #[allow(clippy::cast_precision_loss)] // display only
@@ -699,7 +552,7 @@ fn draw_plugins(
                         .max(-60_000)
                         .to_le_bytes()
                         .to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    send_plugin_chain(state, target, slots, intents);
                 }
                 ui.label(RichText::new(format!("{db:+.1} dBFS")).monospace())
                     .on_hover_text(l.text(Msg::FxPluginSoftClipHover));
@@ -710,7 +563,7 @@ fn draw_plugins(
                 {
                     let mut slots = status.slots.clone();
                     slots[index].state = (millidb + 1_000).min(0).to_le_bytes().to_vec();
-                    send_plugin_chain(target, slots, intents);
+                    send_plugin_chain(state, target, slots, intents);
                 }
             } else if slot.latency_frames > 0 {
                 ui.label(crate::theme::caption(l.format(
@@ -733,7 +586,7 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots.swap(index, index - 1);
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
             if add_icon_button(
                 ui,
@@ -747,7 +600,7 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots.swap(index, index + 1);
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
             if ui
                 .add_enabled(enabled, small_button(l.text(Msg::FxPluginRemove)))
@@ -756,17 +609,10 @@ fn draw_plugins(
             {
                 let mut slots = status.slots.clone();
                 slots.remove(index);
-                send_plugin_chain(target, slots, intents);
+                send_plugin_chain(state, target, slots, intents);
             }
         });
     }
-}
-
-/// The reference identifiers the UI offers, mirrored from the protocol's
-/// wire names (the daemon reports the authoritative list beside the chain).
-mod fm_plugin_host_api_ids {
-    pub(super) const TRIM: &str = "freemix.reference.trim";
-    pub(super) const SOFTCLIP: &str = "freemix.reference.softclip";
 }
 
 #[allow(clippy::too_many_lines)] // one curve, its bands, and its keys
@@ -1219,18 +1065,6 @@ fn stage_key(ui: &mut Ui, on: &mut bool, stage: Msg, (enabled, reason): (bool, &
 
 /// A horizontal gain-reduction meter: the reduction grows from the left
 /// in amber, red past 12 dB.
-/// A gain reduction readout with one decimal: `-3.5 dB`, and `0.0 dB` (not
-/// `-0.0 dB`) while the stage reduces less than 0.05 dB.
-fn gr_readout(l: Locale, reduction_millidb: u32) -> String {
-    let tenths = reduction_millidb.saturating_add(50) / 100;
-    let value = l.decimal(f64::from(tenths) / 10.0, 1);
-    if tenths == 0 {
-        format!("{value} dB")
-    } else {
-        format!("-{value} dB")
-    }
-}
-
 /// Room for the `GR` legend at the left of a gain reduction meter.
 const GR_LEGEND_WIDTH: f32 = 20.0;
 
@@ -1694,7 +1528,7 @@ mod tests {
         assert_eq!(short_plugin("vendor.plugin"), "vendor.plugin");
 
         let mut intents = Vec::new();
-        send_plugin_chain(target, status.slots.clone(), &mut intents);
+        send_plugin_chain(&state, target, status.slots.clone(), &mut intents);
         assert!(matches!(
             intents[0],
             StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetPluginChain {

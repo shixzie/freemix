@@ -325,3 +325,52 @@ fn analysis_is_deterministic() {
     assert_eq!(gated.analyse(7, &frame), None);
     assert!(gated.analyse(5, &frame).is_some());
 }
+
+#[test]
+fn persisted_scope_settings_build_the_monitor_configuration() {
+    let settings = fm_types::ScopeMonitorSettings {
+        point: fm_types::ScopeMonitorPoint::Input(InputId::new(
+            core::num::NonZeroU128::new(7).unwrap(),
+        )),
+        scopes: [true, false, true, false],
+        split: Some(fm_types::ScopeMonitorSplit {
+            orientation: fm_types::ScopeSplitOrientation::Vertical,
+            video_basis_points: 6_000,
+            scope_basis_points: 4_000,
+        }),
+        cadence_frames: 15,
+    };
+    let config = ScopeMonitorConfig::from_settings(settings).unwrap();
+    assert_eq!(
+        config.point,
+        MonitoringPoint::Input(InputId::new(core::num::NonZeroU128::new(7).unwrap(),))
+    );
+    assert_eq!(
+        config.scopes.iter().collect::<Vec<_>>(),
+        vec![MonitorScopeKind::Waveform, MonitorScopeKind::Vectorscope]
+    );
+    let split = config.split.unwrap();
+    assert_eq!(split.orientation(), SplitOrientation::Vertical);
+    assert_eq!(
+        (split.video_basis_points(), split.scope_basis_points()),
+        (6_000, 4_000)
+    );
+    assert_eq!(config.cadence_frames, 15);
+
+    let mut invalid = settings;
+    invalid.cadence_frames = 0;
+    assert!(matches!(
+        ScopeMonitorConfig::from_settings(invalid),
+        Err(MonitorError::CadenceOutOfRange { .. })
+    ));
+    let mut invalid = settings;
+    invalid.split = Some(fm_types::ScopeMonitorSplit {
+        orientation: fm_types::ScopeSplitOrientation::Vertical,
+        video_basis_points: 4_000,
+        scope_basis_points: 5_000,
+    });
+    assert!(matches!(
+        ScopeMonitorConfig::from_settings(invalid),
+        Err(MonitorError::InvalidSplit { .. })
+    ));
+}

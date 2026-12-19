@@ -1,61 +1,19 @@
 use egui::{Button, CornerRadius, DragValue, Rect, RichText, Sense, Stroke, Ui, Vec2};
+#[cfg(test)]
 use fm_protocol::{FadeToBlackPosition, FadeToBlackState};
+#[cfg(test)]
+pub(crate) use fm_ui_model::fade_to_black::FadeToBlackPhase;
+pub(crate) use fm_ui_model::fade_to_black::{PhaseTone, fade_to_black_label, fade_to_black_phase};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
-use crate::l10n::{self, Arg, Locale, Msg};
+use crate::l10n::{self, Arg, Msg};
 use crate::theme::{
     AMBER, PROGRAM, border_color, field_label, section_label, text_color, text_dim_color,
     widget_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
-
-/// Pure Fade-to-Black control availability derived from replicated state and session gates.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FadeToBlackAvailability {
-    pub to_black: bool,
-    pub to_live: bool,
-    pub duration: bool,
-}
-
-/// Session and replicated-state gates for Fade-to-Black controls.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FadeToBlackGate {
-    pub connection_status: StudioConnectionStatus,
-    pub has_view: bool,
-    pub can_transition: bool,
-}
-
-impl FadeToBlackGate {
-    #[must_use]
-    pub const fn from_state(state: &StudioUiState) -> Self {
-        Self {
-            connection_status: state.connection_status,
-            has_view: state.view.is_some(),
-            can_transition: state.can_transition,
-        }
-    }
-}
-
-/// Computes Fade-to-Black availability without drawing or dispatching intents.
-#[must_use]
-pub const fn fade_to_black_availability(
-    gate: FadeToBlackGate,
-    desired: Option<FadeToBlackState>,
-) -> FadeToBlackAvailability {
-    let base = gate.connection_status.controls_enabled() && gate.has_view && gate.can_transition;
-    match desired {
-        Some(desired) if base => FadeToBlackAvailability {
-            to_black: !desired.target_active,
-            to_live: desired.target_active,
-            duration: true,
-        },
-        Some(_) | None => FadeToBlackAvailability {
-            to_black: false,
-            to_live: false,
-            duration: false,
-        },
-    }
-}
+#[cfg(test)]
+use crate::{FadeToBlackAvailability, FadeToBlackGate, StudioConnectionStatus};
+use crate::{StudioIntent, StudioUiState, fade_to_black_availability};
 
 /// Below this width the Fade to Black label goes over the block.
 const NARROW_FTB_WIDTH: f32 = 300.0;
@@ -75,7 +33,7 @@ pub(super) fn draw_fade_to_black(
         .view
         .as_ref()
         .map(|view| view.switcher.realized_fade_to_black);
-    let availability = fade_to_black_availability(FadeToBlackGate::from_state(state), desired);
+    let availability = fade_to_black_availability(state.fade_to_black_gate(), desired);
     let black = desired.is_some_and(|desired| desired.target_active);
     let reason = unavailable_reason(state, Capability::Transition);
     let l = l10n::locale(ui.ctx());
@@ -135,10 +93,7 @@ pub(super) fn draw_fade_to_black(
             .hint(&hover, reason)
             .clicked()
         {
-            intents.push(StudioIntent::FadeToBlack {
-                active,
-                duration_frames: *duration_frames,
-            });
+            intents.push(StudioIntent::fade_to_black(active, *duration_frames));
         }
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
@@ -228,8 +183,9 @@ pub(crate) fn draw_fade_to_black_outputs(
         return;
     }
     let l = l10n::locale(ui.ctx());
-    let enabled = state.connection_status.controls_enabled() && state.can_transition;
-    let reason = unavailable_reason(state, Capability::Transition);
+    let refusal = state.fade_to_black_gate().base_refusal();
+    let enabled = refusal.is_none();
+    let reason = refusal.map_or(Msg::ReasonStateDisallows.en(), |refusal| refusal.english());
     let affected = view
         .outputs
         .iter()
@@ -384,110 +340,17 @@ fn draw_curve(
     });
 }
 
-/// How prominently the Fade-to-Black status line is drawn.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PhaseTone {
-    /// Program is live and settled.
-    Quiet,
-    /// Program is (partly) black on air.
-    Black,
-    /// The desired target is not yet reflected in the realized state.
-    Pending,
-}
-
-/// One-line operator summary of the realized Fade-to-Black state.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FadeToBlackPhase {
-    pub(crate) text: String,
-    pub(crate) tone: PhaseTone,
-    /// Realized black level in whole percent while not fully live.
-    pub(crate) black_percent: Option<u8>,
-}
-
-/// Summarizes the realized (on-air) Fade-to-Black state, flagging a desired
-/// target the daemon has not yet adopted.
-pub(crate) fn fade_to_black_phase(
-    l: Locale,
-    desired: Option<FadeToBlackState>,
-    realized: Option<FadeToBlackState>,
-) -> FadeToBlackPhase {
-    let Some(realized) = realized else {
-        return FadeToBlackPhase {
-            text: l.text(Msg::FtbStateUnavailable).to_owned(),
-            tone: PhaseTone::Quiet,
-            black_percent: None,
-        };
-    };
-    let numerator = u32::from(realized.position.numerator());
-    #[allow(clippy::cast_possible_truncation)] // at most 100
-    let percent = (numerator * 100 / FadeToBlackPosition::DENOMINATOR) as u8;
-    let pending = desired.is_some_and(|desired| desired.target_active != realized.target_active);
-    let percent_text = l.percent(i64::from(percent));
-    let percent_arg = [("percent", Arg::Str(&percent_text))];
-    let (text, tone) = match (realized.target_active, numerator) {
-        (false, 0) => (l.text(Msg::FtbProgramLive).to_owned(), PhaseTone::Quiet),
-        (true, n) if n == FadeToBlackPosition::DENOMINATOR => {
-            (l.text(Msg::FtbProgramBlack).to_owned(), PhaseTone::Black)
-        }
-        (true, _) => (l.format(Msg::FtbFading, &percent_arg), PhaseTone::Black),
-        (false, _) => (l.format(Msg::FtbRestoring, &percent_arg), PhaseTone::Black),
-    };
-    if pending {
-        let requested = if desired.is_some_and(|desired| desired.target_active) {
-            Msg::FtbBlackRequested
-        } else {
-            Msg::FtbLiveRequested
-        };
-        return FadeToBlackPhase {
-            text: l.format(requested, &[("state", Arg::Str(&text))]),
-            tone: PhaseTone::Pending,
-            black_percent: (numerator > 0).then_some(percent),
-        };
-    }
-    FadeToBlackPhase {
-        text,
-        tone,
-        black_percent: (numerator > 0).then_some(percent),
-    }
-}
-
-fn fade_to_black_label(l: Locale, state: Option<FadeToBlackState>) -> String {
-    state.map_or_else(
-        || l.text(Msg::StreamUnavailable).to_owned(),
-        |state| {
-            l.format(
-                Msg::FtbTarget,
-                &[
-                    (
-                        "target",
-                        Arg::Str(l.text(if state.target_active {
-                            Msg::FtbWordBlack
-                        } else {
-                            Msg::Live
-                        })),
-                    ),
-                    (
-                        "position",
-                        Arg::Str(&format!(
-                            "{}/{}",
-                            state.position.numerator(),
-                            FadeToBlackPosition::DENOMINATOR
-                        )),
-                    ),
-                ],
-            )
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::l10n::Locale;
 
     const AVAILABLE: FadeToBlackGate = FadeToBlackGate {
         connection_status: StudioConnectionStatus::Ready,
         has_view: true,
         can_transition: true,
+        manual_transition_in_flight: false,
+        transition_in_flight: false,
     };
 
     fn state(target_active: bool, position: u16) -> FadeToBlackState {

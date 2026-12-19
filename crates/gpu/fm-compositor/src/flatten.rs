@@ -31,6 +31,9 @@
 //! The plan reports each intermediate's memory cost and quality cost: how
 //! many consumers resample it a second time with nearest-neighbour scaling
 //! and how many reinterpret its premultiplied pixels as straight alpha.
+//! [`execute_flatten_cpu_with_quality`] additionally measures the numeric
+//! pixel error of a flattened run against the unflattened recursive
+//! reference for the same leaf frames.
 //! Flattening happens inside the tick that consumes it, so it adds no frame
 //! of delay; [`execute_flatten_cpu_frame`] carries the caller's output
 //! timing through unchanged.
@@ -279,6 +282,8 @@ pub struct FlattenPlan {
     root: SourceId,
     target: OutputTarget,
     plans: BTreeMap<SourceId, CompositionPlan>,
+    /// Unflattened recursive plans, kept to measure numeric quality error.
+    reference_plans: BTreeMap<SourceId, CompositionPlan>,
     scene_ids: BTreeSet<SourceId>,
     steps: Vec<FlattenStep>,
     intermediates: Vec<FlattenedScene>,
@@ -387,6 +392,7 @@ pub fn plan_flatten(
     };
     compiler.visit(root, 0)?;
     let reachable = compiler.compiled;
+    let reference_plans = reachable.clone();
     let scene_ids = reachable.keys().copied().collect::<BTreeSet<_>>();
 
     // Substitute hoistable layers, rendering-scene by rendering-scene.
@@ -442,6 +448,7 @@ pub fn plan_flatten(
         root,
         target,
         plans,
+        reference_plans,
         scene_ids,
         steps: schedule.steps,
         intermediates,
@@ -812,6 +819,13 @@ pub enum FlattenExecutionError {
         scene: SourceId,
         error: CpuExecutionError,
     },
+    /// The flattened and recursive reference frames differed in size.
+    FrameSizeMismatch {
+        flattened_width: u32,
+        flattened_height: u32,
+        reference_width: u32,
+        reference_height: u32,
+    },
 }
 
 impl fmt::Display for FlattenExecutionError {
@@ -824,6 +838,16 @@ impl fmt::Display for FlattenExecutionError {
             ),
             Self::Source(error) => error.fmt(formatter),
             Self::Scene { scene, error } => write!(formatter, "scene {}: {error}", scene.0),
+            Self::FrameSizeMismatch {
+                flattened_width,
+                flattened_height,
+                reference_width,
+                reference_height,
+            } => write!(
+                formatter,
+                "flattened frame {flattened_width}x{flattened_height} differs from reference \
+                 {reference_width}x{reference_height}"
+            ),
         }
     }
 }
@@ -891,6 +915,152 @@ pub fn execute_flatten_cpu(
         renders,
         peak_live_bytes,
     })
+}
+
+/// Measured pixel error between a flattened frame and the unflattened
+/// recursive reference for the same leaf frames.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FlattenQuality {
+    /// Largest absolute channel difference in RGBA8 code values.
+    pub max_channel_error: u8,
+    /// Mean absolute per-channel difference in thousandths of a code value,
+    /// rounded to nearest.
+    pub mean_channel_error_milli: u32,
+    /// Pixels with at least one differing channel.
+    pub differing_pixels: u64,
+    /// Pixels compared.
+    pub compared_pixels: u64,
+}
+
+impl FlattenQuality {
+    /// Measures `flattened` against `reference`, or `None` when their
+    /// dimensions differ.
+    #[must_use]
+    pub fn measure(reference: &ImageFrame, flattened: &ImageFrame) -> Option<Self> {
+        if reference.width() != flattened.width() || reference.height() != flattened.height() {
+            return None;
+        }
+        let row_bytes = usize::try_from(reference.width()).ok()?.checked_mul(4)?;
+        let rows = usize::try_from(reference.height()).ok()?;
+        let mut max_channel_error = 0_u8;
+        let mut sum = 0_u64;
+        let mut differing_pixels = 0_u64;
+        for (reference_row, flattened_row) in reference
+            .pixels()
+            .chunks(reference.stride())
+            .take(rows)
+            .zip(flattened.pixels().chunks(flattened.stride()).take(rows))
+        {
+            let reference_row = reference_row.get(..row_bytes)?;
+            let flattened_row = flattened_row.get(..row_bytes)?;
+            for (reference_pixel, flattened_pixel) in reference_row
+                .chunks_exact(4)
+                .zip(flattened_row.chunks_exact(4))
+            {
+                if reference_pixel != flattened_pixel {
+                    differing_pixels = differing_pixels.checked_add(1)?;
+                }
+                for (reference_value, flattened_value) in
+                    reference_pixel.iter().zip(flattened_pixel)
+                {
+                    let error = reference_value.abs_diff(*flattened_value);
+                    max_channel_error = max_channel_error.max(error);
+                    sum = sum.checked_add(u64::from(error))?;
+                }
+            }
+        }
+        let channels = u64::try_from(row_bytes)
+            .ok()?
+            .checked_mul(u64::try_from(rows).ok()?)?;
+        let rounded = sum
+            .checked_mul(1_000)?
+            .checked_add(channels / 2)?
+            .checked_div(channels)?;
+        Some(Self {
+            max_channel_error,
+            mean_channel_error_milli: u32::try_from(rounded).ok()?,
+            differing_pixels,
+            compared_pixels: u64::try_from(rows)
+                .ok()?
+                .checked_mul(u64::from(reference.width()))?,
+        })
+    }
+}
+
+/// Executes a flatten plan like [`execute_flatten_cpu`] and measures its
+/// numeric pixel error against the unflattened recursive reference for the
+/// same leaf frames. The reference re-renders each nested scene where it is
+/// read, exactly as the unflattened composition means, so this costs another
+/// CPU render pass and is meant for quality measurement and tests.
+///
+/// # Errors
+/// Returns [`FlattenExecutionError`] for ambiguous bindings, any composition
+/// failure, or frames of differing sizes.
+pub fn execute_flatten_cpu_with_quality(
+    plan: &FlattenPlan,
+    sources: &[CpuSourceFrame<'_>],
+) -> Result<(FlattenOutput, FlattenQuality), FlattenExecutionError> {
+    let output = execute_flatten_cpu(plan, sources)?;
+    let reference = execute_flatten_reference_cpu(plan, sources)?;
+    let quality = FlattenQuality::measure(&reference, &output.frame).ok_or(
+        FlattenExecutionError::FrameSizeMismatch {
+            flattened_width: output.frame.width(),
+            flattened_height: output.frame.height(),
+            reference_width: reference.width(),
+            reference_height: reference.height(),
+        },
+    )?;
+    Ok((output, quality))
+}
+
+fn execute_flatten_reference_cpu(
+    plan: &FlattenPlan,
+    sources: &[CpuSourceFrame<'_>],
+) -> Result<ImageFrame, FlattenExecutionError> {
+    let mut rendered = BTreeMap::new();
+    render_reference_scene(plan, plan.root, sources, &mut rendered)
+}
+
+fn render_reference_scene(
+    plan: &FlattenPlan,
+    scene: SourceId,
+    sources: &[CpuSourceFrame<'_>],
+    rendered: &mut BTreeMap<SourceId, ImageFrame>,
+) -> Result<ImageFrame, FlattenExecutionError> {
+    if let Some(frame) = rendered.get(&scene) {
+        return Ok(frame.clone());
+    }
+    let composition = plan
+        .reference_plans
+        .get(&scene)
+        .ok_or(FlattenExecutionError::Scene {
+            scene,
+            error: CpuExecutionError::MissingSource(scene),
+        })?;
+    let mut dependencies = Vec::new();
+    for layer in composition.layers() {
+        let key_source = layer.key_fill().map(|fill| fill.key_source);
+        for source in core::iter::once(layer.source()).chain(key_source) {
+            if plan.reference_plans.contains_key(&source) && !dependencies.contains(&source) {
+                dependencies.push(source);
+            }
+        }
+    }
+    for dependency in dependencies {
+        let _ = render_reference_scene(plan, dependency, sources, rendered)?;
+    }
+    let frame = {
+        let mut bindings = sources.to_vec();
+        bindings.extend(
+            rendered
+                .iter()
+                .map(|(source, frame)| CpuSourceFrame::new(*source, frame)),
+        );
+        execute_cpu(composition, &bindings)
+            .map_err(|error| FlattenExecutionError::Scene { scene, error })?
+    };
+    rendered.insert(scene, frame.clone());
+    Ok(frame)
 }
 
 /// Executes a flatten plan against portable timed frames. Flattening runs

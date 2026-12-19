@@ -19,9 +19,10 @@ use fm_protocol::{
     HandshakeOutcome, HandshakeRequest, HandshakeResponse, InputAudioMeters, LineDecoder,
     MAX_LINE_BYTES, ManualTransitionStatus, MonitorFrameMessage, MonitorFrameOrigin, MonitorTap,
     OverlayStatus, ProtocolVersion, RecordingStatus, ResumeCursor, Role, RuntimeEventMessage,
-    RuntimeLifecycleEvent, ServerIdentity, SnapshotMessage, SnapshotReason, StreamRealizedState,
-    StreamStatusMessage, StreamStatusSample, WireInputId, WireMessage, WireRecorderSlot,
-    WireStreamTargetId, encode_line, encode_qoi_rgb, monitor_frame_parts,
+    RuntimeLifecycleEvent, SCOPE_REPORT_WAVEFORM_CELLS, ScopeReportMessage, ServerIdentity,
+    SnapshotMessage, SnapshotReason, StreamRealizedState, StreamStatusMessage, StreamStatusSample,
+    WireInputId, WireMessage, WireRecorderSlot, WireScopeMonitorSettings, WireStreamTargetId,
+    encode_line, encode_qoi_rgb, monitor_frame_parts,
 };
 use fm_types::ProjectId;
 use fm_ui_model::ModelError;
@@ -127,6 +128,7 @@ fn snapshot(revision: u64) -> SnapshotMessage {
         fade_to_black_output_durations: Vec::new(),
         fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
         safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+        scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
         logical_outputs: Vec::new(),
         secondary_mixes: Vec::new(),
         secondary_mix_states: Vec::new(),
@@ -2568,6 +2570,79 @@ fn health_status_is_retained_latest_wins_and_strictly_ordered() {
         Err(TcpSessionError::UnexpectedMessage)
     ));
     assert!(session.latest_health_status().is_none());
+    server_thread.join().unwrap();
+}
+
+fn scope_report(sequence: u64, frame: u64) -> ScopeReportMessage {
+    ScopeReportMessage {
+        server: server(),
+        sequence,
+        frame,
+        settings: WireScopeMonitorSettings::from_tokens("program;waveform;-;1").unwrap(),
+        origin: MonitorFrameOrigin::Simulated,
+        waveform: Some(vec![1; SCOPE_REPORT_WAVEFORM_CELLS]),
+        parade: None,
+        vectorscope: None,
+        histogram: None,
+    }
+}
+
+/// Protocol 2.193: `scope_report` is lossy, retained latest-wins, and
+/// strictly ordered like the other telemetry records.
+#[test]
+fn scope_report_is_retained_latest_wins_and_strictly_ordered() {
+    let (release_tx, release_rx) = mpsc::channel();
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        release_rx.recv().unwrap();
+        peer.send(&WireMessage::ScopeReport(scope_report(5, 40)));
+        peer.send(&WireMessage::ScopeReport(scope_report(6, 41)));
+        peer.send(&WireMessage::ScopeReport(scope_report(6, 42)));
+    });
+
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    assert!(session.latest_scope_report().is_none());
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        session.receive().unwrap(),
+        SessionEvent::ScopeReport { report }
+            if report.sequence == 5 && report.frame == 40
+    ));
+    session.receive().unwrap();
+    let latest = session.latest_scope_report().expect("retained report");
+    assert_eq!((latest.sequence, latest.frame), (6, 41));
+    assert_eq!(
+        latest.waveform.as_ref().map(Vec::len),
+        Some(SCOPE_REPORT_WAVEFORM_CELLS)
+    );
+    // Lossy telemetry never advances the durable cursor.
+    assert_eq!(session.client().last_applied_cursor().unwrap().revision, 4);
+    assert!(matches!(
+        session.receive(),
+        Err(TcpSessionError::UnexpectedMessage)
+    ));
+    assert!(session.latest_scope_report().is_none());
+    server_thread.join().unwrap();
+
+    let (release_tx, release_rx) = mpsc::channel();
+    let (address, server_thread) = spawn_server(move |listener| {
+        let mut peer = Peer::accept(&listener);
+        accept_snapshot(&mut peer, 4);
+        release_rx.recv().unwrap();
+        let mut foreign = scope_report(1, 1);
+        foreign.server.engine_id = "engine-b".to_owned();
+        peer.send(&WireMessage::ScopeReport(foreign));
+    });
+    let mut session = TcpSession::new(client(4));
+    session.connect(address, CONNECT_TIMEOUT).unwrap();
+    release_tx.send(()).unwrap();
+    assert!(matches!(
+        session.receive(),
+        Err(TcpSessionError::UnexpectedMessage)
+    ));
+    assert!(session.latest_scope_report().is_none());
     server_thread.join().unwrap();
 }
 

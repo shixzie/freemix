@@ -1,75 +1,34 @@
 use std::{
-    collections::VecDeque,
-    fmt,
     sync::{
-        Arc, Mutex, PoisonError,
-        atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel},
+        Arc,
+        mpsc::{SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use eframe::egui;
-use fm_client::{
-    Client, ClientError, CommandStatus, CommandUncertainty, DisconnectCause, SessionEvent,
-    SyncMode, TcpSessionError,
-};
-use fm_protocol::{
-    CommandPayload, CommandResult, DurableGap, EditLockScope, MonitorTap, OverlayBorderPreset,
-    OverlayPositionPreset, PlaylistOperation, PlaylistStart, StingerAudioPolicy,
-    StingerMissingMediaFallback, WireInputId, WireMessage, WireOutputId, WireRecorderSlot,
-    WireStreamTargetId,
-};
-use fm_types::OutputId;
 use fm_ui_egui::{
-    CatalogueRefusal, CatalogueRequest, CommandRefusalNotice, ExternalStudioAction, GradeLutFile,
-    GradeRefusal, InputAudioStripUpdate, InputMoveDirection, MidiFeedback, OmtSource,
-    PlaylistIntent, ReconnectStatus, RecordingAction, StreamAction, StreamGroupAction,
-    StudioConnectionStatus, StudioIntent, StudioShell, StudioUiState, TerminalUncertaintyNotice,
-    TitleUpdate, external_intent,
+    ExternalStudioAction, GradeLutFile, OmtSource, StudioConnectionStatus, StudioIntent,
+    StudioShell, StudioUiState, TitleUpdate, external_intent,
 };
-use fm_ui_model::ClientView;
-use fm_ui_model::grade_editor::GradeCommand;
-use fm_ui_model::i18n::Msg;
-use fm_ui_model::title_editor::{TitleAccess, title_payload};
+use fm_ui_model::device_workflow::{MidiFeedbackTracker, osc_input, resolve_osc_selection};
+
+use crate::notify::{Repaint, RepaintSignal};
+use crate::osc::{OscAction, OscCounters, OscReceiver, OscSelected};
+use crate::worker::{
+    EnqueueError, PendingIntents, REQUEST_CAPACITY, StateUpdates, WorkerRequest,
+    reconcile_finished_worker, run_worker, state_mailbox, try_enqueue,
+};
+use crate::{PreferenceStore, SavedPreferences, StudioConfig, preferences_path};
 
 #[cfg(test)]
 use fm_protocol::{AudioMeterChannel, AudioMetersMessage};
 
-use crate::animation;
-use crate::osc::{OscAction, OscCounters, OscReceiver, OscSelected};
-use crate::{
-    ControlTransport, LifecycleState, PreferenceStore, SavedPreferences, StudioConfig,
-    StudioRuntime, preferences_path,
-};
-
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(not(test))]
-const PEER_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
-// Short enough to keep timeout paths quick, yet wide enough that a debug
-// build decoding several multi-part monitor frames under parallel-test CPU
-// load finishes a command or heartbeat wait well inside it.
-#[cfg(test)]
-const PEER_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-const IO_POLL_INTERVAL: Duration = Duration::from_millis(25);
-#[cfg(not(test))]
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(25);
-/// How often the worker checks the supervised bundle's recorder track
-/// documents for an external edit.
-const RECORD_TRACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
-const REQUEST_CAPACITY: usize = 16;
-const DEFERRED_INTENT_CAPACITY: usize = 16;
-const STATE_NOTIFICATION_CAPACITY: usize = 1;
-const MAX_COMMAND_RECORDS: usize = 8;
 /// MIDI controller messages one UI frame hands the console.
 const MIDI_EVENTS_PER_FRAME: usize = 256;
 /// OSC actions one UI frame turns into intents.
 const OSC_ACTIONS_PER_FRAME: usize = 8;
-const TERMINAL_UNCERTAINTY_CAPACITY: usize = 8;
-static NEXT_WORKER_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Opens the cross-platform native Studio window.
 ///
@@ -91,271 +50,9 @@ pub fn launch_native(config: StudioConfig) -> Result<(), eframe::Error> {
     )
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum WorkerRequest {
-    Intent(StudioIntent),
-    Shutdown,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum EnqueueError {
-    Full,
-    Disconnected,
-}
-
-impl fmt::Display for EnqueueError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Full => formatter.write_str("Studio command queue is full"),
-            Self::Disconnected => formatter.write_str("Studio worker is disconnected"),
-        }
-    }
-}
-
-fn try_enqueue(
-    sender: &SyncSender<WorkerRequest>,
-    request: WorkerRequest,
-) -> Result<(), EnqueueError> {
-    sender.try_send(request).map_err(|error| match error {
-        TrySendError::Full(_) => EnqueueError::Full,
-        TrySendError::Disconnected(_) => EnqueueError::Disconnected,
-    })
-}
-
-#[allow(clippy::too_many_lines)] // one arm per coalescible intent
-#[allow(clippy::match_same_arms)] // previews and plugin status have separate latest-wins groups
-fn coalesce_adjacent_intent(tail: &mut StudioIntent, incoming: StudioIntent) -> bool {
-    match (tail, incoming) {
-        (
-            StudioIntent::SetManualTransitionPosition { position: current },
-            StudioIntent::SetManualTransitionPosition { position },
-        ) => {
-            *current = position;
-            true
-        }
-        (
-            StudioIntent::SetInputAudioStrip {
-                input: current_input,
-                update: current_update,
-            },
-            StudioIntent::SetInputAudioStrip { input, update },
-        ) if *current_input == input => {
-            current_update.gain_millidb = update.gain_millidb.or(current_update.gain_millidb);
-            current_update.balance_basis_points = update
-                .balance_basis_points
-                .or(current_update.balance_basis_points);
-            current_update.pan_basis_points =
-                update.pan_basis_points.or(current_update.pan_basis_points);
-            current_update.muted = update.muted.or(current_update.muted);
-            current_update.soloed = update.soloed.or(current_update.soloed);
-            current_update.follow_video = update.follow_video.or(current_update.follow_video);
-            current_update.delay_samples = update.delay_samples.or(current_update.delay_samples);
-            current_update.sends = update.sends.or(current_update.sends);
-            true
-        }
-        // A group fader drag sends the latest level, never a backlog.
-        (
-            StudioIntent::SetAudioGroupLevel {
-                group: current_group,
-                gain_millidb: current_gain,
-                muted: current_muted,
-            },
-            StudioIntent::SetAudioGroupLevel {
-                group,
-                gain_millidb,
-                muted,
-            },
-        ) if *current_group == group => {
-            *current_gain = gain_millidb;
-            *current_muted = muted;
-            true
-        }
-        // A headphone level drag sends the latest level, never a backlog.
-        (
-            StudioIntent::AudioMixer(
-                current @ fm_protocol::AudioMixerOperation::SetMonitorLevel { .. },
-            ),
-            StudioIntent::AudioMixer(
-                incoming @ fm_protocol::AudioMixerOperation::SetMonitorLevel { .. },
-            ),
-        ) => {
-            *current = incoming;
-            true
-        }
-        // An aux bus fader drag sends the latest level of that bus, never
-        // a backlog (AU-002, Protocol 2.120).
-        (
-            current @ StudioIntent::AudioMixer(_),
-            StudioIntent::AudioMixer(
-                next @ fm_protocol::AudioMixerOperation::SetAuxBusLevel { bus, .. },
-            ),
-        ) => {
-            let same = matches!(
-                current,
-                StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusLevel {
-                    bus: current_bus,
-                    ..
-                }) if *current_bus == bus
-            );
-            if same {
-                *current = StudioIntent::AudioMixer(next);
-            }
-            same
-        }
-        // A strip DSP drag sends the latest chain of one target, never a
-        // backlog (AU-005); the queued set keeps its place in the drag, so a
-        // drag's first set still opens its undo step.
-        (
-            StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetStripDsp {
-                target: current_target,
-                chain: current_chain,
-                gesture: current_gesture,
-            }),
-            StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetStripDsp {
-                target,
-                chain,
-                gesture,
-            }),
-        ) if *current_target == target
-            && current_gesture.map(|gesture| gesture.token)
-                == gesture.map(|gesture| gesture.token) =>
-        {
-            *current_chain = chain;
-            true
-        }
-        // One queued display inventory (or capture or system audio devices)
-        // request answers every later one.
-        (StudioIntent::RequestDisplayInventory, StudioIntent::RequestDisplayInventory)
-        | (StudioIntent::RequestCaptureDevices, StudioIntent::RequestCaptureDevices)
-        | (StudioIntent::RequestSystemAudioDevices, StudioIntent::RequestSystemAudioDevices)
-        | (StudioIntent::RequestAudioOutputDevices, StudioIntent::RequestAudioOutputDevices)
-        | (StudioIntent::RequestClocks, StudioIntent::RequestClocks)
-        | (
-            StudioIntent::RequestProjectRecovery {
-                operation: fm_protocol::ProjectRecoveryOperation::Status,
-            },
-            StudioIntent::RequestProjectRecovery {
-                operation: fm_protocol::ProjectRecoveryOperation::Status,
-            },
-        )
-        | (
-            StudioIntent::WebAccess(fm_protocol::WebAccessAction::Status),
-            StudioIntent::WebAccess(fm_protocol::WebAccessAction::Status),
-        )
-        | (StudioIntent::RequestScreenCaptureTargets, StudioIntent::RequestScreenCaptureTargets) => {
-            true
-        }
-        // The thumbnail feed is latest-wins: the newer on/off replaces one
-        // still queued.
-        (
-            StudioIntent::InputThumbnails { enabled: current },
-            StudioIntent::InputThumbnails { enabled: incoming },
-        ) => {
-            *current = incoming;
-            true
-        }
-        // Exact previews (title or scene) are latest-wins: a newer request
-        // replaces a queued one.
-        (
-            current @ (StudioIntent::TitlePreview(_)
-            | StudioIntent::ScenePreview(_)
-            | StudioIntent::ReplayPreview(_)
-            | StudioIntent::MultiviewFrame(_)),
-            incoming @ (StudioIntent::TitlePreview(_)
-            | StudioIntent::ScenePreview(_)
-            | StudioIntent::ReplayPreview(_)
-            | StudioIntent::MultiviewFrame(_)),
-        ) => {
-            *current = incoming;
-            true
-        }
-        // A plugin status request is latest-wins on its own: it never
-        // replaces a queued preview.
-        (
-            current @ StudioIntent::AudioPluginStatus(_),
-            incoming @ StudioIntent::AudioPluginStatus(_),
-        ) => {
-            *current = incoming;
-            true
-        }
-        // A newer draft of the same target's grade replaces a queued one:
-        // drags send the latest grade, never a backlog.
-        (StudioIntent::Grade(current), StudioIntent::Grade(incoming))
-            if current.target().is_some() && current.target() == incoming.target() =>
-        {
-            *current = incoming;
-            true
-        }
-        _ => false,
-    }
-}
-
-/// Whether a full worker-side FIFO must still keep `intent`. A title
-/// command is already pending in the UI's editor, which allows one per
-/// title, so title commands are bounded by the title count and are never
-/// dropped (a dropped one would leave its title blocked).
-const fn exceeds_capacity_allowed(intent: &StudioIntent) -> bool {
-    matches!(intent, StudioIntent::Title(_))
-}
-
-struct PendingIntents {
-    intents: VecDeque<StudioIntent>,
-}
-
-impl PendingIntents {
-    fn new() -> Self {
-        Self {
-            intents: VecDeque::with_capacity(REQUEST_CAPACITY),
-        }
-    }
-
-    fn submit(
-        &mut self,
-        sender: &SyncSender<WorkerRequest>,
-        intent: StudioIntent,
-    ) -> Result<(), EnqueueError> {
-        if self.intents.is_empty() {
-            match try_enqueue(sender, WorkerRequest::Intent(intent.clone())) {
-                Ok(()) => return Ok(()),
-                Err(EnqueueError::Disconnected) => return Err(EnqueueError::Disconnected),
-                Err(EnqueueError::Full) => {}
-            }
-        }
-        self.push(intent)
-    }
-
-    fn flush(&mut self, sender: &SyncSender<WorkerRequest>) -> Result<(), EnqueueError> {
-        while let Some(intent) = self.intents.front().cloned() {
-            match try_enqueue(sender, WorkerRequest::Intent(intent)) {
-                Ok(()) => {
-                    self.intents.pop_front();
-                }
-                Err(EnqueueError::Full) => return Ok(()),
-                Err(EnqueueError::Disconnected) => return Err(EnqueueError::Disconnected),
-            }
-        }
-        Ok(())
-    }
-
-    fn push(&mut self, intent: StudioIntent) -> Result<(), EnqueueError> {
-        if let Some(tail) = self.intents.back_mut()
-            && coalesce_adjacent_intent(tail, intent.clone())
-        {
-            return Ok(());
-        }
-        if self.intents.len() == REQUEST_CAPACITY {
-            return Err(EnqueueError::Full);
-        }
-        self.intents.push_back(intent);
-        Ok(())
-    }
-
-    /// Empties the queue and returns the title requests it held.
-    fn clear(&mut self) -> Vec<u64> {
-        self.intents
-            .drain(..)
-            .filter_map(|intent| intent.title_request())
-            .collect()
+impl RepaintSignal for egui::Context {
+    fn request_repaint(&self) {
+        egui::Context::request_repaint(self);
     }
 }
 
@@ -408,8 +105,8 @@ struct StudioApp {
     hid: Option<crate::hid::HidReader>,
     /// Lamp feedback to those controllers.
     midi_output: crate::midi::MidiOutput,
-    /// The lamp states last sent, so only changes reach the controllers.
-    sent_midi_feedback: Vec<MidiFeedback>,
+    /// Tracks the lamp states last sent, so only changes reach the controllers.
+    sent_midi_feedback: MidiFeedbackTracker,
     /// The LAN's OMT sources for the Add Input form (IN-019).
     omt: crate::omt::OmtDiscovery,
     /// The sources last handed to the shell, so the form only redraws on a
@@ -434,9 +131,10 @@ impl StudioApp {
         config: StudioConfig,
         creation_context: &eframe::CreationContext<'_>,
     ) -> Result<Self, std::io::Error> {
+        let repaint: Repaint = Arc::new(creation_context.egui_ctx.clone());
         let osc = config
             .osc_listen
-            .map(|address| OscReceiver::bind(address, creation_context.egui_ctx.clone()))
+            .map(|address| OscReceiver::bind(address, repaint.clone()))
             .transpose()?;
         let project_bundle = match &config.connection {
             crate::ConnectionConfig::Supervised(supervised) => {
@@ -489,8 +187,7 @@ impl StudioApp {
             shell.set_screens(screens_of!(window, zoom));
         }
         let (request_sender, request_receiver) = sync_channel(REQUEST_CAPACITY);
-        let repaint_context = creation_context.egui_ctx.clone();
-        let (publisher, updates) = state_mailbox(repaint_context);
+        let (publisher, updates) = state_mailbox(repaint.clone());
         let worker = thread::Builder::new()
             .name("freemix-studio-worker".to_owned())
             .spawn(move || {
@@ -507,14 +204,14 @@ impl StudioApp {
             osc,
             midi: Some(crate::midi::MidiReader::start(
                 std::path::PathBuf::from(crate::midi::MIDI_ROOT),
-                creation_context.egui_ctx.clone(),
+                repaint.clone(),
             )),
             hid: Some(crate::hid::HidReader::start(
                 std::path::PathBuf::from(crate::hid::HID_ROOT),
-                creation_context.egui_ctx.clone(),
+                repaint,
             )),
             midi_output: crate::midi::MidiOutput::start(),
-            sent_midi_feedback: Vec::new(),
+            sent_midi_feedback: MidiFeedbackTracker::new(),
             omt: crate::omt::OmtDiscovery::start(),
             sent_omt_sources: Vec::new(),
             osc_rejected: 0,
@@ -628,7 +325,11 @@ impl StudioApp {
         let intent = match (intent, selected) {
             (Some(intent), None) => Some(intent),
             (Some(intent), Some(number)) => {
-                osc_input(&self.state, number).map(|input| intent.with_selected_input(input))
+                let inputs = self.state.view.as_ref().map(|view| view.inputs.as_slice());
+                resolve_osc_selection(inputs, Some(number), None)
+                    .ok()
+                    .flatten()
+                    .map(|input| intent.with_selected_input(input))
             }
             (None, _) => None,
         };
@@ -694,20 +395,9 @@ impl StudioApp {
     /// Sends each bound control's lamp state when it changes (RC-005).
     fn refresh_midi_feedback(&mut self) {
         let feedback = self.shell.midi_feedback(&self.state);
-        if feedback == self.sent_midi_feedback {
-            return;
+        for item in self.sent_midi_feedback.changes(&feedback) {
+            self.midi_output.send(item);
         }
-        for item in &feedback {
-            let changed = self
-                .sent_midi_feedback
-                .iter()
-                .find(|old| old.trigger == item.trigger)
-                .is_none_or(|old| old.value != item.value);
-            if changed {
-                self.midi_output.send(*item);
-            }
-        }
-        self.sent_midi_feedback = feedback;
     }
 
     #[allow(clippy::too_many_lines)] // one arm per OSC action
@@ -784,7 +474,12 @@ impl StudioApp {
                 // A page step names its paged input by 1-based bank position
                 // (IN-014); an absent input is refused like a malformed fire.
                 OscAction::Page(number, navigation) => {
-                    match osc_input(&self.state, number) {
+                    match self
+                        .state
+                        .view
+                        .as_ref()
+                        .and_then(|view| osc_input(view.inputs.as_slice(), number))
+                    {
                         Some(input) => {
                             self.enqueue_intent(StudioIntent::PageNavigate { input, navigation });
                         }
@@ -994,3760 +689,19 @@ fn read_grade_lut(path: &std::path::Path) -> GradeLutFile {
     }
 }
 
-/// Settles the UI state once the worker thread has finished without a
-/// requested shutdown. The worker's last publication (such as a startup
-/// failure) can land between this frame's mailbox read and the finish check,
-/// so it is drained before the mailbox is dropped; otherwise its specific
-/// error would be replaced by a generic one.
-fn reconcile_finished_worker(
-    state: &mut StudioUiState,
-    updates: &mut Option<StateUpdates>,
-    panicked: bool,
-) {
-    if let Some(mut last) = updates.take().and_then(|updates| updates.try_recv()) {
-        // The worker is gone; its title answers no longer matter.
-        last.title_updates.clear();
-        *state = last;
-    }
-    if panicked {
-        *state = StudioUiState::new(StudioConnectionStatus::Failed);
-        state.error = Some("Studio worker panicked".to_owned());
-    } else if state.connection_status != StudioConnectionStatus::Failed {
-        *state = StudioUiState::new(StudioConnectionStatus::Failed);
-        state.error = Some("Studio worker stopped unexpectedly".to_owned());
-    }
-}
-
-/// Most command refusals one unread state carries to the UI.
-const MAX_QUEUED_REFUSALS: usize = 32;
-
-struct StatePublisher {
-    latest: Arc<Mutex<Option<StudioUiState>>>,
-    sender: SyncSender<()>,
-    repaint_context: egui::Context,
-}
-
-struct StateUpdates {
-    latest: Arc<Mutex<Option<StudioUiState>>>,
-    receiver: Receiver<()>,
-}
-
-fn state_mailbox(repaint_context: egui::Context) -> (StatePublisher, StateUpdates) {
-    let latest = Arc::new(Mutex::new(None));
-    let (sender, receiver) = sync_channel(STATE_NOTIFICATION_CAPACITY);
-    (
-        StatePublisher {
-            latest: Arc::clone(&latest),
-            sender,
-            repaint_context,
-        },
-        StateUpdates { latest, receiver },
-    )
-}
-
-impl StatePublisher {
-    /// Replaces the latest state. One-shot facts are delivered exactly once:
-    /// a state the UI has not taken yet hands its title updates, its input
-    /// and grade refusals, its command refusals (queued in arrival order, so
-    /// a second refusal cannot replace the first), and (on the same
-    /// connection state) its error on to this one, so a meter or monitor
-    /// publication landing before the UI's next frame cannot swallow a
-    /// command's refusal.
-    fn publish(&self, mut state: StudioUiState) -> bool {
-        let mut latest = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(previous) = latest.take() {
-            if !previous.title_updates.is_empty() {
-                let mut updates = previous.title_updates;
-                updates.append(&mut state.title_updates);
-                state.title_updates = updates;
-            }
-            if state.catalogue_refusal.is_none() {
-                state.catalogue_refusal = previous.catalogue_refusal;
-            }
-            if !previous.command_refusals.is_empty() {
-                let mut refusals = previous.command_refusals;
-                refusals.append(&mut state.command_refusals);
-                // Bounded: a flood of refusals keeps its newest.
-                let excess = refusals.len().saturating_sub(MAX_QUEUED_REFUSALS);
-                refusals.drain(..excess);
-                state.command_refusals = refusals;
-            }
-            if state.grade_refusal.is_none() {
-                state.grade_refusal = previous.grade_refusal;
-            }
-            if state.error.is_none() && state.connection_status == previous.connection_status {
-                state.error = previous.error;
-            }
-        }
-        *latest = Some(state);
-        drop(latest);
-        match self.sender.try_send(()) {
-            Ok(()) | Err(TrySendError::Full(())) => {
-                self.repaint_context.request_repaint();
-                true
-            }
-            Err(TrySendError::Disconnected(())) => false,
-        }
-    }
-}
-
-impl StateUpdates {
-    fn try_recv(&self) -> Option<StudioUiState> {
-        self.receiver.try_recv().ok()?;
-        self.latest
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-    }
-}
-
-#[derive(Debug)]
-struct IdempotencyKeys {
-    nonce: String,
-    next: u64,
-}
-
-impl IdempotencyKeys {
-    fn new(nonce: impl Into<String>) -> Self {
-        Self {
-            nonce: nonce.into(),
-            next: 0,
-        }
-    }
-
-    fn next(&mut self) -> Option<String> {
-        self.next = self.next.checked_add(1)?;
-        Some(format!("{}:{}", self.nonce, self.next))
-    }
-}
-
-fn worker_nonce() -> String {
-    let started_at_nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_nanos());
-    let sequence = NEXT_WORKER_NONCE.fetch_add(1, Ordering::Relaxed);
-    format!(
-        "freemix-studio-{}-{started_at_nanos}-{sequence}",
-        std::process::id()
-    )
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ReconnectWait {
-    started: Instant,
-    delay: Duration,
-}
-
-impl ReconnectWait {
-    fn from_runtime(runtime: &StudioRuntime) -> Option<Self> {
-        runtime.session().reconnect_backoff().map(|backoff| Self {
-            started: Instant::now(),
-            delay: Duration::from_millis(backoff.delay_ms),
-        })
-    }
-
-    fn remaining(self) -> Duration {
-        self.delay.saturating_sub(self.started.elapsed())
-    }
-}
-
-#[derive(Debug)]
-enum WorkerFailure {
-    Transport(String),
-    Resync(String),
-    Fatal(String),
-    Shutdown,
-}
-
-impl WorkerFailure {
-    fn message(&self) -> &str {
-        match self {
-            Self::Transport(message) | Self::Resync(message) | Self::Fatal(message) => message,
-            Self::Shutdown => "Studio worker shut down",
-        }
-    }
-
-    const fn is_recoverable(&self) -> bool {
-        matches!(self, Self::Transport(_) | Self::Resync(_))
-    }
-
-    const fn invalidates_realization(&self) -> bool {
-        self.is_recoverable()
-    }
-}
-
-#[derive(Debug)]
-struct WorkerRecovery {
-    pending_command: Option<String>,
-    deferred_intents: VecDeque<StudioIntent>,
-    reconnect_wait: Option<ReconnectWait>,
-    visible_error: Option<String>,
-    realization_uncertain: bool,
-    deferred_rejections: usize,
-    // Never evicted during a worker lifetime; restart is the explicit clear operation.
-    terminal_uncertainties: Vec<TerminalUncertaintyNotice>,
-}
-
-impl WorkerRecovery {
-    fn new(visible_error: Option<String>, reconnect_wait: Option<ReconnectWait>) -> Self {
-        Self {
-            pending_command: None,
-            deferred_intents: VecDeque::new(),
-            reconnect_wait,
-            visible_error,
-            realization_uncertain: false,
-            deferred_rejections: 0,
-            terminal_uncertainties: Vec::new(),
-        }
-    }
-
-    fn active(&self) -> bool {
-        self.reconnect_wait.is_some() || self.pending_command.is_some()
-    }
-
-    fn defer_intent(
-        &mut self,
-        runtime: &mut StudioRuntime,
-        intent: StudioIntent,
-        publisher: &StatePublisher,
-    ) -> bool {
-        if let Some(tail) = self.deferred_intents.back_mut()
-            && coalesce_adjacent_intent(tail, intent.clone())
-        {
-            return publish_deferred_runtime(
-                runtime,
-                publisher,
-                &self.deferred_intents,
-                self.error(),
-                &self.terminal_uncertainties,
-            );
-        }
-        if self.deferred_intents.len() >= DEFERRED_INTENT_CAPACITY
-            && !exceeds_capacity_allowed(&intent)
-        {
-            self.deferred_rejections = self.deferred_rejections.saturating_add(1);
-            return publish_runtime_with_uncertainties(
-                runtime,
-                publisher,
-                self.error(),
-                &self.terminal_uncertainties,
-            );
-        }
-        self.deferred_intents.push_back(intent);
-        publish_deferred_runtime(
-            runtime,
-            publisher,
-            &self.deferred_intents,
-            self.error(),
-            &self.terminal_uncertainties,
-        )
-    }
-
-    fn error(&self) -> Option<String> {
-        combined_error(
-            join_errors(self.visible_error.clone(), self.terminal_error()),
-            self.deferred_rejections,
-        )
-    }
-
-    fn terminal_error(&self) -> Option<String> {
-        (!self.terminal_uncertainties.is_empty()).then(|| {
-            let commands = self
-                .terminal_uncertainties
-                .iter()
-                .map(|notice| {
-                    format!(
-                        "{:?} (server receipt {:?})",
-                        notice.command_id, notice.received_command_id
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("Terminal command uncertainty remains after authoritative resync: {commands}")
-        })
-    }
-
-    fn capture_pending_terminal_uncertainty(&mut self, runtime: &StudioRuntime) -> bool {
-        let Some(command_id) = self.pending_command.as_ref() else {
-            return false;
-        };
-        let Some(CommandStatus::TerminalUncertain(
-            CommandUncertainty::IdempotencyReplayCollision {
-                received_command_id,
-            },
-        )) = runtime
-            .session()
-            .client()
-            .command(command_id)
-            .map(|record| &record.status)
-        else {
-            return false;
-        };
-        if self
-            .terminal_uncertainties
-            .iter()
-            .any(|notice| notice.command_id == *command_id)
-        {
-            return true;
-        }
-        if self.terminal_uncertainties.len() == TERMINAL_UNCERTAINTY_CAPACITY {
-            self.visible_error = Some(format!(
-                "Terminal uncertainty ledger reached capacity {TERMINAL_UNCERTAINTY_CAPACITY}; restart Studio to explicitly clear operator history"
-            ));
-            return false;
-        }
-        self.terminal_uncertainties.push(TerminalUncertaintyNotice {
-            command_id: command_id.clone(),
-            received_command_id: received_command_id.clone(),
-        });
-        true
-    }
-}
-
-fn join_errors(first: Option<String>, second: Option<String>) -> Option<String> {
-    match (first, second) {
-        (Some(first), Some(second)) => Some(format!("{first}; {second}")),
-        (Some(first), None) => Some(first),
-        (None, second) => second,
-    }
-}
-
-fn combined_error(transient: Option<String>, deferred_rejections: usize) -> Option<String> {
-    let overflow = (deferred_rejections > 0).then(|| {
-        format!(
-            "Rejected {deferred_rejections} command(s): Studio deferred command queue reached capacity {DEFERRED_INTENT_CAPACITY}"
-        )
-    });
-    match (transient, overflow) {
-        (Some(transient), Some(overflow)) => Some(format!("{transient}; {overflow}")),
-        (Some(transient), None) => Some(transient),
-        (None, overflow) => overflow,
-    }
-}
-
-fn cancellation_requested(
-    requests: &Receiver<WorkerRequest>,
-    deferred_intents: &mut VecDeque<StudioIntent>,
-    deferred_rejections: &mut usize,
-) -> bool {
-    match requests.try_recv() {
-        Ok(WorkerRequest::Shutdown) | Err(TryRecvError::Disconnected) => true,
-        Ok(WorkerRequest::Intent(intent)) => {
-            if let Some(tail) = deferred_intents.back_mut()
-                && coalesce_adjacent_intent(tail, intent.clone())
-            {
-                return false;
-            }
-            if deferred_intents.len() >= DEFERRED_INTENT_CAPACITY
-                && !exceeds_capacity_allowed(&intent)
-            {
-                *deferred_rejections = deferred_rejections.saturating_add(1);
-            } else {
-                deferred_intents.push_back(intent);
-            }
-            false
-        }
-        Err(TryRecvError::Empty) => false,
-    }
-}
-
-fn connect_worker(
-    runtime: &mut StudioRuntime,
-    requests: &Receiver<WorkerRequest>,
-    deferred_intents: &mut VecDeque<StudioIntent>,
-    deferred_rejections: &mut usize,
-) -> Option<Result<SessionEvent, crate::StudioError>> {
-    let started = Instant::now();
-    let mut shutdown = false;
-    let result = runtime.connect_cancellable(CONNECT_TIMEOUT, IO_POLL_INTERVAL, || {
-        shutdown = cancellation_requested(requests, deferred_intents, deferred_rejections);
-        shutdown || started.elapsed() >= PEER_WAIT_TIMEOUT
-    });
-    (!shutdown).then_some(result)
-}
-
-fn reconnect_worker(
-    runtime: &mut StudioRuntime,
-    elapsed_backoff: Duration,
-    requests: &Receiver<WorkerRequest>,
-    deferred_intents: &mut VecDeque<StudioIntent>,
-    deferred_rejections: &mut usize,
-) -> Option<Result<SessionEvent, crate::StudioError>> {
-    let started = Instant::now();
-    let mut shutdown = false;
-    let result =
-        runtime.reconnect_cancellable(elapsed_backoff, CONNECT_TIMEOUT, IO_POLL_INTERVAL, || {
-            shutdown = cancellation_requested(requests, deferred_intents, deferred_rejections);
-            shutdown || started.elapsed() >= PEER_WAIT_TIMEOUT
-        });
-    (!shutdown).then_some(result)
-}
-
-fn start_worker_runtime(
-    config: StudioConfig,
-    requests: &Receiver<WorkerRequest>,
-    deferred_intents: &mut VecDeque<StudioIntent>,
-    deferred_rejections: &mut usize,
-) -> Option<Result<StudioRuntime, crate::StudioError>> {
-    let started = Instant::now();
-    let mut shutdown = false;
-    let result = StudioRuntime::new_cancellable(config, IO_POLL_INTERVAL, || {
-        shutdown = cancellation_requested(requests, deferred_intents, deferred_rejections);
-        shutdown || started.elapsed() >= PEER_WAIT_TIMEOUT
-    });
-    (!shutdown).then_some(result)
-}
-
-fn startup_failure_message(error: &crate::StudioError, deferred_rejections: usize) -> String {
-    combined_error(
-        Some(format!("Studio startup failed: {error}")),
-        deferred_rejections,
-    )
-    .expect("startup failure always has an error")
-}
-
-fn initialize_worker(
-    config: StudioConfig,
-    requests: &Receiver<WorkerRequest>,
-    publisher: &StatePublisher,
-) -> Option<(StudioRuntime, WorkerRecovery)> {
-    if !publisher.publish(StudioUiState::new(StudioConnectionStatus::Launching)) {
-        return None;
-    }
-    let mut deferred_intents = VecDeque::new();
-    let mut deferred_rejections = 0;
-    let startup_result = start_worker_runtime(
-        config,
-        requests,
-        &mut deferred_intents,
-        &mut deferred_rejections,
-    )?;
-    let mut runtime = match startup_result {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            let mut state = StudioUiState::new(StudioConnectionStatus::Failed);
-            state.error = Some(startup_failure_message(&error, deferred_rejections));
-            publisher.publish(state);
-            return None;
-        }
-    };
-    if !publish_runtime(
-        &mut runtime,
-        publisher,
-        combined_error(None, deferred_rejections),
-    ) {
-        return None;
-    }
-    let connect_result = connect_worker(
-        &mut runtime,
-        requests,
-        &mut deferred_intents,
-        &mut deferred_rejections,
-    )?;
-    let (visible_error, reconnect_wait) = match connect_result {
-        Ok(_) => (None, None),
-        Err(error) => {
-            let reconnect_wait = is_recoverable_failure(&error)
-                .then(|| ReconnectWait::from_runtime(&runtime))
-                .flatten();
-            (
-                Some(failure_text("Connection failed", &error)),
-                reconnect_wait,
-            )
-        }
-    };
-    let mut recovery = WorkerRecovery::new(visible_error, reconnect_wait);
-    recovery.deferred_intents = deferred_intents;
-    recovery.deferred_rejections = deferred_rejections;
-    if !publish_recovery_runtime(&mut runtime, publisher, &recovery) {
-        return None;
-    }
-    Some((runtime, recovery))
-}
-
-#[allow(clippy::too_many_lines)]
-fn run_worker(
-    config: StudioConfig,
-    requests: &Receiver<WorkerRequest>,
-    publisher: &StatePublisher,
-) {
-    let Some((mut runtime, mut recovery)) = initialize_worker(config, requests, publisher) else {
-        return;
-    };
-    let started = Instant::now();
-    let mut next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
-    let mut next_record_track_poll = Instant::now() + RECORD_TRACK_POLL_INTERVAL;
-    let mut keys = IdempotencyKeys::new(worker_nonce());
-
-    // Poll requests before one bounded socket read so neither source starves.
-    loop {
-        // Track maps and limits are plain bundle files an operator, another
-        // Studio, or the CLI may edit while this console runs; re-read and
-        // republish them when their modification stamps change.
-        if Instant::now() >= next_record_track_poll {
-            next_record_track_poll = Instant::now() + RECORD_TRACK_POLL_INTERVAL;
-            if runtime.refresh_record_track_views_if_changed()
-                && !publish_recovery_runtime(&mut runtime, publisher, &recovery)
-            {
-                break;
-            }
-        }
-        if !recovery.active()
-            && let Some(intent) = recovery.deferred_intents.pop_front()
-        {
-            if !handle_worker_intent(
-                &mut runtime,
-                intent,
-                &mut keys,
-                requests,
-                publisher,
-                &mut recovery,
-            ) {
-                break;
-            }
-            continue;
-        }
-        match requests.try_recv() {
-            Ok(WorkerRequest::Shutdown) | Err(TryRecvError::Disconnected) => break,
-            Ok(WorkerRequest::Intent(
-                request @ (StudioIntent::TitlePreview(_)
-                | StudioIntent::ScenePreview(_)
-                | StudioIntent::ReplayPreview(_)
-                | StudioIntent::MultiviewFrame(_)
-                | StudioIntent::MultiviewPreview { .. }
-                | StudioIntent::AudioPluginStatus(_)
-                | StudioIntent::RequestDisplayInventory
-                | StudioIntent::RequestCaptureDevices
-                | StudioIntent::RequestSystemAudioDevices
-                | StudioIntent::RequestAudioOutputDevices
-                | StudioIntent::RequestClocks
-                | StudioIntent::RequestProjectRecovery { .. }
-                | StudioIntent::ProjectBundle { .. }
-                | StudioIntent::ProjectSwitch { .. }
-                | StudioIntent::CaptureFrozenStill { .. }
-                | StudioIntent::RequestAliasEffects { .. }
-                | StudioIntent::RequestTitlePreviewState { .. }
-                | StudioIntent::TitleRowCursor { .. }
-                | StudioIntent::RequestScoreboardState { .. }
-                | StudioIntent::RequestCrawlState { .. }
-                | StudioIntent::RequestMultiviewState
-                | StudioIntent::SetMultiview { .. }
-                | StudioIntent::ClearMultiview { .. }
-                | StudioIntent::RefreshRecorderTracks
-                | StudioIntent::SaveRecorderTrackMap { .. }
-                | StudioIntent::SaveRecorderTrackLimits { .. }
-                | StudioIntent::SaveRecorderTrackLoudness { .. }
-                | StudioIntent::ClockControl { .. }
-                | StudioIntent::WebAccess(_)
-                | StudioIntent::HealthAlert { .. }
-                | StudioIntent::RequestSlideshowSlides { .. }
-                | StudioIntent::PagedPage(_)
-                | StudioIntent::RequestScreenCaptureTargets
-                | StudioIntent::PickScreenCapture { .. }
-                | StudioIntent::InputThumbnails { .. }),
-            )) => {
-                if !handle_preview_request(&mut runtime, request, publisher, &recovery) {
-                    break;
-                }
-                continue;
-            }
-            Ok(WorkerRequest::Intent(intent)) => {
-                if !recovery.defer_intent(&mut runtime, intent, publisher) {
-                    break;
-                }
-                continue;
-            }
-            Err(TryRecvError::Empty) => {}
-        }
-        if !recovery.active()
-            && recovery.reconnect_wait.is_none()
-            && Instant::now() < next_heartbeat
-            && runtime.session().is_connected()
-        {
-            let publish = match runtime.receive_timeout(IO_POLL_INTERVAL) {
-                Ok(Some(
-                    SessionEvent::Event { .. }
-                    | SessionEvent::RuntimeEvent { .. }
-                    | SessionEvent::AudioMeters { .. }
-                    | SessionEvent::InputThumbnail { .. }
-                    | SessionEvent::StreamStatus { .. }
-                    | SessionEvent::RecorderStatus { .. }
-                    | SessionEvent::ReplayStatus { .. }
-                    | SessionEvent::ReelStatus { .. }
-                    | SessionEvent::TitlePhases { .. }
-                    | SessionEvent::SourceSyncStatus { .. }
-                    | SessionEvent::HealthStatus { .. }
-                    | SessionEvent::ProjectRecoveryStatus { .. }
-                    | SessionEvent::DisplayInventory { .. }
-                    | SessionEvent::CaptureDevices { .. }
-                    | SessionEvent::SystemAudioDevices { .. }
-                    | SessionEvent::AudioOutputDevices { .. }
-                    | SessionEvent::WebAccess { .. }
-                    | SessionEvent::SlideshowSlides { .. }
-                    | SessionEvent::PagedPage { .. }
-                    | SessionEvent::AudioPluginStatus { .. }
-                    | SessionEvent::ScreenCaptureTargets { .. },
-                )) => true,
-                // Lossy monitor parts publish only once a frame completes.
-                Ok(Some(
-                    SessionEvent::MonitorFrame { complete, .. }
-                    | SessionEvent::TitlePreview { complete, .. }
-                    | SessionEvent::ScenePreview { complete, .. }
-                    | SessionEvent::ReplayPreview { complete, .. }
-                    | SessionEvent::MultiviewFrame { complete, .. },
-                )) => complete,
-                Ok(Some(SessionEvent::DiagnosticsResponse { response })) => {
-                    runtime.apply_clocks_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::ClockControlResponse { response })) => {
-                    runtime.apply_clock_control_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::ProjectRecoveryResponse { response })) => {
-                    runtime.apply_project_recovery_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::ProjectBundleResponse { response })) => {
-                    runtime.apply_project_bundle_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::ProjectSwitchAccepted { response, .. })) => {
-                    runtime.apply_project_switch_accepted(&response);
-                    recovery.realization_uncertain = true;
-                    recovery.visible_error = Some(
-                        "Project switched; reconnecting after the daemon's clean restart"
-                            .to_owned(),
-                    );
-                    recovery.reconnect_wait = ReconnectWait::from_runtime(&runtime);
-                    true
-                }
-                Ok(Some(SessionEvent::FrozenStillResponse { response })) => {
-                    runtime.apply_frozen_still_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::AliasEffectsResponse { response })) => {
-                    runtime.apply_alias_effects_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::TitlePreviewStateResponse { response })) => {
-                    runtime.apply_title_preview_state_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::TitleRowCursorResponse { response })) => {
-                    runtime.apply_title_row_cursor_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::ScoreboardStateResponse { response })) => {
-                    runtime.apply_scoreboard_state_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::CrawlStateResponse { response })) => {
-                    runtime.apply_crawl_state_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::MultiviewResponse { response })) => {
-                    runtime.apply_multiview_response(&response);
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-project-recovery-")) =>
-                {
-                    runtime.apply_project_recovery_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-project-bundle-")) =>
-                {
-                    runtime.apply_project_bundle_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-project-switch-")) =>
-                {
-                    runtime.apply_project_switch_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        project_switch_refusal(&error),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-frozen-still-")) =>
-                {
-                    runtime.apply_frozen_still_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-alias-effects-")) =>
-                {
-                    runtime.apply_alias_effects_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-title-preview-state-")) =>
-                {
-                    runtime.apply_title_preview_state_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-title-row-cursor-")) =>
-                {
-                    runtime.apply_title_row_cursor_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
-                {
-                    runtime.apply_scoreboard_state_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-crawl-")) =>
-                {
-                    runtime.apply_crawl_state_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if error
-                        .request_id
-                        .as_deref()
-                        .is_some_and(|id| id.starts_with("studio-multiview-")) =>
-                {
-                    runtime.apply_multiview_error(
-                        error.request_id.as_deref().unwrap_or_default(),
-                        error.error.message.clone(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::ServerError(error)))
-                    if animation::preview_error_id(&error).is_some() =>
-                {
-                    runtime.note_preview_failure(
-                        animation::preview_error_id(&error).unwrap_or_default(),
-                    );
-                    true
-                }
-                Ok(Some(SessionEvent::Disconnected { cause, .. })) => {
-                    runtime.clear_project_bundle_request();
-                    runtime.clear_project_switch_request();
-                    recovery.visible_error = Some(disconnect_cause_text(cause).to_owned());
-                    recovery.reconnect_wait = ReconnectWait::from_runtime(&runtime);
-                    true
-                }
-                Ok(Some(SessionEvent::DurableGap { .. })) => {
-                    recovery.realization_uncertain =
-                        runtime.session().client().model().view().is_some();
-                    recovery.reconnect_wait = ReconnectWait::from_runtime(&runtime);
-                    true
-                }
-                Ok(Some(other)) => {
-                    recovery.visible_error = Some(format!("Unexpected idle response: {other:?}"));
-                    true
-                }
-                Ok(None) => false,
-                Err(error) => {
-                    recovery.visible_error = Some(failure_text("Idle receive failed", &error));
-                    if is_recoverable_failure(&error) {
-                        recovery.reconnect_wait = ReconnectWait::from_runtime(&runtime);
-                    }
-                    true
-                }
-            };
-            if publish && !publish_recovery_runtime(&mut runtime, publisher, &recovery) {
-                break;
-            }
-            continue;
-        }
-        let now = Instant::now();
-        let timeout = recovery.reconnect_wait.map_or_else(
-            || next_heartbeat.saturating_duration_since(now),
-            ReconnectWait::remaining,
-        );
-        match requests.recv_timeout(timeout) {
-            Ok(WorkerRequest::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
-            Ok(WorkerRequest::Intent(
-                request @ (StudioIntent::TitlePreview(_)
-                | StudioIntent::ScenePreview(_)
-                | StudioIntent::ReplayPreview(_)
-                | StudioIntent::MultiviewFrame(_)
-                | StudioIntent::MultiviewPreview { .. }
-                | StudioIntent::AudioPluginStatus(_)
-                | StudioIntent::RequestDisplayInventory
-                | StudioIntent::RequestCaptureDevices
-                | StudioIntent::RequestSystemAudioDevices
-                | StudioIntent::RequestAudioOutputDevices
-                | StudioIntent::RequestClocks
-                | StudioIntent::RequestProjectRecovery { .. }
-                | StudioIntent::ProjectBundle { .. }
-                | StudioIntent::ProjectSwitch { .. }
-                | StudioIntent::CaptureFrozenStill { .. }
-                | StudioIntent::RequestAliasEffects { .. }
-                | StudioIntent::RequestTitlePreviewState { .. }
-                | StudioIntent::TitleRowCursor { .. }
-                | StudioIntent::RequestScoreboardState { .. }
-                | StudioIntent::RequestCrawlState { .. }
-                | StudioIntent::RequestMultiviewState
-                | StudioIntent::SetMultiview { .. }
-                | StudioIntent::ClearMultiview { .. }
-                | StudioIntent::RefreshRecorderTracks
-                | StudioIntent::SaveRecorderTrackMap { .. }
-                | StudioIntent::SaveRecorderTrackLimits { .. }
-                | StudioIntent::SaveRecorderTrackLoudness { .. }
-                | StudioIntent::ClockControl { .. }
-                | StudioIntent::WebAccess(_)
-                | StudioIntent::HealthAlert { .. }
-                | StudioIntent::RequestSlideshowSlides { .. }
-                | StudioIntent::PagedPage(_)
-                | StudioIntent::RequestScreenCaptureTargets
-                | StudioIntent::PickScreenCapture { .. }
-                | StudioIntent::InputThumbnails { .. }),
-            )) => {
-                if !handle_preview_request(&mut runtime, request, publisher, &recovery) {
-                    break;
-                }
-            }
-            Ok(WorkerRequest::Intent(intent)) => {
-                if recovery.active() || !recovery.deferred_intents.is_empty() {
-                    if !recovery.defer_intent(&mut runtime, intent, publisher) {
-                        break;
-                    }
-                    continue;
-                }
-                if !handle_worker_intent(
-                    &mut runtime,
-                    intent,
-                    &mut keys,
-                    requests,
-                    publisher,
-                    &mut recovery,
-                ) {
-                    break;
-                }
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                if !handle_worker_timeout(
-                    &mut runtime,
-                    requests,
-                    publisher,
-                    &mut recovery,
-                    &mut next_heartbeat,
-                    started,
-                ) {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-/// Sends an exact title or scene preview request at once: previews are
-/// lossy and latest-wins, so they never queue behind commands. One that
-/// cannot be sent now is reported failed so the window asks again later.
-/// A display inventory request (Protocol 2.42) goes out the same way; its
-/// reply updates the replicated inventory, and one that cannot be sent is
-/// dropped (the dialog's Refresh asks again).
-#[allow(clippy::too_many_lines)] // one arm per on-demand request
-fn handle_preview_request(
-    runtime: &mut StudioRuntime,
-    request: StudioIntent,
-    publisher: &StatePublisher,
-    recovery: &WorkerRecovery,
-) -> bool {
-    if matches!(request, StudioIntent::RequestDisplayInventory) {
-        if recovery.active() {
-            // Asked again once the session is back.
-            runtime.want_display_inventory();
-        } else {
-            runtime.request_display_inventory();
-        }
-        return true;
-    }
-    // The live input thumbnail feed (Protocol 2.59) is switched the same
-    // way; while recovering the choice is kept for the next connect.
-    if let StudioIntent::InputThumbnails { enabled } = request {
-        if recovery.active() {
-            runtime.set_input_thumbnails_later(enabled);
-        } else {
-            runtime.set_input_thumbnails(enabled);
-        }
-        return true;
-    }
-    // The capture devices (IN-001, Protocol 2.47) are asked for the same way.
-    if matches!(request, StudioIntent::RequestCaptureDevices) {
-        if recovery.active() {
-            runtime.want_capture_devices();
-        } else {
-            runtime.request_capture_devices();
-        }
-        return true;
-    }
-    // So is web access management (RC-007, Protocol 2.71); while the
-    // session recovers only the wish for the status survives.
-    if let StudioIntent::WebAccess(action) = request {
-        if recovery.active() {
-            runtime.want_web_access();
-        } else {
-            runtime.request_web_access(action);
-        }
-        return true;
-    }
-    // An operator's alert acknowledgement or silence (RC-015, Protocol
-    // 2.109) goes out only while connected; one lost to a reconnect is not
-    // replayed, and the window shows the daemon's state either way.
-    if let StudioIntent::HealthAlert { rule, action } = request {
-        if !recovery.active() {
-            runtime.request_health_alert(rule, action);
-        }
-        return true;
-    }
-    // A slideshow's slide list window (IN-009) is asked for when connected;
-    // the Media tab asks again for one that never arrives.
-    if let StudioIntent::RequestSlideshowSlides { input, offset } = request {
-        if !recovery.active() {
-            runtime.request_slideshow_slides(input, offset);
-        }
-        return true;
-    }
-    // A document page's notes or thumbnail (IN-014) is asked for only
-    // while connected; one lost to a reconnect is asked for again by the
-    // panel.
-    if let StudioIntent::PagedPage(request) = request {
-        if !recovery.active() {
-            runtime.request_paged_page(request);
-        }
-        return true;
-    }
-    // A title's data-binding preview state (GX-005, Protocol 2.181) is read
-    // only while connected; the answer updates the editor.
-    if let StudioIntent::RequestTitlePreviewState { input } = request {
-        if !recovery.active() {
-            runtime.request_title_preview_state(input);
-        }
-        return true;
-    }
-    // A title's row cursor (GX-005, Protocol 2.183) is operated only while
-    // connected; the answer updates the editor.
-    if let StudioIntent::TitleRowCursor { input, operation } = request {
-        if !recovery.active() {
-            runtime.request_title_row_cursor(input, operation);
-        }
-        return true;
-    }
-    if let StudioIntent::RequestScoreboardState { input } = request {
-        if !recovery.active() {
-            runtime.request_scoreboard_state(input);
-        }
-        return true;
-    }
-    if let StudioIntent::RequestCrawlState { input } = request {
-        if !recovery.active() {
-            runtime.request_crawl_state(input);
-        }
-        return true;
-    }
-    if matches!(request, StudioIntent::RequestMultiviewState) {
-        if !recovery.active() {
-            runtime.request_multiview(fm_protocol::MultiviewOperation::Status);
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::SetMultiview { slot, definition } = &request {
-        if !recovery.active() {
-            runtime.request_multiview(fm_protocol::MultiviewOperation::Set {
-                slot: *slot,
-                definition: definition.clone(),
-            });
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::ClearMultiview { slot } = &request {
-        if !recovery.active() {
-            runtime.request_multiview(fm_protocol::MultiviewOperation::Clear { slot: *slot });
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::MultiviewPreview {
-        slot,
-        view,
-        x,
-        y,
-        width,
-        height,
-    } = &request
-    {
-        if !recovery.active() {
-            runtime.request_multiview(fm_protocol::MultiviewOperation::Preview {
-                slot: *slot,
-                view: *view,
-                x: *x,
-                y: *y,
-                width: *width,
-                height: *height,
-            });
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::MultiviewFrame(request) = request {
-        if recovery.active() {
-            return true;
-        }
-        runtime.send_multiview_frame(request);
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    // An alias's current effects (IN-024, Protocol 2.168) are read only
-    // while connected; the answer updates the editor's list.
-    if let StudioIntent::RequestAliasEffects { input } = request {
-        if !recovery.active() {
-            runtime.request_alias_effects(input);
-        }
-        return true;
-    }
-    // A frozen input's PNG export (SW-016, Protocol 2.164) goes out only
-    // while connected; the daemon writes it into its bundle and answers with
-    // the asset URI.
-    if let StudioIntent::CaptureFrozenStill { input } = request {
-        if !recovery.active() {
-            runtime.request_frozen_still(input);
-        }
-        return true;
-    }
-    // So are the system audio devices (AU-011, Protocol 2.68).
-    if matches!(request, StudioIntent::RequestSystemAudioDevices) {
-        if recovery.active() {
-            runtime.want_system_audio_devices();
-        } else {
-            runtime.request_system_audio_devices();
-        }
-        return true;
-    }
-    // So are the headphone output devices (AU-001, Protocol 2.102).
-    if matches!(request, StudioIntent::RequestAudioOutputDevices) {
-        if recovery.active() {
-            runtime.want_audio_output_devices();
-        } else {
-            runtime.request_audio_output_devices();
-        }
-        return true;
-    }
-    // Production clock readings and timer controls (SW-013, Protocol
-    // 2.149/2.150) are on-demand and never replayed: a reading lost to a
-    // reconnect is asked for by the next window refresh, and a control the
-    // operator sent is not repeated.
-    if matches!(request, StudioIntent::RequestClocks) {
-        if !recovery.active() {
-            runtime.request_clocks();
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::RequestProjectRecovery { operation } = &request {
-        if !recovery.active() {
-            runtime.request_project_recovery(*operation);
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::ProjectBundle { operation } = &request {
-        if !recovery.active() {
-            runtime.request_project_bundle(operation.clone());
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::ProjectSwitch { operation } = &request {
-        if !recovery.active() {
-            runtime.request_project_switch(operation.clone());
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if matches!(request, StudioIntent::RefreshRecorderTracks) {
-        if !recovery.active() {
-            runtime.reload_record_track_views();
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::SaveRecorderTrackMap { slot, document } = &request {
-        if !recovery.active() {
-            runtime.save_recorder_track_map(*slot, document);
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::SaveRecorderTrackLimits {
-        max_seconds,
-        max_bytes,
-    } = &request
-    {
-        if !recovery.active() {
-            runtime.save_recorder_track_limits(*max_seconds, *max_bytes);
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::SaveRecorderTrackLoudness { loudness } = &request {
-        if !recovery.active() {
-            runtime.save_recorder_track_loudness(*loudness);
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    if let StudioIntent::ClockControl { name, operation } = &request {
-        if !recovery.active() {
-            runtime.request_clock_control(name, *operation);
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    // One audio target's plugin chain (2.129, AU-006) is read on demand.
-    if let StudioIntent::AudioPluginStatus(request) = request {
-        if !recovery.active() {
-            runtime.request_audio_plugin_status(request);
-        }
-        return true;
-    }
-    // A new pick of a screen capture input's target (IN-011, Protocol
-    // 2.85) is not repeated after a reconnect: the operator asks again.
-    if let StudioIntent::PickScreenCapture { input } = request {
-        if !recovery.active() {
-            runtime.pick_screen_capture(input);
-        }
-        return true;
-    }
-    // And the screens and windows the server can capture (IN-011).
-    if matches!(request, StudioIntent::RequestScreenCaptureTargets) {
-        if recovery.active() {
-            runtime.want_screen_capture_targets();
-        } else {
-            runtime.request_screen_capture_targets();
-        }
-        return true;
-    }
-    let request_id = match &request {
-        StudioIntent::TitlePreview(request) => request.request_id.clone(),
-        StudioIntent::ScenePreview(request) => request.request_id.clone(),
-        StudioIntent::ReplayPreview(request) => request.request_id.clone(),
-        _ => return true,
-    };
-    if recovery.active() {
-        runtime.note_preview_failure(&request_id);
-    } else {
-        match request {
-            StudioIntent::TitlePreview(request) => runtime.send_title_preview(request),
-            StudioIntent::ScenePreview(request) => runtime.send_scene_preview(request),
-            StudioIntent::ReplayPreview(request) => runtime.send_replay_preview(request),
-            _ => {}
-        }
-    }
-    if runtime.preview_failure() == Some(request_id.as_str()) {
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    true
-}
-
-#[allow(clippy::too_many_lines)] // one branch per request kind, kept together
-fn handle_worker_intent(
-    runtime: &mut StudioRuntime,
-    intent: StudioIntent,
-    keys: &mut IdempotencyKeys,
-    requests: &Receiver<WorkerRequest>,
-    publisher: &StatePublisher,
-    recovery: &mut WorkerRecovery,
-) -> bool {
-    // A preview deferred behind a command goes out as soon as it is next.
-    let intent = match intent {
-        request @ (StudioIntent::TitlePreview(_)
-        | StudioIntent::ScenePreview(_)
-        | StudioIntent::ReplayPreview(_)
-        | StudioIntent::MultiviewFrame(_)
-        | StudioIntent::MultiviewPreview { .. }
-        | StudioIntent::AudioPluginStatus(_)
-        | StudioIntent::RequestDisplayInventory
-        | StudioIntent::RequestCaptureDevices
-        | StudioIntent::RequestSystemAudioDevices
-        | StudioIntent::RequestAudioOutputDevices
-        | StudioIntent::RequestClocks
-        | StudioIntent::RequestProjectRecovery { .. }
-        | StudioIntent::ProjectBundle { .. }
-        | StudioIntent::ProjectSwitch { .. }
-        | StudioIntent::RefreshRecorderTracks
-        | StudioIntent::SaveRecorderTrackMap { .. }
-        | StudioIntent::SaveRecorderTrackLimits { .. }
-        | StudioIntent::SaveRecorderTrackLoudness { .. }
-        | StudioIntent::ClockControl { .. }
-        | StudioIntent::WebAccess(_)
-        | StudioIntent::HealthAlert { .. }
-        | StudioIntent::RequestSlideshowSlides { .. }
-        | StudioIntent::PagedPage(_)
-        | StudioIntent::RequestScreenCaptureTargets
-        | StudioIntent::PickScreenCapture { .. }
-        | StudioIntent::RequestTitlePreviewState { .. }
-        | StudioIntent::RequestScoreboardState { .. }
-        | StudioIntent::RequestCrawlState { .. }
-        | StudioIntent::RequestMultiviewState
-        | StudioIntent::SetMultiview { .. }
-        | StudioIntent::ClearMultiview { .. }
-        | StudioIntent::InputThumbnails { .. }) => {
-            return handle_preview_request(runtime, request, publisher, recovery);
-        }
-        intent => intent,
-    };
-    if let StudioIntent::SetAliasEffects { input, effects } = &intent {
-        runtime.set_alias_effects(*input, effects.clone());
-    }
-    let title_preview_input = match &intent {
-        StudioIntent::StageTitlePreview { input, .. }
-        | StudioIntent::CommitTitlePreview { input, .. }
-        | StudioIntent::DiscardTitlePreview { input }
-        | StudioIntent::InitScoreboard { input, .. }
-        | StudioIntent::ScoreboardAction { input, .. }
-        | StudioIntent::SetCrawlTexts { input, .. }
-        | StudioIntent::SetCrawlDocument { input, .. } => Some(*input),
-        _ => None,
-    };
-    let refresh_scoreboard = matches!(
-        &intent,
-        StudioIntent::InitScoreboard { .. } | StudioIntent::ScoreboardAction { .. }
-    );
-    let refresh_crawl = matches!(
-        &intent,
-        StudioIntent::SetCrawlTexts { .. } | StudioIntent::SetCrawlDocument { .. }
-    );
-    let title_request = intent.title_request();
-    if recovery.terminal_uncertainties.len() == TERMINAL_UNCERTAINTY_CAPACITY {
-        recovery.visible_error = Some(format!(
-            "Command not sent: terminal uncertainty ledger reached capacity {TERMINAL_UNCERTAINTY_CAPACITY}; restart Studio to explicitly clear operator history"
-        ));
-        if let Some(request) = title_request {
-            runtime.titles_mut().unsent(request);
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-    let command_id = match begin_intent(
-        runtime,
-        intent,
-        keys,
-        publisher,
-        recovery.error(),
-        &recovery.terminal_uncertainties,
-    ) {
-        Ok(command_id) => command_id,
-        Err(error) => {
-            if let Some(request) = title_request {
-                runtime.titles_mut().unsent(request);
-            }
-            recovery.visible_error = Some(error);
-            return publish_runtime_with_uncertainties(
-                runtime,
-                publisher,
-                recovery.error(),
-                &recovery.terminal_uncertainties,
-            );
-        }
-    };
-    recovery.pending_command = Some(command_id.clone());
-    let persistent_error = recovery.terminal_error();
-    let terminal_uncertainties = recovery.terminal_uncertainties.clone();
-    let publication = CommandPublication {
-        publisher,
-        publish_updates: true,
-        persistent_error: persistent_error.as_deref(),
-        terminal_uncertainties: &terminal_uncertainties,
-    };
-    let result = flush_worker(runtime, requests, recovery).and_then(|()| {
-        consume_command_sequence(
-            runtime,
-            &command_id,
-            publication,
-            requests,
-            &mut recovery.deferred_intents,
-            &mut recovery.deferred_rejections,
-        )
-    });
-    match result {
-        Ok(()) => {
-            recovery.pending_command = None;
-            recovery.visible_error = None;
-        }
-        Err(WorkerFailure::Shutdown) => return false,
-        Err(error) => {
-            recovery.visible_error = Some(error.message().to_owned());
-            if recovery.capture_pending_terminal_uncertainty(runtime) {
-                recovery.visible_error = None;
-            }
-            if error.invalidates_realization() {
-                recovery.realization_uncertain = true;
-            }
-            recovery.reconnect_wait = if error.is_recoverable() {
-                ReconnectWait::from_runtime(runtime)
-            } else {
-                recovery.pending_command = None;
-                None
-            };
-        }
-    }
-    if let Some(input) = title_preview_input
-        && recovery.pending_command.is_none()
-    {
-        if refresh_scoreboard {
-            runtime.request_scoreboard_state(input);
-        } else if refresh_crawl {
-            runtime.request_crawl_state(input);
-        } else {
-            runtime.request_title_preview_state(input);
-        }
-    }
-    (recovery.error().is_none() && recovery.deferred_intents.is_empty())
-        || publish_recovery_runtime(runtime, publisher, recovery)
-}
-
-fn flush_worker(
-    runtime: &mut StudioRuntime,
-    requests: &Receiver<WorkerRequest>,
-    recovery: &mut WorkerRecovery,
-) -> Result<(), WorkerFailure> {
-    let started = Instant::now();
-    let mut shutdown = false;
-    let result = runtime.flush_cancellable(IO_POLL_INTERVAL, || {
-        shutdown = cancellation_requested(
-            requests,
-            &mut recovery.deferred_intents,
-            &mut recovery.deferred_rejections,
-        );
-        shutdown || started.elapsed() >= PEER_WAIT_TIMEOUT
-    });
-    if shutdown {
-        Err(WorkerFailure::Shutdown)
-    } else {
-        result
-            .map(|_| ())
-            .map_err(|error| worker_error("Could not send command", &error))
-    }
-}
-
-fn handle_worker_timeout(
-    runtime: &mut StudioRuntime,
-    requests: &Receiver<WorkerRequest>,
-    publisher: &StatePublisher,
-    recovery: &mut WorkerRecovery,
-    next_heartbeat: &mut Instant,
-    started: Instant,
-) -> bool {
-    if let Some(wait) = recovery.reconnect_wait {
-        if !wait.remaining().is_zero() {
-            return true;
-        }
-        let Some(reconnect_result) = reconnect_worker(
-            runtime,
-            wait.started.elapsed(),
-            requests,
-            &mut recovery.deferred_intents,
-            &mut recovery.deferred_rejections,
-        ) else {
-            return false;
-        };
-        match reconnect_result {
-            Ok(SessionEvent::Connected { mode }) => {
-                recovery.reconnect_wait = None;
-                recovery.visible_error = None;
-                *next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
-                if mode == SyncMode::Snapshot {
-                    recovery.realization_uncertain = false;
-                }
-                if !recovery.realization_uncertain
-                    && !publish_recovery_runtime(runtime, publisher, recovery)
-                {
-                    return false;
-                }
-
-                if !resume_pending_command(runtime, requests, publisher, recovery) {
-                    return false;
-                }
-            }
-            Ok(other) => {
-                recovery.visible_error = Some(format!("Unexpected reconnect result: {other:?}"));
-                recovery.pending_command = None;
-                recovery.reconnect_wait = None;
-            }
-            Err(error) => {
-                recovery.visible_error = Some(failure_text("Reconnect failed", &error));
-                if is_resync_failure(&error) {
-                    recovery.realization_uncertain = true;
-                }
-                recovery.reconnect_wait = if is_recoverable_failure(&error) {
-                    ReconnectWait::from_runtime(runtime)
-                } else {
-                    recovery.pending_command = None;
-                    None
-                };
-            }
-        }
-        return publish_recovery_runtime(runtime, publisher, recovery);
-    }
-
-    handle_heartbeat_timeout(
-        runtime,
-        requests,
-        publisher,
-        recovery,
-        next_heartbeat,
-        started,
-    )
-}
-
-fn resume_pending_command(
-    runtime: &mut StudioRuntime,
-    requests: &Receiver<WorkerRequest>,
-    publisher: &StatePublisher,
-    recovery: &mut WorkerRecovery,
-) -> bool {
-    if let Some(command_id) = recovery.pending_command.clone() {
-        let terminal = runtime
-            .session()
-            .client()
-            .command(&command_id)
-            .is_some_and(|record| record.status.is_terminal());
-        if terminal {
-            recovery.pending_command = None;
-        } else {
-            let persistent_error = recovery.terminal_error();
-            let terminal_uncertainties = recovery.terminal_uncertainties.clone();
-            let publication = CommandPublication {
-                publisher,
-                publish_updates: !recovery.realization_uncertain,
-                persistent_error: persistent_error.as_deref(),
-                terminal_uncertainties: &terminal_uncertainties,
-            };
-            let result = consume_command_sequence(
-                runtime,
-                &command_id,
-                publication,
-                requests,
-                &mut recovery.deferred_intents,
-                &mut recovery.deferred_rejections,
-            );
-            match result {
-                Ok(()) => recovery.pending_command = None,
-                Err(WorkerFailure::Shutdown) => return false,
-                Err(error) => {
-                    recovery.visible_error = Some(error.message().to_owned());
-                    if recovery.capture_pending_terminal_uncertainty(runtime) {
-                        recovery.visible_error = None;
-                    }
-                    if error.invalidates_realization() {
-                        recovery.realization_uncertain = true;
-                    }
-                    recovery.reconnect_wait = if error.is_recoverable() {
-                        ReconnectWait::from_runtime(runtime)
-                    } else {
-                        recovery.pending_command = None;
-                        None
-                    };
-                }
-            }
-        }
-    }
-    if recovery.reconnect_wait.is_none() && recovery.realization_uncertain {
-        match require_snapshot_reconnect(runtime) {
-            Ok(wait) => {
-                recovery.reconnect_wait = Some(wait);
-                recovery.visible_error = Some(
-                    "Runtime realization changed during reconnect; requesting snapshot".to_owned(),
-                );
-            }
-            Err(error) => {
-                recovery.visible_error = Some(error.message().to_owned());
-                recovery.pending_command = None;
-            }
-        }
-    }
-    true
-}
-
-#[allow(clippy::too_many_lines)] // one timeout: exit, reconnect, or drain each event kind
-fn handle_heartbeat_timeout(
-    runtime: &mut StudioRuntime,
-    requests: &Receiver<WorkerRequest>,
-    publisher: &StatePublisher,
-    recovery: &mut WorkerRecovery,
-    next_heartbeat: &mut Instant,
-    started: Instant,
-) -> bool {
-    let lifecycle = runtime.lifecycle();
-    if let Ok(LifecycleState::DaemonExited { code }) = &lifecycle {
-        recovery.realization_uncertain = runtime.session().client().model().view().is_some();
-        let _ = runtime.session_mut().disconnect();
-        recovery.reconnect_wait = ReconnectWait::from_runtime(runtime);
-        recovery.visible_error = Some(format!(
-            "Supervised daemon exited with code {code:?}; reconnecting after bounded backoff"
-        ));
-        if !publish_recovery_runtime(runtime, publisher, recovery) {
-            return false;
-        }
-    }
-    if matches!(lifecycle, Ok(LifecycleState::Ready)) {
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let wait_started = Instant::now();
-        let mut shutdown = false;
-        let heartbeat = runtime.send_heartbeat_cancellable(elapsed_ms, IO_POLL_INTERVAL, || {
-            shutdown = cancellation_requested(
-                requests,
-                &mut recovery.deferred_intents,
-                &mut recovery.deferred_rejections,
-            );
-            shutdown || wait_started.elapsed() >= PEER_WAIT_TIMEOUT
-        });
-        let result = heartbeat
-            .map_err(|error| worker_error("Heartbeat failed", &error))
-            .and_then(|heartbeat| {
-                let event =
-                    loop {
-                        let event = runtime
-                            .receive_cancellable(IO_POLL_INTERVAL, || {
-                                shutdown = cancellation_requested(
-                                    requests,
-                                    &mut recovery.deferred_intents,
-                                    &mut recovery.deferred_rejections,
-                                );
-                                shutdown || wait_started.elapsed() >= PEER_WAIT_TIMEOUT
-                            })
-                            .map_err(|error| {
-                                worker_error("Heartbeat acknowledgement failed", &error)
-                            })?;
-                        if let SessionEvent::ProjectSwitchAccepted { response, .. } = &event {
-                            runtime.apply_project_switch_accepted(response);
-                            return Err(WorkerFailure::Transport(
-                                "Project switched; reconnecting after the daemon's clean restart"
-                                    .to_owned(),
-                            ));
-                        }
-                        let publish =
-                            match &event {
-                                SessionEvent::AudioMeters { .. }
-                                | SessionEvent::InputThumbnail { .. }
-                                | SessionEvent::RuntimeEvent { .. }
-                                | SessionEvent::Event { .. }
-                                | SessionEvent::StreamStatus { .. }
-                                | SessionEvent::RecorderStatus { .. }
-                                | SessionEvent::ReplayStatus { .. }
-                                | SessionEvent::AudioPluginStatus { .. }
-                                | SessionEvent::ReelStatus { .. }
-                                | SessionEvent::TitlePhases { .. }
-                                | SessionEvent::SourceSyncStatus { .. }
-                                | SessionEvent::HealthStatus { .. }
-                                | SessionEvent::ProjectRecoveryStatus { .. }
-                                | SessionEvent::DisplayInventory { .. }
-                                | SessionEvent::CaptureDevices { .. }
-                                | SessionEvent::SystemAudioDevices { .. }
-                                | SessionEvent::AudioOutputDevices { .. }
-                                | SessionEvent::WebAccess { .. }
-                                | SessionEvent::SlideshowSlides { .. }
-                                | SessionEvent::PagedPage { .. }
-                                | SessionEvent::ScreenCaptureTargets { .. } => Some(true),
-                                SessionEvent::MonitorFrame { complete, .. }
-                                | SessionEvent::TitlePreview { complete, .. }
-                                | SessionEvent::ScenePreview { complete, .. }
-                                | SessionEvent::ReplayPreview { complete, .. }
-                                | SessionEvent::MultiviewFrame { complete, .. } => Some(*complete),
-                                SessionEvent::ProjectRecoveryResponse { response } => {
-                                    runtime.apply_project_recovery_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::ProjectBundleResponse { response } => {
-                                    runtime.apply_project_bundle_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::FrozenStillResponse { response } => {
-                                    runtime.apply_frozen_still_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::AliasEffectsResponse { response } => {
-                                    runtime.apply_alias_effects_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::TitlePreviewStateResponse { response } => {
-                                    runtime.apply_title_preview_state_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::TitleRowCursorResponse { response } => {
-                                    runtime.apply_title_row_cursor_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::ScoreboardStateResponse { response } => {
-                                    runtime.apply_scoreboard_state_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::CrawlStateResponse { response } => {
-                                    runtime.apply_crawl_state_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::MultiviewResponse { response } => {
-                                    runtime.apply_multiview_response(response);
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error.request_id.as_deref().is_some_and(|id| {
-                                        id.starts_with("studio-project-recovery-")
-                                    }) =>
-                                {
-                                    runtime.apply_project_recovery_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error.request_id.as_deref().is_some_and(|id| {
-                                        id.starts_with("studio-project-bundle-")
-                                    }) =>
-                                {
-                                    runtime.apply_project_bundle_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error.request_id.as_deref().is_some_and(|id| {
-                                        id.starts_with("studio-project-switch-")
-                                    }) =>
-                                {
-                                    runtime.apply_project_switch_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        project_switch_refusal(error),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error.request_id.as_deref().is_some_and(|id| {
-                                        id.starts_with("studio-frozen-still-")
-                                    }) =>
-                                {
-                                    runtime.apply_frozen_still_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error.request_id.as_deref().is_some_and(|id| {
-                                        id.starts_with("studio-alias-effects-")
-                                    }) =>
-                                {
-                                    runtime.apply_alias_effects_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error.request_id.as_deref().is_some_and(|id| {
-                                        id.starts_with("studio-title-preview-state-")
-                                    }) =>
-                                {
-                                    runtime.apply_title_preview_state_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error.request_id.as_deref().is_some_and(|id| {
-                                        id.starts_with("studio-title-row-cursor-")
-                                    }) =>
-                                {
-                                    runtime.apply_title_row_cursor_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error
-                                        .request_id
-                                        .as_deref()
-                                        .is_some_and(|id| id.starts_with("studio-scoreboard-")) =>
-                                {
-                                    runtime.apply_scoreboard_state_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error
-                                        .request_id
-                                        .as_deref()
-                                        .is_some_and(|id| id.starts_with("studio-crawl-")) =>
-                                {
-                                    runtime.apply_crawl_state_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if error
-                                        .request_id
-                                        .as_deref()
-                                        .is_some_and(|id| id.starts_with("studio-multiview-")) =>
-                                {
-                                    runtime.apply_multiview_error(
-                                        error.request_id.as_deref().unwrap_or_default(),
-                                        error.error.message.clone(),
-                                    );
-                                    Some(true)
-                                }
-                                SessionEvent::ServerError(error)
-                                    if animation::preview_error_id(error).is_some() =>
-                                {
-                                    runtime.note_preview_failure(
-                                        animation::preview_error_id(error).unwrap_or_default(),
-                                    );
-                                    Some(true)
-                                }
-                                _ => None,
-                            };
-                        if let Some(publish) = publish {
-                            if publish && !publish_recovery_runtime(runtime, publisher, recovery) {
-                                return Err(WorkerFailure::Fatal(
-                                    "Studio UI disconnected".to_owned(),
-                                ));
-                            }
-                            continue;
-                        }
-                        break event;
-                    };
-                match event {
-                    SessionEvent::HeartbeatAcknowledged { acknowledgement }
-                        if acknowledgement.heartbeat_sequence == heartbeat.sequence =>
-                    {
-                        Ok(())
-                    }
-                    other => Err(unexpected_failure("heartbeat acknowledgement", &other)),
-                }
-            });
-        if shutdown {
-            return false;
-        }
-        if let Err(error) = result {
-            recovery.visible_error = Some(error.message().to_owned());
-            if error.is_recoverable() {
-                recovery.realization_uncertain =
-                    runtime.session().client().model().view().is_some();
-                recovery.reconnect_wait = ReconnectWait::from_runtime(runtime);
-            }
-            if !publish_runtime_with_uncertainties(
-                runtime,
-                publisher,
-                recovery.error(),
-                &recovery.terminal_uncertainties,
-            ) {
-                return false;
-            }
-        }
-    }
-    *next_heartbeat = Instant::now() + HEARTBEAT_INTERVAL;
-    true
-}
-
-/// Whether `intent`'s command is checked against its own base rather than
-/// the project revision, so it is sent with no expected revision. Preset
-/// library edits name their preset by id and are checked against the
-/// current library, like a base revision; a live scene layer edit names its
-/// scene and layer by id and is checked against them (a drag sends several
-/// before the first is replicated).
-const fn carries_base_revision(intent: &StudioIntent) -> bool {
-    matches!(
-        intent,
-        StudioIntent::Title(_)
-            | StudioIntent::TitleAnimation(_)
-            | StudioIntent::SceneAnimation(_)
-            | StudioIntent::AnimationPreset(_)
-            | StudioIntent::SceneLayer(_)
-    )
-}
-
-fn begin_intent(
-    runtime: &mut StudioRuntime,
-    intent: StudioIntent,
-    keys: &mut IdempotencyKeys,
-    publisher: &StatePublisher,
-    persistent_error: Option<String>,
-    terminal_uncertainties: &[TerminalUncertaintyNotice],
-) -> Result<String, String> {
-    let view = runtime.session().client().model().view();
-    let title = match &intent {
-        StudioIntent::Title(command) => Some(command.clone()),
-        _ => None,
-    };
-    let carries_base_revision = carries_base_revision(&intent);
-    let payload = intent_payload(intent, view.as_ref())?;
-    let expected_revision = view
-        .as_ref()
-        .map(|view| view.cursor.revision.get())
-        .ok_or_else(|| "Cannot send a command before project state is synchronized".to_owned())?;
-    let key = keys
-        .next()
-        .ok_or_else(|| "Studio idempotency key space is exhausted".to_owned())?;
-    // A title or title animation command carries its own base revision; an
-    // unrelated project change must not refuse it.
-    let expected_revision = (!carries_base_revision).then_some(expected_revision);
-    let command = runtime
-        .queue_command(payload, key, expected_revision, None)
-        .map_err(|error| format!("Could not queue command: {error}"))?;
-    if let Some(title) = &title {
-        runtime.titles_mut().track(&command.id, title);
-    }
-
-    // This publication exposes SelectPreview's optimistic desired state before I/O.
-    if !publish_runtime_with_uncertainties(
-        runtime,
-        publisher,
-        persistent_error,
-        terminal_uncertainties,
-    ) {
-        return Err("Studio UI disconnected".to_owned());
-    }
-    Ok(command.id)
-}
-
-fn resolve_input_audio_strip(
-    view: Option<&ClientView>,
-    input: fm_types::InputId,
-    update: InputAudioStripUpdate,
-) -> Result<CommandPayload, String> {
-    let view =
-        view.ok_or_else(|| "Cannot edit audio before project state is synchronized".to_owned())?;
-    let strip = view
-        .input_audio_strips
-        .iter()
-        .find(|strip| strip.input == input)
-        .ok_or_else(|| "Cannot edit audio: input is no longer available".to_owned())?;
-    Ok(CommandPayload::SetInputAudioStrip {
-        pan_basis_points: update.pan_basis_points.unwrap_or(strip.pan_basis_points),
-        input: WireInputId::from_domain(input),
-        gain_millidb: update.gain_millidb.unwrap_or(strip.gain_millidb),
-        balance_basis_points: update
-            .balance_basis_points
-            .unwrap_or(strip.balance_basis_points),
-        muted: update.muted.unwrap_or(strip.muted),
-        soloed: update.soloed.unwrap_or(strip.soloed),
-        follow_video: update.follow_video.unwrap_or(strip.follow_video),
-        delay_samples: update.delay_samples.unwrap_or(strip.delay_samples),
-        sends: update.sends.unwrap_or(strip.sends),
-    })
-}
-
-fn resolve_input_move(
-    view: Option<&ClientView>,
-    input: fm_types::InputId,
-    direction: InputMoveDirection,
-) -> Result<CommandPayload, String> {
-    let view = view
-        .ok_or_else(|| "Cannot reorder inputs before project state is synchronized".to_owned())?;
-    let index = view
-        .inputs
-        .iter()
-        .position(|candidate| *candidate == input)
-        .ok_or_else(|| "Cannot reorder inputs: input is no longer available".to_owned())?;
-    let neighbor = match direction {
-        InputMoveDirection::Up => index.checked_sub(1),
-        InputMoveDirection::Down => (index + 1 < view.inputs.len()).then_some(index + 1),
-    }
-    .ok_or_else(|| "Cannot reorder inputs: input is already at the edge".to_owned())?;
-    let mut inputs = view.inputs.clone();
-    inputs.swap(index, neighbor);
-    Ok(CommandPayload::ReorderInputs {
-        inputs: inputs.into_iter().map(WireInputId::from_domain).collect(),
-    })
-}
-
-/// Resolves a stream action against the latest confirmed roster so a target
-/// removed after the click is reported instead of sent.
-fn resolve_stream_action(
-    view: Option<&ClientView>,
-    action: StreamAction,
-) -> Result<CommandPayload, String> {
-    let view = view
-        .ok_or_else(|| "Cannot control a stream before project state is synchronized".to_owned())?;
-    let target = action.target();
-    if !view
-        .streams
-        .iter()
-        .any(|stream| stream.target == target.get())
-    {
-        return Err("Stream target no longer exists".to_owned());
-    }
-    Ok(match action {
-        StreamAction::Start(target) => CommandPayload::StreamStart { target },
-        StreamAction::Stop(target) => CommandPayload::StreamStop { target },
-        StreamAction::Retry(target) => CommandPayload::StreamRetry { target },
-    })
-}
-
-/// Resolves Start all / Stop all against the latest confirmed roster.
-fn resolve_stream_group(
-    view: Option<&ClientView>,
-    action: StreamGroupAction,
-) -> Result<CommandPayload, String> {
-    let view = view
-        .ok_or_else(|| "Cannot control streams before project state is synchronized".to_owned())?;
-    if view.streams.is_empty() {
-        return Err("No stream targets are configured".to_owned());
-    }
-    Ok(match action {
-        StreamGroupAction::StartAll => CommandPayload::StreamStartAll,
-        StreamGroupAction::StopAll => CommandPayload::StreamStopAll,
-    })
-}
-
-/// Resolves a destination add or edit against the latest confirmed view: its
-/// output must still exist.
-fn resolve_set_stream_target(
-    view: Option<&ClientView>,
-    target: WireStreamTargetId,
-    config: Box<fm_protocol::StreamTargetConfig>,
-    stream_key: fm_protocol::SecretEdit,
-    srt_passphrase: fm_protocol::SecretEdit,
-) -> Result<CommandPayload, String> {
-    let view = view.ok_or_else(|| {
-        "Cannot configure a stream target before project state is synchronized".to_owned()
-    })?;
-    if !view
-        .outputs
-        .iter()
-        .any(|output| output.output == config.output.to_domain())
-    {
-        return Err("Stream target output no longer exists".to_owned());
-    }
-    Ok(CommandPayload::SetStreamTarget {
-        target,
-        config,
-        stream_key,
-        srt_passphrase,
-        position: None,
-    })
-}
-
-/// Resolves a destination removal against the latest confirmed view.
-fn resolve_remove_stream_target(
-    view: Option<&ClientView>,
-    target: WireStreamTargetId,
-) -> Result<CommandPayload, String> {
-    let view = view.ok_or_else(|| {
-        "Cannot remove a stream target before project state is synchronized".to_owned()
-    })?;
-    if view.stream_target(target.get()).is_none()
-        && !view
-            .streams
-            .iter()
-            .any(|stream| stream.target == target.get())
-    {
-        return Err("Stream target no longer exists".to_owned());
-    }
-    Ok(CommandPayload::RemoveStreamTarget { target })
-}
-
-/// Studio's descriptor for a Stinger slot that has no configuration yet.
-const DEFAULT_STINGER_PRELOAD: bool = true;
-const DEFAULT_STINGER_AUDIO_POLICY: StingerAudioPolicy = StingerAudioPolicy::MixWithProgram;
-const DEFAULT_STINGER_FALLBACK: StingerMissingMediaFallback = StingerMissingMediaFallback::Cut;
-
-/// Resolves a media assignment from the latest confirmed slot: a configured
-/// slot keeps every other setting, an unconfigured slot gets Studio defaults.
-fn resolve_stinger_assignment(
-    view: Option<&ClientView>,
-    slot: fm_protocol::WireStingerSlotId,
-    media_input: fm_types::InputId,
-    default_cut_point_frames: u32,
-) -> Result<CommandPayload, String> {
-    let view = view.ok_or_else(|| {
-        "Cannot configure a Stinger slot before project state is synchronized".to_owned()
-    })?;
-    if !view.inputs.contains(&media_input) {
-        return Err("Stinger media input no longer exists".to_owned());
-    }
-    let current = view
-        .stingers
-        .iter()
-        .find(|status| status.slot == slot.number());
-    Ok(CommandPayload::ConfigureStinger {
-        slot,
-        media_input: WireInputId::from_domain(media_input),
-        preload: current.map_or(DEFAULT_STINGER_PRELOAD, |status| status.preload),
-        cut_point_frames: current
-            .map_or(default_cut_point_frames, |status| status.cut_point_frames),
-        audio_policy: current.map_or(DEFAULT_STINGER_AUDIO_POLICY, |status| status.audio_policy),
-        missing_media_fallback: current.map_or(DEFAULT_STINGER_FALLBACK, |status| {
-            status.missing_media_fallback
-        }),
-    })
-}
-
-fn desired_overlay(
-    view: Option<&ClientView>,
-    channel: fm_protocol::WireOverlayChannelId,
-) -> Result<&fm_ui_model::OverlayStatus, String> {
-    let view =
-        view.ok_or_else(|| "Cannot edit overlay before project state is synchronized".to_owned())?;
-    let overlay = view
-        .desired_overlays
-        .iter()
-        .find(|overlay| overlay.channel == channel.number())
-        .ok_or_else(|| "Cannot edit overlay: channel is no longer available".to_owned())?;
-    Ok(overlay)
-}
-
-fn desired_overlay_output_included(
-    view: Option<&ClientView>,
-    channel: fm_protocol::WireOverlayChannelId,
-    output: OutputId,
-) -> Result<bool, String> {
-    let view =
-        view.ok_or_else(|| "Cannot edit overlay before project state is synchronized".to_owned())?;
-    let overlay = desired_overlay(Some(view), channel)?;
-    if !view
-        .outputs
-        .iter()
-        .any(|candidate| candidate.output == output)
-    {
-        return Err("Cannot edit overlay: output is no longer available".to_owned());
-    }
-    Ok(overlay.included_outputs.contains(&output))
-}
-
-#[allow(clippy::too_many_lines)]
-fn consume_command_sequence(
-    runtime: &mut StudioRuntime,
-    command_id: &str,
-    publication: CommandPublication<'_>,
-    requests: &Receiver<WorkerRequest>,
-    deferred_intents: &mut VecDeque<StudioIntent>,
-    deferred_rejections: &mut usize,
-) -> Result<(), WorkerFailure> {
-    let deadline = Instant::now()
-        .checked_add(PEER_WAIT_TIMEOUT)
-        .expect("peer wait timeout must fit in Instant");
-    let mut consumed = 0;
-    let result = loop {
-        match receive_command_event(
-            runtime,
-            publication,
-            requests,
-            deferred_intents,
-            deferred_rejections,
-            deadline,
-            &mut consumed,
-        )? {
-            SessionEvent::CommandResult { result, intake } => break (result, intake),
-            SessionEvent::Event { .. } | SessionEvent::RuntimeEvent { .. } => {}
-            other => return Err(unexpected_failure("command result", &other)),
-        }
-    };
-    let (result, intake) = result;
-    if result_id(&result) != command_id {
-        return Err(WorkerFailure::Fatal(format!(
-            "Unexpected command result ID {:?}; expected {command_id:?}",
-            result_id(&result)
-        )));
-    }
-    if let Some(answer) = display_output_answer(runtime.session().client(), command_id, &result) {
-        runtime.note_display_output_answer(answer);
-    }
-    let accepted_revision = match &result {
-        CommandResult::Accepted { revision, .. } => *revision,
-        CommandResult::Rejected {
-            code,
-            message,
-            fields,
-            ..
-        } => {
-            let refusal = catalogue_refusal(runtime.session().client(), command_id, &result);
-            let grade = grade_refusal(runtime.session().client(), command_id);
-            let notice = command_refusal(runtime.session().client(), command_id, &result);
-            if let Some(refusal) =
-                animation::animation_refusal(runtime.session().client(), command_id, &result)
-            {
-                runtime.note_animation_refusal(refusal);
-            }
-            publication.rejection(
-                runtime,
-                fm_ui_egui::command_rejection_message(code, message, fields),
-                (refusal, grade, notice),
-                *deferred_rejections,
-            );
-            return Ok(());
-        }
-    };
-    publication.update(runtime, *deferred_rejections)?;
-    // Snapshot recovery already carries realized state. Resume recovery keeps
-    // realization uncertain and forces a snapshot after this replay.
-    if matches!(intake, fm_client::Intake::DuplicateResult)
-        && runtime
-            .session()
-            .client()
-            .last_applied_cursor()
-            .is_some_and(|cursor| cursor.revision >= accepted_revision)
-    {
-        return Ok(());
-    }
-
-    loop {
-        match receive_command_event(
-            runtime,
-            publication,
-            requests,
-            deferred_intents,
-            deferred_rejections,
-            deadline,
-            &mut consumed,
-        )? {
-            SessionEvent::Event { event, .. } if event.cursor.revision == accepted_revision => {
-                break;
-            }
-            SessionEvent::Event { event, .. } if event.cursor.revision < accepted_revision => {}
-            SessionEvent::Event { event, .. } => {
-                return Err(WorkerFailure::Fatal(format!(
-                    "Unexpected durable event revision {}; expected {accepted_revision}",
-                    event.cursor.revision
-                )));
-            }
-            SessionEvent::RuntimeEvent { .. } => {}
-            other => return Err(unexpected_failure("durable event", &other)),
-        }
-    }
-    publication.update(runtime, *deferred_rejections)?;
-
-    loop {
-        match receive_command_event(
-            runtime,
-            publication,
-            requests,
-            deferred_intents,
-            deferred_rejections,
-            deadline,
-            &mut consumed,
-        )? {
-            SessionEvent::RuntimeEvent { event, .. } if event.revision == accepted_revision => {
-                break;
-            }
-            SessionEvent::RuntimeEvent { event, .. } if event.revision < accepted_revision => {}
-            SessionEvent::RuntimeEvent { event, .. } => {
-                return Err(WorkerFailure::Fatal(format!(
-                    "Unexpected runtime event revision {}; expected {accepted_revision}",
-                    event.revision
-                )));
-            }
-            SessionEvent::Event { .. } => {}
-            other => return Err(unexpected_failure("runtime event", &other)),
-        }
-    }
-    publication.update(runtime, *deferred_rejections)?;
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct CommandPublication<'a> {
-    publisher: &'a StatePublisher,
-    publish_updates: bool,
-    persistent_error: Option<&'a str>,
-    terminal_uncertainties: &'a [TerminalUncertaintyNotice],
-}
-
-impl CommandPublication<'_> {
-    fn update(
-        self,
-        runtime: &mut StudioRuntime,
-        deferred_rejections: usize,
-    ) -> Result<(), WorkerFailure> {
-        if self.publish_updates
-            && !publish_runtime_with_uncertainties(
-                runtime,
-                self.publisher,
-                combined_error(
-                    self.persistent_error.map(str::to_owned),
-                    deferred_rejections,
-                ),
-                self.terminal_uncertainties,
-            )
-        {
-            Err(WorkerFailure::Fatal("Studio UI disconnected".to_owned()))
-        } else {
-            Ok(())
-        }
-    }
-
-    fn rejection(
-        self,
-        runtime: &mut StudioRuntime,
-        error: String,
-        (catalogue_refusal, grade_refusal, command_refusal): (
-            Option<CatalogueRefusal>,
-            Option<GradeRefusal>,
-            Option<CommandRefusalNotice>,
-        ),
-        deferred_rejections: usize,
-    ) {
-        if self.publish_updates {
-            let mut state = runtime_state(
-                runtime,
-                combined_error(
-                    join_errors(Some(error), self.persistent_error.map(str::to_owned)),
-                    deferred_rejections,
-                ),
-            );
-            state.terminal_uncertainties = self.terminal_uncertainties.to_vec();
-            state.catalogue_refusal = catalogue_refusal;
-            state.grade_refusal = grade_refusal;
-            state.command_refusals = command_refusal.into_iter().collect();
-            self.publisher.publish(state);
-        }
-    }
-}
-
-fn count_record(consumed: &mut usize) -> Result<(), WorkerFailure> {
-    *consumed = consumed.saturating_add(1);
-    if *consumed > MAX_COMMAND_RECORDS {
-        Err(WorkerFailure::Fatal(
-            "Command response exceeded the record limit".to_owned(),
-        ))
-    } else {
-        Ok(())
-    }
-}
-
-#[allow(clippy::too_many_lines)] // one branch per command-wait event kind
-fn receive_command_event(
-    runtime: &mut StudioRuntime,
-    publication: CommandPublication<'_>,
-    requests: &Receiver<WorkerRequest>,
-    deferred_intents: &mut VecDeque<StudioIntent>,
-    deferred_rejections: &mut usize,
-    deadline: Instant,
-    consumed: &mut usize,
-) -> Result<SessionEvent, WorkerFailure> {
-    let mut shutdown = false;
-    loop {
-        let result = runtime.receive_cancellable(IO_POLL_INTERVAL, || {
-            shutdown = cancellation_requested(requests, deferred_intents, deferred_rejections);
-            shutdown || Instant::now() >= deadline
-        });
-        if shutdown {
-            return Err(WorkerFailure::Shutdown);
-        }
-        let event = result.map_err(|error| worker_error("Command response failed", &error))?;
-        if let SessionEvent::ProjectSwitchAccepted { response, .. } = &event {
-            runtime.apply_project_switch_accepted(response);
-            return Err(WorkerFailure::Transport(
-                "Project switched; reconnecting after the daemon's clean restart".to_owned(),
-            ));
-        }
-        if let SessionEvent::ProjectRecoveryResponse { response } = &event {
-            runtime.apply_project_recovery_response(response);
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        if let SessionEvent::ProjectBundleResponse { response } = &event {
-            runtime.apply_project_bundle_response(response);
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        if let SessionEvent::ServerError(error) = &event
-            && error
-                .request_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("studio-project-recovery-"))
-        {
-            runtime.apply_project_recovery_error(
-                error.request_id.as_deref().unwrap_or_default(),
-                error.error.message.clone(),
-            );
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        if let SessionEvent::ServerError(error) = &event
-            && error
-                .request_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("studio-project-bundle-"))
-        {
-            runtime.apply_project_bundle_error(
-                error.request_id.as_deref().unwrap_or_default(),
-                error.error.message.clone(),
-            );
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        if let SessionEvent::ServerError(error) = &event
-            && error
-                .request_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("studio-project-switch-"))
-        {
-            runtime.apply_project_switch_error(
-                error.request_id.as_deref().unwrap_or_default(),
-                project_switch_refusal(error),
-            );
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        if matches!(
-            event,
-            SessionEvent::AudioMeters { .. }
-                | SessionEvent::InputThumbnail { .. }
-                | SessionEvent::StreamStatus { .. }
-                | SessionEvent::RecorderStatus { .. }
-                | SessionEvent::ReplayStatus { .. }
-                | SessionEvent::AudioPluginStatus { .. }
-                | SessionEvent::ReelStatus { .. }
-                | SessionEvent::TitlePhases { .. }
-                | SessionEvent::SourceSyncStatus { .. }
-                | SessionEvent::HealthStatus { .. }
-                | SessionEvent::ProjectRecoveryStatus { .. }
-                | SessionEvent::DisplayInventory { .. }
-                | SessionEvent::CaptureDevices { .. }
-                | SessionEvent::SystemAudioDevices { .. }
-                | SessionEvent::AudioOutputDevices { .. }
-                | SessionEvent::WebAccess { .. }
-                | SessionEvent::SlideshowSlides { .. }
-                | SessionEvent::PagedPage { .. }
-                | SessionEvent::ScreenCaptureTargets { .. }
-        ) {
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        // Lossy monitor parts are status, never command records: they are not
-        // counted and publish only once a frame completes.
-        if let SessionEvent::MonitorFrame { complete, .. }
-        | SessionEvent::TitlePreview { complete, .. }
-        | SessionEvent::ScenePreview { complete, .. }
-        | SessionEvent::ReplayPreview { complete, .. }
-        | SessionEvent::MultiviewFrame { complete, .. } = event
-        {
-            if complete {
-                publication.update(runtime, *deferred_rejections)?;
-            }
-            continue;
-        }
-        // A title row-cursor answer is status too, not a command record.
-        if let SessionEvent::TitleRowCursorResponse { response } = &event {
-            runtime.apply_title_row_cursor_response(response);
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        if let SessionEvent::ServerError(error) = &event
-            && error
-                .request_id
-                .as_deref()
-                .is_some_and(|id| id.starts_with("studio-title-row-cursor-"))
-        {
-            runtime.apply_title_row_cursor_error(
-                error.request_id.as_deref().unwrap_or_default(),
-                error.error.message.clone(),
-            );
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        // A refused exact preview is no command record either.
-        if let SessionEvent::ServerError(error) = &event
-            && let Some(request_id) = animation::preview_error_id(error)
-        {
-            let request_id = request_id.to_owned();
-            runtime.note_preview_failure(&request_id);
-            publication.update(runtime, *deferred_rejections)?;
-            continue;
-        }
-        count_record(consumed)?;
-        if matches!(
-            event,
-            SessionEvent::Event { .. } | SessionEvent::RuntimeEvent { .. }
-        ) {
-            publication.update(runtime, *deferred_rejections)?;
-        }
-        return Ok(event);
-    }
-}
-
-fn require_snapshot_reconnect(runtime: &mut StudioRuntime) -> Result<ReconnectWait, WorkerFailure> {
-    let client = runtime.session().client();
-    let server = client
-        .session()
-        .map(|session| session.server.clone())
-        .ok_or_else(|| {
-            WorkerFailure::Fatal("Cannot request snapshot without a session".to_owned())
-        })?;
-    let revision = client
-        .last_applied_cursor()
-        .map_or(0, |cursor| cursor.revision);
-    // Reuse the client's snapshot-only gap transition so unresolved command
-    // records survive the extra reconnect needed to refresh runtime state.
-    let gap = DurableGap {
-        server,
-        requested_after_revision: revision.saturating_sub(2),
-        available_from_revision: revision,
-        current_revision: revision,
-    };
-    match runtime
-        .session_mut()
-        .client_mut()
-        .intake(WireMessage::DurableGap(gap))
-    {
-        Err(ClientError::ResyncRequired { .. }) => {}
-        Err(error) => {
-            return Err(WorkerFailure::Fatal(format!(
-                "Could not request authoritative snapshot: {error}"
-            )));
-        }
-        Ok(intake) => {
-            return Err(WorkerFailure::Fatal(format!(
-                "Snapshot request unexpectedly succeeded: {intake:?}"
-            )));
-        }
-    }
-    runtime.session_mut().disconnect().ok_or_else(|| {
-        WorkerFailure::Fatal("Cannot reconnect for snapshot without a transport".to_owned())
-    })?;
-    ReconnectWait::from_runtime(runtime)
-        .ok_or_else(|| WorkerFailure::Fatal("Snapshot reconnect did not enter backoff".to_owned()))
-}
-
-/// The operator sentence for a lost control connection: catalog English
-/// that the console words in its language, instead of the transport's
-/// debug text (`TCP session disconnected (Io(ConnectionRefused)); …`). The
-/// attempt number and retry delay are already on the reconnect card.
-fn disconnect_cause_text(cause: DisconnectCause) -> &'static str {
-    use std::io::ErrorKind;
-    match cause {
-        DisconnectCause::Eof => Msg::ConnErrClosed.en(),
-        DisconnectCause::ServerShutdown => Msg::ConnErrShutdown.en(),
-        DisconnectCause::Io(ErrorKind::ConnectionRefused) => Msg::ConnErrRefused.en(),
-        DisconnectCause::Io(
-            ErrorKind::ConnectionReset
-            | ErrorKind::ConnectionAborted
-            | ErrorKind::BrokenPipe
-            | ErrorKind::UnexpectedEof
-            | ErrorKind::NotConnected,
-        ) => Msg::ConnErrInterrupted.en(),
-        DisconnectCause::Io(ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
-            Msg::ConnErrTimedOut.en()
-        }
-        DisconnectCause::Io(
-            ErrorKind::NotFound
-            | ErrorKind::AddrNotAvailable
-            | ErrorKind::HostUnreachable
-            | ErrorKind::NetworkUnreachable
-            | ErrorKind::NetworkDown,
-        ) => Msg::ConnErrUnreachable.en(),
-        DisconnectCause::Io(_) => Msg::ConnErrNetwork.en(),
-    }
-}
-
-/// [`disconnect_cause_text`] for an error that is a lost connection.
-const fn connection_loss_cause(error: &crate::StudioError) -> Option<DisconnectCause> {
-    match error {
-        crate::StudioError::Session(TcpSessionError::Disconnected { cause, .. }) => Some(*cause),
-        _ => None,
-    }
-}
-
-/// `{context}: {error}`, or just the operator sentence when the error is a
-/// lost connection.
-fn failure_text(context: &str, error: &crate::StudioError) -> String {
-    connection_loss_cause(error).map_or_else(
-        || format!("{context}: {error}"),
-        |cause| disconnect_cause_text(cause).to_owned(),
-    )
-}
-
-fn worker_error(context: &str, error: &crate::StudioError) -> WorkerFailure {
-    let message = failure_text(context, error);
-    if is_resync_failure(error) {
-        WorkerFailure::Resync(message)
-    } else if is_transport_failure(error) {
-        WorkerFailure::Transport(message)
-    } else {
-        WorkerFailure::Fatal(message)
-    }
-}
-
-const fn is_transport_failure(error: &crate::StudioError) -> bool {
-    matches!(
-        error,
-        crate::StudioError::Session(
-            TcpSessionError::Disconnected { .. }
-                | TcpSessionError::Cancelled { .. }
-                | TcpSessionError::Client(ClientError::InvalidHeartbeatAcknowledgement(_))
-        )
-    )
-}
-
-const fn is_resync_failure(error: &crate::StudioError) -> bool {
-    matches!(
-        error,
-        crate::StudioError::Client(ClientError::ResyncRequired { .. })
-            | crate::StudioError::Session(
-                TcpSessionError::ResyncRequired(_)
-                    | TcpSessionError::Client(ClientError::ResyncRequired { .. })
-            )
-    )
-}
-
-const fn is_recoverable_failure(error: &crate::StudioError) -> bool {
-    is_transport_failure(error) || is_resync_failure(error)
-}
-
-fn unexpected_failure(expected: &str, event: &SessionEvent) -> WorkerFailure {
-    let message = match event {
-        SessionEvent::ServerError(error) => format!(
-            "Server error while awaiting {expected}: {}: {}",
-            error.error.code, error.error.message
-        ),
-        SessionEvent::DurableGap { .. } => {
-            return WorkerFailure::Resync(format!(
-                "Durable event gap while awaiting {expected}; requesting snapshot"
-            ));
-        }
-        SessionEvent::Disconnected { cause, .. } => {
-            return WorkerFailure::Transport(disconnect_cause_text(*cause).to_owned());
-        }
-        _ => format!("Unexpected response while awaiting {expected}: {event:?}"),
-    };
-    WorkerFailure::Fatal(message)
-}
-
-fn result_id(result: &CommandResult) -> &str {
-    match result {
-        CommandResult::Accepted { id, .. } | CommandResult::Rejected { id, .. } => id,
-    }
-}
-
-/// The protocol command one console intent sends, resolved against the
-/// replicated `view`; the same mapping the native Studio worker uses.
-///
-/// # Errors
-///
-/// Returns why the intent cannot be sent, for example an input that no
-/// longer exists.
-pub fn studio_intent_payload(
-    intent: StudioIntent,
-    view: Option<&ClientView>,
-) -> Result<CommandPayload, String> {
-    intent_payload(intent, view)
-}
-
-#[allow(clippy::too_many_lines)]
-fn intent_payload(
-    intent: StudioIntent,
-    view: Option<&ClientView>,
-) -> Result<CommandPayload, String> {
-    let payload = match intent {
-        StudioIntent::RenameInput { input, name } => {
-            let view = view.ok_or_else(|| "Project state is not synchronized".to_owned())?;
-            if !view.inputs.contains(&input) {
-                return Err("Input no longer exists".to_owned());
-            }
-            CommandPayload::RenameInput {
-                input: WireInputId::from_domain(input),
-                name,
-            }
-        }
-        StudioIntent::MoveInput { input, direction } => {
-            return resolve_input_move(view, input, direction);
-        }
-        StudioIntent::SetInputFreeze { input, frozen } => CommandPayload::SetInputFreeze {
-            input: WireInputId::from_domain(input),
-            frozen,
-        },
-        StudioIntent::SetTitleRow {
-            input,
-            base_revision,
-            require,
-            values,
-            keep_live,
-        } => CommandPayload::SetTitleRow {
-            input: WireInputId::from_domain(input),
-            base_revision,
-            require,
-            values,
-            keep_live,
-        },
-        StudioIntent::StageTitlePreview {
-            input,
-            values,
-            policy,
-        } => CommandPayload::TitlePreview {
-            input: WireInputId::from_domain(input),
-            operation: fm_protocol::TitlePreviewOperation::Stage { policy, values },
-        },
-        StudioIntent::CommitTitlePreview {
-            input,
-            base_revision,
-            require,
-        } => CommandPayload::TitlePreview {
-            input: WireInputId::from_domain(input),
-            operation: fm_protocol::TitlePreviewOperation::Commit {
-                base_revision,
-                require,
-            },
-        },
-        StudioIntent::DiscardTitlePreview { input } => CommandPayload::TitlePreview {
-            input: WireInputId::from_domain(input),
-            operation: fm_protocol::TitlePreviewOperation::Discard,
-        },
-        StudioIntent::RequestTitlePreviewState { .. } => {
-            return Err("A title preview state read is not a command".to_owned());
-        }
-        StudioIntent::TitleRowCursor { .. } => {
-            return Err("A title row cursor request is not a command".to_owned());
-        }
-        StudioIntent::InitScoreboard {
-            input,
-            preset,
-            home_name,
-            home_abbreviation,
-            away_name,
-            away_abbreviation,
-        } => CommandPayload::Scoreboard {
-            input: WireInputId::from_domain(input),
-            operation: fm_protocol::ScoreboardOperation::Init {
-                preset,
-                home_name,
-                home_abbreviation,
-                away_name,
-                away_abbreviation,
-            },
-        },
-        StudioIntent::ScoreboardAction {
-            input,
-            expected_revision,
-            entries,
-        } => CommandPayload::Scoreboard {
-            input: WireInputId::from_domain(input),
-            operation: fm_protocol::ScoreboardOperation::Action {
-                expected_revision,
-                entries,
-            },
-        },
-        StudioIntent::RequestScoreboardState { .. } => {
-            return Err("A scoreboard state read is not a command".to_owned());
-        }
-        StudioIntent::SetCrawlTexts { input, texts } => CommandPayload::Crawl {
-            input: WireInputId::from_domain(input),
-            operation: fm_protocol::CrawlOperation::SetTexts { texts },
-        },
-        StudioIntent::SetCrawlDocument { input, document } => CommandPayload::Crawl {
-            input: WireInputId::from_domain(input),
-            operation: fm_protocol::CrawlOperation::SetDocument { document },
-        },
-        StudioIntent::RequestCrawlState { .. } => {
-            return Err("A crawl state read is not a command".to_owned());
-        }
-        StudioIntent::RequestMultiviewState
-        | StudioIntent::SetMultiview { .. }
-        | StudioIntent::ClearMultiview { .. }
-        | StudioIntent::MultiviewFrame(_)
-        | StudioIntent::MultiviewPreview { .. } => {
-            return Err("A multiview request is not a command".to_owned());
-        }
-        StudioIntent::SetAliasEffects { input, effects } => CommandPayload::SetAliasEffects {
-            input: WireInputId::from_domain(input),
-            effects,
-        },
-        StudioIntent::RequestAliasEffects { .. } => {
-            return Err("An alias-effects read is not a command".to_owned());
-        }
-        StudioIntent::SetInputVideoDelay { input, frames } => CommandPayload::SetInputVideoDelay {
-            input: WireInputId::from_domain(input),
-            frames,
-        },
-        StudioIntent::SetSafeAreaGuides { guides } => CommandPayload::SetSafeAreaGuides { guides },
-        StudioIntent::SetInputAudioStrip { input, update } => {
-            return resolve_input_audio_strip(view, input, update);
-        }
-        StudioIntent::SetAudioStripLabel { input, label } => {
-            CommandPayload::AudioMixer(fm_protocol::AudioMixerOperation::SetLabel {
-                input: WireInputId::from_domain(input),
-                label,
-            })
-        }
-        StudioIntent::SetAudioStripGroup { input, group } => {
-            CommandPayload::AudioMixer(fm_protocol::AudioMixerOperation::SetGroup {
-                input: WireInputId::from_domain(input),
-                group,
-            })
-        }
-        StudioIntent::RenameAudioGroup { group, name } => {
-            CommandPayload::AudioMixer(fm_protocol::AudioMixerOperation::RenameGroup {
-                group,
-                name,
-            })
-        }
-        StudioIntent::SetAudioGroupLevel {
-            group,
-            gain_millidb,
-            muted,
-        } => CommandPayload::AudioMixer(fm_protocol::AudioMixerOperation::SetGroupLevel {
-            group,
-            gain_millidb,
-            muted,
-        }),
-        StudioIntent::AudioMixer(operation) => CommandPayload::AudioMixer(operation),
-        StudioIntent::SetFadeToBlackOutput { output, affected } => {
-            CommandPayload::SetFadeToBlackOutput {
-                output: WireOutputId::from_domain(output),
-                affected,
-            }
-        }
-        StudioIntent::SetFadeToBlackOutputDuration {
-            output,
-            duration_frames,
-        } => CommandPayload::SetFadeToBlackOutputDuration {
-            output: WireOutputId::from_domain(output),
-            duration_frames,
-        },
-        StudioIntent::SetFadeToBlackCurve { curve } => {
-            CommandPayload::SetFadeToBlackCurve { curve }
-        }
-        StudioIntent::SelectPreview(input) => CommandPayload::SelectPreview {
-            input: WireInputId::from_domain(input),
-        },
-        StudioIntent::Cut => CommandPayload::Cut,
-        StudioIntent::Fade { duration_frames } => CommandPayload::Fade { duration_frames },
-        StudioIntent::AlphaFade { duration_frames } => {
-            CommandPayload::AlphaFade { duration_frames }
-        }
-        StudioIntent::Slide { duration_frames } => CommandPayload::Slide { duration_frames },
-        StudioIntent::Zoom { duration_frames } => CommandPayload::Zoom { duration_frames },
-        StudioIntent::Transition {
-            kind,
-            duration_frames,
-        } => CommandPayload::Transition {
-            kind,
-            duration_frames,
-        },
-        StudioIntent::AssignTransitionFavorite { slot, favorite } => {
-            CommandPayload::SetTransitionFavorite { slot, favorite }
-        }
-        StudioIntent::Stinger {
-            slot,
-            duration_frames,
-        } => CommandPayload::Stinger {
-            slot,
-            duration_frames,
-        },
-        StudioIntent::TakeOverlay { channel, source } => CommandPayload::TakeOverlay {
-            channel,
-            source: WireInputId::from_domain(source),
-        },
-        StudioIntent::UpdateOverlay { channel, source } => CommandPayload::UpdateOverlay {
-            channel,
-            source: WireInputId::from_domain(source),
-        },
-        StudioIntent::OverlayOff { channel } => CommandPayload::OverlayOff { channel },
-        StudioIntent::CycleOverlayTransition {
-            channel,
-            duration_frames,
-        } => {
-            let overlay = desired_overlay(view, channel)?;
-            CommandPayload::ConfigureOverlayTransition {
-                channel,
-                transition: fm_ui_egui::next_overlay_transition(overlay.transition),
-                duration_frames,
-            }
-        }
-        StudioIntent::SetOverlayTransition {
-            channel,
-            transition,
-            duration_frames,
-        } => {
-            desired_overlay(view, channel)?;
-            CommandPayload::ConfigureOverlayTransition {
-                channel,
-                transition,
-                duration_frames,
-            }
-        }
-        StudioIntent::CycleOverlayPosition { channel } => {
-            let overlay = desired_overlay(view, channel)?;
-            CommandPayload::ConfigureOverlayAppearance {
-                channel,
-                position: match overlay.position {
-                    OverlayPositionPreset::FullFrame => OverlayPositionPreset::TopLeft,
-                    OverlayPositionPreset::TopLeft => OverlayPositionPreset::TopRight,
-                    OverlayPositionPreset::TopRight => OverlayPositionPreset::BottomLeft,
-                    OverlayPositionPreset::BottomLeft => OverlayPositionPreset::BottomRight,
-                    OverlayPositionPreset::BottomRight => OverlayPositionPreset::FullFrame,
-                },
-                border: overlay.border,
-            }
-        }
-        StudioIntent::CycleOverlayBorder { channel } => {
-            let overlay = desired_overlay(view, channel)?;
-            CommandPayload::ConfigureOverlayAppearance {
-                channel,
-                position: overlay.position,
-                border: match overlay.border {
-                    OverlayBorderPreset::None => OverlayBorderPreset::ThinWhite,
-                    OverlayBorderPreset::ThinWhite => OverlayBorderPreset::ThickWhite,
-                    OverlayBorderPreset::ThickWhite => OverlayBorderPreset::None,
-                },
-            }
-        }
-        StudioIntent::QueueOverlay { channel, source } => CommandPayload::QueueOverlay {
-            channel,
-            source: WireInputId::from_domain(source),
-        },
-        StudioIntent::TakeNextOverlay { channel } => CommandPayload::TakeNextOverlay { channel },
-        StudioIntent::ToggleOverlayOutput { channel, output } => {
-            let included = desired_overlay_output_included(view, channel, output)?;
-            CommandPayload::SetOverlayOutputInclusion {
-                channel,
-                output: WireOutputId::from_domain(output),
-                included: !included,
-            }
-        }
-        StudioIntent::Wipe { duration_frames } => CommandPayload::Wipe { duration_frames },
-        StudioIntent::FadeToBlack {
-            active,
-            duration_frames,
-        } => CommandPayload::FadeToBlack {
-            active,
-            duration_frames,
-        },
-        StudioIntent::ToggleFadeToBlack { duration_frames } => {
-            let view = view.ok_or_else(|| "Project state is not synchronized".to_owned())?;
-            CommandPayload::FadeToBlack {
-                active: !view.switcher.desired_fade_to_black.target_active,
-                duration_frames,
-            }
-        }
-        StudioIntent::Recording(action) => match action {
-            RecordingAction::Start(recorder) => CommandPayload::RecordStart { recorder },
-            RecordingAction::Stop(recorder) => CommandPayload::RecordStop { recorder },
-        },
-        StudioIntent::Stream(action) => return resolve_stream_action(view, action),
-        StudioIntent::StreamGroup(action) => return resolve_stream_group(view, action),
-        StudioIntent::SetStreamTarget {
-            target,
-            config,
-            stream_key,
-            srt_passphrase,
-        } => {
-            return resolve_set_stream_target(view, target, config, stream_key, srt_passphrase);
-        }
-        StudioIntent::RemoveStreamTarget { target } => {
-            return resolve_remove_stream_target(view, target);
-        }
-        StudioIntent::AssignStingerMedia {
-            slot,
-            media_input,
-            default_cut_point_frames,
-        } => return resolve_stinger_assignment(view, slot, media_input, default_cut_point_frames),
-        StudioIntent::RemoveStinger { slot } => {
-            let view = view.ok_or_else(|| {
-                "Cannot clear a Stinger slot before project state is synchronized".to_owned()
-            })?;
-            if !view
-                .stingers
-                .iter()
-                .any(|status| status.slot == slot.number())
-            {
-                return Err(format!("Stinger slot {slot} is not configured"));
-            }
-            CommandPayload::RemoveStinger { slot }
-        }
-        StudioIntent::StartManualTransition { kind } => {
-            CommandPayload::StartManualTransition { kind }
-        }
-        StudioIntent::SetManualTransitionPosition { position } => {
-            CommandPayload::SetManualTransitionPosition { position }
-        }
-        StudioIntent::CommitManualTransition => CommandPayload::CommitManualTransition,
-        StudioIntent::CancelManualTransition => CommandPayload::CancelManualTransition,
-        // History commands name the edit the operator saw, so a concurrent
-        // editor's later edit is refused rather than silently reverted.
-        StudioIntent::Undo { expected_edit } => CommandPayload::Undo {
-            expected_edit: Some(expected_edit),
-        },
-        StudioIntent::Redo { expected_edit } => CommandPayload::Redo {
-            expected_edit: Some(expected_edit),
-        },
-        StudioIntent::SetProjectLock { locked } => CommandPayload::SetEditLock {
-            scope: EditLockScope::Project,
-            locked,
-        },
-        StudioIntent::AddInput {
-            input,
-            name,
-            source,
-        } => {
-            let view = view.ok_or_else(|| "Project state is not synchronized".to_owned())?;
-            if view.inputs.contains(&input) {
-                return Err(format!(
-                    "Input {input} already exists; open Add input again for a fresh id"
-                ));
-            }
-            CommandPayload::AddInput {
-                input: WireInputId::from_domain(input),
-                name,
-                source,
-            }
-        }
-        StudioIntent::Title(command) => title_payload(&command)
-            .map_err(|error| format!("Cannot send title command: {error}"))?,
-        StudioIntent::SetTitleFieldExposure {
-            input,
-            field,
-            exposed,
-        } => CommandPayload::SetTitleFieldExposure {
-            input: WireInputId::from_domain(input),
-            field,
-            exposed,
-        },
-        StudioIntent::Playlist(intent) => playlist_payload(intent),
-        StudioIntent::Cue(intent) => cue_payload(intent),
-        StudioIntent::Script(intent) => script_payload(intent),
-        StudioIntent::Shortcut(intent) => shortcut_payload(intent),
-        StudioIntent::Media { input, operation } => {
-            if let Some(view) = view
-                && !view.inputs.contains(&input)
-            {
-                return Err("Input no longer exists".to_owned());
-            }
-            CommandPayload::Media {
-                input: WireInputId::from_domain(input),
-                operation,
-            }
-        }
-        StudioIntent::MediaList { input, operation } => {
-            // A creation names a fresh input; every other operation an
-            // existing one.
-            let creates = matches!(operation, fm_protocol::MediaListOperation::Create { .. });
-            if let Some(view) = view
-                && view.inputs.contains(&input) == creates
-            {
-                return Err(if creates {
-                    format!("Input {input} already exists; open Add input again for a fresh id")
-                } else {
-                    "Input no longer exists".to_owned()
-                });
-            }
-            CommandPayload::MediaList {
-                input: WireInputId::from_domain(input),
-                operation,
-            }
-        }
-        StudioIntent::PagedPage(_) => {
-            return Err("A document page request is not a command".to_owned());
-        }
-        StudioIntent::Grade(command) => command.payload(),
-        StudioIntent::TitleAnimation(payload)
-        | StudioIntent::SceneAnimation(payload)
-        | StudioIntent::AnimationPreset(payload) => payload,
-        StudioIntent::SceneLayer(edit) => CommandPayload::SceneLayer(edit),
-        StudioIntent::TitlePreview(_)
-        | StudioIntent::ScenePreview(_)
-        | StudioIntent::ReplayPreview(_)
-        | StudioIntent::AudioPluginStatus(_) => {
-            return Err("An exact preview request is not a command".to_owned());
-        }
-        StudioIntent::RequestDisplayInventory => {
-            return Err("A display inventory request is not a command".to_owned());
-        }
-        StudioIntent::RequestCaptureDevices => {
-            return Err("A capture devices request is not a command".to_owned());
-        }
-        StudioIntent::RequestSystemAudioDevices => {
-            return Err("A system audio devices request is not a command".to_owned());
-        }
-        StudioIntent::RequestAudioOutputDevices => {
-            return Err("An audio output devices request is not a command".to_owned());
-        }
-        StudioIntent::RequestClocks => {
-            return Err("A clock readings request is not a command".to_owned());
-        }
-        StudioIntent::RequestProjectRecovery { .. } => {
-            return Err("A project recovery request is not a command".to_owned());
-        }
-        StudioIntent::ProjectBundle { .. } => {
-            return Err("A project bundle request is not a command".to_owned());
-        }
-        StudioIntent::ProjectSwitch { .. } => {
-            return Err("A project switch request is not a command".to_owned());
-        }
-        StudioIntent::CaptureFrozenStill { .. } => {
-            return Err("A frozen-still capture is not a command".to_owned());
-        }
-        StudioIntent::RefreshRecorderTracks => {
-            return Err("A recorder track map refresh is not a command".to_owned());
-        }
-        StudioIntent::SaveRecorderTrackMap { .. } => {
-            return Err("A recorder track map save is not a command".to_owned());
-        }
-        StudioIntent::SaveRecorderTrackLimits { .. } => {
-            return Err("A recorder track limit save is not a command".to_owned());
-        }
-        StudioIntent::SaveRecorderTrackLoudness { .. } => {
-            return Err("A recorder track loudness save is not a command".to_owned());
-        }
-        StudioIntent::ClockControl { .. } => {
-            return Err("A clock control is not a command".to_owned());
-        }
-        StudioIntent::WebAccess(_) => {
-            return Err("A web access request is not a command".to_owned());
-        }
-        StudioIntent::HealthAlert { .. } => {
-            return Err("A health alert request is not a command".to_owned());
-        }
-        StudioIntent::RequestScreenCaptureTargets => {
-            return Err("A screen capture targets request is not a command".to_owned());
-        }
-        StudioIntent::PickScreenCapture { .. } => {
-            return Err("A screen capture pick request is not a command".to_owned());
-        }
-        StudioIntent::InputThumbnails { .. } => {
-            return Err("An input thumbnail subscription is not a command".to_owned());
-        }
-        StudioIntent::RequestSlideshowSlides { .. } => {
-            return Err("A slideshow slides request is not a command".to_owned());
-        }
-        StudioIntent::PageNavigate { input, navigation } => {
-            if let Some(view) = view
-                && !view.inputs.contains(&input)
-            {
-                return Err("Input no longer exists".to_owned());
-            }
-            CommandPayload::PageNavigate {
-                input: WireInputId::from_domain(input),
-                navigation,
-            }
-        }
-        StudioIntent::SetSecondaryMix { config } => CommandPayload::SetSecondaryMix {
-            number: config.number,
-            config,
-        },
-        StudioIntent::ClearSecondaryMix { number } => CommandPayload::ClearSecondaryMix { number },
-        StudioIntent::SecondaryMixCut { number } => CommandPayload::SecondaryMixCut { number },
-        StudioIntent::SecondaryMixTransition {
-            number,
-            kind,
-            duration_frames,
-        } => CommandPayload::SecondaryMixTransition {
-            number,
-            kind,
-            duration_frames,
-        },
-        StudioIntent::SecondaryMixFadeToBlack {
-            number,
-            active,
-            duration_frames,
-        } => CommandPayload::SecondaryMixFadeToBlack {
-            number,
-            active,
-            duration_frames,
-        },
-        StudioIntent::SecondaryMixTBarStart { number, kind } => {
-            CommandPayload::SecondaryMixStartTBar { number, kind }
-        }
-        StudioIntent::SecondaryMixTBarPosition { number, position } => {
-            CommandPayload::SecondaryMixSetTBarPosition { number, position }
-        }
-        StudioIntent::SecondaryMixTBarCommit { number } => {
-            CommandPayload::SecondaryMixCommitTBar { number }
-        }
-        StudioIntent::SecondaryMixTBarCancel { number } => {
-            CommandPayload::SecondaryMixCancelTBar { number }
-        }
-        StudioIntent::SetDisplayOutput { slot, config } => {
-            CommandPayload::SetDisplayOutput { slot, config }
-        }
-        StudioIntent::ClearDisplayOutput { slot } => CommandPayload::ClearDisplayOutput { slot },
-        StudioIntent::SetLiveLan { config, pin } => CommandPayload::SetLiveLan { config, pin },
-        StudioIntent::SetAlertRule(setting) => CommandPayload::SetAlertRule(setting),
-        StudioIntent::Replay(operation) => CommandPayload::Replay(operation),
-        StudioIntent::Reel(operation) => CommandPayload::Reel(operation),
-        StudioIntent::RemoveInput { input } => {
-            let view = view.ok_or_else(|| "Project state is not synchronized".to_owned())?;
-            if !view.inputs.contains(&input) {
-                return Err("Input no longer exists".to_owned());
-            }
-            CommandPayload::RemoveInput {
-                input: WireInputId::from_domain(input),
-            }
-        }
-        StudioIntent::InputLifecycle(operation) => {
-            let view = view.ok_or_else(|| "Project state is not synchronized".to_owned())?;
-            check_input_lifecycle(view, &operation)?;
-            CommandPayload::InputLifecycle(operation)
-        }
-    };
-    Ok(payload)
-}
-
-/// Refuses an input lifecycle command whose inputs the latest state
-/// contradicts before sending it: an edited, duplicated, or removed input
-/// that no longer exists, or a new input whose identifier is already used.
-fn check_input_lifecycle(
-    view: &ClientView,
-    operation: &fm_protocol::InputLifecycleOperation,
-) -> Result<(), String> {
-    use fm_protocol::InputLifecycleOperation as Op;
-    let exists = |input: &WireInputId| view.inputs.contains(&input.to_domain());
-    let (existing, fresh): (Vec<&WireInputId>, Vec<&WireInputId>) = match operation {
-        Op::Duplicate { source, input, .. } => (vec![source], vec![input]),
-        Op::ReplaceSource { input, .. }
-        | Op::SetCategory { input, .. }
-        | Op::SetColor { input, .. }
-        | Op::SetPaused { input, .. }
-        | Op::SetClosed { input, .. } => (vec![input], Vec::new()),
-        Op::SetCategories { .. } => (Vec::new(), Vec::new()),
-        Op::Import { items } => (Vec::new(), items.iter().map(|item| &item.input).collect()),
-        Op::RemoveInputs { inputs } => (inputs.iter().collect(), Vec::new()),
-    };
-    if !existing.into_iter().all(exists) {
-        return Err("Input no longer exists".to_owned());
-    }
-    if let Some(input) = fresh.into_iter().find(|input| exists(input)) {
-        return Err(format!(
-            "Input {} already exists; try again for a fresh id",
-            input.to_domain()
-        ));
-    }
-    Ok(())
-}
-
-/// The protocol command for one Playlist tab action. Starts are immediate;
-/// the tab offers no scheduled start.
-/// The protocol command for one Cues tab action (RC-017).
-fn cue_payload(intent: fm_ui_egui::CueIntent) -> CommandPayload {
-    match intent {
-        fm_ui_egui::CueIntent::Set { list, spec } => CommandPayload::SetCueList {
-            list,
-            spec: Box::new(spec),
-            position: None,
-        },
-        fm_ui_egui::CueIntent::Remove { list } => CommandPayload::RemoveCueList { list },
-        fm_ui_egui::CueIntent::Control { list, operation } => {
-            CommandPayload::CueControl { list, operation }
-        }
-    }
-}
-
-/// The protocol command for one Scripts window action (RC-011).
-fn script_payload(intent: fm_ui_egui::ScriptIntent) -> CommandPayload {
-    match intent {
-        fm_ui_egui::ScriptIntent::Set {
-            script,
-            name,
-            source,
-        } => CommandPayload::SetScript {
-            script,
-            spec: Box::new(fm_protocol::ScriptSpec { name, source }),
-            position: None,
-        },
-        fm_ui_egui::ScriptIntent::Remove { script } => CommandPayload::RemoveScript { script },
-        fm_ui_egui::ScriptIntent::Run { script } => CommandPayload::RunScript { script },
-        fm_ui_egui::ScriptIntent::Stop { runs } => CommandPayload::StopScript { runs },
-    }
-}
-
-/// The protocol command for one Shortcuts window action or user shortcut
-/// fire (RC-004).
-/// The input an OSC message numbers (RC-004): the `number`th input of the
-/// bank, 1-based, as `/freemix/switcher/preview/<n>` numbers them.
-fn osc_input(state: &StudioUiState, number: core::num::NonZeroU32) -> Option<fm_types::InputId> {
-    let index = usize::try_from(number.get() - 1).ok()?;
-    state.view.as_ref()?.inputs.get(index).copied()
-}
-
-fn shortcut_payload(intent: fm_ui_egui::ShortcutIntent) -> CommandPayload {
-    match intent {
-        fm_ui_egui::ShortcutIntent::Set { shortcut, spec } => CommandPayload::SetShortcut {
-            shortcut,
-            spec,
-            position: None,
-        },
-        fm_ui_egui::ShortcutIntent::Remove { shortcut } => {
-            CommandPayload::RemoveShortcut { shortcut }
-        }
-        fm_ui_egui::ShortcutIntent::Fire {
-            shortcut,
-            targets,
-            value,
-        } => CommandPayload::FireShortcut {
-            shortcut,
-            targets,
-            value,
-        },
-    }
-}
-
-fn playlist_payload(intent: PlaylistIntent) -> CommandPayload {
-    let operation = match intent {
-        PlaylistIntent::Set { loop_mode, entries } => {
-            return CommandPayload::SetPlaylist { loop_mode, entries };
-        }
-        PlaylistIntent::Start { from } => PlaylistOperation::Start {
-            at: PlaylistStart::Now,
-            from,
-        },
-        PlaylistIntent::StartAfter { from, after_frames } => PlaylistOperation::Start {
-            at: PlaylistStart::AfterFrames(after_frames),
-            from,
-        },
-        PlaylistIntent::Stop => PlaylistOperation::Stop,
-        PlaylistIntent::Pause => PlaylistOperation::Pause,
-        PlaylistIntent::Resume => PlaylistOperation::Resume,
-        PlaylistIntent::Next => PlaylistOperation::Next,
-        PlaylistIntent::Previous => PlaylistOperation::Previous,
-        PlaylistIntent::Jump { entry } => PlaylistOperation::Jump { entry },
-    };
-    CommandPayload::PlaylistControl { operation }
-}
-
-/// The live input add or remove a command payload carries, if any.
-fn catalogue_request(payload: &CommandPayload) -> Option<CatalogueRequest> {
-    match payload {
-        CommandPayload::AddInput { input, name, .. }
-        | CommandPayload::MediaList {
-            input,
-            operation: fm_protocol::MediaListOperation::Create { name, .. },
-        } => Some(CatalogueRequest::Add {
-            input: input.to_domain(),
-            name: name.clone(),
-        }),
-        CommandPayload::RemoveInput { input } => Some(CatalogueRequest::Remove {
-            input: input.to_domain(),
-        }),
-        _ => None,
-    }
-}
-
-/// The refusal of a live input add or remove, with its stable reason code,
-/// for the console's refusal toast.
-fn catalogue_refusal(
-    client: &Client,
-    command_id: &str,
-    result: &CommandResult,
-) -> Option<CatalogueRefusal> {
-    let CommandResult::Rejected {
-        code,
-        message,
-        fields,
-        reason: typed_reason,
-        ..
-    } = result
-    else {
-        return None;
-    };
-    let request = catalogue_request(&client.command(command_id)?.command.payload)?;
-    let issue = fields.first();
-    Some(CatalogueRefusal {
-        command_id: command_id.to_owned(),
-        request,
-        code: code.clone(),
-        reason: issue.map(|issue| issue.code.clone()),
-        message: issue.map_or_else(|| message.clone(), |issue| issue.message.clone()),
-        typed_reason: typed_reason.clone(),
-    })
-}
-
-/// The server's answer to a display-output set or clear (OR-011): the
-/// revision it lands at, or why it was refused, for the Fullscreen outputs
-/// dialog to settle that slot's draft.
-fn display_output_answer(
-    client: &Client,
-    command_id: &str,
-    result: &CommandResult,
-) -> Option<fm_ui_egui::DisplayOutputAnswer> {
-    let slot = match &client.command(command_id)?.command.payload {
-        CommandPayload::SetDisplayOutput { slot, .. }
-        | CommandPayload::ClearDisplayOutput { slot } => *slot,
-        _ => return None,
-    };
-    let outcome = match result {
-        CommandResult::Accepted { revision, .. } => Ok(*revision),
-        CommandResult::Rejected {
-            code,
-            message,
-            fields,
-            ..
-        } => Err(fm_ui_egui::command_rejection_message(code, message, fields)),
-    };
-    Some(fm_ui_egui::DisplayOutputAnswer {
-        command_id: command_id.to_owned(),
-        slot,
-        outcome,
-    })
-}
-
-/// The refusal of a grade command, naming the target a refused grade set
-/// addressed, so the Colour window marks that draft as not on air.
-/// The notice of refused command `command_id`, noting the script a refused
-/// `script_run` asked to run (a cue GO's script step refuses with the same
-/// typed reason, Protocol 2.60).
-fn command_refusal(
-    client: &Client,
-    command_id: &str,
-    result: &CommandResult,
-) -> Option<CommandRefusalNotice> {
-    let notice = CommandRefusalNotice::from_result(result)?;
-    Some(match client.command(command_id) {
-        Some(record) => notice.with_command(&record.command.payload),
-        None => notice,
-    })
-}
-
-fn grade_refusal(client: &Client, command_id: &str) -> Option<GradeRefusal> {
-    let command = GradeCommand::from_payload(&client.command(command_id)?.command.payload)?;
-    Some(GradeRefusal {
-        command_id: command_id.to_owned(),
-        target: command.target(),
-    })
-}
-
-/// Unresolved live input adds and removes, in send order. Like the recorder
-/// flags, a request clears exactly when its command resolves.
-fn catalogue_pending_requests(client: &Client) -> Vec<CatalogueRequest> {
-    client
-        .model()
-        .pending_commands()
-        .iter()
-        .filter_map(|command| client.command(command.id.as_str()))
-        .filter_map(|record| catalogue_request(&record.command.payload))
-        .collect()
-}
-
-const fn lifecycle_status(lifecycle: LifecycleState) -> StudioConnectionStatus {
-    match lifecycle {
-        LifecycleState::LaunchingDaemon => StudioConnectionStatus::Launching,
-        LifecycleState::Disconnected => StudioConnectionStatus::Disconnected,
-        LifecycleState::Connecting => StudioConnectionStatus::Connecting,
-        LifecycleState::Synchronizing => StudioConnectionStatus::Synchronizing,
-        LifecycleState::Ready => StudioConnectionStatus::Ready,
-        LifecycleState::Backoff(_) => StudioConnectionStatus::Backoff,
-        LifecycleState::ProtocolMismatch => StudioConnectionStatus::ProtocolMismatch,
-        LifecycleState::DaemonExited { .. }
-        | LifecycleState::DaemonFailed
-        | LifecycleState::RestartLimitReached
-        | LifecycleState::ResyncRequired => StudioConnectionStatus::Failed,
-    }
-}
-
-/// Reconnect attempt facts for the operator while the client is in backoff.
-const fn lifecycle_reconnect(lifecycle: LifecycleState) -> Option<ReconnectStatus> {
-    match lifecycle {
-        LifecycleState::Backoff(backoff) => Some(ReconnectStatus {
-            attempt: backoff.attempt,
-            delay_ms: backoff.delay_ms,
-        }),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn project_switch_refusal(error: &fm_protocol::ErrorMessage) -> String {
-    format!("{}: {}", error.error.code, error.error.message)
-}
-
-#[allow(clippy::too_many_lines)] // one state publication mapping over every runtime value
-fn runtime_state(runtime: &mut StudioRuntime, error: Option<String>) -> StudioUiState {
-    let (connection_status, reconnect, lifecycle_error) = match runtime.lifecycle() {
-        Ok(lifecycle) => (
-            lifecycle_status(lifecycle),
-            lifecycle_reconnect(lifecycle),
-            None,
-        ),
-        Err(error) => (
-            StudioConnectionStatus::Failed,
-            None,
-            Some(format!("Lifecycle check failed: {error}")),
-        ),
-    };
-    let client = runtime.session().client();
-    let permissions = client
-        .session()
-        .map(|session| session.permissions.as_slice());
-    let (can_select_preview, can_transition) = switcher_permissions(permissions);
-    let can_control_audio =
-        permissions.is_some_and(|values| values.iter().any(|value| value == "control_audio"));
-    let can_edit_project =
-        permissions.is_some_and(|values| values.iter().any(|value| value == "edit_project"));
-    let mut state = StudioUiState::new(connection_status)
-        .with_switcher_permissions(can_select_preview, can_transition)
-        .with_audio_permission(can_control_audio)
-        .with_edit_project_permission(can_edit_project);
-    state.reconnect = reconnect;
-    state.project_recovery = runtime
-        .project_recovery()
-        .cloned()
-        .or_else(|| runtime.session().latest_project_recovery().cloned());
-    state.project_recovery_error = runtime.project_recovery_error().map(str::to_owned);
-    state.project_recovery_pending = runtime.project_recovery_pending();
-    state.project_bundle_outcome = runtime.project_bundle_outcome().cloned();
-    state.project_bundle_error = runtime.project_bundle_error().map(str::to_owned);
-    state.project_bundle_pending = runtime.project_bundle_pending();
-    state.project_switch = runtime.project_switch().cloned();
-    state.project_switch_error = runtime.project_switch_error().map(str::to_owned);
-    state.project_switch_pending = runtime.project_switch_pending();
-    if let Some(status) = runtime.session().latest_project_recovery()
-        && let Some(generation) = status.startup_recovered_generation
-    {
-        let revision = status
-            .startup_recovered_revision
-            .map_or_else(String::new, |revision| format!(" at revision {revision}"));
-        let skipped = if status.startup_rejected_generations == 0 {
-            String::new()
-        } else {
-            format!(
-                "; skipped {} unusable newer generation(s)",
-                status.startup_rejected_generations
-            )
-        };
-        state.notice = Some(format!(
-            "Recovered the show from autosave generation {generation}{revision}{skipped}"
-        ));
-    }
-    let ready = connection_status == StudioConnectionStatus::Ready;
-    state.title_access = TitleAccess::from_permissions(ready, permissions.unwrap_or_default());
-    if ready {
-        state.project_state = client.model().state().cloned();
-        let view = client.model().view();
-        state.streams = view
-            .as_ref()
-            .map_or_else(Vec::new, |render| render.streams.clone());
-        if let Some(view) = &view {
-            state.audio_meters = runtime.session().latest_audio_meters().cloned();
-            state.stream_status = runtime.session().latest_stream_status().cloned();
-            state.title_phases = runtime.session().latest_title_phases().cloned();
-            if let Some(status) = runtime.session().latest_recorder_status() {
-                for sample in &status.samples {
-                    let slot = usize::from(sample.recorder.get()) - 1;
-                    if let Some(realized) = state.recorder_realized.get_mut(slot) {
-                        *realized = Some(sample.clone());
-                    }
-                }
-            }
-            state
-                .recorder_track_maps
-                .clone_from(runtime.record_track_maps());
-            state
-                .recorder_track_documents
-                .clone_from(runtime.record_track_documents());
-            state
-                .recorder_track_status
-                .clone_from(runtime.record_track_status());
-            state.recorder_track_limits = runtime.record_track_limits();
-            state.recorder_track_loudness = runtime.record_track_loudness();
-            state.recorder_tracks_local = runtime.record_tracks_local();
-            state.recorder_track_error = runtime.record_track_error().map(str::to_owned);
-            state.source_sync = runtime.session().latest_source_sync_status().cloned();
-            state.replay = runtime
-                .session()
-                .latest_replay_status()
-                .cloned()
-                .map(Box::new);
-            if let Some(status) = runtime.session().latest_reel_status() {
-                state.set_reel_status(status.clone());
-            }
-            state.health = runtime
-                .session()
-                .latest_health_status()
-                .cloned()
-                .map(Box::new);
-            state.clocks = runtime.clocks().to_vec();
-            state.clocks_error = runtime.clocks_error().map(str::to_owned);
-            state.frozen_still = runtime.frozen_still().cloned();
-            state.frozen_still_error = runtime.frozen_still_error().map(str::to_owned);
-            state.alias_effects = runtime.alias_effects().clone();
-            state.alias_effects_error = runtime
-                .alias_effects_error()
-                .map(|(input, message)| (input, message.to_owned()));
-            state.title_preview_states = runtime.title_preview_states().clone();
-            state.title_preview_state_error = runtime
-                .title_preview_state_error()
-                .map(|(input, message)| (input, message.to_owned()));
-            state.title_row_cursors = runtime.title_row_cursors().clone();
-            state.title_row_cursor_error = runtime
-                .title_row_cursor_error()
-                .map(|(input, message)| (input, message.to_owned()));
-            state.scoreboard_states = runtime.scoreboard_states().clone();
-            state.scoreboard_state_error = runtime
-                .scoreboard_state_error()
-                .map(|(input, message)| (input, message.to_owned()));
-            state.crawl_states = runtime.crawl_states().clone();
-            state.crawl_state_error = runtime
-                .crawl_state_error()
-                .map(|(input, message)| (input, message.to_owned()));
-            state.multiviews = runtime.multiviews().to_vec();
-            state.multiview_error = runtime.multiview_error().map(str::to_owned);
-            state.multiview_pending = runtime.multiview_pending();
-            state.multiview_frames = std::array::from_fn(|index| {
-                let slot = u8::try_from(index + 1).ok()?;
-                runtime
-                    .session()
-                    .latest_multiview_frame(slot)
-                    .map(|(image, _)| image.clone())
-            });
-            state.recording_desired = recording_desired_slots(view);
-        }
-        state.view = view;
-        for tap in MonitorTap::ALL {
-            state.monitor_images[tap.index()] = runtime
-                .session()
-                .latest_monitor_frame(tap)
-                .map(|(image, received_at)| (image.clone(), received_at));
-        }
-        // Live input thumbnails (Protocol 2.59): shared pixels, no copy.
-        state
-            .input_thumbnails
-            .clone_from(runtime.session().latest_input_thumbnails());
-        // Document page notes and thumbnails (IN-014).
-        state
-            .paged_pages
-            .clone_from(runtime.session().paged_pages());
-        // Media list item pictures (IN-006): shared pixels, no copy.
-        state
-            .item_thumbnails
-            .clone_from(runtime.session().latest_item_thumbnails());
-    }
-    state
-        .recorder_track_maps
-        .clone_from(runtime.record_track_maps());
-    state.recorder_tracks_local = runtime.record_tracks_local();
-    state.recorder_track_error = runtime.record_track_error().map(str::to_owned);
-    state.pending_commands = client.model().pending_commands().len();
-    state.recording_pending = recording_command_pending(client);
-    state.stream_pending = stream_command_pending_targets(client);
-    state.stream_group_pending = stream_group_command_pending(client);
-    state.catalogue_pending = catalogue_pending_requests(client);
-    state.error = error.or(lifecycle_error);
-    state.title_updates = runtime.take_title_updates(ready);
-    state.title_previews = runtime.transport() == ControlTransport::Tcp;
-    if ready {
-        // Title and scene previews share the canvas: the newer one shows.
-        let session = runtime.session();
-        state.title_preview = match (
-            session.latest_title_preview(),
-            session.latest_scene_preview(),
-        ) {
-            (Some((title, title_at)), Some((scene, scene_at))) => {
-                Some(if scene_at > title_at { scene } else { title }.clone())
-            }
-            (Some((image, _)), None) | (None, Some((image, _))) => Some(image.clone()),
-            (None, None) => None,
-        };
-    }
-    state.title_preview_failed = runtime
-        .preview_failure()
-        .filter(|request| !request.starts_with("replay-preview"))
-        .map(str::to_owned);
-    state.replay_preview = runtime
-        .session()
-        .latest_replay_preview()
-        .map(|(image, _)| image.clone());
-    state.replay_preview_failed = runtime
-        .preview_failure()
-        .filter(|request| request.starts_with("replay-preview"))
-        .map(str::to_owned);
-    state.audio_plugin_status = runtime.session().latest_audio_plugin_status().cloned();
-    state.title_animation_refusal = runtime.animation_refusal().cloned();
-    state
-        .display_output_answers
-        .clone_from(runtime.display_output_answers());
-    state
-}
-
-/// Projects the replicated two-slot recording roster into the fixed per-slot
-/// desired flags the UI renders, in slot order.
-fn recording_desired_slots(view: &ClientView) -> [bool; 2] {
-    std::array::from_fn(|index| {
-        view.recording_desired(
-            WireRecorderSlot::new(u8::try_from(index + 1).expect("two recorder slots fit in u8"))
-                .expect("recorder slots are 1 or 2"),
-        )
-    })
-}
-
-/// Per-slot pending flags for unresolved `record_start`/`record_stop`
-/// commands. The replicated model keeps an accepted command pending until its
-/// durable revision is applied and removes a rejected one at its result, so a
-/// slot's flag clears exactly when that slot's command resolves.
-fn recording_command_pending(client: &Client) -> [bool; 2] {
-    let mut pending = [false; 2];
-    for command in client.model().pending_commands() {
-        let Some(record) = client.command(command.id.as_str()) else {
-            continue;
-        };
-        let recorder = match &record.command.payload {
-            CommandPayload::RecordStart { recorder } | CommandPayload::RecordStop { recorder } => {
-                *recorder
-            }
-            _ => continue,
-        };
-        let slot = usize::from(recorder.get()) - 1;
-        if let Some(flag) = pending.get_mut(slot) {
-            *flag = true;
-        }
-    }
-    pending
-}
-
-/// Stream targets with an unresolved `stream_start`/`stream_stop` command, in
-/// first-pending order without duplicates. Like the recorder flags, a target
-/// clears exactly when its command resolves.
-fn stream_command_pending_targets(client: &Client) -> Vec<WireStreamTargetId> {
-    let mut pending = Vec::new();
-    for command in client.model().pending_commands() {
-        let Some(record) = client.command(command.id.as_str()) else {
-            continue;
-        };
-        let target = match &record.command.payload {
-            CommandPayload::StreamStart { target }
-            | CommandPayload::StreamStop { target }
-            | CommandPayload::StreamRetry { target }
-            | CommandPayload::SetStreamTarget { target, .. }
-            | CommandPayload::RemoveStreamTarget { target } => *target,
-            _ => continue,
-        };
-        if !pending.contains(&target) {
-            pending.push(target);
-        }
-    }
-    pending
-}
-
-/// Whether a Start all or Stop all command is still unresolved.
-fn stream_group_command_pending(client: &Client) -> bool {
-    client.model().pending_commands().iter().any(|command| {
-        client.command(command.id.as_str()).is_some_and(|record| {
-            matches!(
-                record.command.payload,
-                CommandPayload::StreamStartAll | CommandPayload::StreamStopAll
-            )
-        })
-    })
-}
-
-fn switcher_permissions(permissions: Option<&[String]>) -> (bool, bool) {
-    (
-        permissions.is_some_and(|values| values.iter().any(|value| value == "select_preview")),
-        permissions.is_some_and(|values| values.iter().any(|value| value == "transition")),
-    )
-}
-
-fn publish_runtime(
-    runtime: &mut StudioRuntime,
-    publisher: &StatePublisher,
-    error: Option<String>,
-) -> bool {
-    publisher.publish(runtime_state(runtime, error))
-}
-
-fn publish_runtime_with_uncertainties(
-    runtime: &mut StudioRuntime,
-    publisher: &StatePublisher,
-    error: Option<String>,
-    terminal_uncertainties: &[TerminalUncertaintyNotice],
-) -> bool {
-    let mut state = runtime_state(runtime, error);
-    state.terminal_uncertainties = terminal_uncertainties.to_vec();
-    publisher.publish(state)
-}
-
-fn publish_deferred_runtime(
-    runtime: &mut StudioRuntime,
-    publisher: &StatePublisher,
-    deferred: &VecDeque<StudioIntent>,
-    error: Option<String>,
-    terminal_uncertainties: &[TerminalUncertaintyNotice],
-) -> bool {
-    let mut state = runtime_state(runtime, error);
-    state.terminal_uncertainties = terminal_uncertainties.to_vec();
-    state.notice = Some(format!(
-        "Queued {} command(s) in operator FIFO",
-        deferred.len()
-    ));
-    publisher.publish(state)
-}
-
-fn publish_recovery_runtime(
-    runtime: &mut StudioRuntime,
-    publisher: &StatePublisher,
-    recovery: &WorkerRecovery,
-) -> bool {
-    // Between commands the worker pursues only `pending_command`; a title
-    // command it gave up on will never be answered.
-    runtime.settle_titles(recovery.pending_command.as_deref());
-    if recovery.deferred_intents.is_empty() {
-        publish_runtime_with_uncertainties(
-            runtime,
-            publisher,
-            recovery.error(),
-            &recovery.terminal_uncertainties,
-        )
-    } else {
-        publish_deferred_runtime(
-            runtime,
-            publisher,
-            &recovery.deferred_intents,
-            recovery.error(),
-            &recovery.terminal_uncertainties,
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         io::{BufRead, BufReader, Write},
         net::{TcpListener, TcpStream, UdpSocket},
-        sync::{atomic::AtomicUsize, mpsc::sync_channel},
-        thread::sleep,
+        sync::{
+            Arc, PoisonError,
+            atomic::{AtomicUsize, Ordering},
+            mpsc::{Receiver, SyncSender, sync_channel},
+        },
+        thread::{self, sleep},
+        time::{Duration, Instant},
     };
 
     use core::num::NonZeroU128;
@@ -4756,24 +710,37 @@ mod tests {
     #[cfg(unix)]
     use std::{fs, path::PathBuf, process::Command};
 
+    use fm_client::{Client, SessionEvent};
     use fm_protocol::{
-        CURRENT_PROTOCOL_VERSION, CapabilityReportSummary, EngineIdentity, EventCursor,
-        EventMessage, EventPayload, FadeToBlackPosition, FadeToBlackState, HandshakeOutcome,
-        HandshakeResponse, HeartbeatAcknowledgementMessage, InputAudioStripStatus, InputStatus,
-        ManualTransitionPosition, ManualTransitionStatus, OutputStatus, OverlayBorderPreset,
-        OverlayPositionPreset, OverlayStatus, OverlayTransitionKind, Role, RuntimeEventMessage,
-        RuntimeLifecycleEvent, ServerIdentity, SnapshotMessage, SnapshotReason,
-        StreamRealizedState, StreamStatusMessage, StreamStatusSample, WireMessage, WireOutputId,
-        WireStingerSlotId, WireStreamTargetId, decode_line, encode_line,
+        CURRENT_PROTOCOL_VERSION, CapabilityReportSummary, CommandPayload, CommandResult,
+        EngineIdentity, EventCursor, EventMessage, EventPayload, FadeToBlackPosition,
+        FadeToBlackState, HandshakeOutcome, HandshakeResponse, HeartbeatAcknowledgementMessage,
+        InputAudioStripStatus, InputStatus, ManualTransitionPosition, ManualTransitionStatus,
+        MonitorTap, OutputStatus, OverlayBorderPreset, OverlayPositionPreset, OverlayStatus,
+        OverlayTransitionKind, PlaylistOperation, PlaylistStart, Role, RuntimeEventMessage,
+        RuntimeLifecycleEvent, ServerIdentity, SnapshotMessage, SnapshotReason, StingerAudioPolicy,
+        StingerMissingMediaFallback, StreamRealizedState, StreamStatusMessage, StreamStatusSample,
+        WireInputId, WireMessage, WireOutputId, WireRecorderSlot, WireStingerSlotId,
+        WireStreamTargetId, decode_line, encode_line,
     };
     use fm_types::ProjectId;
-    use fm_ui_model::{ClientModel, DurableChange, DurableProjectEvent, ProjectSnapshot};
+    use fm_ui_egui::{
+        CatalogueRefusal, CatalogueRequest, CommandRefusalNotice, GradeRefusal,
+        InputAudioStripUpdate, InputMoveDirection, PlaylistIntent, ReconnectStatus,
+        RecordingAction, StreamAction, StreamGroupAction, TerminalUncertaintyNotice,
+    };
+    use fm_ui_model::grade_editor::GradeCommand;
+    use fm_ui_model::{
+        ClientModel, ClientView, DurableChange, DurableProjectEvent, ProjectSnapshot,
+    };
 
     #[cfg(unix)]
     use crate::SupervisedConfig;
-    use crate::{ConnectionConfig, ExistingConfig, RestartPolicy};
+    use crate::{ConnectionConfig, ExistingConfig, LifecycleState, RestartPolicy, StudioRuntime};
 
     use super::*;
+    #[allow(clippy::wildcard_imports)]
+    use crate::worker::*;
 
     /// Failure bound for test-side waits; it must comfortably exceed
     /// `PEER_WAIT_TIMEOUT` so a slow but successful worker wait is not
@@ -4982,6 +949,7 @@ mod tests {
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -5329,7 +1297,7 @@ mod tests {
 
     #[test]
     fn state_mailbox_keeps_latest_state_when_notification_is_full() {
-        let (publisher, updates) = state_mailbox(egui::Context::default());
+        let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
         assert!(publisher.publish(StudioUiState::new(StudioConnectionStatus::Launching)));
         assert!(publisher.publish(StudioUiState::new(StudioConnectionStatus::Ready)));
         assert_eq!(
@@ -5345,7 +1313,7 @@ mod tests {
         // A refused input removal is published in exactly one state; the
         // next meter or monitor publication used to replace it before the
         // UI's frame took it, so the request vanished without its refusal.
-        let (publisher, updates) = state_mailbox(egui::Context::default());
+        let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
         let refusal = CatalogueRefusal {
             command_id: "remove-1".to_owned(),
             request: CatalogueRequest::Remove {
@@ -5410,7 +1378,7 @@ mod tests {
         // publication used to replace the first refusal, or (when it carried
         // no refusal) keep the first refusal's wording over the second
         // error.
-        let (publisher, updates) = state_mailbox(egui::Context::default());
+        let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
         let rejected = |id: &str, reason: Option<fm_protocol::RefusalReason>| {
             CommandRefusalNotice::from_result(&CommandResult::Rejected {
                 id: id.to_owned(),
@@ -5453,7 +1421,7 @@ mod tests {
         // The worker publishes its startup failure and exits between the
         // frame's mailbox read and the finish check: the specific error must
         // survive instead of becoming "stopped unexpectedly".
-        let (publisher, updates) = state_mailbox(egui::Context::default());
+        let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
         let mut failed = StudioUiState::new(StudioConnectionStatus::Failed);
         failed.error = Some("Studio startup failed: freemixd not found".to_owned());
         assert!(publisher.publish(failed.clone()));
@@ -5464,7 +1432,7 @@ mod tests {
         assert_eq!(state, failed);
 
         // Without a final publication the exit is still reported.
-        let (_publisher, updates) = state_mailbox(egui::Context::default());
+        let (_publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
         let mut state = StudioUiState::new(StudioConnectionStatus::Ready);
         reconcile_finished_worker(&mut state, &mut Some(updates), false);
         assert_eq!(state.connection_status, StudioConnectionStatus::Failed);
@@ -5515,7 +1483,7 @@ mod tests {
             midi: None,
             hid: None,
             midi_output: crate::midi::MidiOutput::start(),
-            sent_midi_feedback: Vec::new(),
+            sent_midi_feedback: MidiFeedbackTracker::new(),
             omt: crate::omt::OmtDiscovery::disabled(),
             sent_omt_sources: Vec::new(),
             osc_rejected: 0,
@@ -5739,8 +1707,8 @@ mod tests {
         };
         let mut recovery = WorkerRecovery::new(Some("reconnect pending".to_owned()), None);
         recovery.terminal_uncertainties = vec![first.clone(), second.clone()];
-        recovery.deferred_intents.push_back(StudioIntent::Cut);
-        let (publisher, updates) = state_mailbox(egui::Context::default());
+        recovery.deferred_intents.push_back(StudioIntent::cut());
+        let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
 
         assert!(publish_recovery_runtime(
             &mut runtime,
@@ -5768,16 +1736,16 @@ mod tests {
     }
 
     fn manual_position(basis_points: u16) -> StudioIntent {
-        StudioIntent::SetManualTransitionPosition {
-            position: ManualTransitionPosition::new(basis_points).unwrap(),
-        }
+        StudioIntent::set_manual_transition_position(
+            ManualTransitionPosition::new(basis_points).unwrap(),
+        )
     }
 
     #[test]
     fn pending_intents_coalesce_manual_positions_after_outer_queue_full() {
         let (sender, receiver) = sync_channel(1);
         sender
-            .send(WorkerRequest::Intent(StudioIntent::Cut))
+            .send(WorkerRequest::Intent(StudioIntent::cut()))
             .unwrap();
         let mut pending = PendingIntents::new();
         for position in [1_000, 2_000, 3_000] {
@@ -5786,7 +1754,7 @@ mod tests {
 
         assert_eq!(
             receiver.try_recv().unwrap(),
-            WorkerRequest::Intent(StudioIntent::Cut)
+            WorkerRequest::Intent(StudioIntent::cut())
         );
         assert_eq!(pending.flush(&sender), Ok(()));
         assert_eq!(
@@ -5838,7 +1806,10 @@ mod tests {
                 sends: None,
             },
         };
-        assert_eq!(pending.intents, VecDeque::from([coalesced.clone()]));
+        assert_eq!(
+            pending.intents.iter().cloned().collect::<Vec<_>>(),
+            vec![coalesced.clone()]
+        );
 
         let other = StudioIntent::SetInputAudioStrip {
             input: other_input,
@@ -5848,11 +1819,11 @@ mod tests {
             },
         };
         assert_eq!(pending.push(other.clone()), Ok(()));
-        assert_eq!(pending.push(StudioIntent::Cut), Ok(()));
+        assert_eq!(pending.push(StudioIntent::cut()), Ok(()));
         assert_eq!(pending.push(other.clone()), Ok(()));
         assert_eq!(
-            pending.intents,
-            VecDeque::from([coalesced.clone(), other.clone(), StudioIntent::Cut, other])
+            pending.intents.iter().cloned().collect::<Vec<_>>(),
+            vec![coalesced.clone(), other.clone(), StudioIntent::cut(), other]
         );
     }
 
@@ -5860,18 +1831,18 @@ mod tests {
     fn pending_intents_keep_manual_position_before_commit_after_retry() {
         let (sender, receiver) = sync_channel(1);
         sender
-            .send(WorkerRequest::Intent(StudioIntent::Cut))
+            .send(WorkerRequest::Intent(StudioIntent::cut()))
             .unwrap();
         let mut pending = PendingIntents::new();
         assert_eq!(pending.submit(&sender, manual_position(3_000)), Ok(()));
         assert_eq!(
-            pending.submit(&sender, StudioIntent::CommitManualTransition),
+            pending.submit(&sender, StudioIntent::commit_manual_transition()),
             Ok(())
         );
 
         assert_eq!(
             receiver.try_recv().unwrap(),
-            WorkerRequest::Intent(StudioIntent::Cut)
+            WorkerRequest::Intent(StudioIntent::cut())
         );
         assert_eq!(pending.flush(&sender), Ok(()));
         assert_eq!(
@@ -5881,7 +1852,7 @@ mod tests {
         assert_eq!(pending.flush(&sender), Ok(()));
         assert_eq!(
             receiver.try_recv().unwrap(),
-            WorkerRequest::Intent(StudioIntent::CommitManualTransition)
+            WorkerRequest::Intent(StudioIntent::commit_manual_transition())
         );
     }
 
@@ -5895,7 +1866,7 @@ mod tests {
         let project_bundle = directory.path("show.freemix");
         let daemon_executable = idle_exit_helper(&directory, address);
         let (request_sender, request_receiver) = sync_channel(REQUEST_CAPACITY);
-        let (publisher, updates) = state_mailbox(egui::Context::default());
+        let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
         let worker = thread::spawn(move || {
             run_worker(
                 StudioConfig {
@@ -5956,7 +1927,7 @@ mod tests {
         thread::JoinHandle<()>,
     ) {
         let (request_sender, request_receiver) = sync_channel(REQUEST_CAPACITY);
-        let (publisher, updates) = state_mailbox(egui::Context::default());
+        let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
         let worker = thread::spawn(move || {
             run_worker(
                 StudioConfig {
@@ -6587,7 +2558,7 @@ mod tests {
 
         receive_connection_state(&updates, StudioConnectionStatus::Ready);
         request_sender
-            .send(WorkerRequest::Intent(StudioIntent::Cut))
+            .send(WorkerRequest::Intent(StudioIntent::cut()))
             .unwrap();
         let deadline = Instant::now() + HEARTBEAT_TEST_TIMEOUT;
         loop {
@@ -6735,7 +2706,7 @@ mod tests {
         }
         // Command: the mid-wait status is consumed, not returned as the result.
         request_sender
-            .send(WorkerRequest::Intent(StudioIntent::Cut))
+            .send(WorkerRequest::Intent(StudioIntent::cut()))
             .unwrap();
         let deadline = Instant::now() + HEARTBEAT_TEST_TIMEOUT;
         loop {
@@ -6976,7 +2947,7 @@ mod tests {
 
         receive_connection_state(&updates, StudioConnectionStatus::Ready);
         request_sender
-            .send(WorkerRequest::Intent(StudioIntent::Cut))
+            .send(WorkerRequest::Intent(StudioIntent::cut()))
             .unwrap();
         let deadline = Instant::now() + HEARTBEAT_TEST_TIMEOUT;
         loop {
@@ -8938,6 +4909,7 @@ mod tests {
             video_bitrate_kbps: 6_000,
             reconnect: fm_protocol::StreamReconnect::DEFAULT,
             srt_latency_ms: None,
+            srt_mode: None,
         };
         assert_eq!(
             intent_payload(
@@ -9158,7 +5130,7 @@ mod tests {
         repaint.set_request_repaint_callback(move |_| {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        let receiver = OscReceiver::bind(address, repaint.clone()).unwrap();
+        let receiver = OscReceiver::bind(address, Arc::new(repaint.clone())).unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
         let queued = [
             "/freemix/switcher/preview/1",
@@ -9198,7 +5170,7 @@ mod tests {
             .with_switcher_permissions(true, true);
         assert_eq!(
             external_intent(&ready, ExternalStudioAction::SelectPreview(1), 42, 84),
-            Some(StudioIntent::SelectPreview(view.inputs[0]))
+            Some(StudioIntent::select_preview(view.inputs[0]))
         );
         assert_eq!(
             external_intent(
@@ -9207,10 +5179,7 @@ mod tests {
                 42,
                 84
             ),
-            Some(StudioIntent::FadeToBlack {
-                active: true,
-                duration_frames: 84
-            })
+            Some(StudioIntent::fade_to_black(true, 84))
         );
         let mut black = ready.clone();
         black
@@ -9227,16 +5196,11 @@ mod tests {
                 42,
                 84
             ),
-            Some(StudioIntent::FadeToBlack {
-                active: false,
-                duration_frames: 84
-            })
+            Some(StudioIntent::fade_to_black(false, 84))
         );
         assert_eq!(
             external_intent(&ready, ExternalStudioAction::Fade, 42, 84),
-            Some(StudioIntent::Fade {
-                duration_frames: 42
-            })
+            Some(StudioIntent::fade(42))
         );
         for (action, intent) in [
             (
@@ -9334,7 +5298,7 @@ mod tests {
             midi: None,
             hid: None,
             midi_output: crate::midi::MidiOutput::start(),
-            sent_midi_feedback: Vec::new(),
+            sent_midi_feedback: MidiFeedbackTracker::new(),
             omt: crate::omt::OmtDiscovery::disabled(),
             sent_omt_sources: Vec::new(),
             osc_rejected: 0,
@@ -9372,30 +5336,22 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let expected = [
-            StudioIntent::SelectPreview(view.inputs[0]),
-            StudioIntent::SelectPreview(view.inputs[0]),
-            StudioIntent::Cut,
-            StudioIntent::Cut,
-            StudioIntent::Fade {
-                duration_frames: 42,
-            },
-            StudioIntent::Fade {
-                duration_frames: 42,
-            },
-            StudioIntent::SelectPreview(view.inputs[0]),
-            StudioIntent::SelectPreview(view.inputs[0]),
-            StudioIntent::Cut,
-            StudioIntent::Cut,
-            StudioIntent::Fade {
-                duration_frames: 42,
-            },
-            StudioIntent::Fade {
-                duration_frames: 42,
-            },
-            StudioIntent::SelectPreview(view.inputs[0]),
-            StudioIntent::SelectPreview(view.inputs[0]),
-            StudioIntent::Cut,
-            StudioIntent::Cut,
+            StudioIntent::select_preview(view.inputs[0]),
+            StudioIntent::select_preview(view.inputs[0]),
+            StudioIntent::cut(),
+            StudioIntent::cut(),
+            StudioIntent::fade(42),
+            StudioIntent::fade(42),
+            StudioIntent::select_preview(view.inputs[0]),
+            StudioIntent::select_preview(view.inputs[0]),
+            StudioIntent::cut(),
+            StudioIntent::cut(),
+            StudioIntent::fade(42),
+            StudioIntent::fade(42),
+            StudioIntent::select_preview(view.inputs[0]),
+            StudioIntent::select_preview(view.inputs[0]),
+            StudioIntent::cut(),
+            StudioIntent::cut(),
         ];
         assert_eq!(order, expected);
 
@@ -9422,8 +5378,8 @@ mod tests {
         assert_eq!(
             manual_order,
             [
-                StudioIntent::CommitManualTransition,
-                StudioIntent::CancelManualTransition,
+                StudioIntent::commit_manual_transition(),
+                StudioIntent::cancel_manual_transition(),
             ]
         );
     }
@@ -9451,9 +5407,7 @@ mod tests {
             ))
             .unwrap();
         let confirmed = model.view().unwrap();
-        let intent = StudioIntent::ToggleFadeToBlack {
-            duration_frames: 84,
-        };
+        let intent = StudioIntent::toggle_fade_to_black(84);
         let assert_target = |view: &ClientView, active| {
             assert_eq!(
                 intent_payload(intent.clone(), Some(view)),
@@ -9850,7 +5804,7 @@ mod tests {
             let refused = intent_payload(StudioIntent::Title(take(4, 0)), None).unwrap_err();
             assert!(refused.contains("overlay channel 0"), "{refused}");
             assert_eq!(StudioIntent::Title(take(9, 1)).title_request(), Some(9));
-            assert_eq!(StudioIntent::Cut.title_request(), None);
+            assert_eq!(StudioIntent::cut().title_request(), None);
             // GX-006: the Web checkbox of a template field.
             assert_eq!(
                 intent_payload(
@@ -9871,7 +5825,7 @@ mod tests {
 
         #[test]
         fn title_updates_survive_the_latest_state_mailbox_in_order() {
-            let (publisher, updates) = state_mailbox(egui::Context::default());
+            let (publisher, updates) = state_mailbox(Arc::new(egui::Context::default()));
             let mut first = StudioUiState::new(StudioConnectionStatus::Ready);
             first.title_updates = vec![TitleUpdate::Abandoned { request: 1 }];
             let mut second = StudioUiState::new(StudioConnectionStatus::Backoff);
@@ -9896,7 +5850,7 @@ mod tests {
         #[test]
         fn title_intents_are_never_dropped_and_report_lost_requests() {
             let mut pending = PendingIntents::new();
-            pending.push(StudioIntent::Cut).unwrap();
+            pending.push(StudioIntent::cut()).unwrap();
             pending.push(StudioIntent::Title(take(5, 1))).unwrap();
             pending
                 .push(StudioIntent::Title(command(6, TitleCommandBody::OffAir)))
@@ -9906,13 +5860,13 @@ mod tests {
             let (sender, receiver) = sync_channel(1);
             for _ in 0..=DEFERRED_INTENT_CAPACITY {
                 sender
-                    .try_send(WorkerRequest::Intent(StudioIntent::Cut))
+                    .try_send(WorkerRequest::Intent(StudioIntent::cut()))
                     .unwrap_or(());
                 let _ = receiver.try_recv();
             }
             // A full deferred FIFO rejects other intents but keeps titles.
             let mut deferred: VecDeque<StudioIntent> =
-                std::iter::repeat_n(StudioIntent::Cut, DEFERRED_INTENT_CAPACITY).collect();
+                std::iter::repeat_n(StudioIntent::cut(), DEFERRED_INTENT_CAPACITY).collect();
             let mut rejected = 0;
             sender
                 .try_send(WorkerRequest::Intent(StudioIntent::Wipe {

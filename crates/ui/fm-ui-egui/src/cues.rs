@@ -36,33 +36,58 @@
 //! client changes it, and keeps an edit this console sent until its echo
 //! lands; an edit refused (resolved without an echo) snaps back.
 
+use core::ops::{Deref, DerefMut};
+
 use egui::{Button, ComboBox, DragValue, Frame, RichText, Stroke, TextEdit, Ui, Vec2};
 use std::time::{Duration, Instant};
 
 use fm_protocol::{
     AutoTransitionKind, CueFaultStatus, CueGain, CueListSpec, CueListStatus, CueMute, CueOperation,
-    CueRunStatus, MAX_CUE_ACTIONS, MAX_CUE_ARM_MS, MAX_CUE_DELAY_MS, MAX_CUE_LIST_SCRIPT_STEPS,
-    MAX_CUE_LISTS, MAX_CUE_TITLE_NUMBER, MAX_CUE_TRANSITION_FRAMES, MAX_CUE_WAIT_FRAMES, MAX_CUES,
-    PagedNavigation, ScriptStatus, TitleFieldStatus, TitleFieldValue, TransitionFavoriteEffect,
-    WireCue, WireCueAction, WireCueMediaOperation, WireInputId, WireInputTarget,
-    WireOverlayChannelId, WireRecorderSlot, WireStingerSlotId, WireStreamTargetId,
-    WireTargetBindings, WireTitleFieldId,
+    MAX_CUE_ACTIONS, MAX_CUE_DELAY_MS, MAX_CUE_LIST_SCRIPT_STEPS, MAX_CUE_TITLE_NUMBER,
+    MAX_CUE_TRANSITION_FRAMES, MAX_CUE_WAIT_FRAMES, MAX_CUES, PagedNavigation, ScriptStatus,
+    TitleFieldStatus, TransitionFavoriteEffect, WireCue, WireCueAction, WireCueMediaOperation,
+    WireInputId, WireInputTarget, WireOverlayChannelId, WireRecorderSlot, WireStingerSlotId,
+    WireStreamTargetId, WireTargetBindings, WireTitleFieldId,
 };
-use fm_types::{FrameRate, InputId};
-use fm_ui_model::{ClientView, ProjectState, ScriptVerb, script_verbs};
+#[cfg(test)]
+use fm_types::FrameRate;
+use fm_types::InputId;
+pub use fm_ui_model::cue_action_workflow::ActionKind;
+use fm_ui_model::cue_action_workflow::{media_inputs, number_field, paged_inputs};
+use fm_ui_model::cue_note_workflow::{
+    armed_note, bound_note as model_bound_note, count_label, fault_note as model_fault_note,
+    gain_mode_label, mute_mode_label, role_chip as model_role_chip,
+};
+pub(crate) use fm_ui_model::cue_note_workflow::{target_hover, target_name};
+use fm_ui_model::cue_panel::DEFAULT_ARM_DELAY;
+use fm_ui_model::cue_workflow::{
+    CueContext, CueGate, CueRefusal, chain_block as model_chain_block,
+    control_block as model_control_block, edit_block as model_edit_block,
+    go_key_list as model_go_key_list, list_edit_block as model_list_edit_block,
+};
+pub use fm_ui_model::cue_workflow::{
+    CueIntent, CueKey, CueRole, cue_remove_block, go_intent, new_cue_id, new_list_id,
+    parse_arm_delay, take_conflicts,
+};
+use fm_ui_model::{ClientView, ProjectState};
 
+#[cfg(test)]
+use crate::StudioConnectionStatus;
 use crate::cue_preview::{self, CuePreview, Show};
-use crate::edit_history::stinger_edit_lock_reason;
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::keymap;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::input_name;
-use crate::playlist::{estimated_frame, key_button, nominal_fps};
+use crate::playlist::key_button;
 use crate::theme::{
     AMBER, ERROR, KeyIcon, PREVIEW, PROGRAM, Tone, add_icon_button, border_color, caption,
     empty_state, field_label, legible, paint_key_icon, raised_color, small_button, status_chip,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
+use crate::{StudioIntent, StudioUiState};
+#[cfg(test)]
+use fm_protocol::CueRunStatus;
+#[cfg(test)]
+use fm_ui_model::playlist_workflow::estimated_frame;
 
 /// The strip gain range the engine accepts, in millidecibels.
 const MIN_GAIN_MILLIDB: i32 = fm_protocol::CUE_GAIN_MIN_MILLIDB;
@@ -70,53 +95,6 @@ const MAX_GAIN_MILLIDB: i32 = fm_protocol::CUE_GAIN_MAX_MILLIDB;
 /// The low end a new "from the control" gain starts at: a fader's useful
 /// travel, not the strip's floor.
 const MIN_FADER_MILLIDB: i32 = -60_000;
-
-/// Every cue that would take Program a second time on one frame, with the
-/// cue whose take it collides with: `(offending cue, earlier taker)`, the
-/// two equal when one cue takes twice between waits. The actions up to a
-/// cue's first wait run on one frame, and a cue that auto-follows without
-/// a trailing wait carries its last frame into the next cue, so the engine
-/// refuses such a list; the editor holds it as a draft and says why.
-#[must_use]
-pub fn take_conflicts(cues: &[WireCue]) -> Vec<(u64, u64)> {
-    let mut conflicts = Vec::new();
-    let mut carried = None;
-    for cue in cues {
-        let mut taker = carried;
-        let mut conflict = None;
-        for action in &cue.actions {
-            match action {
-                WireCueAction::Wait { .. } | WireCueAction::Delay { .. } => taker = None,
-                WireCueAction::Take { .. } | WireCueAction::PlaylistStart => match taker {
-                    Some(earlier) => {
-                        conflict.get_or_insert(earlier);
-                    }
-                    None => taker = Some(cue.id),
-                },
-                _ => {}
-            }
-        }
-        if let Some(earlier) = conflict {
-            conflicts.push((cue.id, earlier));
-        }
-        carried = if cue.auto_follow { taker } else { None };
-    }
-    conflicts
-}
-
-/// A cue list operator action. Studio maps each to one protocol command.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CueIntent {
-    /// Creates or replaces one list (`cue_list_set`): an undoable project
-    /// edit.
-    Set { list: u64, spec: CueListSpec },
-    /// Deletes one list (`cue_list_remove`): an undoable project edit.
-    Remove { list: u64 },
-    /// GO, standby, back, skip, stop, reset, arm, or disarm (`cue_go`,
-    /// `cue_standby`, ..., `cue_arm`, `cue_disarm`): a journaled operator
-    /// control, not undoable.
-    Control { list: u64, operation: CueOperation },
-}
 
 /// The note under a list whose deferred action was refused: which cue
 /// stopped (by name, from `cues`) and where, and, since Protocol 2.63,
@@ -128,162 +106,84 @@ pub(crate) fn fault_note(
     cues: &[WireCue],
     fault: &CueFaultStatus,
 ) -> String {
-    let cue = cues
-        .iter()
-        .find(|cue| cue.id == fault.cue)
-        .map_or_else(|| fault.cue.to_string(), |cue| cue.name.clone());
-    let action = (u32::from(fault.action) + 1).to_string();
-    let mut text = l.format(
-        Msg::CueFaultNote,
-        &[("cue", Arg::Str(&cue)), ("action", Arg::Str(&action))],
-    );
-    text.push(' ');
-    text.push_str(&crate::scripts::fault_detail_text(l, state, &fault.detail));
-    text
+    model_fault_note(l, state.view.as_ref(), cues, fault)
 }
 
-/// Whole seconds in `frames` at `rate`, rounded up, so a countdown reads
-/// 0:00 only once the frame is due.
-fn whole_seconds(frames: u64, rate: FrameRate) -> u64 {
-    let numerator = u128::from(rate.numerator()).max(1);
-    let seconds = (u128::from(frames) * u128::from(rate.denominator())).div_ceil(numerator);
-    u64::try_from(seconds).unwrap_or(u64::MAX)
+/// The session gate for cue workflow controls: connection, view and
+/// permissions, ignoring switching transition in-flight state.
+fn cue_gate(state: &StudioUiState) -> CueGate {
+    CueGate::from_control(state.control_gate())
 }
 
-/// A countdown or lateness as `M:SS`, or `H:MM:SS` from an hour.
-fn clock_span(seconds: u64) -> String {
-    if seconds >= 3_600 {
-        format!(
-            "{}:{:02}:{:02}",
-            seconds / 3_600,
-            seconds / 60 % 60,
-            seconds % 60
-        )
-    } else {
-        format!("{}:{:02}", seconds / 60, seconds % 60)
-    }
-}
-
-/// The armed GO's note, and whether it is late. Before the due frame it
-/// counts down to the UTC wall-clock time the cue fires at; once due it
-/// says the cue waits for the server; more than a second past due (this
-/// console's estimate runs ahead of the server's clock, or the server
-/// stalled) it says how late. It never counts below zero. `now_frame`
-/// is the estimated engine frame (`None` before a cue frame arrived: the
-/// due frame is all there is), `wall_now` UTC seconds since the epoch.
-fn armed_note(
-    l: Locale,
-    name: &str,
-    due_frame: u64,
-    now_frame: Option<u64>,
-    rate: FrameRate,
-    wall_now: u64,
-) -> (String, bool) {
-    let Some(now_frame) = now_frame else {
-        let frame = due_frame.to_string();
-        let note = l.format(
-            Msg::CueArmedFrameNote,
-            &[("name", Arg::Str(name)), ("frame", Arg::Str(&frame))],
-        );
-        return (note, false);
+/// The replicated view, project tables, scripts and addressed list in one
+/// toolkit-free cue context.
+fn cue_context<'a>(
+    state: &'a StudioUiState,
+    scripts: &'a [ScriptStatus],
+    list: &'a CueListStatus,
+) -> CueContext<'a> {
+    let mut context = match state.project_state.as_ref() {
+        Some(project) => CueContext::from_project(state.view.as_ref(), project),
+        None => CueContext {
+            view: state.view.as_ref(),
+            inputs: state.view.as_ref().map(|view| view.inputs.as_slice()),
+            streams: state.view.as_ref().map(|view| view.streams.as_slice()),
+            cue_lists: None,
+            scripts: None,
+            titles: None,
+            production_clocks: None,
+        },
     };
-    if now_frame < due_frame {
-        let seconds = whole_seconds(due_frame - now_frame, rate);
-        let time = clock_span(seconds);
-        let clock = crate::chrome::format_utc_clock(l, wall_now.saturating_add(seconds));
-        let note = l.format(
-            Msg::CueArmedNote,
-            &[
-                ("name", Arg::Str(name)),
-                ("time", Arg::Str(&time)),
-                ("clock", Arg::Str(&clock)),
-            ],
-        );
-        return (note, false);
-    }
-    let late = now_frame - due_frame;
-    if late <= nominal_fps(rate) {
-        let note = l.format(Msg::CueArmedDueNote, &[("name", Arg::Str(name))]);
-        return (note, false);
-    }
-    let late_seconds =
-        u128::from(late) * u128::from(rate.denominator()) / u128::from(rate.numerator()).max(1);
-    let time = clock_span(u64::try_from(late_seconds).unwrap_or(u64::MAX));
-    let note = l.format(
-        Msg::CueArmedOverdueNote,
-        &[("name", Arg::Str(name)), ("time", Arg::Str(&time))],
-    );
-    (note, true)
+    context.cue_lists = Some(core::slice::from_ref(list));
+    context.scripts = Some(scripts);
+    context
+}
+
+/// Adapts one accepted model cue intent to the shell's emitted intent.
+fn studio_cue_intent(intent: CueIntent) -> StudioIntent {
+    StudioIntent::Cue(intent)
+}
+
+/// Resolves one cue intent through the shared cue gate and context, mapping
+/// an accepted intent to the shell's emitted intent.
+fn resolved_studio_intent(
+    gate: CueGate,
+    context: CueContext<'_>,
+    intent: CueIntent,
+) -> Option<StudioIntent> {
+    gate.resolve(context, intent).ok().map(studio_cue_intent)
 }
 
 /// Why cue controls (GO and the transport keys) are unavailable for the
 /// session, if they are.
 #[must_use]
 pub fn control_block(state: &StudioUiState) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    (!ready).then(|| unavailable_reason(state, Capability::Transition))
+    model_control_block(cue_gate(state))
 }
 
 /// Why lists cannot be created or deleted, if they cannot: the session
 /// gates, then the project padlock.
 #[must_use]
 pub fn edit_block(state: &StudioUiState) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_edit_project;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::EditProject));
-    }
-    stinger_edit_lock_reason(state)
+    let project_locked = state
+        .view
+        .as_ref()
+        .is_some_and(|view| view.edit_locks.project);
+    model_edit_block(cue_gate(state), project_locked)
 }
 
 /// Why `list` cannot be edited, if it cannot: [`edit_block`], then a cue
 /// waiting on its next actions.
 #[must_use]
 pub fn list_edit_block(state: &StudioUiState, list: &CueListStatus) -> Option<&'static str> {
-    edit_block(state).or_else(|| {
-        list.state
-            .pending
-            .is_some()
-            .then_some(Msg::CueReasonRunning.en())
-    })
+    let project_locked = state
+        .view
+        .as_ref()
+        .is_some_and(|view| view.edit_locks.project);
+    model_list_edit_block(cue_gate(state), project_locked, list)
 }
 
-/// The permission an action needs beyond the `transition` every cue
-/// control needs: the permission of the equivalent direct command. A
-/// script step needs those of its script's verbs ([`verb_capability`]).
-pub(crate) const fn action_capability(action: &WireCueAction) -> Option<Capability> {
-    match action {
-        WireCueAction::Preview { .. } => Some(Capability::SelectPreview),
-        WireCueAction::AudioGain { .. } | WireCueAction::AudioMute { .. } => {
-            Some(Capability::Audio)
-        }
-        WireCueAction::TitleText { .. } | WireCueAction::TitleNumber { .. } => {
-            Some(Capability::EditProject)
-        }
-        _ => None,
-    }
-}
-
-/// The permission a script action of `verb` needs beyond `transition`.
-pub(crate) const fn verb_capability(verb: ScriptVerb) -> Option<Capability> {
-    match verb {
-        ScriptVerb::Preview => Some(Capability::SelectPreview),
-        ScriptVerb::Gain | ScriptVerb::Mute | ScriptVerb::Unmute => Some(Capability::Audio),
-        ScriptVerb::TitleText | ScriptVerb::TitleNumber | ScriptVerb::TitleAdd => {
-            Some(Capability::EditProject)
-        }
-        _ => None,
-    }
-}
-
-/// Why this session may not fire cue `cue` of `list`, if it may not. A GO
-/// runs the cue and every cue it auto-follows into, and the authority
-/// checks that whole chain up front: each action needs the permission its
-/// equivalent direct command needs, and a script step (of `scripts`) the
-/// permission of every action its script holds, in any branch.
+/// Why this session may not fire cue `cue` of `list`, if it may not.
 #[must_use]
 pub fn chain_block(
     state: &StudioUiState,
@@ -291,68 +191,7 @@ pub fn chain_block(
     list: &CueListStatus,
     cue: u64,
 ) -> Option<&'static str> {
-    let start = list.spec.cues.iter().position(|found| found.id == cue)?;
-    let (mut preview, mut audio, mut title) = (false, false, false);
-    for found in &list.spec.cues[start..] {
-        for action in &found.actions {
-            let needs: Vec<Option<Capability>> = match action {
-                WireCueAction::RunScript { script } => scripts
-                    .iter()
-                    .find(|candidate| candidate.id == *script)
-                    .map(|found| script_verbs(&found.spec.source))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(verb_capability)
-                    .collect(),
-                action => vec![action_capability(action)],
-            };
-            for need in needs {
-                match need {
-                    Some(Capability::SelectPreview) => preview = true,
-                    Some(Capability::Audio) => audio = true,
-                    Some(Capability::EditProject) => title = true,
-                    Some(Capability::Transition) | None => {}
-                }
-            }
-        }
-        if !found.auto_follow {
-            break;
-        }
-    }
-    if preview && !state.can_select_preview {
-        Some(Msg::CueReasonChainPreview.en())
-    } else if audio && !state.can_control_audio {
-        Some(Msg::CueReasonChainAudio.en())
-    } else if title && !state.can_edit_project {
-        Some(Msg::CueReasonChainTitle.en())
-    } else {
-        None
-    }
-}
-
-/// The GO key's intent for `list`.
-///
-/// # Errors
-///
-/// Returns the session `block`, or why nothing can fire (no cue on
-/// standby).
-pub fn go_intent(
-    list: &CueListStatus,
-    block: Option<&'static str>,
-) -> Result<CueIntent, &'static str> {
-    if let Some(reason) = block {
-        return Err(reason);
-    }
-    if list.state.standby.is_none() {
-        return Err(Msg::CueReasonNoStandby.en());
-    }
-    Ok(CueIntent::Control {
-        list: list.id,
-        operation: CueOperation::Go {
-            cue: None,
-            targets: WireTargetBindings::default(),
-        },
-    })
+    model_chain_block(state.permissions(), scripts, list, cue)
 }
 
 /// The list the `G` key fires, if it may fire `list`: like the GO key, it
@@ -360,45 +199,19 @@ pub fn go_intent(
 /// ([`chain_block`]), including every verb of a script step's script.
 /// (The `transition` gate is the caller's, as for every switcher key.)
 #[must_use]
+#[allow(dead_code)] // tested key gate helper kept available to external bindings
 pub fn go_key_list(
     state: &StudioUiState,
     scripts: &[ScriptStatus],
     list: &CueListStatus,
 ) -> Option<u64> {
-    let standby = list.state.standby?;
-    chain_block(state, scripts, list, standby)
-        .is_none()
-        .then_some(list.id)
-}
-
-/// A cue control an external binding can press: a console key, or a
-/// Studio OSC message (`/freemix/cue/...`). Each acts on the Cues panel's
-/// shown list exactly as the matching panel key would.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CueKey {
-    /// GO: fires the cue on standby.
-    Go,
-    /// Moves standby to the previous cue (the panel's Step back).
-    Previous,
-    /// Moves standby past its cue without firing it (the panel's Skip).
-    Next,
-    /// Drops a waiting cue's remaining actions and the armed GO.
-    Stop,
-    /// Clears the run state and puts the first cue on standby.
-    Reset,
-    /// Arms a GO of the standby cue after the panel's "Fire in" delay.
-    Arm,
-    /// Arms a GO of the standby cue after this many milliseconds
-    /// (`1..=`[`MAX_CUE_ARM_MS`]): an OSC message's own delay.
-    ArmIn(u32),
-    /// Drops the armed GO.
-    Disarm,
+    model_go_key_list(state.permissions(), scripts, list)
 }
 
 /// The intent `key` sends for the cue at 1-based position `cue` of `list`,
 /// firing or arming that cue directly instead of the list's standby cue
-/// (RC-017). Only Go and Arm apply to one cue; the same gates as the panel's
-/// keys apply, with the chain starting at that cue.
+/// (RC-017). Only Go, Arm and `ArmIn` apply to one cue; the same gates as the
+/// panel's keys apply, with the chain starting at that cue.
 #[must_use]
 pub fn cue_key_intent(
     state: &StudioUiState,
@@ -408,36 +221,11 @@ pub fn cue_key_intent(
     typed_delay: &str,
     key: CueKey,
 ) -> Option<CueIntent> {
-    if control_block(state).is_some() {
-        return None;
-    }
     let cue = list.spec.cues.get(cue.checked_sub(1)?)?;
-    if chain_block(state, scripts, list, cue.id).is_some() {
-        return None;
-    }
-    let operation = match key {
-        CueKey::Go => CueOperation::Go {
-            cue: Some(cue.id),
-            targets: WireTargetBindings::default(),
-        },
-        CueKey::Arm => CueOperation::Arm {
-            cue: Some(cue.id),
-            in_ms: parse_arm_delay(typed_delay)?,
-            targets: WireTargetBindings::default(),
-        },
-        CueKey::ArmIn(in_ms) => CueOperation::Arm {
-            cue: Some(cue.id),
-            in_ms: Some(in_ms).filter(|in_ms| (1..=MAX_CUE_ARM_MS).contains(in_ms))?,
-            targets: WireTargetBindings::default(),
-        },
-        CueKey::Previous | CueKey::Next | CueKey::Stop | CueKey::Reset | CueKey::Disarm => {
-            return None;
-        }
-    };
-    Some(CueIntent::Control {
-        list: list.id,
-        operation,
-    })
+    let context = cue_context(state, scripts, list);
+    cue_gate(state)
+        .cue_key_intent(context, list, cue.id, typed_delay, key)
+        .ok()
 }
 
 /// The intent `key` sends for `list`, with the panel keys' gates: every
@@ -453,400 +241,16 @@ pub fn key_intent(
     typed_delay: &str,
     key: CueKey,
 ) -> Option<CueIntent> {
-    if control_block(state).is_some() {
-        return None;
-    }
-    let can_go = || go_key_list(state, scripts, list).is_some();
-    let operation = match key {
-        CueKey::Go => can_go().then_some(CueOperation::Go {
-            cue: None,
-            targets: WireTargetBindings::default(),
-        })?,
-        CueKey::Previous => CueOperation::Back,
-        CueKey::Next => CueOperation::Skip,
-        CueKey::Stop => CueOperation::Stop,
-        CueKey::Reset => CueOperation::Reset,
-        CueKey::Arm => CueOperation::Arm {
-            cue: None,
-            in_ms: parse_arm_delay(typed_delay).filter(|_| can_go())?,
-            targets: WireTargetBindings::default(),
-        },
-        CueKey::ArmIn(in_ms) => CueOperation::Arm {
-            cue: None,
-            in_ms: Some(in_ms).filter(|in_ms| (1..=MAX_CUE_ARM_MS).contains(in_ms) && can_go())?,
-            targets: WireTargetBindings::default(),
-        },
-        CueKey::Disarm => list.state.armed.map(|_| CueOperation::Disarm)?,
-    };
-    Some(CueIntent::Control {
-        list: list.id,
-        operation,
-    })
+    let context = cue_context(state, scripts, list);
+    cue_gate(state)
+        .key_intent(context, list, typed_delay, key)
+        .ok()
 }
 
-/// The milliseconds an operator's arm delay names: whole seconds as
-/// `SS`, `MM:SS`, or `HH:MM:SS` (minutes and seconds below 60 after the
-/// first part), from one second to [`MAX_CUE_ARM_MS`]. `None` otherwise.
-#[must_use]
-pub fn parse_arm_delay(text: &str) -> Option<u32> {
-    let parts = text
-        .trim()
-        .split(':')
-        .map(|part| {
-            (!part.is_empty() && part.len() <= 6 && part.bytes().all(|byte| byte.is_ascii_digit()))
-                .then(|| part.parse::<u64>().ok())
-                .flatten()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let seconds = match parts[..] {
-        [seconds] => seconds,
-        [minutes, seconds] if seconds < 60 => minutes * 60 + seconds,
-        [hours, minutes, seconds] if minutes < 60 && seconds < 60 => {
-            hours * 3_600 + minutes * 60 + seconds
-        }
-        _ => return None,
-    };
-    let millis = u32::try_from(seconds.checked_mul(1_000)?).ok()?;
-    (1_000..=MAX_CUE_ARM_MS).contains(&millis).then_some(millis)
-}
-
-/// Why cue `cue` of `list` cannot be deleted from the list, if it cannot:
-/// the list edit block, then a GO armed for it (the engine refuses to
-/// remove an armed cue).
-#[must_use]
-pub fn cue_remove_block(
-    list: &CueListStatus,
-    cue: u64,
-    edit: Option<&'static str>,
-) -> Option<&'static str> {
-    edit.or_else(|| {
-        list.state
-            .armed
-            .is_some_and(|armed| armed.cue == cue)
-            .then_some(Msg::CueReasonArmed.en())
-    })
-}
-
-/// The lowest list id not in use, or `None` at the list limit.
-#[must_use]
-pub fn new_list_id(lists: &[CueListStatus]) -> Option<u64> {
-    if lists.len() >= MAX_CUE_LISTS {
-        return None;
-    }
-    (1..=MAX_CUE_LISTS as u64 + 1).find(|id| lists.iter().all(|list| list.id != *id))
-}
-
-/// One more than the highest cue id in `cues` (cue ids only need to be
-/// unique within their list).
-#[must_use]
-pub fn new_cue_id(cues: &[WireCue]) -> u64 {
-    cues.iter().map(|cue| cue.id).max().map_or(1, |id| id + 1)
-}
-
-/// A cue's run state, for its chip.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CueRole {
-    Idle,
-    Live,
-    Standby,
-    Waiting,
-    /// A GO of the cue is armed (Protocol 2.64).
-    Armed,
-    Played,
-    Fault,
-}
-
-impl CueRole {
-    /// The role of `cue` under `state`: a fault or wait outranks live, which
-    /// outranks an armed GO, which outranks standby and played.
-    #[must_use]
-    pub fn of(state: &CueRunStatus, cue: u64) -> Self {
-        if state.fault.as_ref().is_some_and(|fault| fault.cue == cue) {
-            Self::Fault
-        } else if state.pending.is_some_and(|pending| pending.cue == cue) {
-            Self::Waiting
-        } else if state.live == Some(cue) {
-            Self::Live
-        } else if state.armed.is_some_and(|armed| armed.cue == cue) {
-            Self::Armed
-        } else if state.standby == Some(cue) {
-            Self::Standby
-        } else if state.played.contains(&cue) {
-            Self::Played
-        } else {
-            Self::Idle
-        }
-    }
-
-    const fn chip(self) -> (Msg, Tone) {
-        match self {
-            Self::Idle => (Msg::CueStateNotPlayed, Tone::Idle),
-            Self::Live => (Msg::Live, Tone::OnAir),
-            Self::Standby => (Msg::CueStateStandby, Tone::Ready),
-            Self::Waiting => (Msg::MediaStateWaiting, Tone::Pending),
-            Self::Armed => (Msg::PlaylistStateArmed, Tone::Pending),
-            Self::Played => (Msg::CueStatePlayed, Tone::Idle),
-            Self::Fault => (Msg::CueStateFault, Tone::Fault),
-        }
-    }
-}
-
-/// What an action does: the kind picker's choices.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ActionKind {
-    Preview,
-    Take,
-    OverlayOn,
-    OverlayOff,
-    TitleOn,
-    TitleText,
-    TitleNumber,
-    TitleOff,
-    FadeToBlack,
-    PlaylistStart,
-    PlaylistStop,
-    AudioGain,
-    AudioMute,
-    Record,
-    Stream,
-    MediaPlay,
-    MediaPause,
-    MediaSeek,
-    MediaRestart,
-    SlideNext,
-    SlidePrevious,
-    SlideFirst,
-    SlideLast,
-    SlideGoto,
-    Wait,
-    Delay,
-    RunScript,
-    Clock,
-}
-
-impl ActionKind {
-    pub const ALL: [Self; 28] = [
-        Self::Preview,
-        Self::Take,
-        Self::OverlayOn,
-        Self::OverlayOff,
-        Self::TitleOn,
-        Self::TitleText,
-        Self::TitleNumber,
-        Self::TitleOff,
-        Self::FadeToBlack,
-        Self::PlaylistStart,
-        Self::PlaylistStop,
-        Self::AudioGain,
-        Self::AudioMute,
-        Self::Record,
-        Self::Stream,
-        Self::MediaPlay,
-        Self::MediaPause,
-        Self::MediaSeek,
-        Self::MediaRestart,
-        Self::SlideNext,
-        Self::SlidePrevious,
-        Self::SlideFirst,
-        Self::SlideLast,
-        Self::SlideGoto,
-        Self::Wait,
-        Self::Delay,
-        Self::RunScript,
-        Self::Clock,
-    ];
-
-    #[must_use]
-    pub const fn of(action: &WireCueAction) -> Self {
-        match action {
-            WireCueAction::Preview { .. } => Self::Preview,
-            WireCueAction::Take { .. } => Self::Take,
-            WireCueAction::OverlayOn { .. } => Self::OverlayOn,
-            WireCueAction::OverlayOff { .. } => Self::OverlayOff,
-            WireCueAction::TitleOn { .. } => Self::TitleOn,
-            WireCueAction::TitleText { .. } | WireCueAction::TitleHidden { number: false, .. } => {
-                Self::TitleText
-            }
-            WireCueAction::TitleNumber { .. } | WireCueAction::TitleHidden { number: true, .. } => {
-                Self::TitleNumber
-            }
-            WireCueAction::TitleOff { .. } => Self::TitleOff,
-            WireCueAction::FadeToBlack { .. } => Self::FadeToBlack,
-            WireCueAction::PlaylistStart => Self::PlaylistStart,
-            WireCueAction::PlaylistStop => Self::PlaylistStop,
-            WireCueAction::AudioGain { .. } => Self::AudioGain,
-            WireCueAction::AudioMute { .. } => Self::AudioMute,
-            WireCueAction::Record { .. } => Self::Record,
-            WireCueAction::Stream { .. } => Self::Stream,
-            WireCueAction::Media { operation, .. } => match operation {
-                WireCueMediaOperation::Play => Self::MediaPlay,
-                WireCueMediaOperation::Pause => Self::MediaPause,
-                WireCueMediaOperation::Seek { .. } => Self::MediaSeek,
-                WireCueMediaOperation::Restart => Self::MediaRestart,
-            },
-            WireCueAction::Page { navigation, .. } => match navigation {
-                PagedNavigation::Next => Self::SlideNext,
-                PagedNavigation::Previous => Self::SlidePrevious,
-                PagedNavigation::First => Self::SlideFirst,
-                PagedNavigation::Last => Self::SlideLast,
-                PagedNavigation::Goto(_) => Self::SlideGoto,
-            },
-            WireCueAction::Wait { .. } => Self::Wait,
-            WireCueAction::Delay { .. } => Self::Delay,
-            WireCueAction::RunScript { .. } => Self::RunScript,
-            WireCueAction::Clock { .. } => Self::Clock,
-        }
-    }
-
-    /// The kind's catalog label (English; drawing translates it).
-    #[must_use]
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Preview => Msg::PanelPreview.en(),
-            Self::Take => Msg::TitleOpTake.en(),
-            Self::OverlayOn => Msg::CueActOverlayOn.en(),
-            Self::OverlayOff => Msg::CueActOverlayOff.en(),
-            Self::TitleOn => Msg::CueActTitleOn.en(),
-            Self::TitleText => Msg::CueActTitleText.en(),
-            Self::TitleNumber => Msg::CueActTitleNumber.en(),
-            Self::TitleOff => Msg::CueActTitleOff.en(),
-            Self::FadeToBlack => Msg::FadeToBlack.en(),
-            Self::PlaylistStart => Msg::CueActPlaylistStart.en(),
-            Self::PlaylistStop => Msg::CueActPlaylistStop.en(),
-            Self::AudioGain => Msg::CueActGain.en(),
-            Self::AudioMute => Msg::CueActMute.en(),
-            Self::Record => Msg::CueActRecord.en(),
-            Self::Stream => Msg::CueActStream.en(),
-            Self::MediaPlay => Msg::CueActMediaPlay.en(),
-            Self::MediaPause => Msg::CueActMediaPause.en(),
-            Self::MediaSeek => Msg::CueActMediaSeek.en(),
-            Self::MediaRestart => Msg::CueActMediaRestart.en(),
-            Self::SlideNext => Msg::CueActSlideNext.en(),
-            Self::SlidePrevious => Msg::CueActSlidePrevious.en(),
-            Self::SlideFirst => Msg::CueActSlideFirst.en(),
-            Self::SlideLast => Msg::CueActSlideLast.en(),
-            Self::SlideGoto => Msg::CueActSlideGoto.en(),
-            Self::Wait => Msg::CueActWait.en(),
-            Self::Delay => Msg::CueActDelay.en(),
-            Self::RunScript => Msg::CueActRunScript.en(),
-            Self::Clock => Msg::CueActClock.en(),
-        }
-    }
-
-    /// A fresh action of this kind naming the show's first input, title,
-    /// field, stream target, or script, or `None` when the show has none to
-    /// name.
-    #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn default_action(
-        self,
-        view: &ClientView,
-        project: &ProjectState,
-    ) -> Option<WireCueAction> {
-        let fixed = |input: InputId| WireInputTarget::Fixed(WireInputId::from_domain(input));
-        let input = || view.inputs.first().copied().map(fixed);
-        let title = || project.titles().first();
-        let media = || media_inputs(view, project).first().copied().map(fixed);
-        let transport = |operation| {
-            Some(WireCueAction::Media {
-                input: media()?,
-                operation,
-            })
-        };
-        let page = |navigation| {
-            Some(WireCueAction::Page {
-                input: paged_inputs(view, project).first().copied().map(fixed)?,
-                navigation,
-            })
-        };
-        let channel = WireOverlayChannelId::new(1)?;
-        Some(match self {
-            Self::Preview => WireCueAction::Preview { input: input()? },
-            Self::Take => WireCueAction::Take {
-                input: None,
-                effect: TransitionFavoriteEffect::Cut,
-                duration_frames: 0,
-            },
-            Self::OverlayOn => WireCueAction::OverlayOn {
-                channel,
-                input: input()?,
-            },
-            Self::OverlayOff => WireCueAction::OverlayOff { channel },
-            Self::TitleOn => WireCueAction::TitleOn {
-                input: fixed(title()?.input),
-                channel,
-            },
-            Self::TitleText => {
-                let title = title()?;
-                WireCueAction::TitleText {
-                    input: fixed(title.input),
-                    field: title.fields.first()?.field,
-                    text: String::new(),
-                }
-            }
-            // A data update: the first title with a number field (or a text
-            // field, which may hold a whole number) steps it by one.
-            Self::TitleNumber => {
-                let (input, field) = project.titles().iter().find_map(|title| {
-                    let field = title
-                        .fields
-                        .iter()
-                        .find(|field| matches!(field.value, TitleFieldValue::Number(_)))
-                        .or_else(|| title.fields.iter().find(|field| number_field(&field.value)))?;
-                    Some((title.input, field.field))
-                })?;
-                WireCueAction::TitleNumber {
-                    input: fixed(input),
-                    field,
-                    add: true,
-                    value: 1,
-                }
-            }
-            Self::TitleOff => WireCueAction::TitleOff {
-                input: fixed(title()?.input),
-            },
-            Self::FadeToBlack => WireCueAction::FadeToBlack {
-                active: true,
-                duration_frames: 25,
-            },
-            Self::PlaylistStart => WireCueAction::PlaylistStart,
-            Self::PlaylistStop => WireCueAction::PlaylistStop,
-            Self::AudioGain => WireCueAction::AudioGain {
-                input: input()?,
-                gain: CueGain::Set(0),
-            },
-            Self::AudioMute => WireCueAction::AudioMute {
-                input: input()?,
-                mute: CueMute::Set(true),
-            },
-            Self::Record => WireCueAction::Record {
-                recorder: WireRecorderSlot::new(1)?,
-                start: true,
-            },
-            Self::Stream => WireCueAction::Stream {
-                target: WireStreamTargetId::new(view.streams.first()?.target),
-                start: true,
-            },
-            Self::MediaPlay => transport(WireCueMediaOperation::Play)?,
-            Self::MediaPause => transport(WireCueMediaOperation::Pause)?,
-            Self::MediaSeek => transport(WireCueMediaOperation::Seek { frame: 0 })?,
-            Self::MediaRestart => transport(WireCueMediaOperation::Restart)?,
-            Self::SlideNext => page(PagedNavigation::Next)?,
-            Self::SlidePrevious => page(PagedNavigation::Previous)?,
-            Self::SlideFirst => page(PagedNavigation::First)?,
-            Self::SlideLast => page(PagedNavigation::Last)?,
-            Self::SlideGoto => page(PagedNavigation::Goto(0))?,
-            Self::Wait => WireCueAction::Wait { frames: 25 },
-            Self::Delay => WireCueAction::Delay { millis: 1_000 },
-            Self::RunScript => WireCueAction::RunScript {
-                script: project.scripts().first()?.id,
-            },
-            Self::Clock => WireCueAction::Clock {
-                name: project.production_clocks().first()?.clone(),
-                operation: fm_protocol::WireCueClockOperation::Start,
-            },
-        })
-    }
+/// A cue's chip label and tone for its run role.
+fn role_chip(role: CueRole) -> (Msg, Tone) {
+    let (msg, tone) = model_role_chip(role);
+    (msg, Tone::from(tone))
 }
 
 /// A step of nothing is no update (the authority refuses it), so a step
@@ -859,77 +263,25 @@ const fn settle_step(add: bool, value: &mut i64, editing: bool) {
     }
 }
 
-/// Whether a title field of this value can take a number update: a number
-/// or a text field (Protocol 2.65).
-const fn number_field(value: &TitleFieldValue) -> bool {
-    matches!(value, TitleFieldValue::Number(_) | TitleFieldValue::Text(_))
+/// The Cues tab's local state and host-independent working-copy behavior.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CuePanel {
+    core: fm_ui_model::cue_panel::CuePanel,
 }
 
-/// The show's media inputs, in input order: the media actions' choices.
-/// The show's slideshow inputs, in show order (IN-009).
-/// The inputs a page action steps: slideshows (IN-009) and documents
-/// (IN-014).
-fn paged_inputs(view: &ClientView, project: &ProjectState) -> Vec<InputId> {
-    view.inputs
-        .iter()
-        .copied()
-        .filter(|input| {
-            project.paged_status(*input).is_some()
-                || view.still_input(*input).is_some_and(|still| {
-                    matches!(still.source, fm_protocol::WireStillSource::Slideshow(_))
-                })
-        })
-        .collect()
-}
+impl Deref for CuePanel {
+    type Target = fm_ui_model::cue_panel::CuePanel;
 
-fn media_inputs(view: &ClientView, project: &ProjectState) -> Vec<InputId> {
-    view.inputs
-        .iter()
-        .copied()
-        .filter(|input| project.media_status(*input).is_some())
-        .collect()
-}
-
-/// The working copy of one list: `seen` is the replicated definition last
-/// observed, `sent` the definitions this console sent since (oldest first)
-/// whose echo has not landed, and `spec` the operator's edits.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Draft {
-    list: u64,
-    seen: CueListSpec,
-    sent: Vec<CueListSpec>,
-    spec: CueListSpec,
-}
-
-impl Draft {
-    fn of(list: &CueListStatus) -> Self {
-        Self {
-            list: list.id,
-            seen: list.spec.clone(),
-            sent: Vec::new(),
-            spec: list.spec.clone(),
-        }
+    fn deref(&self) -> &Self::Target {
+        &self.core
     }
 }
 
-/// The Cues tab's local state.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CuePanel {
-    selected: Option<u64>,
-    /// The cue whose actions are shown.
-    expanded: Option<u64>,
-    draft: Option<Draft>,
-    /// The arm delay as typed (Protocol 2.64); `None` until the arm row is
-    /// first drawn, which offers [`DEFAULT_ARM_DELAY`]. An emptied field
-    /// stays empty while the operator types a new delay.
-    arm_delay: Option<String>,
-    /// The newest cue frame seen and when it arrived ([`Self::sync`]), for
-    /// the armed GO's countdown.
-    clock: Option<(u64, Instant)>,
+impl DerefMut for CuePanel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
 }
-
-/// The arm delay a fresh panel offers: one minute.
-const DEFAULT_ARM_DELAY: &str = "1:00";
 
 /// One edit the rows asked for this frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -941,15 +293,6 @@ enum Change {
 }
 
 impl CuePanel {
-    /// The list the tab shows: the selected one while it exists, else the
-    /// first.
-    fn shown<'a>(&self, project: &'a ProjectState) -> Option<&'a CueListStatus> {
-        let lists = project.cue_lists();
-        self.selected
-            .and_then(|id| lists.iter().find(|list| list.id == id))
-            .or_else(|| lists.first())
-    }
-
     /// The intent an external binding's `key` (a console key or an OSC
     /// message) sends for the shown list ([`key_intent`]), arming with the
     /// "Fire in" field's delay. `G` fires the shown list while it has a
@@ -1007,34 +350,15 @@ impl CuePanel {
         )
     }
 
-    /// Shows list `list` (for tests and fixtures).
-    pub(crate) fn select(&mut self, list: u64, expanded: Option<u64>) {
-        self.selected = Some(list);
-        self.expanded = expanded;
-    }
-
     /// Re-anchors the armed GO's countdown when a newer cue frame arrives.
     /// Called every frame, whichever tab is shown, so the anchor is the
     /// moment the frame arrived, not when the Cues tab was next drawn.
     pub(crate) fn sync(&mut self, state: &StudioUiState, now: Instant) {
-        let Some(frame) = state
+        let frame = state
             .project_state
             .as_ref()
-            .and_then(ProjectState::cue_frame)
-        else {
-            self.clock = None;
-            return;
-        };
-        if self.clock.is_none_or(|(seen, _)| seen != frame) {
-            self.clock = Some((frame, now));
-        }
-    }
-
-    /// The engine frame at `now`, extrapolated at `rate` from the newest
-    /// cue frame seen.
-    fn now_frame(&self, rate: FrameRate, now: Instant) -> Option<u64> {
-        self.clock
-            .map(|(seen, at)| estimated_frame(seen, now.saturating_duration_since(at), rate))
+            .and_then(ProjectState::cue_frame);
+        self.core.sync_frame(frame, now);
     }
 
     /// The arm row (Protocol 2.64): the delay field, Arm GO (gated like GO
@@ -1043,6 +367,7 @@ impl CuePanel {
         &mut self,
         ui: &mut Ui,
         list: &CueListStatus,
+        (gate, context): (CueGate, CueContext<'_>),
         go_block: Option<&'static str>,
         control: Option<&'static str>,
         intents: &mut Vec<StudioIntent>,
@@ -1069,15 +394,20 @@ impl CuePanel {
                 )
                 .clicked()
                 && let Some(in_ms) = delay
-            {
-                intents.push(StudioIntent::Cue(CueIntent::Control {
-                    list: list.id,
-                    operation: CueOperation::Arm {
-                        cue: None,
-                        in_ms,
-                        targets: WireTargetBindings::default(),
+                && let Some(intent) = resolved_studio_intent(
+                    gate,
+                    context,
+                    CueIntent::Control {
+                        list: list.id,
+                        operation: CueOperation::Arm {
+                            cue: None,
+                            in_ms,
+                            targets: WireTargetBindings::default(),
+                        },
                     },
-                }));
+                )
+            {
+                intents.push(intent);
             }
             let disarm = control.or_else(|| {
                 list.state
@@ -1095,53 +425,18 @@ impl CuePanel {
                     disarm.unwrap_or(""),
                 )
                 .clicked()
+                && let Some(intent) = resolved_studio_intent(
+                    gate,
+                    context,
+                    CueIntent::Control {
+                        list: list.id,
+                        operation: CueOperation::Disarm,
+                    },
+                )
             {
-                intents.push(StudioIntent::Cue(CueIntent::Control {
-                    list: list.id,
-                    operation: CueOperation::Disarm,
-                }));
+                intents.push(intent);
             }
         });
-    }
-
-    /// Keeps the working copy in step with the replicated list. The echo of
-    /// an edit this console sent keeps the copy (and any later edits in it);
-    /// any other change to the replicated list, or a sent edit that resolved
-    /// without an echo (`pending` is whether this session still awaits
-    /// command results), takes a fresh copy, so a refused edit snaps back.
-    fn sync_draft(&mut self, list: &CueListStatus, pending: bool) {
-        let Some(draft) = self.draft.as_mut().filter(|draft| draft.list == list.id) else {
-            self.draft = Some(Draft::of(list));
-            return;
-        };
-        if draft.seen != list.spec {
-            draft.seen = list.spec.clone();
-            match draft.sent.iter().position(|sent| *sent == list.spec) {
-                Some(echo) => {
-                    draft.sent.drain(..=echo);
-                }
-                None => *draft = Draft::of(list),
-            }
-        } else if !draft.sent.is_empty() && !pending {
-            *draft = Draft::of(list);
-        }
-    }
-
-    /// The edit that sends the working copy, unless it holds nothing new
-    /// or would take Program twice on one frame (see [`take_conflicts`];
-    /// the rows say why and the copy stays drafted until it is fixed).
-    fn commit_draft(&mut self) -> Option<CueIntent> {
-        let draft = self.draft.as_mut()?;
-        if draft.spec == *draft.sent.last().unwrap_or(&draft.seen)
-            || !take_conflicts(&draft.spec.cues).is_empty()
-        {
-            return None;
-        }
-        draft.sent.push(draft.spec.clone());
-        Some(CueIntent::Set {
-            list: draft.list,
-            spec: draft.spec.clone(),
-        })
     }
 
     #[allow(clippy::too_many_lines)] // one immediate-mode tab
@@ -1159,6 +454,8 @@ impl CuePanel {
         };
         let control = control_block(state);
         let edit = edit_block(state);
+        let gate = cue_gate(state);
+        let context = CueContext::from_project(Some(view), project);
         let lists = project.cue_lists();
         let shown = self.shown(project).cloned();
 
@@ -1200,28 +497,37 @@ impl CuePanel {
                 && let Some(id) = new_id
             {
                 let number = id.to_string();
-                intents.push(StudioIntent::Cue(CueIntent::Set {
+                let intent = CueIntent::Set {
                     list: id,
                     spec: CueListSpec {
                         name: l.format(Msg::CueListDefaultName, &[("number", Arg::Str(&number))]),
                         cues: Vec::new(),
                     },
-                }));
-                self.selected = Some(id);
+                };
+                if let Some(intent) = resolved_studio_intent(gate, context, intent) {
+                    intents.push(intent);
+                    self.selected = Some(id);
+                }
             }
             let remove = edit.or_else(|| {
-                shown
-                    .as_ref()
-                    .is_some_and(|list| list.state.armed.is_some())
-                    .then_some(Msg::CueReasonArmed.en())
+                shown.as_ref().and_then(|list| {
+                    list.state.armed.map(|armed| {
+                        CueRefusal::english(CueRefusal::Armed {
+                            list: list.id,
+                            cue: armed.cue,
+                        })
+                    })
+                })
             });
             if let Some(list) = &shown
                 && ui
                     .add_enabled(remove.is_none(), small_button(l.text(Msg::CueListRemove)))
                     .hint(l.text(Msg::CueListRemoveHover), remove.unwrap_or(""))
                     .clicked()
+                && let Some(intent) =
+                    resolved_studio_intent(gate, context, CueIntent::Remove { list: list.id })
             {
-                intents.push(StudioIntent::Cue(CueIntent::Remove { list: list.id }));
+                intents.push(intent);
             }
         });
         let Some(list) = shown else {
@@ -1270,8 +576,9 @@ impl CuePanel {
             )
             .clicked()
             && let Ok(intent) = go.clone()
+            && let Some(intent) = resolved_studio_intent(gate, context, intent)
         {
-            intents.push(StudioIntent::Cue(intent));
+            intents.push(intent);
         }
         ui.label(
             RichText::new(standby_name.map_or_else(
@@ -1309,15 +616,27 @@ impl CuePanel {
                     .add_enabled(control.is_none(), key_button(l.text(label), None, width))
                     .hint(&hover, control.unwrap_or(""))
                     .clicked()
+                    && let Some(intent) = resolved_studio_intent(
+                        gate,
+                        context,
+                        CueIntent::Control {
+                            list: list.id,
+                            operation,
+                        },
+                    )
                 {
-                    intents.push(StudioIntent::Cue(CueIntent::Control {
-                        list: list.id,
-                        operation,
-                    }));
+                    intents.push(intent);
                 }
             }
         });
-        self.draw_arm(ui, &list, go.as_ref().err().copied(), control, intents);
+        self.draw_arm(
+            ui,
+            &list,
+            (gate, context),
+            go.as_ref().err().copied(),
+            control,
+            intents,
+        );
         if let Some(armed) = list.state.armed {
             let name = list
                 .spec
@@ -1359,7 +678,7 @@ impl CuePanel {
             )))
             .on_hover_text(l.text(Msg::CueRunBoundHover));
         }
-        let show = Show::of(state).map(|mut show| {
+        let show = cue_preview::show_of(state).map(|mut show| {
             show.selected = crate::selection::selected_input(ui.ctx());
             show
         });
@@ -1380,7 +699,8 @@ impl CuePanel {
         }
         ui.add_space(6.0);
 
-        let Some(draft) = self.draft.as_mut() else {
+        let core = &mut self.core;
+        let Some(draft) = core.draft.as_mut() else {
             return;
         };
         let mut change = None;
@@ -1445,10 +765,10 @@ impl CuePanel {
             let row = draw_cue_row(
                 ui,
                 &names,
-                &list,
+                (&list, gate, context),
                 (&mut draft.spec.cues, index),
                 (control, fire, list_edit, remove),
-                (self.expanded, conflict),
+                (core.expanded, conflict),
                 intents,
             );
             if let Some(row) = row {
@@ -1457,7 +777,7 @@ impl CuePanel {
         }
         match edit_row {
             Some(RowEdit::Expand(cue)) => {
-                self.expanded = (self.expanded != Some(cue)).then_some(cue);
+                core.expanded = (core.expanded != Some(cue)).then_some(cue);
             }
             Some(RowEdit::Change(row_change)) => change = Some(row_change),
             None => {}
@@ -1480,13 +800,14 @@ impl CuePanel {
                 auto_follow: false,
                 actions: Vec::new(),
             });
-            self.expanded = Some(id);
+            core.expanded = Some(id);
             change = Some(Change::Commit);
         }
         if matches!(change, Some(Change::Commit))
-            && let Some(intent) = self.commit_draft()
+            && let Some(intent) = core.commit_draft()
+            && let Some(intent) = resolved_studio_intent(gate, context, intent)
         {
-            intents.push(StudioIntent::Cue(intent));
+            intents.push(intent);
         }
     }
 }
@@ -1554,7 +875,7 @@ fn draw_standby_preview(
                         .clicked()
                         && let Ok(input) = pvw
                     {
-                        intents.push(StudioIntent::SelectPreview(input));
+                        intents.push(StudioIntent::select_preview(input));
                     }
                 });
             });
@@ -1650,48 +971,7 @@ pub(crate) fn bound_note(
     note: Msg,
     targets: &fm_protocol::WireTargetBindings,
 ) -> String {
-    let name = |input: Option<WireInputId>| match (input, state.view.as_ref()) {
-        (None, _) => l.text(Msg::CueBoundNone).to_owned(),
-        (Some(input), Some(view)) => {
-            input_name(l, &view.inputs, &view.input_names, input.to_domain())
-        }
-        (Some(input), None) => crate::monitors::fallback_input_name(l, input.to_domain()),
-    };
-    let (preview, program, selected) = (
-        name(targets.preview),
-        name(targets.program),
-        name(targets.selected),
-    );
-    l.format(
-        note,
-        &[
-            ("preview", Arg::Str(&preview)),
-            ("program", Arg::Str(&program)),
-            ("selected", Arg::Str(&selected)),
-        ],
-    )
-}
-
-/// A dynamic target's name (RC-004): the input on Preview, on Program,
-/// or selected on this console.
-#[must_use]
-pub(crate) fn target_name(l: Locale, target: WireInputTarget) -> String {
-    match target {
-        WireInputTarget::Preview => l.text(Msg::CueTargetPreview).to_owned(),
-        WireInputTarget::Program => l.text(Msg::CueTargetProgram).to_owned(),
-        WireInputTarget::Selected => l.text(Msg::CueTargetSelected).to_owned(),
-        WireInputTarget::Fixed(input) => input.to_string(),
-    }
-}
-
-/// The hover help of a dynamic target's choice (RC-004).
-const fn target_hover(target: WireInputTarget) -> Option<Msg> {
-    match target {
-        WireInputTarget::Preview => Some(Msg::CueTargetPreviewHover),
-        WireInputTarget::Program => Some(Msg::CueTargetProgramHover),
-        WireInputTarget::Selected => Some(Msg::CueTargetSelectedHover),
-        WireInputTarget::Fixed(_) => None,
-    }
+    model_bound_note(l, state.view.as_ref(), note, targets)
 }
 
 enum RowEdit {
@@ -1770,10 +1050,11 @@ fn cue_name_field(
 /// keys, the action-count key, and (expanded) its actions. The name takes
 /// the width the keys leave; in a narrow dock the follow box and keys move
 /// to a second line under the chip, name, and count key.
+#[allow(clippy::too_many_lines)]
 fn draw_cue_row(
     ui: &mut Ui,
     names: &Names<'_>,
-    list: &CueListStatus,
+    (list, gate, context): (&CueListStatus, CueGate, CueContext<'_>),
     (cues, index): (&mut Vec<WireCue>, usize),
     (control, fire, edit, remove): (
         Option<&'static str>,
@@ -1815,7 +1096,7 @@ fn draw_cue_row(
                 };
                 let mut removed = false;
                 ui.horizontal(|ui| {
-                    let (msg, tone) = role.chip();
+                    let (msg, tone) = role_chip(role);
                     // The chip's hover previews what firing the saved cue
                     // does (the draft is not what GO runs).
                     status_chip(ui, l.text(msg), tone, CHIP_WIDTH)
@@ -1834,6 +1115,7 @@ fn draw_cue_row(
                     if let Some(change) = row_controls(
                         ui,
                         l,
+                        (gate, context),
                         list.id,
                         (cues, index),
                         (control, fire, edit, remove),
@@ -1854,6 +1136,7 @@ fn draw_cue_row(
                         if let Some(change) = row_controls(
                             ui,
                             l,
+                            (gate, context),
                             list.id,
                             (cues, index),
                             (control, fire, edit, remove),
@@ -1906,19 +1189,6 @@ fn chip_hover(ui: &mut Ui, names: &Names<'_>, list: &CueListStatus, id: u64) {
     }
 }
 
-/// The action-count key's label: "16 actions", after room for the
-/// disclosure triangle the key paints.
-fn count_label(l: Locale, count: usize) -> String {
-    let count = l.format(
-        Msg::ScriptActionCount,
-        &[(
-            "count",
-            Arg::Count(u64::try_from(count).unwrap_or(u64::MAX)),
-        )],
-    );
-    format!("    {count}")
-}
-
 /// The action-count key's width: its `label`, at least
 /// [`COUNT_KEY_WIDTH`].
 fn count_key_width(ui: &Ui, label: &str) -> f32 {
@@ -1960,6 +1230,7 @@ enum RowControl {
 fn row_controls(
     ui: &mut Ui,
     l: Locale,
+    (gate, context): (CueGate, CueContext<'_>),
     list: u64,
     (cues, index): (&mut Vec<WireCue>, usize),
     (control, fire, edit, remove): (
@@ -1990,11 +1261,16 @@ fn row_controls(
     )
     .hint(l.text(Msg::CueJumpHover), control.unwrap_or(""))
     .clicked()
+        && let Some(intent) = resolved_studio_intent(
+            gate,
+            context,
+            CueIntent::Control {
+                list,
+                operation: CueOperation::Standby { cue: id },
+            },
+        )
     {
-        intents.push(StudioIntent::Cue(CueIntent::Control {
-            list,
-            operation: CueOperation::Standby { cue: id },
-        }));
+        intents.push(intent);
     }
     if add_icon_button(
         ui,
@@ -2005,14 +1281,19 @@ fn row_controls(
     )
     .hint(l.text(Msg::CueFireHover), fire.unwrap_or(""))
     .clicked()
-    {
-        intents.push(StudioIntent::Cue(CueIntent::Control {
-            list,
-            operation: CueOperation::Go {
-                cue: Some(id),
-                targets: WireTargetBindings::default(),
+        && let Some(intent) = resolved_studio_intent(
+            gate,
+            context,
+            CueIntent::Control {
+                list,
+                operation: CueOperation::Go {
+                    cue: Some(id),
+                    targets: WireTargetBindings::default(),
+                },
             },
-        }));
+        )
+    {
+        intents.push(intent);
     }
     let moves = [
         (
@@ -2477,15 +1758,6 @@ fn gain_field(
     change
 }
 
-/// The label of a gain action's mode (RC-004 dynamic values).
-const fn gain_mode_label(gain: CueGain) -> Msg {
-    match gain {
-        CueGain::Set(_) => Msg::CueGainSet,
-        CueGain::Step(_) => Msg::CueGainStep,
-        CueGain::Fired { .. } => Msg::CueGainFired,
-    }
-}
-
 /// The mode of a gain action: set a level, step from the strip's level,
 /// or (`fired`, a shortcut's action only) follow the firing control.
 /// Switching keeps the gain the operator had where it fits.
@@ -2546,15 +1818,6 @@ fn gain_mode_picker(
             .hint(hover, edit.unwrap_or(""));
     });
     change
-}
-
-/// The label of a mute action's mode (toggle since RC-004 dynamic values).
-const fn mute_mode_label(mute: CueMute) -> Msg {
-    match mute {
-        CueMute::Set(true) => Msg::CueMuteOn,
-        CueMute::Set(false) => Msg::CueMuteOff,
-        CueMute::Toggle => Msg::CueMuteToggle,
-    }
 }
 
 /// The mode of a mute action: mute, unmute, or toggle the strip.
@@ -3110,7 +2373,7 @@ fn draw_params(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fm_protocol::CuePendingStatus;
+    use fm_protocol::{CuePendingStatus, MAX_CUE_ARM_MS};
 
     fn cue(id: u64) -> WireCue {
         WireCue {
@@ -3188,6 +2451,7 @@ mod tests {
     /// A draft whose waitless auto-follow (or one cue) would take Program
     /// twice on one frame flags the offending cue with the cue whose take
     /// it collides with, and is held as a draft rather than sent.
+
     #[test]
     fn a_draft_taking_program_twice_on_one_frame_is_flagged_and_held() {
         let take = WireCueAction::Take {
@@ -3282,6 +2546,7 @@ mod tests {
 
     /// Protocol 2.64: the arm delay is whole seconds, `MM:SS`, or
     /// `HH:MM:SS`, from one second to 24 hours.
+
     #[test]
     fn arm_delays_parse_from_one_second_to_a_day() {
         assert_eq!(parse_arm_delay("5"), Some(5_000));
@@ -3299,6 +2564,7 @@ mod tests {
     /// The armed GO's countdown runs from when the newest cue frame
     /// arrived, even while the Cues tab is hidden: opening the tab later
     /// must not restart the count from that frame.
+
     #[test]
     fn the_armed_countdown_is_anchored_when_the_frame_arrives() {
         let state = crate::hover_audit::bank_fixture();
@@ -3325,6 +2591,7 @@ mod tests {
     /// The armed note never counts below zero: it counts down to the UTC
     /// time the cue fires at, says the cue is due while the server has
     /// not fired it yet, and past a second says how late it is.
+
     #[test]
     fn the_armed_note_never_shows_a_negative_countdown() {
         let rate = FrameRate::new(25, 1).unwrap();
@@ -3377,6 +2644,7 @@ mod tests {
     /// An operator who empties the delay field to type a new one keeps it
     /// empty (Arm GO disabled) instead of having the default typed back in
     /// front of the cursor.
+
     #[test]
     fn an_emptied_arm_delay_stays_empty() {
         let state = crate::hover_audit::bank_fixture();
@@ -3414,6 +2682,7 @@ mod tests {
     /// message.
     /// Protocol 2.89 (RC-004): the panel names the inputs a run (or an
     /// armed GO) bound its dynamic targets to, an unbound role as none.
+
     #[test]
     fn a_bound_note_names_the_inputs_a_run_bound() {
         let state = StudioUiState::new(crate::StudioConnectionStatus::Ready);
@@ -3512,6 +2781,7 @@ mod tests {
     /// GO and a row's fire key run the cue and every cue it follows into;
     /// the authority checks that whole chain up front, so each needs the
     /// permissions its actions need.
+
     #[test]
     #[allow(clippy::too_many_lines)] // one case per permission class
     fn firing_needs_the_permissions_of_the_chain_it_runs() {
@@ -3643,6 +2913,7 @@ mod tests {
     /// Regression: the `G` key fired the standby cue whatever its chain
     /// needed, while the GO key beside it was disabled because a script
     /// step's script mutes a strip the session may not touch.
+
     #[test]
     fn the_g_key_fires_only_a_chain_the_go_key_would() {
         let mut status = list(
@@ -3673,6 +2944,7 @@ mod tests {
 
     /// The cue keys and OSC messages (GO, standby previous/next, Stop,
     /// Reset, Arm GO, Disarm) are gated exactly like the panel's keys.
+
     #[test]
     fn cue_keys_are_gated_like_the_panel_keys() {
         let mut status = list(
@@ -3761,6 +3033,7 @@ mod tests {
     /// The regression: a zero step was forced back to one on every frame,
     /// so the arrow keys (and an assistive decrement) could never step a
     /// value of one down through zero to a negative step.
+
     #[test]
     fn a_step_crosses_zero_while_drafted_and_commits_nonzero() {
         let mut value = 0;
@@ -3781,10 +3054,11 @@ mod tests {
     /// Preview on PVW selects the shot the standby cue takes to Program,
     /// gated like any Preview selection, and only when it would change
     /// the Preview bus.
+
     #[test]
     fn preview_on_pvw_selects_the_standby_cues_shot() {
         let state = crate::hover_audit::bank_fixture();
-        let show = Show::of(&state).unwrap();
+        let show = cue_preview::show_of(&state).unwrap();
         let project = state.project_state.as_ref().unwrap();
         let list = &project.cue_lists()[0];
         // Cue 20 "Guest" cuts to input 4.
@@ -3834,51 +3108,6 @@ mod tests {
         assert_eq!(new_cue_id(&[cue(4), cue(9), cue(2)]), 10);
     }
 
-    #[test]
-    fn every_action_kind_round_trips_its_kind_and_has_a_label() {
-        for kind in ActionKind::ALL {
-            assert_ne!(kind.label(), "");
-        }
-        assert_eq!(
-            ActionKind::of(&WireCueAction::Wait { frames: 3 }),
-            ActionKind::Wait
-        );
-        assert_eq!(
-            ActionKind::of(&WireCueAction::PlaylistStop),
-            ActionKind::PlaylistStop
-        );
-        assert_eq!(
-            ActionKind::of(&WireCueAction::Delay { millis: 40 }),
-            ActionKind::Delay
-        );
-        assert_eq!(
-            ActionKind::of(&WireCueAction::RunScript { script: 2 }),
-            ActionKind::RunScript
-        );
-        let clip = WireInputId::new(core::num::NonZeroU128::new(4).unwrap());
-        for (operation, kind) in [
-            (WireCueMediaOperation::Play, ActionKind::MediaPlay),
-            (WireCueMediaOperation::Pause, ActionKind::MediaPause),
-            (
-                WireCueMediaOperation::Seek { frame: 9 },
-                ActionKind::MediaSeek,
-            ),
-            (WireCueMediaOperation::Restart, ActionKind::MediaRestart),
-        ] {
-            assert_eq!(
-                ActionKind::of(&WireCueAction::Media {
-                    input: fm_types::InputTarget::Fixed(clip),
-                    operation
-                }),
-                kind
-            );
-        }
-    }
-
-    /// RC-004: a picker offers the roles its action can take — every role,
-    /// only the selected input for a take (its "current Preview" choice
-    /// already takes Preview), none for a title field edit — and each role
-    /// is named and explained in English and Spanish.
     #[test]
     fn pickers_offer_the_roles_their_action_takes_with_help() {
         let roles = |roles: Roles| roles.targets().collect::<Vec<_>>();

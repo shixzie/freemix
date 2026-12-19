@@ -11,29 +11,29 @@
 //! Under the bars, a panel per slideshow input steps its slides (IN-009,
 //! see [`crate::still_input_ui`]), an operator control like the transport.
 
-use core::fmt::Write as _;
-
 use egui::{ComboBox, DragValue, Id, RichText, Slider, Ui, Vec2};
+#[cfg(test)]
+use fm_protocol::MediaAudioTrack;
 use fm_protocol::{
-    MediaAudioTrack, MediaEndAction, MediaOperation, MediaSeekTarget, MediaStatus,
-    MediaTransportState,
+    MediaEndAction, MediaOperation, MediaSeekTarget, MediaStatus, MediaTransportState,
 };
 use fm_types::{FrameRate, InputId};
+pub use fm_ui_model::media_presentation::{MEDIA_SPEEDS, speed_label};
+use fm_ui_model::media_presentation::{state_chip as model_state_chip, track_label};
+use fm_ui_model::playback_workflow::{
+    MediaIntent, PlaybackContext, PlaybackGate, SlideshowWindowIntent,
+    media_settings_block as model_media_settings_block,
+    media_transport_block as model_media_transport_block, playback_control_block,
+};
 
-use crate::edit_history::input_edit_lock_reason;
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::input_name;
 use crate::playlist::{key_button, timecode};
 use crate::theme::{
     AMBER, PREVIEW, Tone, caption, card, empty_state, mono, status_chip, text_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
-
-/// The speed menu, in basis points: 0.25× to 4×.
-pub const MEDIA_SPEEDS: [u32; 9] = [
-    2_500, 5_000, 7_500, 10_000, 12_500, 15_000, 20_000, 30_000, 40_000,
-];
+use crate::{StudioIntent, StudioUiState};
 
 /// The end actions in menu order.
 const END_ACTIONS: [MediaEndAction; 3] = [
@@ -42,16 +42,26 @@ const END_ACTIONS: [MediaEndAction; 3] = [
     MediaEndAction::Loop,
 ];
 
-/// Formats a speed in basis points as a multiplier (`0.25×`, `1×`, `4×`).
+/// Projects the UI state's session fields into the toolkit-free playback
+/// gate.
 #[must_use]
-pub fn speed_label(speed_basis_points: u32) -> String {
-    let whole = speed_basis_points / 10_000;
-    let fraction = speed_basis_points % 10_000;
-    if fraction == 0 {
-        format!("{whole}×")
+pub(crate) fn playback_gate(state: &StudioUiState) -> PlaybackGate {
+    PlaybackGate::from_control(state.control_gate())
+}
+
+/// Projects the UI state's view and replicated playback tables into the
+/// toolkit-free playback context.
+#[must_use]
+pub(crate) fn playback_context(state: &StudioUiState) -> PlaybackContext<'_> {
+    if let Some(project) = state.project_state.as_ref() {
+        PlaybackContext::from_project(state.view.as_ref(), project)
     } else {
-        let digits = format!("{fraction:04}");
-        format!("{whole}.{}×", digits.trim_end_matches('0'))
+        PlaybackContext {
+            view: state.view.as_ref(),
+            media: None,
+            media_lists: None,
+            playlist: None,
+        }
     }
 }
 
@@ -59,29 +69,18 @@ pub fn speed_label(speed_basis_points: u32) -> String {
 /// session gates (operator control), then a source that is not open.
 #[must_use]
 pub fn media_transport_block(state: &StudioUiState, status: &MediaStatus) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::Transition));
-    }
-    (!status.transport.available).then_some(Msg::MediaReasonUnavailable.en())
+    model_media_transport_block(playback_gate(state), status)
 }
 
 /// Why one media input's playback settings cannot be edited, if they
 /// cannot: the session gates (project edit), then a padlock.
 #[must_use]
 pub fn media_settings_block(state: &StudioUiState, input: InputId) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_edit_project;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::EditProject));
-    }
-    input_edit_lock_reason(state, input)
+    model_media_settings_block(playback_gate(state), state.view.as_ref(), input)
 }
 
 /// The Media tab body.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<StudioIntent>) {
     let l = l10n::locale(ui.ctx());
     ui.add(egui::Label::new(caption(l.text(Msg::MediaIntro))).wrap());
@@ -148,6 +147,8 @@ pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<S
         );
     }
     ui.data_mut(|data| data.insert_temp(asked_id, std::sync::Arc::new(asked)));
+    let gate = playback_gate(state);
+    let context = PlaybackContext::from_project(Some(view), project);
     for (input, still) in slideshows {
         let name = input_name(l, &view.inputs, &view.input_names, input);
         card().show(ui, |ui| {
@@ -172,9 +173,15 @@ pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<S
                 .ctx()
                 .data(|data| data.get_temp::<((u64, u32), f64)>(id))
                 .is_some_and(|(asked, at)| asked == key && now - at < 2.0);
-            if !asked {
+            if !asked
+                && let Ok(window) = gate
+                    .resolve_slideshow_window(context, SlideshowWindowIntent::page(input, offset))
+            {
                 ui.ctx().data_mut(|data| data.insert_temp(id, (key, now)));
-                intents.push(StudioIntent::RequestSlideshowSlides { input, offset });
+                intents.push(StudioIntent::RequestSlideshowSlides {
+                    input: window.input,
+                    offset: window.offset,
+                });
             }
         }
     }
@@ -184,49 +191,12 @@ pub(crate) fn draw_media(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<S
 /// Why slideshow slides cannot be stepped, if they cannot: the session
 /// gates of an operator control.
 fn slideshow_block(state: &StudioUiState) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    (!ready).then(|| unavailable_reason(state, Capability::Transition))
+    playback_control_block(playback_gate(state))
 }
 
 fn state_chip(state: MediaTransportState) -> (Msg, Tone) {
-    match state {
-        MediaTransportState::Stopped => (Msg::Stopped, Tone::Idle),
-        MediaTransportState::Playing => (Msg::PlaylistStatePlaying, Tone::OnAir),
-        MediaTransportState::Paused => (Msg::PlaylistStatePaused, Tone::Pending),
-        MediaTransportState::Waiting => (Msg::MediaStateWaiting, Tone::Pending),
-        MediaTransportState::Ended => (Msg::MediaStateEnded, Tone::Ready),
-    }
-}
-
-/// The localized name of an ISO 639-2 language tag, or the tag itself.
-fn language_name(l: Locale, tag: &str) -> String {
-    let msg = match tag {
-        "eng" | "en" => Msg::MediaLanguageEnglish,
-        "spa" | "es" => Msg::MediaLanguageSpanish,
-        "fra" | "fre" | "fr" => Msg::MediaLanguageFrench,
-        "deu" | "ger" | "de" => Msg::MediaLanguageGerman,
-        "ita" | "it" => Msg::MediaLanguageItalian,
-        "por" | "pt" => Msg::MediaLanguagePortuguese,
-        _ => return tag.to_owned(),
-    };
-    l.text(msg).to_owned()
-}
-
-/// `2 · Spanish · Commentary (2 ch)`.
-fn track_label(l: Locale, track: &MediaAudioTrack) -> String {
-    let mut label = track.stream_index.to_string();
-    if let Some(language) = &track.language {
-        label.push_str(" · ");
-        label.push_str(&language_name(l, language));
-    }
-    if let Some(title) = &track.title {
-        label.push_str(" · ");
-        label.push_str(title);
-    }
-    let _ = write!(label, " ({} ch)", track.channels);
-    label
+    let (label, tone) = model_state_chip(state);
+    (label, tone.into())
 }
 
 #[allow(clippy::too_many_lines)] // one transport bar
@@ -244,7 +214,21 @@ fn draw_bar(
     let rate = transport.source_rate.unwrap_or(project_rate);
     let transport_block = media_transport_block(state, status);
     let settings_block = media_settings_block(state, input);
-    let mut push = |operation| intents.push(StudioIntent::Media { input, operation });
+    let gate = playback_gate(state);
+    let context = playback_context(state);
+    let mut push = |operation: MediaOperation| {
+        let intent = MediaIntent::from_operation(input, operation);
+        if let Ok(MediaIntent {
+            input: resolved_input,
+            action,
+        }) = gate.resolve_media(context, intent)
+        {
+            intents.push(StudioIntent::Media {
+                input: resolved_input,
+                operation: action.operation(),
+            });
+        }
+    };
 
     // Name, state, and the live / waiting / offline badges.
     ui.horizontal(|ui| {
@@ -543,30 +527,6 @@ const fn end_action_label(action: MediaEndAction) -> (Msg, Msg) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn transport_and_settings_name_their_first_blocking_gate() {
-        let input = InputId::new(core::num::NonZeroU128::new(5).unwrap());
-        let status = MediaStatus {
-            input: fm_protocol::WireInputId::from_domain(input),
-            settings: fm_protocol::MediaSettingsStatus::default(),
-            transport: fm_protocol::MediaTransportStatus::default(),
-        };
-        let disconnected = StudioUiState::new(StudioConnectionStatus::Disconnected);
-        assert_eq!(
-            media_transport_block(&disconnected, &status),
-            Some(Msg::ReasonNoConnection.en())
-        );
-        assert_eq!(
-            media_settings_block(&disconnected, input),
-            Some(Msg::ReasonNoConnection.en())
-        );
-        let unsynchronized = StudioUiState::new(StudioConnectionStatus::Ready);
-        assert_eq!(
-            media_transport_block(&unsynchronized, &status),
-            Some(Msg::ReasonNotSynchronized.en())
-        );
-    }
 
     #[test]
     fn speeds_read_as_exact_multipliers() {

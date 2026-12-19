@@ -22,6 +22,7 @@ fm-model = { path = "../../foundation/fm-model" }
 fm-overlay-layout = { path = "../fm-overlay-layout" }
 fm-persistence = { path = "../fm-persistence" }
 fm-protocol = { path = "../../foundation/fm-protocol" }
+fm-scopes = { path = "../../gpu/fm-scopes" }
 fm-sim = { path = "../../media/fm-sim" }
 fm-switcher = { path = "../../features/fm-switcher" }
 fm-titles = { path = "../../features/fm-titles" }

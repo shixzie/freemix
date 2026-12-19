@@ -716,6 +716,7 @@ pub(super) fn decode_scene_layout(
     let layout = WireSceneLayout {
         width,
         height,
+        flatten: crate::SceneFlattenMode::Auto,
         layers,
     };
     validate_layout(&layout)?;

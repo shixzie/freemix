@@ -1,161 +1,308 @@
-# Step-by-step implementation roadmap
-
-[Specification index](README.md)
-
 ## What's next
 
-**Active plan, 2026-12-17.** Keep one production authority and one Studio
-client. Replace Studio's egui/eframe presentation with
-[Anomaly Rune](https://github.com/anomalyco/rune) in stages. Keep the
-daemon's wgpu compositor, audio pipeline, Web pages and current project and
-wire contracts independent of the UI toolkit. The order below supersedes
-the older feature rankings and staffing estimates in this document.
+> **2026-12-18 update: Rune migration cancelled.** The Rune plan is dropped.
+> A headless probe against the pinned fork compiled slower than the current
+> egui Studio in the same 8-vCPU Linux sandbox (check 23.1 s vs 12.0 s, test
+> build 35.2 s vs 21.2 s, release 73.9 s vs 29.1 s) and the native/cross-OS
+> gates remained unproven, so a second shell is not justified for compile
+> time. Keep the egui/eframe Studio shell and continue with the ranked feature
+> list below. The toolkit-free `fm-ui-model` state remains in use; no `rune`
+> dependency is in the workspace.
 
-The next deliverable is a repeatable two-source HD production and a Rune
-console that can operate it. Switching UI frameworks alone cannot establish
-media reliability. Treat the following steps as separately reviewable changes.
-Record the commit, OS, device, driver, workload, commands, skips and results
-with each gate. A proposed test or a compiled target is insufficient evidence.
+Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
+(2026-10-19); items refreshed through protocol 2.191 / schema 115 (2026-12-17).
+Every parity row is still `planned` (or `blocked`); these are
+the highest-value remaining feature items, ranked. The structural work the
+2026-10-30 architecture review found (the daemon's size and its one-thread
+frame loop) is ranked separately in [Structural work before more
+breadth](#structural-work-before-more-breadth), and the first two items
+there come before any new breadth below.
 
-### 1. Establish the baseline
+1. **Web gateway on the LAN: trust and reach (`RC-007`, `RC-014`, `RC-008`).**
+   `freemixd serve` serves the pages over TLS on LAN addresses with
+   Studio-driven device pairing (Protocol 2.71), and the windowed program
+   daemon Studio supervises serves them too. Trust (Protocol 2.87) is a
+   per-install local CA whose root phones install from `/freemix-ca.crt`
+   (Studio shows it with a QR code, fingerprint, and iOS / Android steps;
+   the leaf is reissued for new LAN addresses and the mDNS name), or the
+   operator's own validated, hot-reloaded certificate, with the leaf
+   fingerprint kept as the fallback check; the gateway advertises
+   `_freemix._tcp` / `_https._tcp` over mDNS as `<name>.local`, and Studio
+   lists every address with a QR code. New roots carry critical name
+   constraints (private, CGNAT, link-local, and loopback ranges, `.local` /
+   `localhost` / `home.arpa` / `.internal`, and the gateway's own names
+   when the root was made), so a stolen root cannot mint a certificate for
+   a public site; a root made earlier is kept unconstrained until the
+   operator removes it. HTTPS answers for a DNS name the served certificate
+   names (the `.local` name, a `--web-host`) carry a one-week
+   `Strict-Transport-Security` for that host only (none for addresses,
+   `localhost`, or plain HTTP). Still missing: proof on real phones (the
+   pairing flow and the CA install are proven in headless Chromium and
+   rustls clients only, and mDNS by unit-level records).
+2. ~~**Native Preview monitor tap (`SW-001`, `SW-002`).**~~ Landed: the native
+   daemon publishes a Preview `monitor_frame` tap (the incoming source during a
+   transition) through nonblocking readbacks, and Studio shows it with a
+   `PVW FEED` lamp. Timed transitions and title phases run on the native
+   frame loop like a held T-bar (Protocol 2.86), so the tap streams through
+   them too. The rows stay `planned` for their wider acceptance.
+3. **Strip DSP on the live mix (`AU-005`), remaining parts.** Every input
+   strip and Master now carry a persisted, undoable delay / polarity /
+   high-pass / five-band EQ / gate / expander / compressor / limiter chain
+   that the native daemon applies and meters (the sample-accurate delay
+   stage since Protocol 2.94, schema 76), with BS.1770 / EBU R128 loudness,
+   the EBU Tech 3342 loudness range, and true peak per strip and on Master,
+   and an operator reset per bus (Protocol 2.92), which the Web operator
+   page now shows and resets (Protocol 2.94; see the item 3 boundary
+   below), and whose chains a browser with `control_audio` edits from the
+   Web operator page's Strip FX disclosures (no protocol change), with each
+   strip's gain reduction shown there too (Protocol 2.103); the simulated
+   daemon now renders a synthetic tone through the persisted strips and
+   chains and meters it, and a counting global allocator now shows the
+   native daemon's Master mix entry point allocates nothing once warmed up
+   with every strip and Master stage on, so hardware acceptance remains.
+4. **Finish user shortcuts (`RC-004`).** Project shortcuts now persist, travel
+   on the wire, fire on the authority under per-action permissions, and are
+   edited and dispatched in Studio (keys and OSC), with `.fmshortcuts`
+   import/export from Studio and the CLI, Studio-local per-console key
+   overrides, Web operator page buttons, and panel-scoped and chorded keys
+   (Protocol 2.83, schema 70), dynamic input targets (the input on
+   Preview, on Program, or selected on the firing console; Protocol 2.88,
+   schema 73) with a selection from the Web pages, OSC, and the CLI and a
+   run's bound targets in the cue status (Protocol 2.89), mouse-button
+   keys and keys scoped to a pop-out window (Protocol 2.93, schema 75), and
+   dynamic value targets (a gain step, a mute toggle, and a gain read from
+   the firing control's OSC value; Protocol 2.99, schema 80), and chorded
+   and panel- or window-scoped console key overrides in Studio's local
+   preferences, and mouse buttons as either stroke of a chord (Protocol
+   2.99, schema 80), and keys scoped to the Colour, Animation, and
+   Designer tool windows, with a pop-out the platform embeds in the main
+   window answering its panel's and window's keys (Protocol 2.105, schema
+   81). Console key profiles (built-in FreeMix and vMix style, and up to
+   eight of the operator's own, carried between consoles as `.fmkeys`
+   files) now choose the console's switching, transition, overlay, replay
+   mark, and cue keys (see the RC-004 boundary below). This closes
+   the gaps this item named; the row stays planned until
+   its acceptance evidence covers its Windows and macOS profiles (see the
+   RC-004 boundary below). This is a P0 row.
+5. **Finish the Media List (`IN-006`) and `OR-015`.** The Media List is now
+   a real input end to end (engine, protocol, persistence, both daemons,
+   Studio), and the native daemon prefetches each list's next, previous,
+   first, and last items so Auto Next, Next, Previous, First, and Last
+   switch files gaplessly, Studio's list card shows each item's own picture, and each
+   list has its own transition between items
+   (cut, fade, dip to black, or wipe, with a length; Protocol 2.95, schema
+   77) that both daemons run on Auto Next and Next, the native one
+   compositing the two items; it still lacks Windows/macOS evidence. (The slideshow,
+   `IN-009`, is now wired end to end; see its boundary below.)
+6. **The remaining keyer refinements (`SW-008`).** Key/fill (luma or
+   alpha), clip, choke, edge softness, despill, light wrap, and polygon
+   garbage mattes now run natively, persist, and are edited in Studio (the
+   matte's points dragged on the canvas), chroma keys measure a perceptual
+   BT.709 Cb/Cr distance, and one-click auto key (Studio's Auto key button
+   and eyedropper, `scene-layer-auto-key`) sets a whole chroma key from a
+   picture of the input up to 640x360 that Studio asks the server for
+   (Protocol 2.97), which the CLI's remote auto key now asks for too
+   (keeping the layer's matte refinement unless given new options). What
+   remains: key/fill is not tied to paired SDI/OMT fill and key inputs.
+   (A Scene input or alias can be a key input, composed in Hold pose when it
+   does not make the scene draw itself; Protocol 2.194.)
+   The matte's points, invert flag, and feather animate as scene properties
+   (Protocol 2.145, schema 102), and animation may add points up to the
+   eight-point bound.
+7. **Source clock drift on real devices and other OSes (`AU-004`).** Every
+   live source the native daemon ingests (V4L2/ALSA capture, network
+   streams, system audio) runs its audio through a drift-correcting
+   `LiveSourceClock` with pictures following it, and its drift, correction,
+   ratio, backlog, and recovery counts now reach clients (Protocol 2.76
+   `source_sync_status` and `diagnostics_response`), Studio (a `SYNC`
+   health lamp and per-strip `SYNC` keys), `freemix-cli
+   remote-diagnostics`, and (Protocol 2.101) the Web operator page's
+   read-only Source sync section. Sources that deliver timed
+   `AudioBlock`s instead (the `fm-io-api` contract: native capture
+   adapters, browser inputs, WebRTC guests) now have the same loop through
+   `fm-audio`'s `LiveBlockSource` adapter, with pictures following and
+   the same telemetry, tested against jittered, gapped, bursty, ±200 ppm
+   synthetic clocks, plus an ignored hours-long soak harness. There is
+   still no real-device soak evidence, no daemon input realizes a block
+   source yet, and the Windows/macOS live paths do not exist yet.
+8. **Windows and macOS ports of the Linux-only live paths (`IN-001`, `AU-011`,
+   `AU-001`, `IN-011`).** Live capture hot-plug, system audio inputs, and device
+   listing are Linux-only, and screen/window capture runs only on Linux (X11,
+   and Wayland through its portal in `PipeWire` builds) (its Windows `gdigrab` and macOS ScreenCaptureKit backends are
+   compile-checked, never run); the roadmap requires the vertical slice on all Tier-1 OSes
+   before more breadth.
+9. **Finish titles that start at the take and the browser title editor
+   (`GX-001`, `GX-006`).** Title timelines now start on the frame a title is
+   taken to Program, an overlay, or Preview, replay deterministically, and
+   persist (schema 68); `/titles` edits, takes, updates, and clears titles
+   from a browser paired as Graphics. Protocol 2.90 (schema 74) adds
+   per-field browser exposure (set in Studio's TITLES tab), server-rendered
+   draft previews and an image picker with uploads in the page, live
+   `title_phases`, and a read-only In / Hold / Out strip in Studio.
+   Protocol 2.96 (schema 78) adds per-field revisions, so editors of
+   different fields of one title never clobber each other while a stale
+   edit of the same field is refused as a conflict; a live `title_state`
+   after every exposure change, so newly exposed fields reach open pages
+   (and hidden ones leave them) without a reconnect; tighter image uploads;
+   and a native-daemon check of the browser flow. Protocol 2.104 keeps
+   hidden values out of the cue lists, shortcuts, and scripts a browser is
+   sent, and its edits keep the stored values. A browser's rendered
+   preview now draws hidden fields at their template defaults, never their
+   stored values. Still missing: `GX-006` awaits its capability-profile
+   certification.
 
-1. **Make acceptance commands runnable.** Extend the typed command grammar
-   in `tools/xtask` and `parity.toml` with an allowlisted feature set and
-   required capabilities. Keep validation free of arbitrary shell execution.
-   Start with IN-003. Check test discovery for the 10 native-gated daemon
-   targets referenced by 20 commands across 15 rows. Require nonzero cases
-   and fail designated native runs on missing adapters or FFmpeg. Record
-   skips explicitly on general CI. Keep the feature ledger and generated
-   matrix synchronized. Test invalid flags and empty discovery.
+10. **Instant replay, end to end (`OR-012`).** The show persists replay
+    settings (Protocol 2.106, schema 82), the engine owns marks, Capture and
+    Last 5/10/20 events, and up to two Replay players, the native daemon
+    records up to eight inputs into rolling segment files and plays an event's
+    angle back through a Replay input, Studio creates Replay inputs and
+    edits recording in a dockable Replay panel, and the CLI has local and
+    remote `replay` and `replay-set` plus `remote-replay-do`, with argument
+    validation for sources, retention, and the storage root. Segments now
+    record each source's own audio, which a Replay input plays at 25, 50,
+    75, or 100 percent while playing forward (paused, cued, and shuttling
+    stay silent). Each Replay input now carries a playlist
+    of up to sixteen events with their own angle and speed (Protocol 2.119),
+    played back to back into the same player, in Studio, the CLI, and on the
+    wire. Two Replay inputs can now be linked for A/B playback (Protocol
+    2.124): cueing, playing, pausing, cue-in, and stepping one moves both at
+    the same instant while each keeps its own angle, and their playlists
+    advance only together. A player now shuttles at any rate from -16x to
+    +16x in thousandths of real time, forwards or backwards, pausing at its
+    event's ends, with the rate and shuttling state on the wire (Protocol
+    2.131) and `remote-replay-do shuttle`; a player also jogs frame by frame
+    (Protocol 2.114) and a finished replay returns Program to the live
+    source (Protocol 2.116). Studio's Replay panel has 2x shuttle buttons and
+    console keys play or pause the Replay player on Preview (else Program),
+    step it a frame each way, and shuttle it at 2x each way, next to the
+    marks and capture keys, and the Key profiles window binds a controller's
+    transport (channel 1 notes 36–43) to the replay marks, capture,
+    play/pause, stepping, and shuttling in one click. Console keys can also
+    play at 25, 50, 75, or 100 percent and select any of the eight recorded
+    angles, with a second copy of each on the other Replay input. A Replay
+    take now uses
+    the show's configured transition — a cut or a fade of its own length
+    (Protocol 2.137, schema 97), set in Studio's Replay panel and the CLI.
+    A Replay input's playlist can also be built from a named event list whose
+    entries carry their own angle, marks, and speed (Protocol 2.154), with
+    Studio's Replay panel creating, editing, and applying the lists and
+    `replay_status` reporting them (Protocol 2.155). A Replay input toggles
+    between its cued event and its angle's live picture (Protocol 2.156),
+    from the panel, console keys, or `remote-replay-do live`.
+    Remaining: the
+    recorder takes a source's last
+    decoded picture rather than a genlocked one, the typed controller
+    surface's explicit channel-selection profile (the console covers the
+    marks, play/pause, play speeds, stepping, shuttling, angles, live/recorded,
+    and a second profile for the second Replay input), and certification are
+    absent; Studio's
+    Replay panel and the CLI record up to eight inputs and render their angles
+    in an adaptive grid (Protocol 2.127), now led by the input and its linked
+    A/B partner as channel tiles; storage health reaches Studio and the CLI (Protocol 2.125,
+    now with the drive's SMART health, Protocol 2.139; see the
+    Phase 7 boundary).
+11. **Highlight reels, end to end (`OR-013`).** The show persists up to eight
+    reels of up to 64 clips (Protocol 2.107, schema 83), the engine compiles
+    them against captured events, protects the segments they read, and
+    resolves exact segment frames, the native daemon encodes a reel to an
+    H.264/AAC MP4 with progress and cancellation, Studio edits and exports
+    them in the Replay panel, and the CLI has local and remote reel commands.
+    Exports are now remuxed to faststart MP4s and start only with room on
+    the destination's disk, and a clip dissolves in from the one before for
+    up to 600 frames (Protocol 2.111, schema 84), and exports carry each
+    real-time clip's recorded audio (crossfaded through a dissolve; slow
+    motion is silent), with an optional music bed under it, ducked while
+    clip audio plays and faded at the end (Protocol 2.113, schema 86).
+    Exports whose clips read a segment that is still open are queued and
+    start once the recorder closes it (Protocol 2.123), holding their media
+    against retention meanwhile; a recording restart fails them with a
+    reason. Remaining: nothing is certified (see the Phase 7 boundary).
+12. **OMT on the network, end to end (Phase 8 items 1-4).** `fm-io-omt` is
+    FreeMix's own OMT 1.0 implementation: the native daemon reads an
+    `omt://` network stream input (Protocol 2.121) and a stream destination
+    with `stream_protocol=omt` publishes the Program pair (Protocol 2.122),
+    with `_omt._tcp` DNS-SD advertisement and browsing. A receiver now
+    skips a frame whose payload is corrupt while its declared length is
+    intact, so one bad frame never ends the stream; the skipped frames
+    count as dropped. Studio browses `_omt._tcp` and lists the senders it
+    finds in the Add Input network form when the URL is an `omt://` one, so
+    a discovered source fills the URL instead of being typed. Remaining: no
+    VMX-compressed frames, no alpha or tally round trip proven against
+    another OMT implementation, and no hardware certification (see the
+    Phase 8 boundary).
+13. **Aux buses through the show (`AU-002`).** Master plus aux buses A-G
+    are live (Protocol 2.118, schema 90), metered on the wire (Protocol
+    2.120), edited in Studio's BUSES window and the CLI, and a project
+    output can hear a bus instead of Master. Every aux send now carries its
+    own level and pre- or post-fader tap through the project (schema 92),
+    the wire (Protocol 2.130), the native mixer, the CLI (`--sends`), and
+    Studio's BUSES window. Each bus now carries a persisted DSP chain that
+    the native mixer processes after its fader, the snapshot reports it, and
+    Studio's BUSES window opens the FX editor on it (Protocol 2.133); the
+    Web operator page lists the seven buses with their level and mute and
+    edits each chain in place. A project output that hears an aux bus can
+    now leave one input out of its feed (mix-minus, Protocol 2.134, schema
+    94), chosen in Studio's BUSES window and the CLI, and the native mixer
+    re-sums the feed without that strip exactly as the bus with the send
+    disabled, chain processing included. Each bus can now play on its own
+    local audio output device (Protocol 2.135, schema 95), chosen in
+    Studio's BUSES window and the CLI (`audio-aux-device`), with the
+    device reopened on its own after a failure. Remaining: network
+    destinations are not wired; the legacy project audio bus graph resolves
+    logical-output `AudioMap::Bus` maps and each project output's
+    `audio_source` capture fallback (see the Phase 3 `AU-002` boundary).
+14. **Audio plugin chains (`AU-006`).** `fm-plugin-host-api` models an
+    ordered chain of up to eight bypassable, latency-reporting plugins, the
+    native daemon renders the `freemix.reference.*` processors on input
+    strips and Master (Protocol 2.128), the CLI sends a chain and edits a
+    project's persisted chain offline, and Studio's FX window reads and
+    edits it (Protocol 2.129). A chain is now a
+    padlocked, undoable project edit persisted since schema 91 (now 92) for every strip
+    and Master, so it survives a save, a restart, and a journal replay.
+    Studio edits each reference plugin's saved parameter (the trim's gain,
+    the soft clipper's threshold, and the polarity inverter's fixed action),
+    and a Master plugin stage that panics is quarantined: the mixer keeps the
+    summed Program bus and the next render is clean. A native daemon now
+    scans `<bundle>/plugins/<id>/plugin.ini` manifests and lists their ids
+    (with the built-in reference processors) in `audio_plugin_status`, so
+    Studio shows what is installed. A plugin slot now keeps up to 64
+    bounded, finite parameter values at the API level (name-addressed, in
+    name order); they persist in `project.json` (schema 105) and travel on
+    the wire as exact `f32` bit patterns (Protocol 2.148), strictly
+    validated and canonically ordered in both forms. The reference trim and
+    soft clipper read their named `gain_millidb` and `threshold_millidb`
+    parameters as whole millidB when present, falling back to their opaque
+    state; parameters for plugins beyond the reference set are still stored
+    without an effect, and a real sandboxed plugin in the chain is still
+    absent (see the Phase 8 boundary).
+15. **MIDI and controller surfaces (`RC-005`).** Studio reads ALSA raw MIDI
+    ports on Linux, `CoreMIDI` on macOS, and `WinMM` on Windows, and binds
+    notes, controls, and NRPN/RPN parameters to console actions, with LED
+    and motor-fader feedback through the router. On Linux it also reads
+    X-keys-style HID button panels from `/dev/input`, binds each button by
+    Learn, and saves the bindings with the key profile.
+    Remaining: no MIDI 2.0 or GPIO (see
+    the Phase 5 boundary).
 
-   **Done in source** — ledger commands follow
-   `[FM_REQUIRE_<CAPABILITY>=1 ...] cargo test -p <package> [--features <a,b>] --test <target>`
-   with features allowlisted (`native-media`, `native-wgpu`, `std-tcp`) and
-   declared by the package. `xtask parity check` rejects a command whose
-   target is gated on a feature it does not enable, declares no `#[test]`,
-   or omits a capability variable that its features or source use; 55
-   commands gained `--features` and 71 gained capability variables.
-   `xtask parity run <FEATURE-ID>...` executes them as argument vectors,
-   reports commit, host, mode and per-command discovered, passed, failed,
-   ignored and skip-notice counts, fails when no case ran, and reports
-   platform-gated targets as skipped. `--lenient` drops the capability
-   variables for general CI. Still open: per-host evidence records and a
-   CI job that runs designated commands on a native runner.
-2. **Capture the existing console contract.** Inventory controls from
-   `StudioIntent`, Studio's worker dispatch, keyboard profiles, MIDI/HID/OSC,
-   hover audit and [screenshots](../progress/README.md). For each workflow
-   record permission, command payload, confirmation, realized state, refusal,
-   reconnect behavior and EN/ES labels. Capture current failures separately.
-   Use identical simulated snapshots and event sequences for both renderers.
-3. **Record the baseline show.** On one named host, run two 1080p60 sources
-   with audio, Preview and Program, cuts and fades, recording and one stream
-   for 30 minutes. Measure daemon alone, then with egui attached. Record
-   frame p50/p95/p99/max, late and dropped frames, audio gaps, A/V offset,
-   command-to-realization latency, GPU readback time, memory and queue depths.
-   Save the recording and verify its decoded audio and video timeline.
+Audio-only media files (`IN-005`, `IN-003`), ranked third in this audit, have
+since landed: WAV/MP3/AAC/FLAC/Ogg music beds and stings play on both daemons
+(see the `IN-003` boundary).
 
-### 2. Simplify before porting
-
-- **Done in source** — peak hold, clip reset and sample freshness now live
-  in `fm-ui-model::meter_ballistics`. egui consumes the same public state
-  that Rune can use. Keep elapsed time explicit for deterministic replay.
-- **Next** — move toolkit-free intents, refusal reasons, permissions and
-  command coalescing into existing model modules by workflow. Start with
-  Preview, Cut and Fade. Move worker ownership and reconnect logic out of
-  `native.rs` into Studio modules. Replace toolkit-specific wakeups with a
-  narrow repaint notification. Keep one session, one pending-command queue
-  and one reducer. No generic widget framework or second command bus.
-- Keep ordered command results and revisions lossless. Coalesce only
-  replaceable values. Keep the newest monitor picture per tap, bound upload
-  buffers and invalidate stale frames on epoch or source changes. Show
-  disconnected, stale, simulated and unavailable states distinctly.
-- **Exit** — model tests run without a GUI. Identical fixtures produce
-  identical commands and authoritative state under saturation, stale
-  revisions, denial, disconnect and snapshot resumption. The daemon and
-  model dependency trees contain neither UI toolkit.
-
-### 3. Prove Rune in isolation
-
-The inspected [Rune revision](https://github.com/anomalyco/rune/tree/d72137dd89095dedbe59e677477ad34992bc52a0)
-is a research baseline. Cargo 1.97 rejected inherited default-feature
-settings in its manifests, beginning with `rune-codecs`. The runtime also
-uses unstable `Option::map_or_default`. An isolated macOS experiment
-disabled inherited defaults for seven Rune dependencies and substituted
-`map_or_else(Default::default, ...)`. A headless Rune pointer test then
-cleared a simulated Master clip through FreeMix's shared meter state.
-This proves the interaction only. The upstream changes and experiment are
-outside the shipping workspace. Resolve compatibility using
-a compatible immutable upstream revision or a reviewed minimal patch before
-adding a workspace dependency. Verify clean dependency resolution on all
-three desktop systems. Document enabled features, binary size and build cost.
-Do not change the pinned Rust toolchain just for this experiment.
-
-1. Use Rune's [headless example](https://github.com/anomalyco/rune/blob/d72137dd89095dedbe59e677477ad34992bc52a0/examples/hello/src/main.rs)
-   to exercise the shared meter with simulated samples, a latched clip and
-   pointer reset. Then prove dynamic image replacement using actual monitor
-   messages, text input and IME, focus, keyboard repeat, scale changes,
-   multiple windows, accessibility and GPU reset recovery.
-2. Add the opt-in Rune view inside `freemix-studio` once dependency
-   resolution passes. Keep egui as the default during migration. Choose
-   one shell at startup, with one worker and one daemon connection. Test
-   each build separately and keep the workspace all-features build valid.
-3. **Exit** — run headless input and element-tree assertions in CI and a
-   native window smoke test on macOS, Windows, Linux X11 and Wayland.
-   Compare upload cost and input latency with step 1. No presentation
-   callback may block on the network, a device or a durable write.
-
-### 4. Port complete operator workflows
-
-| Order | Deliverable | Required evidence before continuing |
-|---|---|---|
-| A | Connection, project identity, status, Preview/Program, input bank, Cut, Fade, FTB and T-bar | Compare exact intents, pending and realized tallies, offline inhibition, keyboard focus and reconnect |
-| B | Mixer, meters, buses, routing, monitor, recording and streaming | Prove clip reset, stale meters, permission changes, failed starts, confirmed stops and recovery |
-| C | Sources, playback, playlists, overlays, scenes, titles, animation, grading and replay | Preserve unsaved drafts, conflict resolution, undo, preview cancellation and quick source changes |
-| D | Docking, pop-outs, shortcuts, device bindings, alerts, pairing, preferences, bundle and project operations | Test scale and monitor changes, EN/ES, help, accessibility, shutdown, restore, refused switches and supervisor restart |
-
-For each row compare the rendered state and commands with step 1. Test
-headless and native paths. Replace egui-specific hover checks with equivalent
-semantic labels, help, focus and action assertions in Rune before removing
-any evidence. Track gaps against the existing feature IDs.
-
-### 5. Protect the live show
-
-Run this work independently of the UI port so regressions can be attributed
-to one change. Preserve single-writer authority, bounded queues, journal
-ordering, process isolation and deterministic simulation.
-
-- Split project operations and data polling out of `sessions.rs`. Keep
-  scheduling, fairness and admission together. Separate project planning,
-  audio and GPU responsibilities inside `fm-daemon-native`. Extract modules
-  before adding packages. Avoid duplicating runtime state.
-- Test project switches with a missing destination and interruption before
-  and after publication. Sync marker bytes before rename, preserve exclusive
-  staging, and make failed startup recoverable without a restart loop.
-- Measure time between frame submission and collection, worker waits,
-  display presentation and journal sync. Inject slow peers, disk stalls,
-  encoder restarts, lost monitors and a killed remote Studio. Move remaining
-  display work and pacing off control where traces demonstrate interference.
-  Preserve command ordering and report overload explicitly.
-- Repeat step 1 with Rune. Require zero audio gaps, zero application-caused
-  drops after warm-up, no sustained A/V offset above 20 ms and bounded memory.
-  Verify recorded output, daemon survival and reconnection without duplicate
-  commands. Then run the full four-hour [Profile A](testing-and-performance.md#profile-a-hd-studio)
-  workload on each target platform. The smaller show does not certify a profile.
-
-### 6. Cut over and remove duplication
-
-Switch the default only after A–D and the live comparison pass on the
-target platforms. Retain the previous tested build for rollback at the same
-wire and project versions. On regressions stop rollout, reconnect the old
-client to the running daemon and preserve its journal. Never run two
-supervisors for one production. Rehearse rollback before retiring egui.
-
-Remove `fm-ui-egui`, eframe, temporary selection flags and superseded tests
-together. Replace affected ledger commands and paths, update the crate map,
-regenerate the matrix and inspect Cargo trees for unwanted toolkit edges.
-Run formatting, workspace check, tests and Clippy with all targets and
-features, the three xtask gates and desktop smoke tests. Resume the feature
-backlog using measured gaps. Keep the Web and media renderers independent.
+Smaller follow-ups found by the audit: the Colour window now asks the
+server for its target's source picture when no monitor shows it ungraded
+(`SW-019`, see its boundary below). Headphone output device enumeration has
+since landed (`AU-001`, Protocol 2.102): Studio picks the monitor bus's device
+from the server's ALSA outputs and a failed or unplugged device is reopened
+on its own; macOS and Windows still list and open no output device.
+`fm-observability`'s `MetricRegistry` and `AlertEngine` now run in
+both daemons with CPU and GPU-proxy utilization, default alert rules, and a
+`health_status` view in Studio and `remote-diagnostics` (`RC-015`), and
+operators acknowledge and silence alerts (Protocol 2.109) from Studio, the
+CLI, and the Web operator page, which shows the daemon's health too
+(Protocol 2.110), and a show sets each rule's thresholds, hold, and severity or
+switches it off (Protocol 2.142, schema 99). Native daemons now group commit the
+commands queued at a command turn (see Native group commit below), but the
+group's disk sync still runs in front of its frame.
 
 ## Feature backlog and implementation history
 
@@ -249,6 +396,8 @@ plan above for sequencing and the [matrix](capability-matrix.md) for status.
    (Protocol 2.97), which the CLI's remote auto key now asks for too
    (keeping the layer's matte refinement unless given new options). What
    remains: key/fill is not tied to paired SDI/OMT fill and key inputs.
+   (A Scene input or alias can be a key input, composed in Hold pose when it
+   does not make the scene draw itself; Protocol 2.194.)
    The matte's points, invert flag, and feather animate as scene properties
    (Protocol 2.145, schema 102), and animation may add points up to the
    eight-point bound.
@@ -1786,10 +1935,84 @@ predicts each pixel from its same-field vertical neighbours and falls back to
 the inter-field blend when any channel differs from that prediction by less
 than 32, so still areas stay smooth and moving detail keeps one field's
 vertical resolution without combing; the CPU reference and the native shader
-implement the same integer arithmetic. Remaining gap: no Web effect surface. The
-scope session is still unsurfaced: no scope renderer, monitoring-point frame
-tap, overlay, telemetry, or scope persistence exists. Item 8 therefore remains
-incomplete, and `SW-007`/`SW-010` remain planned.
+implement the same integer arithmetic. The Web effect surface is the operator
+page: it lists every project scene layer from the snapshot's
+`scene_layout_state` records and follows `scene_layout_changed` events, decodes
+each layer's ordered effects, and replaces a layer's list with
+`scene_layer_effects_set` under `edit_project` (or clears it); its
+JavaScript token parser, effects encoder, and layout decoder match the wire
+codec under Node.js and its strings are in English and Spanish. `fm-scopes` now renders a scope report into a deterministic RGBA sheet
+(up to two columns of 256x192 panels for the selected waveform, RGB parade,
+vectorscope, and histogram, with fixed integer occupancy scaling), and
+`freemix-cli scope-render <show.freemix> <out.ppm|png> [--width] [--height]`
+renders the Program frame through a default `ScopeMonitor` and writes that
+sheet. The operator page's live Scopes section now reads the Program or Preview
+`monitor_frame` feed frames (selectable monitoring point), analyses each
+new frame with a JavaScript mirror of `fm-scopes`' 64-bin BT.709
+limited-range waveform, RGB parade, vectorscope, and histogram (checked
+against the Rust reference functions under Node.js), and draws the four
+scope panels. Project schema 116 now persists the scope monitor session in
+`project.json` as a strict canonical token (`scope_monitor`: monitoring
+point program/preview/input, ordered scope flags, optional horizontal or
+vertical video/scope split summing to 10,000 basis points, and a 1–3,600
+frame cadence); validation rejects an unknown input point, split, or
+cadence, and an absent key defaults to Program with all scopes at cadence 1.
+`freemix-cli scope-monitor`/`scope-monitor-set` now read and replace the
+persisted session, and `scope-render` drives the monitor from the persisted
+scope selection and split (requiring the Program point for its single
+Program frame). Protocol 2.192 now carries it as the snapshot
+`scope_monitor` field, `set_scope_monitor` (a padlocked, undoable
+`EditProject` command), and `scope_monitor_changed` on direct edits and
+undo/redo; the engine holds and validates the session in `ShowState`
+(rejecting an unknown input point or out-of-bounds split/cadence), daemon
+restore and persistence sync seed and save it from `project.json`, and the
+UI model replicates it in its project state and `ClientView`. Protocol
+2.193 adds `scope_report`, a lossy latest-wins telemetry record with its
+own strictly increasing sequence, engine frame, canonical session token,
+origin, and fixed 64-bin grids for the selected waveform, RGB parade,
+vectorscope, and histogram (lossy 16-bit saturated counts). The simulated
+daemon now renders the persisted Program, Preview, or full-width input
+monitoring point once per cadence bucket, analyses it through `fm-scopes`
+(`ScopeMonitorConfig::from_settings`), and publishes `scope_report` in its
+own slot to eligible raw Studio peers; the client validates and retains
+the latest report, and Studio's UI state carries it. Studio now has a
+Scopes tool window (View menu) with the monitoring point Program, Preview,
+or any project input; four scope checkboxes; split off, side by side, or
+stacked with the video share editable in basis points and the scope share
+completing 10,000; cadence 1–3,600; edit-gated Apply and Reset; draft
+reconciliation across server edits and undo/redo; and live waveform, RGB
+parade, vectorscope, and histogram panels drawn from the latest
+`scope_report` with its point, frame, origin, and sequence metadata. The
+window is registered as the `scopes` shortcut tool window. The operator
+Web page now reads the persisted session from its snapshot, follows
+`scope_monitor_changed`, and edits the same monitoring point (Program,
+Preview, or any project input), selected scopes, split, and cadence under
+`edit_project` by sending `set_scope_monitor`, with English and Spanish
+labels. Web peers with `view_status` receive `scope_report` through their
+lossy feed (latest-wins, paced at most 4 Hz); the page validates settings,
+origin, and canonical grids with a JavaScript codec checked against the
+Rust wire codec under Node.js, then paints only the selected scope panels
+with platform, frame, origin, and sequence metadata.
+`freemix-cli remote-scope-monitor` prints the daemon's persisted scope
+monitor session from its snapshot, and `remote-scope-monitor-set` sends
+the exact `set_scope_monitor` record under a Graphics session with an
+idempotency key and expected revision. The native daemon now produces
+`origin=native` reports from its newest Program or Preview monitor-tap
+readback, or from a monitoring input's newest source picture with its
+input grade at the fitted monitor size (composing a Scene input exactly),
+at most once per cadence bucket and readback tick; its report scheduler is
+unit-tested under `native-media` and both builds compile, while GPU
+end-to-end readback needs a capable native host. Studio's Scopes window
+renders the persisted video/scope split as a live picture and fitted
+scope-panel surface in the chosen orientation and share, and its Pixel
+sampler toggle reads the hovered live Program/Preview monitor picture or
+split picture (image coordinate, RGB, BT.709 limited luma/chroma, and the
+sampled frame identity), marks the pointer with a crosshair, and shows a
+colour swatch and exact readout. The live scope session is now complete
+for the simulated and native paths across the daemon, Web operator, CLI,
+and Studio; Item 8 remains incomplete where its broader platform and
+hardware contract still needs the profiles and evidence it lists, so
+`SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,
@@ -2950,11 +3173,43 @@ slots, and peak bytes are bounded with typed errors; each intermediate reports
 its bytes, consumers, rescales, and straight-alpha reads; and output timing
 passes through unchanged. Results are pixel-identical to recursive nested
 composition across crops, masks, keys, effects, rotations, and Program,
-Preview, and Operator outputs. Remaining gaps: no mapping from the project
-model, no flatten flag in the model, persistence, or protocol, no freemixd, CLI,
-or engine use, no GPU path, no cross-tick caching or memory fallback, and
-counts rather than numeric error in the quality report. `SW-018` remains
-planned.
+Preview, and Operator outputs. The project model now records a sparse
+per-scene flatten mode (`auto` or `precompose`, default `auto`; schema 118)
+with strict validation; persistence writes only non-default entries in
+ascending scene order. `freemix-cli scene-flatten` authors it offline,
+`scenes` reports non-default modes, engine restore seeds each engine scene,
+and Protocol 2.196 carries the mode as `flatten=auto|precompose` in
+`scene_layout_state` and `scene_layout_changed`. Protocol 2.197 adds the
+live padlocked, undoable project edit `scene_flatten_set`, the durable
+`scene_flatten_changed` event with client layout replication, daemon save
+persistence, and `freemix-cli remote-scene-flatten` /
+`remote-scene-flatten-set`. The daemon CPU scene render path (monitor tap,
+exact scene previews, and input thumbnails) maps reachable project scenes
+and grades into the compositor `SceneGraph`, passes each
+scene's authored mode to `plan_flatten`, and executes it with
+`execute_flatten_cpu`: `auto` hoists an exact full-frame single-layer nested
+scene, `precompose` keeps a deliberate shared intermediate, and nested scene
+pictures use premultiplied alpha. Plan intermediates report their bytes,
+consumer scenes and layers, rescales, and straight-alpha reads, and
+`execute_flatten_cpu_with_quality` also measures the numeric pixel error of
+a flattened run against the unflattened recursive reference for the same
+leaf frames (maximum channel error, mean channel error in thousandths, and
+differing pixels), alongside the flattened output. The CLI reference scene
+renderer (`render` and `scene-render-frame`) maps reachable project scenes
+through the same planner and authored mode. The native GPU scene planner
+maps reachable
+project scenes and grades into the compositor `SceneGraph` with each scene's
+authored mode: a static scene draws its flattened plan (`auto` hoists an
+exact full-frame transparent single-layer nested scene using its source
+token and drops the child render dependency; `precompose` keeps the shared
+child output and dependency), while a posed or graded scene, or one whose
+hoisted child recompiles that frame, draws its unflattened composition and
+requires the child output. Live scene-model and flatten-mode edits re-plan
+or fall back to the unflattened composition so a hoisted copy never goes
+stale. Remaining gaps: the native GPU path has plan-level coverage only
+(no real-adapter execution/readback evidence), and there is no GPU
+execution of the flatten schedule or cross-tick caching or memory fallback.
+`SW-018` remains planned.
 
 
 Current implementation boundary for vertical and arbitrary canvases
@@ -3470,9 +3725,16 @@ refinement as a matte chain (pull, clip, choke, soften, then the key stage
 with the mask and despill) and matches the CPU reference within two code
 values (`fm-compositor` `tests/native_keys.rs`). Since Protocol 2.70 and
 schema 61 each persisted layer key carries its refinement and a layer may
-carry a key/fill key naming a non-Scene key input; the engine, both daemon
-renderers, the CLI, and Studio's layer designer handle them, and a key/fill
-layer whose key input draws no picture is not drawn. One-click auto key is a
+carry a key/fill key naming an input of the show; since Protocol 2.194 a key
+input may be a Scene input or an alias ending at one, its nested scene composed
+at the same grid in Hold pose and rendered before the scene it keys, as long as
+the key dependency does not make a scene draw itself (cyclic key edges are
+reported on `layers.key.key_input` and refused at edit time as `source_cycle`).
+The engine, both daemon renderers (CPU reference and native planner/GPU), the
+CLI's offline renderer (which now composes nested scenes in layers and keys),
+and Studio's layer designer handle them: Studio lists every input as a key
+choice. A key/fill layer whose key input draws no picture is not drawn.
+One-click auto key is a
 client-side computation applied through the existing key edit, so it needs
 no wire change: `fm_ui_model::auto_key` reads a layer input's picture
 deterministically (integer-only, subsampled to at most 65,536 pixels),
@@ -3513,8 +3775,9 @@ options it keeps the layer's clip, choke, edge softness, light wrap, and
 matte (`freemix-cli` e2e test against a fake daemon, checked by hand against
 a simulated `freemixd`). Remaining gaps: the `fm-compositor` border/region
 auto key remains a separate CPU
-reference; key/fill is not tied to paired SDI or OMT fill and key inputs,
-and a Scene cannot be a key input; garbage mattes feather up to 64 pixels
+reference; key/fill is not tied to paired SDI or OMT fill and key inputs
+(a Scene input or alias can be a key input, with scene cycles refused);
+garbage mattes feather up to 64 pixels
 to each side (Protocol 2.115, schema 87: an 81-point integer grid per
 pixel, clamped to the layer, so the native compositor matches the CPU
 reference exactly, checked by `native_keys` on llvmpipe), and their points,
@@ -3878,13 +4141,29 @@ removal uses it, so the destination returns to its old place, live, after a
 journal replay, and in the saved project. A native process test covers
 this; before the fix it came back last.
 
+Protocol 2.195 (schema 117) adds SRT destination connection modes. An
+`srt://` destination persists `srt_mode` as `caller`, `listener`, or
+`rendezvous` (default `caller`) alongside its latency and optional
+passphrase; the model, wire codec, persistence, engine, control layer, CLI
+(`--srt-mode` on `stream-add`/`stream-update`, and on `remote-stream-set`
+with omitted mode kept), Studio destination dialog, and both daemons carry
+it. The native sink passes the authored mode to `FFmpeg`/libsrt as `-mode`
+with the same latency, encryption, secret-preset, reconnect, and masking
+rules. A real `ffmpeg` integration exercises both a caller destination into
+a listener receiver and a listener destination accepting a real caller as
+non-empty MPEG-TS with H.264/AAC; rendezvous mode is covered by model, wire,
+engine, CLI, UI, native option mapping, and sink argument tests. A
+single-host loopback pair cannot resolve libsrt's rendezvous cookie contest,
+so no loopback rendezvous receiver test is claimed.
+
 Remaining gaps:
 - on Windows the SRT passphrase, RTMP key, and SRT stream ID still reach
   the `ffmpeg` child's command line (on Unix the child reads them with
   `-fpre /dev/stdin`: the URL keeps only scheme and authority, the key
   travels as `rtmp_app`/`rtmp_playpath` split as `ffmpeg` splits the path,
   or as `streamid`, except an SRT stream ID holding `%` or `+`);
-- there is no SRT listener or rendezvous output, and no SRT link
+- rendezvous output has option and argument coverage only (no real
+  two-host receiver test on this host), and there are no SRT link
   statistics for destinations;
 - a running destination must be stopped before it can be edited;
 - there is no per-destination encoder override beyond bitrate;
@@ -3900,8 +4179,11 @@ listener, and rendezvous modes (listener stream-ID selection, rendezvous peer
 checks), validated latency, encryption, and reconnect settings, secret
 references redacted from debug output, bounded reconnect backoff, bounded
 packet queues, and RTT/loss/retransmit/bandwidth/queue-drop statistics. No
-other crate uses it yet. The only real SRT path is the FFmpeg output sink in
-caller mode, verified against a real listener as MPEG-TS with H.264/AAC.
+other crate uses it yet. The FFmpeg output sink carries the authored caller,
+listener, or rendezvous mode (Protocol 2.195); caller and listener modes are
+verified against real `ffmpeg` peers as MPEG-TS with H.264/AAC, while a
+single-host loopback pair cannot resolve libsrt's rendezvous cookie contest,
+so rendezvous is covered by option and argument tests only.
 SRT input now runs through the network stream input (see the IN-015
 boundary below): a `srt://` stream input (schema 46, Protocol 2.49) is a
 caller, listener, or rendezvous with a receive latency (20–8000 ms), an
@@ -3938,7 +4220,8 @@ that no receiver argv in `/proc` holds it.
 Remaining gaps: SRT link statistics (RTT, loss, retransmits) are not
 reported, since the `ffmpeg` CLI does not expose them (status keeps
 bitrate, buffer, dropped and late frames, and reconnects); `fm-io-srt` is
-still unused; no SRT listener or rendezvous output; tests skip without `libsrt` unless
+still unused; SRT output rendezvous has option and argument coverage only,
+not a real two-host receiver test; tests skip without `libsrt` unless
 `FM_REQUIRE_FFMPEG_SRT=1`; not verified on Windows or macOS or at UHD, so
 `IN-017` remains planned.
 
@@ -6634,7 +6917,13 @@ reducer with realized-state program/preview/idle lights (both sides of an
 active manual transition count as on air), an offline state that never shows
 stale red, capped exponential reconnect, heartbeat and sync timeouts, terminal
 handling of role denial and protocol mismatch, and permission-gated
-full-screen, Preview, and Cut shortcuts. The `freemixd` WebSocket gateway serves
+full-screen, Preview, and Cut shortcuts. The page and model carry the
+realized Fade-to-Black phase (shown while Program is not cleanly live) and
+require a confirming second Cut press within 2.5 seconds, with any other
+command, disconnect, or timeout disarming it. The page also draws the
+low-rate Program monitor from the Web monitor feed (assembling in-order
+`monitor_frame` parts, decoding three- or four-channel QOI, badging
+`SIMULATED` or `NATIVE`, and clearing on reconnect). The `freemixd` WebSocket gateway serves
 a self-contained `/tally` page with `no-store`, strict CSP, `nosniff`, and
 frame-denial headers. Because browsers cannot set `Authorization`, the page
 presents the same `FREEMIXD_WEB_TOKEN` as a `freemix.bearer.<base64url>`
@@ -6707,11 +6996,11 @@ was made is left out of the leaf), HSTS covers names only (browsers
 ignore it for addresses), Android Chrome may not resolve `.local`
 names, the fingerprint in the QR link is that of the current leaf (a
 reissue changes it), and pairing expiry is tested with an injected clock;
-Web peers
-receive no monitor frames, so there is no low-latency web preview; the page's
-JavaScript duplicates the Rust model and is checked by page-source, wire, and
-`node --check` tests and screenshots, not an automated browser test; and FTB, audio
-tally, and Cut confirmation are not modelled on the tally page.
+Web peers with `view_status` now receive low-rate monitor frames through the
+Web feed for the operator page's monitors and the tally page's Program
+monitor; the pages' JavaScript duplicates
+the Rust model and is checked by page-source, wire, and `node --check` tests
+and screenshots, not an automated browser test.
 
 The same gateway also serves a phone and tablet operator page at
 `/operator` (no protocol change; it pins the current protocol), with the tally page's
@@ -6733,13 +7022,24 @@ strip is unchanged, and an `audio_group_solo` event resynchronizes. Markup
 uses labelled sections, live status regions, `aria-pressed` toggles, and
 key shortcuts (`C`, `A`, `B`, `1`-`9`). `freemix-web`'s `OperatorSurface`
 is the transport-free model of the gating, disabled reasons, commands, and
-badges that the page mirrors. The tally page now reads only the label of an
+badges that the page mirrors. The operator page's Overlays and Stingers
+section shows a key per configured overlay channel (taking its configured
+source on air, or taking the channel off) and a key per configured Stinger
+slot (firing the current transition duration), gated by the transition
+permission and each control's source/readiness; it parses the snapshot and
+`stinger_slots_changed`/`title_changed` overlay records and sends the exact
+`overlay_take`, `overlay_off`, and `stinger` payloads. It also shows one key
+per title from the snapshot summaries and following `title_state` records,
+taking an off-air title on air on the selected overlay channel with
+`title_take` at its field revision or taking a shown title off with
+`title_off_air`; Cut needs a second press within 2.5 seconds (any other
+command or timeout disarms it) before sending `cut`. A Monitors section
+draws low-rate Preview and Program frames from the Web monitor feed (at most
+5 Hz per tap, assembled from `monitor_frame` parts and decoded from QOI,
+badged SIMULATED or NATIVE). The tally page now reads only the label of an
 input's `id~name~lifecycle` entry (it showed the lifecycle suffix).
-Remaining operator gaps: no monitor video or per-input meters for Web peers
-(Protocol 2.66 below adds Master meters and realized recorder and
-destination status), no stinger, overlay, or title keys, no Cut confirmation,
-and the pages are
-verified by page-source and wire tests plus headless-Chromium screenshots
+Remaining operator gaps: the pages are verified by page-source and wire
+tests plus headless-Chromium screenshots
 (`docs/progress/web-operator-*.png`, `docs/progress/web-tally-*.png`), not by
 an automated browser test. `RC-014` remains planned.
 
@@ -7377,7 +7677,12 @@ network stream input through the receiver and converts BGRA, UYVY, or NV12
 pictures to program RGBA and stereo audio (Protocol 2.121); a stream
 destination with `stream_protocol=omt` binds an OMT sender and publishes the
 same raw Program pair after converting it to BGRA and planar audio
-(Protocol 2.122); no discovery catalogue entry is wired yet; a corrupt
+(Protocol 2.122). A published OMT destination advertises itself on
+`_omt._tcp` DNS-SD as `HOSTNAME (destination name)` while its sender is
+bound and withdraws when it stops or disconnects; the host name is the
+sanitized local machine label, and `OmtSink` advertises the same way when its
+configuration names a host. The daemon does not bind the TCP
+discovery-server registry yet. A corrupt
 payload with an intact declared length is skipped as a dropped frame so the
 stream continues; VMX-compressed frames and hardware certification remain. FreeMix's plugin
 SDK is `fm-plugin-api` with the `fm-plugin-host` sandbox (manifest,

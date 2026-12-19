@@ -20,9 +20,8 @@ use egui::{
     StrokeKind, Ui, Vec2, pos2,
 };
 use fm_protocol::{
-    AudioChannels, GiveUp, NetworkStreamConfig, NetworkStreamEntry, NetworkStreamError,
-    NetworkStreamSettings, NetworkStreamState, NetworkStreamStatus, RtspTransport, SrtKeyLength,
-    StallSlate, StreamMode, StreamProtocol, validate_stream_url,
+    AudioChannels, NetworkStreamStatus, RtspTransport, SrtKeyLength, StallSlate, StreamMode,
+    StreamProtocol,
 };
 use fm_types::network_stream::{
     MAX_JITTER_BUFFER_MS, MAX_RECONNECT_ATTEMPTS, MAX_RECONNECT_BACKOFF_MS, MAX_SRT_LATENCY_MS,
@@ -35,220 +34,13 @@ use crate::input_catalogue::kind_key;
 use crate::l10n::{Arg, Locale, Msg};
 use crate::theme::{AMBER, ERROR, muted_color, section_label, text_dim_color};
 
-/// Which collapsed "Advanced" groups of the stream form are open.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StreamAdvanced {
-    /// Source: the audio channels.
-    pub(crate) source: bool,
-    /// Connection: the jitter buffer, SRT stream ID, and key length.
-    pub(crate) connection: bool,
-    /// Recovery: the retry waits and the timeout.
-    pub(crate) recovery: bool,
-}
-
-/// Which secret fields show what was typed; every one is masked until its
-/// eye key is pressed.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StreamReveal {
-    /// The password in the URL's `user:password@` part.
-    pub(crate) url: bool,
-    pub(crate) stream_key: bool,
-    pub(crate) passphrase: bool,
-}
-
-/// The stream form of the Add input dialog. `Debug` masks the typed stream
-/// key and passphrase.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub(crate) struct NetworkStreamDraft {
-    pub(crate) url: String,
-    pub(crate) settings: NetworkStreamSettings,
-    /// Reconnect attempts before the input fails; zero never gives up.
-    pub(crate) give_up_after: u32,
-    /// RTMP stream key; empty for none.
-    pub(crate) stream_key: String,
-    /// SRT passphrase; empty for no encryption.
-    pub(crate) passphrase: String,
-    /// SRT stream ID; empty for none.
-    pub(crate) stream_id: String,
-    pub(crate) advanced: StreamAdvanced,
-    pub(crate) reveal: StreamReveal,
-}
-
-impl std::fmt::Debug for NetworkStreamDraft {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mask = |secret: &str| if secret.is_empty() { "" } else { "***" };
-        formatter
-            .debug_struct("NetworkStreamDraft")
-            .field("url", &self.url)
-            .field("settings", &self.settings)
-            .field("give_up_after", &self.give_up_after)
-            .field("stream_key", &mask(&self.stream_key))
-            .field("passphrase", &mask(&self.passphrase))
-            .field("stream_id", &self.stream_id)
-            .field("advanced", &self.advanced)
-            .field("reveal", &self.reveal)
-            .finish()
-    }
-}
-
-/// The stream form field a validation problem belongs to, so the problem
-/// shows under that field.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StreamField {
-    Url,
-    Transport,
-    Mode,
-    StreamKey,
-    Passphrase,
-    StreamId,
-    Latency,
-    Jitter,
-    /// The first and longest retry waits, which are checked together.
-    Backoff,
-    GiveUp,
-    Timeout,
-}
-
-impl StreamField {
-    /// The field's label, as the form shows it.
-    pub(crate) const fn label(self) -> Msg {
-        match self {
-            Self::Url => Msg::NsUrl,
-            Self::Transport => Msg::NsTransport,
-            Self::Mode => Msg::NsMode,
-            Self::StreamKey => Msg::NsStreamKey,
-            Self::Passphrase => Msg::NsPassphrase,
-            Self::StreamId => Msg::NsStreamId,
-            Self::Latency => Msg::NsLatency,
-            Self::Jitter => Msg::NsJitter,
-            Self::Backoff => Msg::NsBackoffMax,
-            Self::GiveUp => Msg::NsGiveUp,
-            Self::Timeout => Msg::NsTimeout,
-        }
-    }
-}
-
-/// Why the daemon would refuse a form, and the field to fix.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct FieldProblem<F> {
-    pub(crate) field: F,
-    /// An English catalog reason.
-    pub(crate) reason: &'static str,
-    /// The field is merely not filled in yet (no URL typed, no device
-    /// chosen): a prompt, not an error, so it is not marked in red.
-    pub(crate) prompt: bool,
-}
-
-impl<F> FieldProblem<F> {
-    pub(crate) const fn error(field: F, reason: &'static str) -> Self {
-        Self {
-            field,
-            reason,
-            prompt: false,
-        }
-    }
-
-    pub(crate) const fn prompt(field: F, reason: &'static str) -> Self {
-        Self {
-            field,
-            reason,
-            prompt: true,
-        }
-    }
-}
-
-impl NetworkStreamDraft {
-    /// The configuration the form describes, or why the daemon would refuse
-    /// it (an English catalog reason). Only the fields of the URL's
-    /// protocol are kept: a stream key typed for an `rtmp://` URL is not
-    /// sent once the URL becomes `srt://`.
-    pub(crate) fn config(&self) -> Result<NetworkStreamConfig, &'static str> {
-        self.checked().map_err(|problem| problem.reason)
-    }
-
-    /// [`Self::config`], with the field each problem belongs to.
-    pub(crate) fn checked(&self) -> Result<NetworkStreamConfig, FieldProblem<StreamField>> {
-        let url = self.url.trim();
-        if url.is_empty() {
-            return Err(FieldProblem::prompt(
-                StreamField::Url,
-                Msg::NsReasonUrlEmpty.en(),
-            ));
-        }
-        let protocol = self.protocol();
-        let mut settings = self.settings;
-        settings.reconnect.give_up =
-            core::num::NonZeroU32::new(self.give_up_after).map_or(GiveUp::Never, GiveUp::After);
-        let field = |wanted: StreamProtocol, value: &str| {
-            (protocol == Some(wanted) && !value.is_empty()).then(|| value.to_owned())
-        };
-        let config = NetworkStreamConfig {
-            url: url.to_owned(),
-            settings,
-            stream_id: field(StreamProtocol::Srt, &self.stream_id),
-            stream_key: field(StreamProtocol::Rtmp, &self.stream_key),
-            passphrase: field(StreamProtocol::Srt, &self.passphrase),
-        };
-        config.validate().map_err(|error| {
-            let (field, reason) = match error {
-                NetworkStreamError::InvalidUrl => (StreamField::Url, Msg::NsReasonUrlInvalid),
-                NetworkStreamError::UnsupportedScheme => {
-                    (StreamField::Url, Msg::RsnUnsupportedScheme)
-                }
-                NetworkStreamError::ListenPort => (StreamField::Url, Msg::NsReasonListenPort),
-                NetworkStreamError::TransportNotRtsp => {
-                    (StreamField::Transport, Msg::NsReasonTransport)
-                }
-                NetworkStreamError::Backoff => (StreamField::Backoff, Msg::NsReasonBackoff),
-                NetworkStreamError::JitterBuffer => (StreamField::Jitter, Msg::NsReasonSettings),
-                NetworkStreamError::GiveUp => (StreamField::GiveUp, Msg::NsReasonSettings),
-                NetworkStreamError::Timeout => (StreamField::Timeout, Msg::NsReasonSettings),
-                NetworkStreamError::Latency => (StreamField::Latency, Msg::NsReasonSettings),
-                NetworkStreamError::ModeUnsupported => (StreamField::Mode, Msg::NsReasonMode),
-                NetworkStreamError::StreamKey => (StreamField::StreamKey, Msg::NsReasonStreamKey),
-                NetworkStreamError::Passphrase => {
-                    (StreamField::Passphrase, Msg::NsReasonPassphrase)
-                }
-                NetworkStreamError::StreamId => (StreamField::StreamId, Msg::NsReasonStreamId),
-            };
-            FieldProblem::error(field, reason.en())
-        })?;
-        Ok(config)
-    }
-
-    /// The protocol the URL names, if it is a valid stream URL.
-    fn protocol(&self) -> Option<StreamProtocol> {
-        validate_stream_url(self.url.trim()).ok()
-    }
-}
-
-/// The byte range of the password in a URL's `user:password@` part, if it
-/// has a non-empty one.
-pub(crate) fn url_password(url: &str) -> Option<core::ops::Range<usize>> {
-    let start = url.find("://")? + 3;
-    let rest = &url[start..];
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
-    let at = authority.rfind('@')?;
-    let colon = authority[..at].find(':')?;
-    (colon + 1 < at).then(|| start + colon + 1..start + at)
-}
-
-/// `url` with the password of its `user:password@` part masked character
-/// by character, so the text keeps its length and the cursor its place.
-pub(crate) fn mask_url_password(url: &str) -> String {
-    let Some(range) = url_password(url) else {
-        return url.to_owned();
-    };
-    url.char_indices()
-        .map(|(index, c)| {
-            if range.contains(&index) {
-                egui::epaint::text::PASSWORD_REPLACEMENT_CHAR
-            } else {
-                c
-            }
-        })
-        .collect()
-}
+pub(crate) use fm_ui_model::network_stream_workflow::{
+    FieldProblem, NetworkStreamDraft, StreamAdvanced, StreamField, mask_url_password,
+    stream_details, url_password,
+};
+use fm_ui_model::network_stream_workflow::{
+    StreamBadgeTone, stream_badge as stream_badge_presentation,
+};
 
 /// Height of one caption line under a field.
 fn hint_height(ui: &Ui) -> f32 {
@@ -961,125 +753,16 @@ fn number_row(
 /// The tile badge for a stream status: its text and colour, or `None`
 /// while nothing receives the stream (idle).
 pub(crate) fn stream_badge(l: Locale, status: &NetworkStreamStatus) -> Option<(String, Color32)> {
-    Some(match status.state {
-        NetworkStreamState::Idle => return None,
-        NetworkStreamState::Connecting => (l.text(Msg::ConnConnecting).to_owned(), muted_color()),
-        NetworkStreamState::Listening => (l.text(Msg::NsBadgeListening).to_owned(), muted_color()),
-        NetworkStreamState::Buffering => (l.text(Msg::NsBadgeBuffering).to_owned(), AMBER),
-        NetworkStreamState::Live => (l.text(Msg::Live).to_owned(), Color32::from_rgb(30, 150, 70)),
-        NetworkStreamState::Stalled => (l.text(Msg::NsBadgeStalled).to_owned(), AMBER),
-        NetworkStreamState::Reconnecting { attempt, .. } => (
-            l.format(
-                Msg::NsBadgeReconnecting,
-                &[("attempt", Arg::from(u64::from(attempt)))],
-            ),
-            AMBER,
-        ),
-        NetworkStreamState::Failed => (l.text(Msg::ConnFailed).to_owned(), ERROR),
-    })
-}
-
-/// The tile tooltip line for a network stream input: the tile help stays
-/// within its four lines, so the details share one.
-pub(crate) fn stream_details(l: Locale, entry: &NetworkStreamEntry) -> String {
-    let status = &entry.status;
-    let state = stream_badge(l, status)
-        .map_or_else(|| l.text(Msg::NsBadgeIdle).to_owned(), |(text, _)| text);
-    let mut lines = vec![
-        l.format(
-            Msg::NsDetailStream,
-            &[
-                ("url", Arg::Str(&entry.config.url)),
-                ("state", Arg::Str(&state)),
-            ],
-        ),
-        l.format(
-            Msg::NsDetailRates,
-            &[
-                ("kbps", Arg::from(status.bitrate_bps / 1_000)),
-                ("buffer", Arg::from(u64::from(status.buffer_ms))),
-            ],
-        ),
-        l.format(
-            Msg::NsDetailCounters,
-            &[
-                ("dropped", Arg::from(status.dropped_frames)),
-                ("late", Arg::from(status.late_frames)),
-                ("reconnects", Arg::from(u64::from(status.reconnects))),
-            ],
-        ),
-    ];
-    if let Some(connection) = connection_details(l, &entry.config) {
-        lines.insert(1, connection);
-    }
-    if status.source_channels > 0 {
-        let hearing = match entry.config.settings.audio.first_channel() {
-            None => l.text(Msg::NsAudioMix).to_owned(),
-            Some(_) => entry.config.settings.audio.token().to_owned(),
-        };
-        lines.push(l.format(
-            Msg::NsDetailAudio,
-            &[
-                ("count", Arg::from(u64::from(status.source_channels))),
-                ("pair", Arg::Str(&hearing)),
-            ],
-        ));
-    }
-    if let NetworkStreamState::Reconnecting { next_in_ms, .. } = status.state {
-        lines.push(l.format(
-            Msg::NsDetailNextAttempt,
-            &[("seconds", Arg::from(u64::from(next_in_ms.div_ceil(1_000))))],
-        ));
-    }
-    if let Some(error) = &status.last_error {
-        lines.push(l.format(Msg::CardLastError, &[("error", Arg::Str(error))]));
-    }
-    lines.join(" · ")
-}
-
-/// The RTMP or SRT connection line of the tile tooltip: the mode, and for
-/// SRT the latency and encryption; `None` for other protocols.
-fn connection_details(l: Locale, config: &NetworkStreamConfig) -> Option<String> {
-    let protocol = validate_stream_url(&config.url).ok()?;
-    let settings = &config.settings;
-    let mode = l.text(match settings.mode {
-        StreamMode::Caller => Msg::NsModeCaller,
-        StreamMode::Listener => Msg::NsModeListener,
-        StreamMode::Rendezvous => Msg::NsModeRendezvous,
-    });
-    match protocol {
-        StreamProtocol::Rtmp => Some(l.format(
-            Msg::NsDetailRtmp,
-            &[
-                ("mode", Arg::Str(mode)),
-                (
-                    "key",
-                    Arg::Str(l.text(if config.stream_key.is_some() {
-                        Msg::NsDetailKeySet
-                    } else {
-                        Msg::NsDetailKeyNone
-                    })),
-                ),
-            ],
-        )),
-        StreamProtocol::Omt => Some(l.text(Msg::NsDetailOmt).to_owned()),
-        StreamProtocol::Srt => {
-            let encryption = if config.passphrase.is_some() {
-                format!("AES-{}", u32::from(settings.key_length.bytes()) * 8)
-            } else {
-                l.text(Msg::NsDetailUnencrypted).to_owned()
-            };
-            Some(l.format(
-                Msg::NsDetailSrt,
-                &[
-                    ("mode", Arg::Str(mode)),
-                    ("latency", Arg::from(u64::from(settings.latency_ms))),
-                    ("encryption", Arg::Str(&encryption)),
-                ],
-            ))
-        }
-        _ => None,
-    }
+    let (text, tone) = stream_badge_presentation(l, status)?;
+    Some((
+        text,
+        match tone {
+            StreamBadgeTone::Muted => muted_color(),
+            StreamBadgeTone::Live => Color32::from_rgb(30, 150, 70),
+            StreamBadgeTone::Pending => AMBER,
+            StreamBadgeTone::Fault => ERROR,
+        },
+    ))
 }
 
 /// Paints the stream badge in the picture's bottom trailing corner.
@@ -1115,7 +798,9 @@ pub(crate) fn paint_corner_badge(painter: &Painter, thumb: Rect, text: String, c
 
 #[cfg(test)]
 mod tests {
+    use fm_protocol::{GiveUp, NetworkStreamConfig, NetworkStreamEntry, NetworkStreamState};
     use fm_ui_model::i18n::Language;
+    use fm_ui_model::network_stream_workflow::connection_details;
 
     use super::*;
 

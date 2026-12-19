@@ -88,6 +88,7 @@ fn snapshot(project_id: ProjectId, revision: u64) -> ProjectSnapshot {
         fade_to_black_output_durations: Vec::new(),
         fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
         safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+        scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
         logical_outputs: Vec::new(),
         secondary_mixes: Vec::new(),
         secondary_mix_states: Vec::new(),
@@ -1329,6 +1330,7 @@ fn stream_target_entry(value: u128, name: &str, has_key: bool) -> fm_protocol::S
             video_bitrate_kbps: 6_000,
             reconnect: fm_protocol::StreamReconnect::DEFAULT,
             srt_latency_ms: None,
+            srt_mode: None,
         },
         has_key,
         ladder_rungs: 0,
@@ -2078,6 +2080,7 @@ mod titles {
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -4679,5 +4682,627 @@ fn send_state_records_complete_the_snapshot_and_carry_levels_and_taps() {
     assert_eq!(
         model.apply_audio_strip_send_state(record(7, 2, pre)),
         Err(ModelError::AudioStripSendStateMismatch)
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one deterministic fixture exercises every failure gate
+fn switching_fixture_is_identical_across_saturation_stale_denial_disconnect_and_resume() {
+    use crate::command_queue::PendingQueue;
+    use crate::switching::{
+        ControlGate, ControlPermission, Refusal, SessionPermissions, StudioConnectionStatus,
+        SwitchingIntent, coalesce_adjacent,
+    };
+    use fm_protocol::CommandPayload;
+
+    type FixtureResult = (
+        Vec<CommandPayload>,
+        usize,
+        Vec<Refusal>,
+        BusSelection,
+        BusSelection,
+        Vec<CommandId>,
+        Revision,
+    );
+
+    #[allow(clippy::too_many_lines)] // one deterministic fixture sequence
+    fn run() -> FixtureResult {
+        let project_id = project(10);
+        let mut model = ClientModel::new(project_id);
+        model.install_snapshot(snapshot(project_id, 1)).unwrap();
+        let view = model.view().unwrap();
+        let gate = ControlGate::from_switcher(
+            StudioConnectionStatus::Ready,
+            Some(&view),
+            SessionPermissions::all(),
+        );
+        let inputs = Some(view.inputs.as_slice());
+        let mut queue = PendingQueue::new(2);
+        let mut refusals = Vec::new();
+        let mut saturation_rejections = 0;
+        for intent in [
+            SwitchingIntent::SelectPreview(input(3)),
+            SwitchingIntent::Cut,
+            SwitchingIntent::Fade {
+                duration_frames: 25,
+            },
+        ] {
+            match gate.resolve(inputs, intent) {
+                Ok(intent) => {
+                    if queue.push_with(intent, coalesce_adjacent).is_err() {
+                        saturation_rejections += 1;
+                    }
+                }
+                Err(refusal) => refusals.push(refusal),
+            }
+        }
+        let payloads = queue
+            .drain()
+            .map(SwitchingIntent::command_payload)
+            .collect::<Vec<_>>();
+
+        model
+            .track_command(
+                CommandId::new("preview-3"),
+                Some(OptimisticChange::DesiredPreview(input(3))),
+            )
+            .unwrap();
+        assert_eq!(model.state().unwrap().switcher().desired.preview, input(2));
+        assert_eq!(model.view().unwrap().switcher.desired.preview, input(3));
+        model
+            .reconcile_command(&CommandResult::Accepted {
+                id: "preview-3".into(),
+                revision: 2,
+                scheduled_frame: None,
+            })
+            .unwrap();
+        let identity = model.reconnect_cursor().unwrap().engine.clone();
+        model
+            .apply_event(event(
+                project_id,
+                identity,
+                2,
+                desired(BusSelection::new(input(1), input(3))),
+            ))
+            .unwrap();
+        assert_eq!(model.pending_commands(), []);
+        assert_eq!(model.view().unwrap().switcher.desired.preview, input(3));
+
+        // A stale revision is refused without changing authoritative state.
+        let before_stale = model.state().unwrap().clone();
+        assert!(matches!(
+            model.install_snapshot(snapshot(project_id, 1)),
+            Err(ModelError::OutOfOrder { .. })
+        ));
+        assert_eq!(model.state().unwrap(), &before_stale);
+
+        // Permission denial and disconnect both refuse before any command.
+        let current = model.view().unwrap();
+        let denied = ControlGate::from_switcher(
+            StudioConnectionStatus::Ready,
+            Some(&current),
+            SessionPermissions {
+                select_preview: false,
+                transition: true,
+                ..SessionPermissions::none()
+            },
+        );
+        assert_eq!(
+            denied.resolve(
+                Some(current.inputs.as_slice()),
+                SwitchingIntent::SelectPreview(input(1))
+            ),
+            Err(Refusal::PermissionDenied(ControlPermission::SelectPreview))
+        );
+        let disconnected = ControlGate::from_switcher(
+            StudioConnectionStatus::Backoff,
+            Some(&current),
+            SessionPermissions::all(),
+        );
+        assert_eq!(
+            disconnected.resolve(Some(current.inputs.as_slice()), SwitchingIntent::Cut),
+            Err(Refusal::NotReady)
+        );
+
+        // A snapshot resumption reconciles an accepted pending command.
+        model.track_command(CommandId::new("cut-3"), None).unwrap();
+        model
+            .reconcile_command(&CommandResult::Accepted {
+                id: "cut-3".into(),
+                revision: 3,
+                scheduled_frame: None,
+            })
+            .unwrap();
+        let installed = model.install_snapshot(snapshot(project_id, 3)).unwrap();
+        let view = model.view().unwrap();
+        (
+            payloads,
+            saturation_rejections,
+            refusals,
+            view.switcher.desired,
+            view.switcher.realized,
+            installed.reconciled_commands,
+            view.cursor.revision,
+        )
+    }
+
+    let first = run();
+    let second = run();
+    assert_eq!(first, second);
+    assert_eq!(
+        first.0,
+        vec![
+            CommandPayload::SelectPreview {
+                input: WireInputId::from_domain(input(3))
+            },
+            CommandPayload::Cut
+        ]
+    );
+    assert_eq!(first.1, 1);
+    assert_eq!(first.2, Vec::new());
+    assert_eq!(first.3, BusSelection::new(input(1), input(2)));
+    assert_eq!(first.5, vec![CommandId::new("cut-3")]);
+    assert_eq!(first.6, Revision::new(3));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one deterministic fixture exercises every failure gate
+fn fade_to_black_and_manual_t_bar_fixture_is_deterministic() {
+    use crate::command_queue::PendingQueue;
+    use crate::fade_to_black::{
+        FadeToBlackGate, FadeToBlackIntent, coalesce_adjacent as coalesce_fade,
+    };
+    use crate::manual_transition::{
+        ManualTransitionGate, ManualTransitionIntent, coalesce_adjacent as coalesce_manual,
+    };
+    use crate::switching::{
+        ControlGate, ControlPermission, Refusal, SessionPermissions, StudioConnectionStatus,
+    };
+    use fm_protocol::{CommandPayload, ManualTransitionKind, ManualTransitionPosition};
+
+    type FixtureResult = (
+        Vec<CommandPayload>,
+        usize,
+        Vec<Refusal>,
+        bool,
+        bool,
+        FadeToBlackIntent,
+    );
+
+    #[allow(clippy::too_many_lines)] // one deterministic fixture sequence
+    fn run() -> FixtureResult {
+        let project_id = project(10);
+        let mut model = ClientModel::new(project_id);
+        model.install_snapshot(snapshot(project_id, 1)).unwrap();
+        let view = model.view().unwrap();
+        let control = ControlGate::from_switcher(
+            StudioConnectionStatus::Ready,
+            Some(&view),
+            SessionPermissions::all(),
+        );
+        let fade_gate = FadeToBlackGate::from_control(control);
+        let manual_gate = ManualTransitionGate::from_control(control);
+        let desired_fade = Some(view.switcher.desired_fade_to_black);
+        let desired_manual = view.switcher.desired_manual_transition;
+        let mut refusals = Vec::new();
+
+        // Ordered Fade-to-Black commands saturate rather than coalesce.
+        let mut fade_queue = PendingQueue::new(1);
+        let fade = fade_gate
+            .resolve(
+                desired_fade,
+                FadeToBlackIntent::Set {
+                    active: true,
+                    duration_frames: 25,
+                },
+            )
+            .unwrap();
+        assert!(fade_queue.push_with(fade, coalesce_fade).is_ok());
+        let saturation_rejections = usize::from(
+            fade_queue
+                .push_with(
+                    FadeToBlackIntent::Set {
+                        active: true,
+                        duration_frames: 10,
+                    },
+                    coalesce_fade,
+                )
+                .is_err(),
+        );
+        let mut payloads = fade_queue
+            .drain()
+            .map(|intent| intent.command_payload(desired_fade).unwrap())
+            .collect::<Vec<_>>();
+
+        // Adjacent lever positions coalesce without crossing a start or
+        // terminal commit command.
+        let mut manual_queue = PendingQueue::new(3);
+        for intent in [
+            manual_gate
+                .resolve(
+                    desired_manual,
+                    ManualTransitionIntent::Start {
+                        kind: ManualTransitionKind::Fade,
+                    },
+                )
+                .unwrap(),
+            ManualTransitionIntent::SetPosition {
+                position: ManualTransitionPosition::new(1_000).unwrap(),
+            },
+        ] {
+            assert!(manual_queue.push_with(intent, coalesce_manual).is_ok());
+        }
+        assert!(
+            manual_queue
+                .push_with(
+                    ManualTransitionIntent::SetPosition {
+                        position: ManualTransitionPosition::new(2_500).unwrap(),
+                    },
+                    coalesce_manual,
+                )
+                .is_ok()
+        );
+        assert!(
+            manual_queue
+                .push_with(ManualTransitionIntent::Commit, coalesce_manual)
+                .is_ok()
+        );
+        payloads.extend(
+            manual_queue
+                .drain()
+                .map(ManualTransitionIntent::command_payload),
+        );
+
+        // Denial, disconnect and in-flight gates produce typed refusals.
+        let denied = ControlGate::from_switcher(
+            StudioConnectionStatus::Ready,
+            Some(&view),
+            SessionPermissions::none(),
+        );
+        refusals.push(
+            FadeToBlackGate::from_control(denied)
+                .resolve(
+                    desired_fade,
+                    FadeToBlackIntent::Set {
+                        active: true,
+                        duration_frames: 25,
+                    },
+                )
+                .unwrap_err(),
+        );
+        refusals.push(
+            ManualTransitionGate::from_control(denied)
+                .resolve(
+                    desired_manual,
+                    ManualTransitionIntent::Start {
+                        kind: ManualTransitionKind::Fade,
+                    },
+                )
+                .unwrap_err(),
+        );
+        let disconnected = ControlGate::from_switcher(
+            StudioConnectionStatus::Backoff,
+            Some(&view),
+            SessionPermissions::all(),
+        );
+        refusals.push(
+            FadeToBlackGate::from_control(disconnected)
+                .base_refusal()
+                .unwrap(),
+        );
+        refusals.push(
+            ManualTransitionGate::from_control(disconnected)
+                .start_refusal()
+                .unwrap(),
+        );
+        let manual_in_flight = FadeToBlackGate {
+            manual_transition_in_flight: true,
+            ..fade_gate
+        };
+        refusals.push(
+            manual_in_flight
+                .resolve(
+                    desired_fade,
+                    FadeToBlackIntent::Set {
+                        active: true,
+                        duration_frames: 25,
+                    },
+                )
+                .unwrap_err(),
+        );
+        let timed = FadeToBlackGate {
+            transition_in_flight: true,
+            ..fade_gate
+        };
+        let timed_fade_available = timed
+            .resolve(
+                desired_fade,
+                FadeToBlackIntent::Set {
+                    active: true,
+                    duration_frames: 25,
+                },
+            )
+            .is_ok();
+        refusals.push(
+            timed
+                .resolve(
+                    desired_fade,
+                    FadeToBlackIntent::Toggle {
+                        duration_frames: 25,
+                    },
+                )
+                .unwrap_err(),
+        );
+        let timed_manual_blocked = ManualTransitionGate {
+            transition_in_flight: true,
+            ..manual_gate
+        }
+        .resolve(
+            desired_manual,
+            ManualTransitionIntent::Start {
+                kind: ManualTransitionKind::Fade,
+            },
+        )
+        .is_err();
+
+        // A later authoritative event moves the confirmed Fade-to-Black
+        // desired target, so a toggle resolves from the latest state.
+        let identity = model.reconnect_cursor().unwrap().engine.clone();
+        let mut black = view.clone();
+        black.switcher.desired_fade_to_black.target_active = true;
+        model
+            .apply_event(event(
+                project_id,
+                identity,
+                2,
+                DurableChange::DesiredSwitcher {
+                    selection: black.switcher.desired,
+                    manual_transition: desired_manual,
+                    fade_to_black: black.switcher.desired_fade_to_black,
+                    overlays: black.desired_overlays.clone(),
+                    input_audio_strips: black.input_audio_strips.clone(),
+                },
+            ))
+            .unwrap();
+        let latest = model.view().unwrap();
+        let toggle = FadeToBlackGate::from_control(ControlGate::from_switcher(
+            StudioConnectionStatus::Ready,
+            Some(&latest),
+            SessionPermissions::all(),
+        ))
+        .resolve(
+            Some(latest.switcher.desired_fade_to_black),
+            FadeToBlackIntent::Toggle {
+                duration_frames: 25,
+            },
+        )
+        .unwrap();
+
+        (
+            payloads,
+            saturation_rejections,
+            refusals,
+            timed_fade_available,
+            timed_manual_blocked,
+            toggle,
+        )
+    }
+
+    let first = run();
+    let second = run();
+    assert_eq!(first, second);
+    assert_eq!(first.1, 1);
+    assert_eq!(
+        first.0,
+        vec![
+            CommandPayload::FadeToBlack {
+                active: true,
+                duration_frames: 25,
+            },
+            CommandPayload::StartManualTransition {
+                kind: ManualTransitionKind::Fade,
+            },
+            CommandPayload::SetManualTransitionPosition {
+                position: ManualTransitionPosition::new(2_500).unwrap(),
+            },
+            CommandPayload::CommitManualTransition,
+        ]
+    );
+    assert_eq!(
+        first.2,
+        vec![
+            Refusal::PermissionDenied(ControlPermission::Transition),
+            Refusal::PermissionDenied(ControlPermission::Transition),
+            Refusal::NotReady,
+            Refusal::NotReady,
+            Refusal::ManualTransitionInFlight,
+            Refusal::TransitionInFlight,
+        ]
+    );
+    assert!(first.3);
+    assert!(first.4);
+    assert_eq!(
+        first.5,
+        FadeToBlackIntent::Set {
+            active: false,
+            duration_frames: 25,
+        }
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one deterministic fixture exercises all four workflow modules
+fn input_overlay_playback_and_title_workflows_share_one_deterministic_fixture() {
+    use crate::input_workflow::{
+        InputGate, InputIntent, InputMoveDirection, InputRefusal, InputWorkflowState,
+    };
+    use crate::overlay_workflow::{OverlayGate, OverlayIntent, OverlayRefusal};
+    use crate::playback_workflow::{
+        PageIntent, PlaybackContext, PlaybackGate, PlaybackIntent, PlaybackRefusal,
+    };
+    use crate::switching::{
+        ControlGate, ControlPermission, Refusal, SessionPermissions, StudioConnectionStatus,
+    };
+    use crate::title_workflow::{
+        TitleGate, TitleIntent, TitleRefusal, TitleRequest, TitleRequestKind,
+    };
+    use fm_protocol::{CommandPayload, PagedNavigation, WireOverlayChannelId};
+
+    type FixtureResult = (
+        Vec<CommandPayload>,
+        TitleRequest,
+        InputRefusal,
+        OverlayRefusal,
+        PlaybackRefusal,
+        TitleRefusal,
+    );
+
+    #[allow(clippy::too_many_lines)] // one deterministic fixture sequence
+    fn run() -> FixtureResult {
+        let project_id = project(10);
+        let mut model = ClientModel::new(project_id);
+        model.install_snapshot(snapshot(project_id, 1)).unwrap();
+        let view = model.view().unwrap();
+        let control = ControlGate::new(
+            StudioConnectionStatus::Ready,
+            true,
+            SessionPermissions::all(),
+        );
+        let channel = WireOverlayChannelId::new(4).unwrap();
+        let mut payloads = Vec::new();
+
+        let input_intent = InputGate::from_control(control)
+            .resolve(
+                Some(&view),
+                &InputWorkflowState::new(),
+                InputIntent::Move {
+                    input: input(3),
+                    direction: InputMoveDirection::Up,
+                },
+            )
+            .unwrap();
+        payloads.push(input_intent.command_payload(Some(&view)).unwrap().unwrap());
+
+        let overlay_intent = OverlayIntent::TakeOverlay {
+            channel,
+            source: input(2),
+        };
+        let overlay_intent = OverlayGate::from_control(control)
+            .resolve(Some(&view), overlay_intent)
+            .unwrap();
+        payloads.push(overlay_intent.command_payload(Some(&view)).unwrap());
+
+        let playback_intent = PlaybackGate::from_control(control)
+            .resolve(
+                PlaybackContext::from_view(&view),
+                PlaybackIntent::from(PageIntent::new(input(1), PagedNavigation::Next)),
+            )
+            .unwrap();
+        payloads.push(playback_intent.command_payload(Some(&view)).unwrap());
+
+        let title_intent = TitleGate::from_control(control)
+            .resolve(
+                Some(&view),
+                TitleIntent::DiscardTitlePreview { input: input(2) },
+            )
+            .unwrap();
+        payloads.push(title_intent.command_payload(Some(&view)).unwrap());
+
+        let title_read = TitleGate::from_control(control)
+            .resolve(
+                Some(&view),
+                TitleIntent::RequestTitlePreviewState { input: input(2) },
+            )
+            .unwrap();
+        let request = title_read
+            .request_payload("title-read-1", Some(&view))
+            .unwrap();
+
+        let denied = ControlGate::new(
+            StudioConnectionStatus::Ready,
+            true,
+            SessionPermissions::none(),
+        );
+        let input_refusal = InputGate::from_control(denied)
+            .resolve(
+                Some(&view),
+                &InputWorkflowState::new(),
+                InputIntent::Rename {
+                    input: input(1),
+                    name: "Studio".into(),
+                },
+            )
+            .unwrap_err();
+        let overlay_refusal = OverlayGate::from_control(denied)
+            .resolve(Some(&view), overlay_intent)
+            .unwrap_err();
+        let playback_refusal = PlaybackGate::from_control(denied)
+            .resolve(
+                PlaybackContext::from_view(&view),
+                PlaybackIntent::from(PageIntent::new(input(1), PagedNavigation::Next)),
+            )
+            .unwrap_err();
+        let title_refusal = TitleGate::from_control(denied)
+            .resolve(
+                Some(&view),
+                TitleIntent::DiscardTitlePreview { input: input(2) },
+            )
+            .unwrap_err();
+
+        (
+            payloads,
+            request,
+            input_refusal,
+            overlay_refusal,
+            playback_refusal,
+            title_refusal,
+        )
+    }
+
+    let first = run();
+    let second = run();
+    assert_eq!(first, second);
+    assert_eq!(
+        first.0,
+        vec![
+            CommandPayload::ReorderInputs {
+                inputs: vec![
+                    WireInputId::from_domain(input(1)),
+                    WireInputId::from_domain(input(3)),
+                    WireInputId::from_domain(input(2)),
+                ],
+            },
+            CommandPayload::TakeOverlay {
+                channel: WireOverlayChannelId::new(4).unwrap(),
+                source: WireInputId::from_domain(input(2)),
+            },
+            CommandPayload::PageNavigate {
+                input: WireInputId::from_domain(input(1)),
+                navigation: PagedNavigation::Next,
+            },
+            CommandPayload::TitlePreview {
+                input: WireInputId::from_domain(input(2)),
+                operation: fm_protocol::TitlePreviewOperation::Discard,
+            },
+        ]
+    );
+    assert_eq!(first.1.kind(), TitleRequestKind::TitlePreviewState);
+    assert_eq!(first.1.request_id(), "title-read-1");
+    assert_eq!(first.1.input(), input(2));
+    assert_eq!(
+        first.2,
+        InputRefusal::Session(Refusal::PermissionDenied(ControlPermission::EditProject))
+    );
+    assert_eq!(
+        first.3,
+        OverlayRefusal::Session(Refusal::PermissionDenied(ControlPermission::Transition))
+    );
+    assert_eq!(
+        first.4,
+        PlaybackRefusal::Session(Refusal::PermissionDenied(ControlPermission::Transition))
+    );
+    assert_eq!(
+        first.5,
+        TitleRefusal::Session(Refusal::PermissionDenied(ControlPermission::EditProject))
     );
 }

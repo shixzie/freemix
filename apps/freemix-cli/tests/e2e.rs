@@ -181,6 +181,60 @@ impl FakeRemoteServer {
         Self { address, worker }
     }
 
+    /// Serves a Viewer snapshot carrying `settings` as the persisted scope
+    /// monitor session (SW-010, Protocol 2.193).
+    fn start_scope_monitor(settings: fm_protocol::WireScopeMonitorSettings) -> Self {
+        Self::start_test_peer(move |stream| {
+            let engine = EngineIdentity {
+                engine_id: "project-42".into(),
+                state_epoch: 1,
+                log_id: "fake-remote-log".into(),
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_handshake_request_viewer(read_message(&mut reader));
+            SNAPSHOT_SCOPE_MONITOR.with(|cell| *cell.borrow_mut() = Some(settings));
+            write_handshake_role(&mut writer, &engine, 0, Role::Viewer);
+        })
+    }
+
+    /// Serves a Viewer snapshot carrying one scene layout with its authored
+    /// flatten mode (SW-018, Protocol 2.197), then ends.
+    fn start_scene_flatten(
+        scene: fm_protocol::WireSceneId,
+        layout: fm_protocol::WireSceneLayout,
+    ) -> Self {
+        Self::start_test_peer(move |stream| {
+            let engine = EngineIdentity {
+                engine_id: "project-42".into(),
+                state_epoch: 1,
+                log_id: "fake-remote-log".into(),
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_handshake_request_viewer(read_message(&mut reader));
+            SNAPSHOT_LAYOUTS.with(|cell| *cell.borrow_mut() = vec![(scene, layout)]);
+            write_handshake_role(&mut writer, &engine, 0, Role::Viewer);
+        })
+    }
+
+    /// Serves one flatten-mode edit with its scene layout in the snapshot, so
+    /// the `scene_flatten_changed` event names a replicated scene (SW-018,
+    /// Protocol 2.197).
+    fn start_scene_flatten_edit(
+        edit: RemoteEdit,
+        scene: fm_protocol::WireSceneId,
+        layout: fm_protocol::WireSceneLayout,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let worker = thread::spawn(move || {
+            SNAPSHOT_LAYOUTS.with(|cell| *cell.borrow_mut() = vec![(scene, layout)]);
+            serve_edit(&listener, &edit);
+        });
+        Self { address, worker }
+    }
+
     /// Serves one alias-effect read (IN-024, Protocol 2.168).
     fn start_alias_effects(effects: Vec<fm_protocol::WireLayerEffect>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1013,6 +1067,7 @@ fn serve_streams_snapshot_peer(
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -2046,6 +2101,11 @@ std::thread_local! {
     /// instead of input 1 (GX-005).
     static SNAPSHOT_PROGRAM: std::cell::RefCell<Option<fm_protocol::WireInputId>> =
         const { std::cell::RefCell::new(None) };
+    /// Scope monitor session the fake daemon's snapshot carries on this
+    /// thread (SW-010, Protocol 2.193).
+    static SNAPSHOT_SCOPE_MONITOR:
+        std::cell::RefCell<Option<fm_protocol::WireScopeMonitorSettings>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`serve_edit`] with scene layouts in the snapshot, so a
@@ -2100,6 +2160,7 @@ fn write_handshake_snapshot(
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: SNAPSHOT_SCOPE_MONITOR.with(|cell| cell.borrow().unwrap_or_default()),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -2279,6 +2340,7 @@ fn write_handshake_version_with_fade_to_black(
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -4281,6 +4343,7 @@ fn remote_scene_layer_key_and_effects_are_live_layer_edits() {
         Box::new(WireSceneLayout {
             width: 1_920,
             height: 1_080,
+            flatten: fm_protocol::SceneFlattenMode::Auto,
             layers: Vec::new(),
         })
     };
@@ -5559,7 +5622,7 @@ fn local_simulated_solid_input_add_persists_exact_rgba() {
 /// A `.fmtitle` source document that needs no font: a rectangle tinted by a
 /// color field, plus a number field.
 const SHAPE_TITLE_SOURCE: &str = r##"{
-  "schema_version": 115,
+  "schema_version": 118,
   "template": {
     "id": 7,
     "name": "Score bar",
@@ -5767,7 +5830,7 @@ fn title_input_add_imports_the_template_and_adds_default_fields() {
     let stale = context.root.join("stale.fmtitle");
     fs::write(
         &stale,
-        SHAPE_TITLE_SOURCE.replace("\"schema_version\": 115", "\"schema_version\": 47"),
+        SHAPE_TITLE_SOURCE.replace("\"schema_version\": 118", "\"schema_version\": 47"),
     )
     .unwrap();
     assert_failure_contains(
@@ -5781,7 +5844,7 @@ fn title_input_add_imports_the_template_and_adds_default_fields() {
             "--template",
             stale.to_str().unwrap(),
         ]),
-        "title template schema 47 is unsupported; expected 115",
+        "title template schema 47 is unsupported; expected 118",
     );
     assert_eq!(
         fs::read(context.project.join("project.json")).unwrap(),
@@ -5799,7 +5862,7 @@ fn title_input_add_imports_the_template_and_adds_default_fields() {
 /// A 16x8 font-free `.fmtitle` source: one opaque red 8x4 rectangle at
 /// (4, 2) and no animation yet.
 const SLIDE_TITLE_SOURCE: &str = r##"{
-  "schema_version": 115,
+  "schema_version": 118,
   "template": {
     "id": 11,
     "name": "Slide",
@@ -6062,7 +6125,7 @@ fn title_animation_presets_retime_and_render_exact_frames() {
 /// a countdown to doors, US Eastern time of day, and a since-take stopwatch,
 /// all drawn with the `Clock Face` font family.
 const CLOCK_TITLE_SOURCE: &str = r##"{
-  "schema_version": 115,
+  "schema_version": 118,
   "template": {
     "id": 9,
     "name": "Clocks",
@@ -6292,7 +6355,7 @@ fn title_input_add_imports_a_production_clock_template_with_its_clock_table() {
 /// that stretches image field 1 nearest-neighbor; its default names
 /// `asset://images/logo.png`.
 const IMAGE_TITLE_SOURCE: &str = r##"{
-  "schema_version": 115,
+  "schema_version": 118,
   "template": {
     "id": 12,
     "name": "Logo",
@@ -7008,7 +7071,7 @@ fn image_golden() -> Vec<u8> {
 /// (0, 0) and the since-take stopwatch `on-air` at (0, 40), both
 /// `minutes_seconds` in the `Clock Face` family, and a 120-frame In phase.
 const CLOCK_RENDER_SOURCE: &str = r##"{
-  "schema_version": 115,
+  "schema_version": 118,
   "template": {
     "id": 13,
     "name": "Clock render",
@@ -7747,6 +7810,7 @@ fn local_stream_destinations_are_authored_offline_and_never_print_the_stream_key
 
 /// Authors and removes one `srt://` destination on the existing output,
 /// asserting the persisted scheme spelling and the redacted inventory line.
+#[allow(clippy::too_many_lines)]
 fn author_srt_stream_destination(context: &ContractContext) {
     assert_success(&invoke_bounded(&[
         "stream-add",
@@ -7767,12 +7831,13 @@ fn author_srt_stream_destination(context: &ContractContext) {
             "backup_url=\"none\" ",
             "output=30 output_name=\"Primary\" startup=stopped ",
             "video_bitrate_kbps=4500 ladder=none reconnect=250:2000:40 ",
-            "srt_latency_ms=120 passphrase=no running=false"
+            "srt_latency_ms=120 srt_mode=caller passphrase=no running=false"
         )
     );
 
-    // Protocol 2.54 / schema 51: an SRT caller's latency and passphrase. The
-    // passphrase is stored in the bundle like the key and never printed.
+    // Protocol 2.54 / schema 51 and Protocol 2.195 / schema 117: an SRT
+    // destination's latency, connection mode, and passphrase. The passphrase
+    // is stored in the bundle like the key and never printed.
     let srt_update = |options: &[&str]| {
         let mut arguments = vec![
             "stream-update",
@@ -7794,22 +7859,52 @@ fn author_srt_stream_destination(context: &ContractContext) {
     ]));
     let srt_manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
     assert!(srt_manifest.contains("\"srt_latency_ms\": 400"));
+    assert!(srt_manifest.contains("\"srt_mode\": \"caller\""));
     assert!(srt_manifest.contains(&format!("\"srt_passphrase\": \"{CLI_SRT_PASSPHRASE}\"")));
     let streams = stdout(&invoke_bounded(&["streams", context.project_path()]));
     assert!(
-        streams.ends_with("srt_latency_ms=400 passphrase=yes running=false"),
+        streams.ends_with("srt_latency_ms=400 srt_mode=caller passphrase=yes running=false"),
         "{streams}"
     );
     assert!(!streams.contains(CLI_SRT_PASSPHRASE));
-    // Out of range and too short are refused without echoing the secret.
-    for refused in [
-        ["--srt-latency-ms", "8001"],
-        ["--srt-passphrase", "tiny-pass"],
+    // The connection mode is authored like the latency and persists.
+    assert_success(&srt_update(&["--srt-mode", "listener"]));
+    let srt_manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
+    assert!(srt_manifest.contains("\"srt_mode\": \"listener\""));
+    let streams = stdout(&invoke_bounded(&["streams", context.project_path()]));
+    assert!(streams.contains("srt_mode=listener"), "{streams}");
+    assert_success(&srt_update(&["--srt-mode", "rendezvous"]));
+    let srt_manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
+    assert!(srt_manifest.contains("\"srt_mode\": \"rendezvous\""));
+    assert!(
+        stdout(&invoke_bounded(&["streams", context.project_path()]))
+            .contains("srt_mode=rendezvous")
+    );
+    // Out of range, invalid choice, and too short are refused without
+    // echoing the secret.
+    for (refused, expected) in [
+        (
+            &["--srt-latency-ms", "8001"][..],
+            "SRT latency must be 20 to 8000 ms",
+        ),
+        (
+            &["--srt-passphrase", "tiny-pass"][..],
+            "SRT passphrase must be 10 to 79 bytes",
+        ),
+        (&["--srt-mode", "push"][..], "invalid SRT mode value `push`"),
+        (&["--srt-mode"][..], "missing value for SRT mode"),
     ] {
-        let output = srt_update(&refused);
+        let output = srt_update(refused);
         assert!(!output.status.success());
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("tiny-pass"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{refused:?}: {stderr}");
+        assert!(!stderr.contains("tiny-pass"));
     }
+    assert_eq!(
+        fs::read_to_string(context.project.join("project.json")).unwrap(),
+        srt_manifest,
+        "refused options change nothing"
+    );
     let output = invoke_bounded(&[
         "stream-update",
         context.project_path(),
@@ -7828,6 +7923,23 @@ fn author_srt_stream_destination(context: &ContractContext) {
         "{stderr}"
     );
     assert!(!stderr.contains(CLI_SRT_PASSPHRASE));
+    let output = invoke_bounded(&[
+        "stream-update",
+        context.project_path(),
+        "41",
+        "30",
+        "rtmp://relay.example.test/live",
+        STREAM_KEY,
+        "SRT relay",
+        "--srt-mode",
+        "listener",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("only srt:// stream destinations support --srt-mode"),
+        "{stderr}"
+    );
     assert_secret_options_need_a_value(context);
     assert_success(&invoke_bounded(&[
         "stream-remove",
@@ -8233,13 +8345,13 @@ fn local_stream_start_stop_round_trip_persists_desired_running() {
     let store = ProjectStore::new(&context.project).unwrap();
     assert_eq!(
         json_number(&manifest(&context.project), "schema_version"),
-        115
+        118
     );
 
     let started = invoke_bounded(&["stream-start", context.project_path(), "40"]);
     assert_success(&started);
     let started_manifest = manifest(&context.project);
-    assert_eq!(json_number(&started_manifest, "schema_version"), 115);
+    assert_eq!(json_number(&started_manifest, "schema_version"), 118);
     assert!(started_manifest.contains("\"running\": true"));
     let loaded = store.load().unwrap();
     let target = &loaded.project().stream_targets()[0];
@@ -8252,7 +8364,7 @@ fn local_stream_start_stop_round_trip_persists_desired_running() {
     let stopped = invoke_bounded(&["stream-stop", context.project_path(), "40"]);
     assert_success(&stopped);
     let stopped_manifest = manifest(&context.project);
-    assert_eq!(json_number(&stopped_manifest, "schema_version"), 115);
+    assert_eq!(json_number(&stopped_manifest, "schema_version"), 118);
     assert!(stopped_manifest.contains("\"running\": false"));
     assert!(!stopped_manifest.contains("\"running\": true"));
     assert!(!store.load().unwrap().project().stream_targets()[0].running());
@@ -8328,7 +8440,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let store = ProjectStore::new(&context.project).unwrap();
     assert_eq!(
         json_number(&manifest(&context.project), "schema_version"),
-        115
+        118
     );
     assert!(manifest(&context.project).contains("\"recording_desired\": [false, false]"));
 
@@ -8336,7 +8448,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let started = invoke_bounded(&["record-start", context.project_path()]);
     assert_success(&started);
     let started_manifest = manifest(&context.project);
-    assert_eq!(json_number(&started_manifest, "schema_version"), 115);
+    assert_eq!(json_number(&started_manifest, "schema_version"), 118);
     assert!(started_manifest.contains("\"recording_desired\": [true, false]"));
     assert!(stdout(&started).contains("recording_desired=[true,false]"));
     assert_eq!(status(&context.project), stdout(&started));
@@ -8346,7 +8458,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let second = invoke_bounded(&["record-start", context.project_path(), "--recorder", "2"]);
     assert_success(&second);
     let second_manifest = manifest(&context.project);
-    assert_eq!(json_number(&second_manifest, "schema_version"), 115);
+    assert_eq!(json_number(&second_manifest, "schema_version"), 118);
     assert!(second_manifest.contains("\"recording_desired\": [true, true]"));
     assert!(stdout(&second).contains("recording_desired=[true,true]"));
 
@@ -8354,7 +8466,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let stopped = invoke_bounded(&["record-stop", context.project_path()]);
     assert_success(&stopped);
     let stopped_manifest = manifest(&context.project);
-    assert_eq!(json_number(&stopped_manifest, "schema_version"), 115);
+    assert_eq!(json_number(&stopped_manifest, "schema_version"), 118);
     assert!(stopped_manifest.contains("\"recording_desired\": [false, true]"));
     assert!(stdout(&stopped).contains("recording_desired=[false,true]"));
     assert_eq!(status(&context.project), stdout(&stopped));
@@ -11625,6 +11737,190 @@ fn local_scene_input_duplicate_persists_scene_pair_and_default_strip() {
     fs::remove_dir_all(context.root).unwrap();
 }
 
+#[test]
+fn scene_flatten_mode_is_authored_offline_and_reported_by_scenes() {
+    let context = ContractContext::new();
+    assert_success(&invoke_bounded(&["new", context.project_path()]));
+    assert_success(&invoke_bounded(&[
+        "scene-input-add",
+        context.project_path(),
+        "10",
+        "10",
+        "Wide",
+    ]));
+    let store = ProjectStore::new(&context.project).unwrap();
+    let scene = fm_types::SceneId::new(NonZeroU128::new(10).unwrap());
+    assert_eq!(
+        store.load().unwrap().project().scene_flatten_mode(scene),
+        fm_model::SceneFlattenMode::Auto
+    );
+    assert_success(&invoke_bounded(&[
+        "scene-flatten",
+        context.project_path(),
+        "10",
+        "precompose",
+    ]));
+    let manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
+    assert!(
+        manifest.contains(
+            "\"scene_flatten\": [\n      {\"scene\": 10, \"mode\": \"precompose\"}\n    ]"
+        ),
+        "{manifest}"
+    );
+    assert_eq!(
+        store.load().unwrap().project().scene_flatten_mode(scene),
+        fm_model::SceneFlattenMode::Precompose
+    );
+    let scenes = stdout(&invoke_bounded(&["scenes", context.project_path()]));
+    assert!(scenes.contains("layers=0 flatten=precompose"), "{scenes}");
+    assert_success(&invoke_bounded(&[
+        "scene-flatten",
+        context.project_path(),
+        "10",
+        "auto",
+    ]));
+    let manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
+    assert!(!manifest.contains("scene_flatten"), "{manifest}");
+    assert_eq!(
+        store.load().unwrap().project().scene_flatten_mode(scene),
+        fm_model::SceneFlattenMode::Auto
+    );
+    let scenes = stdout(&invoke_bounded(&["scenes", context.project_path()]));
+    assert!(!scenes.contains("flatten="), "{scenes}");
+    for (args, expected) in [
+        (
+            vec!["scene-flatten", context.project_path(), "99", "precompose"],
+            "scene 99 does not exist",
+        ),
+        (
+            vec!["scene-flatten", context.project_path(), "10", "always"],
+            "invalid scene flatten mode value `always`",
+        ),
+    ] {
+        let output = invoke_bounded(&args);
+        assert_failure_contains(&output, expected);
+    }
+    assert_eq!(
+        fs::read_to_string(context.project.join("project.json")).unwrap(),
+        manifest
+    );
+    fs::remove_dir_all(context.root).unwrap();
+}
+
+/// SW-018: the authored scene flatten mode drives the CLI CPU scene
+/// renderer through both `scene-render-frame` and the Program `render` path.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn local_scene_flatten_mode_renders_through_scene_render_frame_and_render() {
+    let context = ContractContext::new();
+    let path = context.project_path();
+    assert_success(&invoke_bounded(&["new", path]));
+    assert_success(&invoke_bounded(&[
+        "input-replace-solid",
+        path,
+        "1",
+        "255",
+        "255",
+        "255",
+        "255",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-input-add",
+        path,
+        "3",
+        "20",
+        "Nested",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-background",
+        path,
+        "20",
+        "0",
+        "0",
+        "0",
+        "0",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-layer-add",
+        path,
+        "20",
+        "1",
+        "0",
+        "Fill",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-input-add",
+        path,
+        "4",
+        "10",
+        "Parent",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-background",
+        path,
+        "10",
+        "0",
+        "0",
+        "255",
+        "255",
+    ]));
+    assert_success(&invoke_bounded(&[
+        "scene-layer-add-scene",
+        path,
+        "10",
+        "20",
+        "0",
+        "Nested",
+    ]));
+    assert_success(&invoke_bounded(&["preview", path, "4"]));
+    assert_success(&invoke_bounded(&["cut", path]));
+
+    let render_both = |mode: &str, suffix: &str| -> (PathBuf, PathBuf) {
+        assert_success(&invoke_bounded(&["scene-flatten", path, "20", mode]));
+        let frame = context.root.join(format!("hold-{suffix}.ppm"));
+        let program = context.root.join(format!("program-{suffix}.ppm"));
+        assert_success(&invoke_bounded(&[
+            "scene-render-frame",
+            path,
+            "10",
+            "--phase",
+            "hold",
+            "--width",
+            "64",
+            "--height",
+            "36",
+            frame.to_str().unwrap(),
+        ]));
+        assert_success(&invoke_bounded(&[
+            "render",
+            path,
+            program.to_str().unwrap(),
+            "--width",
+            "64",
+            "--height",
+            "36",
+        ]));
+        assert_solid_ppm(&frame, 64, 36, [255, 255, 255]);
+        assert_solid_ppm(&program, 64, 36, [255, 255, 255]);
+        (frame, program)
+    };
+    let (auto_frame, auto_program) = render_both("auto", "auto");
+    let (precompose_frame, precompose_program) = render_both("precompose", "precompose");
+    assert_eq!(
+        fs::read(&auto_frame).unwrap(),
+        fs::read(&precompose_frame).unwrap()
+    );
+    assert_eq!(
+        fs::read(&auto_program).unwrap(),
+        fs::read(&precompose_program).unwrap()
+    );
+    assert_eq!(
+        fs::read(&auto_frame).unwrap(),
+        fs::read(&auto_program).unwrap()
+    );
+    fs::remove_dir_all(context.root).unwrap();
+}
+
 #[allow(clippy::too_many_lines)]
 #[test]
 fn scene_rename_persists_exact_name_and_failures_preserve_manifest() {
@@ -13800,7 +14096,7 @@ fn local_scene_layer_effects_author_render_and_clear_exactly() {
             "255",
             "off",
         ]),
-        "key input 3 is a Scene input",
+        "scene layer source would create a cycle",
     );
     assert_failure_contains(
         &invoke(&[
@@ -15160,6 +15456,238 @@ fn assert_edited_configuration(saved: &str) {
 }
 
 #[test]
+fn scope_render_writes_a_deterministic_scope_sheet_from_the_program_frame() {
+    let root = unique_test_root();
+    let project = root.join("scopes.freemix");
+    let sheet = root.join("scopes.ppm");
+    let again = root.join("scopes-again.ppm");
+    let png = root.join("scopes.png");
+    fs::create_dir_all(&root).unwrap();
+    assert_success(&invoke(&["new", project.to_str().unwrap()]));
+    let path = project.to_str().unwrap();
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        sheet.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        again.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    let bytes = fs::read(&sheet).unwrap();
+    let header = b"P6\n520 392\n255\n";
+    assert!(bytes.starts_with(header));
+    assert_eq!(
+        bytes.len(),
+        header.len() + usize::try_from(520_u32 * 392).unwrap() * 3
+    );
+    assert_eq!(
+        bytes,
+        fs::read(&again).unwrap(),
+        "scope sheets are deterministic"
+    );
+    // The sheet carries both panel backgrounds and non-background trace pixels.
+    let pixels = &bytes[header.len()..];
+    assert!(pixels.chunks_exact(3).any(|pixel| pixel == [14, 14, 18]));
+    assert!(pixels.chunks_exact(3).any(|pixel| pixel != [14, 14, 18]));
+
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        png.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    let png_bytes = fs::read(&png).unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn local_scope_monitor_settings_persist_and_drive_scope_render() {
+    let root = unique_test_root();
+    let project = root.join("scopes.freemix");
+    let sheet = root.join("sheet.ppm");
+    fs::create_dir_all(&root).unwrap();
+    assert_success(&invoke(&["new", project.to_str().unwrap()]));
+    let path = project.to_str().unwrap();
+
+    let listed = invoke(&["scope-monitor", path]);
+    assert_success(&listed);
+    assert_eq!(
+        stdout(&listed),
+        "scope-monitor=program;waveform,parade,vectorscope,histogram;-;1"
+    );
+
+    let tokens = "program;waveform,vectorscope;horizontal:6000:4000;15";
+    let set = invoke(&["scope-monitor-set", path, tokens]);
+    assert_success(&set);
+    assert_eq!(stdout(&set), format!("scope-monitor={tokens}"));
+    let listed = invoke(&["scope-monitor", path]);
+    assert_success(&listed);
+    assert_eq!(stdout(&listed), format!("scope-monitor={tokens}"));
+    let manifest = fs::read_to_string(project.join("project.json")).unwrap();
+    assert!(manifest.contains("\"schema_version\": 118"));
+    assert!(manifest.contains(&format!("\"scope_monitor\": \"{tokens}\"")));
+
+    // The persisted two-scope selection drives the rendered sheet size.
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        sheet.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    let bytes = fs::read(&sheet).unwrap();
+    assert!(bytes.starts_with(b"P6\n520 192\n255\n"));
+
+    let bad = invoke(&["scope-monitor-set", path, "program;bogus;-;1"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("scope monitor"));
+
+    assert_success(&invoke(&[
+        "scope-monitor-set",
+        path,
+        "preview;waveform;-;1",
+    ]));
+    let refused = invoke(&[
+        "scope-render",
+        path,
+        sheet.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]);
+    assert_failure_contains(&refused, "persisted monitoring point must be program");
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// SW-010, Protocols 2.192/2.193: `remote-scope-monitor` reads the
+/// daemon's persisted session from its snapshot and
+/// `remote-scope-monitor-set` replaces it as the exact `set_scope_monitor`
+/// project edit under a Graphics session.
+#[test]
+fn remote_scope_monitor_reads_snapshot_and_set_sends_the_exact_session() {
+    let settings = fm_protocol::WireScopeMonitorSettings::from_tokens(
+        "input:2;waveform,histogram;horizontal:6000:4000;15",
+    )
+    .unwrap();
+    let tokens = settings.tokens();
+
+    let server = FakeRemoteServer::start_scope_monitor(settings);
+    let listed = invoke(&["remote-scope-monitor", &server.address()]);
+    assert_success(&listed);
+    assert_eq!(stdout(&listed), format!("scope-monitor={tokens}"));
+    server.finish();
+
+    let server = FakeRemoteServer::start_edit(RemoteEdit {
+        role: Role::Graphics,
+        key: "remote-scope-monitor-set",
+        payload: CommandPayload::SetScopeMonitor { settings },
+        event: EventPayload::ScopeMonitorChanged { settings },
+        domain: "project",
+    });
+    let output = invoke(&[
+        "remote-scope-monitor-set",
+        &server.address(),
+        &tokens,
+        "--key",
+        "remote-scope-monitor-set",
+        "--expect",
+        "0",
+    ]);
+    assert_success(&output);
+    server.finish();
+
+    let bad = invoke(&[
+        "remote-scope-monitor-set",
+        "127.0.0.1:9",
+        "program;waveform;-;0",
+    ]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("scope monitor"));
+    let non_loopback = invoke(&["remote-scope-monitor", "192.0.2.1:9123"]);
+    assert_failure_contains(&non_loopback, "requires a loopback address");
+}
+
+/// SW-018, Protocol 2.197: `remote-scene-flatten` reads a scene's authored
+/// flatten mode from the daemon snapshot and `remote-scene-flatten-set`
+/// sends the exact `scene_flatten_set` project edit under a Graphics session.
+#[test]
+fn remote_scene_flatten_reads_snapshot_and_set_sends_the_exact_edit() {
+    let scene = fm_protocol::WireSceneId::new(core::num::NonZeroU128::new(40).unwrap());
+    let layout = fm_protocol::WireSceneLayout {
+        width: 1_920,
+        height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Precompose,
+        layers: Vec::new(),
+    };
+    let server = FakeRemoteServer::start_scene_flatten(scene, layout.clone());
+    let listed = invoke(&["remote-scene-flatten", &server.address(), "40"]);
+    assert_success(&listed);
+    assert_eq!(
+        stdout(&listed),
+        "scene-flatten: scene=40 flatten=precompose"
+    );
+    server.finish();
+
+    let server = FakeRemoteServer::start_scene_flatten_edit(
+        RemoteEdit {
+            role: Role::Graphics,
+            key: "remote-scene-flatten-set",
+            payload: CommandPayload::SetSceneFlatten {
+                scene,
+                flatten: fm_protocol::SceneFlattenMode::Precompose,
+            },
+            event: EventPayload::SceneFlattenChanged {
+                scene,
+                flatten: fm_protocol::SceneFlattenMode::Precompose,
+            },
+            domain: "project",
+        },
+        scene,
+        layout,
+    );
+    let output = invoke(&[
+        "remote-scene-flatten-set",
+        &server.address(),
+        "40",
+        "precompose",
+        "--key",
+        "remote-scene-flatten-set",
+        "--expect",
+        "0",
+    ]);
+    assert_success(&output);
+    server.finish();
+
+    let bad = invoke(&[
+        "remote-scene-flatten-set",
+        "127.0.0.1:9",
+        "40",
+        "pre-compose",
+    ]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("scene flatten mode"));
+    let zero = invoke(&["remote-scene-flatten-set", "127.0.0.1:9", "0", "auto"]);
+    assert!(!zero.status.success());
+}
+
+#[test]
 fn render_rejects_non_simulated_inputs_clearly() {
     let root = unique_test_root();
     let project = root.join("unsupported.freemix");
@@ -15185,6 +15713,90 @@ fn render_rejects_non_simulated_inputs_clearly() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn local_scene_key_fill_takes_its_matte_from_a_scene_input_and_alias() {
+    let root = unique_test_root();
+    let project = root.join("scene-key.freemix");
+    let image = root.join("scene-key.ppm");
+    fs::create_dir_all(&root).unwrap();
+    let path = project.to_str().unwrap();
+    macro_rules! apply {
+        ($arguments:expr) => {
+            assert_success(&invoke_bounded($arguments));
+        };
+    }
+
+    apply!(&["new", path]);
+    let mut source = manifest(&project);
+    replace_once(&mut source, "\"width\": 1920,", "\"width\": 4,");
+    replace_once(&mut source, "\"height\": 1080,", "\"height\": 4,");
+    fs::write(project.join("project.json"), source).unwrap();
+    apply!(&["input-replace-solid", path, "1", "255", "255", "255", "255"]);
+    apply!(&["input-replace-solid", path, "2", "0", "0", "0", "255"]);
+    apply!(&["scene-input-add", path, "3", "11", "Keyed"]);
+    apply!(&["scene-background", path, "11", "0", "0", "255", "255"]);
+    apply!(&["scene-layer-add", path, "11", "1", "0", "Fill"]);
+    apply!(&["scene-input-add", path, "4", "12", "Key scene"]);
+    apply!(&["scene-background", path, "12", "255", "255", "255", "255"]);
+    apply!(&["alias-input-add", path, "5", "Key alias", "4"]);
+    apply!(&["preview", path, "3"]);
+    apply!(&["cut", path]);
+
+    let render = || {
+        apply!(&[
+            "render",
+            path,
+            image.to_str().unwrap(),
+            "--width",
+            "4",
+            "--height",
+            "4",
+        ]);
+    };
+    for key_input in ["4", "5"] {
+        apply!(&[
+            "scene-layer-key",
+            path,
+            "11",
+            "0",
+            "fill",
+            key_input,
+            "luma",
+            "0",
+            "255",
+            "255",
+            "off",
+        ]);
+        apply!(&["scene-background", path, "12", "255", "255", "255", "255"]);
+        render();
+        assert_solid_ppm(&image, 4, 4, [255, 255, 255]);
+        apply!(&["scene-background", path, "12", "0", "0", "0", "255"]);
+        render();
+        assert_solid_ppm(&image, 4, 4, [0, 0, 255]);
+    }
+    // The Scene input showing the keyed scene itself is refused as a cycle.
+    let before = fs::read(project.join("project.json")).unwrap();
+    assert_failure_contains(
+        &invoke(&[
+            "scene-layer-key",
+            path,
+            "11",
+            "0",
+            "fill",
+            "3",
+            "luma",
+            "0",
+            "255",
+            "255",
+            "off",
+        ]),
+        "scene layer source would create a cycle",
+    );
+    assert_eq!(fs::read(project.join("project.json")).unwrap(), before);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[allow(clippy::too_many_lines)]
 #[test]
 fn local_scene_program_render_composes_supported_layers_and_rejects_unsupported_states() {
     let root = unique_test_root();
@@ -15280,9 +15892,17 @@ fn local_scene_program_render_composes_supported_layers_and_rejects_unsupported_
         "6",
         "Nested layer",
     ]);
-    let nested = invoke_bounded(&["render", path, nested_image.to_str().unwrap()]);
-    assert_failure_contains(&nested, "scene source 12 is unsupported");
-    assert!(!nested_image.exists());
+    let nested = invoke_bounded(&[
+        "render",
+        path,
+        nested_image.to_str().unwrap(),
+        "--width",
+        "4",
+        "--height",
+        "4",
+    ]);
+    assert_success(&nested);
+    assert_solid_ppm(&nested_image, 4, 4, [0, 0, 0]);
 
     apply!(&["preview", path, "1"]);
     apply!(&["tbar-start", path, "fade"]);
@@ -18766,6 +19386,7 @@ fn remote_stream_config() -> fm_protocol::StreamTargetConfig {
             max_attempts: None,
         },
         srt_latency_ms: None,
+        srt_mode: None,
     }
 }
 
@@ -18977,6 +19598,7 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
     srt.protocol = fm_protocol::StreamTargetProtocol::Srt;
     srt.endpoint = "relay.example.test:9000".into();
     srt.srt_latency_ms = Some(300);
+    srt.srt_mode = Some(fm_protocol::StreamMode::Listener);
     let mut srt_entry = remote_stream_entry(srt.clone(), true);
     srt_entry.has_passphrase = true;
     let server = start_stream_target_edit(
@@ -19010,6 +19632,8 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
         REMOTE_STREAM_KEY,
         "--srt-latency-ms",
         "300",
+        "--srt-mode",
+        "listener",
         "--srt-passphrase",
         REMOTE_SRT_PASSPHRASE,
         "--key",
@@ -19020,7 +19644,9 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
     assert_success(&output);
     assert_no_secrets(&output, &[REMOTE_STREAM_KEY, REMOTE_SRT_PASSPHRASE]);
     assert!(
-        stdout(&output).contains("ladder_rungs=0, srt_latency_ms=300, passphrase=yes, desired="),
+        stdout(&output).contains(
+            "ladder_rungs=0, srt_latency_ms=300, srt_mode=listener, passphrase=yes, desired="
+        ),
         "{}",
         stdout(&output)
     );
@@ -19092,6 +19718,18 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
                 "50:100:1",
             ],
             "stream reconnect delays must be between",
+        ),
+        (
+            vec![
+                "remote-stream-set",
+                "127.0.0.1:9",
+                "40",
+                "--endpoint",
+                "srt://relay.example.test:9000",
+                "--srt-mode",
+                "push",
+            ],
+            "invalid SRT mode value `push`",
         ),
         (
             vec!["remote-stream-retry", "127.0.0.1:9"],
@@ -19213,6 +19851,7 @@ fn remote_streams_lists_destinations_with_their_latest_status_sample() {
                         video_bitrate_kbps: 2_500,
                         reconnect: fm_protocol::StreamReconnect::DEFAULT,
                         srt_latency_ms: None,
+                        srt_mode: None,
                     },
                     has_key: false,
                     ladder_rungs: 2,
@@ -19798,6 +20437,7 @@ fn remote_scene_layer_auto_key_samples_the_daemons_input_picture() {
     let layout = WireSceneLayout {
         width: 1_920,
         height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Auto,
         layers: vec![WireSceneLayerOutline {
             id: layer,
             name: "Presenter".into(),
@@ -19939,6 +20579,7 @@ fn remote_scene_layer_auto_key_is_one_live_key_edit() {
         Box::new(WireSceneLayout {
             width: 1_920,
             height: 1_080,
+            flatten: fm_protocol::SceneFlattenMode::Auto,
             layers: Vec::new(),
         })
     };
@@ -20072,7 +20713,7 @@ fn local_plugin_chain_persists_for_a_strip_and_master() {
         text.contains("\"master_audio_plugins\": [{\"plugin\": \"freemix.reference.softclip\""),
         "{text}"
     );
-    assert!(text.contains("\"schema_version\": 115"), "{text}");
+    assert!(text.contains("\"schema_version\": 118"), "{text}");
 
     // No slots clears the chain; an unknown input changes nothing.
     assert_success(&invoke(&[

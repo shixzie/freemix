@@ -8,13 +8,11 @@
 //! each stream target's desired flag plus its latest lossy transport sample
 //! or last-confirmed realized state.
 
-use core::fmt::Write as _;
-
 use egui::{
     Button, Color32, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke, Ui, Vec2,
     pos2,
 };
-use fm_protocol::{StreamRealizedState, StreamStatusSample, WireStreamTargetId};
+use fm_protocol::{StreamStatusSample, WireStreamTargetId};
 use fm_ui_model::StreamStatus;
 
 use crate::gating::{Capability, Hint, unavailable_reason};
@@ -30,8 +28,7 @@ use crate::{
     RecordingAction, StreamAction, StudioIntent, StudioUiState, recording_action, stream_action,
     stream_command_pending,
 };
-use fm_protocol::{RecorderRealizedState, RecorderStatusSample};
-use fm_ui_model::i18n::FailedOutput;
+use fm_protocol::RecorderStatusSample;
 
 /// Height of one output row; rows never change height with their state.
 pub(crate) const OUTPUT_ROW_HEIGHT: f32 = 38.0;
@@ -76,6 +73,16 @@ pub(crate) struct OutputRow {
     pub(crate) detail: String,
 }
 
+impl From<fm_ui_model::output_presentation::OutputRow> for OutputRow {
+    fn from(row: fm_ui_model::output_presentation::OutputRow) -> Self {
+        Self {
+            status: row.status,
+            tone: row.tone.into(),
+            detail: row.detail,
+        }
+    }
+}
+
 /// Presents one recorder slot from its replicated desired flag.
 pub(crate) fn recorder_row(
     l: Locale,
@@ -84,139 +91,17 @@ pub(crate) fn recorder_row(
     pending: bool,
     realized: Option<&RecorderStatusSample>,
 ) -> OutputRow {
-    if !has_view {
-        return OutputRow {
-            status: Msg::StatusNoState.en(),
-            tone: Tone::Idle,
-            detail: l.text(Msg::RowNotSynchronized).to_owned(),
-        };
-    }
-    // What the daemon reports realized (Protocol 2.66) explains a slot that
-    // cannot record or failed; otherwise the row follows the desired flag.
-    match realized.map(|sample| (sample.realized, sample.failure)) {
-        Some((RecorderRealizedState::Unavailable, _)) if !desired && !pending => {
-            return OutputRow {
-                status: Msg::RecorderNotConfigured.en(),
-                tone: Tone::Idle,
-                detail: l.text(Msg::RowRecorderNotConfigured).to_owned(),
-            };
-        }
-        Some((RecorderRealizedState::Failed, Some(failure))) if !pending => {
-            return OutputRow {
-                status: Msg::ConnFailed.en(),
-                tone: Tone::Fault,
-                detail: l.output_failure(&failure, FailedOutput::Recorder),
-            };
-        }
-        _ => {}
-    }
-    let status = crate::panels::recording_status_label(desired);
-    if pending {
-        return OutputRow {
-            status,
-            tone: Tone::Pending,
-            detail: l.text(Msg::RowCommandPending).to_owned(),
-        };
-    }
-    if desired {
-        let mut detail = l.text(Msg::RowRecordingProgram).to_owned();
-        if let Some(free) = realized.and_then(|sample| sample.free_bytes) {
-            detail.push_str(" · ");
-            detail.push_str(&l.format(
-                Msg::RecorderFreeSpace,
-                &[("free", Arg::Str(&l.bytes(free)))],
-            ));
-        }
-        if let Some(seconds) = realized.and_then(|sample| sample.remaining_seconds) {
-            detail.push_str(" · ");
-            detail.push_str(&l.format(
-                Msg::RecorderRemaining,
-                &[(
-                    "time",
-                    Arg::Str(&l.seconds_tenths(seconds.saturating_mul(1_000))),
-                )],
-            ));
-        }
-        OutputRow {
-            status,
-            tone: Tone::OnAir,
-            detail,
-        }
-    } else {
-        OutputRow {
-            status,
-            tone: Tone::Idle,
-            detail: l.text(Msg::RowProgramIdle).to_owned(),
-        }
-    }
+    fm_ui_model::output_presentation::recorder_row(l, has_view, desired, pending, realized).into()
 }
 
 /// Presents one stream target from its desired flag and realized state.
-///
-/// The latest lossy sample wins over the replicated last-confirmed realized
-/// state. A target that is desired running but not reported live is amber,
-/// never red: red means the daemon reports the target live.
 pub(crate) fn stream_row(
     l: Locale,
     stream: &StreamStatus,
     sample: Option<&StreamStatusSample>,
     pending: bool,
 ) -> OutputRow {
-    let realized = sample.map_or(stream.realized, |sample| sample.realized);
-    let desired = stream.desired_running;
-    let (status, tone) = match realized {
-        StreamRealizedState::Live if desired => (Msg::Live.en(), Tone::OnAir),
-        StreamRealizedState::Live => (Msg::Live.en(), Tone::Pending),
-        StreamRealizedState::Starting => (Msg::StreamStarting.en(), Tone::Pending),
-        StreamRealizedState::WaitingToReconnect => (Msg::StreamReconnecting.en(), Tone::Pending),
-        StreamRealizedState::Congested => (Msg::StreamCongested.en(), Tone::Pending),
-        StreamRealizedState::Failed => (Msg::ConnFailed.en(), Tone::Fault),
-        StreamRealizedState::Stopped if desired => (Msg::StreamNotLive.en(), Tone::Pending),
-        StreamRealizedState::Stopped => (Msg::StreamOff.en(), Tone::Idle),
-        StreamRealizedState::Unavailable if desired => (Msg::StreamUnavailable.en(), Tone::Pending),
-        StreamRealizedState::Unavailable => (Msg::StreamUnavailable.en(), Tone::Idle),
-    };
-    let tone = if pending && tone != Tone::Fault {
-        Tone::Pending
-    } else {
-        tone
-    };
-    let mut detail = match sample {
-        Some(sample) => {
-            let mut text = l.format(
-                Msg::RowStreamCounters,
-                &[
-                    ("bytes", Arg::Str(&l.bytes(sample.muxed_bytes))),
-                    ("count", Arg::Count(sample.dropped_pairs)),
-                ],
-            );
-            if let Some(local) = sample.local {
-                let _ = write!(
-                    text,
-                    " · {}",
-                    l.format(Msg::RowSegments, &[("count", Arg::from(local.segments))])
-                );
-            }
-            if let Some(failure) = &sample.failure {
-                let _ = write!(
-                    text,
-                    " · {}",
-                    l.output_failure(failure, FailedOutput::Stream)
-                );
-            }
-            text
-        }
-        None if desired => l.text(Msg::RowRequestedNoSample).to_owned(),
-        None => l.text(Msg::RowDesiredOff).to_owned(),
-    };
-    if pending {
-        detail = format!("{} · {detail}", l.text(Msg::RowCommandPending));
-    }
-    OutputRow {
-        status,
-        tone,
-        detail,
-    }
+    fm_ui_model::output_presentation::stream_row(l, stream, sample, pending).into()
 }
 
 /// Formats a byte counter with binary units and one decimal in the
@@ -226,36 +111,8 @@ pub(crate) fn format_bytes(bytes: u64) -> String {
     crate::l10n::Locale::ENGLISH.bytes(bytes)
 }
 
-/// What an outputs section header counts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum OutputKind {
-    /// Recorder slots, on air while recording.
-    Recorders,
-    /// Stream targets, on air while live.
-    Streams,
-}
-
-/// Section header summary: how many rows are on air out of how many, such
-/// as `2 SLOTS` or `1 / 2 RECORDING`.
-pub(crate) fn on_air_summary(l: Locale, on_air: usize, total: usize, kind: OutputKind) -> String {
-    if on_air == 0 {
-        l.format(
-            match kind {
-                OutputKind::Recorders => Msg::SlotsCount,
-                OutputKind::Streams => Msg::TargetsCount,
-            },
-            &[("count", Arg::from(total))],
-        )
-    } else {
-        l.format(
-            match kind {
-                OutputKind::Recorders => Msg::RecordingOfTotal,
-                OutputKind::Streams => Msg::LiveOfTotal,
-            },
-            &[("on_air", Arg::from(on_air)), ("total", Arg::from(total))],
-        )
-    }
-}
+pub(crate) use fm_ui_model::output_presentation::{OutputKind, on_air_summary};
+use fm_ui_model::output_presentation::{extras_layout as model_extras_layout, whole_clauses};
 
 /// The single key offered on a row.
 struct RowKey<'a> {
@@ -283,47 +140,25 @@ pub(crate) fn row_key_style(starts: bool, tone: Tone) -> (Msg, Color32, Color32)
 /// menu key (`true`) and how tall a key is.
 type RowExtras<'a> = (f32, &'a mut dyn FnMut(&mut Ui, bool, f32));
 
-/// Width of the row's text column below which its extra keys collapse into
-/// one menu key: the status chip and a short detail whole (`Started · no
-/// stats`, the wider `Iniciado · sin datos`), not cut to `Iniciado · …`.
-const MIN_TEXT_WIDTH: f32 = CHIP_WIDTH + 100.0;
-
 /// Where a row's extra keys go, left of its Start/Stop key at `key_rect`,
 /// and whether they collapse into one menu key so the text column from
 /// `text_left` keeps at least [`MIN_TEXT_WIDTH`].
 fn extras_layout(key_rect: Rect, text_left: f32, inline_width: f32) -> (Rect, bool) {
-    let right = key_rect.min.x - 6.0;
-    let collapsed = right - text_left - inline_width - 8.0 < MIN_TEXT_WIDTH;
-    let width = if collapsed {
-        crate::stream_targets::ROW_MENU_WIDTH
-    } else {
-        inline_width
-    };
+    let layout = model_extras_layout(
+        key_rect.min.x,
+        key_rect.min.y,
+        key_rect.max.y,
+        text_left,
+        inline_width,
+        crate::stream_targets::ROW_MENU_WIDTH,
+    );
     (
         Rect::from_min_max(
-            pos2(right - width, key_rect.min.y),
-            pos2(right, key_rect.max.y),
+            pos2(layout.left, layout.top),
+            pos2(layout.right, layout.bottom),
         ),
-        collapsed,
+        layout.collapsed,
     )
-}
-
-/// The longest leading run of `detail`'s ` · ` clauses that is at most
-/// `width` wide (as `measure` reads it), so a narrow row reads `Started`
-/// rather than `Started · no …`; the first clause when none fits (the
-/// caller elides it).
-fn whole_clauses(detail: &str, width: f32, measure: impl Fn(&str) -> f32) -> &str {
-    let mut end = detail.len();
-    loop {
-        let shown = &detail[..end];
-        if measure(shown) <= width {
-            return shown;
-        }
-        match shown.rfind(" · ") {
-            Some(cut) if cut > 0 => end = cut,
-            _ => return shown,
-        }
-    }
 }
 
 /// Paints one fixed-height row, with any `extras` keys inside it, and
@@ -472,6 +307,7 @@ fn draw_row_key(ui: &mut Ui, key_rect: Rect, key: &RowKey<'_>, tone: Tone) -> bo
 pub(crate) fn draw_recorders(ui: &mut Ui, state: &StudioUiState) -> Option<RecordingAction> {
     let l = l10n::locale(ui.ctx());
     let has_view = state.view.is_some();
+    let recording_slots = crate::recording_state(state);
     let recording = state
         .recording_desired
         .iter()
@@ -503,7 +339,8 @@ pub(crate) fn draw_recorders(ui: &mut Ui, state: &StudioUiState) -> Option<Recor
             continue;
         };
         let slot = index + 1;
-        let pending = state.recording_pending[index];
+        let slot_state = recording_slots.slots[index];
+        let pending = slot_state.pending;
         let requested = if desired {
             RecordingAction::Stop(recorder)
         } else {
@@ -545,7 +382,7 @@ pub(crate) fn draw_recorders(ui: &mut Ui, state: &StudioUiState) -> Option<Recor
                 action: &action,
                 reason: if has_view && pending {
                     Msg::ReasonRecordingPending.en()
-                } else if requested.starts() && crate::recorder_unconfigured(state, index) {
+                } else if requested.starts() && slot_state.unconfigured() {
                     Msg::ReasonRecorderNotConfigured.en()
                 } else {
                     unavailable_reason(state, Capability::Transition)
@@ -559,21 +396,7 @@ pub(crate) fn draw_recorders(ui: &mut Ui, state: &StudioUiState) -> Option<Recor
     selected
 }
 
-/// `H:MM:SS` for a duration in milliseconds.
-pub(crate) fn uptime_text(milliseconds: u64) -> String {
-    let seconds = milliseconds / 1_000;
-    format!(
-        "{}:{:02}:{:02}",
-        seconds / 3_600,
-        (seconds / 60) % 60,
-        seconds % 60
-    )
-}
-
-/// The destination statistics in a stream row's tooltip (OR-006): its
-/// URL without the key, the output and target bitrate, whether a key is
-/// stored, and from the latest sample the measured bitrate, dropped frames,
-/// reconnects, uptime, and last error. Never any key text.
+/// The destination statistics in a stream row's tooltip (OR-006).
 pub(crate) fn stream_stats_text(
     l: Locale,
     state: &StudioUiState,
@@ -581,69 +404,13 @@ pub(crate) fn stream_stats_text(
     status: &str,
     sample: Option<&StreamStatusSample>,
 ) -> String {
-    let mut lines = vec![l.format(Msg::StreamStatState, &[("state", Arg::Str(status))])];
-    let entry = state
-        .view
-        .as_ref()
-        .and_then(|view| view.stream_target(stream.target));
-    if let Some(entry) = entry {
-        let config = &entry.config;
-        lines.push(l.format(
-            Msg::StreamStatUrl,
-            &[("url", Arg::Str(&config.display_url()))],
-        ));
-        if let Some(backup) = &config.backup_endpoint {
-            lines.push(l.format(
-                Msg::StreamStatBackup,
-                &[(
-                    "url",
-                    Arg::Str(&format!("{}://{backup}", config.protocol.token())),
-                )],
-            ));
-        }
-        let output = state
-            .view
-            .as_ref()
-            .and_then(|view| {
-                view.outputs
-                    .iter()
-                    .find(|candidate| candidate.output == config.output.to_domain())
-            })
-            .map_or_else(
-                || config.output.get().to_string(),
-                |found| found.name.clone(),
-            );
-        lines.push(l.format(
-            Msg::StreamStatOutput,
-            &[
-                ("output", Arg::Str(&output)),
-                ("target", Arg::Count(u64::from(config.video_bitrate_kbps))),
-            ],
-        ));
-        if config.protocol.carries_key() {
-            lines.push(
-                l.text(if entry.has_key {
-                    Msg::StreamStatKeyStored
-                } else {
-                    Msg::StreamStatKeyMissing
-                })
-                .to_owned(),
-            );
-        }
-    }
-    if let Some(sample) = sample {
-        lines.push(l.format(
-            Msg::StreamStatLive,
-            &[
-                ("kbps", Arg::Count(u64::from(sample.bitrate_kbps))),
-                ("dropped", Arg::Count(sample.dropped_pairs)),
-                ("reconnects", Arg::Count(sample.reconnects)),
-                ("uptime", Arg::Str(&uptime_text(sample.uptime_ms))),
-            ],
-        ));
-        // The last error follows in the transport diagnostics.
-    }
-    lines.join("\n")
+    fm_ui_model::output_presentation::stream_stats_text(
+        l,
+        state.view.as_ref(),
+        stream,
+        status,
+        sample,
+    )
 }
 
 /// Draws the stream target rows: Start all / Stop all / Add keys, then per
@@ -776,7 +543,7 @@ pub(crate) fn draw_streams(
 mod tests {
     use core::num::NonZeroU128;
 
-    use fm_protocol::StreamLocalStatus;
+    use fm_protocol::{RecorderRealizedState, StreamLocalStatus, StreamRealizedState};
 
     use super::*;
 

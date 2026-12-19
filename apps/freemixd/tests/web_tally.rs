@@ -425,6 +425,7 @@ fn next_event(socket: &mut Browser) -> EventMessage {
             | WireMessage::HealthStatus(_)
             | WireMessage::AudioMeters(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::TitlePhases(_)
             | WireMessage::RecorderStatus(_)
             | WireMessage::SourceSyncStatus(_)
@@ -446,6 +447,7 @@ fn next_result(socket: &mut Browser) -> CommandResult {
             | WireMessage::HealthStatus(_)
             | WireMessage::AudioMeters(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::TitlePhases(_)
             | WireMessage::RecorderStatus(_)
             | WireMessage::SourceSyncStatus(_)
@@ -466,6 +468,7 @@ fn next_runtime(socket: &mut Browser) -> RuntimeEventMessage {
             | WireMessage::HealthStatus(_)
             | WireMessage::AudioMeters(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::TitlePhases(_)
             | WireMessage::RecorderStatus(_)
             | WireMessage::SourceSyncStatus(_)
@@ -614,6 +617,7 @@ impl RawOperator {
             if !matches!(
                 message,
                 WireMessage::MonitorFrame(_)
+                    | WireMessage::ScopeReport(_)
                     | WireMessage::AudioMeters(_)
                     | WireMessage::TitlePhases(_)
             ) {
@@ -837,11 +841,28 @@ fn browser_tally_follows_realized_cuts_with_role_limits_and_reconnects() {
             last_applied: None,
         }),
     );
-    assert!(matches!(
-        receive(&mut tally),
-        WireMessage::HeartbeatAcknowledgement(ack)
-            if ack.heartbeat_sequence == 1 && ack.server == server
-    ));
+    loop {
+        match receive(&mut tally) {
+            WireMessage::HeartbeatAcknowledgement(ack)
+                if ack.heartbeat_sequence == 1 && ack.server == server =>
+            {
+                break;
+            }
+            WireMessage::HeartbeatAcknowledgement(_) => {
+                panic!("unexpected heartbeat acknowledgement");
+            }
+            WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
+            | WireMessage::AudioMeters(_)
+            | WireMessage::HealthStatus(_)
+            | WireMessage::RecorderStatus(_)
+            | WireMessage::SourceSyncStatus(_)
+            | WireMessage::StreamStatus(_)
+            | WireMessage::ReplayStatus(_)
+            | WireMessage::TitlePhases(_) => {}
+            other => panic!("expected heartbeat acknowledgement, got {other:?}"),
+        }
+    }
 
     // Drop the phone's connection; a fresh one resynchronizes the new air state.
     tally.close(None).unwrap();
@@ -1186,6 +1207,11 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "stream.desired ? \"stream_stop\" : \"stream_start\"",
         "[\"payload\", \"input_audio_strip\"]",
         "[\"payload\", \"shortcut_fire\"], [\"shortcut\", id]",
+        "[\"payload\", \"stinger\"], [\"slot\", String(slot)]",
+        "[\"payload\", \"overlay_take\"], [\"channel\", String(channel)], [\"source\", overlay.source]",
+        "[\"payload\", \"overlay_off\"]",
+        "[\"payload\", \"title_take\"]",
+        "[\"payload\", \"title_off_air\"]",
         "[\"payload\", \"audio_loudness_reset\"], [\"target\", target]",
     ] {
         assert!(page.contains(payload), "{payload}");
@@ -1208,6 +1234,9 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "alreadyOnPreview: \"Already on Preview\"",
         "notInShow: \"No longer in the show\"",
         "noAudioStrip: \"Waiting for this input's audio state\"",
+        "stingerNotReady: \"This Stinger is not ready\"",
+        "overlayNoSource: \"This overlay has no source\"",
+        "titleLoading: \"Waiting for this title's state\"",
         "shortcutDisabled: \"This shortcut is disabled\"",
     ] {
         assert!(page.contains(reason), "{reason}");
@@ -1223,6 +1252,20 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "preview: \"select_preview\", title_text: \"edit_project\", title_number: \"edit_project\"",
         "audio_gain: \"control_audio\", audio_mute: \"control_audio\"",
         "id=\"shortcut-buttons\"",
+        "id=\"overlay-buttons\"",
+        "id=\"stinger-buttons\"",
+        "id=\"title-buttons\"",
+        "id=\"title-channel\"",
+        "case \"title_state\":",
+        "parseTitleSummaries",
+        "name === \"stinger_slots_changed\"",
+        "confirmCut: \"CONFIRM CUT\"",
+        "cutArmedUntil = now + CUT_CONFIRM_MS",
+        "id=\"program-monitor\"",
+        "id=\"preview-monitor\"",
+        "case \"monitor_frame\":",
+        "decodeMonitorQoi",
+        "acceptMonitorFrame",
     ] {
         assert!(page.contains(reason), "{reason}");
     }
@@ -1332,6 +1375,74 @@ fn operator_page_is_served_with_the_tally_security_model() {
     ] {
         assert!(page.contains(source), "{source}");
     }
+    // Scene layer effects (SW-007): the operator page lists every project
+    // scene layer from snapshot `scene_layout_state` records (and follows
+    // edits), decodes the layout's effects, and replaces a layer's list with
+    // the exact `scene_layer_effects_set` record under `edit_project`.
+    for source in [
+        "id=\"effects-panel\"",
+        "id=\"effect-layers\"",
+        "id=\"why-effects\"",
+        "case \"scene_layout_state\":",
+        "name === \"scene_layout_changed\"",
+        "SCENE_EFFECTS.decodeLayers(required(record, \"layers\"))",
+        "function renderEffects(live)",
+        "function setLayerEffects(entry, effects, draft)",
+        "[\"payload\", \"scene_layer_effects_set\"]",
+        "[\"continues\", \"false\"], [\"gesture\", \"0\"], [\"effects\", encoded]",
+        "const PERMISSION = { preview: \"select_preview\", transition: \"transition\", audio: \"control_audio\",",
+        "edit: \"edit_project\"",
+        "layerEffects: \"Layer effects\"",
+        "layerEffects: \"Efectos de capa\"",
+        "effectsInvalid: \"Use known effect tokens such as blur:4, saturation:-50, or levels:0,255 with parameters in range\"",
+        "effectsInvalid: \"Use fichas de efectos conocidas como blur:4, saturation:-50 o levels:0,255 con parámetros en rango\"",
+        "applyEffectsHover: \"Replace this layer's effects with these tokens (one undo step)\"",
+        "clearEffectsHover: \"Quita todos los efectos de esta capa (un solo paso de deshacer)\"",
+        "ui.effectNote.hidden = !live;",
+        // Live scopes (SW-010): the session controls edit the persisted
+        // scope monitor and the four canvases draw the server report.
+        "id=\"scopes-panel\"",
+        "id=\"scope-session\"",
+        "id=\"scope-point\"",
+        "id=\"scope-kinds\"",
+        "name=\"scope-kind\"",
+        "id=\"scope-split\"",
+        "id=\"scope-video-share\"",
+        "id=\"scope-split-summary\"",
+        "id=\"scope-cadence\"",
+        "id=\"scope-apply\"",
+        "id=\"scope-reset\"",
+        "id=\"why-scopes\"",
+        "id=\"scope-panels\"",
+        "id=\"scope-waveform\"",
+        "id=\"scope-parade\"",
+        "id=\"scope-vectorscope\"",
+        "id=\"scope-histogram\"",
+        "const SCOPE_MONITOR = (() => {",
+        "SCOPE_MONITOR.parseSettings(required(record, \"scope_monitor\"))",
+        "case \"scope_report\":",
+        "const sequence = freshLossy(record, telemetry.scopeSequence)",
+        "SCOPE_MONITOR.parseSettings(required(record, \"settings\"))",
+        "SCOPE_MONITOR.decodeGrid(value, cells)",
+        "name === \"scope_monitor_changed\"",
+        "[\"payload\", \"set_scope_monitor\"]",
+        "[\"settings\", token]",
+        "function renderScopes()",
+        "paintScopes();",
+        "scopes: \"Scopes\"",
+        "scopes: \"Visores\"",
+        "scopeSession: \"Scope monitor session\"",
+        "scopeSession: \"Sesión de monitores\"",
+        "scopeWaveform: \"Forma de onda\"",
+        "scopeParade: \"Desfile RGB\"",
+        "scopeVectorscope: \"Vectorscopio\"",
+        "scopeHistogram: \"Histograma\"",
+        "scopeWaiting: \"Waiting for the {point} frame\"",
+        "scopeWaiting: \"Esperando el fotograma de {point}\"",
+        "scopeReportMeta: \"{active} · frame {frame} · sequence {sequence}\"",
+    ] {
+        assert!(page.contains(source), "{source}");
+    }
     // Live source sync (AU-004, Protocol 2.101 on the Web), read only:
     // each source's drift, correction, ratio, buffer, and recovery counts
     // from the lossy feed, with hover help in English and Spanish.
@@ -1403,6 +1514,42 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "streamRunning: \"{name} LIVE {time}\"",
         "id=\"outputs\" role=\"status\" aria-live=\"off\"",
         "id=\"vu\" aria-hidden=\"true\"",
+        // Fade-to-Black phase from the realized switcher and Cut needing a
+        // confirming second press (same wording and window as /operator).
+        "id=\"ftb\"",
+        "const CUT_CONFIRM_MS = 2500;",
+        "const FTB_BLACK = 65535;",
+        "show.ftb = parseFtb(record, \"desired_\");",
+        "show.realizedFtb = parseFtb(record, \"realized_\");",
+        "if (record.fields.has(\"ftb_target_active\")) show.ftb = parseFtb(record, \"\");",
+        "if (record.fields.has(\"ftb_target_active\")) show.realizedFtb = parseFtb(record, \"\");",
+        "function ftbPhase()",
+        "ui.ftb.hidden = phase === \"live\" || link.phase !== \"live\";",
+        "ftbFading: \"FADING TO BLACK\"",
+        "ftbFading: \"FUNDIENDO A NEGRO\"",
+        "if (cutArmedUntil && now < cutArmedUntil)",
+        "if (cutArmedUntil && now >= cutArmedUntil)",
+        "cutArmedUntil = now + CUT_CONFIRM_MS;",
+        "ui.cut.textContent = tr(confirmCut ? \"confirmCut\" : \"cut\");",
+        "confirmCut: \"CONFIRM CUT\"",
+        "confirmCut: \"CONFIRMAR CORTE\"",
+        "confirmCutLabel: \"Press Cut again to cut Preview to Program\"",
+        "confirmCutLabel: \"Pulse Corte otra vez para pasar Previo a Programa\"",
+        // RC-014: the viewer tally also draws the low-rate Program monitor
+        // from the Web monitor feed (assembling parts and decoding QOI).
+        "id=\"monitor-panel\"",
+        "id=\"program-monitor\"",
+        "case \"monitor_frame\":",
+        "decodeMonitorQoi",
+        "acceptMonitorFrame",
+        "if (required(record, \"tap\") !== \"program\") return;",
+        "show.monitorSeen = { origin: required(record, \"origin\"), sequence: required(record, \"sequence\") };",
+        "ui.monitorPanel.hidden = link.phase !== \"live\";",
+        "programMonitorLabel: \"Program monitor\"",
+        "programMonitorLabel: \"Monitor de Programa\"",
+        "monitorSimulated: \"SIMULATED\"",
+        "monitorSimulated: \"SIMULADO\"",
+        "clearMonitors();",
     ] {
         assert!(tally.contains(source), "{source}");
     }
@@ -1586,11 +1733,27 @@ fn operator_page_commands_drive_the_show_within_the_session_role() {
     page.close(None).unwrap();
     drop(page);
 
-    // An Operator page drives the show.
+    // An Operator page drives the show, and cannot edit scene layers: only
+    // `edit_project` roles (Graphics or Admin) may send `scene_layer_effects_set`.
     let (mut page, _, permissions, snapshot) = web_session(daemon.web, Role::Operator);
     for permission in ["select_preview", "transition", "control_audio"] {
         assert!(permissions.iter().any(|granted| granted == permission));
     }
+    assert!(!permissions.iter().any(|granted| granted == "edit_project"));
+    assert_eq!(
+        page_command(
+            &mut page,
+            "op-effects-denied",
+            None,
+            &format!(
+                "payload=scene_layer_effects_set\tscene={}\tlayer=1\tcontinues=false\tgesture=0\teffects=AQYI",
+                ID_BASE + 100
+            ),
+        )
+        .unwrap_err()
+        .0,
+        "permission_denied"
+    );
     assert!(strip(&snapshot.input_audio_strips, 1), "the mute survived");
     let (_, event) = page_command(
         &mut page,
@@ -1695,6 +1858,164 @@ fn operator_page_commands_drive_the_show_within_the_session_role() {
         page_command(&mut page, id, None, &payload)
             .unwrap_or_else(|refusal| panic!("{id} refused: {refusal:?}"));
     }
+}
+
+/// SW-007 Web effect surface: a Graphics session edits one scene layer's
+/// ordered effect list through the exact `scene_layer_effects_set` record
+/// the operator page sends, sees the changed layout event, and can clear it;
+/// roles without `edit_project` are refused before any change.
+#[test]
+fn web_graphics_session_edits_scene_layer_effects_without_other_roles() {
+    use fm_protocol::{SceneLayerOperation, WireLayerEffect};
+
+    let directory = TestDirectory::new("web-effects");
+    let project = directory.0.join("show.freemix");
+    create_project(&project);
+    let daemon = Daemon::start(&project);
+    let scene = ID_BASE + 100;
+    let command = |effects: &str| {
+        format!(
+            "payload=scene_layer_effects_set\tscene={scene}\tlayer=1\tcontinues=false\tgesture=0\teffects={effects}"
+        )
+    };
+    let blur = vec![WireLayerEffect {
+        name: "blur".into(),
+        parameters: vec![4],
+    }];
+
+    for role in [Role::Viewer, Role::Operator] {
+        let (mut page, _, _, _) = web_session(daemon.web, role);
+        assert_eq!(
+            page_command(&mut page, "effects-denied", None, &command("AQYI"))
+                .unwrap_err()
+                .0,
+            "permission_denied",
+            "{role:?}"
+        );
+        page.close(None).unwrap();
+        drop(page);
+    }
+
+    let (mut page, _, permissions, _) = web_session(daemon.web, Role::Graphics);
+    assert!(permissions.iter().any(|granted| granted == "edit_project"));
+    let (_, event) = page_command(&mut page, "effects-set", None, &command("AQYI"))
+        .unwrap_or_else(|refusal| panic!("effects refused: {refusal:?}"));
+    let EventPayload::SceneLayoutChanged { edit, layout } = event else {
+        panic!("expected a scene layout change, got {event:?}");
+    };
+    assert_eq!(
+        edit.scene,
+        fm_protocol::WireSceneId::new(NonZeroU128::new(scene).unwrap())
+    );
+    assert_eq!(edit.layer.get().get(), 1);
+    assert_eq!(
+        edit.operation,
+        SceneLayerOperation::SetEffects(blur.clone())
+    );
+    assert_eq!(layout.layers[0].effects, blur);
+    let (_, event) = page_command(&mut page, "effects-clear", None, &command("AA"))
+        .unwrap_or_else(|refusal| panic!("clear refused: {refusal:?}"));
+    let EventPayload::SceneLayoutChanged { edit, layout } = event else {
+        panic!("expected a scene layout change");
+    };
+    assert_eq!(edit.operation, SceneLayerOperation::SetEffects(Vec::new()));
+    assert!(layout.layers[0].effects.is_empty());
+    page.close(None).unwrap();
+    drop(page);
+}
+
+/// SW-010: a Web page reads the persisted scope monitor from the snapshot,
+/// follows its changed event, and receives the newest `scope_report`
+/// through its lossy feed; only `edit_project` roles may replace the session.
+#[test]
+fn web_pages_follow_the_scope_monitor_and_receive_its_report() {
+    use fm_protocol::{
+        MonitorFrameOrigin, SCOPE_REPORT_HISTOGRAM_CELLS, SCOPE_REPORT_WAVEFORM_CELLS,
+        WireScopeMonitorSettings,
+    };
+
+    let directory = TestDirectory::new("web-scopes");
+    let project = directory.0.join("show.freemix");
+    create_project(&project);
+    let daemon = Daemon::start(&project);
+    let default_settings = WireScopeMonitorSettings::default();
+    let tokens = "program;waveform,histogram;-;2";
+    let settings = WireScopeMonitorSettings::from_tokens(tokens).unwrap();
+    let payload = format!("payload=set_scope_monitor\tsettings={tokens}");
+
+    for role in [Role::Viewer, Role::Operator] {
+        let (mut page, _, _, snapshot) = web_session(daemon.web, role);
+        assert_eq!(snapshot.scope_monitor, default_settings);
+        assert_eq!(
+            page_command(&mut page, "scope-denied", None, &payload)
+                .unwrap_err()
+                .0,
+            "permission_denied",
+            "{role:?}"
+        );
+        page.close(None).unwrap();
+        drop(page);
+    }
+
+    let (mut graphics, server, permissions, snapshot) = web_session(daemon.web, Role::Graphics);
+    assert!(permissions.iter().any(|granted| granted == "edit_project"));
+    assert_eq!(snapshot.scope_monitor, default_settings);
+    let (revision, event) = page_command(&mut graphics, "scope-set", None, &payload)
+        .unwrap_or_else(|refusal| panic!("scope monitor refused: {refusal:?}"));
+    assert_eq!(revision, snapshot.revision + 1);
+    assert_eq!(event, EventPayload::ScopeMonitorChanged { settings });
+
+    // The simulated daemon reports the selected scopes at its cadence.
+    let report = loop {
+        match receive(&mut graphics) {
+            WireMessage::ScopeReport(report) if report.settings == settings => break report,
+            WireMessage::ScopeReport(_)
+            | WireMessage::Event(_)
+            | WireMessage::RuntimeEvent(_)
+            | WireMessage::CommandResult(_)
+            | WireMessage::HealthStatus(_)
+            | WireMessage::AudioMeters(_)
+            | WireMessage::MonitorFrame(_)
+            | WireMessage::TitlePhases(_)
+            | WireMessage::RecorderStatus(_)
+            | WireMessage::SourceSyncStatus(_)
+            | WireMessage::StreamStatus(_)
+            | WireMessage::ReplayStatus(_) => {}
+            other => panic!("unexpected record while awaiting scope report: {other:?}"),
+        }
+    };
+    assert_eq!(report.server, server);
+    assert_eq!(report.origin, MonitorFrameOrigin::Simulated);
+    assert!(report.sequence > 0);
+    assert_eq!(
+        report.waveform.as_ref().map(Vec::len),
+        Some(SCOPE_REPORT_WAVEFORM_CELLS)
+    );
+    assert!(report.parade.is_none());
+    assert!(report.vectorscope.is_none());
+    assert_eq!(
+        report.histogram.as_ref().map(Vec::len),
+        Some(SCOPE_REPORT_HISTOGRAM_CELLS)
+    );
+    report.validate().unwrap();
+
+    // A fresh page snapshot carries the persisted session, and an unknown
+    // monitoring point is refused by the engine without changing it.
+    let (mut viewer, _, _, snapshot) = web_session(daemon.web, Role::Viewer);
+    assert_eq!(snapshot.scope_monitor, settings);
+    assert_eq!(
+        page_command(
+            &mut graphics,
+            "scope-unknown",
+            None,
+            "payload=set_scope_monitor\tsettings=input:99;waveform;-;1",
+        )
+        .unwrap_err()
+        .0,
+        "not_found"
+    );
+    graphics.close(None).unwrap();
+    viewer.close(None).unwrap();
 }
 
 /// Waits on `socket` for the realization of `revision`, skipping the
@@ -5027,6 +5348,542 @@ fn operator_page_reads_strip_meters_like_the_rust_codec() {
     }
     let directory = TestDirectory::new("strip-meters");
     let path = directory.0.join("strip_meters.js");
+    fs::write(&path, script).unwrap();
+    let output = ProcessCommand::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}
+
+/// The operator page's scene layer effect and layout codec block (SW-007),
+/// which uses nothing else on the page.
+fn page_scene_effects_codec(page: &str) -> &str {
+    let begin = "  // ---- Scene layer effects (SW-007) begin ----\n";
+    let start = page.find(begin).expect("scene effects block begin");
+    let end = page[start..]
+        .find("  // ---- Scene layer effects (SW-007) end ----")
+        .expect("scene effects block end");
+    &page[start..start + end]
+}
+
+fn scene_effects_json(effects: &[fm_protocol::WireLayerEffect]) -> String {
+    let entries = effects
+        .iter()
+        .map(|effect| {
+            let parameters = effect
+                .parameters
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"name\":{:?},\"parameters\":[{parameters}]}}",
+                effect.name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{entries}]")
+}
+
+fn scene_effects_tokens(effects: &[fm_protocol::WireLayerEffect]) -> String {
+    effects
+        .iter()
+        .map(|effect| {
+            if effect.parameters.is_empty() {
+                effect.name.clone()
+            } else {
+                format!(
+                    "{}:{}",
+                    effect.name,
+                    effect
+                        .parameters
+                        .iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// SW-007 Web effect surface: the operator page's JavaScript scene layer
+/// effect codec and layout decoder are the Rust codec. Under Node.js
+/// (skipped when it is not on the `PATH`), every reference effect list
+/// encodes to the exact base64url `effects` field a Rust `scene_layer_effects_set`
+/// command renders, formats and parses back to the same list, refuses the
+/// invalid tokens the Rust effect bounds refuse, and decodes a Rust-encoded
+/// scene layout with crop, mask, chroma, luma, and fill keys (refinements
+/// and a garbage matte included) into each layer's id, name, enabled flag,
+/// and effects.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn operator_page_scene_effects_codec_matches_the_wire_encoding() {
+    use core::num::NonZeroU32;
+    use std::fmt::Write as _;
+
+    use fm_protocol::{
+        SceneLayoutStateMessage, WireChromaKey, WireFillKey, WireKeyDespill, WireKeyRefinement,
+        WireLayerCrop, WireLayerEffect, WireLayerKey, WireLayerMask, WireLumaKey, WireSceneLayerId,
+        WireSceneLayerOutline, WireSceneLayerSource, WireSceneLayout,
+    };
+
+    let page = include_str!("../../../crates/services/fm-daemon-web/src/operator.html");
+    let codec = page_scene_effects_codec(page);
+    for outside in [
+        "tr(", "show.", "link.", "ui.", "document", "send(", "render(",
+    ] {
+        assert!(
+            !codec.contains(outside),
+            "the scene effects block uses {outside}"
+        );
+    }
+
+    let effect = |name: &str, parameters: &[i32]| WireLayerEffect {
+        name: name.to_owned(),
+        parameters: parameters.to_vec(),
+    };
+    let vectors = [
+        Vec::new(),
+        vec![effect("blur", &[4])],
+        vec![
+            effect("levels", &[0, 255]),
+            effect("brightness_contrast", &[-100, 100]),
+            effect("saturation", &[-50]),
+            effect("sharpen", &[1_000]),
+            effect("flip", &[1, 0]),
+            effect("deinterlace", &[2]),
+        ],
+        vec![effect("blur", &[1]); 8],
+    ];
+
+    let mut script = String::new();
+    writeln!(script, "{codec}").unwrap();
+    script.push_str(
+        "const failures = [];\nconst check = (what, ok) => { if (!ok) failures.push(what); };\n",
+    );
+    for (index, effects) in vectors.iter().enumerate() {
+        let edit = fm_protocol::SceneLayerEdit {
+            scene: fm_protocol::WireSceneId::new(NonZeroU128::new(1).unwrap()),
+            layer: fm_protocol::WireSceneLayerId::new(NonZeroU32::new(1).unwrap()),
+            operation: fm_protocol::SceneLayerOperation::SetEffects(effects.clone()),
+            continues: false,
+            gesture: 0,
+        };
+        let line = fm_protocol::encode_line(&WireMessage::Command(CommandMessage {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            id: "encode-effects".into(),
+            idempotency_key: "encode-effects".into(),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: CommandPayload::SceneLayer(edit),
+        }))
+        .unwrap();
+        let encoded = field_value(&line, "effects");
+        let json = scene_effects_json(effects);
+        let tokens = scene_effects_tokens(effects);
+        writeln!(
+            script,
+            "{{ const expected = {json}; check({:?}, SCENE_EFFECTS.encode(expected) === {encoded:?}); check({:?}, SCENE_EFFECTS.format(expected) === {tokens:?}); check({:?}, JSON.stringify(SCENE_EFFECTS.parse({tokens:?})) === JSON.stringify(expected)); }}",
+            format!("encode vector {index}"),
+            format!("format vector {index}"),
+            format!("parse vector {index}"),
+        )
+        .unwrap();
+    }
+    script.push_str(
+        "for (const bad of [\"blur:17\", \"blur:-1\", \"levels:255,0\", \"levels:0\", \
+         \"saturation:101\", \"sharpen:1001\", \"flip:2,0\", \"deinterlace:3\", \
+         \"unknown:1\", \"blur:x\", \"blur:4,\", \"levels:0,255,1\", \" :1\"]) {\n\
+         check(\"refuses \" + bad, SCENE_EFFECTS.parse(bad) === null);\n}\n\
+         check(\"nine refused\", SCENE_EFFECTS.parse(\
+         \"blur:1 blur:1 blur:1 blur:1 blur:1 blur:1 blur:1 blur:1 blur:1\") === null);\n",
+    );
+
+    let matte = fm_types::GarbageMatte::new(
+        &[
+            fm_types::MattePoint::new(100, 100),
+            fm_types::MattePoint::new(900, 100),
+            fm_types::MattePoint::new(900, 900),
+            fm_types::MattePoint::new(100, 900),
+        ],
+        true,
+    )
+    .unwrap()
+    .with_feather(4)
+    .unwrap();
+    let refinement = WireKeyRefinement {
+        clip_black: 5,
+        clip_white: 250,
+        choke: -2,
+        edge_softness: 3,
+        despill: WireKeyDespill::Green { strength: 80 },
+        light_wrap: 5,
+        light_wrap_width: 4,
+        garbage_matte: Some(matte),
+    };
+    let layer = |id, name: &str, enabled: bool, key, effects| WireSceneLayerOutline {
+        id: WireSceneLayerId::new(NonZeroU32::new(id).unwrap()),
+        name: name.to_owned(),
+        source: WireSceneLayerSource::Input(fm_protocol::WireInputId::new(
+            NonZeroU128::new(1).unwrap(),
+        )),
+        x: -40,
+        y: 20,
+        width: 640,
+        height: 360,
+        quarter_turns: 1,
+        tilt_millidegrees: -12_500,
+        anchor_x: 5_000,
+        anchor_y: 5_000,
+        opacity: 200,
+        enabled,
+        z_order: -3,
+        crop: None,
+        mask: None,
+        key,
+        effects,
+    };
+    let layers = vec![
+        layer(1, "Keyed source", true, None, vectors[2].clone()),
+        WireSceneLayerOutline {
+            crop: Some(WireLayerCrop {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200,
+            }),
+            mask: Some(WireLayerMask {
+                x: 5,
+                y: 6,
+                width: 100,
+                height: 80,
+                invert: true,
+            }),
+            key: Some(WireLayerKey::Chroma(WireChromaKey {
+                red: 10,
+                green: 200,
+                blue: 30,
+                similarity: 20,
+                smoothness: 4,
+                spill: 30,
+                refinement,
+            })),
+            ..layer(2, "Chroma matte", true, None, vectors[1].clone())
+        },
+        WireSceneLayerOutline {
+            key: Some(WireLayerKey::Fill(WireFillKey {
+                key_input: fm_protocol::WireInputId::new(NonZeroU128::new(42).unwrap()),
+                alpha_channel: true,
+                low: 10,
+                high: 200,
+                softness: 5,
+                invert: false,
+                refinement: WireKeyRefinement::default(),
+            })),
+            ..layer(3, "Fill and key", false, None, vectors[0].clone())
+        },
+        layer(
+            4,
+            "Luma band",
+            true,
+            Some(WireLayerKey::Luma(WireLumaKey {
+                low: 0,
+                high: 220,
+                softness: 6,
+                invert: true,
+                refinement: WireKeyRefinement::default(),
+            })),
+            vec![effect("saturation", &[-100])],
+        ),
+    ];
+    let state = SceneLayoutStateMessage {
+        revision: 3,
+        scene: fm_protocol::WireSceneId::new(NonZeroU128::new(77).unwrap()),
+        name: "Studio scene".into(),
+        layout: Box::new(WireSceneLayout {
+            width: 1_280,
+            height: 720,
+            flatten: fm_protocol::SceneFlattenMode::Auto,
+            layers: layers.clone(),
+        }),
+    };
+    let line = fm_protocol::encode_line(&WireMessage::SceneLayoutState(state)).unwrap();
+    let encoded_layers = field_value(&line, "layers");
+    writeln!(
+        script,
+        "const layers = SCENE_EFFECTS.decodeLayers({encoded_layers:?});\n\
+         check(\"layer count\", layers.length === {});",
+        layers.len()
+    )
+    .unwrap();
+    for (index, layer) in layers.iter().enumerate() {
+        let expected_effects = scene_effects_json(&layer.effects);
+        let expected_id = layer.id.to_string();
+        writeln!(
+            script,
+            "check({:?}, layers[{index}].id === {expected_id:?});\n\
+             check({:?}, layers[{index}].name === {:?});\n\
+             check({:?}, layers[{index}].enabled === {});\n\
+             check({:?}, JSON.stringify(layers[{index}].effects) === {expected_effects:?});",
+            format!("layer {} id", index + 1),
+            format!("layer {} name", index + 1),
+            layer.name,
+            format!("layer {} enabled", index + 1),
+            layer.enabled,
+            format!("layer {} effects", index + 1),
+        )
+        .unwrap();
+    }
+    script.push_str(
+        "if (failures.length) { console.error(failures.join(\"\\n\")); process.exit(1); }\n\
+         console.log(\"ok\");\n",
+    );
+
+    if ProcessCommand::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("node unavailable: the page's scene effects check skipped");
+        return;
+    }
+    let directory = TestDirectory::new("scene-effects");
+    let path = directory.0.join("scene_effects.js");
+    fs::write(&path, script).unwrap();
+    let output = ProcessCommand::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}
+
+/// The tally page's monitor-frame QOI codec block (RC-014), which uses
+/// nothing else on the page.
+fn page_tally_monitor_codec(page: &str) -> &str {
+    let begin = "  // ---- Tally monitor frame codec (RC-014) begin ----\n";
+    let start = page.find(begin).expect("tally monitor codec begin");
+    let end = page[start..]
+        .find("  // ---- Tally monitor frame codec (RC-014) end ----")
+        .expect("tally monitor codec end");
+    &page[start..start + end]
+}
+
+/// RC-014: the phone tally decodes the same three- and four-channel QOI
+/// monitor images the protocol encodes, with opaque alpha for RGB, and
+/// refuses a truncated image.
+#[test]
+#[allow(clippy::similar_names)]
+fn tally_page_monitor_frame_codec_matches_protocol_qoi() {
+    let page = include_str!("../../../crates/services/fm-daemon-web/src/tally.html");
+    let codec = page_tally_monitor_codec(page);
+    for outside in [
+        "tr(", "show.", "link.", "ui.", "document", "send(", "render(",
+    ] {
+        assert!(
+            !codec.contains(outside),
+            "the tally monitor block uses {outside}"
+        );
+    }
+    let rgb = fm_protocol::encode_qoi_rgb(2, 1, &[255, 0, 0, 0, 255, 0], 6, 3).unwrap();
+    let rgba = fm_protocol::encode_qoi_rgba(2, 1, &[10, 20, 30, 40, 50, 60, 70, 80]).unwrap();
+    let rgb_text = base64url(&rgb);
+    let rgba_text = base64url(&rgba);
+    let script = format!(
+        "{codec}\n\
+         const failures = [];\n\
+         const check = (what, ok) => {{ if (!ok) failures.push(what); }};\n\
+         const rgb = decodeMonitorQoi(fromBase64Url({rgb_text:?}), 2, 1);\n\
+         check(\"rgb\", Array.from(rgb).join(\",\") === \"255,0,0,255,0,255,0,255\");\n\
+         const rgba = decodeMonitorQoi(fromBase64Url({rgba_text:?}), 2, 1);\n\
+         check(\"rgba\", Array.from(rgba).join(\",\") === \"10,20,30,40,50,60,70,80\");\n\
+         let refused = false;\n\
+         try {{ decodeMonitorQoi(fromBase64Url({rgb_text:?}).slice(0, 10), 2, 1); }} catch (error) {{ refused = true; }}\n\
+         check(\"truncated\", refused);\n\
+         let wrongSize = false;\n\
+         try {{ decodeMonitorQoi(fromBase64Url({rgb_text:?}), 3, 1); }} catch (error) {{ wrongSize = true; }}\n\
+         check(\"wrong size\", wrongSize);\n\
+         if (failures.length) {{ console.error(failures.join(\"\\n\")); process.exit(1); }}\n\
+         console.log(\"ok\");\n"
+    );
+    if ProcessCommand::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("node unavailable: the tally monitor codec check skipped");
+        return;
+    }
+    let directory = TestDirectory::new("tally-monitor");
+    let path = directory.0.join("tally_monitor.js");
+    fs::write(&path, script).unwrap();
+    let output = ProcessCommand::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}
+
+/// The operator page's scope monitor codec block (SW-010), which uses
+/// nothing else on the page.
+fn page_scope_monitor_codec(page: &str) -> &str {
+    let begin = "  // ---- Scope monitor settings and report codec (SW-010) begin ----\n";
+    let start = page.find(begin).expect("scope monitor codec block begin");
+    let end = page[start..]
+        .find("  // ---- Scope monitor settings and report codec (SW-010) end ----")
+        .expect("scope monitor codec block end");
+    &page[start..start + end]
+}
+
+/// SW-010: the operator page's canonical scope monitor settings parser and
+/// Protocol 2.193 grid decoder agree with `fm-types` and the Rust wire
+/// codec, and reject malformed tokens and non-canonical grids (checked
+/// under Node.js when available).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn operator_page_scope_monitor_codec_matches_protocol() {
+    use fm_protocol::{
+        MonitorFrameOrigin, SCOPE_REPORT_PARADE_CELLS, SCOPE_REPORT_WAVEFORM_CELLS,
+        ScopeReportMessage, ServerIdentity, WireMessage, WireScopeMonitorSettings,
+    };
+
+    let page = include_str!("../../../crates/services/fm-daemon-web/src/operator.html");
+    let codec = page_scope_monitor_codec(page);
+    for outside in [
+        "tr(", "show.", "link.", "ui.", "document", "send(", "render(",
+    ] {
+        assert!(
+            !codec.contains(outside),
+            "the scope monitor codec block uses {outside}"
+        );
+    }
+
+    let valid = [
+        "program;waveform,parade,vectorscope,histogram;-;1",
+        "preview;waveform,histogram;horizontal:6000:4000;15",
+        "input:42;parade,vectorscope;vertical:7500:2500;3600",
+        "program;-;-;100",
+    ];
+    for token in valid {
+        assert!(
+            WireScopeMonitorSettings::from_tokens(token).is_some(),
+            "{token}"
+        );
+    }
+    let invalid = [
+        "program;waveform;horizontal:6000:4000;0",
+        "program;waveform;horizontal:6000:4000;3601",
+        "program;parade,waveform;-;1",
+        "program;waveform,waveform;-;1",
+        "program;waveform;horizontal:0:10000;1",
+        "program;waveform;horizontal:6000:3000;1",
+        "program;waveform;horizontal:06000:4000;1",
+        "program;waveform;sideways:6000:4000;1",
+        "input:0;waveform;-;1",
+        "input:01;waveform;-;1",
+        "program;waveform;-;1;extra",
+        "",
+    ];
+    for token in invalid {
+        assert!(
+            WireScopeMonitorSettings::from_tokens(token).is_none(),
+            "{token}"
+        );
+    }
+
+    let exact_settings =
+        WireScopeMonitorSettings::from_tokens("input:42;waveform,parade;horizontal:6000:4000;15")
+            .unwrap();
+    let mut waveform = vec![0_u16; SCOPE_REPORT_WAVEFORM_CELLS];
+    waveform[0] = 1;
+    waveform[7] = 4_000;
+    waveform[SCOPE_REPORT_WAVEFORM_CELLS - 1] = u16::MAX;
+    let mut parade = vec![0_u16; SCOPE_REPORT_PARADE_CELLS];
+    parade[0] = 2;
+    parade[4096] = 300;
+    parade[8191] = 5;
+    parade[SCOPE_REPORT_PARADE_CELLS - 1] = 17;
+    let report = ScopeReportMessage {
+        server: ServerIdentity {
+            engine_id: "engine-a".to_owned(),
+            project_id: "project-1".to_owned(),
+            state_epoch: 3,
+            log_id: "log-a".to_owned(),
+        },
+        sequence: 9,
+        frame: 1234,
+        settings: exact_settings,
+        origin: MonitorFrameOrigin::Simulated,
+        waveform: Some(waveform),
+        parade: Some(parade),
+        vectorscope: None,
+        histogram: None,
+    };
+    let line = fm_protocol::encode_line(&WireMessage::ScopeReport(report)).unwrap();
+    let script = format!(
+        "{codec}\n\
+         const failures = [];\n\
+         const check = (what, ok) => {{ if (!ok) failures.push(what); }};\n\
+         for (const token of {valid:?}) {{\n\
+           const settings = SCOPE_MONITOR.parseSettings(token);\n\
+           check(\"parse \" + token, settings !== null);\n\
+           check(\"format \" + token, settings !== null && SCOPE_MONITOR.formatSettings(settings) === token);\n\
+         }}\n\
+         for (const token of {invalid:?}) check(\"reject \" + token, SCOPE_MONITOR.parseSettings(token) === null);\n\
+         const fields = new Map();\n\
+         for (const part of {line:?}.trimEnd().split(\"\\t\").slice(1)) {{\n\
+           const at = part.indexOf(\"=\");\n\
+           fields.set(part.slice(0, at), decodeURIComponent(part.slice(at + 1)));\n\
+         }}\n\
+         const settings = SCOPE_MONITOR.parseSettings(fields.get(\"settings\"));\n\
+         check(\"wire settings\", settings !== null && settings.point === \"input:42\"\n\
+           && JSON.stringify(settings.scopes) === \"[true,true,false,false]\"\n\
+           && settings.cadence_frames === 15\n\
+           && settings.split.orientation === \"horizontal\"\n\
+           && settings.split.video_basis_points === 6000 && settings.split.scope_basis_points === 4000\n\
+           && SCOPE_MONITOR.formatSettings(settings) === fields.get(\"settings\"));\n\
+         const wave = SCOPE_MONITOR.decodeGrid(fields.get(\"waveform\"), SCOPE_MONITOR.CELLS.waveform);\n\
+         check(\"wave length\", wave.length === 4096);\n\
+         check(\"wave values\", wave[0] === 1 && wave[7] === 4000 && wave[4095] === 65535 && wave[1] === 0);\n\
+         const parade = SCOPE_MONITOR.decodeGrid(fields.get(\"parade\"), SCOPE_MONITOR.CELLS.parade);\n\
+         check(\"parade length\", parade.length === 12288);\n\
+         check(\"parade values\", parade[0] === 2 && parade[4096] === 300 && parade[8191] === 5 && parade[12287] === 17);\n\
+         check(\"unselected grid\", fields.get(\"vectorscope\") === \"-\" && SCOPE_MONITOR.decodeGrid(\"-\", 1) === null);\n\
+         const one = SCOPE_MONITOR.decodeGrid(\"EjQ\", 1);\n\
+         check(\"one cell\", one.length === 1 && one[0] === 0x1234);\n\
+         let badGrids = 0;\n\
+         for (const bad of [\"A\", \"Zg==\", \"Zh\", \"Zm9v\"]) {{\n\
+           try {{ SCOPE_MONITOR.decodeGrid(bad, 1); }} catch (error) {{ badGrids += 1; }}\n\
+         }}\n\
+         check(\"bad grids\", badGrids === 4);\n\
+         if (failures.length) {{ console.error(failures.join(\"\\n\")); process.exit(1); }}\n\
+         console.log(\"ok\");\n",
+    );
+    if ProcessCommand::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("node unavailable: the scope monitor codec check skipped");
+        return;
+    }
+    let directory = TestDirectory::new("scope-monitor-codec");
+    let path = directory.0.join("scope_monitor_codec.js");
     fs::write(&path, script).unwrap();
     let output = ProcessCommand::new("node").arg(&path).output().unwrap();
     assert!(

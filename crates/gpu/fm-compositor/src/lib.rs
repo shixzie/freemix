@@ -35,8 +35,8 @@ pub use fade_to_black::{
 pub use fit::{CanvasRect, FitError, FitPolicy, SourcePlacement, center_cut, place_source};
 pub use flatten::{
     FlattenError, FlattenExecutionError, FlattenLimits, FlattenMode, FlattenOutput, FlattenPlan,
-    FlattenStep, FlattenedScene, HoistedLayer, SceneGraph, execute_flatten_cpu,
-    execute_flatten_cpu_frame, plan_flatten,
+    FlattenQuality, FlattenStep, FlattenedScene, HoistedLayer, SceneGraph, execute_flatten_cpu,
+    execute_flatten_cpu_frame, execute_flatten_cpu_with_quality, plan_flatten,
 };
 pub use fm_types::{GARBAGE_MATTE_UNIT, GarbageMatte, MattePoint};
 pub use keying::{

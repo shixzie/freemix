@@ -23,8 +23,7 @@ Use retained/semantic form UI where accessibility and text interaction dominate:
 - title/data-source editors;
 - browser and phone control.
 
-Studio currently uses egui/eframe. The [Rune migration](implementation-roadmap.md#whats-next)
-preserves the operator workflows below and the replicated model. The daemon
+Studio uses egui/eframe over the replicated model. The daemon
 serves separate HTML/JavaScript controls. Production state belongs to the daemon.
 
 ## 2. Main studio workspace

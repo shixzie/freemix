@@ -55,7 +55,7 @@ FreeMix shall:
 | Concern | Baseline decision |
 |---|---|
 | GPU API | `wgpu`, using D3D12 on Windows, Metal on Apple platforms, and Vulkan on Linux |
-| Native studio UI | egui/eframe today, [Rune migration](implementation-roadmap.md#whats-next) planned over the same replicated model |
+| Native studio UI | egui/eframe over the replicated model and shared `fm-ui-model` state |
 | Browser control UI | Server-rendered HTML pages from `freemixd` (operator, tally, titles, live LAN) with inline JavaScript; no Wasm client build |
 | Media interoperability | FFmpeg-backed codec/demux/mux adapter behind narrow Rust traits |
 | Real-time scheduling | Dedicated media threads; no async executor on render/audio hot paths |
@@ -125,6 +125,10 @@ server. Crashing or restarting the UI must not stop an on-air production.
     technical references.
 15. [Capability matrix](capability-matrix.md) — generated per-profile ledger
     status and acceptance-test evidence.
+16. [Console contract](console-contract.md) — captured Studio control
+    inventory: permissions, payloads, gates, realized state, EN/ES labels,
+    keyboard profiles, MIDI/HID/OSC ingress, hover-audit and screenshot
+    evidence, shared fixtures, and current failures/gaps.
 
 ## 6. Definition of done
 

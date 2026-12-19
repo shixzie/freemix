@@ -12,9 +12,9 @@ use fm_protocol::{
     MultiviewFrameAssembler, MultiviewFrameImage, MultiviewFrameMessage, MultiviewFrameRequest,
     ProjectBundleRequest, ProjectRecoveryRequest, ProjectSwitchKind, ProjectSwitchRequest,
     RecorderStatusMessage, ReplayPreviewImage, ReplayPreviewRequest, RuntimeEventMessage,
-    ScenePreviewImage, ScenePreviewRequest, SourceSyncStatusMessage, StreamStatusMessage,
-    TitlePreviewAssembler, TitlePreviewFrameMessage, TitlePreviewImage, TitlePreviewRequest,
-    WireInputId, WireMessage, decode_input_thumbnail, encode_line,
+    ScenePreviewImage, ScenePreviewRequest, ScopeReportMessage, SourceSyncStatusMessage,
+    StreamStatusMessage, TitlePreviewAssembler, TitlePreviewFrameMessage, TitlePreviewImage,
+    TitlePreviewRequest, WireInputId, WireMessage, decode_input_thumbnail, encode_line,
 };
 
 #[cfg(feature = "std-websocket")]
@@ -404,6 +404,11 @@ pub enum SessionEvent {
     HealthStatus {
         status: fm_protocol::HealthStatusMessage,
     },
+    /// The latest scope monitor analysis telemetry (SW-010, Protocol
+    /// 2.193); latest-wins, retained in [`TcpSession::latest_scope_report`].
+    ScopeReport {
+        report: ScopeReportMessage,
+    },
     /// The served project's autosave and startup-recovery state (RC-012,
     /// Protocol 2.188), sent after each connection's initial sync.
     ProjectRecoveryStatus {
@@ -678,6 +683,8 @@ pub struct TcpSession {
     latest_source_sync_status: Option<SourceSyncStatusMessage>,
     last_health_sequence: Option<u64>,
     latest_health_status: Option<fm_protocol::HealthStatusMessage>,
+    last_scope_report_sequence: Option<u64>,
+    latest_scope_report: Option<ScopeReportMessage>,
     /// The latest `project_recovery_status` (RC-012, Protocol 2.188).
     latest_project_recovery: Option<fm_protocol::ProjectRecoveryStatusMessage>,
     /// Last completed monitor frame sequence per [`MonitorTap::index`].
@@ -847,6 +854,8 @@ impl TcpSession {
             latest_source_sync_status: None,
             last_health_sequence: None,
             latest_health_status: None,
+            last_scope_report_sequence: None,
+            latest_scope_report: None,
             latest_project_recovery: None,
             monitor_sequences: [None, None],
             monitor_assemblers: [MonitorFrameAssembler::new(), MonitorFrameAssembler::new()],
@@ -1004,6 +1013,12 @@ impl TcpSession {
     #[must_use]
     pub const fn latest_health_status(&self) -> Option<&fm_protocol::HealthStatusMessage> {
         self.latest_health_status.as_ref()
+    }
+
+    /// The latest scope monitor report telemetry (SW-010, Protocol 2.193).
+    #[must_use]
+    pub const fn latest_scope_report(&self) -> Option<&ScopeReportMessage> {
+        self.latest_scope_report.as_ref()
     }
 
     /// The latest project autosave and startup-recovery status (RC-012,
@@ -2516,6 +2531,9 @@ impl TcpSession {
                     WireMessage::HealthStatus(status) => {
                         self.validate_health_status(&status)?;
                     }
+                    WireMessage::ScopeReport(report) => {
+                        self.validate_scope_report(&report)?;
+                    }
                     WireMessage::ProjectRecoveryStatus(status) => {
                         self.validate_project_recovery_status(&status)?;
                     }
@@ -2642,6 +2660,12 @@ impl TcpSession {
             WireMessage::HealthStatus(status) => {
                 self.validate_health_status(&status)?;
                 Ok(SessionEvent::HealthStatus { status })
+            }
+            WireMessage::ScopeReport(report) => {
+                self.validate_scope_report(&report)?;
+                Ok(SessionEvent::ScopeReport {
+                    report: report.clone(),
+                })
             }
             WireMessage::ProjectRecoveryStatus(status) => {
                 self.validate_project_recovery_status(&status)?;
@@ -3206,6 +3230,8 @@ impl TcpSession {
         self.latest_source_sync_status = None;
         self.last_health_sequence = None;
         self.latest_health_status = None;
+        self.last_scope_report_sequence = None;
+        self.latest_scope_report = None;
         self.latest_project_recovery = None;
         self.monitor_sequences = [None, None];
         for assembler in &mut self.monitor_assemblers {
@@ -3338,6 +3364,26 @@ impl TcpSession {
     }
 
     /// The project-recovery status must carry this session's server identity.
+    fn validate_scope_report(
+        &mut self,
+        report: &ScopeReportMessage,
+    ) -> Result<(), TcpSessionError> {
+        let valid_identity = self
+            .client
+            .session()
+            .is_some_and(|session| session.server == report.server);
+        let valid_sequence = self
+            .last_scope_report_sequence
+            .is_none_or(|sequence| report.sequence > sequence);
+        if !valid_identity || !valid_sequence || report.validate().is_err() {
+            self.transition_disconnect();
+            return Err(TcpSessionError::UnexpectedMessage);
+        }
+        self.last_scope_report_sequence = Some(report.sequence);
+        self.latest_scope_report = Some(report.clone());
+        Ok(())
+    }
+
     fn validate_project_recovery_status(
         &mut self,
         status: &fm_protocol::ProjectRecoveryStatusMessage,

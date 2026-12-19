@@ -625,6 +625,130 @@ fn rejects_invalid_display_output_combinations() {
     }
 }
 
+/// Step 6: display multiview requests read live show names and strip
+/// controls plus the single published Master-meter slot, with no project
+/// mirror kept in the native daemon.
+#[cfg(feature = "native-media")]
+#[test]
+#[allow(clippy::too_many_lines)] // one fixture covers static fallback and published meters
+fn display_multiview_requests_read_show_and_published_meters() {
+    use fm_compositor::{
+        ConfidenceMode, GridLayout, MultiviewAudioMeter, MultiviewDefinition, MultiviewOverlays,
+        MultiviewSource, MultiviewView,
+    };
+
+    let stored = test_project();
+    let mut project = stored.project().clone();
+    project
+        .set_display_output(
+            DisplayOutputSlot::new(1).unwrap(),
+            "display=index:0,source=multiview:1".parse().unwrap(),
+        )
+        .unwrap();
+    let stored = stored.with_project(project).unwrap();
+    let control = test_control(&stored);
+    let input_one = test_input_id(1);
+    let definition = MultiviewDefinition::new(
+        "Live",
+        GridLayout::new(2, 1).unwrap(),
+        vec![MultiviewSource::Input(input_one), MultiviewSource::Program],
+        ConfidenceMode::None,
+        MultiviewOverlays::ALL,
+    )
+    .unwrap();
+    let definitions = [Some(definition), None];
+    let published = PublishedAudioMeters::new();
+
+    let static_requests = published.with_latest(|live_meters| {
+        crate::multiview_output::display_multiview_requests(&control, &definitions, live_meters)
+    });
+    let static_request = static_requests[0]
+        .as_ref()
+        .expect("slot 1 multiview request");
+    assert_eq!(static_request.view, MultiviewView::Multiview);
+    assert_eq!(
+        static_request
+            .overlays
+            .labels
+            .get(&MultiviewSource::Input(input_one))
+            .map(String::as_str),
+        Some("Custom solid and tone")
+    );
+    assert_eq!(
+        static_request
+            .overlays
+            .labels
+            .get(&MultiviewSource::Program)
+            .map(String::as_str),
+        Some("PGM Custom solid and tone")
+    );
+    // Before any meters are published, the show strip's -3 dB gain is the
+    // static fallback for that input cell.
+    assert_eq!(
+        static_request
+            .overlays
+            .meters
+            .get(&MultiviewSource::Input(input_one)),
+        Some(&MultiviewAudioMeter::new(201, 201))
+    );
+
+    let server = test_server(&control);
+    published.publish(AudioMetersMessage {
+        server,
+        sequence: 1,
+        frame: 4,
+        start_sample: 0,
+        end_sample: 480,
+        master: vec![
+            AudioMeterChannel {
+                peak_millionths: 1_000_000,
+                rms_millionths: 500_000,
+            },
+            AudioMeterChannel {
+                peak_millionths: 500_000,
+                rms_millionths: 250_000,
+            },
+        ],
+        inputs: vec![InputAudioMeters {
+            input: WireInputId::from_domain(input_one),
+            channels: vec![
+                AudioMeterChannel {
+                    peak_millionths: 250_000,
+                    rms_millionths: 100_000,
+                },
+                AudioMeterChannel {
+                    peak_millionths: 125_000,
+                    rms_millionths: 50_000,
+                },
+            ],
+        }],
+        monitor: None,
+        dynamics: Vec::new(),
+        loudness: Vec::new(),
+        aux: Vec::new(),
+    });
+    let live_requests = published.with_latest(|live_meters| {
+        crate::multiview_output::display_multiview_requests(&control, &definitions, live_meters)
+    });
+    let live_request = live_requests[0]
+        .as_ref()
+        .expect("slot 1 multiview request");
+    assert_eq!(
+        live_request
+            .overlays
+            .meters
+            .get(&MultiviewSource::Program),
+        Some(&MultiviewAudioMeter::new(255, 128))
+    );
+    assert_eq!(
+        live_request
+            .overlays
+            .meters
+            .get(&MultiviewSource::Input(input_one)),
+        Some(&MultiviewAudioMeter::new(64, 32))
+    );
+}
+
 #[test]
 fn rejects_invalid_fullscreen_option_relationships_and_values() {
     for (arguments, expected) in [
@@ -887,6 +1011,140 @@ fn native_source_extraction_keeps_scene_inputs_out_of_physical_sources() {
 
     assert_eq!(resolution.sources.len(), 1);
     assert_eq!(resolution.sources[0].input(), test_input_id(2));
+}
+
+/// The baseline show's Program feed input 8 drawn by scene 100 through scene
+/// input 7: the native plan synthesizes the feed picture and the source
+/// resolution keeps only a silent placeholder for its strip.
+#[cfg(feature = "native-media")]
+#[test]
+fn native_source_extraction_places_program_feed_without_a_physical_source() {
+    let stored = mix_feed_scene_project();
+    let directory = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(directory.path().join("mix-feed-show.freemix")).unwrap();
+    let resolution = resolve_native_sources(&store, &stored, None).unwrap();
+
+    // Input 7 is the Scene input and has no registry source; input 8 is the
+    // Program feed and gets a silent retained placeholder so video and audio
+    // preflight realize its strip (IN-025).
+    assert_eq!(
+        resolution
+            .sources
+            .iter()
+            .map(NativeResolvedSource::input)
+            .collect::<Vec<_>>(),
+        vec![test_input_id(1), test_input_id(8)]
+    );
+    let NativeResolvedSource::RetainedFrame { input, frame } = &resolution.sources[1] else {
+        panic!("a program feed must enter the retained placeholder lane");
+    };
+    assert_eq!(*input, test_input_id(8));
+    assert_eq!(
+        frame.payload().dimensions(),
+        VideoDimensions::new(320, 180).unwrap()
+    );
+
+    let plan =
+        NativeProjectPlan::compile(stored.project(), NativeProjectLimits::default()).unwrap();
+    assert_eq!(
+        plan.feed(test_input_id(8)),
+        Some(fm_model::MixFeed::Program)
+    );
+    let settings = stored.project().settings();
+    let mut master = NativeMasterRuntime::preflight_project_local_blocking(
+        None,
+        &resolution.sources,
+        &plan,
+        &settings.audio,
+        settings.frame_rate,
+        native_clock_domain(),
+        0,
+        NativeAudioLimits::default(),
+    )
+    .unwrap();
+    assert!(master.service_next_frame().unwrap());
+}
+
+#[cfg(feature = "native-media")]
+#[test]
+fn native_daemon_starts_a_scene_drawing_a_program_mix_feed() {
+    let stored = mix_feed_scene_project();
+    let directory = tempfile::tempdir().unwrap();
+    let store = ProjectStore::new(directory.path().join("mix-feed-show.freemix")).unwrap();
+    store.save(&stored).unwrap();
+    if NativeMediaRuntime::new_blocking([platform_native_backend()]).is_err() {
+        eprintln!("skipping: no native adapter");
+        return;
+    }
+
+    let daemon = NativeDaemon::start(&store, &stored, None).unwrap();
+    assert_eq!(
+        daemon.project_plan.feed(test_input_id(8)),
+        Some(fm_model::MixFeed::Program)
+    );
+    assert!(daemon.project_plan.has_feed(fm_model::MixFeed::Program));
+}
+
+#[cfg(feature = "native-media")]
+#[test]
+fn native_source_extraction_reports_alias_inputs_explicitly() {
+    let baseline = test_project();
+    let mut project = baseline.project().clone();
+    project.add_input(Input {
+        id: test_input_id(9),
+        name: "Camera alias".into(),
+        kind: InputKind::Alias {
+            target: test_input_id(2),
+            crop: None,
+            effects: Vec::new(),
+            opacity: u8::MAX,
+            mask: None,
+        },
+        required_capabilities: Vec::new(),
+    });
+    let stored = StoredProject::from_project(
+        project,
+        baseline.runtime_routing(),
+        baseline.position(),
+        Vec::new(),
+    )
+    .unwrap();
+    let store = ProjectStore::new("unloaded-test-project.freemix").unwrap();
+    let error = resolve_native_sources(&store, &stored, None)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!("native alias input {} is not yet realized", test_input_id(9))
+    );
+}
+
+#[cfg(feature = "native-media")]
+#[test]
+fn native_source_extraction_reports_color_inputs_explicitly() {
+    let baseline = test_project();
+    let mut project = baseline.project().clone();
+    project.add_input(Input {
+        id: test_input_id(9),
+        name: "Color".into(),
+        kind: InputKind::Color,
+        required_capabilities: Vec::new(),
+    });
+    let stored = StoredProject::from_project(
+        project,
+        baseline.runtime_routing(),
+        baseline.position(),
+        Vec::new(),
+    )
+    .unwrap();
+    let store = ProjectStore::new("unloaded-test-project.freemix").unwrap();
+    let error = resolve_native_sources(&store, &stored, None)
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        format!("native color input {} has no configured RGBA value", test_input_id(9))
+    );
 }
 
 #[cfg(all(feature = "native-media", target_os = "macos"))]
@@ -3024,6 +3282,95 @@ fn scene_test_project() -> StoredProject {
             realized_program_id: Some(test_input_id(1)),
             desired_preview_id: Some(test_input_id(2)),
             realized_preview_id: Some(test_input_id(2)),
+        },
+        ProjectPosition::default(),
+        Vec::new(),
+    )
+    .unwrap()
+}
+
+/// A baseline-shaped 320x180 project: scene input 7 shows scene 100 drawing
+/// Program mix-feed input 8 over a silent Bars source, with the feed also
+/// previewed.
+#[cfg(feature = "native-media")]
+fn mix_feed_scene_project() -> StoredProject {
+    use fm_model::{
+        Layer, LayerGeometry, LayerId, Rotation, Rgba8 as FeedRgba8, Scene as FeedScene,
+        SceneAnimation, SourceRef,
+    };
+
+    let frame_rate = FrameRate::new(30, 1).unwrap();
+    let scene_id = SceneId::new(NonZeroU128::new(100).unwrap());
+    let mut project = Project::new(
+        ProjectId::new(NonZeroU128::new(46).unwrap()),
+        "Mix Feed Scene Unit Test",
+        ProjectSettings {
+            frame_rate,
+            video: VideoFormat {
+                dimensions: VideoDimensions::new(320, 180).unwrap(),
+                frame_rate,
+                pixel_format: PixelFormat::Rgba8,
+                scan: ScanMode::Progressive,
+                color: ColorMetadata::default(),
+            },
+            audio: AudioFormat {
+                sample_rate: SampleRate::new(48_000).unwrap(),
+                sample_format: SampleFormat::F32,
+                channels: ChannelLayout::stereo(),
+            },
+        },
+    );
+    project.add_input(Input {
+        id: test_input_id(1),
+        name: "Camera".into(),
+        kind: InputKind::Simulated(SimulatedInput::new(
+            SimulatedVideo::Bars,
+            SimulatedAudio::Silence,
+        )),
+        required_capabilities: Vec::new(),
+    });
+    project.add_input(Input {
+        id: test_input_id(7),
+        name: "Program Scene".into(),
+        kind: InputKind::Scene {
+            scene_id,
+            audio_source: None,
+        },
+        required_capabilities: Vec::new(),
+    });
+    project.add_input(Input {
+        id: test_input_id(8),
+        name: "Program Feed".into(),
+        kind: InputKind::MixFeed(fm_model::MixFeed::Program),
+        required_capabilities: Vec::new(),
+    });
+    project.add_scene(FeedScene {
+        id: scene_id,
+        name: "Program".into(),
+        background: FeedRgba8::OPAQUE_BLACK,
+        layers: vec![Layer {
+            id: LayerId::new(1).unwrap(),
+            name: "Program Feed".into(),
+            source: SourceRef::Input(test_input_id(8)),
+            enabled: true,
+            geometry: LayerGeometry::new(0, 0, 320, 180, Rotation::Deg0),
+            crop: None,
+            mask: None,
+            key: None,
+            effects: Vec::new(),
+            opacity: u8::MAX,
+            z_order: 0,
+        }],
+        animation: SceneAnimation::default(),
+    });
+    project.set_main_mix(MainMix::new(test_input_id(7), test_input_id(8)));
+    StoredProject::from_project(
+        project,
+        RuntimeRouting {
+            desired_program_id: Some(test_input_id(7)),
+            realized_program_id: Some(test_input_id(7)),
+            desired_preview_id: Some(test_input_id(8)),
+            realized_preview_id: Some(test_input_id(8)),
         },
         ProjectPosition::default(),
         Vec::new(),

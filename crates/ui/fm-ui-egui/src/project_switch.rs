@@ -7,87 +7,21 @@
 //! Every operation requires `edit_project`.
 
 use egui::{Button, RichText, TextEdit, Ui};
-use fm_protocol::{ProjectSwitchKind, ProjectSwitchOperation};
+#[cfg(test)]
+use fm_protocol::ProjectSwitchKind;
+#[cfg(test)]
+use fm_protocol::ProjectSwitchOperation;
+pub(crate) use fm_ui_model::project_switch_workflow::{
+    DEFAULT_BUNDLE_PATH, ProjectSwitchWindow, SwitchKind,
+};
+use fm_ui_model::project_switch_workflow::{action_availability, kind_message};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Msg};
 use crate::theme::{Tone, muted_color};
-use crate::{StudioConnectionStatus, StudioIntent, StudioShell, StudioUiState};
+use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 640.0;
-const DEFAULT_BUNDLE_PATH: &str = "/absolute/daemon-host/show.freemix";
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum SwitchKind {
-    #[default]
-    Reload,
-    Restore,
-    Open,
-}
-
-impl SwitchKind {
-    pub(crate) const fn heading(self) -> Msg {
-        match self {
-            Self::Reload => Msg::ProjectSwitchReloadHeading,
-            Self::Restore => Msg::ProjectSwitchRestoreHeading,
-            Self::Open => Msg::ProjectSwitchOpenHeading,
-        }
-    }
-
-    pub(crate) const fn description(self) -> Msg {
-        match self {
-            Self::Reload => Msg::ProjectSwitchReloadDesc,
-            Self::Restore => Msg::ProjectSwitchRestoreDesc,
-            Self::Open => Msg::ProjectSwitchOpenDesc,
-        }
-    }
-
-    pub(crate) const fn hover(self) -> Msg {
-        match self {
-            Self::Reload => Msg::ProjectSwitchReloadHover,
-            Self::Restore => Msg::ProjectSwitchRestoreHover,
-            Self::Open => Msg::ProjectSwitchOpenHover,
-        }
-    }
-
-    pub(crate) const fn action(self) -> Msg {
-        match self {
-            Self::Reload => Msg::ProjectSwitchReloadAction,
-            Self::Restore => Msg::ProjectSwitchRestoreAction,
-            Self::Open => Msg::ProjectSwitchOpenAction,
-        }
-    }
-
-    pub(crate) fn operation(self, bundle: &str) -> ProjectSwitchOperation {
-        match self {
-            Self::Reload => ProjectSwitchOperation::Reload,
-            Self::Restore => ProjectSwitchOperation::Restore,
-            Self::Open => ProjectSwitchOperation::Open {
-                bundle: bundle.trim().to_owned(),
-            },
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ProjectSwitchWindow {
-    pub(crate) open: bool,
-    pub(crate) bundle: String,
-}
-
-impl ProjectSwitchWindow {
-    pub(crate) const fn open(&mut self) {
-        self.open = true;
-    }
-}
-
-const fn kind_message(kind: ProjectSwitchKind) -> Msg {
-    match kind {
-        ProjectSwitchKind::Reload => Msg::ProjectSwitchKindReload,
-        ProjectSwitchKind::Restore => Msg::ProjectSwitchKindRestore,
-        ProjectSwitchKind::Open => Msg::ProjectSwitchKindOpen,
-    }
-}
 
 impl StudioShell {
     pub(crate) fn draw_project_switch_window(
@@ -108,7 +42,7 @@ impl StudioShell {
             |ui| draw_contents(ui, &mut self.project_switch, state, intents),
         );
         if close {
-            self.project_switch.open = false;
+            self.project_switch.close();
         }
     }
 }
@@ -132,7 +66,7 @@ fn draw_operation(
             .size(crate::theme::legible(11.0))
             .color(muted_color()),
     );
-    let open_enabled = enabled && target.is_some_and(|path| !path.trim().is_empty());
+    let open_enabled = enabled && target.is_none_or(|path| !path.trim().is_empty());
     let open_reason = if target.is_some_and(|path| path.trim().is_empty()) {
         Msg::ReasonProjectSwitchNeedPath.en()
     } else {
@@ -219,15 +153,8 @@ fn draw_contents(
     }
     ui.add_space(8.0);
 
-    let ready = state.connection_status == StudioConnectionStatus::Ready && state.view.is_some();
-    let permitted = ready && state.can_edit_project;
-    let pending = state.project_switch_pending;
-    let reason = if pending {
-        Msg::ReasonProjectSwitchPending.en()
-    } else {
-        unavailable_reason(state, Capability::EditProject)
-    };
-    let enabled = permitted && !pending;
+    let (enabled, reason) =
+        action_availability(state.control_gate(), state.project_switch_pending, None);
 
     draw_operation(ui, SwitchKind::Reload, None, enabled, reason, intents);
     ui.separator();
@@ -255,23 +182,18 @@ fn draw_contents(
             .hint_text(DEFAULT_BUNDLE_PATH),
     )
     .on_hover_text(l.text(Msg::ProjectSwitchBundleFieldHover));
-    let open_enabled = enabled && !window.bundle.trim().is_empty();
-    let open_reason = if pending {
-        reason
-    } else if window.bundle.trim().is_empty() {
-        Msg::ReasonProjectSwitchNeedPath.en()
-    } else {
-        reason
-    };
+    let (open_enabled, open_reason) = action_availability(
+        state.control_gate(),
+        state.project_switch_pending,
+        Some(&window.bundle),
+    );
     if ui
         .add_enabled(open_enabled, Button::new(l.text(open_kind.action())))
         .hint(l.text(open_kind.hover()), open_reason)
         .clicked()
     {
         intents.push(StudioIntent::ProjectSwitch {
-            operation: ProjectSwitchOperation::Open {
-                bundle: window.bundle.trim().to_owned(),
-            },
+            operation: window.operation(open_kind),
         });
     }
 }

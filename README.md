@@ -7,9 +7,8 @@ targeting the complete public vMix 29 Pro/Max feature surface.
 
 - `freemixd` owns the production. Native media requires both the
   `native-media` Cargo feature and the `--native-media` runtime option.
-- `freemix-studio` supervises or connects to the daemon. Its current
-  egui/eframe shell is scheduled for replacement by Anomaly Rune. The
-  daemon keeps its wgpu video compositor.
+- `freemix-studio` supervises or connects to the daemon with its native
+  egui/eframe console. The daemon keeps its wgpu video compositor.
 - `freemix-cli` runs simulated shows and supports remote control.
 
 Start with the [active plan](docs/spec/implementation-roadmap.md#whats-next)

@@ -154,12 +154,14 @@ impl EngineCommand {
             | Self::TitleExposure(_)
             | Self::SceneAnimation(_)
             | Self::SceneLayer(_)
+            | Self::SetSceneFlatten { .. }
             | Self::AnimationPreset(_)
             | Self::SetTransitionFavorite { .. }
             | Self::SetFadeToBlackOutput { .. }
             | Self::SetFadeToBlackOutputDuration { .. }
             | Self::SetFadeToBlackCurve { .. }
             | Self::SetSafeAreaGuides { .. }
+            | Self::SetScopeMonitor { .. }
             | Self::SetDisplayOutput { .. }
             | Self::SetLogicalOutput { .. }
             | Self::SetSecondaryMix { .. }
@@ -1065,6 +1067,9 @@ fn fade_to_black_inverse(state: &ShowState, command: &EngineCommand) -> Option<E
         EngineCommand::SetSafeAreaGuides { .. } => Some(EngineCommand::SetSafeAreaGuides {
             guides: state.safe_area_guides(),
         }),
+        EngineCommand::SetScopeMonitor { .. } => Some(EngineCommand::SetScopeMonitor {
+            settings: state.scope_monitor(),
+        }),
         _ => None,
     }
 }
@@ -1133,13 +1138,22 @@ pub(crate) fn inverse_for(state: &ShowState, command: &EngineCommand) -> Option<
         EngineCommand::SceneLayer(edit) => {
             crate::scene_layer::inverse(state, edit).map(EngineCommand::SceneLayer)
         }
+        EngineCommand::SetSceneFlatten { scene, .. } => {
+            state
+                .scene(*scene)
+                .map(|current| EngineCommand::SetSceneFlatten {
+                    scene: *scene,
+                    mode: current.flatten,
+                })
+        }
         EngineCommand::AudioMixer(edit) => {
             crate::audio_mixer::inverse(state, edit).map(EngineCommand::AudioMixer)
         }
         EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
         | EngineCommand::SetFadeToBlackCurve { .. }
-        | EngineCommand::SetSafeAreaGuides { .. } => fade_to_black_inverse(state, command),
+        | EngineCommand::SetSafeAreaGuides { .. }
+        | EngineCommand::SetScopeMonitor { .. } => fade_to_black_inverse(state, command),
         EngineCommand::SetLiveLan(_) => Some(EngineCommand::SetLiveLan(Box::new(
             state.live_lan().clone(),
         ))),
@@ -1365,9 +1379,10 @@ pub(crate) fn check_edit_locks(
                 None => Ok(()),
             }
         }
-        // Every Scene input showing the edited layer's scene shows the edit.
+        // Every Scene input showing the edited scene shows the edit.
         EngineCommand::Grade(EngineGradeEdit::SetLayer { scene, .. })
-        | EngineCommand::SceneLayer(crate::EngineSceneLayerEdit { scene, .. }) => {
+        | EngineCommand::SceneLayer(crate::EngineSceneLayerEdit { scene, .. })
+        | EngineCommand::SetSceneFlatten { scene, .. } => {
             match state
                 .scene_inputs()
                 .iter()

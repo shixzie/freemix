@@ -58,6 +58,17 @@
   .take button { min-height: 72px; font-size: 1.35rem; letter-spacing: .06em; }
   #tbar { flex: 1 1 8rem; min-height: 44px; accent-color: #f0f0f0; }
   #cut { background: #3a0d12; border-color: #ff6b7a; }
+  #cut[data-confirm="1"] { background: #4a2608; border-color: #ffb347; }
+  .monitors { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .75rem; }
+  .monitors figure { margin: 0; }
+  .monitors figcaption { display: flex; align-items: center; gap: .4rem; font-size: .85rem; font-weight: 650; margin-bottom: .25rem; }
+  .monitors canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border: 1px solid var(--line); border-radius: 8px; object-fit: contain; }
+  /* Live scopes (SW-010): session controls and server scope report panels. */
+  .scopes { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .75rem; margin-top: .5rem; }
+  .scopes figure { margin: 0; }
+  .scopes figcaption { font-size: .8rem; font-weight: 650; color: var(--muted); margin-bottom: .25rem; }
+  .scopes canvas { display: block; width: 100%; aspect-ratio: 4 / 3; background: #0e0e12;
+    border: 1px solid var(--line); border-radius: 8px; }
   #auto { background: #10301a; border-color: #6fe08d; }
   fieldset { border: 0; padding: 0; margin: .6rem 0 0; }
   legend { font-size: .85rem; color: var(--muted); margin-bottom: .35rem; padding: 0; }
@@ -201,6 +212,15 @@
   .fx .gr .fill { position: absolute; top: 0; right: 0; bottom: 0; width: 0; background: #ffb347; }
   .fx .gr output { min-width: 4.4rem; text-align: right; font-variant-numeric: tabular-nums; }
   .fx .gr[data-stale="1"] .fill, .fx .gr[data-stale="1"] output { opacity: .35; }
+  /* Scene layer effects (SW-007): one token editor per scene layer. */
+  .effect-row { display: grid; gap: .4rem; grid-template-columns: 1fr auto auto; align-items: center;
+    padding: .45rem 0; border-top: 1px solid #ffffff14; }
+  #effect-layers > .effect-row:first-child { border-top: 0; }
+  .effect-row .name { grid-column: 1 / -1; font-weight: 650; overflow-wrap: anywhere; }
+  .effect-row input { min-height: 44px; padding: 0 .5rem; border-radius: 8px; border: 1px solid var(--line);
+    background: #111; width: 100%; min-width: 8rem; }
+  .effect-row button { min-height: 44px; min-width: 4.5rem; }
+  .effect-row .why { grid-column: 1 / -1; margin: 0; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   [hidden] { display: none !important; }
 </style>
@@ -249,6 +269,71 @@
       <button type="submit" data-i18n="connect">Connect</button>
     </form>
     </details>
+  </section>
+
+  <section class="wide" aria-labelledby="monitors-heading">
+    <h2 id="monitors-heading" data-i18n="monitors">Monitors</h2>
+    <div class="monitors">
+      <figure>
+        <figcaption><span data-i18n="programMonitor">Program</span> <span id="program-monitor-state" class="badge" role="status" data-i18n="monitorWaiting">WAITING</span></figcaption>
+        <canvas id="program-monitor" width="320" height="180" role="img" data-i18n-label="programMonitorLabel" aria-label="Program monitor"></canvas>
+      </figure>
+      <figure>
+        <figcaption><span data-i18n="previewMonitor">Preview</span> <span id="preview-monitor-state" class="badge" role="status" data-i18n="monitorWaiting">WAITING</span></figcaption>
+        <canvas id="preview-monitor" width="320" height="180" role="img" data-i18n-label="previewMonitorLabel" aria-label="Preview monitor"></canvas>
+      </figure>
+    </div>
+    <p id="monitor-note" class="why" style="color:var(--muted)" data-i18n="monitorNote">Low-rate monitor previews; simulated frames are marked SIMULATED.</p>
+  </section>
+
+  <section id="scopes-panel" class="wide" aria-labelledby="scopes-heading">
+    <h2 id="scopes-heading" data-i18n="scopes">Scopes</h2>
+    <fieldset id="scope-session">
+      <legend data-i18n="scopeSession">Scope monitor session</legend>
+      <div class="row">
+        <label class="name" for="scope-point" data-i18n="scopePoint">Monitoring point</label>
+        <select id="scope-point" data-i18n-label="scopePoint" aria-label="Monitoring point" disabled></select>
+      </div>
+      <div class="choices" id="scope-kinds" role="group" data-i18n-label="scopeKindsLabel" aria-label="Selected scopes">
+        <label><input type="checkbox" name="scope-kind" value="waveform" checked><span data-i18n="scopeWaveform">Waveform</span></label>
+        <label><input type="checkbox" name="scope-kind" value="parade" checked><span data-i18n="scopeParade">Parade</span></label>
+        <label><input type="checkbox" name="scope-kind" value="vectorscope" checked><span data-i18n="scopeVectorscope">Vectorscope</span></label>
+        <label><input type="checkbox" name="scope-kind" value="histogram" checked><span data-i18n="scopeHistogram">Histogram</span></label>
+      </div>
+      <div class="row">
+        <label class="name" for="scope-split" data-i18n="scopeSplit">Video/scope split</label>
+        <select id="scope-split" data-i18n-label="scopeSplit" aria-label="Video/scope split" disabled>
+          <option value="off" data-i18n="scopeSplitOff">Off</option>
+          <option value="horizontal" data-i18n="scopeSplitHorizontal">Side by side</option>
+          <option value="vertical" data-i18n="scopeSplitVertical">Stacked</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="scope-video-share" data-i18n="scopeVideoShare">Video share (basis points)</label>
+        <input id="scope-video-share" type="number" min="1" max="9999" step="100" inputmode="numeric" disabled>
+        <span id="scope-split-summary" class="why" style="margin:0"></span>
+      </div>
+      <div class="row">
+        <label for="scope-cadence" data-i18n="scopeCadence">Analysis cadence (frames)</label>
+        <input id="scope-cadence" type="number" min="1" max="3600" step="1" inputmode="numeric" disabled>
+      </div>
+      <div class="row">
+        <button type="button" id="scope-apply" data-i18n="scopeApply">Apply scopes</button>
+        <button type="button" id="scope-reset" data-i18n="scopeReset">Reset draft</button>
+      </div>
+      <p id="why-scopes" class="why" aria-live="polite"></p>
+    </fieldset>
+    <div class="scopes" id="scope-panels">
+      <figure data-scope="waveform"><figcaption data-i18n="scopeWaveform">Waveform</figcaption>
+        <canvas id="scope-waveform" width="256" height="192" role="img" data-i18n-label="scopeWaveform" aria-label="Waveform"></canvas></figure>
+      <figure data-scope="parade"><figcaption data-i18n="scopeParade">Parade</figcaption>
+        <canvas id="scope-parade" width="256" height="192" role="img" data-i18n-label="scopeParade" aria-label="Parade"></canvas></figure>
+      <figure data-scope="vectorscope"><figcaption data-i18n="scopeVectorscope">Vectorscope</figcaption>
+        <canvas id="scope-vectorscope" width="256" height="192" role="img" data-i18n-label="scopeVectorscope" aria-label="Vectorscope"></canvas></figure>
+      <figure data-scope="histogram"><figcaption data-i18n="scopeHistogram">Histogram</figcaption>
+        <canvas id="scope-histogram" width="256" height="192" role="img" data-i18n-label="scopeHistogram" aria-label="Histogram"></canvas></figure>
+    </div>
+    <p id="scope-note" class="why" style="color:var(--muted)" data-i18n="scopeNote">Live from the monitored Program, Preview, or input frame; simulated frames are marked SIMULATED.</p>
   </section>
 
   <section class="wide" aria-labelledby="program-heading">
@@ -302,6 +387,19 @@
     <p id="why-shortcuts" class="why" aria-live="polite"></p>
   </section>
 
+  <section class="fit" aria-labelledby="graphics-heading">
+    <h2 id="graphics-heading" data-i18n="graphics">Overlays and Stingers</h2>
+    <div id="overlay-buttons" class="bus" role="group" data-i18n-label="overlaysLabel" aria-label="Overlays"></div>
+    <div id="stinger-buttons" class="bus" role="group" data-i18n-label="stingersLabel" aria-label="Stingers"></div>
+    <div class="row" style="margin-top:.6rem">
+      <label class="name" for="title-channel" data-i18n="titleChannel">Title take channel</label>
+      <select id="title-channel" aria-label="Overlay channel for taking titles"></select>
+    </div>
+    <div id="title-buttons" class="bus" role="group" data-i18n-label="titlesLabel" aria-label="Titles"></div>
+    <p id="no-graphics" class="why" hidden style="color:var(--muted)" data-i18n="noGraphics">This show has no overlays, stingers, or titles.</p>
+    <p id="why-graphics" class="why" aria-live="polite"></p>
+  </section>
+
   <section aria-labelledby="outputs-heading">
     <h2 id="outputs-heading" data-i18n="outputs">Record and stream</h2>
     <div id="recorders"></div>
@@ -341,6 +439,13 @@
     <p id="why-fx" class="why" aria-live="polite"></p>
   </section>
 
+  <section id="effects-panel" aria-labelledby="effects-heading">
+    <h2 id="effects-heading" data-i18n="layerEffects">Layer effects</h2>
+    <div id="effect-layers"></div>
+    <p id="effects-note" class="why" style="color:var(--muted)" data-i18n="layerEffectsNote">Scene layer effects apply in order to the layer's picture, at most eight.</p>
+    <p id="why-effects" class="why" aria-live="polite"></p>
+  </section>
+
   <section id="sync-panel" hidden aria-labelledby="sync-heading">
     <h2 id="sync-heading" data-i18n="sourceSync">Source sync</h2>
     <div id="sync-sources" class="sync" role="list" data-i18n-label="syncLabel" aria-label="Live source clock drift correction"></div>
@@ -370,7 +475,7 @@
 "use strict";
 (() => {
   // Exact current protocol identifier; a daemon on any other one rejects us.
-  const PROTOCOL = "2.191";
+  const PROTOCOL = "2.197";
   const CONTROL_SUBPROTOCOL = "freemix.control.v1";
   const BEARER_SUBPROTOCOL_PREFIX = "freemix.bearer.";
   const HEARTBEAT_INTERVAL_MS = 5000;
@@ -635,6 +740,42 @@
       roleViewer: "viewer",
       program: "Program",
       programBus: "Program bus",
+      monitors: "Monitors",
+      programMonitor: "Program",
+      previewMonitor: "Preview",
+      programMonitorLabel: "Program monitor",
+      previewMonitorLabel: "Preview monitor",
+      monitorWaiting: "WAITING",
+      monitorSimulated: "SIMULATED",
+      monitorNative: "NATIVE",
+      monitorNote: "Low-rate monitor previews; simulated frames are marked SIMULATED.",
+      scopes: "Scopes",
+      scopePoint: "Monitoring point",
+      scopeWaveform: "Waveform",
+      scopeParade: "Parade",
+      scopeVectorscope: "Vectorscope",
+      scopeHistogram: "Histogram",
+      scopeWaiting: "Waiting for the {point} frame",
+      scopeActive: "{point} · {origin}",
+      scopeNote: "Live from the monitored Program, Preview, or input frame; simulated frames are marked SIMULATED.",
+      scopeSession: "Scope monitor session",
+      scopeKindsLabel: "Selected scopes",
+      scopeSplit: "Video/scope split",
+      scopeSplitOff: "Off",
+      scopeSplitHorizontal: "Side by side",
+      scopeSplitVertical: "Stacked",
+      scopeVideoShare: "Video share (basis points)",
+      scopeSplitSummary: "Video {video} · scopes {scope}",
+      scopeCadence: "Analysis cadence (frames)",
+      scopeApply: "Apply scopes",
+      scopeReset: "Reset draft",
+      scopeSaved: "No unsaved changes",
+      scopeInvalid: "Enter a cadence from 1 to 3,600 frames and a video share from 1 to 9,999 basis points.",
+      scopeNoSelection: "No scopes are selected.",
+      scopeInputOption: "{number}: {name}",
+      scopeMissingInput: "Input {input}",
+      scopeReportMeta: "{active} · frame {frame} · sequence {sequence}",
+      commandScopeMonitor: "Set scope monitor",
       preview: "Preview",
       previewHint: "(tap an input to put it on Preview)",
       previewBus: "Preview bus",
@@ -715,6 +856,36 @@
       shortcuts: "Shortcuts",
       shortcutsLabel: "Project shortcuts",
       noShortcuts: "This show has no shortcuts.",
+      graphics: "Overlays and Stingers",
+      overlaysLabel: "Overlays",
+      stingersLabel: "Stingers",
+      noGraphics: "This show has no overlays, stingers, or titles.",
+      overlayOnKey: "Overlay {channel} ON",
+      overlayOffKey: "Overlay {channel} OFF",
+      overlayOnLabel: "Take overlay {channel} on air",
+      overlayOffLabel: "Remove overlay {channel} from Program",
+      stingerKey: "Stinger {slot}",
+      fireStinger: "Fire Stinger {slot}",
+      commandOverlayOn: "Overlay {channel} on air",
+      commandOverlayOff: "Overlay {channel} off air",
+      commandStinger: "Stinger {slot}",
+      stingerNotReady: "This Stinger is not ready",
+      overlayNoSource: "This overlay has no source",
+      titleChannel: "Title take channel",
+      titleChannelLabel: "Overlay channel for taking titles",
+      overlayOption: "Overlay {channel}",
+      titlesLabel: "Titles",
+      titleFallback: "Title {input}",
+      titleTakeKey: "Take {name}",
+      titleOffKey: "Off {name}",
+      titleTakeLabel: "Take {name} on air on overlay {channel}",
+      titleOffLabel: "Take {name} off air",
+      commandTitleTake: "Take {name} on air",
+      commandTitleOff: "Take {name} off air",
+      titleLoading: "Waiting for this title's state",
+      confirmCut: "CONFIRM CUT",
+      confirmCutLabel: "Press Cut again to cut Preview to Program",
+      cutLabel: "Cut Preview to Program",
       shortcutDisabled: "This shortcut is disabled",
       shortcutOff: "Off",
       fireShortcut: "Fire shortcut {name}",
@@ -770,6 +941,20 @@
       alreadyOnPreview: "Already on Preview",
       notInShow: "No longer in the show",
       noAudioStrip: "Waiting for this input's audio state",
+      layerEffects: "Layer effects",
+      layerEffectsNote: "Scene layer effects apply in order to the layer's picture, at most eight.",
+      noSceneLayers: "This show has no scene layers.",
+      effectsPlaceholder: "blur:4 saturation:-50",
+      effectsInvalid: "Use known effect tokens such as blur:4, saturation:-50, or levels:0,255 with parameters in range",
+      layerEffectsInputLabel: "Effects for {layer}",
+      layerEffectsInputHover: "Space-separated effect tokens in order: levels, brightness_contrast, saturation, sharpen, flip, deinterlace, or blur",
+      applyEffects: "Apply",
+      applyEffectsLabel: "Apply effects to {layer}",
+      applyEffectsHover: "Replace this layer's effects with these tokens (one undo step)",
+      clearEffects: "Clear",
+      clearEffectsLabel: "Clear effects from {layer}",
+      clearEffectsHover: "Remove every effect from this layer (one undo step)",
+      commandEffects: "Effects for {layer}",
       fxHeading: "Strip FX",
       fxGainReductionNote: "Each running gate, expander, compressor, and limiter shows its gain reduction (GR); the bars dim when the daemon's meters stop arriving.",
       fxMasterName: "Master bus",
@@ -1040,6 +1225,42 @@
       roleViewer: "observador",
       program: "Programa",
       programBus: "Bus de Programa",
+      monitors: "Monitores",
+      programMonitor: "Programa",
+      previewMonitor: "Previo",
+      programMonitorLabel: "Monitor de Programa",
+      previewMonitorLabel: "Monitor de Previo",
+      monitorWaiting: "ESPERANDO",
+      monitorSimulated: "SIMULADO",
+      monitorNative: "NATIVO",
+      monitorNote: "Vistas previas de monitor a baja frecuencia; los fotogramas simulados se marcan como SIMULADO.",
+      scopes: "Visores",
+      scopePoint: "Punto de monitoreo",
+      scopeWaveform: "Forma de onda",
+      scopeParade: "Desfile RGB",
+      scopeVectorscope: "Vectorscopio",
+      scopeHistogram: "Histograma",
+      scopeWaiting: "Esperando el fotograma de {point}",
+      scopeActive: "{point} · {origin}",
+      scopeNote: "En vivo desde el fotograma monitoreado de Programa, Previo o entrada; los fotogramas simulados se marcan como SIMULADO.",
+      scopeSession: "Sesión de monitores",
+      scopeKindsLabel: "Visores seleccionados",
+      scopeSplit: "División vídeo/visores",
+      scopeSplitOff: "Desactivada",
+      scopeSplitHorizontal: "Lado a lado",
+      scopeSplitVertical: "Apilada",
+      scopeVideoShare: "Proporción de vídeo (puntos base)",
+      scopeSplitSummary: "Vídeo {video} · visores {scope}",
+      scopeCadence: "Cadencia de análisis (cuadros)",
+      scopeApply: "Aplicar visores",
+      scopeReset: "Restablecer borrador",
+      scopeSaved: "Sin cambios pendientes",
+      scopeInvalid: "Introduzca una cadencia de 1 a 3.600 cuadros y una proporción de vídeo de 1 a 9.999 puntos base.",
+      scopeNoSelection: "No hay visores seleccionados.",
+      scopeInputOption: "{number}: {name}",
+      scopeMissingInput: "Entrada {input}",
+      scopeReportMeta: "{active} · cuadro {frame} · secuencia {sequence}",
+      commandScopeMonitor: "Configurar visores",
       preview: "Previo",
       previewHint: "(toque una entrada para ponerla en Previo)",
       previewBus: "Bus de Previo",
@@ -1120,6 +1341,36 @@
       shortcuts: "Atajos",
       shortcutsLabel: "Atajos del proyecto",
       noShortcuts: "Este show no tiene atajos.",
+      graphics: "Overlays y Stingers",
+      overlaysLabel: "Overlays",
+      stingersLabel: "Stingers",
+      noGraphics: "Este show no tiene overlays, stingers ni títulos.",
+      overlayOnKey: "Overlay {channel} TOMAR",
+      overlayOffKey: "Overlay {channel} RETIRAR",
+      overlayOnLabel: "Tomar el overlay {channel} al aire",
+      overlayOffLabel: "Quitar el overlay {channel} de Programa",
+      stingerKey: "Stinger {slot}",
+      fireStinger: "Disparar Stinger {slot}",
+      commandOverlayOn: "Overlay {channel} al aire",
+      commandOverlayOff: "Overlay {channel} retirado",
+      commandStinger: "Stinger {slot}",
+      stingerNotReady: "Este Stinger no está listo",
+      overlayNoSource: "Este overlay no tiene fuente",
+      titleChannel: "Canal de título",
+      titleChannelLabel: "Canal de overlay para poner títulos al aire",
+      overlayOption: "Overlay {channel}",
+      titlesLabel: "Títulos",
+      titleFallback: "Título {input}",
+      titleTakeKey: "Tomar {name}",
+      titleOffKey: "Retirar {name}",
+      titleTakeLabel: "Poner {name} al aire en el overlay {channel}",
+      titleOffLabel: "Quitar {name} de Programa",
+      commandTitleTake: "{name} al aire",
+      commandTitleOff: "Quitar {name}",
+      titleLoading: "Esperando el estado de este título",
+      confirmCut: "CONFIRMAR CORTE",
+      confirmCutLabel: "Pulse Corte otra vez para pasar Previo a Programa",
+      cutLabel: "Cortar Previo a Programa",
       shortcutDisabled: "Este atajo está desactivado",
       shortcutOff: "Desactivado",
       fireShortcut: "Disparar el atajo {name}",
@@ -1175,6 +1426,20 @@
       alreadyOnPreview: "Ya está en Previo",
       notInShow: "Ya no está en el show",
       noAudioStrip: "Esperando el estado de audio de esta entrada",
+      layerEffects: "Efectos de capa",
+      layerEffectsNote: "Los efectos de capa se aplican en orden a la imagen de la capa, como máximo ocho.",
+      noSceneLayers: "Este show no tiene capas de escena.",
+      effectsPlaceholder: "blur:4 saturation:-50",
+      effectsInvalid: "Use fichas de efectos conocidas como blur:4, saturation:-50 o levels:0,255 con parámetros en rango",
+      layerEffectsInputLabel: "Efectos para {layer}",
+      layerEffectsInputHover: "Fichas de efectos separadas por espacios y en orden: levels, brightness_contrast, saturation, sharpen, flip, deinterlace o blur",
+      applyEffects: "Aplicar",
+      applyEffectsLabel: "Aplicar efectos a {layer}",
+      applyEffectsHover: "Reemplaza los efectos de esta capa por estas fichas (un solo paso de deshacer)",
+      clearEffects: "Quitar",
+      clearEffectsLabel: "Quitar los efectos de {layer}",
+      clearEffectsHover: "Quita todos los efectos de esta capa (un solo paso de deshacer)",
+      commandEffects: "Efectos para {layer}",
       fxHeading: "FX de canales",
       fxGainReductionNote: "Cada puerta, expansor, compresor y limitador en marcha muestra su reducción de ganancia (GR); las barras se atenúan cuando dejan de llegar los medidores del servidor.",
       fxMasterName: "Bus máster",
@@ -1410,18 +1675,31 @@
     pairCodeField: $("pair-code-field"), pairCode: $("pair-code"), deviceName: $("device-name"),
     pairSubmit: $("pair-submit"), pairError: $("pair-error"), tokenOption: $("token-option"),
     programBus: $("program-bus"), previewBus: $("preview-bus"),
+    programMonitor: $("program-monitor"), previewMonitor: $("preview-monitor"),
+    programMonitorState: $("program-monitor-state"), previewMonitorState: $("preview-monitor-state"),
+    scopeCanvases: { waveform: $("scope-waveform"), parade: $("scope-parade"),
+      vectorscope: $("scope-vectorscope"), histogram: $("scope-histogram") },
+    scopePoint: $("scope-point"), scopeKinds: [...document.querySelectorAll("input[name='scope-kind']")],
+    scopeSplit: $("scope-split"), scopeVideoShare: $("scope-video-share"),
+    scopeSplitSummary: $("scope-split-summary"), scopeCadence: $("scope-cadence"),
+    scopeApply: $("scope-apply"), scopeReset: $("scope-reset"), whyScopes: $("why-scopes"),
+    scopePanels: $("scope-panels"), scopeNote: $("scope-note"),
     cut: $("cut"), auto: $("auto"), autoKind: $("auto-kind"), ftb: $("ftb"), ftbState: $("ftb-state"),
     tbar: $("tbar"), tbarPosition: $("tbar-position"),
     kindChoices: $("kind-choices"), durationChoices: $("duration-choices"),
     recorders: $("recorders"), streams: $("streams"), noStreams: $("no-streams"), strips: $("strips"),
     auxBuses: $("aux-buses"),
     shortcuts: $("shortcut-buttons"), noShortcuts: $("no-shortcuts"), whyShortcuts: $("why-shortcuts"),
+    overlays: $("overlay-buttons"), stingers: $("stinger-buttons"),
+    titles: $("title-buttons"), titleChannel: $("title-channel"),
+    noGraphics: $("no-graphics"), whyGraphics: $("why-graphics"),
     selectBus: $("select-bus"), selectedNote: $("selected-note"),
     whyProgram: $("why-program"), whyPreview: $("why-preview"), whyTransition: $("why-transition"), whyOutputs: $("why-outputs"),
     whyAudio: $("why-audio"), recorderNote: $("recorder-note"), language: $("language"),
     meters: $("meters"), meterScale: $("meter-scale"), meterNote: $("meter-note"),
     loudness: $("loudness"), loudnessReset: $("loudness-reset"), whyLoudness: $("why-loudness"),
     mediaListsPanel: $("media-lists-panel"), mediaLists: $("media-lists"),
+    effectLayers: $("effect-layers"), effectNote: $("effects-note"), whyEffects: $("why-effects"),
     syncPanel: $("sync-panel"), syncHeading: $("sync-heading"), syncSources: $("sync-sources"), syncNote: $("sync-note"),
     healthPanel: $("health-panel"), healthHeading: $("health-heading"), healthUsage: $("health-usage"),
     healthRules: $("health-rules"), healthNote: $("health-note"), whyHealth: $("why-health"),
@@ -1505,8 +1783,19 @@
     strips: new Map(), recordings: [false, false], streams: [],
     // Project shortcuts (RC-004), in project order: { id, name, enabled, action }.
     shortcuts: [],
+    // Configured Stingers, titles (from snapshot summaries and title_state),
+    // and desired overlay channel states: { slot, media, ready },
+    // { id, name, fieldRevision, phase, shown, ready }, and { channel, source, active }.
+    stingers: [], titles: new Map(), overlays: [],
+    // Monitor-frame part assembly per tap and the last frame shown.
+    monitorAssemblers: new Map(), monitorSeen: new Map(),
+    // Persisted scope monitor session (Protocols 2.192/2.193).
+    scopeMonitor: null,
     // Media lists (IN-006) by input: see parseMediaList.
     mediaLists: new Map(),
+    // Project scene layouts by scene id (keyed by layout_scenes and
+    // scene_layout_state): { name, layers: [{ id, name, enabled, effects }] }.
+    scenes: new Map(),
   };
   // Lossy live status (Protocol 2.66), latest-wins, each kind with its own
   // sequence and the local time it arrived; cleared with the connection.
@@ -1527,12 +1816,17 @@
     sync: [], syncAt: 0, syncSequence: -1,
     // `health_status` (Protocol 2.110 on the Web): HEALTH.parse's reading.
     health: null, healthAt: 0, healthSequence: -1,
+    // `scope_report` (Protocol 2.193 on the Web): newest report and sequence.
+    scope: null, scopeAt: 0, scopeSequence: -1,
   };
   // Alert actions this page sent and has not seen answered:
   // request_id -> { rule, label }.
   const alertsSent = new Map();
   // Per-channel peak hold and CLIP lamp: { holdDb, holdAt, clipAt }.
   let meterHolds = [];
+  // Scope monitor session draft and the last replicated session it follows.
+  let scopeDraft = null;
+  let scopeLoaded = null;
   const choice = {
     kind: store.getItem("freemix.operator.kind") || "fade",
     durationMs: Number(store.getItem("freemix.operator.duration")) || 1000,
@@ -1540,6 +1834,10 @@
   let tbarDragging = false;
   let tbarLastSent = 0;
   let tbarPendingStart = false;
+  let titleChannel = Number(store.getItem("freemix.operator.titleChannel")) || 1;
+  if (!Number.isInteger(titleChannel) || titleChannel < 1 || titleChannel > 8) titleChannel = 1;
+  const CUT_CONFIRM_MS = 2500;
+  let cutArmedUntil = 0;
   if (!TRANSITIONS.some(([token]) => token === choice.kind)) choice.kind = "fade";
   if (!DURATIONS_MS.includes(choice.durationMs)) choice.durationMs = 1000;
   // Commands this page sent and has not seen resolve: id -> label.
@@ -1586,6 +1884,481 @@
   function base64Url(text) {
     return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
+  function fromBase64Url(text) {
+    const decode = text.replace(/-/g, "+").replace(/_/g, "/");
+    const raw = atob(decode + "===".slice((decode.length + 3) % 4));
+    const bytes = new Uint8Array(raw.length);
+    for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
+    return bytes;
+  }
+  // Decodes an opaque three- or four-channel QOI monitor image to RGBA.
+  function decodeMonitorQoi(bytes, width, height) {
+    const u32 = (at) => ((bytes[at] << 24) >>> 0) + (bytes[at + 1] << 16) + (bytes[at + 2] << 8) + bytes[at + 3];
+    const channels = bytes[12];
+    if (bytes.length < 22 || bytes[0] !== 0x71 || bytes[1] !== 0x6f || bytes[2] !== 0x69 || bytes[3] !== 0x66
+      || u32(4) !== width || u32(8) !== height || (channels !== 3 && channels !== 4) || bytes[13] !== 0) {
+      throw new Error("not a monitor QOI image");
+    }
+    const out = new Uint8ClampedArray(width * height * 4);
+    const seen = new Uint8Array(256);
+    let r = 0, g = 0, b = 0, a = 255, at = 14, run = 0;
+    const end = bytes.length - 8;
+    for (let o = 0; o < out.length; o += 4) {
+      if (run > 0) {
+        run -= 1;
+      } else {
+        if (at >= end) throw new Error("truncated monitor image");
+        const op = bytes[at++];
+        if (op === 0xfe) {
+          if (at + 3 > end) throw new Error("truncated monitor image");
+          r = bytes[at++]; g = bytes[at++]; b = bytes[at++];
+        } else if (op === 0xff) {
+          if (channels !== 4 || at + 4 > end) throw new Error("invalid monitor RGBA op");
+          r = bytes[at++]; g = bytes[at++]; b = bytes[at++]; a = bytes[at++];
+        } else if ((op & 0xc0) === 0x00) {
+          const i = (op & 0x3f) * 4; r = seen[i]; g = seen[i + 1]; b = seen[i + 2]; a = seen[i + 3];
+        } else if ((op & 0xc0) === 0x40) {
+          r = (r + ((op >> 4) & 3) - 2) & 255; g = (g + ((op >> 2) & 3) - 2) & 255; b = (b + (op & 3) - 2) & 255;
+        } else if ((op & 0xc0) === 0x80) {
+          if (at >= end) throw new Error("truncated monitor image");
+          const next = bytes[at++];
+          const dg = (op & 0x3f) - 32;
+          r = (r + dg - 8 + ((next >> 4) & 15)) & 255; g = (g + dg) & 255; b = (b + dg - 8 + (next & 15)) & 255;
+        } else {
+          run = op & 0x3f;
+        }
+        const i = ((r * 3 + g * 5 + b * 7 + a * 11) % 64) * 4;
+        seen[i] = r; seen[i + 1] = g; seen[i + 2] = b; seen[i + 3] = a;
+      }
+      out[o] = r; out[o + 1] = g; out[o + 2] = b;
+      out[o + 3] = channels === 4 ? a : 255;
+    }
+    if (at !== end || bytes[end] !== 0 || bytes[end + 7] !== 1) throw new Error("invalid monitor end marker");
+    return out;
+  }
+  // ---- Scope monitor settings and report codec (SW-010) begin ----
+  // Mirrors fm-types' canonical ScopeMonitorSettings token and the
+  // Protocol 2.193 scope_report grids: fixed 64-bin 16-bit big-endian
+  // counts carried as unpadded base64url. The daemon's tests run this
+  // block under Node.js against values the Rust codec renders.
+  const SCOPE_MONITOR = (() => {
+    const BINS = 64;
+    const KINDS = ["waveform", "parade", "vectorscope", "histogram"];
+    const CELLS = { waveform: BINS * BINS, parade: 3 * BINS * BINS, vectorscope: BINS * BINS,
+      histogram: 4 * BINS };
+    const MAX_INPUT = (1n << 128n) - 1n;
+    function parsePoint(value) {
+      if (value === "program" || value === "preview") return value;
+      if (typeof value !== "string" || !/^input:[1-9][0-9]*$/.test(value)) return null;
+      try {
+        if (BigInt(value.slice(6)) > MAX_INPUT) return null;
+      } catch (error) { return null; }
+      return value;
+    }
+    function parseScopes(token) {
+      const scopes = [false, false, false, false];
+      if (token === "-") return scopes;
+      let next = 0;
+      for (const kind of token.split(",")) {
+        const index = KINDS.indexOf(kind);
+        if (index < next) return null;
+        scopes[index] = true;
+        next = index + 1;
+      }
+      return scopes;
+    }
+    function parseSplit(token) {
+      if (token === "-") return null;
+      const parts = token.split(":");
+      if (parts.length !== 3 || (parts[0] !== "horizontal" && parts[0] !== "vertical")) return null;
+      if (!/^[1-9][0-9]*$/.test(parts[1]) || !/^[1-9][0-9]*$/.test(parts[2])) return null;
+      const video = Number(parts[1]), scope = Number(parts[2]);
+      if (video > 65535 || scope > 65535 || video + scope !== 10000) return null;
+      return { orientation: parts[0], video_basis_points: video, scope_basis_points: scope };
+    }
+    function splitToken(split) {
+      if (split === null) return "-";
+      if (typeof split !== "object") return null;
+      const { orientation, video_basis_points: video, scope_basis_points: scope } = split;
+      if ((orientation !== "horizontal" && orientation !== "vertical")
+        || !Number.isInteger(video) || !Number.isInteger(scope)
+        || video < 1 || video > 9999 || scope < 1 || scope > 9999 || video + scope !== 10000) return null;
+      return orientation + ":" + video + ":" + scope;
+    }
+    function validScopes(scopes) {
+      return Array.isArray(scopes) && scopes.length === 4 && scopes.every((selected) => typeof selected === "boolean");
+    }
+    function formatSettings(settings) {
+      if (!settings || typeof settings !== "object") return null;
+      if (parsePoint(settings.point) === null || !validScopes(settings.scopes)) return null;
+      if (!Number.isInteger(settings.cadence_frames) || settings.cadence_frames < 1 || settings.cadence_frames > 3600) return null;
+      const split = settings.split === undefined ? "-" : splitToken(settings.split);
+      if (split === null) return null;
+      const kinds = KINDS.filter((kind, index) => settings.scopes[index]);
+      return settings.point + ";" + (kinds.length ? kinds.join(",") : "-") + ";" + split + ";" + settings.cadence_frames;
+    }
+    function parseSettings(value) {
+      if (typeof value !== "string") return null;
+      const parts = value.split(";");
+      if (parts.length !== 4) return null;
+      const point = parsePoint(parts[0]);
+      const scopes = parseScopes(parts[1]);
+      const split = parseSplit(parts[2]);
+      if (point === null || scopes === null) return null;
+      if (parts[2] !== "-" && split === null) return null;
+      if (!/^[1-9][0-9]*$/.test(parts[3])) return null;
+      const cadence = Number(parts[3]);
+      if (!Number.isInteger(cadence) || cadence < 1 || cadence > 3600) return null;
+      const settings = { point, scopes, split, cadence_frames: cadence };
+      return formatSettings(settings) === value ? settings : null;
+    }
+    function encodeBase64Url(bytes) {
+      let text = "";
+      for (let at = 0; at < bytes.length; at += 0x8000) {
+        text += String.fromCharCode.apply(null, bytes.subarray(at, at + 0x8000));
+      }
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function decodeGrid(value, cells) {
+      if (value === "-") return null;
+      if (typeof value !== "string" || value.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(value)) {
+        throw new Error("malformed scope grid");
+      }
+      const decode = value.replace(/-/g, "+").replace(/_/g, "/");
+      let raw;
+      try {
+        raw = atob(decode + "===".slice((decode.length + 3) % 4));
+      } catch (error) {
+        throw new Error("malformed scope grid");
+      }
+      const bytes = new Uint8Array(raw.length);
+      for (let at = 0; at < raw.length; at += 1) bytes[at] = raw.charCodeAt(at);
+      if (encodeBase64Url(bytes) !== value) throw new Error("non-canonical scope grid");
+      if (bytes.length !== cells * 2) throw new Error("wrong scope grid size");
+      const grid = new Uint16Array(cells);
+      for (let index = 0; index < cells; index += 1) {
+        grid[index] = (bytes[index * 2] << 8) | bytes[index * 2 + 1];
+      }
+      return grid;
+    }
+    return { KINDS, CELLS, parseSettings, formatSettings, decodeGrid };
+  })();
+  // ---- Scope monitor settings and report codec (SW-010) end ----
+  function rgb(red, green, blue) { return (red << 16) | (green << 8) | blue; }
+  function fillScopeImage(canvas, pixel) {
+    const width = canvas.width, height = canvas.height;
+    const ctx = canvas.getContext("2d");
+    const image = ctx.createImageData(width, height);
+    const data = image.data;
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const color = pixel(x, y);
+        const at = (y * width + x) * 4;
+        data[at] = (color >> 16) & 255;
+        data[at + 1] = (color >> 8) & 255;
+        data[at + 2] = color & 255;
+        data[at + 3] = 255;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+  function paintWaveform(result, canvas) {
+    let peak = 0;
+    for (const value of result.waveform) peak = Math.max(peak, value);
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      if (peak > 0 && !edge) {
+        const bx = Math.floor(x * 64 / 256);
+        const level = Math.floor((191 - y) * 64 / 192);
+        const count = result.waveform[level * 64 + bx];
+        if (count > 0) {
+          const intensity = 64 + Math.floor(Math.min(count, peak) * 191 / peak);
+          return rgb(Math.floor(intensity / 3), intensity, Math.floor(intensity / 2));
+        }
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function paintParade(result, canvas) {
+    const plane = 64 * 64;
+    const peaks = [0, 1, 2].map((channel) => {
+      let peak = 0;
+      for (let index = channel * plane; index < (channel + 1) * plane; index += 1) {
+        peak = Math.max(peak, result.parade[index]);
+      }
+      return peak;
+    });
+    const starts = [0, 85, 170], ends = [85, 170, 256];
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      const channel = Math.min(2, Math.floor(x * 3 / 256));
+      const start = starts[channel], end = ends[channel];
+      if (!edge && peaks[channel] > 0 && x >= start && x < end) {
+        const span = end - start;
+        const local = Math.min(Math.max(x - start, 0), span - 1);
+        const bx = Math.floor(local * 64 / span);
+        const level = Math.floor((191 - y) * 64 / 192);
+        const count = result.parade[channel * plane + level * 64 + bx];
+        if (count > 0) {
+          const intensity = 64 + Math.floor(Math.min(count, peaks[channel]) * 191 / peaks[channel]);
+          if (channel === 0) return rgb(intensity, Math.floor(intensity / 4), Math.floor(intensity / 5));
+          if (channel === 1) return rgb(Math.floor(intensity / 5), intensity, Math.floor(intensity / 4));
+          return rgb(Math.floor(intensity / 4), Math.floor(intensity / 3), intensity);
+        }
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function paintVectorscope(result, canvas) {
+    let peak = 0;
+    for (const value of result.vectorscope) peak = Math.max(peak, value);
+    const side = 192, left = 32;
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      if (peak > 0 && !edge && x >= left && x < left + side && y < side) {
+        const lx = x - left;
+        const u = Math.floor(lx * 64 / side);
+        const v = Math.floor((191 - y) * 64 / side);
+        const count = result.vectorscope[v * 64 + u];
+        if (count > 0) {
+          const intensity = 64 + Math.floor(Math.min(count, peak) * 191 / peak);
+          return rgb(Math.floor(intensity / 4), intensity, intensity);
+        }
+        if (lx === side / 2 && y === side / 2) return rgb(60, 60, 70);
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function paintHistogram(result, canvas) {
+    const peaks = [0, 1, 2, 3].map((channel) => {
+      let peak = 0;
+      for (let bin = 0; bin < 64; bin += 1) peak = Math.max(peak, result.histogram[channel * 64 + bin]);
+      return peak;
+    });
+    const colors = [rgb(225, 225, 225), rgb(255, 90, 90), rgb(90, 255, 130), rgb(110, 160, 255)];
+    fillScopeImage(canvas, (x, y) => {
+      const edge = x === 0 || y === 0 || x === 255 || y === 191;
+      if (!edge) {
+        const channel = Math.min(3, Math.floor(x * 4 / 256));
+        const start = channel * 64, end = start + 64;
+        const bin = Math.floor((x - start) * 64 / (end - start));
+        const count = result.histogram[channel * 64 + bin];
+        if (peaks[channel] > 0 && count > 0) {
+          const bar = Math.min(190, Math.floor(count * 192 / peaks[channel]));
+          if (191 - y <= bar) return colors[channel];
+        }
+      }
+      return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
+    });
+  }
+  function copyScopeSettings(settings) {
+    return {
+      point: settings.point,
+      scopes: settings.scopes.slice(),
+      split: settings.split ? { orientation: settings.split.orientation,
+        video_basis_points: settings.split.video_basis_points,
+        scope_basis_points: settings.split.scope_basis_points } : null,
+      cadence_frames: settings.cadence_frames,
+    };
+  }
+  function sameScopeSettings(left, right) {
+    if (!left || !right) return left === right;
+    if (left.point !== right.point || left.cadence_frames !== right.cadence_frames) return false;
+    for (let index = 0; index < 4; index += 1) {
+      if (left.scopes[index] !== right.scopes[index]) return false;
+    }
+    if (Boolean(left.split) !== Boolean(right.split)) return false;
+    return !left.split || (left.split.orientation === right.split.orientation
+      && left.split.video_basis_points === right.split.video_basis_points
+      && left.split.scope_basis_points === right.split.scope_basis_points);
+  }
+  function syncScopeSettings(incoming) {
+    const next = copyScopeSettings(incoming);
+    if (!scopeLoaded || !sameScopeSettings(scopeLoaded, next)) {
+      if (!scopeLoaded || (scopeDraft && sameScopeSettings(scopeDraft, scopeLoaded))) {
+        scopeDraft = copyScopeSettings(next);
+      }
+      scopeLoaded = copyScopeSettings(next);
+    }
+    show.scopeMonitor = next;
+  }
+  function scopePointText(point) {
+    if (point === "program") return tr("programMonitor");
+    if (point === "preview") return tr("previewMonitor");
+    const id = point.startsWith("input:") ? point.slice("input:".length) : point;
+    const input = show.inputs.find((candidate) => candidate.id === id);
+    return input ? input.label : tr("scopeMissingInput", { input: id });
+  }
+  function paintScopes() {
+    const canvases = ui.scopeCanvases;
+    const figures = [...ui.scopePanels.children];
+    const clear = () => {
+      for (const canvas of Object.values(canvases)) {
+        canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+      }
+    };
+    if (link.phase !== "live") {
+      for (const figure of figures) figure.hidden = false;
+      clear();
+      ui.scopeNote.textContent = tr("notLive");
+      return;
+    }
+    const report = telemetry.scope;
+    const active = report ? report.settings : show.scopeMonitor;
+    if (!active) {
+      for (const figure of figures) figure.hidden = false;
+      clear();
+      ui.scopeNote.textContent = tr("notLive");
+      return;
+    }
+    for (const [index, figure] of figures.entries()) figure.hidden = !active.scopes[index];
+    if (!active.scopes.some(Boolean)) {
+      clear();
+      ui.scopeNote.textContent = tr("scopeNoSelection");
+      return;
+    }
+    if (!report) {
+      clear();
+      ui.scopeNote.textContent = tr("scopeWaiting", { point: scopePointText(active.point) });
+      return;
+    }
+    const painted = [
+      [0, report.waveform, canvases.waveform, paintWaveform],
+      [1, report.parade, canvases.parade, paintParade],
+      [2, report.vectorscope, canvases.vectorscope, paintVectorscope],
+      [3, report.histogram, canvases.histogram, paintHistogram],
+    ];
+    for (const [index, grid, canvas, paint] of painted) {
+      if (report.settings.scopes[index] && grid) paint(report, canvas);
+      else canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+    }
+    const point = scopePointText(report.settings.point);
+    const origin = report.origin === "simulated" ? tr("monitorSimulated") : tr("monitorNative");
+    const activeText = tr("scopeActive", { point, origin });
+    ui.scopeNote.textContent = tr("scopeReportMeta", { active: activeText, frame: report.frame, sequence: report.sequence });
+  }
+  function renderScopes() {
+    const live = link.phase === "live";
+    const reason = sectionReason("edit");
+    const settings = scopeDraft || show.scopeMonitor;
+    const pointIds = ["program", "preview"];
+    if (live) for (const input of show.inputs) pointIds.push("input:" + input.id);
+    if (settings && settings.point.startsWith("input:") && !pointIds.includes(settings.point)) {
+      pointIds.push(settings.point);
+    }
+    syncChildren(ui.scopePoint, pointIds, () => document.createElement("option"), (option, id) => {
+      if (id === "program" || id === "preview") {
+        option.textContent = tr(id === "program" ? "programMonitor" : "previewMonitor");
+      } else {
+        const inputId = id.slice("input:".length);
+        const at = show.inputs.findIndex((candidate) => candidate.id === inputId);
+        option.textContent = at >= 0
+          ? tr("scopeInputOption", { number: at + 1, name: show.inputs[at].label })
+          : tr("scopeMissingInput", { input: inputId });
+      }
+      option.value = id;
+    });
+    ui.scopePoint.value = settings ? settings.point : "program";
+    ui.scopePoint.disabled = !live || Boolean(reason);
+    for (const [index, checkbox] of ui.scopeKinds.entries()) {
+      checkbox.checked = settings ? settings.scopes[index] : true;
+      checkbox.disabled = !live || Boolean(reason);
+    }
+    ui.scopeSplit.value = settings && settings.split ? settings.split.orientation : "off";
+    ui.scopeSplit.disabled = !live || Boolean(reason);
+    const split = settings ? settings.split : null;
+    if (document.activeElement !== ui.scopeVideoShare) {
+      ui.scopeVideoShare.value = split ? String(split.video_basis_points) : "6000";
+    }
+    ui.scopeVideoShare.disabled = !live || Boolean(reason) || !split;
+    ui.scopeSplitSummary.textContent = split && Number.isInteger(split.video_basis_points)
+      ? tr("scopeSplitSummary", { video: split.video_basis_points, scope: split.scope_basis_points }) : "";
+    if (document.activeElement !== ui.scopeCadence) {
+      ui.scopeCadence.value = settings ? String(settings.cadence_frames) : "1";
+    }
+    ui.scopeCadence.disabled = !live || Boolean(reason);
+    const valid = settings ? SCOPE_MONITOR.formatSettings(settings) !== null : false;
+    const dirty = Boolean(scopeDraft && scopeLoaded && !sameScopeSettings(scopeDraft, scopeLoaded));
+    const why = !live ? tr("notLive")
+      : reason || (scopeDraft && !valid ? tr("scopeInvalid") : "");
+    ui.whyScopes.textContent = why;
+    setDisabled(ui.scopeApply, why || (scopeDraft && !valid ? tr("scopeInvalid") : "") || (!dirty ? tr("scopeSaved") : ""));
+    setDisabled(ui.scopeReset, reason || (!dirty ? tr("scopeSaved") : ""));
+    paintScopes();
+  }
+
+  function monitorTarget(tap) {
+    return tap === "program"
+      ? { canvas: ui.programMonitor, state: ui.programMonitorState, label: "programMonitorLabel" }
+      : { canvas: ui.previewMonitor, state: ui.previewMonitorState, label: "previewMonitorLabel" };
+  }
+  function paintMonitorState() {
+    for (const tap of ["program", "preview"]) {
+      const target = monitorTarget(tap);
+      const seen = show.monitorSeen.get(tap);
+      const origin = seen ? seen.origin : "";
+      target.state.textContent = tr(origin === "simulated" ? "monitorSimulated"
+        : origin ? "monitorNative" : "monitorWaiting");
+      if (origin) target.state.dataset.origin = origin; else delete target.state.dataset.origin;
+      if (origin) target.canvas.dataset.origin = origin; else delete target.canvas.dataset.origin;
+      target.canvas.setAttribute("aria-label", tr(target.label));
+    }
+  }
+  function clearMonitors() {
+    show.monitorAssemblers.clear();
+    show.monitorSeen.clear();
+    for (const canvas of [ui.programMonitor, ui.previewMonitor]) {
+      canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+      delete canvas.dataset.origin;
+    }
+    paintMonitorState();
+    paintScopes();
+  }
+  function acceptMonitorFrame(record) {
+    if (link.phase !== "live" || !sameServer(record)) return;
+    const tap = required(record, "tap");
+    if (tap !== "program" && tap !== "preview") return;
+    const width = Number(required(record, "width"));
+    const height = Number(required(record, "height"));
+    const part = Number(required(record, "part"));
+    const parts = Number(required(record, "parts"));
+    if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1
+      || !Number.isInteger(part) || part < 0 || !Number.isInteger(parts) || parts < 1) return;
+    const key = [required(record, "sequence"), required(record, "frame"), required(record, "input"),
+      required(record, "origin"), width, height, parts].join("|");
+    let assembler = show.monitorAssemblers.get(tap);
+    if (!assembler || part === 0) {
+      assembler = { key, next: 0, chunks: [] };
+      show.monitorAssemblers.set(tap, assembler);
+    }
+    if (assembler.key !== key || assembler.next !== part || part >= parts) {
+      show.monitorAssemblers.delete(tap);
+      return;
+    }
+    assembler.chunks.push(fromBase64Url(required(record, "data")));
+    assembler.next += 1;
+    if (assembler.next < parts) return;
+    show.monitorAssemblers.delete(tap);
+    const size = assembler.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const qoi = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of assembler.chunks) { qoi.set(chunk, offset); offset += chunk.length; }
+    let pixels;
+    try {
+      pixels = decodeMonitorQoi(qoi, width, height);
+    } catch (error) {
+      return;
+    }
+    const target = monitorTarget(tap);
+    target.canvas.width = width;
+    target.canvas.height = height;
+    target.canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+    show.monitorSeen.set(tap, {
+      origin: required(record, "origin"), sequence: required(record, "sequence"),
+      width, height,
+    });
+    paintMonitorState();
+  }
 
   // `id~name~category:color:paused:closed:offline`, comma separated.
   function parseInputs(value) {
@@ -1597,6 +2370,49 @@
         id: parts[0], label: decodeURIComponent(parts[1]),
         offline: lifecycle[3] === "1" || (lifecycle[4] !== undefined && lifecycle[4] !== "-"),
       };
+    });
+  }
+  // Title summaries (`titles`): `<input>:<field_revision>`, comma separated;
+  // the following `title_state` records supply the name and shown state.
+  function parseTitleSummaries(value) {
+    const titles = new Map();
+    if (!value) return titles;
+    for (const entry of value.split(",")) {
+      const parts = entry.split(":");
+      if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+        throw new Error("malformed title summary");
+      }
+      titles.set(parts[0], { id: parts[0], name: "", fieldRevision: parts[1], phase: "idle", shown: "none", ready: false });
+    }
+    return titles;
+  }
+  // Stingers (`stingers`): `slot:input:preload:cut:audio:fallback:readiness`,
+  // comma separated.
+  function parseStingers(value) {
+    if (!value) return [];
+    return value.split(",").map((entry) => {
+      const parts = entry.split(":");
+      if (parts.length !== 7) throw new Error("malformed stinger");
+      const slot = Number(parts[0]);
+      const media = Number(parts[1]);
+      if (!Number.isInteger(slot) || slot < 1 || slot > 8 || !Number.isInteger(media)) {
+        throw new Error("malformed stinger");
+      }
+      return { slot, media, ready: parts[6] === "ready" };
+    });
+  }
+  // Desired overlay channels (`desired_overlays`, or an event's `overlays`):
+  // `channel:source:active:...`, `;` separated; 0 means no source.
+  function parseOverlays(value) {
+    if (!value) return [];
+    return value.split(";").map((entry) => {
+      const parts = entry.split(":");
+      if (parts.length !== 10) throw new Error("malformed overlay");
+      const channel = Number(parts[0]);
+      if (!Number.isInteger(channel) || channel < 1 || channel > 8) {
+        throw new Error("malformed overlay");
+      }
+      return { channel, source: parts[1] === "0" ? "" : parts[1], active: parts[2] === "1" };
     });
   }
   // A media list status (`media_list_state`, `event=media_list_changed`,
@@ -2068,6 +2884,7 @@
     alertsSent.clear();
     muteRetries = [];
     fxClear();
+    clearMonitors();
     if (link.phase === "stopped" || link.phase === "idle") { render(); return; }
     link.attempt += 1;
     if (!link.everLive || link.attempt >= 3) checkCredential();
@@ -2117,6 +2934,12 @@
     telemetry.health = null;
     telemetry.healthAt = 0;
     telemetry.healthSequence = -1;
+    telemetry.scope = null;
+    telemetry.scopeAt = 0;
+    telemetry.scopeSequence = -1;
+    show.scopeMonitor = null;
+    scopeDraft = null;
+    scopeLoaded = null;
     meterHolds = [];
   }
   // What `receive` returns for a lossy status record.
@@ -2172,9 +2995,24 @@
         fxTakeSnapshot(record);
         show.recordings = parseRecordings(required(record, "recordings"));
         show.streams = parseStreams(required(record, "streams"));
+        show.stingers = parseStingers(required(record, "stingers"));
+        show.overlays = parseOverlays(required(record, "desired_overlays"));
+        show.titles = parseTitleSummaries(required(record, "titles"));
+        const scopeMonitor = SCOPE_MONITOR.parseSettings(required(record, "scope_monitor"));
+        if (!scopeMonitor) throw new Error("malformed scope monitor");
+        scopeDraft = null;
+        scopeLoaded = null;
+        telemetry.scope = null;
+        telemetry.scopeSequence = -1;
+        syncScopeSettings(scopeMonitor);
+        clearMonitors();
         // Its `shortcut_state` and `media_list_state` records follow it.
         show.shortcuts = [];
         show.mediaLists = new Map();
+        // Its `scene_layout_state` records follow it.
+        show.scenes = new Map();
+        effectDrafts.clear();
+        effectErrors.clear();
         show.desiredByRevision.clear();
         trackDesired(link.revision);
         link.phase = "live";
@@ -2186,9 +3024,29 @@
         requestWakeLock();
         return;
       }
+      case "title_state": {
+        if (link.phase !== "live") return;
+        const title = show.titles.get(required(record, "input"));
+        if (!title) return;
+        title.name = required(record, "name");
+        title.fieldRevision = required(record, "field_revision");
+        title.phase = required(record, "phase");
+        title.shown = record.fields.get("shown") || "none";
+        title.ready = true;
+        return;
+      }
       case "shortcut_state":
         if (link.phase === "live") upsertShortcut(record);
         return;
+      case "scene_layout_state": {
+        if (link.phase !== "live") return;
+        const scene = required(record, "scene");
+        show.scenes.set(scene, {
+          name: required(record, "name"),
+          layers: SCENE_EFFECTS.decodeLayers(required(record, "layers")),
+        });
+        return;
+      }
       case "audio_strip_dsp_state":
         if (link.phase === "live") fxTakeChain(required(record, "input"), required(record, "chain"));
         return;
@@ -2240,6 +3098,39 @@
           link.nextHeartbeat = Date.now() + HEARTBEAT_INTERVAL_MS;
         }
         return;
+      case "scope_report": {
+        const sequence = freshLossy(record, telemetry.scopeSequence);
+        if (sequence < 0) return LOSSY;
+        const settings = SCOPE_MONITOR.parseSettings(required(record, "settings"));
+        if (!settings) throw new Error("malformed scope report settings");
+        const origin = required(record, "origin");
+        if (origin !== "simulated" && origin !== "native") throw new Error("malformed scope report origin");
+        const frame = Number(required(record, "frame"));
+        if (!Number.isSafeInteger(frame) || frame < 0) throw new Error("malformed scope report frame");
+        const grid = (name, selected, cells) => {
+          const value = required(record, name);
+          if (!selected) {
+            if (value !== "-") throw new Error("unexpected scope report grid");
+            return null;
+          }
+          if (value === "-") throw new Error("missing scope report grid");
+          return SCOPE_MONITOR.decodeGrid(value, cells);
+        };
+        telemetry.scope = {
+          sequence, frame, origin, settings,
+          waveform: grid("waveform", settings.scopes[0], SCOPE_MONITOR.CELLS.waveform),
+          parade: grid("parade", settings.scopes[1], SCOPE_MONITOR.CELLS.parade),
+          vectorscope: grid("vectorscope", settings.scopes[2], SCOPE_MONITOR.CELLS.vectorscope),
+          histogram: grid("histogram", settings.scopes[3], SCOPE_MONITOR.CELLS.histogram),
+        };
+        telemetry.scopeSequence = sequence;
+        telemetry.scopeAt = Date.now();
+        paintScopes();
+        return LOSSY;
+      }
+      case "monitor_frame":
+        acceptMonitorFrame(record);
+        return LOSSY;
       case "command_result": {
         const id = required(record, "id");
         if (fxResult(id, record)) return;
@@ -2344,10 +3235,18 @@
       show.manual = parseManual(record, "");
       show.ftb = parseFtb(record, "");
       show.strips = parseStrips(required(record, "input_audio_strips"));
+      if (name === "stinger_slots_changed") {
+        show.stingers = parseStingers(required(record, "stingers"));
+        show.overlays = parseOverlays(required(record, "overlays"));
+      }
       if (name === "cue_run_changed" || name === "script_ran" || name === "shortcut_fired") {
         show.streams = parseStreams(required(record, "streams"));
         show.recordings = parseRecordings(required(record, "recordings"));
       }
+    } else if (name === "title_changed") {
+      const title = show.titles.get(required(record, "input"));
+      if (title) title.fieldRevision = required(record, "field_revision");
+      show.overlays = parseOverlays(required(record, "overlays"));
     } else if (name === "playlist_changed") {
       // A playlist take moves Program too.
       show.desired = { program: required(record, "program"), preview: required(record, "preview") };
@@ -2368,6 +3267,7 @@
     } else if (name === "input_removed") {
       const id = required(record, "input");
       show.inputs = show.inputs.filter((candidate) => candidate.id !== id);
+      show.titles.delete(id);
       show.strips.delete(id);
       show.mediaLists.delete(id);
       fxForget(id);
@@ -2400,6 +3300,20 @@
       // A group solo re-solos its members; resynchronize so a mute never
       // writes back a stale solo.
       closeSocket();
+    } else if (name === "scope_monitor_changed") {
+      const settings = SCOPE_MONITOR.parseSettings(required(record, "settings"));
+      if (!settings) throw new Error("malformed scope monitor");
+      syncScopeSettings(settings);
+    } else if (name === "scene_layout_changed") {
+      const scene = required(record, "scene");
+      const layer = required(record, "layer");
+      const existing = show.scenes.get(scene);
+      show.scenes.set(scene, {
+        name: existing ? existing.name : scene,
+        layers: SCENE_EFFECTS.decodeLayers(required(record, "layers")),
+      });
+      effectDrafts.delete(scene + ":" + layer);
+      effectErrors.delete(scene + ":" + layer);
     }
   }
 
@@ -2432,6 +3346,10 @@
 
   function tick() {
     const now = Date.now();
+    if (cutArmedUntil && now >= cutArmedUntil) {
+      cutArmedUntil = 0;
+      if (link.phase === "live") render();
+    }
     if (muteRetries.some((retry) => now >= retry.deadline)) {
       muteRetries = muteRetries.filter((retry) => now < retry.deadline);
       note(tr("noteMuteGaveUp"));
@@ -2456,7 +3374,8 @@
   }
 
   // ---- Control gating: mirrors freemix-web's OperatorSurface::gate. ----
-  const PERMISSION = { preview: "select_preview", transition: "transition", audio: "control_audio" };
+  const PERMISSION = { preview: "select_preview", transition: "transition", audio: "control_audio",
+    edit: "edit_project" };
   // "" when enabled, otherwise the disabled reason shown beside the control.
   function gate(kind, subject) {
     if (link.phase !== "live") return tr("notLive");
@@ -2469,6 +3388,26 @@
       if (!show.strips.has(subject)) return tr("noAudioStrip");
     }
     return "";
+  }
+  // Mirrors OperatorSurface::gate for Stingers and overlay channels.
+  function stingerGate(stinger) {
+    if (link.phase !== "live") return tr("notLive");
+    if (!link.permissions.includes(PERMISSION.transition)) return tr("permission", { name: PERMISSION.transition });
+    return stinger.ready ? "" : tr("stingerNotReady");
+  }
+  function overlayGate(overlay) {
+    if (link.phase !== "live") return tr("notLive");
+    if (!link.permissions.includes(PERMISSION.transition)) return tr("permission", { name: PERMISSION.transition });
+    return overlay.source ? "" : tr("overlayNoSource");
+  }
+  function titleGate(title) {
+    if (link.phase !== "live") return tr("notLive");
+    if (!link.permissions.includes(PERMISSION.transition)) return tr("permission", { name: PERMISSION.transition });
+    return title.ready ? "" : tr("titleLoading");
+  }
+  function titleOnAir(title) {
+    return title.shown === "air"
+      || show.overlays.some((overlay) => overlay.active && overlay.source === title.id);
   }
   function sectionReason(kind) {
     return link.phase !== "live" ? tr("notLive")
@@ -2603,6 +3542,8 @@
     ui.reconnect.hidden = link.phase !== "waiting";
     ui.setupPanel.hidden = link.phase !== "idle" && link.phase !== "stopped";
     renderPairing();
+    paintMonitorState();
+    renderScopes();
     ui.status.textContent = statusText() + (lastNote && Date.now() - lastNoteAt < 8000 ? " · " + lastNote : "");
 
     const ids = live ? show.inputs.map((input) => input.id) : [];
@@ -2647,11 +3588,20 @@
     ui.whyPreview.textContent = sectionReason("preview");
 
     const transitionReason = gate("transition");
+    if (!live || transitionReason) cutArmedUntil = 0;
+    const confirmCut = cutArmedUntil > 0;
     setDisabled(ui.cut, transitionReason);
     setDisabled(ui.auto, transitionReason);
     const kindLabel = tr((TRANSITIONS.find(([token]) => token === choice.kind) || TRANSITIONS[0])[1]);
     const duration = seconds(choice.durationMs, 0);
-    ui.cut.textContent = tr("cut");
+    ui.cut.textContent = tr(confirmCut ? "confirmCut" : "cut");
+    if (confirmCut) {
+      ui.cut.dataset.confirm = "1";
+      ui.cut.setAttribute("aria-label", tr("confirmCutLabel"));
+    } else {
+      delete ui.cut.dataset.confirm;
+      ui.cut.setAttribute("aria-label", tr("cutLabel"));
+    }
     ui.auto.textContent = "AUTO";
     ui.autoKind.textContent = tr("autoKind", { kind: kindLabel, seconds: duration });
     ui.auto.setAttribute("aria-label", tr("autoLabel", { kind: kindLabel, seconds: duration }));
@@ -2734,6 +3684,72 @@
       ? (link.permissions.includes(PERMISSION.transition) ? "" : tr("permission", { name: PERMISSION.transition }))
       : (live ? "" : tr("notLive"));
 
+    const overlayIds = live
+      ? show.overlays.filter((overlay) => overlay.source !== "").map((overlay) => overlay.channel)
+      : [];
+    syncChildren(ui.overlays, overlayIds, (channel) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-describedby", "why-graphics");
+      button.addEventListener("click", () => toggleOverlay(channel));
+      return button;
+    }, (button, channel) => {
+      const overlay = show.overlays.find((candidate) => candidate.channel === channel);
+      const active = overlay.active;
+      const blocked = overlayGate(overlay);
+      const hover = tr(active ? "overlayOffLabel" : "overlayOnLabel", { channel });
+      button.textContent = tr(active ? "overlayOffKey" : "overlayOnKey", { channel });
+      button.setAttribute("aria-pressed", String(active));
+      button.setAttribute("aria-label", blocked || hover);
+      setDisabled(button, blocked);
+      if (!blocked) button.title = hover;
+    });
+    const stingerIds = live ? show.stingers.map((stinger) => stinger.slot) : [];
+    syncChildren(ui.stingers, stingerIds, (slot) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-describedby", "why-graphics");
+      button.addEventListener("click", () => fireStinger(slot));
+      return button;
+    }, (button, slot) => {
+      const stinger = show.stingers.find((candidate) => candidate.slot === slot);
+      const blocked = stingerGate(stinger);
+      const hover = tr("fireStinger", { slot });
+      button.textContent = tr("stingerKey", { slot });
+      button.setAttribute("aria-label", blocked || hover);
+      setDisabled(button, blocked);
+      if (!blocked) button.title = hover;
+    });
+    ui.noGraphics.hidden = !live || overlayIds.length > 0 || stingerIds.length > 0 || show.titles.size > 0;
+    ui.whyGraphics.textContent = live && (overlayIds.length > 0 || stingerIds.length > 0 || show.titles.size > 0)
+      ? (link.permissions.includes(PERMISSION.transition) ? "" : tr("permission", { name: PERMISSION.transition }))
+      : (live ? "" : tr("notLive"));
+
+    for (const option of ui.titleChannel.options) {
+      option.textContent = tr("overlayOption", { channel: Number(option.value) });
+    }
+    ui.titleChannel.value = String(titleChannel);
+    ui.titleChannel.setAttribute("aria-label", tr("titleChannelLabel"));
+    const titleIds = live ? [...show.titles.values()].map((title) => title.id) : [];
+    syncChildren(ui.titles, titleIds, (id) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-describedby", "why-graphics");
+      button.addEventListener("click", () => toggleTitle(id));
+      return button;
+    }, (button, id) => {
+      const title = show.titles.get(id);
+      const name = title.name || tr("titleFallback", { input: id });
+      const onAir = titleOnAir(title);
+      const blocked = titleGate(title);
+      const hover = tr(onAir ? "titleOffLabel" : "titleTakeLabel", { name, channel: titleChannel });
+      button.textContent = tr(onAir ? "titleOffKey" : "titleTakeKey", { name });
+      button.setAttribute("aria-pressed", String(onAir));
+      button.setAttribute("aria-label", blocked || hover);
+      setDisabled(button, blocked);
+      if (!blocked) button.title = hover;
+    });
+
     syncChildren(ui.strips, ids, (id) => {
       const row = document.createElement("div");
       row.className = "row";
@@ -2777,6 +3793,7 @@
     ui.whyAudio.textContent = sectionReason("audio");
     paintLoudness();
     renderFx(ids);
+    renderEffects(live);
     renderMediaLists(live, inputOf);
   }
 
@@ -3324,6 +4341,188 @@
     });
   }
 
+  // ---- Scene layer effects (SW-007) begin ----
+  // Mirrors fm-protocol's scene layer layout and effect binary encodings
+  // (SCENE_LAYER_EFFECT_KINDS). `parse` turns the page's space-separated
+  // `name:params` tokens into effects, refusing malformed, unknown, or
+  // out-of-range ones; `format` writes them back; `encode` renders the
+  // base64url `effects` field; `decodeLayers` reads a scene layout's
+  // base64url `layers` field and returns each layer's id, name, and effects.
+  const SCENE_EFFECTS = (() => {
+    const KINDS = [
+      ["levels", [[0, 255], [0, 255]]],
+      ["brightness_contrast", [[-100, 100], [-100, 100]]],
+      ["saturation", [[-100, 100]]],
+      ["sharpen", [[0, 1000]]],
+      ["flip", [[0, 1], [0, 1]]],
+      ["deinterlace", [[0, 2]]],
+      ["blur", [[0, 16]]],
+    ];
+    const MAX_EFFECTS = 8;
+    function valid(effect) {
+      const kind = KINDS.find(([name]) => name === effect.name);
+      if (!kind || effect.parameters.length !== kind[1].length) return false;
+      for (let i = 0; i < effect.parameters.length; i += 1) {
+        const [min, max] = kind[1][i];
+        if (effect.parameters[i] < min || effect.parameters[i] > max) return false;
+      }
+      return effect.name !== "levels" || effect.parameters[0] < effect.parameters[1];
+    }
+    function parse(text) {
+      const effects = [];
+      for (const token of String(text).trim().split(/\s+/)) {
+        if (!token) continue;
+        if (effects.length === MAX_EFFECTS) return null;
+        const at = token.indexOf(":");
+        const name = at < 0 ? token : token.slice(0, at);
+        const rest = at < 0 ? "" : token.slice(at + 1);
+        const parameters = rest === "" ? [] : rest.split(",").map((part) => {
+          if (!/^[+-]?[0-9]+$/.test(part)) return null;
+          const value = Number(part);
+          return Number.isInteger(value) && value >= -2147483648 && value <= 2147483647 ? value : null;
+        });
+        if (parameters.includes(null)) return null;
+        const effect = { name, parameters };
+        if (!valid(effect)) return null;
+        effects.push(effect);
+      }
+      return effects;
+    }
+    function format(effects) {
+      return effects.map((effect) => effect.parameters.length
+        ? effect.name + ":" + effect.parameters.join(",") : effect.name).join(" ");
+    }
+    function pushVarint(out, value) {
+      let remaining = BigInt(value);
+      do {
+        let byte = Number(remaining & 0x7fn);
+        remaining >>= 7n;
+        if (remaining !== 0n) byte |= 0x80;
+        out.push(byte);
+      } while (remaining !== 0n);
+    }
+    function base64UrlBytes(bytes) {
+      let text = "";
+      for (const byte of bytes) text += String.fromCharCode(byte);
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function encode(effects) {
+      if (!Array.isArray(effects) || effects.length > MAX_EFFECTS || !effects.every(valid)) return null;
+      const out = [];
+      pushVarint(out, effects.length);
+      for (const effect of effects) {
+        out.push(KINDS.findIndex(([name]) => name === effect.name));
+        for (const parameter of effect.parameters) {
+          pushVarint(out, parameter >= 0 ? parameter * 2 : -parameter * 2 - 1);
+        }
+      }
+      return base64UrlBytes(out);
+    }
+    function bytesFromBase64Url(text) {
+      const decode = text.replace(/-/g, "+").replace(/_/g, "/");
+      const raw = atob(decode + "===".slice((decode.length + 3) % 4));
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+      return bytes;
+    }
+    function decodeLayers(encoded) {
+      const bytes = bytesFromBase64Url(encoded);
+      const state = { at: 0 };
+      const byte = () => {
+        if (state.at >= bytes.length) throw new Error("truncated scene layers");
+        return bytes[state.at++];
+      };
+      const varint = () => {
+        let value = 0n;
+        let shift = 0n;
+        for (let i = 0; i < 19; i += 1) {
+          const b = byte();
+          value |= BigInt(b & 0x7f) << shift;
+          if (!(b & 0x80)) return value;
+          shift += 7n;
+        }
+        throw new Error("malformed scene layers");
+      };
+      const u32 = () => {
+        const value = Number(varint());
+        if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) throw new Error("malformed scene layers");
+        return value;
+      };
+      const i32 = () => {
+        const value = varint();
+        const signed = (value >> 1n) ^ (-(value & 1n));
+        if (signed < -2147483648n || signed > 2147483647n) throw new Error("malformed scene layers");
+        return Number(signed);
+      };
+      const skip = (count) => {
+        if (state.at + count > bytes.length) throw new Error("truncated scene layers");
+        state.at += count;
+      };
+      const skipMatte = () => {
+        const header = byte();
+        if (header === 0) return;
+        const count = header >> 1;
+        if (count < 3 || count > 8) throw new Error("malformed scene layers");
+        skip(Math.ceil((20 * count) / 8));
+        byte(); // feather
+      };
+      const skipRefinement = () => {
+        byte(); byte(); varint(); byte(); byte(); byte(); byte(); byte();
+        skipMatte();
+      };
+      const skipKey = () => {
+        const kind = byte();
+        if (kind === 0) { skip(6); }
+        else if (kind === 1) { skip(3); byte(); }
+        else if (kind === 2) { varint(); byte(); skip(3); byte(); }
+        else throw new Error("malformed scene layers");
+        skipRefinement();
+      };
+      const decodeEffects = () => {
+        const count = Number(varint());
+        if (count > MAX_EFFECTS) throw new Error("malformed scene layers");
+        const effects = [];
+        for (let i = 0; i < count; i += 1) {
+          const index = byte();
+          if (index >= KINDS.length) throw new Error("malformed scene layers");
+          const parameters = KINDS[index][1].map(() => i32());
+          const effect = { name: KINDS[index][0], parameters };
+          if (!valid(effect)) throw new Error("malformed scene layers");
+          effects.push(effect);
+        }
+        return effects;
+      };
+      const count = Number(varint());
+      if (count > 128) throw new Error("malformed scene layers");
+      const layers = [];
+      const decoder = new TextDecoder();
+      for (let i = 0; i < count; i += 1) {
+        const id = varint().toString();
+        const flags = byte();
+        if ((flags & 0xe0) !== 0 || ((flags & 0x08) !== 0 && (flags & 0x04) === 0)) {
+          throw new Error("malformed scene layers");
+        }
+        byte(); // quarter turns
+        const nameLength = Number(varint());
+        if (nameLength > 256 || state.at + nameLength > bytes.length) {
+          throw new Error("truncated scene layers");
+        }
+        const name = decoder.decode(bytes.subarray(state.at, state.at + nameLength));
+        state.at += nameLength;
+        byte(); varint(); // source kind and id
+        i32(); i32(); u32(); u32(); byte(); i32(); u32(); u32(); i32();
+        if (flags & 0x02) { u32(); u32(); u32(); u32(); }
+        if (flags & 0x04) { u32(); u32(); u32(); u32(); }
+        if (flags & 0x10) skipKey();
+        layers.push({ id, name, enabled: (flags & 1) === 1, effects: decodeEffects() });
+      }
+      if (state.at !== bytes.length) throw new Error("trailing scene layers");
+      return layers;
+    }
+    return { KINDS, MAX_EFFECTS, parse, format, encode, decodeLayers };
+  })();
+  // ---- Scene layer effects (SW-007) end ----
+
   // ---- Strip DSP chain codec (AU-005) begin ----
   // Mirrors fm_types::strip_dsp exactly (Protocol 2.94): a chain packs
   // big-endian into 107 bytes written as 143 characters of unpadded
@@ -3581,6 +4780,9 @@
   // ---- Strip FX gain reduction (AU-005) end ----
   const FX_RETRY_TIMEOUT_MS = 2000;
   const FX_DEFAULT_CODE = STRIP_DSP.encode(STRIP_DSP.defaults());
+  // Scene layer effect drafts and parse errors by "scene:layer".
+  const effectDrafts = new Map();
+  const effectErrors = new Map();
   ui.fxStrips = $("fx-strips");
   ui.fxNote = $("fx-note");
   ui.whyFx = $("why-fx");
@@ -4062,9 +5264,121 @@
     ui.fxNote.hidden = !live;
     ui.whyFx.textContent = sectionReason("audio");
   }
+  function effectKey(scene, layer) { return scene + ":" + layer; }
+  function effectEntry(key) {
+    const cut = key.indexOf(":");
+    if (cut <= 0) return null;
+    const scene = key.slice(0, cut);
+    const layout = show.scenes.get(scene);
+    const layer = layout && layout.layers.find((candidate) => candidate.id === key.slice(cut + 1));
+    return layout && layer ? { key, scene, layout, layer } : null;
+  }
+  function effectTitle(entry) {
+    return (entry.layout.name || entry.scene) + " › " + (entry.layer.name || entry.layer.id);
+  }
+  function paintEffectRow(row, key) {
+    const entry = effectEntry(key);
+    if (!entry) return;
+    const reason = gate("edit");
+    const draft = effectDrafts.get(key);
+    const text = draft !== undefined ? draft : SCENE_EFFECTS.format(entry.layer.effects);
+    const parsed = SCENE_EFFECTS.parse(text);
+    const error = effectErrors.get(key) || (parsed ? "" : tr("effectsInvalid"));
+    const why = row.querySelector(".why");
+    why.textContent = error;
+    why.style.color = error ? "var(--warn)" : "";
+    const title = effectTitle(entry);
+    const input = row.querySelector("input");
+    input.disabled = Boolean(reason);
+    input.title = reason || tr("layerEffectsInputHover");
+    input.setAttribute("aria-label", tr("layerEffectsInputLabel", { layer: title }));
+    const apply = row.querySelector(".apply");
+    apply.textContent = tr("applyEffects");
+    apply.setAttribute("aria-label", tr("applyEffectsLabel", { layer: title }));
+    apply.disabled = Boolean(reason) || !parsed;
+    apply.title = reason || (parsed ? tr("applyEffectsHover") : tr("effectsInvalid"));
+    const clear = row.querySelector(".clear");
+    clear.textContent = tr("clearEffects");
+    clear.setAttribute("aria-label", tr("clearEffectsLabel", { layer: title }));
+    const hasEffects = entry.layer.effects.length > 0 || (draft !== undefined && draft.trim() !== "");
+    clear.hidden = !hasEffects;
+    clear.disabled = Boolean(reason) || !hasEffects;
+    clear.title = reason || tr("clearEffectsHover");
+  }
+  function renderEffects(live) {
+    const entries = [];
+    if (live) {
+      for (const [scene, layout] of show.scenes) {
+        for (const layer of layout.layers) {
+          entries.push({ key: effectKey(scene, layer.id), scene, layout, layer });
+        }
+      }
+    }
+    syncChildren(ui.effectLayers, entries.map((entry) => entry.key), () => {
+      const row = document.createElement("div");
+      row.className = "effect-row";
+      row.innerHTML = "<span class=\"name\"></span><input type=\"text\" maxlength=\"512\" spellcheck=\"false\" autocomplete=\"off\"><button type=\"button\" class=\"apply\"></button><button type=\"button\" class=\"clear\"></button><p class=\"why\" role=\"status\"></p>";
+      const input = row.querySelector("input");
+      input.addEventListener("input", () => {
+        const key = row.dataset.effect;
+        if (!key) return;
+        effectDrafts.set(key, input.value);
+        effectErrors.delete(key);
+        paintEffectRow(row, key);
+      });
+      row.querySelector(".apply").addEventListener("click", () => applyEffects(row.dataset.effect));
+      row.querySelector(".clear").addEventListener("click", () => clearEffects(row.dataset.effect));
+      return row;
+    }, (row, key) => {
+      const entry = effectEntry(key);
+      if (!entry) return;
+      row.dataset.effect = key;
+      row.querySelector(".name").textContent = effectTitle(entry);
+      const input = row.querySelector("input");
+      const draft = effectDrafts.get(key);
+      if (document.activeElement !== input) {
+        input.value = draft !== undefined ? draft : SCENE_EFFECTS.format(entry.layer.effects);
+      }
+      input.placeholder = tr("effectsPlaceholder");
+      paintEffectRow(row, key);
+    });
+    ui.effectNote.hidden = !live;
+    const reason = sectionReason("edit");
+    ui.whyEffects.textContent = !live ? tr("notLive")
+      : reason || (entries.length === 0 ? tr("noSceneLayers") : "");
+  }
+  function setLayerEffects(entry, effects, draft) {
+    if (!entry || gate("edit")) return;
+    const encoded = SCENE_EFFECTS.encode(effects);
+    if (!encoded) return;
+    if (draft !== undefined) effectDrafts.set(entry.key, draft);
+    effectErrors.delete(entry.key);
+    sendCommand(tr("commandEffects", { layer: effectTitle(entry) }),
+      [["payload", "scene_layer_effects_set"], ["scene", entry.scene], ["layer", entry.layer.id],
+       ["continues", "false"], ["gesture", "0"], ["effects", encoded]]);
+  }
+  function applyEffects(key) {
+    const entry = effectEntry(key);
+    if (!entry || gate("edit")) return;
+    const draft = effectDrafts.get(key);
+    const text = draft !== undefined ? draft : SCENE_EFFECTS.format(entry.layer.effects);
+    const parsed = SCENE_EFFECTS.parse(text);
+    if (!parsed) {
+      effectErrors.set(key, tr("effectsInvalid"));
+      render();
+      return;
+    }
+    setLayerEffects(entry, parsed);
+  }
+  function clearEffects(key) {
+    const entry = effectEntry(key);
+    if (!entry || gate("edit")) return;
+    setLayerEffects(entry, [], "");
+  }
 
   // ---- Commands. The server authorizes every command again. ----
   function sendCommand(label, payload, expectedRevision) {
+    cutArmedUntil = 0;
     commandCounter += 1;
     const id = "operator-" + sessionNonce + "-" + commandCounter;
     const fields = [["protocol", PROTOCOL], ["id", id], ["idempotency_key", id]];
@@ -4082,7 +5396,14 @@
   }
   function cut() {
     if (gate("transition")) return;
-    sendCommand(tr("commandCut"), [["payload", "cut"]]);
+    const now = Date.now();
+    if (cutArmedUntil && now < cutArmedUntil) {
+      cutArmedUntil = 0;
+      sendCommand(tr("commandCut"), [["payload", "cut"]]);
+      return;
+    }
+    cutArmedUntil = now + CUT_CONFIRM_MS;
+    render();
   }
   function auto() {
     if (gate("transition")) return;
@@ -4132,6 +5453,36 @@
     const selected = selectedInput();
     sendCommand(tr("commandShortcut", { name: shortcut.name }),
       [["payload", "shortcut_fire"], ["shortcut", id], ...(selected ? [["selected", selected]] : [])]);
+  }
+  function toggleOverlay(channel) {
+    const overlay = show.overlays.find((candidate) => candidate.channel === channel);
+    if (!overlay || overlayGate(overlay)) return;
+    if (overlay.active) {
+      sendCommand(tr("commandOverlayOff", { channel }),
+        [["payload", "overlay_off"], ["channel", String(channel)]]);
+    } else {
+      sendCommand(tr("commandOverlayOn", { channel }),
+        [["payload", "overlay_take"], ["channel", String(channel)], ["source", overlay.source]]);
+    }
+  }
+  function fireStinger(slot) {
+    const stinger = show.stingers.find((candidate) => candidate.slot === slot);
+    if (!stinger || stingerGate(stinger)) return;
+    sendCommand(tr("commandStinger", { slot }),
+      [["payload", "stinger"], ["slot", String(slot)], ["duration_frames", String(durationFrames())]]);
+  }
+  function toggleTitle(id) {
+    const title = show.titles.get(id);
+    if (!title || titleGate(title)) return;
+    const name = title.name || tr("titleFallback", { input: id });
+    if (titleOnAir(title)) {
+      sendCommand(tr("commandTitleOff", { name }), [["payload", "title_off_air"], ["input", id]]);
+    } else {
+      sendCommand(tr("commandTitleTake", { name, channel: titleChannel }), [
+        ["payload", "title_take"], ["input", id], ["channel", String(titleChannel)],
+        ["base_revision", title.fieldRevision], ["fields", ""],
+      ]);
+    }
   }
   function toggleRecorder(slot) {
     const on = show.recordings[slot - 1];
@@ -4234,6 +5585,65 @@
     store.setItem("freemix.operator.duration", value);
   });
 
+  for (let channel = 1; channel <= 8; channel += 1) {
+    const option = document.createElement("option");
+    option.value = String(channel);
+    ui.titleChannel.append(option);
+  }
+  ui.titleChannel.addEventListener("change", () => {
+    titleChannel = Number(ui.titleChannel.value) || 1;
+    store.setItem("freemix.operator.titleChannel", String(titleChannel));
+    render();
+  });
+  ui.scopePoint.addEventListener("change", () => {
+    if (!scopeDraft) return;
+    scopeDraft.point = ui.scopePoint.value;
+    renderScopes();
+  });
+  for (const [index, checkbox] of ui.scopeKinds.entries()) {
+    checkbox.addEventListener("change", () => {
+      if (!scopeDraft) return;
+      scopeDraft.scopes[index] = checkbox.checked;
+      renderScopes();
+    });
+  }
+  ui.scopeSplit.addEventListener("change", () => {
+    if (!scopeDraft) return;
+    const mode = ui.scopeSplit.value;
+    if (mode === "off") scopeDraft.split = null;
+    else {
+      const video = scopeDraft.split ? scopeDraft.split.video_basis_points : 6000;
+      scopeDraft.split = {
+        orientation: mode === "vertical" ? "vertical" : "horizontal",
+        video_basis_points: video,
+        scope_basis_points: 10000 - video,
+      };
+    }
+    renderScopes();
+  });
+  ui.scopeVideoShare.addEventListener("input", () => {
+    if (!scopeDraft || !scopeDraft.split) return;
+    const video = Number(ui.scopeVideoShare.value);
+    scopeDraft.split.video_basis_points = video;
+    scopeDraft.split.scope_basis_points = 10000 - video;
+    renderScopes();
+  });
+  ui.scopeCadence.addEventListener("input", () => {
+    if (!scopeDraft) return;
+    scopeDraft.cadence_frames = Number(ui.scopeCadence.value);
+    renderScopes();
+  });
+  ui.scopeApply.addEventListener("click", () => {
+    if (!scopeDraft || gate("edit")) return;
+    const token = SCOPE_MONITOR.formatSettings(scopeDraft);
+    if (!token) { renderScopes(); return; }
+    sendCommand(tr("commandScopeMonitor"), [["payload", "set_scope_monitor"], ["settings", token]]);
+  });
+  ui.scopeReset.addEventListener("click", () => {
+    if (!scopeLoaded || gate("edit")) return;
+    scopeDraft = copyScopeSettings(scopeLoaded);
+    renderScopes();
+  });
   ui.cut.addEventListener("click", cut);
   ui.auto.addEventListener("click", auto);
   ui.ftb.addEventListener("click", fadeToBlack);

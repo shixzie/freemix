@@ -39,7 +39,7 @@ pub use discovery::{
     DISCOVERY_PORT, DiscoveryClient, DiscoveryError, DiscoveryRegistry, DiscoveryServer,
     OMT_SERVICE_TYPE, OmtAddress, SOURCE_PORT_END, SOURCE_PORT_START,
 };
-pub use dns_sd::{OMT_DNS_SD_SERVICE, OmtAdvertiser, browse, service_info};
+pub use dns_sd::{OMT_DNS_SD_SERVICE, OmtAdvertiser, browse, local_hostname, service_info};
 pub use frame::{
     AUDIO_EXTENDED_HEADER_BYTES, AudioFrame, ColorSpace, FRAME_HEADER_BYTES, Frame, FrameKind,
     MAX_FRAME_BYTES, MAX_METADATA_BYTES, MetadataFrame, OMT_VERSION, VIDEO_EXTENDED_HEADER_BYTES,

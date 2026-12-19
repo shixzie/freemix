@@ -414,6 +414,7 @@ pub fn scene_layout_changed(engine: &Engine, edit: &EngineSceneLayerEdit) -> Eve
             &scene.scene,
             scene.canvas_width,
             scene.canvas_height,
+            scene.flatten,
         )),
     }
 }

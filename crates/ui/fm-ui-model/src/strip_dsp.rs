@@ -17,11 +17,15 @@
 use core::num::NonZeroU64;
 use std::time::{Duration, Instant};
 
-use fm_protocol::{AudioDspTarget, AudioMixerOperation, GradeGesture, WireInputId};
+use fm_protocol::{
+    AudioDspTarget, AudioMixerOperation, AudioPluginStatusRequest, GradeGesture, WireInputId,
+};
 use fm_types::strip_dsp::{EqBandKind, StripDsp, StripDspTarget};
 
 /// Shortest gap between two chain sets sent during one drag.
 pub const DRAG_SEND_INTERVAL: Duration = Duration::from_millis(80);
+/// How often an open FX window refreshes a target's plugin status.
+pub const PLUGIN_STATUS_REFRESH: Duration = Duration::from_secs(2);
 /// How long a sent draft waits for the authority before the editor shows
 /// the authority chain again (the server refused it).
 pub const REFUSAL_GRACE: Duration = Duration::from_secs(2);
@@ -180,6 +184,69 @@ impl StripDspBinding {
             self.draft = None;
         }
         None
+    }
+}
+
+/// The FX window's local state: the chain it edits, the copied chain, and
+/// when its plugin status was last asked for.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StripFxPanel {
+    pub binding: Option<StripDspBinding>,
+    pub clipboard: Option<StripDsp>,
+    /// The target and time of the last plugin status request, so a repaint
+    /// does not flood the server.
+    pub plugin_status: Option<(StripDspTarget, Instant)>,
+}
+
+impl StripFxPanel {
+    /// Opens the window on `target`'s chain (keeping a draft of the same
+    /// chain).
+    pub fn open(&mut self, target: StripDspTarget) {
+        if self
+            .binding
+            .as_ref()
+            .is_none_or(|binding| binding.target() != target)
+        {
+            self.binding = Some(StripDspBinding::new(target));
+        }
+    }
+
+    /// The chain the window edits, while open.
+    #[must_use]
+    pub fn target(&self) -> Option<StripDspTarget> {
+        self.binding.as_ref().map(StripDspBinding::target)
+    }
+
+    /// The plugin-status request for `target` when due: on open or after an
+    /// edit, throttled by [`PLUGIN_STATUS_REFRESH`].
+    #[must_use]
+    pub fn plugin_status_request(
+        &mut self,
+        target: StripDspTarget,
+        now: Instant,
+    ) -> Option<AudioPluginStatusRequest> {
+        let due = self.plugin_status.is_none_or(|(sent_target, sent_at)| {
+            sent_target != target || now.saturating_duration_since(sent_at) >= PLUGIN_STATUS_REFRESH
+        });
+        if !due {
+            return None;
+        }
+        self.plugin_status = Some((target, now));
+        Some(AudioPluginStatusRequest {
+            request_id: crate::strip_fx_workflow::plugin_status_request_id(target),
+            target: wire_target(target),
+        })
+    }
+
+    /// Copies `chain` for a later paste.
+    pub const fn copy(&mut self, chain: StripDsp) {
+        self.clipboard = Some(chain);
+    }
+
+    /// The copied chain, if any.
+    #[must_use]
+    pub const fn clipboard(&self) -> Option<&StripDsp> {
+        self.clipboard.as_ref()
     }
 }
 
@@ -396,6 +463,53 @@ mod tests {
         let gesture = chain_of(&next).1.unwrap();
         assert_ne!(gesture.token, token);
         assert!(!gesture.continues);
+    }
+
+    #[test]
+    fn strip_fx_panel_tracks_target_clipboard_and_throttles_plugin_status() {
+        let mut panel = StripFxPanel::default();
+        let now = Instant::now();
+        assert_eq!(panel.target(), None);
+        assert_eq!(panel.clipboard(), None);
+        let request = panel
+            .plugin_status_request(StripDspTarget::Master, now)
+            .unwrap();
+        assert_eq!(request.request_id, "plugin-status-master");
+        assert_eq!(request.target, AudioDspTarget::Master);
+        assert!(
+            panel
+                .plugin_status_request(StripDspTarget::Master, now + Duration::from_millis(500))
+                .is_none()
+        );
+        let request = panel
+            .plugin_status_request(StripDspTarget::Master, now + PLUGIN_STATUS_REFRESH)
+            .unwrap();
+        assert_eq!(request.target, AudioDspTarget::Master);
+        let target = StripDspTarget::Input(input(2));
+        let request = panel
+            .plugin_status_request(target, now + Duration::from_millis(100))
+            .unwrap();
+        assert_eq!(request.request_id, "plugin-status-2");
+        assert_eq!(
+            request.target,
+            AudioDspTarget::Input(WireInputId::from_domain(input(2)))
+        );
+
+        panel.open(target);
+        assert_eq!(panel.target(), Some(target));
+        panel
+            .binding
+            .as_mut()
+            .unwrap()
+            .edit(StripDspPreset::Voice.chain());
+        assert!(panel.binding.as_ref().unwrap().is_pending());
+        panel.open(target);
+        assert!(panel.binding.as_ref().unwrap().is_pending());
+        panel.open(StripDspTarget::Master);
+        assert_eq!(panel.target(), Some(StripDspTarget::Master));
+        assert!(!panel.binding.as_ref().unwrap().is_pending());
+        panel.copy(StripDspPreset::Master.chain());
+        assert_eq!(panel.clipboard(), Some(&StripDspPreset::Master.chain()));
     }
 
     #[test]

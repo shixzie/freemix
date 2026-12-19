@@ -1,7 +1,8 @@
 //! Transport-free phone and tablet operator surface: Preview and Program
-//! buses, Cut and automatic transitions, Fade to Black, the two program
-//! recorders, stream destinations, per-input audio mute, and a button per
-//! project shortcut (RC-004), fired with the input selected on the page.
+//! buses, Cut and automatic transitions, Fade to Black, Stinger and overlay
+//! keys, the two program recorders, stream destinations, per-input audio
+//! mute, and a button per project shortcut (RC-004), fired with the input
+//! selected on the page.
 //!
 //! Every control derives its state from the replicated [`ClientView`] and the
 //! session's granted permissions, and a disabled control always carries an
@@ -12,8 +13,9 @@
 use core::num::NonZeroU128;
 
 use fm_protocol::{
-    CommandPayload, FadeToBlackPosition, ShortcutStatus, StreamRealizedState, WireCueAction,
-    WireInputId, WireRecorderSlot, WireShortcutAction, WireStreamTargetId,
+    CommandPayload, FadeToBlackPosition, ShortcutStatus, StingerReadiness, StreamRealizedState,
+    WireCueAction, WireInputId, WireOverlayChannelId, WireRecorderSlot, WireShortcutAction,
+    WireStingerSlotId, WireStreamTargetId,
 };
 use fm_types::InputId;
 use fm_ui_model::ClientView;
@@ -126,6 +128,10 @@ pub enum OperatorControl {
     Auto(OperatorTransition),
     /// Toggle Fade to Black toward the opposite of its desired target.
     FadeToBlack,
+    /// Fire one configured Stinger slot.
+    Stinger(WireStingerSlotId),
+    /// Take or clear one overlay channel's configured source.
+    Overlay(WireOverlayChannelId),
     /// Start or stop program recorder `1` or `2`.
     Recorder(u8),
     /// Start or stop one stream destination.
@@ -141,9 +147,13 @@ impl OperatorControl {
         match self {
             Self::Preview(_) => OPERATOR_PREVIEW_PERMISSION,
             Self::Mute(_) => OPERATOR_AUDIO_PERMISSION,
-            Self::Cut | Self::Auto(_) | Self::FadeToBlack | Self::Recorder(_) | Self::Stream(_) => {
-                OPERATOR_TRANSITION_PERMISSION
-            }
+            Self::Cut
+            | Self::Auto(_)
+            | Self::FadeToBlack
+            | Self::Stinger(_)
+            | Self::Overlay(_)
+            | Self::Recorder(_)
+            | Self::Stream(_) => OPERATOR_TRANSITION_PERMISSION,
         }
     }
 }
@@ -162,6 +172,10 @@ pub enum OperatorBlock {
     /// The input has no replicated audio strip yet (an input added live is
     /// replicated before the next switcher event carries its strip).
     NoAudioStrip,
+    /// The Stinger slot has no ready media.
+    StingerNotReady,
+    /// The overlay channel has no configured source.
+    OverlayNoSource,
     /// The project shortcut is disabled.
     ShortcutDisabled,
     /// The shortcut acts on the selected input and the page selects none
@@ -184,6 +198,8 @@ impl OperatorBlock {
             Self::AlreadyOnPreview => "Already on Preview".to_owned(),
             Self::NotInShow => "No longer in the show".to_owned(),
             Self::NoAudioStrip => "Waiting for this input's audio state".to_owned(),
+            Self::StingerNotReady => "This Stinger is not ready".to_owned(),
+            Self::OverlayNoSource => "This overlay has no source".to_owned(),
             Self::ShortcutDisabled => "This shortcut is disabled".to_owned(),
             Self::NoSelection => {
                 "This shortcut acts on the selected input: select an input first".to_owned()
@@ -326,6 +342,30 @@ impl<'a> OperatorSurface<'a> {
                     return Err(OperatorBlock::NotInShow);
                 }
             }
+            OperatorControl::Stinger(slot) => {
+                let Some(stinger) = view
+                    .stingers
+                    .iter()
+                    .find(|status| status.slot == slot.number())
+                else {
+                    return Err(OperatorBlock::NotInShow);
+                };
+                if stinger.readiness != StingerReadiness::Ready {
+                    return Err(OperatorBlock::StingerNotReady);
+                }
+            }
+            OperatorControl::Overlay(channel) => {
+                let Some(overlay) = view
+                    .desired_overlays
+                    .iter()
+                    .find(|status| status.channel == channel.number())
+                else {
+                    return Err(OperatorBlock::NotInShow);
+                };
+                if overlay.source.is_none() {
+                    return Err(OperatorBlock::OverlayNoSource);
+                }
+            }
             OperatorControl::Mute(input) => {
                 if !view.inputs.contains(&input) {
                     return Err(OperatorBlock::NotInShow);
@@ -363,6 +403,24 @@ impl<'a> OperatorSurface<'a> {
                 active: !view.switcher.desired_fade_to_black.target_active,
                 duration_frames,
             },
+            OperatorControl::Stinger(slot) => CommandPayload::Stinger {
+                slot,
+                duration_frames,
+            },
+            OperatorControl::Overlay(channel) => {
+                let overlay = view
+                    .desired_overlays
+                    .iter()
+                    .find(|status| status.channel == channel.number())?;
+                if overlay.active {
+                    CommandPayload::OverlayOff { channel }
+                } else {
+                    CommandPayload::TakeOverlay {
+                        channel,
+                        source: WireInputId::from_domain(overlay.source?),
+                    }
+                }
+            }
             OperatorControl::Recorder(recorder) => {
                 let slot = WireRecorderSlot::new(recorder)?;
                 let active = view

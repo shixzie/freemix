@@ -25,8 +25,9 @@
 //!   cycles (a scene may not draw itself, directly, through a nested scene,
 //!   through a Scene input, or through an alias input of any of those);
 //!   for a key/fill key (set, or on an added layer) its key input, which
-//!   must be an input of the show that renders no scene (SW-008). A
-//!   scene holds at most [`MAX_SCENE_LAYERS`] layers after an add, and at
+//!   must be an input of the show and must not make the scene draw itself
+//!   (SW-008, Protocol 2.194). A scene holds at most
+//!   [`MAX_SCENE_LAYERS`] layers after an add, and at
 //!   most [`fm_model::Scene::MAX_RENDERED_LAYERS`] enabled layers (the
 //!   compositor's limit) after an add or enable. A removal is refused
 //!   while the layer is animated (the scene's clip has a track for it) or
@@ -210,7 +211,15 @@ fn reachable_scenes(state: &ShowState, source: SourceRef) -> BTreeSet<SceneId> {
             continue;
         }
         if let Some(shown) = state.scene(scene) {
-            pending.extend(shown.scene.layers.iter().map(|layer| layer.source));
+            for layer in &shown.scene.layers {
+                match layer.source {
+                    SourceRef::Scene(nested) => pending.push(SourceRef::Scene(nested)),
+                    SourceRef::Input(input) => pending.push(SourceRef::Input(input)),
+                }
+                if let Some(key_input) = layer.key.and_then(fm_model::LayerKey::key_input) {
+                    pending.push(SourceRef::Input(key_input));
+                }
+            }
         }
     }
     seen
@@ -251,9 +260,10 @@ fn check_source(state: &ShowState, scene: SceneId, source: SourceRef) -> Result<
 }
 
 /// Checks a key/fill key's key input against the show: an input of the show
-/// that renders no scene (SW-008).
+/// that does not make the keyed scene draw itself (SW-008, Protocol 2.194).
 fn check_key_input(
     state: &ShowState,
+    scene: SceneId,
     field: &str,
     key: Option<fm_model::LayerKey>,
 ) -> Result<(), Rejection> {
@@ -269,15 +279,12 @@ fn check_key_input(
         )
         .with_reason(crate::error::unknown_input_reason(input)));
     }
-    if state
-        .scene_inputs()
-        .contains_key(&state.input_rendered(input))
-    {
+    if reachable_scenes(state, SourceRef::Input(input)).contains(&scene) {
         return Err(rejection(
             RejectionCode::InvalidCommand,
             field,
-            "scene_key_input",
-            format!("key input {input} renders a scene; a key/fill key needs a picture input"),
+            "source_cycle",
+            format!("key input {input} would make scene {scene} draw itself"),
         ));
     }
     Ok(())
@@ -322,9 +329,9 @@ pub(crate) fn apply(state: &mut ShowState, edit: &EngineSceneLayerEdit) -> Resul
                 ));
             }
             check_source(state, edit.scene, layer.source)?;
-            check_key_input(state, "spec", layer.key)?;
+            check_key_input(state, edit.scene, "spec", layer.key)?;
         }
-        SceneLayerChange::Key(key) => check_key_input(state, "key", *key)?,
+        SceneLayerChange::Key(key) => check_key_input(state, edit.scene, "key", *key)?,
         SceneLayerChange::Remove => {
             if state
                 .grading()

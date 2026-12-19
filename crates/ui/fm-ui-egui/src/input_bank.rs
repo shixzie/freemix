@@ -12,144 +12,65 @@ use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2,
 };
-use fm_protocol::{
-    InputCategoryStatus, InputLifecycleStatus, MonitorFrameOrigin, MonitorTap, WireInputId,
+use fm_protocol::{InputCategoryStatus, InputLifecycleStatus, MonitorTap, WireInputId};
+use fm_types::InputId;
+pub(crate) use fm_ui_model::input_workflow::neighbour_move_lock_reason;
+use fm_ui_model::input_workflow::{
+    InputGate, InputIntent, InputMoveDirection, InputRefusal, InputWorkflowState, TILE_NAME_HEIGHT,
+    TileGates, TileReasons, bank_grid, thumbnail_tag, thumbnail_tap, tile_menu_notes,
 };
-use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
-use fm_ui_model::{EditLocks, SwitcherState};
 
+use crate::ControlPermission;
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::input_catalogue::{
     CatalogueAvailability, MAX_LIVE_INPUTS, format_alias_effects, parse_alias_effects,
 };
 use crate::input_lifecycle::{
-    LifecycleMenu, label_color, lifecycle_badges, tile_status_line, visible_inputs,
+    LifecycleMenu, label_color, lifecycle_badge_color, lifecycle_badges, tile_status_line,
+    visible_inputs,
 };
-use crate::l10n::{self, Arg, Locale, Msg};
-use crate::monitors::{FrameFacts, MonitorPicture, letterbox, picture_visible};
+use crate::l10n::{self, Arg, Msg};
+use crate::monitors::{MonitorPicture, letterbox};
 use crate::theme::{
     AMBER, LOCK_BADGE_SIZE, MONITOR_BLACK, PREVIEW, PROGRAM, Tone, accent_color,
     border_strong_color, elided, lock_badge, mono, muted_color, paint_lock_badge, pill,
     raised_color, small_button, status_chip, tally_badge, tally_color, text_color, text_dim_color,
 };
 use crate::{
-    InputMoveDirection, RenameDraft, StudioIntent, StudioShell, StudioUiState, TransitionGate,
-    edit_lock_summary, input_edit_lock_reason, preview_selection_available, tally_state,
-    transition_availability,
+    RenameDraft, StudioIntent, StudioShell, StudioUiState, TransitionGate, edit_lock_summary,
+    preview_selection_available, tally_state, transition_availability,
 };
 
-pub(crate) const MIN_TILE_WIDTH: f32 = 156.0;
-const MAX_TILE_WIDTH: f32 = 320.0;
-const TILE_NAME_HEIGHT: f32 = 22.0;
-/// Vertical space one tile row needs besides its 16:9 thumbnail: the name
-/// bar, the key row, and row spacing.
-const TILE_ROW_CHROME: f32 = TILE_NAME_HEIGHT + 20.0 + 14.0;
+/// The first session or permission gate that blocks a project edit.
+#[must_use]
+pub(crate) fn edit_project_refusal(state: &StudioUiState) -> Option<InputRefusal> {
+    InputGate::from_control(state.control_gate())
+        .permission_refusal(ControlPermission::EditProject)
+        .map(InputRefusal::Session)
+}
+
+/// The first session or padlock gate that blocks editing `input`.
+#[must_use]
+pub(crate) fn input_edit_refusal(state: &StudioUiState, input: InputId) -> Option<InputRefusal> {
+    if let Some(refusal) = edit_project_refusal(state) {
+        return Some(refusal);
+    }
+    let view = state.view.as_ref()?;
+    if view.edit_locks.project {
+        Some(InputRefusal::ProjectLocked)
+    } else if view.edit_locks.is_input_locked(input) {
+        Some(InputRefusal::InputLocked)
+    } else {
+        None
+    }
+}
 
 pub(crate) fn project_editing_available(state: &StudioUiState) -> bool {
-    state.connection_status.controls_enabled() && state.can_edit_project && state.view.is_some()
-}
-
-/// Picks the tile grid for `count` inputs: the largest tiles (up to the
-/// maximum) whose rows all fit `available_height`, else the densest grid of
-/// minimum-width tiles (the bank scrolls). Returns `(columns, tile_width)`.
-#[allow(clippy::cast_precision_loss)] // column and row counts are tiny
-pub(crate) fn bank_grid(
-    available_width: f32,
-    available_height: f32,
-    count: usize,
-    spacing: f32,
-) -> (usize, f32) {
-    let max_columns = dynamic_columns(available_width, spacing).min(count.max(1));
-    let width_for = |columns: usize| {
-        ((available_width - spacing * (columns as f32 - 1.0)) / columns as f32)
-            .clamp(MIN_TILE_WIDTH, MAX_TILE_WIDTH)
-            .floor()
-    };
-    (1..=max_columns)
-        .map(|columns| (columns, width_for(columns)))
-        .find(|(columns, width)| {
-            let rows = count.max(1).div_ceil(*columns) as f32;
-            rows * ((width * 9.0 / 16.0).round() + TILE_ROW_CHROME) <= available_height
-        })
-        .unwrap_or_else(|| (max_columns, width_for(max_columns)))
-}
-
-/// Returns the number of tile columns that fit the available width.
-///
-/// A width that is not finite (an unbounded layout) yields one column rather
-/// than looping forever.
-pub(crate) fn dynamic_columns(available_width: f32, spacing: f32) -> usize {
-    if !available_width.is_finite() {
-        return 1;
-    }
-    let mut columns = 1;
-    let mut occupied = MIN_TILE_WIDTH;
-    while occupied + spacing + MIN_TILE_WIDTH <= available_width {
-        columns += 1;
-        occupied += spacing + MIN_TILE_WIDTH;
-    }
-    columns
+    edit_project_refusal(state).is_none()
 }
 
 /// Right-column marker for a tile menu item blocked by a padlock.
 const LOCKED_MARK: &str = Msg::Locked.en();
-
-/// Why moving the input at `index` one step is blocked by the neighbour it
-/// would swap with, if that neighbour has its own padlock. The server refuses
-/// any reorder that changes a locked input's position.
-pub(crate) fn neighbour_move_lock_reason(
-    inputs: &[InputId],
-    locks: &EditLocks,
-    index: usize,
-    direction: InputMoveDirection,
-) -> Option<&'static str> {
-    let neighbour = match direction {
-        InputMoveDirection::Up => index.checked_sub(1)?,
-        InputMoveDirection::Down => index + 1,
-    };
-    let neighbour = *inputs.get(neighbour)?;
-    locks
-        .is_input_locked(neighbour)
-        .then_some(Msg::ReasonNeighbourLocked.en())
-}
-
-/// Picks the monitor tap whose current frame shows exactly `input`, if any.
-///
-/// A tap frame is larger and more frequent than the input's own thumbnail
-/// (Protocol 2.59), so a tile shows it in preference to the thumbnail. A
-/// tile borrows a tap's frame only when that frame is fresh,
-/// shows this input, and this input is the tap's realized source, so a tile
-/// never shows another source's picture. Program wins when both match.
-pub(crate) fn thumbnail_tap(
-    input: InputId,
-    switcher: SwitcherState,
-    frames: [Option<FrameFacts>; 2],
-) -> Option<MonitorTap> {
-    let wire = WireInputId::from_domain(input);
-    [MonitorTap::Program, MonitorTap::Preview]
-        .into_iter()
-        .find(|tap| {
-            let realized = match tap {
-                MonitorTap::Preview => switcher.realized.preview,
-                MonitorTap::Program => switcher.realized.program,
-            };
-            realized == input
-                && frames[tap.index()].is_some_and(|frame| {
-                    frame.input == wire
-                        && picture_visible(frame.origin, frame.input, Some(wire), frame.age)
-                })
-        })
-}
-
-/// Short tag naming where a tile thumbnail came from.
-pub(crate) fn thumbnail_tag(tap: MonitorTap, origin: MonitorFrameOrigin) -> &'static str {
-    match (tap, origin) {
-        (MonitorTap::Program, MonitorFrameOrigin::Simulated) => Msg::ThumbPgmTapSim.en(),
-        (MonitorTap::Preview, MonitorFrameOrigin::Simulated) => Msg::ThumbPvwTapSim.en(),
-        (MonitorTap::Program, MonitorFrameOrigin::Native) => Msg::ThumbPgmTap.en(),
-        (MonitorTap::Preview, MonitorFrameOrigin::Native) => Msg::ThumbPvwTap.en(),
-    }
-}
 
 /// One operator gesture on an input tile.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,13 +80,6 @@ pub(crate) enum TileGesture {
     Click,
     /// A double-click or the tile's CUT key: select Preview, then Cut.
     Cut,
-}
-
-/// Session gates that apply to tile gestures.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct TileGates {
-    pub(crate) preview: bool,
-    pub(crate) transition: bool,
 }
 
 /// Translates one tile gesture into intents, honoring the Preview and
@@ -181,10 +95,10 @@ pub(crate) fn tile_intents(
 ) -> Vec<StudioIntent> {
     match gesture {
         TileGesture::Cut if gates.preview && gates.transition => {
-            vec![StudioIntent::SelectPreview(input), StudioIntent::Cut]
+            vec![StudioIntent::select_preview(input), StudioIntent::cut()]
         }
         TileGesture::Click | TileGesture::Cut if gates.preview => {
-            vec![StudioIntent::SelectPreview(input)]
+            vec![StudioIntent::select_preview(input)]
         }
         _ => Vec::new(),
     }
@@ -195,7 +109,10 @@ impl StudioShell {
         let Some(draft) = &mut self.rename_draft else {
             return;
         };
-        if !project_editing_available(state) {
+        if input_edit_refusal(state, draft.input).is_some() {
+            // A session gate or padlock engaged while the editor was open:
+            // drop the draft rather than offer an Apply the server would
+            // refuse.
             self.rename_draft = None;
             return;
         }
@@ -207,12 +124,6 @@ impl StudioShell {
             self.rename_draft = None;
             return;
         };
-        if view.edit_locks.blocks_input_edit(draft.input) {
-            // A padlock engaged while the editor was open: drop the draft
-            // rather than offer an Apply the server would refuse.
-            self.rename_draft = None;
-            return;
-        }
         let current = &view.input_names[index];
         if current != &draft.confirmed_name {
             if draft.name == draft.confirmed_name {
@@ -268,10 +179,7 @@ impl StudioShell {
         let cut_enabled = enabled && transition_availability(gate).basic();
         let reorder_enabled = project_editing_available(state);
         let now = std::time::Instant::now();
-        let pictures = MonitorTap::ALL.map(|tap| {
-            self.monitor_textures
-                .picture(tap, &state.monitor_images, now)
-        });
+        let pictures = MonitorTap::ALL.map(|tap| self.monitor_textures.picture_now(tap, now));
         let bank_height = ui.available_height();
         ScrollArea::vertical()
             .id_salt("studio-input-bank")
@@ -306,6 +214,7 @@ impl StudioShell {
                             };
                             ui.vertical(|ui| {
                                 ui.set_width(tile_width);
+                                let locked = view.edit_locks.blocks_input_edit(input);
                                 self.draw_tile(
                                     ui,
                                     state,
@@ -313,7 +222,6 @@ impl StudioShell {
                                         input,
                                         index,
                                         name: &view.input_names[index],
-                                        count: view.inputs.len(),
                                         width: tile_width,
                                         tally: tally_state(input, view.switcher),
                                         lifecycle: view.lifecycle(input),
@@ -322,7 +230,9 @@ impl StudioShell {
                                             input,
                                             view.switcher,
                                             pictures.map(|picture| {
-                                                picture.map(|picture| picture.facts)
+                                                picture
+                                                    .filter(|picture| picture.state.is_live())
+                                                    .map(|picture| picture.facts)
                                             }),
                                         )
                                         .and_then(|tap| {
@@ -330,9 +240,8 @@ impl StudioShell {
                                         }),
                                         enabled,
                                         cut_enabled,
-                                        reorder_enabled: reorder_enabled
-                                            && input_edit_lock_reason(state, input).is_none(),
-                                        locked: input_edit_lock_reason(state, input).is_some(),
+                                        reorder_enabled: reorder_enabled && !locked,
+                                        locked,
                                         removal: self.remove_input_gate(state, input),
                                         frozen: view
                                             .frozen_inputs
@@ -399,9 +308,7 @@ impl StudioShell {
         } else {
             preview_reason
         };
-        let edit_reason = input_edit_lock_reason(state, input)
-            .filter(|_| project_editing_available(state))
-            .unwrap_or_else(|| unavailable_reason(state, Capability::EditProject));
+        let edit_reason = input_edit_refusal(state, input).map_or("", InputRefusal::english);
         let thumb_height = (width * 9.0 / 16.0).round();
         // Tiles always sense clicks so hover, focus, and the context menu work;
         // the Preview and transition gates still decide which intents result.
@@ -669,10 +576,13 @@ impl StudioShell {
                 )
                 .clicked()
             {
-                intents.push(StudioIntent::SetInputFreeze {
-                    input,
-                    frozen: !frozen,
-                });
+                intents.push(
+                    InputIntent::Freeze {
+                        input,
+                        frozen: !frozen,
+                    }
+                    .into(),
+                );
             }
             ui.with_layout(l10n::trailing_layout(l), |ui| {
                 let cut = ui
@@ -700,7 +610,7 @@ impl StudioShell {
             .as_ref()
             .is_some_and(|draft| draft.input == input)
         {
-            self.draw_rename_editor(ui, state, input, name, intents);
+            self.draw_rename_editor(ui, state, input, intents);
         }
     }
 
@@ -718,7 +628,6 @@ impl StudioShell {
             input,
             index,
             name,
-            count,
             enabled,
             cut_enabled,
             reorder_enabled,
@@ -736,6 +645,18 @@ impl StudioShell {
             transition: cut_enabled,
         };
         let l = self.locale;
+        let move_gate = InputGate::from_control(state.control_gate());
+        let move_workflow = InputWorkflowState::new();
+        let [left_move, right_move] =
+            [InputMoveDirection::Up, InputMoveDirection::Down].map(|direction| {
+                move_gate
+                    .resolve(
+                        state.view.as_ref(),
+                        &move_workflow,
+                        InputIntent::Move { input, direction },
+                    )
+                    .err()
+            });
         ui.set_min_width(230.0);
         ui.set_max_width(260.0);
         draw_tile_menu_header(ui, index, name, tile.tally);
@@ -827,10 +748,13 @@ impl StudioShell {
             },
             preview_reason,
         ) {
-            intents.push(StudioIntent::SetInputFreeze {
-                input,
-                frozen: !frozen,
-            });
+            intents.push(
+                InputIntent::Freeze {
+                    input,
+                    frozen: !frozen,
+                }
+                .into(),
+            );
         }
         if frozen
             && item(
@@ -842,7 +766,7 @@ impl StudioShell {
                 preview_reason,
             )
         {
-            intents.push(StudioIntent::CaptureFrozenStill { input });
+            intents.push(InputIntent::CaptureStill { input }.into());
         }
         if frozen {
             if let Some(still) = state
@@ -881,7 +805,7 @@ impl StudioShell {
             self.alias_effects_loaded = None;
             self.alias_effects_invalid = false;
             self.alias_effects_draft.clear();
-            intents.push(StudioIntent::RequestAliasEffects { input });
+            intents.push(InputIntent::RequestAliasEffects { input }.into());
         }
         if self.alias_effects_open == Some(input) {
             if self.alias_effects_loaded != Some(input)
@@ -907,7 +831,7 @@ impl StudioShell {
                     match parse_alias_effects(&self.alias_effects_draft) {
                         Ok(effects) => {
                             self.alias_effects_invalid = false;
-                            intents.push(StudioIntent::SetAliasEffects { input, effects });
+                            intents.push(InputIntent::SetAliasEffects { input, effects }.into());
                         }
                         Err(_) => self.alias_effects_invalid = true,
                     }
@@ -919,7 +843,7 @@ impl StudioShell {
                 {
                     self.alias_effects_loaded = None;
                     self.alias_effects_invalid = false;
-                    intents.push(StudioIntent::RequestAliasEffects { input });
+                    intents.push(InputIntent::RequestAliasEffects { input }.into());
                 }
                 if ui
                     .button(l.text(Msg::AliasEffectsClose))
@@ -954,7 +878,7 @@ impl StudioShell {
                 )
                 .hint(l.text(Msg::VideoDelayHover), edit_reason);
             if response.drag_stopped() || (response.lost_focus() && response.changed()) {
-                intents.push(StudioIntent::SetInputVideoDelay { input, frames });
+                intents.push(InputIntent::VideoDelay { input, frames }.into());
             }
         });
         // Grading is a project edit: like Rename and Move, `Grade…` is
@@ -995,17 +919,18 @@ impl StudioShell {
             .view
             .as_ref()
             .is_some_and(|view| view.screen_capture_input(input).is_some());
+        let pick_refusal = edit_project_refusal(state);
         if capture
             && item(
                 ui,
-                state.connection_status.controls_enabled() && state.can_edit_project,
+                pick_refusal.is_none(),
                 l.text(Msg::ScPickAgain),
                 "",
                 l.text(Msg::ScPickAgainHover),
-                unavailable_reason(state, Capability::EditProject),
+                pick_refusal.map_or("", InputRefusal::english),
             )
         {
-            intents.push(StudioIntent::PickScreenCapture { input });
+            intents.push(InputIntent::PickScreenCapture { input }.into());
         }
         ui.separator();
         self.draw_lifecycle_menu(
@@ -1034,7 +959,7 @@ impl StudioShell {
         }
         if item(
             ui,
-            reorder_enabled && index > 0 && left_lock.is_none(),
+            left_move.is_none(),
             l.text(Msg::MoveLeft),
             if left_lock.is_some() {
                 LOCKED_MARK
@@ -1042,22 +967,19 @@ impl StudioShell {
                 edit_mark
             },
             l.text(Msg::TileMoveLeftHover),
-            if !reorder_enabled {
-                edit_reason
-            } else if index == 0 {
-                Msg::ReasonInputFirst.en()
-            } else {
-                left_lock.unwrap_or("")
-            },
+            left_move.map_or("", InputRefusal::english),
         ) {
-            intents.push(StudioIntent::MoveInput {
-                input,
-                direction: InputMoveDirection::Up,
-            });
+            intents.push(
+                InputIntent::Move {
+                    input,
+                    direction: InputMoveDirection::Up,
+                }
+                .into(),
+            );
         }
         if item(
             ui,
-            reorder_enabled && index + 1 < count && right_lock.is_none(),
+            right_move.is_none(),
             l.text(Msg::MoveRight),
             if right_lock.is_some() {
                 LOCKED_MARK
@@ -1065,18 +987,15 @@ impl StudioShell {
                 edit_mark
             },
             l.text(Msg::TileMoveRightHover),
-            if !reorder_enabled {
-                edit_reason
-            } else if index + 1 >= count {
-                Msg::ReasonInputLast.en()
-            } else {
-                right_lock.unwrap_or("")
-            },
+            right_move.map_or("", InputRefusal::english),
         ) {
-            intents.push(StudioIntent::MoveInput {
-                input,
-                direction: InputMoveDirection::Down,
-            });
+            intents.push(
+                InputIntent::Move {
+                    input,
+                    direction: InputMoveDirection::Down,
+                }
+                .into(),
+            );
         }
         ui.separator();
         let removal = tile.removal;
@@ -1125,22 +1044,22 @@ impl StudioShell {
         ui: &mut Ui,
         state: &StudioUiState,
         input: InputId,
-        current: &str,
         intents: &mut Vec<StudioIntent>,
     ) {
         let Some(draft) = &mut self.rename_draft else {
             return;
         };
-        let duplicate = state.view.as_ref().is_some_and(|view| {
-            view.inputs
-                .iter()
-                .enumerate()
-                .any(|(index, other)| *other != input && view.input_names[index] == draft.name)
-        });
-        let valid = !draft.name.trim().is_empty()
-            && draft.name.len() <= MAX_INPUT_NAME_BYTES
-            && !duplicate
-            && draft.name != current;
+        let refusal = InputGate::from_control(state.control_gate())
+            .resolve(
+                state.view.as_ref(),
+                &InputWorkflowState::new(),
+                InputIntent::Rename {
+                    input,
+                    name: draft.name.clone(),
+                },
+            )
+            .err();
+        let valid = refusal.is_none();
         let mut close = false;
         let edit = ui
             .add(
@@ -1155,14 +1074,10 @@ impl StudioShell {
         }
         let submitted = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let l = self.locale;
-        let reason = if draft.name.trim().is_empty() {
-            Msg::ReasonNameEmpty.en()
-        } else if draft.name.len() > MAX_INPUT_NAME_BYTES {
-            Msg::ReasonNameTooLong.en()
-        } else if duplicate {
-            Msg::ReasonNameTaken.en()
-        } else {
-            Msg::ReasonNameUnchanged.en()
+        let reason = match refusal {
+            Some(InputRefusal::NameTooLong) => Msg::ReasonNameTooLong.en(),
+            Some(refusal) => refusal.english(),
+            None => "",
         };
         ui.horizontal(|ui| {
             if (ui
@@ -1172,10 +1087,13 @@ impl StudioShell {
                 || (submitted && valid))
                 && !close
             {
-                intents.push(StudioIntent::RenameInput {
-                    input,
-                    name: draft.name.clone(),
-                });
+                intents.push(
+                    InputIntent::Rename {
+                        input,
+                        name: draft.name.clone(),
+                    }
+                    .into(),
+                );
                 close = true;
             }
             if ui
@@ -1439,49 +1357,12 @@ fn paint_add_tile(ui: &Ui, rect: Rect, enabled: bool, locked: bool, hovered: boo
     }
 }
 
-/// One muted line per disabled action group, so a greyed-out menu item is
-/// explained without hovering it.
-///
-/// Remove shares the edit gate: when Rename and Move are unavailable their
-/// note (the session or a padlock) covers Remove too, so Remove gets its own
-/// note only for its own reasons, such as the input being on Program.
-pub(crate) fn tile_menu_notes(
-    l: Locale,
-    gates: TileGates,
-    edit: bool,
-    remove_blocked: Option<&str>,
-    reasons: TileReasons,
-) -> Vec<String> {
-    let note = |msg, reason: &str| l.format(msg, &[("reason", Arg::Str(l.tr(reason)))]);
-    let mut notes = Vec::new();
-    if !gates.preview {
-        notes.push(note(Msg::NotePreviewCutUnavailable, reasons.preview));
-    } else if !gates.transition {
-        notes.push(note(Msg::NoteCutUnavailable, reasons.cut));
-    }
-    if !edit {
-        notes.push(note(Msg::NoteEditUnavailable, reasons.edit));
-    } else if let Some(reason) = remove_blocked {
-        notes.push(note(Msg::NoteRemoveUnavailable, reason));
-    }
-    notes
-}
-
-/// Why each tile action is unavailable, when it is.
-#[derive(Clone, Copy)]
-pub(crate) struct TileReasons {
-    pub(crate) preview: &'static str,
-    pub(crate) cut: &'static str,
-    pub(crate) edit: &'static str,
-}
-
 #[allow(clippy::struct_excessive_bools)] // independent per-tile gates
 #[derive(Clone, Copy)]
 struct TileContext<'a> {
     input: InputId,
     index: usize,
     name: &'a str,
-    count: usize,
     width: f32,
     tally: crate::TallyState,
     /// Category, colour label, pause, close, and offline state.
@@ -1900,7 +1781,11 @@ fn paint_lifecycle_badges(
             pos2(right - galley.size().x - 10.0, thumb.min.y + top),
             Vec2::new(galley.size().x + 10.0, 15.0),
         );
-        painter.rect_filled(badge_rect, CornerRadius::same(3), badge.color());
+        painter.rect_filled(
+            badge_rect,
+            CornerRadius::same(3),
+            lifecycle_badge_color(badge),
+        );
         painter.galley(
             badge_rect.center() - galley.size() / 2.0,
             galley,
@@ -1934,110 +1819,6 @@ mod tests {
     }
 
     #[test]
-    fn tile_menu_notes_explain_each_disabled_group_once() {
-        let reasons = TileReasons {
-            preview: "no preview permission",
-            cut: "a manual T-bar transition is in progress",
-            edit: "this session lacks the edit_project permission",
-        };
-        let open = TileGates {
-            preview: true,
-            transition: true,
-        };
-        assert_eq!(
-            tile_menu_notes(Locale::ENGLISH, open, true, None, reasons),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            tile_menu_notes(Locale::ENGLISH, open, false, Some("ignored"), reasons),
-            [
-                "Rename, Move, and Remove unavailable: this session lacks the edit_project permission"
-            ]
-        );
-        assert_eq!(
-            tile_menu_notes(
-                Locale::ENGLISH,
-                open,
-                true,
-                Some("this input is on Program"),
-                reasons
-            ),
-            ["Remove unavailable: this input is on Program"]
-        );
-        let no_cut = TileGates {
-            transition: false,
-            ..open
-        };
-        assert_eq!(
-            tile_menu_notes(Locale::ENGLISH, no_cut, true, None, reasons),
-            ["Cut unavailable: a manual T-bar transition is in progress"]
-        );
-        // Without Preview selection, Cut is covered by the same note.
-        let closed = TileGates {
-            preview: false,
-            transition: false,
-        };
-        assert_eq!(
-            tile_menu_notes(Locale::ENGLISH, closed, false, None, reasons),
-            [
-                "Preview and Cut unavailable: no preview permission",
-                "Rename, Move, and Remove unavailable: this session lacks the edit_project permission",
-            ]
-        );
-    }
-
-    #[test]
-    fn tile_menu_notes_are_worded_in_the_console_language() {
-        let spanish = Locale::new(fm_ui_model::i18n::Language::Spanish);
-        let reasons = TileReasons {
-            preview: Msg::ReasonNoSelectPreview.en(),
-            cut: Msg::ReasonManualInFlight.en(),
-            edit: Msg::ReasonProjectLocked.en(),
-        };
-        let closed = TileGates {
-            preview: false,
-            transition: false,
-        };
-        assert_eq!(
-            tile_menu_notes(spanish, closed, false, None, reasons),
-            [
-                "Previo y corte no disponibles: esta sesión no tiene el permiso select_preview",
-                "Renombrar, mover y quitar no disponibles: el proyecto está bloqueado contra ediciones",
-            ]
-        );
-    }
-
-    #[test]
-    fn moves_that_would_shift_a_locked_neighbour_are_blocked() {
-        let inputs = [id(1), id(2), id(3)];
-        let locks = EditLocks {
-            project: false,
-            inputs: vec![id(2)],
-        };
-        let reason = Some("the neighbouring input is locked against moves");
-        assert_eq!(
-            neighbour_move_lock_reason(&inputs, &locks, 0, InputMoveDirection::Down),
-            reason
-        );
-        assert_eq!(
-            neighbour_move_lock_reason(&inputs, &locks, 2, InputMoveDirection::Up),
-            reason
-        );
-        assert_eq!(
-            neighbour_move_lock_reason(&inputs, &locks, 0, InputMoveDirection::Up),
-            None
-        );
-        assert_eq!(
-            neighbour_move_lock_reason(&inputs, &locks, 2, InputMoveDirection::Down),
-            None
-        );
-        assert_eq!(
-            neighbour_move_lock_reason(&inputs, &EditLocks::default(), 1, InputMoveDirection::Up),
-            None
-        );
-    }
-
-    #[test]
     fn tile_gestures_respect_preview_and_transition_gates() {
         let input = InputId::new(NonZeroU128::new(5).unwrap());
         let open = TileGates {
@@ -2047,11 +1828,11 @@ mod tests {
         assert_eq!(tile_intents(input, TileGesture::None, open), Vec::new());
         assert_eq!(
             tile_intents(input, TileGesture::Click, open),
-            vec![StudioIntent::SelectPreview(input)]
+            vec![StudioIntent::select_preview(input)]
         );
         assert_eq!(
             tile_intents(input, TileGesture::Cut, open),
-            vec![StudioIntent::SelectPreview(input), StudioIntent::Cut]
+            vec![StudioIntent::select_preview(input), StudioIntent::cut()]
         );
         let preview_only = TileGates {
             transition: false,
@@ -2059,7 +1840,7 @@ mod tests {
         };
         assert_eq!(
             tile_intents(input, TileGesture::Cut, preview_only),
-            vec![StudioIntent::SelectPreview(input)]
+            vec![StudioIntent::select_preview(input)]
         );
         let closed = TileGates {
             preview: false,
@@ -2067,124 +1848,5 @@ mod tests {
         };
         assert_eq!(tile_intents(input, TileGesture::Click, closed), Vec::new());
         assert_eq!(tile_intents(input, TileGesture::Cut, closed), Vec::new());
-    }
-
-    fn id(value: u128) -> InputId {
-        InputId::new(NonZeroU128::new(value).unwrap())
-    }
-
-    fn frame(input: u128, origin: MonitorFrameOrigin, age_ms: u64) -> FrameFacts {
-        FrameFacts {
-            origin,
-            input: WireInputId::from_domain(id(input)),
-            width: 640,
-            height: 360,
-            age: std::time::Duration::from_millis(age_ms),
-        }
-    }
-
-    fn switcher(program: u128, preview: u128) -> SwitcherState {
-        let selection = fm_ui_model::BusSelection::new(id(program), id(preview));
-        SwitcherState {
-            desired: selection,
-            realized: selection,
-            desired_manual_transition: fm_ui_model::ManualTransitionStatus::Inactive,
-            realized_manual_transition: fm_ui_model::ManualTransitionStatus::Inactive,
-            desired_fade_to_black: fm_protocol::FadeToBlackState {
-                target_active: false,
-                position: fm_protocol::FadeToBlackPosition::LIVE,
-            },
-            realized_fade_to_black: fm_protocol::FadeToBlackState {
-                target_active: false,
-                position: fm_protocol::FadeToBlackPosition::LIVE,
-            },
-            runtime_generation: None,
-        }
-    }
-
-    #[test]
-    fn tiles_borrow_only_fresh_tap_frames_of_their_own_realized_source() {
-        let sim = MonitorFrameOrigin::Simulated;
-        let routing = switcher(2, 1);
-        let frames = [Some(frame(1, sim, 100)), Some(frame(2, sim, 100))];
-        assert_eq!(
-            thumbnail_tap(id(1), routing, frames),
-            Some(MonitorTap::Preview)
-        );
-        assert_eq!(
-            thumbnail_tap(id(2), routing, frames),
-            Some(MonitorTap::Program)
-        );
-        assert_eq!(thumbnail_tap(id(3), routing, frames), None);
-        // Stale frames are never borrowed.
-        assert_eq!(
-            thumbnail_tap(id(2), routing, [None, Some(frame(2, sim, 1_500))]),
-            None
-        );
-        // A frame of a source the tap no longer realizes is not borrowed.
-        assert_eq!(
-            thumbnail_tap(id(2), switcher(3, 1), [None, Some(frame(2, sim, 100))]),
-            None
-        );
-        // The Program frame wins when one input is on both buses.
-        assert_eq!(
-            thumbnail_tap(
-                id(4),
-                switcher(4, 4),
-                [Some(frame(4, sim, 100)), Some(frame(4, sim, 100))]
-            ),
-            Some(MonitorTap::Program)
-        );
-        assert_eq!(
-            thumbnail_tap(
-                id(4),
-                switcher(4, 4),
-                [Some(frame(4, MonitorFrameOrigin::Native, 100)), None]
-            ),
-            Some(MonitorTap::Preview)
-        );
-        assert_eq!(thumbnail_tap(id(1), routing, [None, None]), None);
-    }
-
-    #[test]
-    fn thumbnail_tags_name_the_tap_and_simulated_origin() {
-        assert_eq!(
-            thumbnail_tag(MonitorTap::Program, MonitorFrameOrigin::Simulated),
-            "PGM TAP · SIM"
-        );
-        assert_eq!(
-            thumbnail_tag(MonitorTap::Preview, MonitorFrameOrigin::Native),
-            "PVW TAP"
-        );
-    }
-
-    #[test]
-    fn tile_columns_fit_available_width() {
-        assert_eq!(dynamic_columns(100.0, 8.0), 1);
-        assert_eq!(dynamic_columns(MIN_TILE_WIDTH * 2.0 + 8.0, 8.0), 2);
-        assert_eq!(dynamic_columns(MIN_TILE_WIDTH * 2.0 + 7.0, 8.0), 1);
-    }
-
-    #[test]
-    fn tile_grid_terminates_for_unbounded_or_nan_widths() {
-        // An infinite width used to loop forever adding columns.
-        assert_eq!(dynamic_columns(f32::INFINITY, 8.0), 1);
-        assert_eq!(dynamic_columns(f32::NAN, 8.0), 1);
-        assert_eq!(bank_grid(f32::INFINITY, 400.0, 4, 8.0).0, 1);
-    }
-
-    #[test]
-    fn bank_grid_grows_tiles_to_fill_tall_areas_and_scrolls_when_short() {
-        // A wide, tall bank: four columns of large tiles fit in two rows.
-        assert_eq!(bank_grid(1180.0, 560.0, 7, 8.0), (4, 289.0));
-        // Huge area: tiles stop at the maximum width.
-        assert_eq!(bank_grid(1180.0, 2_000.0, 7, 8.0), (1, MAX_TILE_WIDTH));
-        // The 1920x1080 bank keeps four columns.
-        assert_eq!(bank_grid(760.0, 480.0, 7, 8.0), (4, 184.0));
-        // Too short for any grid: the densest grid of minimum tiles scrolls.
-        assert_eq!(bank_grid(330.0, 80.0, 7, 8.0), (2, 161.0));
-        assert_eq!(bank_grid(100.0, 80.0, 7, 8.0), (1, MIN_TILE_WIDTH));
-        // Never more columns than inputs.
-        assert_eq!(bank_grid(1180.0, 100.0, 2, 8.0).0, 2);
     }
 }

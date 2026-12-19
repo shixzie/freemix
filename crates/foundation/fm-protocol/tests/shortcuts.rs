@@ -474,6 +474,7 @@ fn snapshot(shortcut_states: u16) -> fm_protocol::SnapshotMessage {
         fade_to_black_output_durations: Vec::new(),
         fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
         safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+        scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
         logical_outputs: Vec::new(),
         secondary_mixes: Vec::new(),
         secondary_mix_states: Vec::new(),
@@ -655,7 +656,7 @@ fn mouse_buttons_and_window_scopes_round_trip_exactly_and_strictly() {
 fn tool_window_scopes_round_trip_exactly_and_strictly() {
     assert_eq!(
         fm_protocol::SHORTCUT_TOOL_WINDOWS,
-        ["color", "animation", "designer"]
+        ["color", "animation", "designer", "scopes"]
     );
     let mut tool = spec(WireShortcutAction::Script { script: 2 });
     tool.key = Some(WireShortcutKey {
@@ -684,7 +685,12 @@ fn tool_window_scopes_round_trip_exactly_and_strictly() {
         let changed = line.replacen("key=K.1.0.0%2B1.0.0.0%40color-window", to, 1);
         assert_eq!(decode_line(&changed).is_ok(), valid, "{to}");
     }
-    for scope in ["color-window", "animation-window", "designer-window"] {
+    for scope in [
+        "color-window",
+        "animation-window",
+        "designer-window",
+        "scopes-window",
+    ] {
         assert!(fm_protocol::shortcut_scope_is_valid(scope), "{scope}");
         assert_eq!(
             fm_protocol::shortcut_scope_panel(scope),

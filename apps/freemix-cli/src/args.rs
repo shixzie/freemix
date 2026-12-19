@@ -13,6 +13,7 @@ use fm_types::network_stream::{
     RtspTransport, SecretEdit, SrtKeyLength, StallSlate, StreamMode, StreamUrl,
 };
 use fm_types::paged::PagedNavigation;
+use fm_types::scene::SceneFlattenMode;
 use fm_types::screen_capture::{
     ScreenCaptureConfig, ScreenCaptureCrop, ScreenCaptureError, ScreenCaptureTarget, TitleMatch,
     WindowRule,
@@ -250,6 +251,8 @@ pub struct StreamSpec {
     pub srt_latency_ms: Option<u32>,
     /// `--srt-passphrase` (srt:// only), a secret `Debug` redacts.
     pub srt_passphrase: Option<String>,
+    /// `--srt-mode` (srt:// only); `None` is caller.
+    pub srt_mode: Option<StreamMode>,
 }
 
 /// The options of `remote-stream-set` (OR-006): every field a destination
@@ -278,6 +281,8 @@ pub struct RemoteStreamTargetOptions {
     pub srt_latency_ms: Option<u32>,
     /// `--srt-passphrase` / `--clear-srt-passphrase`; omitted keeps it.
     pub srt_passphrase: SecretEdit,
+    /// `--srt-mode` (an SRT destination only); omitted keeps it.
+    pub srt_mode: Option<StreamMode>,
 }
 
 impl std::fmt::Debug for StreamSpec {
@@ -295,6 +300,7 @@ impl std::fmt::Debug for StreamSpec {
             .field("ladder", &self.ladder)
             .field("reconnect", &self.reconnect)
             .field("srt_latency_ms", &self.srt_latency_ms)
+            .field("srt_mode", &self.srt_mode)
             .field(
                 "srt_passphrase",
                 &self.srt_passphrase.as_ref().map(|_| "****"),
@@ -658,6 +664,12 @@ pub enum Command {
         path: PathBuf,
         scene: u128,
         name: String,
+    },
+    /// Sets one scene's authored flatten mode (SW-018).
+    SceneFlatten {
+        path: PathBuf,
+        scene: u128,
+        mode: SceneFlattenMode,
     },
     SceneLayerAdd {
         path: PathBuf,
@@ -1547,6 +1559,37 @@ pub enum Command {
     RemoteSafeAreaGuidesSet {
         address: SocketAddr,
         guides: fm_protocol::WireSafeAreaGuides,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
+    /// `remote-scope-monitor <127.0.0.1:port>`: prints the daemon's
+    /// persisted scope monitor session (SW-010, Protocol 2.192).
+    RemoteScopeMonitor {
+        address: SocketAddr,
+    },
+    /// `remote-scene-flatten <127.0.0.1:port> <scene>`: prints one scene's
+    /// authored flatten mode from the daemon's snapshot (SW-018, Protocol
+    /// 2.197).
+    RemoteSceneFlatten {
+        address: SocketAddr,
+        scene: u128,
+    },
+    /// `remote-scene-flatten-set <127.0.0.1:port> <scene> <auto|precompose>
+    /// [--key <key>] [--expect <revision>]`: sets one scene's authored
+    /// flatten mode live (SW-018, Protocol 2.197).
+    RemoteSceneFlattenSet {
+        address: SocketAddr,
+        scene: u128,
+        mode: SceneFlattenMode,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
+    /// `remote-scope-monitor-set <127.0.0.1:port> <tokens> [--key <key>]
+    /// [--expect <revision>]`: replaces the daemon's persisted scope monitor
+    /// session (SW-010, Protocol 2.192).
+    RemoteScopeMonitorSet {
+        address: SocketAddr,
+        settings: fm_types::ScopeMonitorSettings,
         key: Option<String>,
         expected_revision: Option<u64>,
     },
@@ -2522,6 +2565,22 @@ pub enum Command {
         width: u32,
         height: u32,
     },
+    /// Renders the Program frame into a deterministic scope sheet.
+    ScopeRender {
+        path: PathBuf,
+        output: PathBuf,
+        width: u32,
+        height: u32,
+    },
+    /// Prints the persisted scope monitor session.
+    ScopeMonitor {
+        path: PathBuf,
+    },
+    /// Replaces the persisted scope monitor session.
+    ScopeMonitorSet {
+        path: PathBuf,
+        settings: fm_types::ScopeMonitorSettings,
+    },
     Demo {
         path: PathBuf,
         output: Option<PathBuf>,
@@ -3015,6 +3074,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "scene-background" => parse_scene_background(arguments),
         "scene-remove" => parse_scene_remove(arguments),
         "scene-rename" => parse_scene_rename(arguments),
+        "scene-flatten" => parse_scene_flatten(arguments),
         "scene-layer-add" => parse_scene_layer_add(arguments),
         "scene-layer-add-scene" => parse_scene_layer_add_scene(arguments),
         "scene-layer-remove" => parse_scene_layer_remove(arguments),
@@ -4279,6 +4339,91 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 height,
             })
         }
+        "scope-render" => {
+            let path = required_path(&mut arguments, "project path")?;
+            let output = required_path(&mut arguments, "output path")?;
+            let mut width = 640;
+            let mut height = 360;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--width" => {
+                        width = number(&required(&mut arguments, "width")?, "width")?;
+                    }
+                    "--height" => {
+                        height = number(&required(&mut arguments, "height")?, "height")?;
+                    }
+                    _ => return Err(ArgsError::UnknownOption(option)),
+                }
+            }
+            Ok(Command::ScopeRender {
+                path,
+                output,
+                width,
+                height,
+            })
+        }
+        "scope-monitor" => {
+            let path = required_path(&mut arguments, "project path")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::ScopeMonitor { path })
+        }
+        "scope-monitor-set" => {
+            let path = required_path(&mut arguments, "project path")?;
+            let tokens = required(&mut arguments, "scope monitor tokens")?;
+            reject_extra(&mut arguments)?;
+            let settings = fm_types::ScopeMonitorSettings::from_tokens(&tokens).ok_or(
+                ArgsError::InvalidChoice {
+                    field: "scope monitor",
+                    value: tokens,
+                },
+            )?;
+            Ok(Command::ScopeMonitorSet { path, settings })
+        }
+        "remote-scope-monitor" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteScopeMonitor { address })
+        }
+        "remote-scope-monitor-set" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let tokens = required(&mut arguments, "scope monitor tokens")?;
+            let settings = fm_types::ScopeMonitorSettings::from_tokens(&tokens).ok_or(
+                ArgsError::InvalidChoice {
+                    field: "scope monitor",
+                    value: tokens,
+                },
+            )?;
+            let (key, expected_revision) = command_options(arguments)?;
+            Ok(Command::RemoteScopeMonitorSet {
+                address,
+                settings,
+                key,
+                expected_revision,
+            })
+        }
+        "remote-scene-flatten" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let scene = number(&required(&mut arguments, "scene")?, "scene")?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteSceneFlatten { address, scene })
+        }
+        "remote-scene-flatten-set" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let scene = number(&required(&mut arguments, "scene")?, "scene")?;
+            let token = required(&mut arguments, "scene flatten mode")?;
+            let mode = SceneFlattenMode::from_token(&token).ok_or(ArgsError::InvalidChoice {
+                field: "scene flatten mode",
+                value: token,
+            })?;
+            let (key, expected_revision) = command_options(arguments)?;
+            Ok(Command::RemoteSceneFlattenSet {
+                address,
+                scene,
+                mode,
+                key,
+                expected_revision,
+            })
+        }
         "demo" => {
             let path = required_path(&mut arguments, "project path")?;
             let output = arguments.next().map(PathBuf::from);
@@ -4587,7 +4732,7 @@ fn parse_output_startup(mut arguments: impl Iterator<Item = String>) -> Result<C
 
 /// The options `stream-add` and `stream-update` accept after their
 /// positionals.
-const STREAM_OPTIONS: [&str; 7] = [
+const STREAM_OPTIONS: [&str; 8] = [
     "--reconnect",
     "--backup",
     "--startup",
@@ -4595,6 +4740,7 @@ const STREAM_OPTIONS: [&str; 7] = [
     "--rung",
     "--srt-latency-ms",
     "--srt-passphrase",
+    "--srt-mode",
 ];
 
 /// One non-blank `stream-add`/`stream-update` positional. One of the
@@ -4612,6 +4758,7 @@ fn stream_positional(
     Ok(value)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_stream(
     mut arguments: impl Iterator<Item = String>,
     build: fn(PathBuf, StreamSpec) -> Command,
@@ -4638,6 +4785,7 @@ fn parse_stream(
     let srt = url.starts_with("srt://");
     let mut srt_latency_ms = None;
     let mut srt_passphrase = None;
+    let mut srt_mode = None;
     while let Some(option) = arguments.next() {
         match option.as_str() {
             "--reconnect" => {
@@ -4661,6 +4809,18 @@ fn parse_stream(
                 srt_passphrase = Some(secret(
                     "--srt-passphrase",
                     nonblank(&mut arguments, "SRT passphrase")?,
+                )?);
+            }
+            "--srt-mode" => {
+                if !srt {
+                    return Err(ArgsError::SrtOptionNotAllowed("--srt-mode"));
+                }
+                let value = required(&mut arguments, "SRT mode")?;
+                srt_mode = Some(StreamMode::from_token(&value).ok_or(
+                    ArgsError::InvalidChoice {
+                        field: "SRT mode",
+                        value,
+                    },
                 )?);
             }
             "--backup" => {
@@ -4717,6 +4877,7 @@ fn parse_stream(
             reconnect,
             srt_latency_ms,
             srt_passphrase,
+            srt_mode,
         },
     ))
 }
@@ -4863,6 +5024,15 @@ fn parse_remote_stream_set(
                 options.srt_passphrase = SecretEdit::Set(secret(
                     "--srt-passphrase",
                     nonblank(&mut arguments, "SRT passphrase")?,
+                )?);
+            }
+            "--srt-mode" => {
+                let value = required(&mut arguments, "SRT mode")?;
+                options.srt_mode = Some(StreamMode::from_token(&value).ok_or(
+                    ArgsError::InvalidChoice {
+                        field: "SRT mode",
+                        value,
+                    },
                 )?);
             }
             "--clear-srt-passphrase" => {
@@ -7125,6 +7295,18 @@ fn parse_scene_rename(mut arguments: impl Iterator<Item = String>) -> Result<Com
     let name = nonblank(&mut arguments, "scene name")?;
     reject_extra(&mut arguments)?;
     Ok(Command::SceneRename { path, scene, name })
+}
+
+fn parse_scene_flatten(mut arguments: impl Iterator<Item = String>) -> Result<Command, ArgsError> {
+    let path = required_path(&mut arguments, "project path")?;
+    let scene = number(&required(&mut arguments, "scene")?, "scene")?;
+    let token = required(&mut arguments, "scene flatten mode")?;
+    let mode = SceneFlattenMode::from_token(&token).ok_or(ArgsError::InvalidChoice {
+        field: "scene flatten mode",
+        value: token,
+    })?;
+    reject_extra(&mut arguments)?;
+    Ok(Command::SceneFlatten { path, scene, mode })
 }
 
 fn parse_scene_layer_add(

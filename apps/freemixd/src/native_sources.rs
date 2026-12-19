@@ -109,9 +109,35 @@ pub(crate) fn resolve_native_sources(
                     .into()
                 })
             }
-            // Model-only so far: refuse rather than play some other picture.
-            InputKind::Alias { .. } | InputKind::MixFeed(_) => Err(AppFailure(format!(
-                "native alias or program/preview feed input {} is not yet realized",
+            // A Program or Preview feed synthesizes its picture in the
+            // native plan from the previous tick's committed bus (IN-025),
+            // and its Master audio is silence. Keep a retained blank frame
+            // as its source so the video and audio preflights realize its
+            // strip without reading an asset or treating it as a live feed.
+            InputKind::MixFeed(_) => {
+                let dimensions = settings.video.dimensions;
+                native_streams::startup_picture(
+                    (dimensions.width(), dimensions.height()),
+                    settings.frame_rate,
+                    native_clock_domain(),
+                )
+                .map(|frame| NativeResolvedSource::RetainedFrame {
+                    input: input.id,
+                    frame,
+                })
+                .ok_or_else(|| {
+                    AppFailure(format!(
+                        "native program/preview feed input {} cannot be timed",
+                        input.id
+                    ))
+                    .into()
+                })
+            }
+            // Aliases route their video to the concrete target, but their
+            // audio route still names the alias itself; refuse rather than
+            // silently play or mix some other source.
+            InputKind::Alias { .. } => Err(AppFailure(format!(
+                "native alias input {} is not yet realized",
                 input.id
             ))
             .into()),

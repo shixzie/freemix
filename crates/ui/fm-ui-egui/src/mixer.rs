@@ -25,15 +25,37 @@
 //! bus before or after their faders. While nothing is soloed in PFL or AFL
 //! the monitor bus follows Master.
 
+#[cfg(test)]
+use crate::StudioConnectionStatus;
 use egui::{
     Align2, Color32, CornerRadius, DragValue, FontFamily, FontId, Key, Rect, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
 };
 use fm_protocol::{AudioLoudnessMeter, AudioMeterChannel, SourceSyncSample};
 use fm_types::strip_dsp::StripDspTarget;
+use fm_ui_model::mixer::{
+    MAX_BALANCE_BASIS_POINTS, MAX_GAIN_MILLIDB, MAX_STRIP_DELAY_SAMPLES, MIN_BALANCE_BASIS_POINTS,
+    MIN_GAIN_MILLIDB, MixerGate, MixerIntent, mixer_availability,
+};
+#[cfg(test)]
+use fm_ui_model::mixer_presentation::METER_TICKS_DB;
+use fm_ui_model::mixer_presentation::{
+    FADER_KEY_STEP_MDB, MAX_LABEL_BYTES, METER_FLOOR_DB, METER_LABEL_SPACING, METER_RED_DB,
+    METER_TICK_GUTTER, METER_YELLOW_DB, MIN_FADER_HEIGHT, STRIP_FRAME_WIDTH, STRIP_GAP,
+    SegmentLight, StripLayout, active_groups, bounded_label, clip_reset_label, fader_mdb,
+    fader_position, format_balance, format_db, format_gain, group_meter, group_name,
+    labelled_meter_ticks, loudness_for as model_loudness_for, meter_db, meter_db_at,
+    meter_fraction, meter_segments, meter_tick_label, meter_width,
+    meters_unavailable as model_meters_unavailable, missing_output, output_device_label,
+    output_picker_hover, parent_choices, parse_balance, parse_gain, segment_light,
+    stale_meter_label, strip_layout, whole_strips_width,
+};
+pub(crate) use fm_ui_model::mixer_presentation::{
+    format_loudness, loudness_hover, mixer_width, refusal_reason,
+};
 use fm_ui_model::{ClientView, InputAudioStripStatus};
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
 use crate::meter_ballistics::{
     ChannelBallistics, MeterBallistics, MeterKey, held_peak_mdb, peak_readout,
@@ -44,288 +66,18 @@ use crate::theme::{
     caption, graphite_color, muted_color, raised_color, section_label, small_button, tally_color,
     text_color, text_dim_color, widget_color, widget_hover_color,
 };
-use crate::{
-    InputAudioStripUpdate, StudioConnectionStatus, StudioIntent, StudioUiState, TallyState,
-    tally_state,
-};
+use crate::{InputAudioStripUpdate, StudioIntent, StudioUiState, TallyState, tally_state};
 
-/// Width of the narrowest (compact) channel strip.
-pub(crate) const STRIP_WIDTH: f32 = 82.0;
-/// Width of the widest channel strip: wider strips would only add empty
-/// space between the meter and the fader.
-const MAX_STRIP_WIDTH: f32 = 150.0;
-/// Horizontal inner margins of a strip frame.
-const STRIP_FRAME_WIDTH: f32 = 10.0;
-const STRIP_GAP: f32 = 6.0;
-const MIN_FADER_HEIGHT: f32 = 120.0;
-const MAX_FADER_HEIGHT: f32 = 1_000.0;
-/// From this meter and fader height up, the scales carry the fine marks.
-const FINE_SCALE_HEIGHT: f32 = 360.0;
-/// Room kept free beside the strips for the rule before the pinned
-/// Monitor and Master strips and for rounding.
-const MIXER_SIDE_RESERVE: f32 = 8.0;
-/// Room kept free under the strips, so a panel that fits them never
-/// scrolls.
-const MIXER_BOTTOM_RESERVE: f32 = 16.0;
-/// Vertical space a strip needs besides its fader and meters.
-const STRIP_CHROME_HEIGHT: f32 = 322.0;
-/// Height of the label, group, gain, balance, and delay entry rows inside
-/// the chrome.
-const ENTRY_ROWS_HEIGHT: f32 = 124.0;
 /// Height of the pan knob row.
 const PAN_ROW_HEIGHT: f32 = 24.0;
-/// Longest strip label or group name, in UTF-8 bytes.
-const MAX_LABEL_BYTES: usize = fm_protocol::MAX_AUDIO_LABEL_BYTES;
 /// Fixed height of the strip name plate (two lines of name).
 const NAME_PLATE_HEIGHT: f32 = 30.0;
 /// Height of the peak-hold readout above the meter.
 const READOUT_HEIGHT: f32 = 16.0;
-/// Lowest level shown on the meter scale.
-const METER_FLOOR_DB: f32 = -60.0;
-/// Meter zone boundaries: green below, amber between, red above.
-const METER_YELLOW_DB: f32 = -18.0;
-const METER_RED_DB: f32 = -6.0;
-/// Segment count bounds; the count follows the meter height so each
-/// segment stays about [`METER_SEGMENT_PITCH`] tall.
-const METER_MIN_SEGMENTS: usize = 24;
-const METER_MAX_SEGMENTS: usize = 120;
-const METER_SEGMENT_PITCH: f32 = 4.0;
 /// Height of the clip lamp above each meter bar.
 const CLIP_LAMP_HEIGHT: f32 = 5.0;
-/// Meter scale marks in dBFS.
-pub(crate) const METER_TICKS_DB: [f32; 8] = [0.0, -6.0, -12.0, -18.0, -24.0, -36.0, -48.0, -60.0];
-/// The finer meter scale of a tall meter: every 3 dB near full scale.
-pub(crate) const FINE_METER_TICKS_DB: [f32; 13] = [
-    0.0, -3.0, -6.0, -9.0, -12.0, -15.0, -18.0, -21.0, -24.0, -30.0, -36.0, -48.0, -60.0,
-];
-/// The meter scale: (dBFS, travel 0..=1) breakpoints, piecewise linear in
-/// dB between them. Like a broadcast programme meter the scale expands
-/// toward full scale, so the working range from -24 to 0 dBFS takes most of
-/// the height and the noise floor is compressed.
-const METER_SCALE: [(f32, f32); 8] = [
-    (-60.0, 0.0),
-    (-48.0, 0.08),
-    (-36.0, 0.18),
-    (-24.0, 0.32),
-    (-18.0, 0.44),
-    (-12.0, 0.59),
-    (-6.0, 0.78),
-    (0.0, 1.0),
-];
-/// Width of the tick-mark gutter on the right of a meter well.
-const METER_TICK_GUTTER: f32 = 4.0;
-/// Fader travel breakpoints: (travel 0..=1, gain in milli-dB). Piecewise
-/// linear in dB between them, so the useful range around unity gets most of
-/// the travel, as on a console fader.
-const FADER_TAPER: [(f32, i32); 8] = [
-    (0.0, -96_000),
-    (0.08, -60_000),
-    (0.22, -40_000),
-    (0.42, -20_000),
-    (0.57, -10_000),
-    (0.72, 0),
-    (0.86, 10_000),
-    (1.0, 24_000),
-];
-/// Fader scale marks: (gain in milli-dB, label).
-pub(crate) const FADER_TICKS: [(i32, &str); 7] = [
-    (10_000, "+10"),
-    (0, "0"),
-    (-10_000, "10"),
-    (-20_000, "20"),
-    (-40_000, "40"),
-    (-60_000, "60"),
-    (-96_000, "∞"),
-];
-/// The finer fader scale of a tall fader.
-pub(crate) const FINE_FADER_TICKS: [(i32, &str); 13] = [
-    (20_000, "+20"),
-    (10_000, "+10"),
-    (5_000, "+5"),
-    (0, "0"),
-    (-5_000, "5"),
-    (-10_000, "10"),
-    (-15_000, "15"),
-    (-20_000, "20"),
-    (-30_000, "30"),
-    (-40_000, "40"),
-    (-50_000, "50"),
-    (-60_000, "60"),
-    (-96_000, "∞"),
-];
-/// Gain step of the fader and its keyboard nudges, in milli-dB.
-const FADER_STEP_MDB: i32 = 100;
-const FADER_KEY_STEP_MDB: i32 = 500;
-/// The fader cap of a compact strip; wider strips get a larger cap.
-const FADER_CAP: Vec2 = Vec2::new(26.0, 14.0);
-
-/// The groups that have member strips, directly or through a nested
-/// group, ascending, with those members.
-pub(crate) fn active_groups(view: &ClientView) -> Vec<(u8, Vec<fm_types::InputId>)> {
-    group_members(&view.audio_mixer, &view.input_audio_strips)
-}
-
-/// [`active_groups`] over a mixer status and its strips.
-pub(crate) fn group_members(
-    mixer: &fm_protocol::AudioMixerStatus,
-    strips: &[InputAudioStripStatus],
-) -> Vec<(u8, Vec<fm_types::InputId>)> {
-    (1..=4_u8)
-        .filter_map(|group| {
-            let members = strips
-                .iter()
-                .filter(|strip| mixer.chain(strip.group).any(|member| member == group))
-                .map(|strip| strip.input)
-                .collect::<Vec<_>>();
-            (!members.is_empty()).then_some((group, members))
-        })
-        .collect()
-}
-
-/// The parents `group` may take without a cycle, ascending.
-pub(crate) fn parent_choices(mixer: &fm_protocol::AudioMixerStatus, group: u8) -> Vec<u8> {
-    (1..=4_u8)
-        .filter(|&parent| parent != group && mixer.parent_is_acyclic(group, Some(parent)))
-        .collect()
-}
-
-/// The display name of `group` in `view`.
-pub(crate) fn group_name(view: &ClientView, group: u8) -> &str {
-    view.audio_mixer
-        .groups
-        .get(usize::from(group).saturating_sub(1))
-        .map_or("", |status| status.name.as_str())
-}
-
-/// The longest prefix of `text` within [`MAX_LABEL_BYTES`] bytes, cut at a
-/// character boundary.
-pub(crate) fn bounded_label(text: &str) -> &str {
-    let mut end = text.len().min(MAX_LABEL_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
-}
-
-/// Total width the mixer wants for `strips` input strips plus Master.
-#[allow(clippy::cast_precision_loss)] // strip counts are tiny
-pub(crate) fn mixer_width(strips: usize) -> f32 {
-    (strips as f32 + 1.0) * strip_pitch(STRIP_WIDTH) + 34.0
-}
-
-/// Distance from one strip's left edge to the next one's, for strips
-/// `width` wide (the frame's stroke adds 2 points).
-const fn strip_pitch(width: f32) -> f32 {
-    width + 2.0 + STRIP_GAP
-}
 /// Width of the fade where the strip area's edge cuts through a strip.
 const SCROLL_FADE_WIDTH: f32 = 28.0;
-
-/// The size of every strip in a mixer panel: the strips share the panel's
-/// width (wider up to [`MAX_STRIP_WIDTH`], never narrower than the compact
-/// [`STRIP_WIDTH`]) and their meters and faders take its height.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct StripLayout {
-    /// Outer width of each input, group, Monitor, and Master strip.
-    pub(crate) width: f32,
-    /// Height of each strip's meter and fader.
-    pub(crate) fader_height: f32,
-}
-
-impl StripLayout {
-    /// Content width inside a strip frame.
-    pub(crate) const fn inner_width(self) -> f32 {
-        self.width - STRIP_FRAME_WIDTH
-    }
-
-    /// Distance from one strip's left edge to the next one's.
-    pub(crate) const fn pitch(self) -> f32 {
-        strip_pitch(self.width)
-    }
-
-    /// How far the strip has grown from compact (0) to the widest (1).
-    fn growth(self) -> f32 {
-        ((self.width - STRIP_WIDTH) / (MAX_STRIP_WIDTH - STRIP_WIDTH)).clamp(0.0, 1.0)
-    }
-
-    /// Width of one meter bar: 5 points on a compact strip, up to 10 on
-    /// the widest.
-    pub(crate) fn bar_width(self) -> f32 {
-        5.0f32.mul_add(self.growth(), 5.0).round()
-    }
-
-    /// The fader cap: 26x14 on a compact strip, up to 40x18 on the widest.
-    pub(crate) fn fader_cap(self) -> Vec2 {
-        let growth = self.growth();
-        Vec2::new(
-            14.0f32.mul_add(growth, FADER_CAP.x).round(),
-            4.0f32.mul_add(growth, FADER_CAP.y).round(),
-        )
-    }
-
-    /// Whether the meter and fader are tall enough for the fine scales.
-    pub(crate) fn fine_scale(self) -> bool {
-        self.fader_height >= FINE_SCALE_HEIGHT
-    }
-
-    /// The meter's scale marks.
-    pub(crate) fn meter_ticks(self) -> &'static [f32] {
-        if self.fine_scale() {
-            &FINE_METER_TICKS_DB
-        } else {
-            &METER_TICKS_DB
-        }
-    }
-
-    /// The fader's scale marks.
-    pub(crate) fn fader_ticks(self) -> &'static [(i32, &'static str)] {
-        if self.fine_scale() {
-            &FINE_FADER_TICKS
-        } else {
-            &FADER_TICKS
-        }
-    }
-}
-
-/// Lays out `strips` input and group strips plus the pinned Monitor and
-/// Master strips in a `panel` (the mixer's whole area, header included).
-/// `details`: the typed entries show and take height from the faders.
-#[allow(clippy::cast_precision_loss)] // strip counts are tiny
-pub(crate) fn strip_layout(panel: Vec2, strips: usize, details: bool) -> StripLayout {
-    let chrome = if details {
-        STRIP_CHROME_HEIGHT
-    } else {
-        STRIP_CHROME_HEIGHT - ENTRY_ROWS_HEIGHT
-    };
-    let fader_height = (panel.y - chrome - MIXER_BOTTOM_RESERVE)
-        .clamp(MIN_FADER_HEIGHT, MAX_FADER_HEIGHT)
-        .floor();
-    // `n` strips at pitch `p` take `n * p - gap`; with the two pinned
-    // strips beside the rule that is `(strips + 2) * p`.
-    let count = strips as f32 + 2.0;
-    let pitch = (panel.x - MIXER_SIDE_RESERVE) / count;
-    let width = (pitch - 2.0 - STRIP_GAP)
-        .floor()
-        .clamp(STRIP_WIDTH, MAX_STRIP_WIDTH);
-    StripLayout {
-        width,
-        fader_height,
-    }
-}
-
-/// Width of the scrolling strip area inside `room` for `strips` strips at
-/// `pitch`: all the room when every strip fits, else only as many whole
-/// strips as fit, so the pinned Monitor and Master strips never sit beside
-/// a sliver.
-#[allow(clippy::cast_precision_loss)] // strip counts are tiny
-pub(crate) fn whole_strips_width(room: f32, strips: usize, pitch: f32) -> f32 {
-    let content = strips as f32 * pitch - STRIP_GAP;
-    if content <= room {
-        return room;
-    }
-    let whole = ((room + STRIP_GAP) / pitch).floor().max(1.0);
-    (whole * pitch - STRIP_GAP).min(room)
-}
 
 /// Fades the strip area's left or right edge into the panel where it cuts
 /// through a strip, so a partly scrolled strip reads as "more this way"
@@ -375,143 +127,6 @@ fn paint_fade(painter: &egui::Painter, band: Rect, fill: Color32, opaque_left: b
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Maps a gain in milli-dB onto the fader's 0..=1 travel.
-pub(crate) fn fader_position(mdb: i32) -> f32 {
-    let (first, last) = (FADER_TAPER[0], FADER_TAPER[FADER_TAPER.len() - 1]);
-    if mdb <= first.1 {
-        return first.0;
-    }
-    if mdb >= last.1 {
-        return last.0;
-    }
-    FADER_TAPER
-        .windows(2)
-        .find(|pair| mdb <= pair[1].1)
-        .map_or(last.0, |pair| {
-            let ((p0, g0), (p1, g1)) = (pair[0], pair[1]);
-            #[allow(clippy::cast_precision_loss)] // milli-dB spans fit f32 exactly
-            let t = (mdb - g0) as f32 / (g1 - g0) as f32;
-            p0 + t * (p1 - p0)
-        })
-}
-
-/// Maps a fader travel position back to a gain, snapped to the 0.1 dB step.
-pub(crate) fn fader_mdb(position: f32) -> i32 {
-    let position = if position.is_nan() {
-        0.0
-    } else {
-        position.clamp(0.0, 1.0)
-    };
-    let pair = FADER_TAPER
-        .windows(2)
-        .find(|pair| position <= pair[1].0)
-        .unwrap_or(&FADER_TAPER[FADER_TAPER.len() - 2..]);
-    let ((p0, g0), (p1, g1)) = (pair[0], pair[1]);
-    let t = f64::from((position - p0) / (p1 - p0));
-    let mdb = f64::from(g0) + t * f64::from(g1 - g0);
-    #[allow(clippy::cast_possible_truncation)] // bounded range
-    let snapped = ((mdb / f64::from(FADER_STEP_MDB)).round() as i32) * FADER_STEP_MDB;
-    snapped.clamp(FADER_TAPER[0].1, FADER_TAPER[FADER_TAPER.len() - 1].1)
-}
-
-/// Formats a fader gain for its dB entry and tooltip: `+0.0 dB`, `-inf dB`
-/// at the bottom of the travel.
-pub(crate) fn format_gain(l: Locale, mdb: i32) -> String {
-    l.decibels(
-        f64::from(mdb) / 1000.0,
-        f64::from(FADER_TAPER[0].1) / 1000.0,
-    )
-}
-
-/// Parses a typed gain in dB (`-6.5`, `+3 dB`, `-inf`) to milli-dB. Text that
-/// is not a number is refused: `NaN` would otherwise reach the entry as 0 dB.
-pub(crate) fn parse_gain(l: Locale, text: &str) -> Option<f64> {
-    l.parse_decimal(text.trim().trim_end_matches("dB").trim_end_matches("db"))
-        .map(|db| db * 1000.0)
-}
-
-/// Converts a linear meter value in millionths of full scale to dBFS.
-pub(crate) fn meter_db(millionths: u32) -> f32 {
-    if millionths == 0 {
-        return f32::NEG_INFINITY;
-    }
-    #[allow(clippy::cast_possible_truncation)] // dB values are small
-    let db = (20.0 * (f64::from(millionths) / 1_000_000.0).log10()) as f32;
-    db
-}
-
-/// Maps a dBFS level onto the meter's 0..=1 travel along [`METER_SCALE`].
-pub(crate) fn meter_fraction(db: f32) -> f32 {
-    if db.is_nan() || db <= METER_FLOOR_DB {
-        return 0.0;
-    }
-    METER_SCALE
-        .windows(2)
-        .find(|pair| db <= pair[1].0)
-        .map_or(1.0, |pair| {
-            let ((d0, f0), (d1, f1)) = (pair[0], pair[1]);
-            f0 + (db - d0) / (d1 - d0) * (f1 - f0)
-        })
-}
-
-/// The dBFS level at a 0..=1 meter travel; the inverse of
-/// [`meter_fraction`] on the scale.
-pub(crate) fn meter_db_at(fraction: f32) -> f32 {
-    let fraction = if fraction.is_nan() {
-        0.0
-    } else {
-        fraction.clamp(0.0, 1.0)
-    };
-    METER_SCALE
-        .windows(2)
-        .find(|pair| fraction <= pair[1].1)
-        .map_or(0.0, |pair| {
-            let ((d0, f0), (d1, f1)) = (pair[0], pair[1]);
-            d0 + (fraction - f0) / (f1 - f0) * (d1 - d0)
-        })
-}
-
-/// How many segments a meter of `height` points shows.
-pub(crate) fn meter_segments(height: f32) -> usize {
-    if !height.is_finite() || height <= 0.0 {
-        return METER_MIN_SEGMENTS;
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // positive, bounded
-    let count = (height / METER_SEGMENT_PITCH).round() as usize;
-    count.clamp(METER_MIN_SEGMENTS, METER_MAX_SEGMENTS)
-}
-
-/// How one meter segment is lit.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SegmentLight {
-    /// Below the RMS level: fully lit.
-    Rms,
-    /// Between the RMS level and the latest peak: dimly lit.
-    Peak,
-    /// Above the latest peak: only the zone tint shows.
-    Unlit,
-}
-
-/// Lights the segment whose lower edge sits at `low` (meter travel), given
-/// the RMS and latest-peak travel of its bar.
-pub(crate) fn segment_light(low: f32, rms: f32, peak: f32) -> SegmentLight {
-    if low < rms {
-        SegmentLight::Rms
-    } else if low < peak {
-        SegmentLight::Peak
-    } else {
-        SegmentLight::Unlit
-    }
-}
-
-/// The Master scale's label for a tick: `0`, `-6`, … (ASCII minus, as on
-/// hardware meter bridges).
-pub(crate) fn meter_tick_label(db: f32) -> String {
-    #[allow(clippy::cast_possible_truncation)] // whole-dB ticks
-    let whole = db.round() as i32;
-    format!("{whole}")
-}
-
 /// Color of the meter segment whose lower edge sits at `db`.
 pub(crate) fn meter_segment_color(db: f32) -> Color32 {
     if db >= METER_RED_DB {
@@ -523,52 +138,88 @@ pub(crate) fn meter_segment_color(db: f32) -> Color32 {
     }
 }
 
-/// Formats a stereo balance in basis points as `C`, `L 25`, or `R 25` percent.
-pub(crate) fn format_balance(basis_points: f64) -> String {
-    #[allow(clippy::cast_possible_truncation)] // the range is bounded to +/-10000
-    let percent = (basis_points / 100.0).round() as i64;
-    match percent {
-        0 => "C".to_owned(),
-        value if value < 0 => format!("L{}", -value),
-        value => format!("R{value}"),
-    }
-}
-
-/// Parses `C`, `L25`, `R25`, or a signed percent back to basis points.
-pub(crate) fn parse_balance(text: &str) -> Option<f64> {
-    let text = text.trim();
-    let upper = text.to_ascii_uppercase();
-    if upper == "C" {
-        return Some(0.0);
-    }
-    let (sign, digits) = if let Some(rest) = upper.strip_prefix('L') {
-        (-1.0, rest)
-    } else if let Some(rest) = upper.strip_prefix('R') {
-        (1.0, rest)
-    } else {
-        (1.0, upper.as_str())
-    };
-    digits
-        .trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|percent| !percent.is_nan())
-        .map(|percent| sign * percent * 100.0)
-}
-
 /// Pure placeholder decision for the mixer header meter notice.
 const fn meters_unavailable(state: &StudioUiState) -> bool {
-    state.audio_meters.is_none()
-        && matches!(state.connection_status, StudioConnectionStatus::Ready)
-        && state.view.is_some()
+    model_meters_unavailable(
+        state.audio_meters.is_some(),
+        state.connection_status,
+        state.view.is_some(),
+    )
 }
 
-/// Header badge text for stale meters: `METERS STALE · 2.4 s`.
-pub(crate) fn stale_meter_label(l: Locale, age_ms: u32) -> String {
-    l.format(
-        Msg::MetersStale,
-        &[("age", Arg::Str(&l.seconds_tenths(u64::from(age_ms))))],
-    )
+/// Converts one toolkit-free mixer intent into the shell's operator intent.
+#[must_use]
+fn studio_intent(intent: MixerIntent) -> StudioIntent {
+    match intent {
+        MixerIntent::SetInputAudioStrip { input, update } => {
+            StudioIntent::SetInputAudioStrip { input, update }
+        }
+        MixerIntent::SetAudioStripLabel { input, label } => {
+            StudioIntent::SetAudioStripLabel { input, label }
+        }
+        MixerIntent::SetAudioStripGroup { input, group } => {
+            StudioIntent::SetAudioStripGroup { input, group }
+        }
+        MixerIntent::RenameAudioGroup { group, name } => {
+            StudioIntent::RenameAudioGroup { group, name }
+        }
+        MixerIntent::SetAudioGroupLevel {
+            group,
+            gain_millidb,
+            muted,
+        } => StudioIntent::SetAudioGroupLevel {
+            group,
+            gain_millidb,
+            muted,
+        },
+        MixerIntent::SetMonitorLevel {
+            gain_millidb,
+            muted,
+        } => StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetMonitorLevel {
+            gain_millidb,
+            muted,
+        }),
+        MixerIntent::SetAuxBusLevel {
+            bus,
+            gain_millidb,
+            muted,
+        } => StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusLevel {
+            bus,
+            gain_millidb,
+            muted,
+        }),
+        MixerIntent::SetStripDsp {
+            target,
+            chain,
+            gesture,
+        } => StudioIntent::AudioMixer(fm_ui_model::strip_dsp::set_operation(
+            target, chain, gesture,
+        )),
+        MixerIntent::AudioMixer(operation) => StudioIntent::AudioMixer(operation),
+    }
+}
+
+/// Resolves one mixer intent against the session gate and replicated view,
+/// mapping an accepted intent to the shell's operator intent.
+#[must_use]
+pub(crate) fn resolved_intent(
+    mixer: MixerGate,
+    view: Option<&ClientView>,
+    intent: MixerIntent,
+) -> Option<StudioIntent> {
+    mixer.resolve(view, intent).ok().map(studio_intent)
+}
+
+/// Resolves and queues an emitted mixer intent when the model accepts it.
+fn push_resolved(
+    intents: &mut Vec<StudioIntent>,
+    mixer: MixerGate,
+    view: &ClientView,
+    intent: MixerIntent,
+) {
+    if let Some(intent) = resolved_intent(mixer, Some(view), intent) {
+        intents.push(intent);
+    }
 }
 
 /// Paints a meter element at its full colour, or dimmed while stale.
@@ -584,11 +235,6 @@ fn stale_dim(color: Color32, stale: bool) -> Color32 {
 /// state arriving.
 const METER_REPAINT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Header text for the latched clip lamps, when any are lit.
-pub(crate) fn clip_reset_label(l: Locale, clipped: usize) -> Option<String> {
-    (clipped > 0).then(|| l.format(Msg::ResetClips, &[("count", Arg::from(clipped))]))
-}
-
 #[allow(clippy::too_many_lines)] // one immediate-mode region
 /// Draws the mixer. `details` is the progressive-disclosure flag for the
 /// strips' typed gain, balance, and delay entries; the header key flips it.
@@ -603,9 +249,9 @@ pub(crate) fn draw_mixer(
     // The strips share the whole panel; hidden entries give their height
     // to the faders.
     let panel = ui.available_size();
-    let enabled = state.connection_status.controls_enabled()
-        && state.can_control_audio
-        && state.view.is_some();
+    let mixer = MixerGate::from_control(state.control_gate());
+    let availability = mixer_availability(mixer);
+    let enabled = availability.audio;
     let mut reset_all = false;
     ballistics.begin_frame(
         state.audio_meters.as_ref().map(|meters| meters.sequence),
@@ -617,7 +263,7 @@ pub(crate) fn draw_mixer(
         ui.ctx().request_repaint_after(METER_REPAINT_INTERVAL);
     }
     crate::theme::panel_header(ui, |ui| {
-        if state.view.is_some() {
+        if mixer.has_view {
             crate::theme::disclosure(
                 ui,
                 details,
@@ -685,7 +331,7 @@ pub(crate) fn draw_mixer(
         }
         // Added last: the header lays out from the right, so the BUSES key
         // sits at the left edge and never takes the meter legend's room.
-        if state.view.is_some()
+        if mixer.has_view
             && ui
                 .add(small_button(l.text(Msg::BusMixerKey)))
                 .hint(
@@ -719,11 +365,11 @@ pub(crate) fn draw_mixer(
             .iter()
             .any(|strip| strip.input == input),
     });
-    let audio_reason = unavailable_reason(state, Capability::Audio);
+    let audio_reason = refusal_reason(mixer.audio_refusal());
     // Monitor and Master stay pinned at the right edge; input strips scroll
     // when the mixer is narrower than all strips.
     let strip_count = view.input_audio_strips.len() + active_groups(view).len();
-    let mut layout = strip_layout(panel, strip_count, *details);
+    let mut layout = strip_layout(panel.x, panel.y, strip_count, *details);
     // Live source clock keys (AU-004) take a row from every fader, so the
     // strips stay level.
     // A screen capture input's audio state badge (IN-011) shares the row.
@@ -789,6 +435,7 @@ pub(crate) fn draw_mixer(
                                         stale: meters_stale,
                                     },
                                     StripGate {
+                                        mixer,
                                         enabled,
                                         reason: audio_reason,
                                         details: *details,
@@ -817,6 +464,7 @@ pub(crate) fn draw_mixer(
                                         stale: meters_stale,
                                     },
                                     StripGate {
+                                        mixer,
                                         enabled,
                                         reason: audio_reason,
                                         details: *details,
@@ -855,7 +503,7 @@ pub(crate) fn draw_mixer(
             .to_vec();
         // The headphone device list is answered only to a session that may
         // edit the project (Protocol 2.102), so only such a session asks.
-        let list_outputs = enabled && state.can_edit_project;
+        let list_outputs = availability.output_devices;
         if draw_monitor_strip(
             ui,
             view,
@@ -870,6 +518,7 @@ pub(crate) fn draw_mixer(
                 list_outputs,
             ),
             StripGate {
+                mixer,
                 enabled,
                 reason: audio_reason,
                 details: *details,
@@ -913,66 +562,7 @@ pub(crate) fn loudness_for(
     state: &StudioUiState,
     target: StripDspTarget,
 ) -> Option<AudioLoudnessMeter> {
-    let wire = fm_ui_model::strip_dsp::wire_target(target);
-    state
-        .audio_meters
-        .as_ref()?
-        .loudness
-        .iter()
-        .find(|meter| meter.target == wire)
-        .copied()
-}
-
-/// A milli-LUFS or milli-dBTP value with one decimal, or `--` for none.
-pub(crate) fn format_loudness(l: Locale, value: Option<i32>) -> String {
-    value.map_or_else(
-        || "--".to_owned(),
-        |value| l.decimal(f64::from(value) / 1_000.0, 1),
-    )
-}
-
-/// The loudness hover text: every value of `meter`, or why there is none.
-pub(crate) fn loudness_hover(
-    l: Locale,
-    meter: Option<&AudioLoudnessMeter>,
-    master: bool,
-) -> String {
-    let Some(meter) = meter else {
-        return l.text(Msg::LoudnessIdleHover).to_owned();
-    };
-    l.format(
-        if master {
-            Msg::LoudnessMasterHover
-        } else {
-            Msg::LoudnessStripHover
-        },
-        &[
-            (
-                "momentary",
-                Arg::Str(&format_loudness(l, meter.momentary_millilufs)),
-            ),
-            (
-                "short",
-                Arg::Str(&format_loudness(l, meter.short_term_millilufs)),
-            ),
-            (
-                "integrated",
-                Arg::Str(&format_loudness(l, meter.integrated_millilufs)),
-            ),
-            (
-                "peak",
-                Arg::Str(&format_loudness(l, meter.true_peak_millidbtp)),
-            ),
-            (
-                "max",
-                Arg::Str(&format_loudness(l, meter.max_true_peak_millidbtp)),
-            ),
-            (
-                "range",
-                Arg::Str(&format_loudness(l, meter.loudness_range_millilu)),
-            ),
-        ],
-    )
+    model_loudness_for(state.audio_meters.as_ref(), target)
 }
 
 /// A strip's loudness readout (AU-005): Master shows its integrated
@@ -1124,6 +714,7 @@ enum SyncRow<'a> {
 /// Whether strip controls are enabled, and why not.
 #[derive(Clone, Copy)]
 struct StripGate {
+    mixer: MixerGate,
     enabled: bool,
     reason: &'static str,
     /// Whether the typed gain, balance, and delay entries show.
@@ -1238,7 +829,7 @@ fn pan_knob(ui: &mut Ui, pan: &mut i32, enabled: bool, width: f32) -> egui::Resp
             let delta = response.drag_delta();
             #[allow(clippy::cast_possible_truncation)] // bounded pointer deltas
             let step = ((delta.x - delta.y) * 100.0).round() as i32;
-            *pan = (*pan + step).clamp(-10_000, 10_000);
+            *pan = (*pan + step).clamp(MIN_BALANCE_BASIS_POINTS, MAX_BALANCE_BASIS_POINTS);
         }
         if response.double_clicked() {
             *pan = 0;
@@ -1254,10 +845,10 @@ fn pan_knob(ui: &mut Ui, pan: &mut i32, enabled: bool, width: f32) -> egui::Resp
                 )
             });
             if left {
-                *pan = (*pan - 500).max(-10_000);
+                *pan = (*pan - 500).max(MIN_BALANCE_BASIS_POINTS);
             }
             if right {
-                *pan = (*pan + 500).min(10_000);
+                *pan = (*pan + 500).min(MAX_BALANCE_BASIS_POINTS);
             }
         }
     }
@@ -1285,7 +876,7 @@ fn pan_knob(ui: &mut Ui, pan: &mut i32, enabled: bool, width: f32) -> egui::Resp
         );
         // -135° (full left) through 0° (up, center) to +135° (full right).
         #[allow(clippy::cast_precision_loss)] // bounded basis points
-        let angle = (*pan as f32 / 10_000.0) * 135.0_f32.to_radians();
+        let angle = (*pan as f32 / MAX_BALANCE_BASIS_POINTS as f32) * 135.0_f32.to_radians();
         let tip = center + Vec2::new(angle.sin(), -angle.cos()) * (radius - 2.0);
         painter.line_segment(
             [center, tip],
@@ -1378,31 +969,6 @@ fn group_choice(
     (chosen != status.group).then_some(chosen)
 }
 
-/// The meter of a VCA group: per channel, the loudest peak and RMS of its
-/// member strips. The daemon meters each input strip after its fader, pan,
-/// mute, and group gain, so this is the group's post-fader level without a
-/// meter of its own on the wire. `None` while no member has a sample.
-pub(crate) fn group_meter(
-    inputs: &[fm_protocol::InputAudioMeters],
-    members: &[fm_types::InputId],
-) -> Option<Vec<AudioMeterChannel>> {
-    let mut combined: Option<Vec<AudioMeterChannel>> = None;
-    for meter in inputs
-        .iter()
-        .filter(|meter| members.contains(&meter.input.to_domain()))
-    {
-        let combined = combined.get_or_insert_with(Vec::new);
-        if combined.len() < meter.channels.len() {
-            combined.resize(meter.channels.len(), AudioMeterChannel::default());
-        }
-        for (into, channel) in combined.iter_mut().zip(&meter.channels) {
-            into.peak_millionths = into.peak_millionths.max(channel.peak_millionths);
-            into.rms_millionths = into.rms_millionths.max(channel.rms_millionths);
-        }
-    }
-    combined
-}
-
 /// Draws one VCA group strip: name plate, peak readout, the group meter
 /// beside its fader, mute and solo, and (with details) the group name and
 /// parent. Returns `true` when the operator cleared its clip.
@@ -1418,6 +984,7 @@ fn draw_group_strip(
 ) -> bool {
     let l = l10n::locale(ui.ctx());
     let StripGate {
+        mixer,
         enabled,
         reason,
         details,
@@ -1465,12 +1032,23 @@ fn draw_group_strip(
                 )
                 .filter(|name| !name.trim().is_empty())
                 {
-                    intents.push(StudioIntent::RenameAudioGroup { group, name });
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::RenameAudioGroup { group, name },
+                    );
                 }
                 if let Some(parent) = group_parent_choice(ui, view, group, enabled, reason) {
-                    intents.push(StudioIntent::AudioMixer(
-                        fm_protocol::AudioMixerOperation::SetGroupParent { group, parent },
-                    ));
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetGroupParent {
+                            group,
+                            parent,
+                        }),
+                    );
                 }
             });
         }
@@ -1500,16 +1078,27 @@ fn draw_group_strip(
         });
     });
     if level_changed {
-        intents.push(StudioIntent::SetAudioGroupLevel {
-            group,
-            gain_millidb,
-            muted,
-        });
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::SetAudioGroupLevel {
+                group,
+                gain_millidb,
+                muted,
+            },
+        );
     }
     if solo_changed {
-        intents.push(StudioIntent::AudioMixer(
-            fm_protocol::AudioMixerOperation::SetGroupSolo { group, soloed },
-        ));
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetGroupSolo {
+                group,
+                soloed,
+            }),
+        );
     }
     clear_clip
 }
@@ -1583,7 +1172,10 @@ fn draw_monitor_strip(
 ) -> bool {
     let l = l10n::locale(ui.ctx());
     let StripGate {
-        enabled, reason, ..
+        mixer,
+        enabled,
+        reason,
+        ..
     } = gate;
     let mut clear_clip = false;
     let mode = view.audio_mixer.solo_mode;
@@ -1646,14 +1238,25 @@ fn draw_monitor_strip(
                         .changed()
                         && mode != choice
                     {
-                        intents.push(StudioIntent::AudioMixer(
-                            fm_protocol::AudioMixerOperation::SetSoloMode { mode: choice },
-                        ));
+                        push_resolved(
+                            intents,
+                            mixer,
+                            view,
+                            MixerIntent::AudioMixer(
+                                fm_protocol::AudioMixerOperation::SetSoloMode { mode: choice },
+                            ),
+                        );
                     }
                 }
             });
         });
-        draw_monitor_output(ui, view, output, (enabled, reason, list_outputs), intents);
+        draw_monitor_output(
+            ui,
+            view,
+            output,
+            (enabled, reason, list_outputs, mixer),
+            intents,
+        );
     });
     clear_clip
 }
@@ -1665,13 +1268,13 @@ fn draw_monitor_output(
     ui: &mut Ui,
     view: &ClientView,
     output: Option<fm_protocol::AudioMonitorOutputState>,
-    (enabled, reason, list_outputs): (bool, &str, bool),
+    (enabled, reason, list_outputs, mixer): (bool, &str, bool, MixerGate),
     intents: &mut Vec<StudioIntent>,
 ) {
     let l = l10n::locale(ui.ctx());
     let monitor = &view.audio_mixer.monitor;
     ui.vertical_centered_justified(|ui| {
-        monitor_device_control(ui, view, (enabled, reason, list_outputs), intents);
+        monitor_device_control(ui, view, (enabled, reason, list_outputs, mixer), intents);
     });
     let (text, hover, color) = match (monitor.device.as_deref(), output) {
         (None, _) => (
@@ -1726,7 +1329,7 @@ fn draw_monitor_output(
             .add_enabled(
                 enabled,
                 DragValue::new(&mut gain_millidb)
-                    .range(-96_000..=24_000)
+                    .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                     .speed(100.0)
                     .custom_formatter(|value, _| {
                         #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -1749,52 +1352,21 @@ fn draw_monitor_output(
         )
         .changed();
     if changed {
-        intents.push(StudioIntent::AudioMixer(
-            fm_protocol::AudioMixerOperation::SetMonitorLevel {
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::SetMonitorLevel {
                 gain_millidb,
                 muted,
             },
-        ));
+        );
     }
 }
 
 /// How often, in seconds, a visible monitor strip asks the server for its
 /// output devices again, so a device plugged in or out shows up.
 const OUTPUT_LIST_REFRESH_SECONDS: f64 = 3.0;
-
-/// One listed output device as the picker shows it: its description (or
-/// name), then its channel count and whether it is the default.
-fn output_device_label(l: Locale, device: &fm_protocol::AudioOutputDevice) -> String {
-    let mut label = if device.description.is_empty() {
-        device.device.clone()
-    } else {
-        device.description.clone()
-    };
-    if let Some(channels) = device.channels {
-        label.push_str(" · ");
-        label.push_str(&l.format(
-            Msg::MonitorPickChannels,
-            &[("count", Arg::from(u64::from(channels)))],
-        ));
-    }
-    if device.default {
-        label.push_str(" · ");
-        label.push_str(l.text(Msg::MonitorPickDefault));
-    }
-    label
-}
-
-/// The chosen device when the server's list is known, readable, and does
-/// not name it: unplugged, or not an output the server sees.
-fn missing_output<'a>(
-    current: Option<&'a str>,
-    inventory: Option<&fm_protocol::AudioOutputInventory>,
-) -> Option<&'a str> {
-    let inventory = inventory?;
-    current.filter(|device| {
-        inventory.supported && inventory.error.is_none() && inventory.device(device).is_none()
-    })
-}
 
 /// What the operator chose in the headphone device picker.
 enum OutputPick {
@@ -1815,7 +1387,7 @@ enum OutputPick {
 fn monitor_device_control(
     ui: &mut Ui,
     view: &ClientView,
-    (enabled, reason, list_outputs): (bool, &str, bool),
+    (enabled, reason, list_outputs, mixer): (bool, &str, bool, MixerGate),
     intents: &mut Vec<StudioIntent>,
 ) {
     let l = l10n::locale(ui.ctx());
@@ -1832,9 +1404,12 @@ fn monitor_device_control(
         }
     }
     let choose = |intents: &mut Vec<StudioIntent>, device: Option<String>| {
-        intents.push(StudioIntent::AudioMixer(
-            fm_protocol::AudioMixerOperation::SetMonitorDevice { device },
-        ));
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetMonitorDevice { device }),
+        );
     };
     let typing = ui.data(|data| data.get_temp::<bool>(id.with("editing")).unwrap_or(false));
     let listable = list_outputs && inventory.is_none_or(|inventory| inventory.supported);
@@ -1979,41 +1554,6 @@ fn output_picker_items(
         pick = Some(OutputPick::Type);
     }
     pick
-}
-
-/// The headphone device picker's help: what it does, then whether the list
-/// is still awaited or could not be read, and whether the chosen device is
-/// no longer listed.
-fn output_picker_hover(
-    l: Locale,
-    inventory: Option<&fm_protocol::AudioOutputInventory>,
-    missing: Option<&str>,
-) -> String {
-    let mut hover = l.text(Msg::MonitorPickerHover).to_owned();
-    match inventory {
-        None => {
-            hover.push('\n');
-            hover.push_str(l.text(Msg::MonitorPickListingHover));
-        }
-        Some(fm_protocol::AudioOutputInventory {
-            error: Some(error), ..
-        }) => {
-            hover.push('\n');
-            hover.push_str(&l.format(
-                Msg::MonitorPickListErrorHover,
-                &[("error", Arg::Str(error))],
-            ));
-        }
-        Some(_) => {}
-    }
-    if let Some(device) = missing {
-        hover.push('\n');
-        hover.push_str(&l.format(
-            Msg::MonitorPickMissingHover,
-            &[("device", Arg::Str(device))],
-        ));
-    }
-    hover
 }
 
 /// The monitor device editor: commits on Enter or focus loss and returns
@@ -2192,6 +1732,7 @@ fn draw_input_strip(
 ) -> bool {
     let l = l10n::locale(ui.ctx());
     let StripGate {
+        mixer,
         enabled,
         reason,
         details,
@@ -2269,22 +1810,32 @@ fn draw_input_strip(
                     enabled,
                     (&input_name, l.text(Msg::StripLabelHover), reason),
                 ) {
-                    intents.push(StudioIntent::SetAudioStripLabel {
-                        input: status.input,
-                        label,
-                    });
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::SetAudioStripLabel {
+                            input: status.input,
+                            label,
+                        },
+                    );
                 }
                 if let Some(group) = group_choice(ui, view, status, enabled, reason) {
-                    intents.push(StudioIntent::SetAudioStripGroup {
-                        input: status.input,
-                        group,
-                    });
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::SetAudioStripGroup {
+                            input: status.input,
+                            group,
+                        },
+                    );
                 }
                 let entry_changed = ui
                     .add_enabled(
                         enabled,
                         DragValue::new(&mut gain_millidb)
-                            .range(-96_000..=24_000)
+                            .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                             .speed(100.0)
                             .custom_formatter(|value, _| {
                                 #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -2299,7 +1850,7 @@ fn draw_input_strip(
                     .add_enabled(
                         enabled,
                         DragValue::new(&mut balance_basis_points)
-                            .range(-10_000..=10_000)
+                            .range(MIN_BALANCE_BASIS_POINTS..=MAX_BALANCE_BASIS_POINTS)
                             .speed(100.0)
                             .prefix("BAL ")
                             .custom_formatter(|value, _| format_balance(value))
@@ -2311,7 +1862,7 @@ fn draw_input_strip(
                     .add_enabled(
                         enabled,
                         DragValue::new(&mut delay_samples)
-                            .range(0..=48_000)
+                            .range(0..=MAX_STRIP_DELAY_SAMPLES)
                             .speed(48.0)
                             .prefix(format!("{} ", l.text(Msg::DelayPrefix)))
                             .suffix(" smp"),
@@ -2410,11 +1961,16 @@ fn draw_input_strip(
         delay_samples: delay_changed.then_some(delay_samples),
         sends: (sends != status.sends).then_some(sends),
     };
-    if update != InputAudioStripUpdate::default() {
-        intents.push(StudioIntent::SetInputAudioStrip {
-            input: status.input,
-            update,
-        });
+    if !update.is_empty() {
+        push_resolved(
+            intents,
+            mixer,
+            view,
+            MixerIntent::SetInputAudioStrip {
+                input: status.input,
+                update,
+            },
+        );
     }
     clear_clip
 }
@@ -2574,7 +2130,8 @@ fn fader(
     layout: StripLayout,
 ) -> egui::Response {
     let height = layout.fader_height;
-    let cap_size = layout.fader_cap();
+    let (cap_width, cap_height) = layout.fader_cap();
+    let cap_size = Vec2::new(cap_width, cap_height);
     let sense = if enabled {
         Sense::click_and_drag()
     } else {
@@ -2613,10 +2170,10 @@ fn fader(
                 )
             });
             if up {
-                *gain_mdb = (*gain_mdb + FADER_KEY_STEP_MDB).min(24_000);
+                *gain_mdb = (*gain_mdb + FADER_KEY_STEP_MDB).min(MAX_GAIN_MILLIDB);
             }
             if down {
-                *gain_mdb = (*gain_mdb - FADER_KEY_STEP_MDB).max(-96_000);
+                *gain_mdb = (*gain_mdb - FADER_KEY_STEP_MDB).max(MIN_GAIN_MILLIDB);
             }
         }
         if *gain_mdb != original {
@@ -2830,13 +2387,6 @@ fn fitted_font_size(ui: &Ui, text: &str, size: f32, width: f32) -> f32 {
     }
 }
 
-/// Width of a meter well for `bars` channel bars `bar` points wide,
-/// including its tick gutter.
-#[allow(clippy::cast_precision_loss)] // one or two bars
-pub(crate) fn meter_width(bars: usize, bar: f32) -> f32 {
-    bars as f32 * (bar + 2.0) + 4.0 + METER_TICK_GUTTER
-}
-
 /// Draws one segmented meter well with a bar per channel: RMS as the lit
 /// segments, the latest peak as a thin line, the held peak as a bright marker,
 /// a clip lamp on top, and scale ticks in a gutter on the right. Without
@@ -3047,39 +2597,6 @@ fn draw_meter(ui: &mut Ui, feed: MeterFeed<'_>, layout: StripLayout) -> bool {
     clipped && response.clicked()
 }
 
-/// Formats a dBFS level for meter tooltips.
-pub(crate) fn format_db(l: Locale, db: f32) -> String {
-    l.decibels(f64::from(db), f64::from(METER_FLOOR_DB))
-}
-
-/// Least vertical distance between two Master scale labels.
-const METER_LABEL_SPACING: f32 = 10.0;
-
-/// The scale ticks that get a label on a meter spanning `top..bottom`, with
-/// their y positions: full scale and the floor always, and each other tick
-/// only when it keeps `spacing` from the labels around it, so a short
-/// compact-window meter drops crowded labels instead of overprinting them.
-pub(crate) fn labelled_meter_ticks(
-    ticks: &[f32],
-    top: f32,
-    bottom: f32,
-    spacing: f32,
-) -> Vec<(f32, f32)> {
-    let y_of = |db: f32| bottom - meter_fraction(db) * (bottom - top);
-    let floor_y = y_of(METER_FLOOR_DB);
-    let mut labels: Vec<(f32, f32)> = Vec::new();
-    for &db in ticks {
-        let y = y_of(db);
-        let is_end = db >= 0.0 || db <= METER_FLOOR_DB;
-        let clear =
-            labels.last().is_none_or(|(_, last)| y - last >= spacing) && floor_y - y >= spacing;
-        if is_end || clear {
-            labels.push((db, y));
-        }
-    }
-    labels
-}
-
 /// The Master meter's dB scale: a label beside each tick in the gutter.
 fn draw_meter_scale(ui: &mut Ui, layout: StripLayout) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(24.0, layout.fader_height), Sense::hover());
@@ -3146,17 +2663,22 @@ fn draw_bus_mixer_contents(
         );
         return;
     };
-    let ready = state.connection_status.controls_enabled() && state.view.is_some();
-    let audio_enabled = ready && state.can_control_audio;
-    let edit_enabled = ready && state.can_edit_project;
-    let audio_reason = unavailable_reason(state, Capability::Audio);
-    let edit_reason = unavailable_reason(state, Capability::EditProject);
+    let mixer = MixerGate::from_control(state.control_gate());
+    let availability = mixer_availability(mixer);
+    let audio_enabled = availability.audio;
+    let edit_enabled = availability.project_edit;
+    let list_outputs = availability.output_devices;
+    let audio_reason = refusal_reason(mixer.audio_refusal());
+    let edit_reason = refusal_reason(mixer.edit_refusal());
     // The bus output pickers need the server's device list; ask for it when
-    // the window first shows and then every few seconds while it stays open.
+    // the window first shows and then every few seconds while it stays open,
+    // and only for a session the server answers device lists to.
     let asked_id = ui.make_persistent_id("bus-mixer-devices-listed-at");
     let now = ui.input(|input| input.time);
     let asked = ui.data(|data| data.get_temp::<f64>(asked_id));
-    if asked.is_none_or(|asked| now < asked || now - asked >= OUTPUT_LIST_REFRESH_SECONDS) {
+    if list_outputs
+        && asked.is_none_or(|asked| now < asked || now - asked >= OUTPUT_LIST_REFRESH_SECONDS)
+    {
         ui.data_mut(|data| data.insert_temp(asked_id, now));
         intents.push(StudioIntent::RequestAudioOutputDevices);
     }
@@ -3180,9 +2702,15 @@ fn draw_bus_mixer_contents(
                 edit_enabled,
                 (&bus.name, l.text(Msg::BusMixerNameHover), edit_reason),
             ) {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::RenameAuxBus { bus: number, name },
-                ));
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::RenameAuxBus {
+                        bus: number,
+                        name,
+                    }),
+                );
             }
             let mut gain_millidb = bus.gain_millidb;
             let mut muted = bus.muted;
@@ -3190,7 +2718,7 @@ fn draw_bus_mixer_contents(
                 .add_enabled(
                     audio_enabled,
                     DragValue::new(&mut gain_millidb)
-                        .range(-96_000..=24_000)
+                        .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                         .speed(100.0)
                         .custom_formatter(|value, _| {
                             #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -3211,13 +2739,16 @@ fn draw_bus_mixer_contents(
             .hint(l.text(Msg::BusMixerMuteHover), audio_reason)
             .changed();
             if changed || muted_changed {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusLevel {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::SetAuxBusLevel {
                         bus: number,
                         gain_millidb,
                         muted,
                     },
-                ));
+                );
             }
             let channels = state.audio_meters.as_ref().and_then(|meters| {
                 meters
@@ -3303,12 +2834,15 @@ fn draw_bus_mixer_contents(
                 .response
                 .hint(l.text(Msg::BusMixerDeviceHover), edit_reason);
             if let Some(device) = pick {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusDevice {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusDevice {
                         bus: number,
                         device,
-                    },
-                ));
+                    }),
+                );
             }
             // Publishing the bus as an OMT audio sender (Protocol 2.138).
             let mut omt = bus.omt;
@@ -3320,9 +2854,15 @@ fn draw_bus_mixer_contents(
                 .hint(l.text(Msg::BusMixerOmtHover), edit_reason)
                 .changed()
             {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusOmt { bus: number, omt },
-                ));
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusOmt {
+                        bus: number,
+                        omt,
+                    }),
+                );
             }
         });
         ui.horizontal(|ui| {
@@ -3358,12 +2898,15 @@ fn draw_bus_mixer_contents(
                 .hint(l.text(Msg::BusMixerDspHover), edit_reason)
                 .clicked()
             {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetAuxBusDsp {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetAuxBusDsp {
                         bus: number,
                         chain: Box::new(preset.chain()),
-                    },
-                ));
+                    }),
+                );
             }
         });
     }
@@ -3405,12 +2948,15 @@ fn draw_bus_mixer_contents(
             .response
             .hint(l.text(Msg::BusMixerOutputHover), edit_reason);
             if chosen != output.aux_bus {
-                intents.push(StudioIntent::AudioMixer(
-                    fm_protocol::AudioMixerOperation::SetOutputBus {
+                push_resolved(
+                    intents,
+                    mixer,
+                    view,
+                    MixerIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetOutputBus {
                         output: fm_protocol::WireOutputId::from_domain(output.output),
                         bus: chosen,
-                    },
-                ));
+                    }),
+                );
             }
             if chosen.is_some() {
                 let mut mix_minus = output.mix_minus;
@@ -3439,17 +2985,22 @@ fn draw_bus_mixer_contents(
                 .response
                 .hint(l.text(Msg::BusMixerMixMinusHover), edit_reason);
                 if mix_minus != output.mix_minus {
-                    intents.push(StudioIntent::AudioMixer(
-                        fm_protocol::AudioMixerOperation::SetOutputMixMinus {
-                            output: fm_protocol::WireOutputId::from_domain(output.output),
-                            input: mix_minus.map(fm_protocol::WireInputId::from_domain),
-                        },
-                    ));
+                    push_resolved(
+                        intents,
+                        mixer,
+                        view,
+                        MixerIntent::AudioMixer(
+                            fm_protocol::AudioMixerOperation::SetOutputMixMinus {
+                                output: fm_protocol::WireOutputId::from_domain(output.output),
+                                input: mix_minus.map(fm_protocol::WireInputId::from_domain),
+                            },
+                        ),
+                    );
                 }
             }
         });
     }
-    draw_send_levels(ui, state, intents, audio_enabled, audio_reason);
+    draw_send_levels(ui, state, intents, (audio_enabled, audio_reason, mixer));
 }
 
 /// One strip's send levels and taps (AU-002, Protocol 2.130): a picker, then
@@ -3459,8 +3010,7 @@ fn draw_send_levels(
     ui: &mut Ui,
     state: &StudioUiState,
     intents: &mut Vec<StudioIntent>,
-    audio_enabled: bool,
-    audio_reason: &str,
+    (audio_enabled, audio_reason, mixer): (bool, &str, MixerGate),
 ) {
     let l = l10n::locale(ui.ctx());
     let Some(view) = &state.view else {
@@ -3555,7 +3105,7 @@ fn draw_send_levels(
                 .add_enabled(
                     audio_enabled,
                     DragValue::new(&mut gain)
-                        .range(-96_000..=24_000)
+                        .range(MIN_GAIN_MILLIDB..=MAX_GAIN_MILLIDB)
                         .speed(50.0)
                         .custom_formatter(|value, _| {
                             #[allow(clippy::cast_possible_truncation)] // bounded range
@@ -3592,13 +3142,18 @@ fn draw_send_levels(
         sends = sends.with_aux_send(bus, send);
     }
     if changed {
-        intents.push(StudioIntent::SetInputAudioStrip {
-            input,
-            update: InputAudioStripUpdate {
-                sends: Some(sends),
-                ..InputAudioStripUpdate::default()
-            },
-        });
+        let update = InputAudioStripUpdate {
+            sends: Some(sends),
+            ..InputAudioStripUpdate::default()
+        };
+        if !update.is_empty() {
+            push_resolved(
+                intents,
+                mixer,
+                view,
+                MixerIntent::SetInputAudioStrip { input, update },
+            );
+        }
     }
 }
 
@@ -3649,141 +3204,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_meter_is_the_loudest_member_per_channel() {
-        let id = |value: u128| {
-            fm_types::InputId::new(core::num::NonZeroU128::new(value).expect("non-zero"))
-        };
-        let channel = |peak, rms| AudioMeterChannel {
-            peak_millionths: peak,
-            rms_millionths: rms,
-        };
-        let meter = |input: u128, channels: Vec<AudioMeterChannel>| fm_protocol::InputAudioMeters {
-            input: fm_protocol::WireInputId::from_domain(id(input)),
-            channels,
-        };
-        let inputs = [
-            meter(1, vec![channel(500_000, 200_000), channel(100_000, 50_000)]),
-            meter(2, vec![channel(300_000, 250_000)]),
-            meter(
-                3,
-                vec![channel(900_000, 900_000), channel(900_000, 900_000)],
-            ),
-        ];
-        assert_eq!(
-            group_meter(&inputs, &[id(1), id(2)]),
-            Some(vec![channel(500_000, 250_000), channel(100_000, 50_000)])
-        );
-        assert_eq!(group_meter(&inputs, &[id(4)]), None);
-        assert_eq!(group_meter(&[], &[id(1)]), None);
-    }
-
-    #[test]
-    fn nested_groups_are_active_through_their_children_and_parents_stay_acyclic() {
-        let id = |value: u128| {
-            fm_types::InputId::new(core::num::NonZeroU128::new(value).expect("non-zero"))
-        };
-        let mut mixer = fm_protocol::AudioMixerStatus::default();
-        mixer.groups[0].parent = Some(2);
-        let strip = |input: u128, group: Option<u8>| fm_ui_model::InputAudioStripStatus {
-            input: id(input),
-            gain_millidb: 0,
-            balance_basis_points: 0,
-            pan_basis_points: 0,
-            group,
-            muted: false,
-            soloed: false,
-            follow_video: true,
-            delay_samples: 0,
-            sends: fm_types::audio_bus::AudioSends::MASTER,
-        };
-        let strips = [strip(1, Some(1)), strip(2, None), strip(3, Some(3))];
-        // Group 2 has no strips of its own but nests group 1.
-        assert_eq!(
-            group_members(&mixer, &strips),
-            vec![(1, vec![id(1)]), (2, vec![id(1)]), (3, vec![id(3)])]
-        );
-        // Group 2 may not nest inside group 1, its own child.
-        assert_eq!(parent_choices(&mixer, 2), vec![3, 4]);
-        assert_eq!(parent_choices(&mixer, 1), vec![2, 3, 4]);
-    }
-
-    #[test]
-    fn meter_math_maps_full_scale_and_floor() {
-        assert!((meter_db(1_000_000) - 0.0).abs() < 1e-4);
-        assert!((meter_db(500_000) + 6.0206).abs() < 1e-3);
-        assert!(meter_db(0).is_infinite());
-        assert!((meter_fraction(0.0) - 1.0).abs() < f32::EPSILON);
-        assert!(meter_fraction(f32::NEG_INFINITY).abs() < f32::EPSILON);
-        assert!(meter_fraction(-90.0).abs() < f32::EPSILON);
-        assert!((meter_fraction(6.0) - 1.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn meter_scale_expands_toward_full_scale_and_inverts() {
-        // Every tick sits on the travel, in order, with -18 dBFS below the
-        // middle and more room per dB toward the top.
-        let ticks: Vec<f32> = METER_TICKS_DB
-            .iter()
-            .map(|db| meter_fraction(*db))
-            .collect();
-        assert!(ticks.windows(2).all(|pair| pair[0] > pair[1]));
-        assert!((meter_fraction(-18.0) - 0.44).abs() < 1e-6);
-        assert!((meter_fraction(-21.0) - 0.38).abs() < 1e-6);
-        let per_db =
-            |high: f32, low: f32| (meter_fraction(high) - meter_fraction(low)) / (high - low);
-        assert!(per_db(0.0, -6.0) > per_db(-6.0, -12.0));
-        assert!(per_db(-24.0, -36.0) > per_db(-48.0, -60.0));
-        // The inverse maps every level back.
-        let mut db = -60.0_f32;
-        while db <= 0.0 {
-            assert!((meter_db_at(meter_fraction(db)) - db).abs() < 1e-3, "{db}");
-            db += 0.5;
-        }
-        assert!((meter_db_at(-1.0) + 60.0).abs() < f32::EPSILON);
-        assert!(meter_db_at(2.0).abs() < f32::EPSILON);
-        assert!((meter_db_at(f32::NAN) + 60.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn meter_segments_follow_height_and_light_rms_then_peak() {
-        assert_eq!(meter_segments(0.0), METER_MIN_SEGMENTS);
-        assert_eq!(meter_segments(f32::NAN), METER_MIN_SEGMENTS);
-        assert_eq!(meter_segments(200.0), 50);
-        assert_eq!(meter_segments(5_000.0), METER_MAX_SEGMENTS);
-        assert_eq!(segment_light(0.1, 0.5, 0.7), SegmentLight::Rms);
-        assert_eq!(segment_light(0.5, 0.5, 0.7), SegmentLight::Peak);
-        assert_eq!(segment_light(0.69, 0.5, 0.7), SegmentLight::Peak);
-        assert_eq!(segment_light(0.7, 0.5, 0.7), SegmentLight::Unlit);
-        // A silent bar lights nothing; a peak below RMS adds no peak band.
-        assert_eq!(segment_light(0.0, 0.0, 0.0), SegmentLight::Unlit);
-        assert_eq!(segment_light(0.3, 0.5, 0.2), SegmentLight::Rms);
-        assert_eq!(segment_light(0.6, 0.5, 0.2), SegmentLight::Unlit);
-    }
-
-    #[test]
-    fn crowded_scale_labels_are_dropped_but_the_ends_stay() {
-        let all = |height: f32| -> Vec<f32> {
-            labelled_meter_ticks(&METER_TICKS_DB, 0.0, height, METER_LABEL_SPACING)
-                .into_iter()
-                .map(|(db, _)| db)
-                .collect()
-        };
-        assert_eq!(all(600.0), METER_TICKS_DB.to_vec());
-        let short = all(110.0);
-        assert_eq!(short.first(), Some(&0.0));
-        assert_eq!(short.last(), Some(&-60.0));
-        assert!(short.len() < METER_TICKS_DB.len());
-        let ys: Vec<f32> = labelled_meter_ticks(&METER_TICKS_DB, 0.0, 110.0, METER_LABEL_SPACING)
-            .into_iter()
-            .map(|(_, y)| y)
-            .collect();
-        assert!(
-            ys.windows(2)
-                .all(|pair| pair[1] - pair[0] >= METER_LABEL_SPACING)
-        );
-    }
-
-    #[test]
     fn meter_ticks_are_the_broadcast_set_with_signed_labels() {
         assert_eq!(
             METER_TICKS_DB.map(meter_tick_label),
@@ -3802,95 +3222,10 @@ mod tests {
     }
 
     #[test]
-    fn fader_taper_is_monotonic_and_round_trips_on_the_gain_step() {
-        assert!(fader_position(-96_000).abs() < f32::EPSILON);
-        assert!((fader_position(24_000) - 1.0).abs() < f32::EPSILON);
-        assert!((fader_position(0) - 0.72).abs() < 1e-6);
-        assert!((fader_position(-15_000) - 0.495).abs() < 1e-6);
-        // Out-of-range gains clamp to the travel ends.
-        assert!(fader_position(-200_000).abs() < f32::EPSILON);
-        assert!((fader_position(90_000) - 1.0).abs() < f32::EPSILON);
-        let mut previous = -1.0;
-        for mdb in (-96_000..=24_000).step_by(100) {
-            let position = fader_position(mdb);
-            assert!(position > previous, "{mdb}");
-            previous = position;
-            assert_eq!(fader_mdb(position), mdb, "{mdb}");
-        }
-        assert_eq!(fader_mdb(0.0), -96_000);
-        assert_eq!(fader_mdb(1.0), 24_000);
-        assert_eq!(fader_mdb(0.72), 0);
-        assert_eq!(fader_mdb(-3.0), -96_000);
-        assert_eq!(fader_mdb(f32::NAN), -96_000);
-        // Unity sits in the upper third, with most travel near it.
-        assert!(fader_position(-10_000) > 0.5);
-    }
-
-    #[test]
-    fn fader_ticks_sit_on_the_travel_in_order() {
-        let positions: Vec<f32> = FADER_TICKS
-            .iter()
-            .map(|(mdb, _)| fader_position(*mdb))
-            .collect();
-        assert!(positions.windows(2).all(|pair| pair[0] > pair[1]));
-        assert_eq!(FADER_TICKS[1], (0, "0"));
-        let meter: Vec<f32> = METER_TICKS_DB
-            .iter()
-            .map(|db| meter_fraction(*db))
-            .collect();
-        assert!((meter[0] - 1.0).abs() < f32::EPSILON);
-        assert!(meter.last().unwrap().abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn gain_and_clip_labels() {
-        assert_eq!(format_gain(Locale::ENGLISH, 0), "+0.0 dB");
-        assert_eq!(format_gain(Locale::ENGLISH, -6_500), "-6.5 dB");
-        assert_eq!(format_gain(Locale::ENGLISH, 12_000), "+12.0 dB");
-        assert_eq!(format_gain(Locale::ENGLISH, -96_000), "-inf dB");
-        let en = Locale::ENGLISH;
-        assert_eq!(clip_reset_label(en, 0), None);
-        assert_eq!(clip_reset_label(en, 1).as_deref(), Some("RESET CLIP"));
-        assert_eq!(clip_reset_label(en, 3).as_deref(), Some("RESET 3 CLIPS"));
-        let spanish = Locale::new(fm_ui_model::i18n::Language::Spanish);
-        assert_eq!(
-            clip_reset_label(spanish, 2).as_deref(),
-            Some("BORRAR 2 CLIPS")
-        );
-    }
-
-    #[test]
     fn meter_segments_are_green_yellow_red() {
         assert_eq!(meter_segment_color(-40.0), PREVIEW);
         assert_eq!(meter_segment_color(-12.0), Color32::from_rgb(232, 200, 40));
         assert_eq!(meter_segment_color(-3.0), PROGRAM);
-    }
-
-    #[test]
-    fn balance_formatting_round_trips() {
-        assert_eq!(format_balance(0.0), "C");
-        assert_eq!(format_balance(-2_500.0), "L25");
-        assert_eq!(format_balance(10_000.0), "R100");
-        assert_eq!(parse_balance("c"), Some(0.0));
-        assert_eq!(parse_balance("L25"), Some(-2_500.0));
-        assert_eq!(parse_balance(" r 40 "), Some(4_000.0));
-        assert_eq!(parse_balance("-10"), Some(-1_000.0));
-        assert_eq!(parse_balance("left"), None);
-    }
-
-    #[test]
-    fn typed_gain_and_balance_refuse_not_a_number() {
-        // `NaN` parses as an f64; the entries would store it as 0 (unity
-        // gain, centre balance) instead of refusing the text.
-        assert_eq!(parse_gain(Locale::ENGLISH, "-6.5 dB"), Some(-6_500.0));
-        assert_eq!(parse_gain(Locale::ENGLISH, " +3db "), Some(3_000.0));
-        assert_eq!(parse_gain(Locale::ENGLISH, "-inf"), Some(f64::NEG_INFINITY));
-        assert_eq!(parse_gain(Locale::ENGLISH, "loud"), None);
-        assert_eq!(parse_gain(Locale::ENGLISH, "NaN"), None);
-        assert_eq!(parse_gain(Locale::ENGLISH, "nan dB"), None);
-        assert_eq!(parse_balance("NaN"), None);
-        assert_eq!(parse_balance("Lnan"), None);
-        assert_eq!(parse_balance("R inf"), Some(f64::INFINITY));
     }
 
     #[test]
@@ -3917,114 +3252,5 @@ mod tests {
         );
         assert_eq!(stale_dim(PREVIEW, false), PREVIEW);
         assert_eq!(stale_dim(PREVIEW, true), PREVIEW.gamma_multiply(0.35));
-    }
-
-    #[test]
-    fn meter_tooltips_format_levels_and_floor() {
-        assert_eq!(format_db(Locale::ENGLISH, -6.02), "-6.0 dB");
-        assert_eq!(format_db(Locale::ENGLISH, 0.0), "+0.0 dB");
-        assert_eq!(format_db(Locale::ENGLISH, f32::NEG_INFINITY), "-inf dB");
-        assert_eq!(format_db(Locale::ENGLISH, -60.0), "-inf dB");
-    }
-
-    #[test]
-    fn levels_use_the_locale_decimal_mark_and_parse_back() {
-        let spanish = Locale::new(fm_ui_model::i18n::Language::Spanish);
-        assert_eq!(format_gain(spanish, -6_500), "-6,5 dB");
-        assert_eq!(format_gain(spanish, -96_000), "-inf dB");
-        assert_eq!(format_db(spanish, -6.02), "-6,0 dB");
-        // The formatted text round-trips, and a typed `.` still works.
-        assert_eq!(parse_gain(spanish, "-6,5 dB"), Some(-6_500.0));
-        assert_eq!(parse_gain(spanish, "+3.5"), Some(3_500.0));
-        assert_eq!(parse_gain(spanish, "-inf dB"), Some(f64::NEG_INFINITY));
-        // English never reads a comma as a decimal mark.
-        assert_eq!(parse_gain(Locale::ENGLISH, "-6,5 dB"), None);
-    }
-
-    #[test]
-    fn strips_share_the_panel_width_up_to_the_widest_strip() {
-        // A maximised mixer: six strips grow to the widest strip, with tall
-        // faders, fine scales, and wide meter bars.
-        let big = strip_layout(Vec2::new(1_900.0, 1_000.0), 6, false);
-        assert!((big.width - MAX_STRIP_WIDTH).abs() < f32::EPSILON);
-        assert!((big.fader_height - 786.0).abs() < f32::EPSILON);
-        assert!(big.fine_scale());
-        assert!((big.bar_width() - 10.0).abs() < f32::EPSILON);
-        assert_eq!(big.fader_cap(), Vec2::new(40.0, 18.0));
-        assert_eq!(big.meter_ticks(), &FINE_METER_TICKS_DB);
-        assert_eq!(big.fader_ticks(), &FINE_FADER_TICKS);
-        // A mid-sized dock: the strips widen to fill it exactly.
-        let mid = strip_layout(Vec2::new(1_100.0, 600.0), 6, false);
-        assert!((mid.width - 128.0).abs() < f32::EPSILON);
-        assert!((mid.inner_width() - 118.0).abs() < f32::EPSILON);
-        assert!((mid.fader_height - 386.0).abs() < f32::EPSILON);
-        // A narrow dock: compact strips with the coarse scales.
-        let compact = strip_layout(Vec2::new(600.0, 250.0), 6, false);
-        assert!((compact.width - STRIP_WIDTH).abs() < f32::EPSILON);
-        assert!((compact.fader_height - MIN_FADER_HEIGHT).abs() < f32::EPSILON);
-        assert!(!compact.fine_scale());
-        assert!((compact.bar_width() - 5.0).abs() < f32::EPSILON);
-        assert_eq!(compact.fader_cap(), FADER_CAP);
-        assert_eq!(compact.meter_ticks(), &METER_TICKS_DB);
-        assert_eq!(compact.fader_ticks(), &FADER_TICKS);
-        // The typed entries take their rows from the faders; a very tall
-        // panel stops the faders at the longest travel.
-        let details = strip_layout(Vec2::new(1_100.0, 600.0), 6, true);
-        assert!((mid.fader_height - details.fader_height - ENTRY_ROWS_HEIGHT).abs() < 1.0);
-        assert!((details.width - mid.width).abs() < f32::EPSILON);
-        let tall = strip_layout(Vec2::new(1_100.0, 3_000.0), 6, false);
-        assert!((tall.fader_height - MAX_FADER_HEIGHT).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn strips_scroll_only_when_compact_strips_do_not_fit() {
-        for panel_width in [400.0_f32, 700.0, 1_000.0, 1_366.0, 1_920.0, 2_560.0] {
-            for strips in 0..=24 {
-                let layout = strip_layout(Vec2::new(panel_width, 700.0), strips, false);
-                assert!(layout.width >= STRIP_WIDTH && layout.width <= MAX_STRIP_WIDTH);
-                // The pinned Monitor and Master strips sit at the right.
-                let room = (panel_width - 2.0 * layout.pitch()).max(layout.width);
-                let viewport = whole_strips_width(room, strips, layout.pitch());
-                #[allow(clippy::cast_precision_loss)] // tiny counts
-                let content = strips as f32 * layout.pitch() - STRIP_GAP;
-                let scrolls = content > viewport;
-                // Strips wider than compact always fit without scrolling.
-                if layout.width > STRIP_WIDTH {
-                    assert!(!scrolls, "{panel_width} px, {strips} strips");
-                }
-                // Scrolling shows only whole strips.
-                if scrolls {
-                    let whole = (viewport + STRIP_GAP) / layout.pitch();
-                    assert!((whole - whole.round()).abs() < 1e-3, "{whole}");
-                }
-            }
-        }
-        // Twenty strips in a 1100 px dock: compact strips, eleven visible.
-        let layout = strip_layout(Vec2::new(1_100.0, 600.0), 20, false);
-        assert!((layout.width - STRIP_WIDTH).abs() < f32::EPSILON);
-        let room = 1_100.0 - 2.0 * layout.pitch();
-        assert!((whole_strips_width(room, 20, layout.pitch()) - (10.0 * 90.0 - 6.0)).abs() < 0.01);
-    }
-
-    #[test]
-    fn fine_scales_keep_the_coarse_marks_in_order() {
-        let positions: Vec<f32> = FINE_FADER_TICKS
-            .iter()
-            .map(|(mdb, _)| fader_position(*mdb))
-            .collect();
-        assert!(positions.windows(2).all(|pair| pair[0] > pair[1]));
-        assert!(FINE_METER_TICKS_DB.windows(2).all(|pair| pair[0] > pair[1]));
-        for tick in FADER_TICKS {
-            assert!(FINE_FADER_TICKS.contains(&tick), "{tick:?}");
-        }
-        for db in METER_TICKS_DB {
-            assert!(FINE_METER_TICKS_DB.contains(&db), "{db}");
-        }
-        // A tall meter labels every fine mark; a short one keeps the ends.
-        let tall = labelled_meter_ticks(&FINE_METER_TICKS_DB, 0.0, 800.0, METER_LABEL_SPACING);
-        assert_eq!(tall.len(), FINE_METER_TICKS_DB.len());
-        // The meter well grows with its bars.
-        assert!(meter_width(2, 10.0) > meter_width(2, 5.0));
-        assert!((meter_width(2, 5.0) - 22.0).abs() < f32::EPSILON);
     }
 }

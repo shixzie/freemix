@@ -22,11 +22,11 @@ use fm_model::{
     AudioBus, CropRect, Input, InputAudioStripState, InputBalanceBasisPoints, InputDelaySamples,
     InputGainMilliDb, InputKind, Layer, LayerEffect, LayerGeometry, MainMix, MixFeed,
     MixFeedHistory, MixSelection, Project, ProjectSettings, RecorderSlot as ModelRecorderSlot,
-    RectMask, RenderSource, ResolvedInput, Rgba8 as ModelRgba8, Rotation, SceneLayerError,
-    SimulatedAudio, SimulatedInput, SimulatedVideo, SolidColor, SourceRef, SourceResolver,
-    SrtPassphrase, StartupPolicy, StingerAudioPolicy as ModelStingerAudioPolicy, StingerConfig,
-    StingerMissingMediaFallback, StingerSlotNumber, StreamEndpoint, StreamKey, StreamProtocol,
-    StreamTarget, StreamTargetId,
+    RectMask, RenderSource, ResolvedInput, Rgba8 as ModelRgba8, Rotation, SceneFlattenMode,
+    SceneLayerError, SimulatedAudio, SimulatedInput, SimulatedVideo, SolidColor, SourceRef,
+    SourceResolver, SrtPassphrase, StartupPolicy, StingerAudioPolicy as ModelStingerAudioPolicy,
+    StingerConfig, StingerMissingMediaFallback, StingerSlotNumber, StreamEndpoint, StreamKey,
+    StreamProtocol, StreamTarget, StreamTargetId,
 };
 use fm_persistence::validate_asset_uri;
 use fm_persistence::{
@@ -382,6 +382,9 @@ pub fn run(command: Command) -> AppResult<()> {
         }
         Command::SceneRemove { path, scene } => remove_scene(&path, scene_id(scene)?)?,
         Command::SceneRename { path, scene, name } => rename_scene(&path, scene_id(scene)?, name)?,
+        Command::SceneFlatten { path, scene, mode } => {
+            set_scene_flatten(&path, scene_id(scene)?, mode)?;
+        }
         Command::SceneLayerAdd {
             path,
             scene,
@@ -1889,6 +1892,36 @@ pub fn run(command: Command) -> AppResult<()> {
         } => remote::execute(
             address,
             fm_protocol::CommandPayload::SetSafeAreaGuides { guides },
+            key,
+            expected_revision,
+        )?,
+        Command::RemoteScopeMonitor { address } => remote::scope_monitor(address)?,
+        Command::RemoteScopeMonitorSet {
+            address,
+            settings,
+            key,
+            expected_revision,
+        } => remote::execute(
+            address,
+            fm_protocol::CommandPayload::SetScopeMonitor { settings },
+            key,
+            expected_revision,
+        )?,
+        Command::RemoteSceneFlatten { address, scene } => {
+            remote::scene_flatten(address, scene_id(scene)?)?;
+        }
+        Command::RemoteSceneFlattenSet {
+            address,
+            scene,
+            mode,
+            key,
+            expected_revision,
+        } => remote::execute(
+            address,
+            fm_protocol::CommandPayload::SetSceneFlatten {
+                scene: fm_protocol::WireSceneId::from_domain(scene_id(scene)?),
+                flatten: mode,
+            },
             key,
             expected_revision,
         )?,
@@ -3617,6 +3650,36 @@ pub fn run(command: Command) -> AppResult<()> {
             width,
             height,
         } => render(&path, &output, width, height)?,
+        Command::ScopeRender {
+            path,
+            output,
+            width,
+            height,
+        } => scope_render(&path, &output, width, height)?,
+        Command::ScopeMonitor { path } => {
+            let stored = inspect_stored_project(&path)?;
+            println!(
+                "scope-monitor={}",
+                stored.project().scope_monitor().tokens()
+            );
+        }
+        Command::ScopeMonitorSet { path, settings } => {
+            let store = ProjectStore::new(&path)?;
+            let stored = load_stored_project(&path)?;
+            let mut project = stored.project().clone();
+            project.set_scope_monitor(settings);
+            let configured = StoredProject::from_project_with_complete_runtime_state(
+                project,
+                stored.runtime_routing(),
+                stored.runtime_manual_transitions(),
+                stored.runtime_fade_to_black(),
+                stored.runtime_overlays().clone(),
+                stored.position(),
+                stored.idempotency_receipts().to_vec(),
+            )?;
+            store.save(&configured)?;
+            println!("scope-monitor={}", settings.tokens());
+        }
         Command::Demo { path, output } => demo(&path, output.as_deref())?,
         Command::ProjectExportBundle {
             source,
@@ -5010,6 +5073,12 @@ fn stream_target(spec: &StreamSpec) -> AppResult<StreamTarget> {
             .map_err(|error| AppFailure(error.to_string()))?,
         None => target,
     };
+    let target = match spec.srt_mode {
+        Some(mode) => target
+            .with_srt_mode(mode)
+            .map_err(|error| AppFailure(error.to_string()))?,
+        None => target,
+    };
     // The passphrase is a secret: the typed error names no text.
     let passphrase = spec
         .srt_passphrase
@@ -5272,6 +5341,24 @@ fn rename_scene(path: &Path, scene: SceneId, name: String) -> AppResult<()> {
     let stored = load_stored_project(path)?;
     let mut project = stored.project().clone();
     project.rename_scene(scene, name)?;
+    let configured = StoredProject::from_project_with_complete_runtime_state(
+        project,
+        stored.runtime_routing(),
+        stored.runtime_manual_transitions(),
+        stored.runtime_fade_to_black(),
+        stored.runtime_overlays().clone(),
+        stored.position(),
+        stored.idempotency_receipts().to_vec(),
+    )?;
+    ProjectStore::new(path)?.save(&configured)?;
+    print_status(&load_engine(path)?);
+    Ok(())
+}
+
+fn set_scene_flatten(path: &Path, scene: SceneId, mode: SceneFlattenMode) -> AppResult<()> {
+    let stored = load_stored_project(path)?;
+    let mut project = stored.project().clone();
+    project.set_scene_flatten_mode(scene, mode)?;
     let configured = StoredProject::from_project_with_complete_runtime_state(
         project,
         stored.runtime_routing(),
@@ -7589,7 +7676,11 @@ pub(crate) fn simulated_pipeline(
     Ok(pipeline)
 }
 
-fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> {
+fn render_program_frame(
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> AppResult<(ImageFrame, fm_types::InputId)> {
     let project = inspect_engine(path)?;
     let engine = &project.engine;
     let realized = engine.realized_switcher();
@@ -7660,12 +7751,99 @@ fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> 
         fm_compositor::ROUTED_GUIDE_COLOR,
     )
     .map_err(|error| AppFailure(format!("cannot draw the routed safe-area guides: {error}")))?;
+    Ok((frame, realized.program()))
+}
+
+fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> {
+    let (frame, program) = render_program_frame(path, width, height)?;
     write_title_frame(output, &frame)?;
     println!(
         "rendered {}x{} Program input {} to {}",
         width,
         height,
-        engine.realized_switcher().program(),
+        program,
+        output.display()
+    );
+    Ok(())
+}
+
+fn scope_monitor_config(path: &Path) -> AppResult<fm_scopes::ScopeMonitorConfig> {
+    let stored = inspect_stored_project(path)?;
+    let settings = stored.project().scope_monitor();
+    if settings.point != fm_types::ScopeMonitorPoint::Program {
+        return Err(AppFailure(
+            "scope-render renders the Program frame; the persisted monitoring point must be program"
+                .into(),
+        )
+        .into());
+    }
+    let mut selection = fm_scopes::MonitorScopeSelection::none();
+    if settings.scopes[0] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Waveform);
+    }
+    if settings.scopes[1] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Parade);
+    }
+    if settings.scopes[2] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Vectorscope);
+    }
+    if settings.scopes[3] {
+        let _ = selection.insert(fm_scopes::MonitorScopeKind::Histogram);
+    }
+    let split = settings
+        .split
+        .map(|split| {
+            fm_scopes::ScopeSplitView::new(
+                match split.orientation {
+                    fm_types::ScopeSplitOrientation::Horizontal => {
+                        fm_scopes::SplitOrientation::Horizontal
+                    }
+                    fm_types::ScopeSplitOrientation::Vertical => {
+                        fm_scopes::SplitOrientation::Vertical
+                    }
+                },
+                split.video_basis_points,
+                split.scope_basis_points,
+            )
+        })
+        .transpose()
+        .map_err(|error| AppFailure(format!("scope split is invalid: {error}")))?;
+    fm_scopes::ScopeMonitorConfig {
+        point: fm_scopes::MonitoringPoint::Program,
+        scopes: selection,
+        split,
+        cadence_frames: settings.cadence_frames,
+        ..fm_scopes::ScopeMonitorConfig::default()
+    }
+    .validate()
+    .map_err(|error| AppFailure(format!("scope monitor configuration is invalid: {error}")))?;
+    Ok(fm_scopes::ScopeMonitorConfig {
+        point: fm_scopes::MonitoringPoint::Program,
+        scopes: selection,
+        split,
+        cadence_frames: settings.cadence_frames,
+        ..fm_scopes::ScopeMonitorConfig::default()
+    })
+}
+
+fn scope_render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> {
+    let (frame, program) = render_program_frame(path, width, height)?;
+    let config = scope_monitor_config(path)?;
+    let monitor = fm_scopes::ScopeMonitor::new(config)
+        .map_err(|error| AppFailure(format!("scope monitor configuration is invalid: {error}")))?;
+    let report = monitor
+        .analyse(0, &frame)
+        .ok_or_else(|| AppFailure("scope monitor skipped the Program frame".into()))?;
+    let sheet = fm_scopes::render_scope_report(&report)
+        .map_err(|error| AppFailure(format!("scope render failed: {error}")))?;
+    write_title_frame(output, &sheet)?;
+    println!(
+        "rendered {}x{} scope sheet from {}x{} Program input {} to {}",
+        sheet.width(),
+        sheet.height(),
+        frame.width(),
+        frame.height(),
+        program,
         output.display()
     );
     Ok(())
@@ -8031,7 +8209,11 @@ fn print_stream_targets(project: &Project) {
         // encrypted, never the passphrase.
         let srt = target.srt_latency_ms().map_or_else(String::new, |latency| {
             format!(
-                " srt_latency_ms={latency} passphrase={}",
+                " srt_latency_ms={latency} srt_mode={} passphrase={}",
+                target
+                    .srt_mode()
+                    .unwrap_or(fm_types::network_stream::StreamMode::Caller)
+                    .token(),
                 if target.srt_passphrase().is_some() {
                     "yes"
                 } else {
@@ -8209,8 +8391,12 @@ fn format_key_kind(key: fm_model::LayerKey) -> String {
 fn print_scenes(project: &Project) {
     for scene in project.scenes() {
         let background = scene.background;
+        let flatten = match project.scene_flatten_mode(scene.id) {
+            SceneFlattenMode::Auto => String::new(),
+            SceneFlattenMode::Precompose => " flatten=precompose".to_owned(),
+        };
         println!(
-            "scene id={} name={:?} background=rgba({},{},{},{}) layers={}",
+            "scene id={} name={:?} background=rgba({},{},{},{}) layers={}{flatten}",
             scene.id,
             scene.name,
             background.red,
@@ -8534,8 +8720,8 @@ Usage:
   freemix-cli output-rename <show.freemix> <existing-output-id> <name>
   freemix-cli output-startup <show.freemix> <existing-output-id> <stopped|reconcile-desired-state>
   freemix-cli output-remove <show.freemix> <existing-output-id>
-  freemix-cli stream-add <show.freemix> <nonzero-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)]
-  freemix-cli stream-update <show.freemix> <existing-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)]
+  freemix-cli stream-add <show.freemix> <nonzero-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)] [--srt-mode <caller|listener|rendezvous> (srt:// only)]
+  freemix-cli stream-update <show.freemix> <existing-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)] [--srt-mode <caller|listener|rendezvous> (srt:// only)]
   freemix-cli stream-remove <show.freemix> <existing-stream-id>
   freemix-cli stream-start <show.freemix> <existing-stream-id>
   freemix-cli stream-stop <show.freemix> <existing-stream-id>
@@ -8547,9 +8733,10 @@ Usage:
       (100..=300000), each later one doubles up to max_ms, and after
       1..=10000 undelivered attempts it gives up (`none` retries forever);
       the default is 250:2000:40, printed by `streams` as reconnect=...
-      An srt:// destination connects as a caller with --srt-latency-ms
-      (default 120) and, with --srt-passphrase, AES encryption; `streams`
-      prints srt_latency_ms=... passphrase=yes|no, never the passphrase.
+      An srt:// destination connects in --srt-mode caller|listener|rendezvous
+      (default caller) with --srt-latency-ms (default 120) and, with
+      --srt-passphrase, AES encryption; `streams` prints srt_latency_ms=...,
+      srt_mode=..., passphrase=yes|no, never the passphrase.
       stream-update replaces the whole configuration, passphrase included.
   freemix-cli record-start <show.freemix> [--recorder <1|2>]
   freemix-cli record-stop <show.freemix> [--recorder <1|2>]
@@ -8580,6 +8767,7 @@ Usage:
   freemix-cli scene-background <show.freemix> <scene-id> <premultiplied-red:0..=255> <premultiplied-green:0..=255> <premultiplied-blue:0..=255> <alpha:0..=255>
   freemix-cli scene-remove <show.freemix> <existing-scene-id>
   freemix-cli scene-rename <show.freemix> <existing-scene-id> <scene-name>
+  freemix-cli scene-flatten <show.freemix> <existing-scene-id> <auto|precompose>
   freemix-cli scene-layer-add <show.freemix> <scene-id> <source-input-id> <z-order> <layer-name>
   freemix-cli scene-layer-add-scene <show.freemix> <target-scene-id> <source-scene-id> <z-order> <layer-name>
   freemix-cli scene-layer-remove <show.freemix> <scene-id> <zero-based-layer-index>
@@ -8974,11 +9162,12 @@ Usage:
   freemix-cli remote-stream-retry <127.0.0.1:port> <running-stream-id> [--key <key>] [--expect <revision>]
   freemix-cli remote-stream-start-all <127.0.0.1:port> [--key <key>] [--expect <revision>]
   freemix-cli remote-stream-stop-all <127.0.0.1:port> [--key <key>] [--expect <revision>]
-  freemix-cli remote-stream-set <127.0.0.1:port> <nonzero-stream-id> [--name <name>] [--protocol rtmp|rtmps|srt|hls|omt] [--endpoint <host/app|host:port|/abs/dir or full URL>] [--backup-endpoint <endpoint> | --clear-backup-endpoint] [--output <id>] [--bitrate-kbps <1000..=100000>] [--startup stopped|reconcile] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--stream-key <key> | --clear-stream-key] [--srt-latency-ms <20..=8000>] [--srt-passphrase <passphrase> | --clear-srt-passphrase] [--key <key>] [--expect <revision>]
+  freemix-cli remote-stream-set <127.0.0.1:port> <nonzero-stream-id> [--name <name>] [--protocol rtmp|rtmps|srt|hls|omt] [--endpoint <host/app|host:port|/abs/dir or full URL>] [--backup-endpoint <endpoint> | --clear-backup-endpoint] [--output <id>] [--bitrate-kbps <1000..=100000>] [--startup stopped|reconcile] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--stream-key <key> | --clear-stream-key] [--srt-latency-ms <20..=8000>] [--srt-mode <caller|listener|rendezvous>] [--srt-passphrase <passphrase> | --clear-srt-passphrase] [--key <key>] [--expect <revision>]
       Adds or reconfigures a destination of a stopped stream. A new one needs
       --name, --protocol (or a full endpoint URL), --endpoint and --output;
-      for an existing one every omitted option keeps the daemon's value and
-      an omitted stream key or SRT passphrase is kept. Neither is printed.
+      for an existing one every omitted option keeps the daemon's value
+      (including an SRT destination's latency and mode) and an omitted stream
+      key or SRT passphrase is kept. Neither secret is printed.
   freemix-cli remote-stream-remove <127.0.0.1:port> <stopped-stream-id> [--key <key>] [--expect <revision>]
   freemix-cli remote-streams <127.0.0.1:port>
       Lists each destination's configuration (URL without key, key=yes|no)
@@ -8986,6 +9175,17 @@ Usage:
   freemix-cli remote-record-start <127.0.0.1:port> [--recorder <1|2>] [--key <key>] [--expect <revision>]
   freemix-cli remote-record-stop <127.0.0.1:port> [--recorder <1|2>] [--key <key>] [--expect <revision>]
   freemix-cli render <show.freemix> <output.ppm> [--width <px>] [--height <px>]
+  freemix-cli scope-render <show.freemix> <output.ppm|png> [--width <px>] [--height <px>]
+  freemix-cli scope-monitor <show.freemix>
+  freemix-cli scope-monitor-set <show.freemix> <point>;<scopes>;<split>;<cadence>
+  freemix-cli remote-scope-monitor <127.0.0.1:port>
+  freemix-cli remote-scope-monitor-set <127.0.0.1:port> <point>;<scopes>;<split>;<cadence> [--key <key>] [--expect <revision>]
+      Prints or replaces the show's persisted scope monitor session.
+  freemix-cli remote-scene-flatten <127.0.0.1:port> <scene>
+  freemix-cli remote-scene-flatten-set <127.0.0.1:port> <scene> <auto|precompose> [--key <key>] [--expect <revision>]
+      Prints or replaces one scene's authored flatten mode (SW-018).
+      Renders the Program frame at the requested size and writes a deterministic
+      scope sheet (waveform, RGB parade, vectorscope, histogram) for monitoring.
   freemix-cli demo <show.freemix> [output.ppm]
   freemix-cli project-export-bundle <source.freemix> <destination.freemix> [--progress] [--cancel-file <path>]
   freemix-cli project-from-template <template.freemix> <destination.freemix> --name <name>

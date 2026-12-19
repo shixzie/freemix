@@ -21,19 +21,73 @@ use egui::{CentralPanel, Event, Frame, Key, Margin, Modifiers, Panel, Stroke, Ui
 use fm_protocol::{
     AudioMetersMessage, AudioPluginStatusRequest, CommandPayload, LiveInputSource,
     ManualTransitionKind, ManualTransitionPosition, MonitorImage, MultiviewFrameImage,
-    MultiviewFrameRequest, RecorderRealizedState, RecorderStatusSample, ReplayPreviewRequest,
-    ScenePreviewRequest, StreamStatusMessage, TitlePreviewImage, TitlePreviewRequest,
-    WireOverlayChannelId, WireRecorderSlot, WireStingerSlotId, WireStreamTargetId,
+    MultiviewFrameRequest, RecorderStatusSample, ReplayPreviewRequest, ScenePreviewRequest,
+    StreamStatusMessage, TitlePreviewImage, TitlePreviewRequest, WireOverlayChannelId,
+    WireStingerSlotId, WireStreamTargetId,
 };
 use fm_protocol::{
     AutoTransitionKind, MediaOperation, OverlayTransitionKind, TransitionFavoriteStatus,
 };
 use fm_types::{InputId, OutputId};
+use fm_ui_model::device_workflow::{
+    ConsoleActionContext, ConsoleIntent, DeviceFeedbackState, ExternalDeviceAction, ExternalIntent,
+    ExternalResolutionContext,
+};
+pub use fm_ui_model::fade_to_black::{
+    FadeToBlackAvailability, FadeToBlackGate, FadeToBlackIntent, fade_to_black_availability,
+};
 use fm_ui_model::grade_editor::GradeCommand;
 use fm_ui_model::i18n::{Locale, Msg};
+pub use fm_ui_model::input_workflow::{
+    InputGate, InputIntent, InputMoveDirection, InputRefusal, InputUsage, InputWorkflowState,
+    MAX_LIVE_INPUTS, allocate_input_ids, check_input_lifecycle,
+    coalesce_adjacent as coalesce_adjacent_input, input_move_payload, input_usage,
+    next_free_input_id,
+};
+pub use fm_ui_model::manual_transition::{
+    ManualTransitionAvailability, ManualTransitionGate, ManualTransitionIntent, TBarGesture,
+    manual_transition_availability,
+};
 use fm_ui_model::meter_ballistics;
+pub use fm_ui_model::output_workflow::{
+    OutputGate, OutputIntent, OutputRefusal, RecorderSlotState, RecordingAction,
+    RecordingAvailability, RecordingSlotAvailability, RecordingState, StreamRowAvailability,
+    StreamTargetIntent, StreamWorkflowState, StreamingAvailability,
+};
+pub use fm_ui_model::overlay_workflow::{
+    MAX_OVERLAY_QUEUE_DEPTH, MAX_OVERLAY_TRANSITION_DURATION_FRAMES,
+    MIN_OVERLAY_TRANSITION_DURATION_FRAMES, OVERLAY_CHANNEL_COUNT, OverlayChannelAvailability,
+    OverlayGate, OverlayIntent, OverlayRefusal, coalesce_adjacent as coalesce_adjacent_overlay,
+    desired_overlay, desired_overlay_output_included, next_overlay_border, next_overlay_position,
+    overlay_channel_availability, overlay_queue_depth_valid, overlay_queue_has_room,
+    preview_source, queue_depth, queued_sources, realized_overlay, toggle_intent,
+};
+pub use fm_ui_model::playback_workflow::{
+    MAX_PLAYLIST_SCHEDULE_FRAMES, MediaAction, MediaIntent, MediaListIntent, PageIntent,
+    PlaybackAvailability, PlaybackContext, PlaybackGate, PlaybackIntent, PlaybackRefusal,
+    PlaylistEdit, SlideshowWindowIntent, coalesce_adjacent as coalesce_adjacent_playback,
+};
 use fm_ui_model::title_editor::{TitleAccess, TitleCommand};
+pub use fm_ui_model::title_workflow::{
+    CrawlValidationError, MAX_CRAWL_DOCUMENT_BYTES, MAX_CRAWL_TEXT_CHARS, MAX_CRAWL_TEXTS,
+    MAX_REQUEST_ID_BYTES, MAX_SCOREBOARD_ENTRIES, MAX_SCOREBOARD_KEY_BYTES,
+    MAX_SCOREBOARD_TEXT_CHARS, MAX_SCOREBOARD_VALUE_BYTES, MAX_SUPERSEDED_PREVIEWS,
+    MAX_TITLE_ROW_BYTES, MAX_TITLE_ROW_CURSOR_BYTES, MAX_TITLE_ROW_CURSOR_ROWS,
+    MAX_TITLE_ROW_FIELD_BYTES, MAX_TITLE_ROW_VALUE_BYTES, MAX_TITLE_ROW_VALUES, ObservedTitle,
+    ObservedTitleField, PendingTitleRead, ScoreboardEntryError, ScoreboardInitError,
+    ScoreboardTeamField, TitleAvailability, TitleCommandKind, TitleCursorError, TitleGate,
+    TitleIntent, TitlePreviewAnswer, TitlePreviewError, TitlePreviewTicket, TitleRefusal,
+    TitleRequest, TitleRequestKind, TitleRowError, TitleState,
+    coalesce_adjacent as coalesce_adjacent_title, request_id_is_valid, title_on_air,
+    validate_crawl_document, validate_crawl_texts, validate_scoreboard_entries,
+    validate_scoreboard_team_texts, validate_title_cursor_rows, validate_title_preview_request,
+    validate_title_row, validate_title_row_cursor_operation,
+};
 use fm_ui_model::{ClientView, ManualTransitionStatus, ProjectState, StreamStatus, SwitcherState};
+pub use fm_ui_model::{
+    ControlGate, ControlPermission, ReconnectStatus, Refusal, SessionPermissions,
+    StudioConnectionStatus, SwitchingIntent, switching_availability,
+};
 
 pub mod animation_timeline;
 mod bundle_ops;
@@ -79,14 +133,18 @@ mod outputs;
 mod overlay_status;
 mod overlays;
 mod panels;
+mod pixel_sampler;
 mod playlist;
 mod preferences;
 mod preset_files;
 mod project_switch;
 mod recorder_tracks;
+#[allow(dead_code)]
+// Replay lamp helpers remain for replay_ui's own tests; device lamps use fm_ui_model.
 mod replay_ui;
 pub mod safe_areas;
 mod scene_designer;
+mod scopes_window;
 mod screen_capture_ui;
 mod scripts;
 mod secondary_mixes;
@@ -133,18 +191,17 @@ pub use edit_history::{
     edit_history_availability, edit_lock_summary, input_edit_lock_reason, padlock_toggle,
     stinger_edit_lock_reason,
 };
-pub use fade_to_black::{FadeToBlackAvailability, FadeToBlackGate, fade_to_black_availability};
+pub use fm_ui_model::ConsoleLayout;
 pub use hid_bindings::{HidBindings, HidInput, HidTrigger, MAX_HID_BINDINGS};
 pub use input_catalogue::{
-    CatalogueAvailability, CatalogueRefusal, CatalogueRequest, MAX_LIVE_INPUTS, NewInputKind,
+    CatalogueAvailability, CatalogueRefusal, CatalogueRequest, NewInputKind,
     add_input_availability, catalogue_refusal_code, catalogue_refusal_message, input_name_problem,
-    input_usage_reason, next_free_input_id, remove_input_availability, suggested_input_name,
+    input_usage_reason, remove_input_availability, suggested_input_name,
 };
 pub use live_lan::{live_lan_block_reason, live_lan_set_intent};
 pub use media_transport::{
     MEDIA_SPEEDS, media_settings_block, media_transport_block, speed_label as media_speed_label,
 };
-pub use menu::ConsoleLayout;
 pub use midi_bindings::{
     MAX_MIDI_BINDINGS, MidiBindings, MidiControlKind, MidiFeedback, MidiInput, MidiTrigger,
     MidiValueTarget,
@@ -175,8 +232,8 @@ pub use studio_animation::{ANIMATION_SHORTCUT, TitleAnimationRefusal};
 pub use studio_color::{COLOR_SHORTCUT, GradeLutFile, GradeLutRequest, GradeRefusal};
 pub use titles::TitleUpdate;
 pub use transitions::{
-    T_BAR_KEY_STEP_BASIS_POINTS, TBarGesture, manual_kind_for, next_overlay_transition,
-    t_bar_intents, t_bar_key_gesture,
+    T_BAR_KEY_STEP_BASIS_POINTS, manual_kind_for, next_overlay_transition, t_bar_intents,
+    t_bar_key_gesture,
 };
 pub use user_shortcuts::{
     ImportRefusal as ShortcutImportRefusal, ShortcutIntent, fire_block as user_shortcut_fire_block,
@@ -184,29 +241,9 @@ pub use user_shortcuts::{
 };
 pub use web_access::{web_access_block_reason, web_access_intent};
 
+pub use fm_ui_model::mixer::InputAudioStripUpdate;
+
 use theme::{border_color, graphite_color, panel_color};
-
-/// Changed controls for one input's Master audio strip.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct InputAudioStripUpdate {
-    pub gain_millidb: Option<i32>,
-    pub balance_basis_points: Option<i32>,
-    /// Mono source position (AU-001).
-    pub pan_basis_points: Option<i32>,
-    pub muted: Option<bool>,
-    pub soloed: Option<bool>,
-    pub follow_video: Option<bool>,
-    pub delay_samples: Option<u32>,
-    /// Master and each aux bus the strip feeds, with its level and tap
-    /// (AU-002, Protocol 2.130).
-    pub sends: Option<fm_types::audio_bus::AudioSends>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum InputMoveDirection {
-    Up,
-    Down,
-}
 
 /// Operator actions emitted by [`StudioShell`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -306,6 +343,11 @@ pub enum StudioIntent {
     /// Protocol 2.173); a padlocked, undoable project edit.
     SetSafeAreaGuides {
         guides: fm_protocol::WireSafeAreaGuides,
+    },
+    /// Replaces the persisted scope monitor session (SW-010, Protocol
+    /// 2.192); a padlocked, undoable project edit.
+    SetScopeMonitor {
+        settings: fm_protocol::WireScopeMonitorSettings,
     },
     /// Updates changed Master-strip controls on one input.
     SetInputAudioStrip {
@@ -479,12 +521,9 @@ pub enum StudioIntent {
     Replay(fm_protocol::ReplayOperation),
     /// One highlight reel command (OR-013).
     Reel(fm_protocol::ReelOperation),
-    /// Selects an input on the Preview bus.
-    SelectPreview(InputId),
-    /// Performs an immediate Cut transition.
-    Cut,
-    /// Performs a Fade transition with a duration in frames.
-    Fade { duration_frames: u32 },
+    /// A toolkit-free Preview, Cut or Fade intent
+    /// ([`fm_ui_model::switching::SwitchingIntent`]).
+    Switching(SwitchingIntent),
     /// Performs an `AlphaFade` transition with a duration in frames.
     AlphaFade { duration_frames: u32 },
     /// Performs a horizontal Slide transition with a duration in frames.
@@ -549,10 +588,11 @@ pub enum StudioIntent {
     },
     /// Performs a Wipe transition with a duration in frames.
     Wipe { duration_frames: u32 },
-    /// Fades realized Program video and audio to black or back to live.
-    FadeToBlack { active: bool, duration_frames: u32 },
-    /// Toggles Fade-to-Black from the latest confirmed desired target.
-    ToggleFadeToBlack { duration_frames: u32 },
+    /// Fades realized Program video and audio to black or back to live, or
+    /// toggles from the latest confirmed desired target.
+    FadeToBlack(FadeToBlackIntent),
+    /// Starts, moves, commits or cancels a manual T-bar transition.
+    ManualTransition(ManualTransitionIntent),
     /// Starts or stops the configured program recorder.
     Recording(RecordingAction),
     /// Starts, stops, or retries one configured stream target.
@@ -584,14 +624,6 @@ pub enum StudioIntent {
     },
     /// Clears one configured Stinger slot.
     RemoveStinger { slot: WireStingerSlotId },
-    /// Starts a held manual Fade, Wipe, `AlphaFade`, or Slide transition.
-    StartManualTransition { kind: ManualTransitionKind },
-    /// Sets the exact manual-transition position in basis points.
-    SetManualTransitionPosition { position: ManualTransitionPosition },
-    /// Commits the active manual transition at its current direction.
-    CommitManualTransition,
-    /// Cancels the active manual transition and restores its starting routing.
-    CancelManualTransition,
     /// Reverts the shared history's top project edit, which must be the edit
     /// first accepted at `expected_edit` (the one the operator saw).
     Undo { expected_edit: u64 },
@@ -716,21 +748,110 @@ pub enum StudioIntent {
 }
 
 impl StudioIntent {
+    /// Selects an input on the Preview bus.
+    #[must_use]
+    pub const fn select_preview(input: InputId) -> Self {
+        Self::Switching(SwitchingIntent::SelectPreview(input))
+    }
+
+    /// Performs an immediate Cut transition.
+    #[must_use]
+    pub const fn cut() -> Self {
+        Self::Switching(SwitchingIntent::Cut)
+    }
+
+    /// Performs a Fade transition with a duration in frames.
+    #[must_use]
+    pub const fn fade(duration_frames: u32) -> Self {
+        Self::Switching(SwitchingIntent::Fade { duration_frames })
+    }
+
+    /// Requests an explicit Fade-to-Black target.
+    #[must_use]
+    pub const fn fade_to_black(active: bool, duration_frames: u32) -> Self {
+        Self::FadeToBlack(FadeToBlackIntent::Set {
+            active,
+            duration_frames,
+        })
+    }
+
+    /// Toggles Fade-to-Black from the latest confirmed desired target.
+    #[must_use]
+    pub const fn toggle_fade_to_black(duration_frames: u32) -> Self {
+        Self::FadeToBlack(FadeToBlackIntent::Toggle { duration_frames })
+    }
+
+    /// Starts a held manual transition of `kind`.
+    #[must_use]
+    pub const fn start_manual_transition(kind: ManualTransitionKind) -> Self {
+        Self::ManualTransition(ManualTransitionIntent::Start { kind })
+    }
+
+    /// Sets the exact manual-transition position.
+    #[must_use]
+    pub const fn set_manual_transition_position(position: ManualTransitionPosition) -> Self {
+        Self::ManualTransition(ManualTransitionIntent::SetPosition { position })
+    }
+
+    /// Commits the active manual transition.
+    #[must_use]
+    pub const fn commit_manual_transition() -> Self {
+        Self::ManualTransition(ManualTransitionIntent::Commit)
+    }
+
+    /// Cancels the active manual transition.
+    #[must_use]
+    pub const fn cancel_manual_transition() -> Self {
+        Self::ManualTransition(ManualTransitionIntent::Cancel)
+    }
+
+    /// The Fade-to-Black intent this carries, if any.
+    #[must_use]
+    pub const fn fade_to_black_intent(&self) -> Option<FadeToBlackIntent> {
+        match self {
+            Self::FadeToBlack(intent) => Some(*intent),
+            _ => None,
+        }
+    }
+
+    /// The manual-transition intent this carries, if any.
+    #[must_use]
+    pub const fn manual_transition_intent(&self) -> Option<ManualTransitionIntent> {
+        match self {
+            Self::ManualTransition(intent) => Some(*intent),
+            _ => None,
+        }
+    }
+
+    /// The toolkit-free switching intent this carries, if any.
+    #[must_use]
+    pub const fn switching(&self) -> Option<SwitchingIntent> {
+        match self {
+            Self::Switching(intent) => Some(*intent),
+            _ => None,
+        }
+    }
+
+    /// Wraps one toolkit-free switching intent.
+    #[must_use]
+    pub const fn from_switching(intent: SwitchingIntent) -> Self {
+        Self::Switching(intent)
+    }
+
     /// The intent with `selected` as its fire's selected input (RC-004),
     /// in place of any it names, when it is a shortcut fire or a cue GO or
     /// arm (an OSC message naming its own selection). Other intents are
     /// unchanged.
     #[must_use]
     pub fn with_selected_input(mut self, selected: InputId) -> Self {
-        if let Self::Shortcut(ShortcutIntent::Fire { targets, .. })
-        | Self::Cue(CueIntent::Control {
-            operation:
-                fm_protocol::CueOperation::Go { targets, .. }
-                | fm_protocol::CueOperation::Arm { targets, .. },
-            ..
-        }) = &mut self
-        {
-            targets.selected = Some(fm_protocol::WireInputId::from_domain(selected));
+        match &mut self {
+            Self::Shortcut(intent) => {
+                fm_ui_model::selection::set_shortcut_selection(selected, intent);
+            }
+            Self::Cue(intent) => {
+                fm_ui_model::selection::set_cue_selection(selected, intent);
+            }
+            _ => {}
         }
         self
     }
@@ -741,6 +862,206 @@ impl StudioIntent {
         match self {
             Self::Title(command) => Some(command.request),
             _ => None,
+        }
+    }
+}
+
+impl From<FadeToBlackIntent> for StudioIntent {
+    fn from(intent: FadeToBlackIntent) -> Self {
+        Self::FadeToBlack(intent)
+    }
+}
+
+impl From<ManualTransitionIntent> for StudioIntent {
+    fn from(intent: ManualTransitionIntent) -> Self {
+        Self::ManualTransition(intent)
+    }
+}
+
+impl From<InputIntent> for StudioIntent {
+    fn from(intent: InputIntent) -> Self {
+        match intent {
+            InputIntent::Move { input, direction } => Self::MoveInput { input, direction },
+            InputIntent::Rename { input, name } => Self::RenameInput { input, name },
+            InputIntent::Freeze { input, frozen } => Self::SetInputFreeze { input, frozen },
+            InputIntent::CaptureStill { input } => Self::CaptureFrozenStill { input },
+            InputIntent::VideoDelay { input, frames } => Self::SetInputVideoDelay { input, frames },
+            InputIntent::RequestAliasEffects { input } => Self::RequestAliasEffects { input },
+            InputIntent::SetAliasEffects { input, effects } => {
+                Self::SetAliasEffects { input, effects }
+            }
+            InputIntent::Add {
+                input,
+                name,
+                source,
+            } => Self::AddInput {
+                input,
+                name,
+                source,
+            },
+            InputIntent::Remove { input } => Self::RemoveInput { input },
+            InputIntent::Lifecycle(operation) => Self::InputLifecycle(operation),
+            InputIntent::PickScreenCapture { input } => Self::PickScreenCapture { input },
+            InputIntent::PageNavigate { input, navigation } => {
+                Self::PageNavigate { input, navigation }
+            }
+            InputIntent::MediaList { input, operation } => Self::MediaList { input, operation },
+            InputIntent::RequestCaptureDevices => Self::RequestCaptureDevices,
+            InputIntent::RequestSystemAudioDevices => Self::RequestSystemAudioDevices,
+            InputIntent::RequestScreenCaptureTargets => Self::RequestScreenCaptureTargets,
+            InputIntent::InputThumbnails { enabled } => Self::InputThumbnails { enabled },
+        }
+    }
+}
+
+impl From<OverlayIntent> for StudioIntent {
+    fn from(intent: OverlayIntent) -> Self {
+        match intent {
+            OverlayIntent::TakeOverlay { channel, source } => Self::TakeOverlay { channel, source },
+            OverlayIntent::UpdateOverlay { channel, source } => {
+                Self::UpdateOverlay { channel, source }
+            }
+            OverlayIntent::OverlayOff { channel } => Self::OverlayOff { channel },
+            OverlayIntent::CycleOverlayTransition {
+                channel,
+                duration_frames,
+            } => Self::CycleOverlayTransition {
+                channel,
+                duration_frames,
+            },
+            OverlayIntent::SetOverlayTransition {
+                channel,
+                transition,
+                duration_frames,
+            } => Self::SetOverlayTransition {
+                channel,
+                transition,
+                duration_frames,
+            },
+            OverlayIntent::CycleOverlayPosition { channel } => {
+                Self::CycleOverlayPosition { channel }
+            }
+            OverlayIntent::CycleOverlayBorder { channel } => Self::CycleOverlayBorder { channel },
+            OverlayIntent::QueueOverlay { channel, source } => {
+                Self::QueueOverlay { channel, source }
+            }
+            OverlayIntent::TakeNextOverlay { channel } => Self::TakeNextOverlay { channel },
+            OverlayIntent::ToggleOverlayOutput { channel, output } => {
+                Self::ToggleOverlayOutput { channel, output }
+            }
+        }
+    }
+}
+
+impl From<MediaIntent> for StudioIntent {
+    fn from(intent: MediaIntent) -> Self {
+        Self::Media {
+            input: intent.input,
+            operation: intent.action.operation(),
+        }
+    }
+}
+
+impl From<PageIntent> for StudioIntent {
+    fn from(intent: PageIntent) -> Self {
+        Self::PageNavigate {
+            input: intent.input,
+            navigation: intent.navigation,
+        }
+    }
+}
+
+impl From<MediaListIntent> for StudioIntent {
+    fn from(intent: MediaListIntent) -> Self {
+        Self::MediaList {
+            input: intent.input,
+            operation: intent.operation,
+        }
+    }
+}
+
+impl From<TitleIntent> for StudioIntent {
+    fn from(intent: TitleIntent) -> Self {
+        match intent {
+            TitleIntent::SetTitleRow {
+                input,
+                base_revision,
+                require,
+                values,
+                keep_live,
+            } => Self::SetTitleRow {
+                input,
+                base_revision,
+                require,
+                values,
+                keep_live,
+            },
+            TitleIntent::RequestTitlePreviewState { input } => {
+                Self::RequestTitlePreviewState { input }
+            }
+            TitleIntent::StageTitlePreview {
+                input,
+                values,
+                policy,
+            } => Self::StageTitlePreview {
+                input,
+                values,
+                policy,
+            },
+            TitleIntent::CommitTitlePreview {
+                input,
+                base_revision,
+                require,
+            } => Self::CommitTitlePreview {
+                input,
+                base_revision,
+                require,
+            },
+            TitleIntent::DiscardTitlePreview { input } => Self::DiscardTitlePreview { input },
+            TitleIntent::TitleRowCursor { input, operation } => {
+                Self::TitleRowCursor { input, operation }
+            }
+            TitleIntent::RequestScoreboardState { input } => Self::RequestScoreboardState { input },
+            TitleIntent::InitScoreboard {
+                input,
+                preset,
+                home_name,
+                home_abbreviation,
+                away_name,
+                away_abbreviation,
+            } => Self::InitScoreboard {
+                input,
+                preset,
+                home_name,
+                home_abbreviation,
+                away_name,
+                away_abbreviation,
+            },
+            TitleIntent::ScoreboardAction {
+                input,
+                expected_revision,
+                entries,
+            } => Self::ScoreboardAction {
+                input,
+                expected_revision,
+                entries,
+            },
+            TitleIntent::RequestCrawlState { input } => Self::RequestCrawlState { input },
+            TitleIntent::SetCrawlTexts { input, texts } => Self::SetCrawlTexts { input, texts },
+            TitleIntent::SetCrawlDocument { input, document } => {
+                Self::SetCrawlDocument { input, document }
+            }
+            TitleIntent::SetTitleFieldExposure {
+                input,
+                field,
+                exposed,
+            } => Self::SetTitleFieldExposure {
+                input,
+                field,
+                exposed,
+            },
+            TitleIntent::TitlePreview(request) => Self::TitlePreview(request),
+            TitleIntent::TitleAnimation(payload) => Self::TitleAnimation(payload),
         }
     }
 }
@@ -767,167 +1088,13 @@ pub enum ExternalStudioAction {
     CancelManualTransition,
 }
 
-/// Native studio connection lifecycle as presented to an operator.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum StudioConnectionStatus {
-    /// The native process is starting its control client.
-    #[default]
-    Launching,
-    /// A transport connection is being established.
-    Connecting,
-    /// State is connected but not yet current.
-    Synchronizing,
-    /// State is current and operator controls are available.
-    Ready,
-    /// Reconnection is delayed by retry backoff.
-    Backoff,
-    /// No control connection is present.
-    Disconnected,
-    /// Connection or synchronization failed.
-    Failed,
-    /// The peer did not select the exact current protocol.
-    ProtocolMismatch,
-}
+pub use fm_ui_model::toast_queue::TerminalUncertaintyNotice;
 
-impl StudioConnectionStatus {
-    /// Returns the compact uppercase label used in the studio header.
-    #[must_use]
-    pub const fn operator_label(self) -> &'static str {
-        match self {
-            Self::Launching => Msg::ConnLaunching.en(),
-            Self::Connecting => Msg::ConnConnecting.en(),
-            Self::Synchronizing => Msg::ConnSynchronizing.en(),
-            Self::Ready => Msg::ConnReady.en(),
-            Self::Backoff => Msg::ConnBackoff.en(),
-            Self::Disconnected => Msg::ConnDisconnected.en(),
-            Self::Failed => Msg::ConnFailed.en(),
-            Self::ProtocolMismatch => Msg::ConnProtocolMismatch.en(),
-        }
-    }
-
-    /// Returns whether this connection state permits production controls.
-    #[must_use]
-    pub const fn controls_enabled(self) -> bool {
-        matches!(self, Self::Ready)
-    }
-}
-
-/// Owned render input for a terminally uncertain command.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TerminalUncertaintyNotice {
-    pub command_id: String,
-    pub received_command_id: String,
-}
-
-/// Reconnect backoff facts shown while the control connection retries.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReconnectStatus {
-    /// One-based reconnect attempt number.
-    pub attempt: u32,
-    /// Delay before the next attempt in milliseconds.
-    pub delay_ms: u64,
-}
-
-/// One recorder track map's file layout (AU-010).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecorderTrackLayout {
-    /// One WAV carrying every track's channels in map order.
-    Interleaved,
-    /// One WAV per track.
-    SplitPerTrack,
-}
-
-/// Whether a track session is recording, finished, or failed.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecorderTrackRecordingState {
-    Recording,
-    Stopped,
-    Failed,
-    Recovered,
-}
-
-/// One live track WAV file.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecorderTrackFileState {
-    Open,
-    Closed,
-    Failed,
-    Recovered,
-    Lost,
-}
-
-/// One live track file reported by the daemon.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackFileView {
-    pub path: String,
-    pub bytes: u64,
-    pub state: RecorderTrackFileState,
-}
-
-/// The daemon's live track-file status for one recorder slot.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackStatusView {
-    pub state: RecorderTrackRecordingState,
-    pub files: Vec<RecorderTrackFileView>,
-}
-
-/// A bus a recorder track can take a channel from.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub enum RecorderTrackBus {
-    Master,
-    /// Aux bus A through G, numbered 1 through 7.
-    Aux(u8),
-}
-
-/// One bus channel in a recorder track, in output channel order.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct RecorderTrackSource {
-    pub bus: RecorderTrackBus,
-    pub channel: u16,
-}
-
-/// The project's authored track-file rollover limits (AU-010).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct RecorderTrackLimitsView {
-    /// Close a track file after this many seconds of audio.
-    pub max_seconds: Option<u32>,
-    /// Close a track file before its data reaches this many bytes.
-    pub max_bytes: Option<u64>,
-}
-
-/// The project's authored track loudness metadata (AU-010), in hundredths of
-/// LUFS, LU, and dBTP.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct RecorderTrackLoudnessView {
-    pub integrated_lufs: i16,
-    pub range_lu: i16,
-    pub max_true_peak_dbtp: i16,
-    pub max_momentary_lufs: i16,
-    pub max_short_term_lufs: i16,
-}
-
-/// One recorded track in a recorder track map.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackView {
-    pub name: String,
-    /// Channels in this track.
-    pub channels: u16,
-    /// Typed source channels in output order.
-    pub source_refs: Vec<RecorderTrackSource>,
-    /// Source labels in channel order, such as `master 0` or `aux A 1`.
-    pub sources: Vec<String>,
-}
-
-/// A recorder slot's authored track map, as the console displays it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RecorderTrackMapView {
-    /// One-based recorder slot.
-    pub slot: u8,
-    pub layout: RecorderTrackLayout,
-    pub tracks: Vec<RecorderTrackView>,
-    /// Total channels across every track.
-    pub channels: u16,
-}
+pub use fm_ui_model::recorder_track_workflow::{
+    RecorderTrackBus, RecorderTrackFileState, RecorderTrackFileView, RecorderTrackLayout,
+    RecorderTrackLimitsView, RecorderTrackLoudnessView, RecorderTrackMapView,
+    RecorderTrackRecordingState, RecorderTrackSource, RecorderTrackStatusView, RecorderTrackView,
+};
 
 /// One frozen input's exported PNG (SW-016, Protocol 2.164): the daemon
 /// wrote it into its bundle and named it by asset URI.
@@ -994,6 +1161,9 @@ pub struct StudioUiState {
     /// The daemon's latest utilization and alerts (`health_status`,
     /// RC-015). `None` when the daemon reports none.
     pub health: Option<Box<fm_protocol::HealthStatusMessage>>,
+    /// The latest scope monitor analysis report (`scope_report`, SW-010,
+    /// Protocol 2.193). `None` until the daemon reports one.
+    pub scope_report: Option<fm_protocol::ScopeReportMessage>,
     /// Every project production clock's latest reading (SW-013), in name
     /// order. Empty until the daemon answers.
     pub clocks: Vec<fm_protocol::ProductionClockStatus>,
@@ -1141,6 +1311,39 @@ pub struct StudioUiState {
 }
 
 impl StudioUiState {
+    /// The session permissions carried by this UI state.
+    #[must_use]
+    pub const fn permissions(&self) -> SessionPermissions {
+        SessionPermissions {
+            select_preview: self.can_select_preview,
+            transition: self.can_transition,
+            control_audio: self.can_control_audio,
+            edit_project: self.can_edit_project,
+        }
+    }
+
+    /// The toolkit-free control gate for the current connection and view.
+    #[must_use]
+    pub const fn control_gate(&self) -> ControlGate {
+        ControlGate::from_switcher(
+            self.connection_status,
+            self.view.as_ref(),
+            self.permissions(),
+        )
+    }
+
+    /// The toolkit-free Fade-to-Black gate for the current session.
+    #[must_use]
+    pub const fn fade_to_black_gate(&self) -> FadeToBlackGate {
+        FadeToBlackGate::from_control(self.control_gate())
+    }
+
+    /// The toolkit-free manual T-bar gate for the current session.
+    #[must_use]
+    pub const fn manual_transition_gate(&self) -> ManualTransitionGate {
+        ManualTransitionGate::from_control(self.control_gate())
+    }
+
     /// The keys of the console key profile this console answers.
     #[must_use]
     pub fn console_keymap(&self) -> &ConsoleKeymap {
@@ -1183,6 +1386,7 @@ impl StudioUiState {
             recorder_track_error: None,
             source_sync: None,
             health: None,
+            scope_report: None,
             clocks: Vec::new(),
             clocks_error: None,
             project_recovery: None,
@@ -1284,69 +1488,52 @@ impl StudioUiState {
 /// The daemon's fixed number of independently controllable recorder slots.
 pub const RECORDER_SLOT_COUNT: usize = 2;
 
-/// Recording operator actions emitted by the compact recording panel.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RecordingAction {
-    /// Starts the addressed configured program recorder.
-    Start(WireRecorderSlot),
-    /// Stops the addressed configured program recorder.
-    Stop(WireRecorderSlot),
-}
-
-impl RecordingAction {
-    /// The recorder slot this action addresses.
-    #[must_use]
-    pub const fn recorder(self) -> WireRecorderSlot {
-        match self {
-            Self::Start(recorder) | Self::Stop(recorder) => recorder,
-        }
-    }
-
-    /// Whether this action starts (`true`) or stops the addressed recorder.
-    #[must_use]
-    pub const fn starts(self) -> bool {
-        matches!(self, Self::Start(_))
-    }
-
-    const fn slot_index(self) -> usize {
-        self.recorder().get() as usize - 1
-    }
+/// Projects the UI state's recorder fields into the toolkit-free
+/// [`RecordingState`] the output gate resolves against.
+#[must_use]
+pub(crate) fn recording_state(state: &StudioUiState) -> RecordingState {
+    RecordingState::new(core::array::from_fn(|index| {
+        RecorderSlotState::new(
+            state.recording_desired[index],
+            state.recording_pending[index],
+            state.recorder_realized[index]
+                .as_ref()
+                .map(|sample| sample.realized),
+        )
+    }))
 }
 
 /// Whether the daemon reports recorder slot `slot` (zero-based) as having no
 /// output configured.
 #[must_use]
-pub const fn recorder_unconfigured(state: &StudioUiState, slot: usize) -> bool {
-    slot < RECORDER_SLOT_COUNT
-        && matches!(
-            &state.recorder_realized[slot],
-            Some(sample) if matches!(sample.realized, RecorderRealizedState::Unavailable)
-        )
+pub fn recorder_unconfigured(state: &StudioUiState, slot: usize) -> bool {
+    slot < RECORDER_SLOT_COUNT && recording_state(state).slots[slot].unconfigured()
 }
 
 /// Validates one requested recording action against the session gates and the
 /// addressed slot's authoritative desired flag, returning it only when the
 /// current state permits exactly that action.
 #[must_use]
-pub const fn recording_action(
+pub fn recording_action(
     state: &StudioUiState,
     requested: RecordingAction,
 ) -> Option<RecordingAction> {
-    let slot = requested.slot_index();
-    // A slot the daemon reports unconfigured has nowhere to record to; it
-    // can still be stopped if a start was requested anyway.
-    let unconfigured = requested.starts() && recorder_unconfigured(state, slot);
-    let enabled = state.connection_status.controls_enabled()
-        && state.view.is_some()
-        && state.can_transition
-        && !state.recording_pending[slot]
-        && !unconfigured;
-    match (enabled, state.recording_desired[slot], requested) {
-        (true, false, RecordingAction::Start(_)) | (true, true, RecordingAction::Stop(_)) => {
-            Some(requested)
-        }
-        _ => None,
-    }
+    crate::stream_control::output_gate(state)
+        .resolve_recording(&recording_state(state), requested)
+        .ok()
+}
+
+/// Why `requested` is unavailable, or the current-state text when it is
+/// allowed (matching the existing disabled-tooltip call sites).
+#[must_use]
+pub(crate) fn recording_unavailable_reason(
+    state: &StudioUiState,
+    requested: RecordingAction,
+) -> &'static str {
+    crate::stream_control::output_gate(state)
+        .resolve_recording(&recording_state(state), requested)
+        .err()
+        .map_or(Msg::ReasonStateDisallows.en(), OutputRefusal::english)
 }
 
 /// Pure transition-control availability derived from one UI state.
@@ -1413,71 +1600,49 @@ pub struct TransitionGate {
 impl TransitionGate {
     #[must_use]
     pub const fn from_state(state: &StudioUiState) -> Self {
+        let gate = state.control_gate();
         Self {
-            connection_status: state.connection_status,
-            has_view: state.view.is_some(),
-            can_transition: state.can_transition,
-            manual_transition_in_flight: match &state.view {
-                Some(view) => manual_transition_in_flight(view.switcher),
-                None => false,
-            },
-            transition_in_flight: match &state.view {
-                Some(view) => view.switcher.bus_change_in_flight(),
-                None => false,
-            },
+            connection_status: gate.connection,
+            has_view: gate.has_view,
+            can_transition: gate.permissions.transition,
+            manual_transition_in_flight: gate.manual_transition_in_flight,
+            transition_in_flight: gate.transition_in_flight,
         }
     }
-}
 
-/// Pure manual T-bar control availability derived from replicated state and session gates.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ManualTransitionAvailability {
-    pub start: bool,
-    pub alpha_fade_start_exposed: bool,
-    pub active_controls: bool,
-}
-
-/// Session and replicated-state gates for manual T-bar controls.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // independent session and state gates
-pub struct ManualTransitionGate {
-    pub connection_status: StudioConnectionStatus,
-    pub has_view: bool,
-    pub can_transition: bool,
-    pub manual_transition_in_flight: bool,
-    /// A timed transition (or a scheduled take) the daemon accepted is
-    /// still being realized: Cut, transitions, Preview selection, and a
-    /// T-bar start are refused until it ends (Protocol 2.86).
-    pub transition_in_flight: bool,
-}
-
-impl ManualTransitionGate {
+    /// The model gate this adapter represents.
     #[must_use]
-    pub const fn from_state(state: &StudioUiState) -> Self {
-        Self {
-            connection_status: state.connection_status,
-            has_view: state.view.is_some(),
-            can_transition: state.can_transition,
-            manual_transition_in_flight: match &state.view {
-                Some(view) => manual_transition_in_flight(view.switcher),
-                None => false,
+    pub const fn control_gate(self) -> ControlGate {
+        ControlGate {
+            connection: self.connection_status,
+            has_view: self.has_view,
+            permissions: SessionPermissions {
+                select_preview: true,
+                transition: self.can_transition,
+                control_audio: false,
+                edit_project: false,
             },
-            transition_in_flight: match &state.view {
-                Some(view) => view.switcher.bus_change_in_flight(),
-                None => false,
-            },
+            manual_transition_in_flight: self.manual_transition_in_flight,
+            transition_in_flight: self.transition_in_flight,
         }
     }
+}
+
+#[cfg(test)]
+const fn manual_transition_in_flight(switcher: SwitcherState) -> bool {
+    matches!(
+        switcher.desired_manual_transition,
+        ManualTransitionStatus::Active(_)
+    ) || matches!(
+        switcher.realized_manual_transition,
+        ManualTransitionStatus::Active(_)
+    )
 }
 
 /// Computes transition availability without drawing or dispatching intents.
 #[must_use]
 pub const fn transition_availability(gate: TransitionGate) -> TransitionAvailability {
-    let base = gate.connection_status.controls_enabled()
-        && gate.has_view
-        && gate.can_transition
-        && !gate.manual_transition_in_flight
-        && !gate.transition_in_flight;
+    let base = gate.control_gate().transition_available();
     TransitionAvailability {
         base: TransitionBaseAvailability {
             basic: base,
@@ -1492,25 +1657,51 @@ pub const fn transition_availability(gate: TransitionGate) -> TransitionAvailabi
     }
 }
 
-const fn manual_transition_in_flight(switcher: SwitcherState) -> bool {
-    matches!(
-        switcher.desired_manual_transition,
-        ManualTransitionStatus::Active(_)
-    ) || matches!(
-        switcher.realized_manual_transition,
-        ManualTransitionStatus::Active(_)
-    )
-}
-
 pub(crate) const fn preview_selection_available(
     gate: TransitionGate,
     can_select_preview: bool,
 ) -> bool {
-    gate.connection_status.controls_enabled()
-        && gate.has_view
-        && can_select_preview
-        && !gate.manual_transition_in_flight
-        && !gate.transition_in_flight
+    ControlGate {
+        connection: gate.connection_status,
+        has_view: gate.has_view,
+        permissions: SessionPermissions {
+            select_preview: can_select_preview,
+            transition: gate.can_transition,
+            control_audio: false,
+            edit_project: false,
+        },
+        manual_transition_in_flight: gate.manual_transition_in_flight,
+        transition_in_flight: gate.transition_in_flight,
+    }
+    .preview_available()
+}
+
+/// Maps one Studio external action onto the shared device workflow action.
+const fn external_device_action(action: ExternalStudioAction) -> ExternalDeviceAction {
+    match action {
+        ExternalStudioAction::SelectPreview(number) => ExternalDeviceAction::SelectPreview(number),
+        ExternalStudioAction::Cut => ExternalDeviceAction::Cut,
+        ExternalStudioAction::Fade => ExternalDeviceAction::Fade,
+        ExternalStudioAction::AlphaFade => ExternalDeviceAction::AlphaFade,
+        ExternalStudioAction::Slide => ExternalDeviceAction::Slide,
+        ExternalStudioAction::Zoom => ExternalDeviceAction::Zoom,
+        ExternalStudioAction::Wipe => ExternalDeviceAction::Wipe,
+        ExternalStudioAction::FadeToBlack { active } => {
+            ExternalDeviceAction::FadeToBlack { active }
+        }
+        ExternalStudioAction::StartManualTransition(effect) => {
+            ExternalDeviceAction::StartManualTransition(effect)
+        }
+        ExternalStudioAction::SetManualTransitionPosition(position) => {
+            ExternalDeviceAction::SetManualTransitionPosition(position)
+        }
+        ExternalStudioAction::CommitManualTransition => {
+            ExternalDeviceAction::CommitManualTransition
+        }
+        ExternalStudioAction::CancelManualTransition => {
+            ExternalDeviceAction::CancelManualTransition
+        }
+    }
 }
 
 /// Converts one external action using the latest replicated state and current operator gates.
@@ -1521,123 +1712,48 @@ pub fn external_intent(
     transition_duration_frames: u32,
     fade_to_black_duration_frames: u32,
 ) -> Option<StudioIntent> {
-    let gate = TransitionGate::from_state(state);
-    let transition = transition_availability(gate).basic();
-    match action {
-        ExternalStudioAction::SelectPreview(number) => state
+    let context = ExternalResolutionContext {
+        inputs: state.view.as_ref().map(|view| view.inputs.as_slice()),
+        desired_fade_to_black: state
             .view
             .as_ref()
-            .and_then(|view| view.inputs.get(usize::from(number.checked_sub(1)?)))
-            .copied()
-            .filter(|_| preview_selection_available(gate, state.can_select_preview))
-            .map(StudioIntent::SelectPreview),
-        ExternalStudioAction::Cut if transition => Some(StudioIntent::Cut),
-        ExternalStudioAction::Fade if transition => Some(StudioIntent::Fade {
-            duration_frames: transition_duration_frames,
-        }),
-        ExternalStudioAction::AlphaFade if transition => Some(StudioIntent::AlphaFade {
-            duration_frames: transition_duration_frames,
-        }),
-        ExternalStudioAction::Slide if transition => Some(StudioIntent::Slide {
-            duration_frames: transition_duration_frames,
-        }),
-        ExternalStudioAction::Zoom if transition => Some(StudioIntent::Zoom {
-            duration_frames: transition_duration_frames,
-        }),
-        ExternalStudioAction::Wipe if transition => Some(StudioIntent::Wipe {
-            duration_frames: transition_duration_frames,
-        }),
-        ExternalStudioAction::FadeToBlack { active } => {
-            let desired = state
-                .view
-                .as_ref()
-                .map(|view| view.switcher.desired_fade_to_black);
-            let availability =
-                fade_to_black_availability(FadeToBlackGate::from_state(state), desired);
-            let allowed = if active {
-                availability.to_black
-            } else {
-                availability.to_live
-            };
-            (allowed && !gate.manual_transition_in_flight).then_some(StudioIntent::FadeToBlack {
-                active,
-                duration_frames: fade_to_black_duration_frames,
-            })
-        }
-        ExternalStudioAction::StartManualTransition(_)
-        | ExternalStudioAction::SetManualTransitionPosition(_)
-        | ExternalStudioAction::CommitManualTransition
-        | ExternalStudioAction::CancelManualTransition => {
-            let desired = state
-                .view
-                .as_ref()
-                .map_or(ManualTransitionStatus::Inactive, |view| {
-                    view.switcher.desired_manual_transition
-                });
-            let available = manual_transition_availability(
-                ManualTransitionGate::from_state(state),
-                matches!(desired, ManualTransitionStatus::Active(_)),
-            );
-            let gesture = match action {
-                ExternalStudioAction::StartManualTransition(effect) => {
-                    TBarGesture::Start(manual_kind_for(effect, transition_duration_frames)?)
-                }
-                ExternalStudioAction::SetManualTransitionPosition(position) => {
-                    if !available.active_controls {
-                        return None;
-                    }
-                    // A controller always sends its lever position, even
-                    // one the replica already shows.
-                    return Some(StudioIntent::SetManualTransitionPosition { position });
-                }
-                ExternalStudioAction::CommitManualTransition => TBarGesture::Commit,
-                _ => TBarGesture::Cancel,
-            };
-            t_bar_intents(desired, available, gesture).pop()
-        }
-        _ => None,
-    }
+            .map(|view| view.switcher.desired_fade_to_black),
+        desired_manual_transition: state
+            .view
+            .as_ref()
+            .map_or(ManualTransitionStatus::Inactive, |view| {
+                view.switcher.desired_manual_transition
+            }),
+        transition_duration_frames,
+        fade_to_black_duration_frames,
+    };
+    let intent = fm_ui_model::device_workflow::resolve_external_action(
+        state.control_gate(),
+        context,
+        external_device_action(action),
+    )
+    .ok()?;
+    Some(match intent {
+        ExternalIntent::Switching(intent) => StudioIntent::from_switching(intent),
+        ExternalIntent::Transition {
+            kind,
+            duration_frames,
+        } => match kind {
+            AutoTransitionKind::AlphaFade => StudioIntent::AlphaFade { duration_frames },
+            AutoTransitionKind::Slide => StudioIntent::Slide { duration_frames },
+            AutoTransitionKind::Zoom => StudioIntent::Zoom { duration_frames },
+            AutoTransitionKind::Wipe => StudioIntent::Wipe { duration_frames },
+            kind => StudioIntent::Transition {
+                kind,
+                duration_frames,
+            },
+        },
+        ExternalIntent::FadeToBlack(intent) => StudioIntent::from(intent),
+        ExternalIntent::ManualTransition(intent) => StudioIntent::from(intent),
+    })
 }
 
-/// Section of the keyboard shortcuts reference.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ShortcutGroup {
-    Switching,
-    Transitions,
-    Editing,
-    InputBank,
-    Cues,
-    Output,
-    Windows,
-    Console,
-}
-
-impl ShortcutGroup {
-    /// Every group in reference order.
-    pub(crate) const ALL: [Self; 8] = [
-        Self::Switching,
-        Self::Transitions,
-        Self::Editing,
-        Self::InputBank,
-        Self::Cues,
-        Self::Output,
-        Self::Windows,
-        Self::Console,
-    ];
-
-    pub(crate) const fn title(self) -> &'static str {
-        match self {
-            Self::Console => Msg::ShortcutGroupConsole.en(),
-            Self::Switching => Msg::ShortcutGroupSwitching.en(),
-            Self::Transitions => Msg::ShortcutGroupTransitions.en(),
-            Self::Editing => Msg::ShortcutGroupEditing.en(),
-            Self::InputBank => Msg::ShortcutGroupInputBank.en(),
-            Self::Cues => Msg::ShortcutGroupCues.en(),
-            Self::Output => Msg::ShortcutGroupOutput.en(),
-            Self::Windows => Msg::ShortcutGroupWindows.en(),
-        }
-    }
-}
+pub(crate) use fm_ui_model::keymap::ShortcutGroup;
 
 /// One entry of the keyboard shortcuts reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1934,12 +2050,9 @@ pub(crate) const STUDIO_SHORTCUTS: [ShortcutEntry; 45] = [
 /// Whether a key press toggles the keyboard reference: `?` (any Shift
 /// state, so it works on layouts where `?` needs Shift) or a bare F1.
 pub(crate) fn help_key(key: Key, modifiers: Modifiers) -> bool {
-    let plain = !(modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd);
-    match key {
-        Key::Questionmark => plain,
-        Key::F1 => modifiers.is_none(),
-        _ => false,
-    }
+    crate::keymap::model_key(key).is_some_and(|key| {
+        fm_ui_model::keymap::help_key(key, crate::keymap::model_modifiers(modifiers))
+    })
 }
 
 /// The T-bar the console keys drive: the replicated desired manual
@@ -1952,155 +2065,91 @@ struct TBarKeys {
 }
 
 /// The intent one continuous MIDI control sends for `target`: its value
-/// maps onto the target's range.
-fn value_intent(state: &StudioUiState, target: MidiValueTarget, input: MidiInput) -> StudioIntent {
-    match target {
-        MidiValueTarget::MonitorLevel => {
-            let muted = state
-                .view
-                .as_ref()
-                .is_some_and(|view| view.audio_mixer.monitor.muted);
-            let gain_millidb = -96_000 + i32::from(input.value) * 120_000 / 127;
-            StudioIntent::AudioMixer(fm_protocol::AudioMixerOperation::SetMonitorLevel {
-                gain_millidb,
-                muted,
-            })
-        }
+/// maps onto the target's range under the shared mixer gate.
+fn value_intent(
+    state: &StudioUiState,
+    target: MidiValueTarget,
+    input: MidiInput,
+) -> Option<StudioIntent> {
+    let monitor_muted = state
+        .view
+        .as_ref()
+        .is_some_and(|view| view.audio_mixer.monitor.muted);
+    let intent = fm_ui_model::device_workflow::resolve_midi_value(
+        state.control_gate(),
+        target,
+        input,
+        monitor_muted,
+    )
+    .ok()?;
+    Some(StudioIntent::AudioMixer(intent.audio_mixer_operation()))
+}
+
+/// The replicated device-feedback state for the console's shared lamps.
+fn device_feedback_state(state: &StudioUiState) -> DeviceFeedbackState {
+    DeviceFeedbackState::from_view_and_replay(state.view.as_ref(), state.replay.as_deref())
+}
+
+/// The shared control gate for a console action, including the Preview
+/// permission the transition adapter does not carry.
+const fn console_control_gate(gate: TransitionGate, can_select_preview: bool) -> ControlGate {
+    ControlGate {
+        connection: gate.connection_status,
+        has_view: gate.has_view,
+        permissions: SessionPermissions {
+            select_preview: can_select_preview,
+            transition: gate.can_transition,
+            control_audio: false,
+            edit_project: false,
+        },
+        manual_transition_in_flight: gate.manual_transition_in_flight,
+        transition_in_flight: gate.transition_in_flight,
     }
 }
 
-/// The 0-127 lamp or motor position one continuous value shows for `state`.
-fn value_feedback(state: &StudioUiState, target: MidiValueTarget) -> Option<u8> {
-    match target {
-        MidiValueTarget::MonitorLevel => {
-            let gain = state.view.as_ref()?.audio_mixer.monitor.gain_millidb;
-            let clamped = gain.clamp(-96_000, 24_000);
-            u8::try_from((clamped + 96_000) * 127 / 120_000).ok()
-        }
-    }
-}
-
-/// The lamp state of one console action: `Some(true)` while it shows an
-/// active state, `Some(false)` while it shows an inactive one, `None` when
-/// the action has no visible state.
-fn action_led(state: &StudioUiState, action: ConsoleAction) -> Option<bool> {
-    let view = state.view.as_ref()?;
-    let input = |n: u8| view.inputs.get(usize::from(n).checked_sub(1)?).copied();
-    match action {
-        ConsoleAction::Preview(n) => input(n).map(|input| input == view.switcher.desired.preview),
-        ConsoleAction::Take(n) | ConsoleAction::QuickPlay(n) => {
-            input(n).map(|input| input == view.switcher.desired.program)
-        }
-        ConsoleAction::FadeToBlack => Some(view.switcher.desired_fade_to_black.target_active),
-        ConsoleAction::Overlay(n) => view
-            .desired_overlays
-            .iter()
-            .find(|overlay| overlay.channel == n)
-            .map(|overlay| overlay.active),
-        ConsoleAction::ReplayPlayPause => {
-            replay_ui::transport_player(state).map(|player| player.playing)
-        }
-        ConsoleAction::ReplayShuttleBack => replay_ui::transport_player(state)
-            .map(|player| player.shuttling && player.rate_milli < 0),
-        ConsoleAction::ReplayShuttleForward => replay_ui::transport_player(state)
-            .map(|player| player.shuttling && player.rate_milli > 0),
-        ConsoleAction::ReplayPlayPauseB => {
-            replay_ui::transport_player_for(state, true).map(|player| player.playing)
-        }
-        ConsoleAction::ReplayShuttleBackB => replay_ui::transport_player_for(state, true)
-            .map(|player| player.shuttling && player.rate_milli < 0),
-        ConsoleAction::ReplayShuttleForwardB => replay_ui::transport_player_for(state, true)
-            .map(|player| player.shuttling && player.rate_milli > 0),
-        ConsoleAction::ReplayLive => replay_ui::transport_player(state).map(|player| player.live),
-        ConsoleAction::ReplayLiveB => {
-            replay_ui::transport_player_for(state, true).map(|player| player.live)
-        }
-        ConsoleAction::ReplayAngle(slot) => replay_ui::angle_active(state, false, slot),
-        ConsoleAction::ReplayAngleB(slot) => replay_ui::angle_active(state, true, slot),
-        ConsoleAction::ReplayPlaySpeed(percent) => {
-            replay_ui::play_speed_active(state, false, percent)
-        }
-        ConsoleAction::ReplayPlaySpeedB(percent) => {
-            replay_ui::play_speed_active(state, true, percent)
-        }
-        _ => None,
-    }
-}
-
-/// What a console action sends, given which controls are available: none
-/// when its control is unavailable or it names no input or favourite.
-#[allow(clippy::too_many_arguments)] // each value gates or parameterizes one action
+/// What a console action sends, resolved by the shared device workflow and
+/// mapped to Studio's intents.
 fn console_action_intents(
     action: ConsoleAction,
-    (preview_available, transition_available): (bool, bool),
-    (inputs, favorites): (&[InputId], &[TransitionFavoriteStatus]),
-    (transition_duration_frames, fade_to_black_duration_frames): (u32, u32),
+    gate: ControlGate,
+    context: ConsoleActionContext<'_>,
     (cue_key, live_key): StateKeys<'_>,
 ) -> Vec<StudioIntent> {
-    let input = |n: u8| inputs.get(usize::from(n).checked_sub(1)?).copied();
-    let fade = StudioIntent::Fade {
-        duration_frames: transition_duration_frames,
+    let Ok(intents) = fm_ui_model::device_workflow::resolve_console_action(gate, action, context)
+    else {
+        return Vec::new();
     };
-    match action {
-        ConsoleAction::Preview(n) if preview_available => input(n)
-            .map(StudioIntent::SelectPreview)
-            .into_iter()
-            .collect(),
-        // vMix's ActiveInput and QuickPlay: Preview, then the take, in that
-        // order on the session.
-        ConsoleAction::Take(n) if preview_available && transition_available => input(n)
-            .map(|input| vec![StudioIntent::SelectPreview(input), StudioIntent::Cut])
-            .unwrap_or_default(),
-        ConsoleAction::QuickPlay(n) if preview_available && transition_available => input(n)
-            .map(|input| vec![StudioIntent::SelectPreview(input), fade])
-            .unwrap_or_default(),
-        ConsoleAction::Cut if transition_available => vec![StudioIntent::Cut],
-        ConsoleAction::Fade if transition_available => vec![fade],
-        ConsoleAction::FadeToBlack if transition_available => {
-            vec![StudioIntent::ToggleFadeToBlack {
-                duration_frames: fade_to_black_duration_frames,
-            }]
+    let mut studio = Vec::new();
+    for intent in intents {
+        match intent {
+            ConsoleIntent::Switching(intent) => studio.push(StudioIntent::from_switching(intent)),
+            ConsoleIntent::Transition {
+                kind,
+                duration_frames,
+            } => studio.push(StudioIntent::Transition {
+                kind,
+                duration_frames,
+            }),
+            ConsoleIntent::Stinger {
+                slot,
+                duration_frames,
+            } => studio.push(StudioIntent::Stinger {
+                slot,
+                duration_frames,
+            }),
+            ConsoleIntent::FadeToBlack(intent) => studio.push(StudioIntent::from(intent)),
+            // GO on the Cues panel's list (RC-017), gated like the panel's keys.
+            ConsoleIntent::CueGo => {
+                studio.extend(cue_key(CueKey::Go).map(StudioIntent::Cue));
+            }
+            // The overlay toggles and replay marks read the session's state,
+            // gated like their panels' keys.
+            ConsoleIntent::OverlayToggle { .. }
+            | ConsoleIntent::Slide { .. }
+            | ConsoleIntent::Replay { .. } => studio.extend(live_key(action)),
         }
-        ConsoleAction::Favorite(n) if transition_available => favorites
-            .get(usize::from(n).saturating_sub(1))
-            .map(|favorite| transitions::favorite_intent(*favorite))
-            .into_iter()
-            .collect(),
-        // GO on the Cues panel's list (RC-017), gated like the panel's keys.
-        ConsoleAction::CueGo if transition_available => cue_key(CueKey::Go)
-            .map(StudioIntent::Cue)
-            .into_iter()
-            .collect(),
-        // The overlay toggles and replay marks read the session's state,
-        // gated like their panels' keys.
-        ConsoleAction::Overlay(_)
-        | ConsoleAction::SlideNext
-        | ConsoleAction::SlidePrevious
-        | ConsoleAction::ReplayMarkIn
-        | ConsoleAction::ReplayMarkOut
-        | ConsoleAction::ReplayCapture
-        | ConsoleAction::ReplayPlayPause
-        | ConsoleAction::ReplayStepBack
-        | ConsoleAction::ReplayStepForward
-        | ConsoleAction::ReplayShuttleBack
-        | ConsoleAction::ReplayShuttleForward
-        | ConsoleAction::ReplayPlayPauseB
-        | ConsoleAction::ReplayStepBackB
-        | ConsoleAction::ReplayStepForwardB
-        | ConsoleAction::ReplayShuttleBackB
-        | ConsoleAction::ReplayShuttleForwardB
-        | ConsoleAction::ReplayLive
-        | ConsoleAction::ReplayLiveB
-        | ConsoleAction::ReplayAngle(_)
-        | ConsoleAction::ReplayAngleB(_)
-        | ConsoleAction::ReplayPlaySpeed(_)
-        | ConsoleAction::ReplayPlaySpeedB(_)
-            if transition_available =>
-        {
-            live_key(action)
-        }
-        _ => Vec::new(),
     }
+    studio
 }
 
 /// What the console keys read from the session: the cue keys' intents
@@ -2309,6 +2358,7 @@ fn studio_shortcuts(
     }
     let preview_available = preview_selection_available(gate, can_select_preview);
     let transition_available = transition_availability(gate).basic();
+    let control = console_control_gate(gate, can_select_preview);
     let manual_available = t_bar.availability.start || t_bar.availability.active_controls;
     if !preview_available && !transition_available && !manual_available {
         return Vec::new();
@@ -2353,9 +2403,13 @@ fn studio_shortcuts(
             }) {
                 let sent = console_action_intents(
                     action,
-                    (preview_available, transition_available),
-                    (inputs, favorites),
-                    durations,
+                    control,
+                    ConsoleActionContext {
+                        inputs,
+                        favorites,
+                        transition_duration_frames: durations.0,
+                        fade_to_black_duration_frames: durations.1,
+                    },
                     (cue_key, live_key),
                 );
                 let handled = !sent.is_empty();
@@ -2381,20 +2435,6 @@ fn studio_shortcuts(
         });
         intents
     })
-}
-
-/// Computes manual T-bar availability without drawing or dispatching intents.
-#[must_use]
-pub fn manual_transition_availability(
-    gate: ManualTransitionGate,
-    active: bool,
-) -> ManualTransitionAvailability {
-    let base = gate.connection_status.controls_enabled() && gate.has_view && gate.can_transition;
-    ManualTransitionAvailability {
-        start: base && !gate.manual_transition_in_flight && !gate.transition_in_flight,
-        alpha_fade_start_exposed: true,
-        active_controls: base && active,
-    }
 }
 
 /// Independent tally facts for one input.
@@ -2575,6 +2615,8 @@ pub struct StudioShell {
     animation: studio_animation::AnimationWindow,
     /// The layer designer and its scene layout drafts (SW-006).
     designer: scene_designer::DesignerWindow,
+    /// The live scope monitor window and its session draft (SW-010).
+    scopes: scopes_window::ScopesWindow,
     /// The Fullscreen outputs dialog and its slot drafts (OR-011).
     display_outputs: display_outputs::DisplayOutputsDialog,
     /// The Outputs panel's two multiview editors (SW-011).
@@ -2805,7 +2847,9 @@ impl StudioShell {
                 continue;
             }
             if let Some(target) = self.key_profiles.midi.value_target(input.trigger) {
-                intents.push(value_intent(state, target, *input));
+                if let Some(intent) = value_intent(state, target, *input) {
+                    intents.push(intent);
+                }
                 continue;
             }
             action_inputs.push(*input);
@@ -2829,26 +2873,10 @@ impl StudioShell {
     /// action has no visible state report nothing.
     #[must_use]
     pub fn midi_feedback(&self, state: &StudioUiState) -> Vec<MidiFeedback> {
-        let mut feedback: Vec<MidiFeedback> = self
-            .key_profiles
-            .midi
-            .bindings()
-            .filter_map(|(trigger, action)| {
-                action_led(state, action).map(|lit| MidiFeedback {
-                    trigger,
-                    value: if lit { 127 } else { 0 },
-                })
-            })
-            .collect();
-        feedback.extend(
-            self.key_profiles
-                .midi
-                .value_bindings()
-                .filter_map(|(trigger, target)| {
-                    value_feedback(state, target).map(|value| MidiFeedback { trigger, value })
-                }),
-        );
-        feedback
+        fm_ui_model::device_workflow::midi_feedback(
+            &self.key_profiles.midi,
+            &device_feedback_state(state),
+        )
     }
 
     /// Tells the console which MIDI controllers the host reads, by name.
@@ -2886,7 +2914,6 @@ impl StudioShell {
 
     /// The intents console action `action` sends now, gated as its key.
     fn console_action(&self, state: &StudioUiState, action: ConsoleAction) -> Vec<StudioIntent> {
-        let gate = TransitionGate::from_state(state);
         let inputs = state
             .view
             .as_ref()
@@ -2899,15 +2926,13 @@ impl StudioShell {
             });
         console_action_intents(
             action,
-            (
-                preview_selection_available(gate, state.can_select_preview),
-                transition_availability(gate).basic(),
-            ),
-            (inputs, favorites),
-            (
-                self.transition_duration_frames,
-                self.fade_to_black_duration_frames,
-            ),
+            state.control_gate(),
+            ConsoleActionContext {
+                inputs,
+                favorites,
+                transition_duration_frames: self.transition_duration_frames,
+                fade_to_black_duration_frames: self.fade_to_black_duration_frames,
+            },
             (&|key| self.cues.key_intent(state, key), &|action| {
                 live_console_intents(state, action)
             }),
@@ -3130,11 +3155,11 @@ impl StudioShell {
 
     /// Uploads the monitor images and keeps their stale lamps ageing.
     fn sync_monitor_images(&mut self, context: &egui::Context, state: &StudioUiState) {
-        self.monitor_textures.sync(context, &state.monitor_images);
+        self.monitor_textures.sync_state(context, state);
         self.thumbnail_textures
             .sync(context, &state.input_thumbnails);
-        self.canvas = monitors::canvas_shape(&state.monitor_images, self.canvas);
-        if state.monitor_images.iter().any(Option::is_some) {
+        self.canvas = self.monitor_textures.canvas_shape(self.canvas);
+        if self.monitor_textures.has_frames() {
             // Frames age into STALE without any new state arriving.
             context.request_repaint_after(monitors::MONITOR_REPAINT_INTERVAL);
         }
@@ -3161,7 +3186,7 @@ impl StudioShell {
         selection::publish(ui.ctx(), self.selected_input);
         self.input_bank_drawn = false;
         let manual_transition_controls = manual_transition_availability(
-            ManualTransitionGate::from_state(state),
+            state.manual_transition_gate(),
             state.view.as_ref().is_some_and(|view| {
                 matches!(
                     view.switcher.desired_manual_transition,
@@ -3204,7 +3229,14 @@ impl StudioShell {
         self.health.observe(state, now);
         if self.layout.show_status_bar {
             // The lamps age with the monitor, meter, and clock repaints.
-            let health = health::health_items(self.locale, state, &self.health, now);
+            let monitor_statuses = self.monitor_textures.statuses(now);
+            let health = health::health_items_with_monitors(
+                self.locale,
+                state,
+                &self.health,
+                now,
+                &monitor_statuses,
+            );
             Panel::bottom("studio-status-bar")
                 .exact_size(26.0)
                 .frame(bar_frame)
@@ -3280,14 +3312,17 @@ impl StudioShell {
     ) {
         // The layer designer's auto key samples them too (SW-008), and a
         // media list card shows its items' pictures (IN-006).
-        let wanted = (self.input_bank_drawn
+        let requested = (self.input_bank_drawn
             || self.designer.open
             || media_list_ui::take_item_thumbnails_drawn(context))
-            && state.connection_status == StudioConnectionStatus::Ready
-            && state.view.is_some();
-        if wanted != self.input_thumbnails_requested {
-            self.input_thumbnails_requested = wanted;
-            intents.push(StudioIntent::InputThumbnails { enabled: wanted });
+            && InputGate::from_control(state.control_gate())
+                .intent_refusal(&InputIntent::InputThumbnails { enabled: true })
+                .is_none();
+        if requested != self.input_thumbnails_requested {
+            self.input_thumbnails_requested = requested;
+            intents.push(StudioIntent::from(InputIntent::InputThumbnails {
+                enabled: requested,
+            }));
         }
     }
 
@@ -3319,7 +3354,7 @@ impl StudioShell {
             }) {
                 self.toasts.acknowledge_refusal(command_id);
             } else {
-                self.toasts.acknowledge_error(state.error.as_ref());
+                self.toasts.acknowledge_error(state.error.as_deref());
             }
         }
         self.toasts.observe(state);
@@ -3417,6 +3452,7 @@ impl Default for StudioShell {
             color: studio_color::ColorWindow::default(),
             animation: studio_animation::AnimationWindow::default(),
             designer: scene_designer::DesignerWindow::default(),
+            scopes: scopes_window::ScopesWindow::default(),
             display_outputs: display_outputs::DisplayOutputsDialog::default(),
             multiview_editor: multiview_ui::MultiviewEditor::default(),
             secondary_mixes: secondary_mixes::SecondaryMixesDialog::default(),
@@ -3477,20 +3513,21 @@ mod tests {
     use fm_protocol::{MonitorFrameOrigin, MonitorTap};
     use fm_protocol::{
         OverlayBorderPreset, OverlayPositionPreset, OverlayTransitionKind, StingerReadiness,
-        StreamRealizedState, StreamStatusSample,
+        StreamRealizedState, StreamStatusSample, WireRecorderSlot,
     };
-    use fm_ui_model::{ActiveManualTransition, BusSelection, ProjectCursor};
+    use fm_ui_model::{ActiveManualTransition, BusSelection, FrameState, ProjectCursor};
 
     use super::*;
     use crate::monitors::monitor_routing;
     use crate::overlays::overlay_update_intent;
     use crate::panels::{
         STREAMS_NONE_CONFIGURED, StingerSlotPresentation, StingerSlotState, latest_stream_sample,
-        recording_status_label, stinger_slot_presentation, stinger_slot_state, stream_row_text,
+        stinger_slot_presentation, stinger_slot_state, stream_row_text,
         streams_show_none_configured,
     };
     use crate::theme::{AMBER, ERROR, PREVIEW, muted_color, routing_color};
     use crate::transitions::{desired_manual_position, manual_transition_label};
+    use fm_ui_model::output_presentation::recording_status_label;
 
     fn input(value: u128) -> InputId {
         InputId::new(NonZeroU128::new(value).unwrap())
@@ -3644,16 +3681,12 @@ mod tests {
         assert_eq!(
             intents,
             vec![
-                StudioIntent::CancelManualTransition,
-                StudioIntent::ToggleFadeToBlack {
-                    duration_frames: fade_to_black_duration,
-                },
-                StudioIntent::Cut,
-                StudioIntent::Fade {
-                    duration_frames: duration,
-                },
-                StudioIntent::SelectPreview(input(11)),
-                StudioIntent::SelectPreview(input(18)),
+                StudioIntent::cancel_manual_transition(),
+                StudioIntent::toggle_fade_to_black(fade_to_black_duration),
+                StudioIntent::cut(),
+                StudioIntent::fade(duration),
+                StudioIntent::select_preview(input(11)),
+                StudioIntent::select_preview(input(18)),
             ]
         );
         assert!(matches!(
@@ -3817,7 +3850,7 @@ mod tests {
         let mut shell = StudioShell::default();
         assert_eq!(
             run(&shell, false),
-            (vec![StudioIntent::CancelManualTransition], 0)
+            (vec![StudioIntent::cancel_manual_transition()], 0)
         );
         // An open menu or context menu closes on Esc instead.
         assert_eq!(run(&shell, true), (Vec::new(), 1));
@@ -4285,11 +4318,13 @@ mod tests {
             assert!(!manual.start);
             assert_eq!(manual.active_controls, desired_active);
         }
-        let fade_to_black = fade_to_black::fade_to_black_availability(
-            fade_to_black::FadeToBlackGate {
+        let fade_to_black = fade_to_black_availability(
+            FadeToBlackGate {
                 connection_status: StudioConnectionStatus::Ready,
                 has_view: true,
                 can_transition: true,
+                manual_transition_in_flight: false,
+                transition_in_flight: false,
             },
             Some(desired_active.desired_fade_to_black),
         );
@@ -4314,9 +4349,7 @@ mod tests {
         assert!(!transition_availability(gate).basic());
         assert!(!transition_availability(gate).wipe);
         assert!(!preview_selection_available(gate, true));
-        assert!(
-            !manual_transition_availability(ManualTransitionGate::from_state(&state), false).start
-        );
+        assert!(!manual_transition_availability(state.manual_transition_gate(), false).start);
         for action in [
             ExternalStudioAction::Cut,
             ExternalStudioAction::Fade,
@@ -4353,7 +4386,7 @@ mod tests {
         assert!(transition_availability(gate).basic());
         assert_eq!(
             external_intent(&state, ExternalStudioAction::Cut, 25, 25),
-            Some(StudioIntent::Cut)
+            Some(StudioIntent::cut())
         );
     }
 
@@ -4422,6 +4455,23 @@ mod tests {
         ));
     }
 
+    fn empty_overlays() -> Vec<fm_ui_model::OverlayStatus> {
+        (1..=8)
+            .map(|channel| fm_ui_model::OverlayStatus {
+                channel,
+                source: None,
+                active: false,
+                opacity: 0,
+                transition: fm_protocol::OverlayTransitionKind::Cut,
+                duration_frames: 1,
+                position: fm_protocol::OverlayPositionPreset::FullFrame,
+                border: fm_protocol::OverlayBorderPreset::None,
+                queued_sources: Vec::new(),
+                included_outputs: Vec::new(),
+            })
+            .collect()
+    }
+
     pub(crate) fn recording_view(recordings: [bool; RECORDER_SLOT_COUNT]) -> ClientView {
         ClientView {
             audio_mixer: fm_protocol::AudioMixerStatus::default(),
@@ -4429,6 +4479,7 @@ mod tests {
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -4478,8 +4529,8 @@ mod tests {
                     desired_active: recordings[1],
                 },
             ],
-            desired_overlays: Vec::new(),
-            realized_overlays: Vec::new(),
+            desired_overlays: empty_overlays(),
+            realized_overlays: empty_overlays(),
             switcher: switcher((1, 1), (1, 1)),
             edit_locks: fm_ui_model::EditLocks::default(),
             edit_history: fm_protocol::EditHistoryStatus::EMPTY,
@@ -5126,14 +5177,12 @@ mod tests {
             }
         );
         assert_eq!(
-            StudioIntent::SelectPreview(input(9)),
-            StudioIntent::SelectPreview(input(9))
+            StudioIntent::select_preview(input(9)),
+            StudioIntent::select_preview(input(9))
         );
-        assert_ne!(StudioIntent::Cut, StudioIntent::Fade { duration_frames: 1 });
+        assert_ne!(StudioIntent::cut(), StudioIntent::fade(1));
         assert_ne!(
-            StudioIntent::Fade {
-                duration_frames: 30
-            },
+            StudioIntent::fade(30),
             StudioIntent::AlphaFade {
                 duration_frames: 30
             }
@@ -5173,39 +5222,20 @@ mod tests {
             }
         );
         assert_ne!(
-            StudioIntent::FadeToBlack {
-                active: true,
-                duration_frames: 30,
-            },
-            StudioIntent::FadeToBlack {
-                active: false,
-                duration_frames: 30,
-            }
+            StudioIntent::fade_to_black(true, 30),
+            StudioIntent::fade_to_black(false, 30)
         );
         assert_eq!(
-            StudioIntent::SetManualTransitionPosition {
-                position: ManualTransitionPosition::START,
-            },
-            StudioIntent::SetManualTransitionPosition {
-                position: ManualTransitionPosition::new(0).unwrap(),
-            }
+            StudioIntent::set_manual_transition_position(ManualTransitionPosition::START),
+            StudioIntent::set_manual_transition_position(ManualTransitionPosition::new(0).unwrap())
         );
         assert_ne!(
-            StudioIntent::SetManualTransitionPosition {
-                position: ManualTransitionPosition::END,
-            },
-            StudioIntent::SetManualTransitionPosition {
-                position: ManualTransitionPosition::new(2_500).unwrap(),
-            }
+            StudioIntent::set_manual_transition_position(ManualTransitionPosition::END),
+            StudioIntent::set_manual_transition_position(
+                ManualTransitionPosition::new(2_500).unwrap()
+            )
         );
-        assert_eq!(
-            StudioIntent::Fade {
-                duration_frames: 30
-            },
-            StudioIntent::Fade {
-                duration_frames: 30
-            }
-        );
+        assert_eq!(StudioIntent::fade(30), StudioIntent::fade(30));
     }
 
     #[test]
@@ -5796,6 +5826,364 @@ mod tests {
         let _output = run_frame(&context, &mut shell, &state);
     }
 
+    #[test]
+    fn monitor_textures_reject_stale_and_duplicate_sequences_without_uploading() {
+        let context = egui::Context::default();
+        let mut shell = StudioShell::default();
+        let mut state = StudioUiState::new(StudioConnectionStatus::Ready);
+        let now = std::time::Instant::now();
+        let mut first = monitor_image(
+            MonitorTap::Program,
+            MonitorFrameOrigin::Simulated,
+            wire(1),
+            (16, 9),
+        );
+        first.sequence = 5;
+        state.monitor_images[MonitorTap::Program.index()] = Some((first.clone(), now));
+
+        let output = run_frame(&context, &mut shell, &state);
+        let program = shell
+            .monitor_textures
+            .texture_id(MonitorTap::Program)
+            .expect("program texture uploaded");
+        let uploads = |output: &egui::FullOutput| {
+            output
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| *id == program)
+                .count()
+        };
+        assert_eq!(uploads(&output), 1);
+
+        let pixels: std::sync::Arc<[u8]> = std::iter::repeat_n([1_u8, 2, 3, 255], 16 * 9)
+            .flatten()
+            .collect::<Vec<_>>()
+            .into();
+        let mut duplicate = first.clone();
+        duplicate.sequence = 4;
+        duplicate.rgba = std::sync::Arc::clone(&pixels);
+        state.monitor_images[MonitorTap::Program.index()] = Some((duplicate, now));
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(uploads(&output), 0);
+        assert_eq!(
+            shell.monitor_textures.texture_id(MonitorTap::Program),
+            Some(program)
+        );
+        let status = shell
+            .monitor_textures
+            .status(MonitorTap::Program, now)
+            .status;
+        assert_eq!(status.state, FrameState::Simulated);
+        assert_eq!(status.sequence, Some(5));
+
+        let mut duplicate = first;
+        duplicate.rgba = pixels;
+        state.monitor_images[MonitorTap::Program.index()] = Some((duplicate, now));
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(uploads(&output), 0);
+        assert_eq!(
+            shell
+                .monitor_textures
+                .status(MonitorTap::Program, now)
+                .status
+                .sequence,
+            Some(5)
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one epoch, disconnect, and reconnect walk
+    fn monitor_textures_invalidate_frames_on_epoch_and_disconnect() {
+        let context = egui::Context::default();
+        let mut shell = StudioShell::default();
+        let view = recording_view([false, false]);
+        let now = std::time::Instant::now();
+        let mut state = StudioUiState::new(StudioConnectionStatus::Ready).with_view(view);
+        state.monitor_images[MonitorTap::Program.index()] = Some((
+            monitor_image(
+                MonitorTap::Program,
+                MonitorFrameOrigin::Simulated,
+                wire(1),
+                (16, 9),
+            ),
+            now,
+        ));
+
+        let _ = run_frame(&context, &mut shell, &state);
+        let first = shell
+            .monitor_textures
+            .texture_id(MonitorTap::Program)
+            .expect("program texture uploaded");
+
+        // A new connection epoch invalidates the lingering old picture.
+        state.view.as_mut().unwrap().cursor.engine.state_epoch = 2;
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(shell.monitor_textures.texture_id(MonitorTap::Program), None);
+        assert!(output.textures_delta.free.contains(&first));
+        assert_eq!(
+            shell
+                .monitor_textures
+                .status(MonitorTap::Program, now)
+                .status
+                .state,
+            FrameState::Unavailable
+        );
+
+        // A frame in the new epoch uploads with its new sequence floor.
+        let mut next = monitor_image(
+            MonitorTap::Program,
+            MonitorFrameOrigin::Native,
+            wire(1),
+            (16, 9),
+        );
+        next.sequence = 1;
+        state.monitor_images[MonitorTap::Program.index()] = Some((next.clone(), now));
+        let _ = run_frame(&context, &mut shell, &state);
+        let second = shell
+            .monitor_textures
+            .texture_id(MonitorTap::Program)
+            .expect("new epoch texture uploaded");
+        assert_eq!(
+            shell
+                .monitor_textures
+                .status(MonitorTap::Program, now)
+                .status
+                .state,
+            FrameState::Current
+        );
+
+        // Losing the connection frees the texture; reconnecting cannot revive
+        // the same lingering frame.
+        state.connection_status = StudioConnectionStatus::Disconnected;
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(shell.monitor_textures.texture_id(MonitorTap::Program), None);
+        assert!(output.textures_delta.free.contains(&second));
+        assert_eq!(
+            shell
+                .monitor_textures
+                .status(MonitorTap::Program, now)
+                .status
+                .state,
+            FrameState::Disconnected
+        );
+        state.connection_status = StudioConnectionStatus::Ready;
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(shell.monitor_textures.texture_id(MonitorTap::Program), None);
+        assert_eq!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| *id == second)
+                .count(),
+            0
+        );
+        assert_eq!(
+            shell
+                .monitor_textures
+                .status(MonitorTap::Program, now)
+                .status
+                .state,
+            FrameState::Unavailable
+        );
+
+        // A fresh frame after reconnect uploads normally.
+        let mut recovered = next;
+        recovered.sequence = 2;
+        recovered.rgba = std::iter::repeat_n([7_u8, 8, 9, 255], 16 * 9)
+            .flatten()
+            .collect::<Vec<_>>()
+            .into();
+        state.monitor_images[MonitorTap::Program.index()] = Some((recovered, now));
+        let _ = run_frame(&context, &mut shell, &state);
+        assert!(
+            shell
+                .monitor_textures
+                .texture_id(MonitorTap::Program)
+                .is_some()
+        );
+        assert_eq!(
+            shell
+                .monitor_textures
+                .status(MonitorTap::Program, now)
+                .status
+                .state,
+            FrameState::Current
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one source-change, late frame, and recovery walk
+    fn monitor_textures_invalidate_source_and_reject_late_old_source_frames() {
+        let context = egui::Context::default();
+        let mut shell = StudioShell::default();
+        let view = recording_view([false, false]);
+        let now = std::time::Instant::now();
+        let mut state = StudioUiState::new(StudioConnectionStatus::Ready).with_view(view);
+        let mut first = monitor_image(
+            MonitorTap::Program,
+            MonitorFrameOrigin::Simulated,
+            wire(1),
+            (16, 9),
+        );
+        first.sequence = 1;
+        state.monitor_images[MonitorTap::Program.index()] = Some((first.clone(), now));
+        let _ = run_frame(&context, &mut shell, &state);
+        let program = shell
+            .monitor_textures
+            .texture_id(MonitorTap::Program)
+            .expect("program texture uploaded");
+
+        // Program now realizes another input; the old stored frame is stale
+        // but remains visible dimmed.
+        state.view.as_mut().unwrap().switcher.realized.program = input(2);
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(
+            shell.monitor_textures.texture_id(MonitorTap::Program),
+            Some(program)
+        );
+        assert_eq!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| *id == program)
+                .count(),
+            0
+        );
+        let expired = shell
+            .monitor_textures
+            .status(MonitorTap::Program, now)
+            .status;
+        assert_eq!(expired.state, FrameState::Stale);
+        assert_eq!(expired.sequence, Some(1));
+
+        // A late frame from the old source is rejected, not uploaded.
+        let mut late = first.clone();
+        late.sequence = 2;
+        late.rgba = std::iter::repeat_n([1_u8, 2, 3, 255], 16 * 9)
+            .flatten()
+            .collect::<Vec<_>>()
+            .into();
+        state.monitor_images[MonitorTap::Program.index()] = Some((late, now));
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| *id == program)
+                .count(),
+            0
+        );
+        assert_eq!(
+            shell
+                .monitor_textures
+                .status(MonitorTap::Program, now)
+                .status
+                .sequence,
+            Some(1)
+        );
+
+        // The new source's frame replaces it and uploads in place.
+        let mut current = first;
+        current.input = wire(2);
+        current.sequence = 2;
+        current.rgba = std::iter::repeat_n([40_u8, 50, 60, 255], 16 * 9)
+            .flatten()
+            .collect::<Vec<_>>()
+            .into();
+        state.monitor_images[MonitorTap::Program.index()] = Some((current, now));
+        let output = run_frame(&context, &mut shell, &state);
+        assert_eq!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| *id == program)
+                .count(),
+            1
+        );
+        assert_eq!(
+            shell.monitor_textures.texture_id(MonitorTap::Program),
+            Some(program)
+        );
+        let live = shell
+            .monitor_textures
+            .status(MonitorTap::Program, now)
+            .status;
+        assert_eq!(live.state, FrameState::Simulated);
+        assert_eq!(live.sequence, Some(2));
+    }
+
+    #[test]
+    fn monitor_textures_bound_pending_uploads_and_reject_oversized_frames() {
+        let context = egui::Context::default();
+        let mut shell = StudioShell {
+            monitor_textures: crate::monitors::MonitorTextures::with_upload_budget(8),
+            ..StudioShell::default()
+        };
+        let mut state = StudioUiState::new(StudioConnectionStatus::Ready);
+        let now = std::time::Instant::now();
+
+        // 3x1 RGBA is 12 bytes, over the 8-byte budget.
+        let oversized = monitor_image(
+            MonitorTap::Program,
+            MonitorFrameOrigin::Simulated,
+            wire(1),
+            (3, 1),
+        );
+        state.monitor_images[MonitorTap::Program.index()] = Some((oversized, now));
+        let _ = run_frame(&context, &mut shell, &state);
+        assert_eq!(shell.monitor_textures.texture_id(MonitorTap::Program), None);
+
+        // Two 2x1 frames are 8 bytes each: one fits the pending budget at a
+        // time; the other retries after the first upload releases it.
+        let preview = monitor_image(
+            MonitorTap::Preview,
+            MonitorFrameOrigin::Simulated,
+            wire(1),
+            (2, 1),
+        );
+        let program = monitor_image(
+            MonitorTap::Program,
+            MonitorFrameOrigin::Simulated,
+            wire(1),
+            (2, 1),
+        );
+        state.monitor_images = [Some((preview, now)), Some((program, now))];
+        let _ = run_frame(&context, &mut shell, &state);
+        assert!(
+            shell
+                .monitor_textures
+                .texture_id(MonitorTap::Preview)
+                .is_some()
+        );
+        assert_eq!(shell.monitor_textures.texture_id(MonitorTap::Program), None);
+
+        let output = run_frame(&context, &mut shell, &state);
+        let program_id = shell
+            .monitor_textures
+            .texture_id(MonitorTap::Program)
+            .expect("program upload retried after budget drained");
+        assert_eq!(
+            output
+                .textures_delta
+                .set
+                .iter()
+                .filter(|(id, _)| *id == program_id)
+                .count(),
+            1
+        );
+        assert!(
+            shell
+                .monitor_textures
+                .texture_id(MonitorTap::Preview)
+                .is_some()
+        );
+    }
+
     fn run_timed_frame(
         context: &egui::Context,
         shell: &mut StudioShell,
@@ -5897,7 +6285,10 @@ mod tests {
             (intents, remaining)
         };
         let mut shell = StudioShell::default();
-        assert_eq!(run(&shell), (vec![StudioIntent::CancelManualTransition], 0));
+        assert_eq!(
+            run(&shell),
+            (vec![StudioIntent::cancel_manual_transition()], 0)
+        );
         shell.show_shortcuts = true;
         assert_eq!(run(&shell), (Vec::new(), 1));
         shell.show_shortcuts = false;
@@ -6008,5 +6399,211 @@ mod tests {
             .monitor
             .gain_millidb = -96_000;
         assert_eq!(shell.midi_feedback(&state)[0].value, 0);
+    }
+
+    #[test]
+    fn midi_feedback_matches_shared_device_lamps() {
+        let mut shell = StudioShell::default();
+        let mut state = crate::hover_audit::bank_fixture();
+        {
+            let view = state.view.as_mut().unwrap();
+            let first = view.inputs[0];
+            let second = view.inputs[1];
+            view.switcher.desired.preview = first;
+            view.switcher.desired.program = second;
+            view.switcher.desired_fade_to_black.target_active = true;
+            view.desired_overlays[0].active = false;
+            view.desired_overlays[1].active = true;
+            view.audio_mixer.monitor.gain_millidb = 0;
+        }
+        let cases = [
+            (60u16, ConsoleAction::Preview(1), 127),
+            (61, ConsoleAction::Take(2), 127),
+            (62, ConsoleAction::QuickPlay(1), 0),
+            (63, ConsoleAction::FadeToBlack, 127),
+            (64, ConsoleAction::Overlay(1), 0),
+            (65, ConsoleAction::Overlay(2), 127),
+            (66, ConsoleAction::ReplayPlayPause, 127),
+            (67, ConsoleAction::ReplayPlayPauseB, 0),
+            (68, ConsoleAction::ReplayAngle(2), 127),
+            (69, ConsoleAction::ReplayAngleB(2), 0),
+            (70, ConsoleAction::ReplayLive, 0),
+            (71, ConsoleAction::ReplayLiveB, 127),
+            (72, ConsoleAction::ReplayPlaySpeed(50), 127),
+            (73, ConsoleAction::ReplayPlaySpeedB(50), 0),
+        ];
+        let mut expected = Vec::new();
+        for (number, action, value) in cases {
+            let trigger = MidiTrigger::new(MidiControlKind::Note, 1, number).unwrap();
+            assert!(shell.key_profiles.midi.bind(trigger, action));
+            expected.push(MidiFeedback { trigger, value });
+        }
+        // Actions with no visible state report nothing.
+        for (number, action) in [
+            (74u16, ConsoleAction::Cut),
+            (75, ConsoleAction::ReplayMarkIn),
+        ] {
+            let trigger = MidiTrigger::new(MidiControlKind::Note, 1, number).unwrap();
+            assert!(shell.key_profiles.midi.bind(trigger, action));
+        }
+        let motor = MidiTrigger::new(MidiControlKind::Control, 1, 7).unwrap();
+        assert!(
+            shell
+                .key_profiles
+                .midi
+                .bind_value(motor, MidiValueTarget::MonitorLevel)
+        );
+        expected.push(MidiFeedback {
+            trigger: motor,
+            value: 101,
+        });
+        assert_eq!(shell.midi_feedback(&state), expected);
+        // A view-less state reports no lamps or motor value, even with replay.
+        let mut viewless = state.clone();
+        viewless.view = None;
+        assert!(shell.midi_feedback(&viewless).is_empty());
+    }
+
+    #[test]
+    fn receive_midi_delegates_console_action_gating_and_intents() {
+        let mut shell = StudioShell::default();
+        shell.set_transition_duration_frames(42);
+        shell.set_fade_to_black_duration_frames(84);
+        let state = crate::hover_audit::bank_fixture();
+        let inputs = state.view.as_ref().unwrap().inputs.clone();
+        let slots = [
+            (60u16, ConsoleAction::Preview(1)),
+            (61, ConsoleAction::Take(2)),
+            (62, ConsoleAction::QuickPlay(3)),
+            (63, ConsoleAction::Cut),
+            (64, ConsoleAction::Fade),
+            (65, ConsoleAction::FadeToBlack),
+            (66, ConsoleAction::Favorite(1)),
+        ];
+        let mut midi_inputs = Vec::new();
+        for (number, action) in slots {
+            let trigger = MidiTrigger::new(MidiControlKind::Note, 1, number).unwrap();
+            assert!(shell.key_profiles.midi.bind(trigger, action));
+            midi_inputs.push(MidiInput {
+                trigger,
+                value: 127,
+            });
+        }
+        let mut denied_shell = shell.clone();
+        let intents = shell.receive_midi(&state, &midi_inputs);
+        assert_eq!(
+            intents,
+            vec![
+                StudioIntent::select_preview(inputs[0]),
+                StudioIntent::select_preview(inputs[1]),
+                StudioIntent::cut(),
+                StudioIntent::select_preview(inputs[2]),
+                StudioIntent::fade(42),
+                StudioIntent::cut(),
+                StudioIntent::fade(42),
+                StudioIntent::toggle_fade_to_black(84),
+                StudioIntent::Transition {
+                    kind: AutoTransitionKind::Fade,
+                    duration_frames: 30,
+                },
+            ]
+        );
+        let stinger_slot = WireStingerSlotId::new(1).unwrap();
+        let mut stinger = state.clone();
+        stinger.view.as_mut().unwrap().transition_favorites[0] = TransitionFavoriteStatus {
+            effect: fm_protocol::TransitionFavoriteEffect::Stinger(stinger_slot),
+            duration_frames: 45,
+        };
+        assert_eq!(
+            shell.console_action(&stinger, ConsoleAction::Favorite(1)),
+            vec![StudioIntent::Stinger {
+                slot: stinger_slot,
+                duration_frames: 45,
+            }]
+        );
+        let mut denied = state;
+        denied.can_transition = false;
+        assert_eq!(
+            denied_shell.receive_midi(&denied, &midi_inputs),
+            vec![StudioIntent::select_preview(inputs[0])]
+        );
+    }
+
+    #[test]
+    fn external_intent_delegates_manual_actions_to_the_shared_resolver() {
+        let mut view = recording_view([false, false]);
+        view.inputs = vec![input(1), input(2)];
+        view.switcher = switcher((2, 1), (2, 1));
+        let state = StudioUiState::new(StudioConnectionStatus::Ready)
+            .with_view(view)
+            .with_switcher_permissions(true, true);
+        let effect = fm_protocol::TransitionFavoriteEffect::Mix(AutoTransitionKind::Fade);
+        let start = StudioIntent::start_manual_transition(manual_kind_for(effect, 42).unwrap());
+        assert_eq!(
+            external_intent(
+                &state,
+                ExternalStudioAction::StartManualTransition(effect),
+                42,
+                84
+            ),
+            Some(start)
+        );
+        assert_eq!(
+            external_intent(
+                &state,
+                ExternalStudioAction::StartManualTransition(
+                    fm_protocol::TransitionFavoriteEffect::Cut
+                ),
+                42,
+                84
+            ),
+            None
+        );
+        let position = ManualTransitionPosition::new(2_500).unwrap();
+        let mut active = state.clone();
+        active
+            .view
+            .as_mut()
+            .unwrap()
+            .switcher
+            .desired_manual_transition = ManualTransitionStatus::Active(ActiveManualTransition {
+            kind: ManualTransitionKind::Fade,
+            from: input(1),
+            to: input(2),
+            interval_start: ManualTransitionPosition::START,
+            position: ManualTransitionPosition::START,
+        });
+        // A controller always sends its lever position, even one already shown.
+        assert_eq!(
+            external_intent(
+                &active,
+                ExternalStudioAction::SetManualTransitionPosition(position),
+                42,
+                84
+            ),
+            Some(StudioIntent::set_manual_transition_position(position))
+        );
+        assert_eq!(
+            external_intent(
+                &active,
+                ExternalStudioAction::CommitManualTransition,
+                42,
+                84
+            ),
+            Some(StudioIntent::commit_manual_transition())
+        );
+        assert_eq!(
+            external_intent(
+                &active,
+                ExternalStudioAction::CancelManualTransition,
+                42,
+                84
+            ),
+            Some(StudioIntent::cancel_manual_transition())
+        );
+        assert_eq!(
+            external_intent(&state, ExternalStudioAction::CommitManualTransition, 42, 84),
+            None
+        );
     }
 }

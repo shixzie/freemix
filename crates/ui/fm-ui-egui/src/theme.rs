@@ -510,6 +510,19 @@ pub(crate) enum Tone {
     Fault,
 }
 
+impl From<fm_ui_model::health_presentation::HealthTone> for Tone {
+    fn from(tone: fm_ui_model::health_presentation::HealthTone) -> Self {
+        use fm_ui_model::health_presentation::HealthTone;
+        match tone {
+            HealthTone::Idle => Self::Idle,
+            HealthTone::Ready => Self::Ready,
+            HealthTone::OnAir => Self::OnAir,
+            HealthTone::Pending => Self::Pending,
+            HealthTone::Fault => Self::Fault,
+        }
+    }
+}
+
 impl Tone {
     pub(crate) fn color(self) -> Color32 {
         match self {
@@ -689,11 +702,7 @@ pub(crate) fn elided(
 /// Shortens `text` to at most `max_chars` characters, ending in `…` when cut.
 /// Used where the width is not known in pixels, such as menu labels.
 pub(crate) fn ellipsize(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let kept: String = text.chars().take(max_chars.saturating_sub(1)).collect();
-    format!("{}…", kept.trim_end())
+    fm_ui_model::i18n::ellipsize(text, max_chars)
 }
 
 /// A centered empty-state message for a region with no replicated data:

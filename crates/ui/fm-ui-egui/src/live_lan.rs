@@ -15,43 +15,23 @@ use fm_protocol::{
     LiveLanEntry, LiveLanSource, LiveLanState, LiveLanStatus, MAX_LIVE_LAN_PIN_DIGITS,
     MAX_LIVE_LAN_VIEWERS, MIN_LIVE_LAN_VIEWERS, SecretEdit,
 };
+pub(crate) use fm_ui_model::live_lan_workflow::LiveLanWindow;
+use fm_ui_model::live_lan_workflow::{
+    live_lan_block_reason as model_live_lan_block_reason, live_lan_set as model_live_lan_set,
+    status_chip_of as model_status_chip_of,
+};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::theme::{Tone, card, muted_color, section_label, status_chip};
-use crate::{StudioIntent, StudioShell, StudioUiState, stinger_edit_lock_reason};
+use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 520.0;
 
-/// The window's open state and the PIN being typed.
-#[derive(Clone, Default, Eq, PartialEq)]
-pub(crate) struct LiveLanWindow {
-    pub(crate) open: bool,
-    /// The PIN typed and not sent yet; never logged or rendered unmasked.
-    pub(crate) pin: String,
-}
-
-impl core::fmt::Debug for LiveLanWindow {
-    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        formatter
-            .debug_struct("LiveLanWindow")
-            .field("open", &self.open)
-            .field("pin", &"***")
-            .finish()
-    }
-}
-
-/// Why `LiveLAN` edits are unavailable, if they are: a session gate first
-/// (connection, synchronized state, the project-edit permission), then the
-/// project padlock.
+/// Why `LiveLAN` edits are unavailable, if they are.
 #[must_use]
 pub fn live_lan_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if state.connection_status.controls_enabled() && state.view.is_some() && state.can_edit_project
-    {
-        stinger_edit_lock_reason(state)
-    } else {
-        Some(unavailable_reason(state, Capability::EditProject))
-    }
+    model_live_lan_block_reason(state.control_gate(), state.view.as_ref())
 }
 
 /// The intent that stores `config` with the PIN edit `pin`, when edits
@@ -63,14 +43,7 @@ pub fn live_lan_set_intent(
     pin: SecretEdit,
 ) -> Option<StudioIntent> {
     let view = state.view.as_ref()?;
-    if live_lan_block_reason(state).is_some() {
-        return None;
-    }
-    if let LiveLanSource::Output(output) = config.source
-        && !view.outputs.iter().any(|status| status.output == output)
-    {
-        return None;
-    }
+    let (config, pin) = model_live_lan_set(state.control_gate(), view, config, pin)?;
     Some(StudioIntent::SetLiveLan { config, pin })
 }
 
@@ -95,29 +68,15 @@ impl StudioShell {
             |ui| draw_contents(ui, state, window, intents),
         );
         if close {
-            self.live_lan.open = false;
-            self.live_lan.pin.clear();
+            self.live_lan.close();
         }
     }
 }
 
 /// The status chip, its tone, and an optional detail line.
 fn status_chip_of(l: Locale, status: &LiveLanStatus) -> (&'static str, Tone, Option<&'static str>) {
-    match status.state {
-        LiveLanState::Off => (l.text(Msg::StreamOff), Tone::Idle, None),
-        LiveLanState::Unavailable => (
-            l.text(Msg::StreamUnavailable),
-            Tone::Pending,
-            Some(l.text(Msg::LiveLanUnavailableDetail)),
-        ),
-        LiveLanState::Starting => (l.text(Msg::StreamStarting), Tone::Pending, None),
-        LiveLanState::Live => (l.text(Msg::Live), Tone::OnAir, None),
-        LiveLanState::Failed => (
-            l.text(Msg::ConnFailed),
-            Tone::Fault,
-            Some(l.text(Msg::LiveLanFailedDetail)),
-        ),
-    }
+    let (chip, tone, detail) = model_status_chip_of(l, status);
+    (chip, tone.into(), detail)
 }
 
 #[allow(clippy::too_many_lines)] // one immediate-mode window
@@ -319,8 +278,8 @@ fn draw_contents(
                     .desired_width(140.0),
             )
             .hint(l.text(Msg::LiveLanPinHover), reason);
-            window.pin.retain(|character| character.is_ascii_digit());
-            let valid = fm_protocol::live_lan_pin_is_valid(&window.pin);
+            window.sanitize_pin();
+            let valid = window.pin_ready();
             if ui
                 .add_enabled(editable && valid, Button::new(l.text(Msg::LiveLanPinSet)))
                 .hint(
@@ -329,11 +288,7 @@ fn draw_contents(
                 )
                 .clicked()
             {
-                send(
-                    intents,
-                    config,
-                    SecretEdit::Set(core::mem::take(&mut window.pin)),
-                );
+                send(intents, config, window.take_pin());
             }
             if ui
                 .add_enabled(

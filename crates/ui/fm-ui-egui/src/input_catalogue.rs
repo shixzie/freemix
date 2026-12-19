@@ -9,439 +9,75 @@
 //! solid colour and colour bars, both with silent audio. Every other input
 //! kind is added offline.
 
+use core::ops::{Deref, DerefMut};
+
 use egui::{
     Align2, Button, Color32, CornerRadius, FontFamily, FontId, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2, pos2,
 };
-use fm_protocol::{IdKind, LiveInputSource, RefusalReason};
+#[cfg(test)]
+use fm_protocol::LiveInputSource;
+#[cfg(test)]
+use fm_protocol::RefusalReason;
 use fm_types::{InputId, MAX_INPUT_NAME_BYTES};
-use fm_ui_model::{ClientView, ManualTransitionStatus};
+use fm_ui_model::ClientView;
+use fm_ui_model::input_workflow::{InputIntent, InputRefusal};
+pub use fm_ui_model::input_workflow::{MAX_LIVE_INPUTS, next_free_input_id};
 
-use crate::edit_history::{INPUT_LOCKED_REASON, PROJECT_LOCKED_REASON};
-use crate::gating::{Capability, Hint, unavailable_reason};
-use crate::input_bank::project_editing_available;
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
-use crate::network_stream_ui::FieldProblem;
 use crate::theme::{
     ACCENT_FILL, AMBER, MONITOR_BLACK, PROGRAM, PROGRAM_FILL, Tone, accent_color,
     border_strong_color, mono, muted_color, paint_lamp, section_label, text_color, text_dim_color,
     widget_color,
 };
+#[cfg(test)]
 use crate::toasts::ToastKind;
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
-/// Most inputs a show may hold; equals the protocol list bound, which the
-/// engine also enforces (`too_many_inputs`).
-pub const MAX_LIVE_INPUTS: usize = fm_protocol::MAX_LIST_ITEMS;
+#[cfg(test)]
+pub(crate) use fm_ui_model::input_catalogue::{
+    CATALOGUE_TIMEOUT_MS, INPUT_LIMIT_REASON, INPUT_LOCKED_REASON, ON_PREVIEW_REASON,
+    OVERLAY_ON_AIR_REASON, OVERLAY_QUEUED_REASON, PROJECT_LOCKED_REASON, REMOVAL_PENDING_REASON,
+    STINGER_MEDIA_REASON, localized_input_name,
+};
+pub use fm_ui_model::input_catalogue::{
+    CatalogueAvailability, CatalogueRefusal, CatalogueRequest, NewInputKind,
+    catalogue_refusal_code, catalogue_refusal_message, input_name_problem, input_usage_reason,
+    suggested_input_name,
+};
+use fm_ui_model::input_catalogue::{
+    CatalogueObservation, InputColour, add_input_availability as model_add_input_availability,
+    remove_input_availability as model_remove_input_availability,
+};
+pub(crate) use fm_ui_model::input_catalogue::{
+    CatalogueOutcomes, CatalogueToast, ON_PROGRAM_REASON, UNKNOWN_INPUT_REASON, add_input_summary,
+    format_alias_effects, parse_alias_effects,
+};
 
-pub(crate) const INPUT_LIMIT_REASON: &str = Msg::ReasonInputLimit.en();
-pub(crate) const UNKNOWN_INPUT_REASON: &str = Msg::ReasonUnknownInput.en();
-pub(crate) const REMOVAL_PENDING_REASON: &str = Msg::ReasonRemovalPending.en();
-pub(crate) const ON_PROGRAM_REASON: &str = Msg::ReasonOnProgram.en();
-pub(crate) const ON_PREVIEW_REASON: &str = Msg::ReasonOnPreview.en();
-pub(crate) const IN_TRANSITION_REASON: &str = Msg::ReasonInTransition.en();
-pub(crate) const STINGER_MEDIA_REASON: &str = Msg::ReasonStingerMedia.en();
-pub(crate) const OVERLAY_ON_AIR_REASON: &str = Msg::ReasonOverlayOnAir.en();
-pub(crate) const OVERLAY_QUEUED_REASON: &str = Msg::ReasonOverlayQueued.en();
-
-/// An outcome is assumed lost when a request was never seen pending after
-/// this long (for example the queue was full or the payload was refused
-/// locally before sending).
-pub(crate) const CATALOGUE_TIMEOUT_MS: u32 = 15_000;
-
-/// One live input add or remove the client has sent.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CatalogueRequest {
-    Add { input: InputId, name: String },
-    Remove { input: InputId },
-}
-
-impl CatalogueRequest {
-    /// The input the request adds or removes.
-    #[must_use]
-    pub const fn input(&self) -> InputId {
-        match self {
-            Self::Add { input, .. } | Self::Remove { input } => *input,
-        }
-    }
-
-    const fn is_add(&self) -> bool {
-        matches!(self, Self::Add { .. })
-    }
-}
-
-/// A refused live input add or remove with its stable reason.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CatalogueRefusal {
-    /// The refused command's identifier; each refusal is announced once.
-    pub command_id: String,
-    pub request: CatalogueRequest,
-    /// Top-level rejection code (`conflict`, `invalid_command`, ...).
-    pub code: String,
-    /// Stable reason code from the first field issue, when present
-    /// (`input_in_use`, `duplicate_name`, `project_locked`, ...).
-    pub reason: Option<String>,
-    /// The field issue's message, else the rejection message.
-    pub message: String,
-    /// The typed refusal reason (Protocol 2.45), worded in the console
-    /// language; `None` falls back to `reason` and `message`.
-    pub typed_reason: Option<RefusalReason>,
-}
-
-/// The generator a new input is added with.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum NewInputKind {
-    Solid,
-    Bars,
-    /// A network stream input (IN-015).
-    Network,
-    /// A local camera or capture card input (IN-001).
-    Capture,
-    /// An audio-only input that hears the server's system audio (AU-011).
-    SystemAudio,
-    /// One still picture (IN-008).
-    Image,
-    /// Pictures shown one after another (IN-009).
-    Slideshow,
-    /// A media list input: files played one after another (IN-006).
-    MediaList,
-    /// A screen or application window of the server's desktop (IN-011).
-    ScreenCapture,
-    /// A Replay input: cues and plays captured replay events (OR-012).
-    Replay,
-    /// A virtual input rendering another input (IN-024).
-    Alias,
-    /// A Program or Preview feed input (IN-025).
-    MixFeed,
-}
-
-impl NewInputKind {
-    /// Base of the suggested name (`Solid Colour 1`, `Colour Bars 1`).
-    #[must_use]
-    pub const fn base_name(self) -> &'static str {
-        self.base_name_key().en()
-    }
-
-    const fn base_name_key(self) -> Msg {
-        match self {
-            Self::Solid => Msg::NameSolidColour,
-            Self::Bars => Msg::NameColourBars,
-            Self::Network => Msg::NameNetworkStream,
-            Self::Capture => Msg::NameCapture,
-            Self::SystemAudio => Msg::NameSystemAudio,
-            Self::Image => Msg::NameImage,
-            Self::Slideshow => Msg::NameSlideshow,
-            Self::MediaList => Msg::NameMediaList,
-            Self::ScreenCapture => Msg::NameScreenCapture,
-            Self::Replay => Msg::NameReplay,
-            Self::Alias => Msg::NameAlias,
-            Self::MixFeed => Msg::NameMixFeed,
-        }
-    }
-
-    const fn key_label(self) -> Msg {
-        match self {
-            Self::Solid => Msg::KindSolidKey,
-            Self::Bars => Msg::KindBarsKey,
-            Self::Network => Msg::KindNetworkKey,
-            Self::Capture => Msg::KindCaptureKey,
-            Self::SystemAudio => Msg::KindSystemAudioKey,
-            Self::Image => Msg::KindImageKey,
-            Self::Slideshow => Msg::KindSlideshowKey,
-            Self::MediaList => Msg::KindMediaListKey,
-            Self::ScreenCapture => Msg::KindScreenCaptureKey,
-            Self::Replay => Msg::KindReplayKey,
-            Self::Alias => Msg::KindAliasKey,
-            Self::MixFeed => Msg::KindMixFeedKey,
-        }
-    }
-
-    const fn description(self) -> Msg {
-        match self {
-            Self::Solid => Msg::KindSolidHover,
-            Self::Bars => Msg::KindBarsHover,
-            Self::Network => Msg::KindNetworkHover,
-            Self::Capture => Msg::KindCaptureHover,
-            Self::SystemAudio => Msg::KindSystemAudioHover,
-            Self::Image => Msg::KindImageHover,
-            Self::Slideshow => Msg::KindSlideshowHover,
-            Self::MediaList => Msg::KindMediaListHover,
-            Self::ScreenCapture => Msg::KindScreenCaptureHover,
-            Self::Replay => Msg::KindReplayHover,
-            Self::Alias => Msg::KindAliasHover,
-            Self::MixFeed => Msg::KindMixFeedHover,
-        }
-    }
-}
-
-/// Picks the next free input identifier: one past the largest identifier in
-/// use (current inputs and adds still in flight), so a new input never reuses
-/// an identifier another editor just saw. Falls back to the smallest free
-/// identifier when the largest is exhausted.
-#[must_use]
-pub fn next_free_input_id(taken: &[InputId]) -> Option<InputId> {
-    let largest = taken
-        .iter()
-        .map(|input| input.get().get())
-        .max()
-        .unwrap_or(0);
-    largest
-        .checked_add(1)
-        .and_then(core::num::NonZeroU128::new)
-        .or_else(|| {
-            (1..=u128::MAX)
-                .filter_map(core::num::NonZeroU128::new)
-                .find(|candidate| !taken.iter().any(|input| input.get() == *candidate))
-        })
-        .map(InputId::new)
-}
-
-/// Suggests a unique name: the kind's base name and the lowest number not
-/// already used by an input or an add in flight.
-#[must_use]
-pub fn suggested_input_name(kind: NewInputKind, taken: &[&str]) -> String {
-    localized_input_name(Locale::ENGLISH, kind, taken)
-}
-
-/// [`suggested_input_name`] with the base name in the console language
-/// (`Color sólido 1` in Spanish). The name is project data, so it is only a
-/// suggestion the operator may edit.
-pub(crate) fn localized_input_name(l: Locale, kind: NewInputKind, taken: &[&str]) -> String {
-    let base = l.text(kind.base_name_key());
-    // One of the first `taken.len() + 1` numbers is always free.
-    (1..=taken.len() + 1)
-        .map(|number| format!("{base} {number}"))
-        .find(|name| !taken.contains(&name.as_str()))
-        .unwrap_or_else(|| base.to_owned())
-}
-
-/// Why a new input's name would be refused, if it would be.
-#[must_use]
-pub fn input_name_problem(name: &str, taken: &[&str]) -> Option<&'static str> {
-    let name = name.trim();
-    if name.is_empty() {
-        Some(Msg::ReasonNameEmpty.en())
-    } else if name.len() > MAX_INPUT_NAME_BYTES {
-        Some(Msg::ReasonNameTooLongBytes.en())
-    } else if taken.contains(&name) {
-        Some(Msg::ReasonNameTaken.en())
-    } else {
-        None
-    }
-}
-
-/// Availability of Add input or of removing one input.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CatalogueAvailability {
-    pub enabled: bool,
-    /// Why the action is unavailable; empty when enabled.
-    pub reason: &'static str,
-    /// Right-column menu marker (`LOCKED`, `PGM`, `PVW`, `IN USE`), if any.
-    pub mark: Option<&'static str>,
-}
-
-impl CatalogueAvailability {
-    const AVAILABLE: Self = Self {
-        enabled: true,
-        reason: "",
-        mark: None,
-    };
-
-    const fn blocked(reason: &'static str, mark: Option<&'static str>) -> Self {
-        Self {
-            enabled: false,
-            reason,
-            mark,
-        }
-    }
-
-    /// Whether a padlock is what blocks the action.
-    #[must_use]
-    pub fn locked(self) -> bool {
-        self.mark == Some(Msg::Locked.en())
-    }
-}
-
-/// Add input availability, in the order an operator would fix it:
-/// connection, synchronized state, `edit_project`, the project padlock, then
-/// the input limit (counting adds still in flight).
+/// Add input availability, from the session gate, view padlocks and limit.
 #[must_use]
 pub fn add_input_availability(
     state: &StudioUiState,
     adds_in_flight: usize,
 ) -> CatalogueAvailability {
-    if !project_editing_available(state) {
-        return CatalogueAvailability::blocked(
-            unavailable_reason(state, Capability::EditProject),
-            None,
-        );
-    }
-    let Some(view) = &state.view else {
-        return CatalogueAvailability::blocked(
-            unavailable_reason(state, Capability::EditProject),
-            None,
-        );
-    };
-    if view.edit_locks.project {
-        return CatalogueAvailability::blocked(PROJECT_LOCKED_REASON, Some(Msg::Locked.en()));
-    }
-    if view.inputs.len() + adds_in_flight >= MAX_LIVE_INPUTS {
-        return CatalogueAvailability::blocked(INPUT_LIMIT_REASON, None);
-    }
-    CatalogueAvailability::AVAILABLE
+    model_add_input_availability(state.control_gate(), state.view.as_ref(), adds_in_flight)
 }
 
-/// Why the replicated state keeps `input` from being removed, mirroring the
-/// server's rule: desired or realized Program or Preview, a manual transition
-/// endpoint, a Stinger slot's media, an overlay on air, or an overlay queue.
-#[must_use]
-pub fn input_usage_reason(view: &ClientView, input: InputId) -> Option<&'static str> {
-    let switcher = view.switcher;
-    let in_manual = |status: ManualTransitionStatus| match status {
-        ManualTransitionStatus::Active(transition) => {
-            transition.from == input || transition.to == input
-        }
-        ManualTransitionStatus::Inactive => false,
-    };
-    let overlays = || view.desired_overlays.iter().chain(&view.realized_overlays);
-    if switcher.desired.program == input || switcher.realized.program == input {
-        Some(ON_PROGRAM_REASON)
-    } else if switcher.desired.preview == input || switcher.realized.preview == input {
-        Some(ON_PREVIEW_REASON)
-    } else if in_manual(switcher.desired_manual_transition)
-        || in_manual(switcher.realized_manual_transition)
-    {
-        Some(IN_TRANSITION_REASON)
-    } else if view
-        .stingers
-        .iter()
-        .any(|stinger| stinger.media_input == input)
-    {
-        Some(STINGER_MEDIA_REASON)
-    } else if overlays()
-        .any(|overlay| overlay.source == Some(input) && (overlay.active || overlay.opacity > 0))
-    {
-        Some(OVERLAY_ON_AIR_REASON)
-    } else if overlays().any(|overlay| overlay.queued_sources.contains(&input)) {
-        Some(OVERLAY_QUEUED_REASON)
-    } else {
-        None
-    }
-}
-
-/// Remove availability for one input: session gates, the padlocks, a removal
-/// already in flight, then the live references the server refuses.
+/// Remove availability for one input, from the session gate, view padlocks
+/// and live references.
 #[must_use]
 pub fn remove_input_availability(
     state: &StudioUiState,
     input: InputId,
     removal_in_flight: bool,
 ) -> CatalogueAvailability {
-    let Some(view) = state
-        .view
-        .as_ref()
-        .filter(|_| project_editing_available(state))
-    else {
-        return CatalogueAvailability::blocked(
-            unavailable_reason(state, Capability::EditProject),
-            None,
-        );
-    };
-    if view.edit_locks.project {
-        return CatalogueAvailability::blocked(PROJECT_LOCKED_REASON, Some(Msg::Locked.en()));
-    }
-    if !view.inputs.contains(&input) {
-        return CatalogueAvailability::blocked(UNKNOWN_INPUT_REASON, None);
-    }
-    if view.edit_locks.is_input_locked(input) {
-        return CatalogueAvailability::blocked(INPUT_LOCKED_REASON, Some(Msg::Locked.en()));
-    }
-    if removal_in_flight {
-        return CatalogueAvailability::blocked(REMOVAL_PENDING_REASON, Some(Msg::Pending.en()));
-    }
-    match input_usage_reason(view, input) {
-        Some(reason) => CatalogueAvailability::blocked(
-            reason,
-            Some(match reason {
-                ON_PROGRAM_REASON => "PGM",
-                ON_PREVIEW_REASON => "PVW",
-                _ => Msg::InUse.en(),
-            }),
-        ),
-        None => CatalogueAvailability::AVAILABLE,
-    }
-}
-
-/// The stable reason code of a refused add or remove (`input_in_use`): the
-/// typed reason's kind, else the field issue's code, else the rejection's.
-#[must_use]
-pub fn catalogue_refusal_code(refusal: &CatalogueRefusal) -> &str {
-    match &refusal.typed_reason {
-        Some(reason) => reason.kind(),
-        None => refusal.reason.as_deref().unwrap_or(refusal.code.as_str()),
-    }
-}
-
-/// Words a refused add or remove for its toast in the console language: the
-/// action, what it means for this input, and what to do next. The stable
-/// reason code stays out of the sentence (it is the toast's hover detail,
-/// [`catalogue_refusal_code`]). A typed reason (Protocol 2.45) is worded from its parameters; a
-/// refusal without one is worded from its stable field-issue code, and a
-/// daemon detail the console does not recognise passes through.
-#[must_use]
-pub fn catalogue_refusal_message(l: Locale, refusal: &CatalogueRefusal, name: &str) -> String {
-    let lead = if refusal.request.is_add() {
-        Msg::AddRefused
-    } else {
-        Msg::RemoveRefused
-    };
-    let code = catalogue_refusal_code(refusal);
-    let named = |msg: Msg| l.format(msg, &[("name", Arg::Str(name))]);
-    let input = refusal.request.input();
-    // The refused input is named by the operator's name; others by number.
-    let input_names = |id: u128| (id == input.get().get()).then(|| name.to_owned());
-    let advice = match &refusal.typed_reason {
-        Some(RefusalReason::DuplicateId {
-            kind: IdKind::Input,
-            id,
-        }) => l.format(
-            Msg::RefuseDuplicateInput,
-            &[("input", Arg::Str(&id.to_string()))],
-        ),
-        Some(RefusalReason::BoundsExceeded { field, max }) if field == "inputs" => {
-            l.format(Msg::RefuseTooManyInputs, &[("limit", Arg::Plain(*max))])
-        }
-        Some(RefusalReason::UnknownId {
-            kind: IdKind::Input,
-            id,
-        }) if *id == input.get().get() => named(Msg::RefuseUnknownInput),
-        Some(RefusalReason::DuplicateName) => named(Msg::RefuseDuplicateName),
-        Some(RefusalReason::ProjectLocked) => l.text(Msg::RefuseProjectLocked).to_owned(),
-        Some(RefusalReason::InputLocked { input: locked }) if *locked == input.get().get() => {
-            named(Msg::RefuseInputLocked)
-        }
-        Some(RefusalReason::RuntimeUnsupported) => l.text(Msg::RefuseUnavailable).to_owned(),
-        Some(reason) => fm_ui_model::i18n::refusal_reason_text(l, reason, &input_names),
-        None => match code {
-            "duplicate_input" => l.format(
-                Msg::RefuseDuplicateInput,
-                &[("input", Arg::Str(&input.to_string()))],
-            ),
-            "too_many_inputs" => l.format(
-                Msg::RefuseTooManyInputs,
-                &[("limit", Arg::Plain(MAX_LIVE_INPUTS as u64))],
-            ),
-            "unknown_input" => named(Msg::RefuseUnknownInput),
-            "invalid_name" => l.text(Msg::RefuseInvalidName).to_owned(),
-            "duplicate_name" => named(Msg::RefuseDuplicateName),
-            "project_locked" => l.text(Msg::RefuseProjectLocked).to_owned(),
-            "input_locked" => named(Msg::RefuseInputLocked),
-            "unavailable" => l.text(Msg::RefuseUnavailable).to_owned(),
-            "unsupported_scheme" => l.text(Msg::RsnUnsupportedScheme).to_owned(),
-            _ => refusal.message.clone(),
-        },
-    };
-    l.format(lead, &[("advice", Arg::Str(&advice))])
+    model_remove_input_availability(
+        state.control_gate(),
+        state.view.as_ref(),
+        input,
+        removal_in_flight,
+    )
 }
 
 /// Builds the Add input intent from the dialog, or says why it is blocked.
@@ -459,75 +95,44 @@ pub(crate) fn add_input_intent(
     if let Some(problem) = input_name_problem(&draft.name, &taken) {
         return Err(problem);
     }
-    let input =
-        next_free_input_id(&tracker.taken_ids(view, state)).ok_or(Msg::ReasonNoFreeId.en())?;
+    let input = next_free_input_id(&tracker.taken_ids(view, state))
+        .ok_or(InputRefusal::NoFreeId.english())?;
     // A media list is created by its own command, with its files (IN-006).
     if draft.kind == NewInputKind::MediaList {
         let items = draft.media_list.items()?;
         let options = draft.media_list.options(&items);
-        return Ok(StudioIntent::MediaList {
+        return Ok(StudioIntent::from(InputIntent::MediaList {
             input,
             operation: fm_protocol::MediaListOperation::Create {
                 name: draft.name.trim().to_owned(),
                 items,
                 options,
             },
-        });
+        }));
     }
-    Ok(StudioIntent::AddInput {
+    Ok(StudioIntent::from(InputIntent::Add {
         input,
         name: draft.name.trim().to_owned(),
         source: draft.source()?,
-    })
+    }))
 }
 
 /// Add input dialog state.
 #[derive(Clone, Debug, Eq, PartialEq)]
-#[allow(clippy::struct_excessive_bools)] // independent form options and focus flags
-pub(crate) struct AddInputDraft {
-    pub(crate) kind: NewInputKind,
-    pub(crate) name: String,
-    /// The operator typed a name; kind changes no longer re-suggest one.
-    pub(crate) name_edited: bool,
-    pub(crate) color: Color32,
-    /// The stream form of a network stream input (IN-015).
-    pub(crate) stream: crate::network_stream_ui::NetworkStreamDraft,
-    /// The capture form of a camera or capture card input (IN-001).
-    pub(crate) capture: crate::capture_input_ui::CaptureDraft,
-    /// The system audio form (AU-011).
-    pub(crate) system_audio: crate::system_audio_ui::SystemAudioDraft,
-    /// The image form (IN-008).
-    pub(crate) image: crate::still_input_ui::ImageDraft,
-    /// The slideshow form (IN-009).
-    pub(crate) slideshow: crate::still_input_ui::SlideshowDraft,
-    /// The media list form (IN-006).
-    pub(crate) media_list: crate::media_list_ui::MediaListDraft,
-    /// The screen and window capture form (IN-011).
-    pub(crate) screen_capture: crate::screen_capture_ui::ScreenCaptureDraft,
-    /// The input an alias shows (IN-024).
-    pub(crate) alias_target: Option<fm_types::InputId>,
-    /// Whether the alias crops its target, and the project-pixel crop.
-    pub(crate) alias_crop: bool,
-    pub(crate) alias_crop_x: u32,
-    pub(crate) alias_crop_y: u32,
-    pub(crate) alias_crop_width: u32,
-    pub(crate) alias_crop_height: u32,
-    /// Space-separated alias effect tokens (IN-024).
-    pub(crate) alias_effects: String,
-    /// Alias-local opacity and optional mask (IN-024).
-    pub(crate) alias_opacity: u8,
-    pub(crate) alias_mask: bool,
-    pub(crate) alias_mask_x: u32,
-    pub(crate) alias_mask_y: u32,
-    pub(crate) alias_mask_width: u32,
-    pub(crate) alias_mask_height: u32,
-    pub(crate) alias_mask_invert: bool,
-    /// Whether a feed shows Program (`true`) or Preview (IN-025).
-    pub(crate) feed_program: bool,
-    /// The name field takes keyboard focus once, when the dialog opens.
-    focus_pending: bool,
-    /// Language of the suggested name.
-    locale: Locale,
+pub(crate) struct AddInputDraft(pub(crate) fm_ui_model::input_catalogue::AddInputDraft);
+
+impl Deref for AddInputDraft {
+    type Target = fm_ui_model::input_catalogue::AddInputDraft;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for AddInputDraft {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 /// Colour presets offered beside the picker.
@@ -542,311 +147,38 @@ pub(crate) const COLOUR_PRESETS: [(Msg, Color32); 8] = [
     (Msg::ColourMagenta, Color32::from_rgb(170, 40, 150)),
 ];
 
-/// Parses space-separated `name:parameter,parameter` alias effect tokens.
-pub(crate) fn parse_alias_effects(value: &str) -> Result<Vec<fm_protocol::WireLayerEffect>, Msg> {
-    let mut effects = Vec::new();
-    for token in value.split_whitespace() {
-        if effects.len() == fm_protocol::MAX_SCENE_LAYER_EFFECTS {
-            return Err(Msg::AddInputAliasEffectsInvalid);
-        }
-        let (name, parameters) = token.split_once(':').unwrap_or((token, ""));
-        let parameters = if parameters.is_empty() {
-            Vec::new()
-        } else {
-            parameters
-                .split(',')
-                .map(|parameter| {
-                    parameter
-                        .parse::<i32>()
-                        .map_err(|_| Msg::AddInputAliasEffectsInvalid)
-                })
-                .collect::<Result<Vec<_>, _>>()?
-        };
-        let effect = fm_protocol::WireLayerEffect {
-            name: name.to_owned(),
-            parameters,
-        };
-        if !effect.is_valid() {
-            return Err(Msg::AddInputAliasEffectsInvalid);
-        }
-        effects.push(effect);
-    }
-    Ok(effects)
+/// A shared input colour as an egui paint colour.
+pub(crate) const fn colour32(colour: InputColour) -> Color32 {
+    Color32::from_rgb(colour.red, colour.green, colour.blue)
 }
 
-/// Formats an effect list as the space-separated editor draft.
-pub(crate) fn format_alias_effects(effects: &[fm_protocol::WireLayerEffect]) -> String {
-    effects
-        .iter()
-        .map(|effect| {
-            if effect.parameters.is_empty() {
-                effect.name.clone()
-            } else {
-                format!(
-                    "{}:{}",
-                    effect.name,
-                    effect
-                        .parameters
-                        .iter()
-                        .map(i32::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",")
-                )
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+/// An egui paint colour as a shared input colour.
+pub(crate) const fn input_colour(colour: Color32) -> InputColour {
+    InputColour::new(colour.r(), colour.g(), colour.b())
 }
 
 impl AddInputDraft {
     pub(crate) fn new(state: &StudioUiState, tracker: &CatalogueTracker) -> Self {
-        let kind = NewInputKind::Solid;
-        Self {
-            kind,
-            name: localized_input_name(tracker.locale, kind, &tracker.taken_names(state)),
-            name_edited: false,
-            color: COLOUR_PRESETS[5].1,
-            stream: crate::network_stream_ui::NetworkStreamDraft::default(),
-            capture: crate::capture_input_ui::CaptureDraft::default(),
-            system_audio: crate::system_audio_ui::SystemAudioDraft::default(),
-            image: crate::still_input_ui::ImageDraft::default(),
-            slideshow: crate::still_input_ui::SlideshowDraft::new(
-                state.project_state.as_ref().map_or_else(
-                    || fm_types::FrameRate::new(30, 1).expect("30 fps is a valid rate"),
-                    fm_ui_model::ProjectState::frame_rate,
-                ),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(1, |elapsed| {
-                        u64::try_from(elapsed.as_nanos() & u128::from(u64::MAX)).unwrap_or(1)
-                    }),
-            ),
-            media_list: crate::media_list_ui::MediaListDraft::default(),
-            screen_capture: crate::screen_capture_ui::ScreenCaptureDraft::default(),
-            alias_target: state
+        let rate = state.project_state.as_ref().map_or_else(
+            || fm_types::FrameRate::new(30, 1).expect("30 fps is a valid rate"),
+            fm_ui_model::ProjectState::frame_rate,
+        );
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |elapsed| {
+                u64::try_from(elapsed.as_nanos() & u128::from(u64::MAX)).unwrap_or(1)
+            });
+        Self(fm_ui_model::input_catalogue::AddInputDraft::new(
+            tracker.locale,
+            rate,
+            seed,
+            state
                 .view
                 .as_ref()
                 .and_then(|view| view.inputs.first().copied()),
-            alias_crop: false,
-            alias_crop_x: 0,
-            alias_crop_y: 0,
-            alias_crop_width: 1_920,
-            alias_crop_height: 1_080,
-            alias_effects: String::new(),
-            alias_opacity: u8::MAX,
-            alias_mask: false,
-            alias_mask_x: 0,
-            alias_mask_y: 0,
-            alias_mask_width: 1_920,
-            alias_mask_height: 1_080,
-            alias_mask_invert: false,
-            feed_program: true,
-            focus_pending: true,
-            locale: tracker.locale,
-        }
+            &tracker.taken_names(state),
+        ))
     }
-
-    /// Switches the kind, re-suggesting the name unless the operator typed one.
-    pub(crate) fn set_kind(&mut self, kind: NewInputKind, taken: &[&str]) {
-        self.kind = kind;
-        if !self.name_edited {
-            self.name = localized_input_name(self.locale, kind, taken);
-        }
-    }
-
-    /// The new input's source, or why the stream or capture form is
-    /// unusable.
-    pub(crate) fn source(&self) -> Result<LiveInputSource, &'static str> {
-        Ok(match self.kind {
-            NewInputKind::Solid => LiveInputSource::Solid {
-                red: self.color.r(),
-                green: self.color.g(),
-                blue: self.color.b(),
-                alpha: 255,
-            },
-            NewInputKind::Bars => LiveInputSource::Bars,
-            NewInputKind::Network => {
-                LiveInputSource::NetworkStream(Box::new(self.stream.config()?))
-            }
-            NewInputKind::Capture => LiveInputSource::Capture(Box::new(self.capture.config()?)),
-            NewInputKind::SystemAudio => {
-                LiveInputSource::SystemAudio(Box::new(self.system_audio.config()?))
-            }
-            NewInputKind::Image => LiveInputSource::Image(Box::new(self.image.config()?)),
-            NewInputKind::Slideshow => {
-                LiveInputSource::Slideshow(Box::new(self.slideshow.config()?))
-            }
-            // Created by `media_list create`, never `input_add`.
-            NewInputKind::MediaList => return Err(self.media_list.items().err().unwrap_or("")),
-            NewInputKind::ScreenCapture => {
-                LiveInputSource::ScreenCapture(Box::new(self.screen_capture.config()?))
-            }
-            NewInputKind::Replay => LiveInputSource::Replay,
-            NewInputKind::Alias => {
-                let crop = self.alias_crop.then_some(fm_protocol::WireLayerCrop {
-                    x: self.alias_crop_x,
-                    y: self.alias_crop_y,
-                    width: self.alias_crop_width,
-                    height: self.alias_crop_height,
-                });
-                if crop.is_some_and(|crop| !crop.fits_source()) {
-                    return Err(Msg::AddInputAliasCropInvalid.en());
-                }
-                if self.alias_mask && !self.alias_mask_fits() {
-                    return Err(Msg::AddInputAliasMaskInvalid.en());
-                }
-                LiveInputSource::Alias {
-                    target: fm_protocol::WireInputId::from_domain(
-                        self.alias_target.ok_or(Msg::AddInputAliasRequired.en())?,
-                    ),
-                    crop,
-                    effects: parse_alias_effects(&self.alias_effects).map_err(Msg::en)?,
-                    opacity: self.alias_opacity,
-                    mask: self.alias_mask.then_some(fm_protocol::WireLayerMask {
-                        x: self.alias_mask_x,
-                        y: self.alias_mask_y,
-                        width: self.alias_mask_width,
-                        height: self.alias_mask_height,
-                        invert: self.alias_mask_invert,
-                    }),
-                }
-            }
-            NewInputKind::MixFeed if self.feed_program => LiveInputSource::ProgramFeed,
-            NewInputKind::MixFeed => LiveInputSource::PreviewFeed,
-        })
-    }
-
-    /// Whether the draft mask is nonempty and inside the alias picture (its
-    /// crop when it has one, the source bound otherwise).
-    fn alias_mask_fits(&self) -> bool {
-        let (width, height) = if self.alias_crop {
-            (self.alias_crop_width, self.alias_crop_height)
-        } else {
-            (
-                fm_protocol::MAX_SOURCE_CROP_SIDE,
-                fm_protocol::MAX_SOURCE_CROP_SIDE,
-            )
-        };
-        self.alias_mask_width > 0
-            && self.alias_mask_height > 0
-            && self
-                .alias_mask_x
-                .checked_add(self.alias_mask_width)
-                .is_some_and(|right| right <= width)
-            && self
-                .alias_mask_y
-                .checked_add(self.alias_mask_height)
-                .is_some_and(|bottom| bottom <= height)
-    }
-
-    /// The stream or capture form field the source fails on: its label,
-    /// the reason, and whether it is only still to be filled in.
-    pub(crate) fn source_problem(&self) -> Option<FieldProblem<Msg>> {
-        let problem = match self.kind {
-            NewInputKind::Solid
-            | NewInputKind::Bars
-            | NewInputKind::Replay
-            | NewInputKind::MixFeed => return None,
-            NewInputKind::Alias => {
-                if self.alias_target.is_none() {
-                    return Some(FieldProblem {
-                        field: Msg::AddInputAliasTarget,
-                        reason: Msg::AddInputAliasRequired.en(),
-                        prompt: true,
-                    });
-                }
-                if self.alias_crop {
-                    let crop = fm_protocol::WireLayerCrop {
-                        x: self.alias_crop_x,
-                        y: self.alias_crop_y,
-                        width: self.alias_crop_width,
-                        height: self.alias_crop_height,
-                    };
-                    if !crop.fits_source() {
-                        return Some(FieldProblem {
-                            field: Msg::AddInputAliasCropWidth,
-                            reason: Msg::AddInputAliasCropInvalid.en(),
-                            prompt: false,
-                        });
-                    }
-                }
-                if parse_alias_effects(&self.alias_effects).is_err() {
-                    return Some(FieldProblem {
-                        field: Msg::AddInputAliasEffects,
-                        reason: Msg::AddInputAliasEffectsInvalid.en(),
-                        prompt: false,
-                    });
-                }
-                if self.alias_mask && !self.alias_mask_fits() {
-                    return Some(FieldProblem {
-                        field: Msg::AddInputAliasMask,
-                        reason: Msg::AddInputAliasMaskInvalid.en(),
-                        prompt: false,
-                    });
-                }
-                return None;
-            }
-            NewInputKind::Network => {
-                let problem = self.stream.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::Capture => {
-                let problem = self.capture.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::SystemAudio => {
-                let problem = self.system_audio.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::Image => {
-                let problem = self.image.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::Slideshow => {
-                let problem = self.slideshow.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-            NewInputKind::MediaList => {
-                let reason = self.media_list.items().err()?;
-                (Msg::MlFiles, reason, self.media_list.text.trim().is_empty())
-            }
-            NewInputKind::ScreenCapture => {
-                let problem = self.screen_capture.checked().err()?;
-                (problem.field.label(), problem.reason, problem.prompt)
-            }
-        };
-        Some(FieldProblem {
-            field: problem.0,
-            reason: problem.1,
-            prompt: problem.2,
-        })
-    }
-}
-
-/// The footer line of the Add input dialog for a blocked add: a short
-/// pointer to the field to fix when the reason belongs to one (the reason
-/// itself shows under that field), else the reason; and the full
-/// `Unavailable: …` line for its hover.
-pub(crate) fn add_input_summary(
-    l: Locale,
-    draft: &AddInputDraft,
-    taken: &[&str],
-    reason: &str,
-) -> (String, String) {
-    let full = l10n::unavailable(l, reason);
-    let field = if input_name_problem(&draft.name, taken) == Some(reason) {
-        Some(Msg::AddInputName)
-    } else {
-        draft
-            .source_problem()
-            .filter(|problem| problem.reason == reason && !problem.prompt)
-            .map(|problem| problem.field)
-    };
-    let short = field.map_or_else(
-        || full.clone(),
-        |field| l.format(Msg::AddInputFixField, &[("field", Arg::Str(l.text(field)))]),
-    );
-    (short, full)
 }
 
 /// Where the Add input dialog's top edge sits: a fixed distance from the
@@ -930,84 +262,25 @@ pub(crate) struct RemoveConfirm {
     pub(crate) name: String,
 }
 
-/// One sent add or remove awaiting its outcome.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Outstanding {
-    request: CatalogueRequest,
-    /// Display name: the new name, or the removed input's name at send time.
-    name: String,
-    key: String,
-    age_ms: u32,
-    /// The request was seen among the client's pending commands.
-    seen_pending: bool,
-}
-
-/// A toast the tracker raises or replaces, keyed per request.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CatalogueToast {
-    pub(crate) key: String,
-    pub(crate) kind: ToastKind,
-    pub(crate) message: String,
-    /// Hover detail: a refusal's stable reason code.
-    pub(crate) detail: Option<String>,
-}
-
-/// What one frame of tracking resolved.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CatalogueOutcomes {
-    pub(crate) toasts: Vec<CatalogueToast>,
-    /// A refusal was announced here, so the generic error toast for the same
-    /// rejection is redundant.
-    pub(crate) refusal_announced: bool,
-}
-
 /// Tracks sent adds and removes from pending to success or refusal.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct CatalogueTracker {
-    outstanding: Vec<Outstanding>,
-    seen_refusal: Option<String>,
-    next_key: u64,
-    /// Language of the pending and outcome toasts this tracker words.
-    pub(crate) locale: Locale,
+pub(crate) struct CatalogueTracker(pub(crate) fm_ui_model::input_catalogue::CatalogueTracker);
+
+impl Deref for CatalogueTracker {
+    type Target = fm_ui_model::input_catalogue::CatalogueTracker;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for CatalogueTracker {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl CatalogueTracker {
-    /// Records a sent request and returns its pending toast.
-    pub(crate) fn submit(&mut self, request: CatalogueRequest, name: String) -> CatalogueToast {
-        let key = format!("input-catalogue-{}", self.next_key);
-        self.next_key = self.next_key.wrapping_add(1);
-        let l = self.locale;
-        let message = match &request {
-            CatalogueRequest::Add { input, .. } => l.format(
-                Msg::ToastAdding,
-                &[
-                    ("name", Arg::Str(&name)),
-                    ("input", Arg::Str(&input.to_string())),
-                ],
-            ),
-            CatalogueRequest::Remove { input } => l.format(
-                Msg::ToastRemoving,
-                &[
-                    ("name", Arg::Str(&name)),
-                    ("input", Arg::Str(&input.to_string())),
-                ],
-            ),
-        };
-        self.outstanding.push(Outstanding {
-            request,
-            name,
-            key: key.clone(),
-            age_ms: 0,
-            seen_pending: false,
-        });
-        CatalogueToast {
-            key,
-            kind: ToastKind::Pending,
-            message,
-            detail: None,
-        }
-    }
-
     /// Records every add or remove among this frame's intents, naming a
     /// removed input from the current view.
     pub(crate) fn submit_intents(
@@ -1022,7 +295,7 @@ impl CatalogueTracker {
                 | StudioIntent::MediaList {
                     input,
                     operation: fm_protocol::MediaListOperation::Create { name, .. },
-                } => Some(self.submit(
+                } => Some(self.0.submit(
                     CatalogueRequest::Add {
                         input: *input,
                         name: name.clone(),
@@ -1031,144 +304,57 @@ impl CatalogueTracker {
                 )),
                 StudioIntent::RemoveInput { input } => {
                     let name = view.and_then(|view| input_name(view, *input)).map_or_else(
-                        || crate::monitors::fallback_input_name(self.locale, *input),
+                        || {
+                            fm_ui_model::monitor_presentation::fallback_input_name(
+                                self.locale,
+                                *input,
+                            )
+                        },
                         str::to_owned,
                     );
-                    Some(self.submit(CatalogueRequest::Remove { input: *input }, name))
+                    Some(
+                        self.0
+                            .submit(CatalogueRequest::Remove { input: *input }, name),
+                    )
                 }
                 _ => None,
             })
             .collect()
     }
 
-    /// Resolves requests against this frame's state: the replicated catalogue
-    /// shows success, a matching refusal or a request that left the pending
-    /// set without effect shows a refusal, and a request never seen pending
-    /// times out.
+    /// Resolves requests against this frame's state.
     pub(crate) fn observe(&mut self, state: &StudioUiState, dt_ms: u32) -> CatalogueOutcomes {
-        let mut outcomes = CatalogueOutcomes::default();
-        let fresh_refusal = state
-            .catalogue_refusal
-            .as_ref()
-            .filter(|refusal| self.seen_refusal.as_deref() != Some(refusal.command_id.as_str()));
-        if let Some(refusal) = fresh_refusal {
-            self.seen_refusal = Some(refusal.command_id.clone());
-        }
-        let ready = state.connection_status.controls_enabled();
-        let locale = self.locale;
-        self.outstanding.retain_mut(|outstanding| {
-            outstanding.age_ms = outstanding.age_ms.saturating_add(dt_ms);
-            let pending = state.catalogue_pending.contains(&outstanding.request);
-            outstanding.seen_pending |= pending;
-            let resolved = resolve(locale, outstanding, state, pending, ready, fresh_refusal);
-            if let Some((kind, message)) = resolved {
-                let refused = fresh_refusal
-                    .filter(|refusal| refusal.request == outstanding.request)
-                    .filter(|_| kind == ToastKind::Error);
-                if refused.is_some() {
-                    outcomes.refusal_announced = true;
-                }
-                outcomes.toasts.push(CatalogueToast {
-                    key: outstanding.key.clone(),
-                    kind,
-                    message,
-                    detail: refused.map(|refusal| {
-                        fm_ui_model::i18n::refusal_code_detail(
-                            locale,
-                            catalogue_refusal_code(refusal),
-                        )
-                    }),
-                });
-                return false;
-            }
-            true
-        });
-        // A refusal of a request this console did not track (sent before a
-        // restart, say) is still worded for the operator.
-        if let Some(refusal) = fresh_refusal
-            && !outcomes.refusal_announced
-        {
-            let name = match &refusal.request {
-                CatalogueRequest::Add { name, .. } => name.clone(),
-                CatalogueRequest::Remove { input } => state
-                    .view
-                    .as_ref()
-                    .and_then(|view| input_name(view, *input))
-                    .map_or_else(
-                        || crate::monitors::fallback_input_name(locale, *input),
-                        str::to_owned,
-                    ),
-            };
-            outcomes.toasts.push(CatalogueToast {
-                key: format!("input-catalogue-refusal-{}", refusal.command_id),
-                kind: ToastKind::Error,
-                message: catalogue_refusal_message(locale, refusal, &name),
-                detail: Some(fm_ui_model::i18n::refusal_code_detail(
-                    locale,
-                    catalogue_refusal_code(refusal),
-                )),
-            });
-            outcomes.refusal_announced = true;
-        }
-        outcomes
+        self.0.observe(
+            CatalogueObservation {
+                view: state.view.as_ref(),
+                pending: &state.catalogue_pending,
+                refusal: state.catalogue_refusal.as_ref(),
+                error: state.error.as_deref(),
+                ready: state.connection_status.controls_enabled(),
+            },
+            dt_ms,
+        )
     }
 
     /// Adds still in flight, by this console or seen pending in the client.
     pub(crate) fn adds_in_flight(&self, state: &StudioUiState) -> usize {
-        self.add_requests(state).count()
+        self.0.adds_in_flight(&state.catalogue_pending)
     }
 
     /// Whether a removal of `input` is in flight.
     pub(crate) fn removal_in_flight(&self, state: &StudioUiState, input: InputId) -> bool {
-        let removal = CatalogueRequest::Remove { input };
-        self.outstanding
-            .iter()
-            .any(|outstanding| outstanding.request == removal)
-            || state.catalogue_pending.contains(&removal)
+        self.0.removal_in_flight(&state.catalogue_pending, input)
     }
 
     /// Names in use by inputs and by adds in flight.
     pub(crate) fn taken_names<'a>(&'a self, state: &'a StudioUiState) -> Vec<&'a str> {
-        let mut names: Vec<&str> = state
-            .view
-            .as_ref()
-            .map(|view| view.input_names.iter().map(String::as_str).collect())
-            .unwrap_or_default();
-        names.extend(self.add_requests(state).map(|(_, name)| name));
-        names
+        self.0
+            .taken_names(state.view.as_ref(), &state.catalogue_pending)
     }
 
     /// Identifiers in use by inputs and by adds in flight.
     pub(crate) fn taken_ids(&self, view: &ClientView, state: &StudioUiState) -> Vec<InputId> {
-        let mut ids = view.inputs.clone();
-        ids.extend(self.add_requests(state).map(|(input, _)| input));
-        ids
-    }
-
-    /// Display name of the first add in flight, for the bank's add tile.
-    pub(crate) fn first_add_name(&self) -> Option<&str> {
-        self.outstanding
-            .iter()
-            .find(|outstanding| outstanding.request.is_add())
-            .map(|outstanding| outstanding.name.as_str())
-    }
-
-    fn add_requests<'a>(
-        &'a self,
-        state: &'a StudioUiState,
-    ) -> impl Iterator<Item = (InputId, &'a str)> + 'a {
-        let mut seen: Vec<InputId> = Vec::new();
-        self.outstanding
-            .iter()
-            .map(|outstanding| &outstanding.request)
-            .chain(&state.catalogue_pending)
-            .filter_map(move |request| match request {
-                CatalogueRequest::Add { input, name } if !seen.contains(input) => {
-                    seen.push(*input);
-                    Some((*input, name.as_str()))
-                }
-                _ => None,
-            })
+        self.0.taken_ids(view, &state.catalogue_pending)
     }
 }
 
@@ -1177,96 +363,6 @@ fn input_name(view: &ClientView, input: InputId) -> Option<&str> {
         .iter()
         .position(|candidate| *candidate == input)
         .map(|index| view.input_names[index].as_str())
-}
-
-/// The toast that resolves one request this frame, if it resolves.
-fn resolve(
-    l: Locale,
-    outstanding: &Outstanding,
-    state: &StudioUiState,
-    pending: bool,
-    ready: bool,
-    fresh_refusal: Option<&CatalogueRefusal>,
-) -> Option<(ToastKind, String)> {
-    let name = outstanding.name.as_str();
-    let add = outstanding.request.is_add();
-    if let Some(view) = state.view.as_ref().filter(|_| ready) {
-        match &outstanding.request {
-            CatalogueRequest::Add { input, .. } => {
-                if let Some(index) = view.inputs.iter().position(|candidate| candidate == input) {
-                    return Some((
-                        ToastKind::Success,
-                        l.format(
-                            Msg::ToastAdded,
-                            &[
-                                ("name", Arg::Str(&view.input_names[index])),
-                                ("input", Arg::Str(&input.to_string())),
-                                ("position", Arg::from(index + 1)),
-                            ],
-                        ),
-                    ));
-                }
-            }
-            CatalogueRequest::Remove { input } => {
-                if !pending && !view.inputs.contains(input) {
-                    return Some((
-                        ToastKind::Success,
-                        l.format(
-                            Msg::ToastRemoved,
-                            &[
-                                ("name", Arg::Str(name)),
-                                ("input", Arg::Str(&input.to_string())),
-                            ],
-                        ),
-                    ));
-                }
-            }
-        }
-    }
-    if let Some(refusal) = fresh_refusal.filter(|refusal| refusal.request == outstanding.request) {
-        return Some((
-            ToastKind::Error,
-            catalogue_refusal_message(l, refusal, name),
-        ));
-    }
-    if !ready || pending {
-        return None;
-    }
-    let detail = state
-        .error
-        .as_deref()
-        .unwrap_or_else(|| l.text(Msg::NoDaemonResult));
-    let args = [("name", Arg::Str(name)), ("detail", Arg::Str(detail))];
-    if outstanding.seen_pending {
-        return Some((
-            ToastKind::Error,
-            l.format(
-                if add {
-                    Msg::ToastAddNotApplied
-                } else {
-                    Msg::ToastRemovalNotApplied
-                },
-                &args,
-            ),
-        ));
-    }
-    (outstanding.age_ms >= CATALOGUE_TIMEOUT_MS).then(|| {
-        (
-            ToastKind::Error,
-            l.format(
-                if add {
-                    Msg::ToastAddNotConfirmed
-                } else {
-                    Msg::ToastRemovalNotConfirmed
-                },
-                &[
-                    args[0],
-                    args[1],
-                    ("seconds", Arg::from(CATALOGUE_TIMEOUT_MS / 1_000)),
-                ],
-            ),
-        )
-    })
 }
 
 impl StudioShell {
@@ -1414,13 +510,17 @@ impl StudioShell {
                                         // The capture and system audio forms list
                                         // the server's devices.
                                         if kind == NewInputKind::Capture {
-                                            intents.push(StudioIntent::RequestCaptureDevices);
+                                            intents.push(InputIntent::RequestCaptureDevices.into());
                                         }
                                         if kind == NewInputKind::SystemAudio {
-                                            intents.push(StudioIntent::RequestSystemAudioDevices);
+                                            intents.push(
+                                                InputIntent::RequestSystemAudioDevices.into(),
+                                            );
                                         }
                                         if kind == NewInputKind::ScreenCapture {
-                                            intents.push(StudioIntent::RequestScreenCaptureTargets);
+                                            intents.push(
+                                                InputIntent::RequestScreenCaptureTargets.into(),
+                                            );
                                         }
                                     }
                                 }
@@ -1480,7 +580,7 @@ impl StudioShell {
                                 "studio-add-input",
                                 &mut draft.system_audio,
                             ) {
-                                intents.push(StudioIntent::RequestSystemAudioDevices);
+                                intents.push(InputIntent::RequestSystemAudioDevices.into());
                             }
                         }
                         if draft.kind == NewInputKind::Image {
@@ -1505,7 +605,7 @@ impl StudioShell {
                                 &mut draft.screen_capture,
                             );
                             if outcome.rescan {
-                                intents.push(StudioIntent::RequestScreenCaptureTargets);
+                                intents.push(InputIntent::RequestScreenCaptureTargets.into());
                             }
                             // The window's application is the suggested name.
                             if outcome.picked.is_some() && !draft.name_edited {
@@ -1677,7 +777,7 @@ impl StudioShell {
                                 &mut draft.capture,
                             );
                             if outcome.rescan {
-                                intents.push(StudioIntent::RequestCaptureDevices);
+                                intents.push(InputIntent::RequestCaptureDevices.into());
                             }
                             // The device name is the suggested input name.
                             if let Some(device) = outcome.picked
@@ -1722,29 +822,35 @@ impl StudioShell {
                                         ui.set_max_width(220.0);
                                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                                         for (label, color) in COLOUR_PRESETS {
-                                            if colour_swatch(ui, color, draft.color == color)
-                                                .on_hover_text(l.format(
-                                                    Msg::ColourSwatchHover,
-                                                    &[
-                                                        ("colour", Arg::Str(l.text(label))),
-                                                        ("hex", Arg::Str(&hex_colour(color))),
-                                                    ],
-                                                ))
-                                                .clicked()
+                                            if colour_swatch(
+                                                ui,
+                                                color,
+                                                draft.color == input_colour(color),
+                                            )
+                                            .on_hover_text(l.format(
+                                                Msg::ColourSwatchHover,
+                                                &[
+                                                    ("colour", Arg::Str(l.text(label))),
+                                                    ("hex", Arg::Str(&hex_colour(color))),
+                                                ],
+                                            ))
+                                            .clicked()
                                             {
-                                                draft.color = color;
+                                                draft.color = input_colour(color);
                                             }
                                         }
                                     });
                                     ui.horizontal(|ui| {
+                                        let mut color = colour32(draft.color);
                                         egui::color_picker::color_edit_button_srgba(
                                             ui,
-                                            &mut draft.color,
+                                            &mut color,
                                             egui::color_picker::Alpha::Opaque,
                                         )
                                         .on_hover_text(l.text(Msg::ColourPickHover));
+                                        draft.color = input_colour(color);
                                         ui.label(
-                                            mono(hex_colour(draft.color))
+                                            mono(hex_colour(color))
                                                 .size(crate::theme::legible(11.5))
                                                 .color(text_color()),
                                         );
@@ -1961,9 +1067,12 @@ impl StudioShell {
             },
         );
         if remove && availability.enabled {
-            intents.push(StudioIntent::RemoveInput {
-                input: confirm.input,
-            });
+            intents.push(
+                InputIntent::Remove {
+                    input: confirm.input,
+                }
+                .into(),
+            );
             self.remove_input = None;
         } else if closed || cancel {
             self.remove_input = None;
@@ -2098,7 +1207,7 @@ fn paint_source_preview(ui: &mut Ui, draft: &AddInputDraft, next_id: Option<Inpu
     painter.rect_filled(rect, CornerRadius::same(3), MONITOR_BLACK);
     match draft.kind {
         NewInputKind::Solid => {
-            painter.rect_filled(rect, CornerRadius::same(3), draft.color);
+            painter.rect_filled(rect, CornerRadius::same(3), colour32(draft.color));
         }
         NewInputKind::Bars => {
             #[allow(clippy::cast_precision_loss)] // eight bars
@@ -2232,6 +1341,7 @@ mod tests {
 
     /// Inputs 1 (Program), 2 (Preview), 3, and 4 named `Cam`, `Slides`,
     /// `Solid Colour 1`, and `Guest`.
+    #[allow(clippy::too_many_lines)] // one snapshot literal with every protocol field
     fn snapshot() -> fm_protocol::SnapshotMessage {
         fm_protocol::SnapshotMessage {
             production_clocks: Vec::new(),
@@ -2240,6 +1350,7 @@ mod tests {
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -2567,7 +1678,7 @@ mod tests {
         let mut draft = AddInputDraft::new(&state, &tracker);
         // `Solid Colour 1` is taken by input 3.
         assert_eq!(draft.name, "Solid Colour 2");
-        draft.color = Color32::from_rgb(1, 2, 3);
+        draft.color = InputColour::new(1, 2, 3);
         assert_eq!(
             add_input_intent(&draft, &state, &tracker),
             Ok(StudioIntent::AddInput {
@@ -2698,7 +1809,7 @@ mod tests {
         let mut tracker = CatalogueTracker::default();
         let pending = tracker.submit_intents(
             &[
-                StudioIntent::Cut,
+                StudioIntent::cut(),
                 StudioIntent::AddInput {
                     input: input(5),
                     name: "Colour Bars 1".to_owned(),
@@ -3145,7 +2256,7 @@ mod tests {
     fn solid_sources_are_opaque_and_hex_is_lowercase() {
         let state = state();
         let mut draft = AddInputDraft::new(&state, &CatalogueTracker::default());
-        draft.color = Color32::from_rgb(0xAB, 0x0C, 0xFF);
+        draft.color = InputColour::new(0xAB, 0x0C, 0xFF);
         assert_eq!(
             draft.source().unwrap(),
             LiveInputSource::Solid {
@@ -3155,7 +2266,7 @@ mod tests {
                 alpha: 255,
             }
         );
-        assert_eq!(hex_colour(draft.color), "#ab0cff");
+        assert_eq!(hex_colour(colour32(draft.color)), "#ab0cff");
         assert_eq!(capitalized("the name is empty"), "The name is empty");
     }
 
@@ -3354,7 +2465,9 @@ mod tests {
                     // The console is up before the dialog opens over it, as
                     // in the app, so the dialog's layer is on top.
                     textures.apply(&draw_dialog(&context, &mut shell, &state, size));
-                    shell.add_input = Some(AddInputDraft { locale, ..draft });
+                    let mut draft = draft;
+                    draft.locale = locale;
+                    shell.add_input = Some(draft);
                     let mut output = None;
                     // Enough passes for the dialog to finish fading in.
                     for _ in 0..6 {

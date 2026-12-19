@@ -64,6 +64,7 @@ fn layout() -> WireSceneLayout {
     WireSceneLayout {
         width: 1_920,
         height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Auto,
         layers: vec![
             outline(1, 0, 0, 1_920, 1_080),
             outline(2, 1_360, 740, 480, 270),

@@ -292,6 +292,7 @@ pub fn scene_layout_states(engine: &Engine) -> Vec<SceneLayoutStateMessage> {
                 &scene.scene,
                 scene.canvas_width,
                 scene.canvas_height,
+                scene.flatten,
             )),
         })
         .collect()
@@ -326,11 +327,13 @@ pub fn scene_layout_to_wire(
     scene: &Scene,
     canvas_width: u32,
     canvas_height: u32,
+    flatten: fm_model::SceneFlattenMode,
 ) -> WireSceneLayout {
     let side = |value: u32| value.clamp(1, MAX_SCENE_CANVAS_SIDE);
     WireSceneLayout {
         width: side(canvas_width),
         height: side(canvas_height),
+        flatten,
         layers: scene
             .layers
             .iter()

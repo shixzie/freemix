@@ -17,6 +17,7 @@
 //! observed at (its `frame`), anchored to when Studio first saw it, at the
 //! snapshot's frame rate.
 
+use core::ops::{Deref, DerefMut};
 use core::time::Duration;
 use std::time::Instant;
 
@@ -24,16 +25,34 @@ use egui::{
     Button, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Key, RichText, Sense,
     Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2,
 };
+#[cfg(test)]
+use fm_protocol::{MAX_PLAYLIST_ENTRIES, WireInputId};
 use fm_protocol::{
-    MAX_PLAYLIST_ENTRIES, MAX_PLAYLIST_ENTRY_FRAMES, MAX_PLAYLIST_TRANSITION_FRAMES,
-    PlaylistEntrySpec, PlaylistLoopMode, PlaylistRunState, PlaylistTransitionKind, WireInputId,
+    MAX_PLAYLIST_ENTRY_FRAMES, MAX_PLAYLIST_TRANSITION_FRAMES, PlaylistEntrySpec, PlaylistLoopMode,
+    PlaylistRunState, PlaylistTransitionKind,
 };
 use fm_types::{FrameRate, InputId};
+use fm_ui_model::playback_workflow::{
+    PlaybackContext, PlaybackGate, PlaylistPhase as ModelPlaylistPhase,
+    playback_control_block as model_playback_control_block,
+    playlist_edit_block as model_playlist_edit_block,
+};
 use fm_ui_model::{ClientView, PlaylistStatus};
 
-use crate::edit_history::stinger_edit_lock_reason;
-use crate::gating::{Capability, Hint, unavailable_reason};
+pub use fm_ui_model::playback_workflow::{PlaylistEdit as ListEdit, PlaylistIntent};
+#[cfg(test)]
+use fm_ui_model::playlist_workflow::estimated_frame;
+pub use fm_ui_model::playlist_workflow::{
+    Countdown, EntryForm, EntryRole, TRANSITIONS, TransportAvailability, countdown,
+    countdown_timecode, entry_role, entry_transition_text, index_of, list_edit, next_entry,
+    on_air_entry, parse_duration, row_take, timecode, transition_label, transport_availability,
+};
+#[cfg(test)]
+use fm_ui_model::playlist_workflow::{new_entry_id, nominal_fps, transition_frames_for};
+
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
+use crate::media_transport::{playback_context, playback_gate};
 use crate::monitors::input_name;
 use crate::theme::{
     ACCENT_FILL, AMBER, ERROR, KeyIcon, PREVIEW, PROGRAM, PROGRAM_FILL, Tone, accent_color,
@@ -41,37 +60,7 @@ use crate::theme::{
     graphite_color, mono, muted_color, raised_color, section_label, status_chip, text_color,
     text_dim_color, widget_color, widget_hover_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
-
-/// A playlist operator action. Studio maps each to one protocol command.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PlaylistIntent {
-    /// Replaces the list and loop mode (`playlist_set`): a project edit,
-    /// accepted only while the playlist is stopped or finished.
-    Set {
-        loop_mode: PlaylistLoopMode,
-        entries: Vec<PlaylistEntrySpec>,
-    },
-    /// Starts now, from `from` or else the first enabled entry.
-    Start {
-        from: Option<u64>,
-    },
-    /// Starts `after_frames` frames after the command, from `from` or else
-    /// the first enabled entry (a scheduled start).
-    StartAfter {
-        from: Option<u64>,
-        after_frames: u64,
-    },
-    Stop,
-    Pause,
-    Resume,
-    Next,
-    Previous,
-    /// Takes one enabled entry to air while the playlist runs.
-    Jump {
-        entry: u64,
-    },
-}
+use crate::{StudioIntent, StudioUiState};
 
 /// The playlist's run phase, from its replicated state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,21 +73,37 @@ pub enum PlaylistPhase {
 }
 
 impl PlaylistPhase {
+    const fn model(self) -> ModelPlaylistPhase {
+        match self {
+            Self::Stopped => ModelPlaylistPhase::Stopped,
+            Self::Armed => ModelPlaylistPhase::Armed,
+            Self::Playing => ModelPlaylistPhase::Playing,
+            Self::Paused => ModelPlaylistPhase::Paused,
+            Self::Finished => ModelPlaylistPhase::Finished,
+        }
+    }
+
     #[must_use]
     pub const fn of(state: PlaylistRunState) -> Self {
-        match state {
-            PlaylistRunState::Stopped => Self::Stopped,
-            PlaylistRunState::Armed { .. } => Self::Armed,
-            PlaylistRunState::Playing { .. } => Self::Playing,
-            PlaylistRunState::Paused { .. } => Self::Paused,
-            PlaylistRunState::Finished { .. } => Self::Finished,
+        match ModelPlaylistPhase::of(state) {
+            ModelPlaylistPhase::Stopped => Self::Stopped,
+            ModelPlaylistPhase::Armed => Self::Armed,
+            ModelPlaylistPhase::Playing => Self::Playing,
+            ModelPlaylistPhase::Paused => Self::Paused,
+            ModelPlaylistPhase::Finished => Self::Finished,
         }
     }
 
     /// Whether the engine refuses list edits in this phase.
     #[must_use]
     pub const fn running(self) -> bool {
-        matches!(self, Self::Armed | Self::Playing | Self::Paused)
+        self.model().running()
+    }
+
+    /// Whether an entry is on air (playing or paused).
+    #[must_use]
+    pub const fn on_air(self) -> bool {
+        self.model().on_air()
     }
 
     /// The phase chip's catalog word (English; drawing translates it).
@@ -122,320 +127,10 @@ impl PlaylistPhase {
     }
 }
 
-/// The entry on air: playing or paused.
-#[must_use]
-pub const fn on_air_entry(playlist: &PlaylistStatus) -> Option<u64> {
-    match playlist.state {
-        PlaylistRunState::Playing { entry, .. } | PlaylistRunState::Paused { entry, .. } => {
-            Some(entry)
-        }
-        _ => None,
-    }
-}
-
-fn index_of(playlist: &PlaylistStatus, id: u64) -> Option<usize> {
-    playlist.entries.iter().position(|entry| entry.id == id)
-}
-
-/// The entry that goes on air when the current one ends (or, for an armed
-/// playlist, when it starts), following the loop mode. `None` when the
-/// playlist ends after the on-air entry or is not running.
-#[must_use]
-pub fn next_entry(playlist: &PlaylistStatus) -> Option<u64> {
-    let entries = &playlist.entries;
-    match playlist.state {
-        PlaylistRunState::Armed {
-            from: Some(from), ..
-        } => Some(from),
-        PlaylistRunState::Armed { from: None, .. } => entries
-            .iter()
-            .find(|entry| entry.enabled)
-            .map(|entry| entry.id),
-        PlaylistRunState::Playing { entry, .. } | PlaylistRunState::Paused { entry, .. } => {
-            let index = index_of(playlist, entry)?;
-            match playlist.loop_mode {
-                PlaylistLoopMode::One if entries[index].enabled => Some(entry),
-                PlaylistLoopMode::All => entries[index + 1..]
-                    .iter()
-                    .chain(&entries[..=index])
-                    .find(|candidate| candidate.enabled)
-                    .map(|candidate| candidate.id),
-                PlaylistLoopMode::Off | PlaylistLoopMode::One => entries[index + 1..]
-                    .iter()
-                    .find(|candidate| candidate.enabled)
-                    .map(|candidate| candidate.id),
-            }
-        }
-        PlaylistRunState::Stopped | PlaylistRunState::Finished { .. } => None,
-    }
-}
-
-/// The entry the Next key takes to air: the next enabled entry, wrapping
-/// only with loop All (the engine's rule, also under loop One).
-fn next_command_target(playlist: &PlaylistStatus) -> Option<u64> {
-    let index = index_of(playlist, on_air_entry(playlist)?)?;
-    let entries = &playlist.entries;
-    entries[index + 1..]
-        .iter()
-        .find(|entry| entry.enabled)
-        .or_else(|| {
-            (playlist.loop_mode == PlaylistLoopMode::All)
-                .then(|| entries.iter().find(|entry| entry.enabled))
-                .flatten()
-        })
-        .map(|entry| entry.id)
-}
-
-/// The entry the Previous key takes to air, wrapping only with loop All.
-fn previous_command_target(playlist: &PlaylistStatus) -> Option<u64> {
-    let index = index_of(playlist, on_air_entry(playlist)?)?;
-    let entries = &playlist.entries;
-    entries[..index]
-        .iter()
-        .rev()
-        .find(|entry| entry.enabled)
-        .or_else(|| {
-            (playlist.loop_mode == PlaylistLoopMode::All)
-                .then(|| entries.iter().rev().find(|entry| entry.enabled))
-                .flatten()
-        })
-        .map(|entry| entry.id)
-}
-
-/// How one row is highlighted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum EntryRole {
-    /// On air (red), playing or paused.
-    OnAir,
-    /// Goes on air next (green).
-    Next,
-    Idle,
-}
-
-#[must_use]
-pub fn entry_role(playlist: &PlaylistStatus, id: u64) -> EntryRole {
-    if on_air_entry(playlist) == Some(id) {
-        EntryRole::OnAir
-    } else if next_entry(playlist) == Some(id) {
-        EntryRole::Next
-    } else {
-        EntryRole::Idle
-    }
-}
-
-/// The countdown the tab shows, in frames.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Countdown {
-    /// Frames left of the on-air entry, out of its `duration`.
-    Remaining { frames: u64, duration: u64 },
-    /// Frames until an armed playlist puts its first entry on air.
-    StartsIn(u64),
-}
-
-/// The countdown at engine frame `now`: a playing entry counts down from
-/// its start, a paused one holds, and an armed playlist counts to its start.
-#[must_use]
-pub fn countdown(playlist: &PlaylistStatus, now: u64) -> Option<Countdown> {
-    let duration =
-        |entry: u64| index_of(playlist, entry).map(|index| playlist.entries[index].duration_frames);
-    match playlist.state {
-        PlaylistRunState::Playing {
-            entry,
-            started_frame,
-            ..
-        } => {
-            let duration = duration(entry)?;
-            let end = started_frame.saturating_add(duration);
-            Some(Countdown::Remaining {
-                frames: end.saturating_sub(now).min(duration),
-                duration,
-            })
-        }
-        PlaylistRunState::Paused {
-            entry,
-            elapsed_frames,
-            ..
-        } => {
-            let duration = duration(entry)?;
-            Some(Countdown::Remaining {
-                frames: duration.saturating_sub(elapsed_frames),
-                duration,
-            })
-        }
-        PlaylistRunState::Armed { start_frame, .. } => {
-            Some(Countdown::StartsIn(start_frame.saturating_sub(now)))
-        }
-        PlaylistRunState::Stopped | PlaylistRunState::Finished { .. } => None,
-    }
-}
-
-/// The engine frame `elapsed` after `anchor_frame` at `rate`.
-#[must_use]
-pub fn estimated_frame(anchor_frame: u64, elapsed: Duration, rate: FrameRate) -> u64 {
-    let frames = elapsed.as_nanos() * u128::from(rate.numerator())
-        / (u128::from(rate.denominator()) * 1_000_000_000);
-    anchor_frame.saturating_add(u64::try_from(frames).unwrap_or(u64::MAX))
-}
-
-/// Whole frames per timecode second: the rate rounded up (30 for 29.97).
-#[must_use]
-pub fn nominal_fps(rate: FrameRate) -> u64 {
-    u64::from(rate.numerator())
-        .div_ceil(u64::from(rate.denominator()))
-        .max(1)
-}
-
-/// Formats a frame count as non-drop `HH:MM:SS:FF` at the nominal rate.
-/// Hours grow past 99 instead of wrapping; rates above 100 fps use three
-/// frame digits.
-#[must_use]
-pub fn timecode(frames: u64, rate: FrameRate) -> String {
-    let fps = nominal_fps(rate);
-    let width = if fps > 100 { 3 } else { 2 };
-    let seconds = frames / fps;
-    format!(
-        "{:02}:{:02}:{:02}:{:0width$}",
-        seconds / 3_600,
-        seconds / 60 % 60,
-        seconds % 60,
-        frames % fps
-    )
-}
-
-/// Formats a countdown: the timecode of the frames left, with a leading
-/// minus.
-///
-/// Convention: as in broadcast playout clocks, time still to run is signed
-/// negative and a duration is unsigned. Every countdown on the tab uses this
-/// one form: the status card's `REMAINING` (and `STARTS IN`) clock and the
-/// on-air row read the same `-HH:MM:SS:FF`, while entry durations, the
-/// card's `of HH:MM:SS:FF`, and the form's duration field never carry a
-/// sign.
-#[must_use]
-pub fn countdown_timecode(frames: u64, rate: FrameRate) -> String {
-    format!("-{}", timecode(frames, rate))
-}
-
-/// Parses an operator duration: `SS` (any number of seconds), `MM:SS`,
-/// `HH:MM:SS`, or `HH:MM:SS:FF`, at the nominal rate. Returns `None`
-/// unless it is between one frame and [`MAX_PLAYLIST_ENTRY_FRAMES`].
-#[must_use]
-pub fn parse_duration(text: &str, rate: FrameRate) -> Option<u64> {
-    let parts = text
-        .trim()
-        .split(':')
-        .map(|part| {
-            (!part.is_empty() && part.len() <= 12 && part.bytes().all(|byte| byte.is_ascii_digit()))
-                .then(|| part.parse::<u64>().ok())
-                .flatten()
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let fps = nominal_fps(rate);
-    let (hours, minutes, seconds, frames) = match parts[..] {
-        [seconds] => (0, 0, seconds, 0),
-        [minutes, seconds] => (0, minutes, seconds, 0),
-        [hours, minutes, seconds] => (hours, minutes, seconds, 0),
-        [hours, minutes, seconds, frames] => (hours, minutes, seconds, frames),
-        _ => return None,
-    };
-    if (parts.len() > 1 && seconds >= 60) || (parts.len() > 2 && minutes >= 60) || frames >= fps {
-        return None;
-    }
-    let total = hours
-        .checked_mul(3_600)?
-        .checked_add(minutes.checked_mul(60)?)?
-        .checked_add(seconds)?
-        .checked_mul(fps)?
-        .checked_add(frames)?;
-    (1..=MAX_PLAYLIST_ENTRY_FRAMES)
-        .contains(&total)
-        .then_some(total)
-}
-
-/// The transition frames an entry carries: zero for a cut, otherwise
-/// `frames` clamped to the protocol bound and the entry's duration.
-#[must_use]
-pub fn transition_frames_for(kind: PlaylistTransitionKind, frames: u32, duration: u64) -> u32 {
-    if kind == PlaylistTransitionKind::Cut {
-        return 0;
-    }
-    let longest = u32::try_from(duration)
-        .unwrap_or(u32::MAX)
-        .min(MAX_PLAYLIST_TRANSITION_FRAMES);
-    frames.clamp(1, longest.max(1))
-}
-
-/// An unused entry identifier: one past the largest, or the smallest free
-/// one once the largest is `u64::MAX`.
-#[must_use]
-pub fn new_entry_id(entries: &[PlaylistEntrySpec]) -> u64 {
-    match entries.iter().map(|entry| entry.id).max() {
-        None => 1,
-        Some(u64::MAX) => (1..u64::MAX)
-            .find(|id| entries.iter().all(|entry| entry.id != *id))
-            .unwrap_or(1),
-        Some(largest) => largest + 1,
-    }
-}
-
-/// The catalog word for a transition kind.
-#[must_use]
-pub const fn transition_label(kind: PlaylistTransitionKind) -> &'static str {
-    match kind {
-        PlaylistTransitionKind::Cut => Msg::TransitionCut.en(),
-        PlaylistTransitionKind::Fade => Msg::TransitionFade.en(),
-        PlaylistTransitionKind::AlphaFade => Msg::TransitionAlphaFade.en(),
-        PlaylistTransitionKind::Wipe => Msg::TransitionWipe.en(),
-        PlaylistTransitionKind::Slide => Msg::TransitionSlide.en(),
-        PlaylistTransitionKind::Zoom => Msg::TransitionZoom.en(),
-        PlaylistTransitionKind::Stinger => Msg::TransitionStingerName.en(),
-    }
-}
-
-const TRANSITIONS: [PlaylistTransitionKind; 7] = [
-    PlaylistTransitionKind::Cut,
-    PlaylistTransitionKind::Fade,
-    PlaylistTransitionKind::AlphaFade,
-    PlaylistTransitionKind::Wipe,
-    PlaylistTransitionKind::Slide,
-    PlaylistTransitionKind::Zoom,
-    PlaylistTransitionKind::Stinger,
-];
-
-/// `Cut`, or `Fade 15 fr`, in the console language.
-#[must_use]
-pub fn entry_transition_text(l: Locale, entry: &PlaylistEntrySpec) -> String {
-    let name = if entry.transition == PlaylistTransitionKind::Stinger {
-        l.format(
-            Msg::TransitionStinger,
-            &[(
-                "slot",
-                Arg::Count(u64::from(entry.stinger_slot.unwrap_or(1))),
-            )],
-        )
-    } else {
-        l.tr(transition_label(entry.transition)).to_owned()
-    };
-    if entry.transition == PlaylistTransitionKind::Cut {
-        name
-    } else {
-        l.format(
-            Msg::PlaylistTransitionFrames,
-            &[
-                ("transition", Arg::Str(&name)),
-                ("frames", Arg::Count(u64::from(entry.transition_frames))),
-            ],
-        )
-    }
-}
-
 /// Why playlist transport is unavailable for the session, if it is.
 #[must_use]
 pub fn control_block(state: &StudioUiState) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    (!ready).then(|| unavailable_reason(state, Capability::Transition))
+    model_playback_control_block(playback_gate(state))
 }
 
 /// Why the list cannot be edited, if it cannot: the session gates, the
@@ -445,333 +140,49 @@ pub fn edit_block(
     state: &StudioUiState,
     playlist: Option<&PlaylistStatus>,
 ) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_edit_project;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::EditProject));
-    }
-    if let Some(reason) = stinger_edit_lock_reason(state) {
-        return Some(reason);
-    }
-    match playlist {
-        None => Some(Msg::PlaylistWaiting.en()),
-        Some(playlist) if PlaylistPhase::of(playlist.state).running() => {
-            Some(Msg::PlaylistReasonRunning.en())
-        }
-        Some(_) => None,
-    }
+    model_playlist_edit_block(playback_gate(state), state.view.as_ref(), playlist)
 }
 
-/// Each transport key's intent, or why it is unavailable.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct TransportAvailability {
-    pub start: Result<PlaylistIntent, &'static str>,
-    pub stop: Result<PlaylistIntent, &'static str>,
-    /// Pause while playing, Resume while paused.
-    pub pause_resume: Result<PlaylistIntent, &'static str>,
-    pub previous: Result<PlaylistIntent, &'static str>,
-    pub next: Result<PlaylistIntent, &'static str>,
+/// One frame's playback gate and context for resolving playlist intents.
+#[derive(Clone, Copy)]
+struct PlaybackScope<'a> {
+    gate: PlaybackGate,
+    context: PlaybackContext<'a>,
 }
 
-/// The transport keys for `playlist` under the session `block`.
-#[must_use]
-pub fn transport_availability(
-    playlist: &PlaylistStatus,
-    block: Option<&'static str>,
-) -> TransportAvailability {
-    let phase = PlaylistPhase::of(playlist.state);
-    let gate = |result: Result<PlaylistIntent, &'static str>| match block {
-        Some(reason) => Err(reason),
-        None => result,
-    };
-    let start = if phase.running() {
-        Err(Msg::PlaylistReasonActive.en())
-    } else if playlist.entries.iter().any(|entry| entry.enabled) {
-        Ok(PlaylistIntent::Start { from: None })
-    } else {
-        Err(Msg::PlaylistReasonNoEnabled.en())
-    };
-    let stop = if phase.running() {
-        Ok(PlaylistIntent::Stop)
-    } else {
-        Err(Msg::PlaylistReasonNotOnAir.en())
-    };
-    let pause_resume = match phase {
-        PlaylistPhase::Playing => Ok(PlaylistIntent::Pause),
-        PlaylistPhase::Paused => Ok(PlaylistIntent::Resume),
-        _ => Err(Msg::PlaylistReasonNotOnAir.en()),
-    };
-    let on_air = on_air_entry(playlist).is_some();
-    let previous = match previous_command_target(playlist) {
-        Some(_) => Ok(PlaylistIntent::Previous),
-        None if on_air => Err(Msg::PlaylistReasonNoPrevious.en()),
-        None => Err(Msg::PlaylistReasonNotOnAir.en()),
-    };
-    let next = match next_command_target(playlist) {
-        Some(_) => Ok(PlaylistIntent::Next),
-        None if on_air => Err(Msg::PlaylistReasonNoNext.en()),
-        None => Err(Msg::PlaylistReasonNotOnAir.en()),
-    };
-    TransportAvailability {
-        start: gate(start),
-        stop: gate(stop),
-        pause_resume: gate(pause_resume),
-        previous: gate(previous),
-        next: gate(next),
-    }
-}
-
-/// A row's play key: Jump while an entry is on air, Start from the entry
-/// while stopped or finished.
-///
-/// # Errors
-///
-/// Returns why the key is unavailable: the session `block`, a disabled or
-/// already on-air entry, or an armed playlist.
-pub fn row_take(
-    playlist: &PlaylistStatus,
-    id: u64,
-    block: Option<&'static str>,
-) -> Result<PlaylistIntent, &'static str> {
-    if let Some(reason) = block {
-        return Err(reason);
-    }
-    let entry = playlist
-        .entries
-        .iter()
-        .find(|entry| entry.id == id)
-        .ok_or(Msg::ReasonStateDisallows.en())?;
-    if !entry.enabled {
-        return Err(Msg::PlaylistReasonEntryDisabled.en());
-    }
-    match PlaylistPhase::of(playlist.state) {
-        PlaylistPhase::Playing | PlaylistPhase::Paused if on_air_entry(playlist) == Some(id) => {
-            Err(Msg::PlaylistReasonOnAir.en())
-        }
-        PlaylistPhase::Playing | PlaylistPhase::Paused => Ok(PlaylistIntent::Jump { entry: id }),
-        PlaylistPhase::Stopped | PlaylistPhase::Finished => {
-            Ok(PlaylistIntent::Start { from: Some(id) })
-        }
-        PlaylistPhase::Armed => Err(Msg::PlaylistReasonActive.en()),
-    }
-}
-
-/// A list edit on the replicated playlist.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ListEdit {
-    MoveUp(u64),
-    MoveDown(u64),
-    Remove(u64),
-    ToggleEnabled(u64),
-    Loop(PlaylistLoopMode),
-}
-
-/// The `playlist_set` an edit sends, or why it cannot.
-///
-/// # Errors
-///
-/// Returns `block` when set, and a reason for a move past either end, an
-/// unknown entry, or an unchanged loop mode.
-pub fn list_edit(
-    playlist: &PlaylistStatus,
-    edit: ListEdit,
-    block: Option<&'static str>,
-) -> Result<PlaylistIntent, &'static str> {
-    if let Some(reason) = block {
-        return Err(reason);
-    }
-    let mut entries = playlist.entries.clone();
-    let mut loop_mode = playlist.loop_mode;
-    let position = |id: u64| index_of(playlist, id).ok_or(Msg::ReasonStateDisallows.en());
-    match edit {
-        ListEdit::MoveUp(id) => {
-            let index = position(id)?;
-            if index == 0 {
-                return Err(Msg::PlaylistReasonFirst.en());
-            }
-            entries.swap(index - 1, index);
-        }
-        ListEdit::MoveDown(id) => {
-            let index = position(id)?;
-            if index + 1 == entries.len() {
-                return Err(Msg::PlaylistReasonLast.en());
-            }
-            entries.swap(index, index + 1);
-        }
-        ListEdit::Remove(id) => {
-            entries.remove(position(id)?);
-        }
-        ListEdit::ToggleEnabled(id) => {
-            let index = position(id)?;
-            entries[index].enabled = !entries[index].enabled;
-        }
-        ListEdit::Loop(mode) => {
-            if mode == loop_mode {
-                return Err(Msg::ReasonStateDisallows.en());
-            }
-            loop_mode = mode;
-        }
-    }
-    Ok(PlaylistIntent::Set { loop_mode, entries })
-}
-
-/// The entry form under the list: a new entry, or one loaded for update.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct EntryForm {
-    /// The entry being edited; `None` adds a new one.
-    pub editing: Option<u64>,
-    pub input: Option<InputId>,
-    /// Duration text as typed (see [`parse_duration`]).
-    pub duration: String,
-    /// Follow the input's media length instead of the typed duration.
-    pub follow_media: bool,
-    pub transition: PlaylistTransitionKind,
-    /// Transition frames for every kind but Cut.
-    pub transition_frames: u32,
-    /// The Stinger slot (`1..=8`) a Stinger transition takes.
-    pub stinger_slot: u8,
-    pub enabled: bool,
-}
-
-impl EntryForm {
-    /// A ten-second cut with half-second transition frames ready for Fade.
-    #[must_use]
-    pub fn new(rate: FrameRate) -> Self {
-        let fps = nominal_fps(rate);
+impl<'a> PlaybackScope<'a> {
+    fn of(state: &'a StudioUiState) -> Self {
+        let context: PlaybackContext<'a> = playback_context(state);
         Self {
-            editing: None,
-            input: None,
-            duration: timecode(10 * fps, rate),
-            follow_media: false,
-            transition: PlaylistTransitionKind::Cut,
-            transition_frames: u32::try_from(fps.div_ceil(2)).unwrap_or(15),
-            stinger_slot: 1,
-            enabled: true,
+            gate: playback_gate(state),
+            context,
         }
     }
 
-    /// The form loaded with one entry's values for update.
-    #[must_use]
-    pub fn load(entry: &PlaylistEntrySpec, rate: FrameRate) -> Self {
-        let defaults = Self::new(rate);
-        Self {
-            editing: Some(entry.id),
-            input: Some(entry.input.to_domain()),
-            duration: timecode(entry.duration_frames, rate),
-            follow_media: entry.follow_media,
-            transition: entry.transition,
-            transition_frames: if entry.transition == PlaylistTransitionKind::Cut {
-                defaults.transition_frames
-            } else {
-                entry.transition_frames
-            },
-            stinger_slot: entry.stinger_slot.unwrap_or(1),
-            enabled: entry.enabled,
+    fn emit(self, intents: &mut Vec<StudioIntent>, intent: PlaylistIntent) {
+        if let Ok(intent) = self.gate.resolve_playlist(self.context, intent) {
+            intents.push(StudioIntent::Playlist(intent));
         }
     }
-
-    /// The entry these values describe under `id`.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the form is incomplete: no input, or an invalid duration.
-    pub fn spec(&self, id: u64, rate: FrameRate) -> Result<PlaylistEntrySpec, &'static str> {
-        let input = self.input.ok_or(Msg::PlaylistReasonNoInput.en())?;
-        let duration_frames =
-            parse_duration(&self.duration, rate).ok_or(Msg::PlaylistReasonInvalid.en())?;
-        Ok(PlaylistEntrySpec {
-            id,
-            input: WireInputId::from_domain(input),
-            duration_frames,
-            follow_media: self.follow_media,
-            transition: self.transition,
-            transition_frames: transition_frames_for(
-                self.transition,
-                self.transition_frames,
-                duration_frames,
-            ),
-            stinger_slot: (self.transition == PlaylistTransitionKind::Stinger)
-                .then_some(self.stinger_slot),
-            enabled: self.enabled,
-        })
-    }
-
-    /// The `playlist_set` that appends this entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns `block`, a full playlist, or an incomplete form.
-    pub fn add_intent(
-        &self,
-        playlist: &PlaylistStatus,
-        rate: FrameRate,
-        block: Option<&'static str>,
-    ) -> Result<PlaylistIntent, &'static str> {
-        if let Some(reason) = block {
-            return Err(reason);
-        }
-        if playlist.entries.len() >= MAX_PLAYLIST_ENTRIES {
-            return Err(Msg::PlaylistReasonFull.en());
-        }
-        let mut entries = playlist.entries.clone();
-        entries.push(self.spec(new_entry_id(&entries), rate)?);
-        Ok(PlaylistIntent::Set {
-            loop_mode: playlist.loop_mode,
-            entries,
-        })
-    }
-
-    /// The `playlist_set` that replaces the edited entry in place.
-    ///
-    /// # Errors
-    ///
-    /// Returns `block`, no edited entry, an incomplete form, or unchanged
-    /// values.
-    pub fn update_intent(
-        &self,
-        playlist: &PlaylistStatus,
-        rate: FrameRate,
-        block: Option<&'static str>,
-    ) -> Result<PlaylistIntent, &'static str> {
-        if let Some(reason) = block {
-            return Err(reason);
-        }
-        let index = self
-            .editing
-            .and_then(|id| index_of(playlist, id))
-            .ok_or(Msg::ReasonStateDisallows.en())?;
-        let entry = self.spec(playlist.entries[index].id, rate)?;
-        if entry == playlist.entries[index] {
-            return Err(Msg::PlaylistReasonNoChange.en());
-        }
-        let mut entries = playlist.entries.clone();
-        entries[index] = entry;
-        Ok(PlaylistIntent::Set {
-            loop_mode: playlist.loop_mode,
-            entries,
-        })
-    }
-}
-
-/// When Studio first saw a playlist status, for the countdown.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Anchor {
-    frame: u64,
-    state: PlaylistRunState,
-    at: Instant,
 }
 
 /// The Playlist tab's local state: the selected row, the entry form, and
 /// the countdown anchor.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct PlaylistPanel {
-    selected: Option<u64>,
-    form: Option<EntryForm>,
-    anchor: Option<Anchor>,
-    /// Move keyboard focus to the form's first field (the input picker) on
-    /// the next draw, after a row was selected.
-    focus_form: bool,
+pub(crate) struct PlaylistPanel(fm_ui_model::playlist_workflow::PlaylistPanelState);
+
+impl Deref for PlaylistPanel {
+    type Target = fm_ui_model::playlist_workflow::PlaylistPanelState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for PlaylistPanel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl PlaylistPanel {
@@ -779,49 +190,24 @@ impl PlaylistPanel {
     /// drops a selection whose entry is gone. Called every frame, whichever
     /// tab is shown, so the anchor is the moment the status arrived.
     pub(crate) fn sync(&mut self, state: &StudioUiState, now: Instant) {
-        let Some(playlist) = state
-            .project_state
-            .as_ref()
-            .and_then(fm_ui_model::ProjectState::playlist)
-        else {
-            self.anchor = None;
-            return;
-        };
-        if self
-            .anchor
-            .as_ref()
-            .is_none_or(|anchor| anchor.frame != playlist.frame || anchor.state != playlist.state)
-        {
-            self.anchor = Some(Anchor {
-                frame: playlist.frame,
-                state: playlist.state,
-                at: now,
-            });
-        }
-        if self
-            .selected
-            .is_some_and(|selected| index_of(playlist, selected).is_none())
-        {
-            self.selected = None;
-            if let Some(form) = &mut self.form {
-                form.editing = None;
-            }
-        }
+        self.0.sync(
+            state
+                .project_state
+                .as_ref()
+                .and_then(fm_ui_model::ProjectState::playlist),
+            now,
+        );
     }
 
     /// Selects `entry`, loads it into the form, and moves keyboard focus to
     /// the form's first field so the operator can edit it from the keyboard.
     pub(crate) fn select(&mut self, entry: &PlaylistEntrySpec, rate: FrameRate) {
-        self.selected = Some(entry.id);
-        self.form = Some(EntryForm::load(entry, rate));
-        self.focus_form = true;
+        self.0.select(entry, rate);
     }
 
     /// The engine frame now, extrapolated from the anchor.
     fn now_frame(&self, rate: FrameRate, now: Instant) -> Option<u64> {
-        self.anchor.as_ref().map(|anchor| {
-            estimated_frame(anchor.frame, now.saturating_duration_since(anchor.at), rate)
-        })
+        self.0.now_frame(rate, now)
     }
 
     #[allow(clippy::too_many_lines)] // one immediate-mode tab
@@ -852,9 +238,12 @@ impl PlaylistPanel {
         }
         let control = control_block(state);
         let edit = edit_block(state, Some(playlist));
+        let scope = PlaybackScope::of(state);
         let names = Names { l, view };
 
-        draw_status_card(ui, playlist, phase, rate, now_frame, &names, edit, intents);
+        draw_status_card(
+            ui, playlist, phase, rate, now_frame, &names, edit, scope, intents,
+        );
         ui.add_space(4.0);
         // A scheduled start: seconds from now before the first entry airs.
         let delay_id = ui.make_persistent_id("playlist-start-in-seconds");
@@ -879,6 +268,7 @@ impl PlaylistPanel {
             ui,
             &transport_availability(playlist, control),
             start_after_frames,
+            scope,
             intents,
         );
         ui.add_space(6.0);
@@ -916,24 +306,26 @@ impl PlaylistPanel {
                     RowClick::Select => self.select(entry, rate),
                     RowClick::Take => {
                         if let Ok(intent) = row.take {
-                            intents.push(StudioIntent::Playlist(intent));
+                            scope.emit(intents, intent);
                         }
                     }
                     RowClick::None => {}
                 }
             }
             if let Some(selected) = self.selected {
-                draw_row_actions(ui, playlist, selected, edit, intents);
+                draw_row_actions(ui, playlist, selected, edit, scope, intents);
             }
         }
         ui.add_space(6.0);
-        let form = self.form.get_or_insert_with(|| EntryForm::new(rate));
-        if form.editing.is_some() && self.selected.is_none() {
+        let form = self.0.form.get_or_insert_with(|| EntryForm::new(rate));
+        if form.editing.is_some() && self.0.selected.is_none() {
             form.editing = None;
         }
-        let focus = std::mem::take(&mut self.focus_form);
-        if draw_entry_form(ui, form, playlist, rate, &names, edit, focus, intents) {
-            self.selected = None;
+        let focus = std::mem::take(&mut self.0.focus_form);
+        if draw_entry_form(
+            ui, form, playlist, rate, &names, edit, focus, scope, intents,
+        ) {
+            self.0.selected = None;
             *form = EntryForm {
                 editing: None,
                 ..form.clone()
@@ -984,6 +376,7 @@ fn draw_status_card(
     now_frame: u64,
     names: &Names<'_>,
     edit: Option<&'static str>,
+    scope: PlaybackScope<'_>,
     intents: &mut Vec<StudioIntent>,
 ) {
     let l = names.l;
@@ -1144,7 +537,7 @@ fn draw_status_card(
                     if response.clicked()
                         && let Ok(intent) = intent
                     {
-                        intents.push(StudioIntent::Playlist(intent));
+                        scope.emit(intents, intent);
                     }
                 }
             });
@@ -1164,6 +557,7 @@ fn draw_transport(
     ui: &mut Ui,
     transport: &TransportAvailability,
     start_after_frames: u64,
+    scope: PlaybackScope<'_>,
     intents: &mut Vec<StudioIntent>,
 ) {
     let l = l10n::locale(ui.ctx());
@@ -1245,7 +639,7 @@ fn draw_transport(
                 } else {
                     intent.clone()
                 };
-                intents.push(StudioIntent::Playlist(intent));
+                scope.emit(intents, intent);
             }
         }
     });
@@ -1490,6 +884,7 @@ fn draw_row_actions(
     playlist: &PlaylistStatus,
     selected: u64,
     edit: Option<&'static str>,
+    scope: PlaybackScope<'_>,
     intents: &mut Vec<StudioIntent>,
 ) {
     let l = l10n::locale(ui.ctx());
@@ -1547,7 +942,7 @@ fn draw_row_actions(
             if response.clicked()
                 && let Ok(intent) = intent
             {
-                intents.push(StudioIntent::Playlist(intent));
+                scope.emit(intents, intent);
             }
         }
     });
@@ -1566,6 +961,7 @@ fn draw_entry_form(
     names: &Names<'_>,
     edit: Option<&'static str>,
     focus: bool,
+    scope: PlaybackScope<'_>,
     intents: &mut Vec<StudioIntent>,
 ) -> bool {
     let l = names.l;
@@ -1721,7 +1117,7 @@ fn draw_entry_form(
                 // Enter updates the loaded entry, or adds a new one.
                 let intent = if position.is_some() { &update } else { &add };
                 if let Ok(intent) = intent {
-                    intents.push(StudioIntent::Playlist(intent.clone()));
+                    scope.emit(intents, intent.clone());
                 }
             }
             if ui
@@ -1740,7 +1136,7 @@ fn draw_entry_form(
                 .clicked()
                 && let Ok(intent) = add
             {
-                intents.push(StudioIntent::Playlist(intent));
+                scope.emit(intents, intent);
             }
             let update_hover = l.format(
                 Msg::PlaylistUpdateHover,
@@ -1759,7 +1155,7 @@ fn draw_entry_form(
                     .clicked()
                 && let Ok(intent) = update
             {
-                intents.push(StudioIntent::Playlist(intent));
+                scope.emit(intents, intent);
             }
         });
         if let Some(reason) = edit {
@@ -1790,7 +1186,7 @@ mod tests {
     use fm_ui_model::{ClientModel, ProjectSnapshot};
 
     use super::*;
-    use crate::StudioShell;
+    use crate::{StudioConnectionStatus, StudioShell};
 
     const ES: Locale = Locale::new(Language::Spanish);
 
@@ -2208,6 +1604,7 @@ mod tests {
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),

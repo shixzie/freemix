@@ -37,7 +37,9 @@ mod reel;
 mod replay;
 mod safe_areas;
 mod scene_animation;
+mod scene_flatten;
 mod scene_layer;
+mod scope_monitor;
 mod screen_capture;
 mod script;
 mod secondary_mix;
@@ -3705,10 +3707,12 @@ const fn runtime_domain(command: &EngineCommand) -> &'static str {
         | EngineCommand::SetTransitionFavorite { .. }
         | EngineCommand::InputLifecycle(_)
         | EngineCommand::SceneLayer(_)
+        | EngineCommand::SetSceneFlatten { .. }
         | EngineCommand::SetFadeToBlackOutput { .. }
         | EngineCommand::SetFadeToBlackOutputDuration { .. }
         | EngineCommand::SetFadeToBlackCurve { .. }
         | EngineCommand::SetSafeAreaGuides { .. }
+        | EngineCommand::SetScopeMonitor { .. }
         | EngineCommand::SetDisplayOutput { .. }
         | EngineCommand::SetLogicalOutput { .. }
         | EngineCommand::SetSecondaryMix { .. }
@@ -3833,6 +3837,7 @@ const fn command_class(payload: &CommandPayload) -> CommandClass {
         | CommandPayload::RemoveScript { .. }
         | CommandPayload::InputLifecycle(_)
         | CommandPayload::SceneLayer(_)
+        | CommandPayload::SetSceneFlatten { .. }
         | CommandPayload::SetDisplayOutput { .. }
         | CommandPayload::ClearDisplayOutput { .. }
         | CommandPayload::SetLogicalOutput { .. }
@@ -3846,7 +3851,8 @@ const fn command_class(payload: &CommandPayload) -> CommandClass {
         | CommandPayload::SetStreamTarget { .. }
         | CommandPayload::RemoveStreamTarget { .. }
         | CommandPayload::SetLiveLan { .. }
-        | CommandPayload::SetAlertRule(_) => CommandClass::EditProject,
+        | CommandPayload::SetAlertRule(_)
+        | CommandPayload::SetScopeMonitor { .. } => CommandClass::EditProject,
         CommandPayload::TakeTitle { .. } | CommandPayload::TitleOffAir { .. } => {
             CommandClass::Transition
         }
@@ -4010,6 +4016,9 @@ fn engine_command(payload: &CommandPayload) -> EngineCommand {
             EngineCommand::InputLifecycle(input_lifecycle::engine_edit(operation))
         }
         CommandPayload::SceneLayer(edit) => scene_layer::scene_layer_engine_command(edit),
+        payload @ CommandPayload::SetSceneFlatten { .. } => {
+            scene_flatten::engine_command(payload).expect("a scene-flatten payload")
+        }
         CommandPayload::AudioMixer(operation) => audio_mixer::engine_command(operation),
         CommandPayload::SetFadeToBlackOutput { output, affected } => {
             EngineCommand::SetFadeToBlackOutput {
@@ -4029,6 +4038,9 @@ fn engine_command(payload: &CommandPayload) -> EngineCommand {
         }
         payload @ CommandPayload::SetSafeAreaGuides { .. } => {
             safe_areas::engine_command(payload).expect("a safe-area payload")
+        }
+        payload @ CommandPayload::SetScopeMonitor { .. } => {
+            scope_monitor::engine_command(payload).expect("a scope-monitor payload")
         }
         payload @ (CommandPayload::SetDisplayOutput { .. }
         | CommandPayload::ClearDisplayOutput { .. }) => {
@@ -4714,6 +4726,9 @@ fn wire_edit_payload(command: &EngineCommand) -> Option<CommandPayload> {
         EngineCommand::SceneLayer(edit) => {
             CommandPayload::SceneLayer(scene_layer::wire_scene_layer_edit(edit))
         }
+        command @ EngineCommand::SetSceneFlatten { .. } => {
+            return scene_flatten::wire_edit_payload(command);
+        }
         EngineCommand::SetTransitionFavorite { slot, favorite } => {
             CommandPayload::SetTransitionFavorite {
                 slot: *slot,
@@ -4737,6 +4752,9 @@ fn wire_edit_payload(command: &EngineCommand) -> Option<CommandPayload> {
         }
         command @ EngineCommand::SetSafeAreaGuides { .. } => {
             return safe_areas::wire_edit_payload(command);
+        }
+        command @ EngineCommand::SetScopeMonitor { .. } => {
+            return scope_monitor::wire_edit_payload(command);
         }
         command @ EngineCommand::SetDisplayOutput { .. } => {
             return display_output::wire_edit_payload(command);
@@ -5248,6 +5266,13 @@ fn accepted_event_payload(
     if let Some(payload) = outcome
         .events
         .iter()
+        .find_map(|event| scene_flatten::changed(&event.payload))
+    {
+        return payload;
+    }
+    if let Some(payload) = outcome
+        .events
+        .iter()
         .find_map(|event| audio_mixer::changed(&event.payload))
     {
         return payload;
@@ -5256,6 +5281,13 @@ fn accepted_event_payload(
         .events
         .iter()
         .find_map(|event| safe_areas::changed(&event.payload))
+    {
+        return payload;
+    }
+    if let Some(payload) = outcome
+        .events
+        .iter()
+        .find_map(|event| scope_monitor::changed(&event.payload))
     {
         return payload;
     }
@@ -5641,6 +5673,7 @@ fn snapshot_record(
         fade_to_black_output_durations: audio_mixer::wire_output_durations(engine.show()),
         fade_to_black_curve: engine.show().desired_switcher().fade_to_black_curve(),
         safe_area_guides: safe_areas::wire(engine.show().safe_area_guides()),
+        scope_monitor: scope_monitor::wire(engine.show().scope_monitor()),
         logical_outputs: logical_output::wire_entries(engine.show()),
         secondary_mixes: secondary_mix::wire_entries(engine.show()),
         input_video_delays: input_video_delay::wire_entries(engine.show()),

@@ -29,283 +29,28 @@
 use egui::{Color32, RichText, Ui, Vec2};
 use fm_protocol::{
     MAX_SCREEN_CAPTURE_CROP, MAX_SCREEN_CAPTURE_FPS, MAX_SCREEN_CAPTURE_TITLE_BYTES,
-    MIN_SCREEN_CAPTURE_FPS, ScreenCaptureAudio, ScreenCaptureAudioState, ScreenCaptureConfig,
-    ScreenCaptureEntry, ScreenCaptureError, ScreenCaptureInventory, ScreenCaptureState,
-    ScreenCaptureStatus, ScreenCaptureTarget, ScreenInfo, TitleMatch, WindowInfo, WindowRule,
+    MIN_SCREEN_CAPTURE_FPS, ScreenCaptureAudio, ScreenCaptureEntry, ScreenCaptureInventory,
+    ScreenCaptureStatus, ScreenCaptureTarget, TitleMatch, WindowInfo,
 };
 use fm_types::network_stream::StallSlate;
 
 use crate::StudioUiState;
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
+use crate::input_bank::edit_project_refusal;
 use crate::input_catalogue::kind_key;
 use crate::l10n::{Arg, Locale, Msg};
-use crate::network_stream_ui::{
-    FieldProblem, field_error, hint_slot, mark_invalid, section_heading_with,
-};
+use crate::network_stream_ui::{field_error, hint_slot, mark_invalid, section_heading_with};
 use crate::theme::{AMBER, ERROR, muted_color, section_label};
 
-/// The capture form of the Add input dialog: the configuration it adds.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ScreenCaptureDraft {
-    pub(crate) config: ScreenCaptureConfig,
-}
-
-/// The form field a problem belongs to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ScreenCaptureField {
-    Target,
-    Title,
-    Crop,
-    Fps,
-    Audio,
-}
-
-impl ScreenCaptureField {
-    pub(crate) const fn label(self) -> Msg {
-        match self {
-            Self::Target => Msg::ScTarget,
-            Self::Title => Msg::ScTitle,
-            Self::Crop => Msg::ScCrop,
-            Self::Fps => Msg::ScFps,
-            Self::Audio => Msg::ScAudio,
-        }
-    }
-}
-
-impl ScreenCaptureDraft {
-    /// Captures `screen`. A screen has no application, so application
-    /// audio falls back to system audio.
-    pub(crate) fn choose_screen(&mut self, screen: &ScreenInfo) {
-        self.config.target = ScreenCaptureTarget::Screen {
-            index: screen.index,
-        };
-        if self.config.audio == ScreenCaptureAudio::Application {
-            self.config.audio = ScreenCaptureAudio::System;
-        }
-    }
-
-    /// Follows `window` by its application and title (keeping how the
-    /// title is matched) and by its id while it lives.
-    pub(crate) fn choose_window(&mut self, window: &WindowInfo) {
-        let title_match = match &self.config.target {
-            ScreenCaptureTarget::Window(rule) => rule.title_match,
-            ScreenCaptureTarget::Screen { .. } => TitleMatch::Exact,
-        };
-        self.config.target = ScreenCaptureTarget::Window(WindowRule {
-            app: window.app.clone(),
-            title: window.title.clone(),
-            title_match: if window.title.is_empty() && title_match != TitleMatch::Any {
-                TitleMatch::Any
-            } else {
-                title_match
-            },
-            window_id: Some(window.id),
-        });
-    }
-
-    /// The window rule, when a window is captured by its rule (not picked
-    /// on the server's desktop).
-    pub(crate) fn rule_mut(&mut self) -> Option<&mut WindowRule> {
-        match &mut self.config.target {
-            ScreenCaptureTarget::Window(rule) if !rule.is_picked() => Some(rule),
-            ScreenCaptureTarget::Window(_) | ScreenCaptureTarget::Screen { .. } => None,
-        }
-    }
-
-    /// Asks the server's desktop for a screen (`window` false) or a window
-    /// when the capture starts.
-    pub(crate) fn pick_on_server(&mut self, window: bool) {
-        self.config.target = if window {
-            ScreenCaptureTarget::Window(WindowRule::picked())
-        } else {
-            ScreenCaptureTarget::Screen { index: 0 }
-        };
-    }
-
-    /// Whether the server's desktop picks a window.
-    fn picks_window(&self) -> bool {
-        matches!(&self.config.target, ScreenCaptureTarget::Window(_))
-    }
-
-    /// Whether `screen` is the one captured.
-    fn is_screen(&self, screen: &ScreenInfo) -> bool {
-        self.config.target
-            == ScreenCaptureTarget::Screen {
-                index: screen.index,
-            }
-    }
-
-    /// Whether `window` is the one followed: its id while the rule holds
-    /// it, else the rule matches it.
-    fn is_window(&self, window: &WindowInfo, inventory: &ScreenCaptureInventory) -> bool {
-        match &self.config.target {
-            ScreenCaptureTarget::Window(rule) => inventory
-                .resolve_window(rule)
-                .is_some_and(|followed| followed.id == window.id),
-            ScreenCaptureTarget::Screen { .. } => false,
-        }
-    }
-
-    /// The configuration the daemon would accept, or why not (an English
-    /// catalog reason).
-    pub(crate) fn config(&self) -> Result<ScreenCaptureConfig, &'static str> {
-        self.checked().map_err(|problem| problem.reason)
-    }
-
-    /// The configuration, or the field to fix and why.
-    pub(crate) fn checked(&self) -> Result<ScreenCaptureConfig, FieldProblem<ScreenCaptureField>> {
-        if let ScreenCaptureTarget::Window(rule) = &self.config.target
-            && rule.title_match != TitleMatch::Any
-            && rule.title.is_empty()
-        {
-            return Err(FieldProblem::prompt(
-                ScreenCaptureField::Title,
-                Msg::ScReasonTitle.en(),
-            ));
-        }
-        self.config.validate().map_err(|error| match error {
-            ScreenCaptureError::InvalidScreen => {
-                FieldProblem::error(ScreenCaptureField::Target, Msg::ScReasonRule.en())
-            }
-            ScreenCaptureError::InvalidWindowRule => {
-                FieldProblem::error(ScreenCaptureField::Title, Msg::ScReasonRule.en())
-            }
-            ScreenCaptureError::InvalidCrop => {
-                FieldProblem::error(ScreenCaptureField::Crop, Msg::ScReasonCrop.en())
-            }
-            ScreenCaptureError::InvalidFps => {
-                FieldProblem::error(ScreenCaptureField::Fps, Msg::ScReasonFps.en())
-            }
-            ScreenCaptureError::InvalidAudio => {
-                FieldProblem::error(ScreenCaptureField::Audio, Msg::ScReasonAudio.en())
-            }
-        })?;
-        Ok(self.config.clone())
-    }
-
-    /// A free input name for the picked target: the window's application,
-    /// numbered when taken; `None` for a screen.
-    pub(crate) fn suggested_name(&self, taken: &[&str]) -> Option<String> {
-        let ScreenCaptureTarget::Window(rule) = &self.config.target else {
-            return None;
-        };
-        let base = rule.app.trim();
-        if base.is_empty() {
-            return None;
-        }
-        (1..100_u32)
-            .map(|number| {
-                if number == 1 {
-                    base.to_owned()
-                } else {
-                    format!("{base} {number}")
-                }
-            })
-            .find(|name| !taken.iter().any(|taken| taken.eq_ignore_ascii_case(name)))
-    }
-}
-
-fn size(width: u32, height: u32) -> String {
-    format!("{width}x{height}")
-}
-
-/// A listed screen as the picker names it.
-pub(crate) fn screen_label(l: Locale, screen: &ScreenInfo) -> String {
-    let mut label = l.format(
-        Msg::ScScreenOption,
-        &[
-            ("number", Arg::from(u64::from(screen.index) + 1)),
-            ("name", Arg::Str(&screen.name)),
-            ("size", Arg::Str(&size(screen.width, screen.height))),
-        ],
-    );
-    if screen.primary {
-        label.push_str(" · ");
-        label.push_str(l.text(Msg::ScScreenPrimary));
-    }
-    label
-}
-
-/// A listed window as the picker names it: its application and title.
-pub(crate) fn window_label(l: Locale, window: &WindowInfo) -> String {
-    if window.title.is_empty() {
-        l.format(Msg::ScWindowUntitled, &[("app", Arg::Str(&window.app))])
-    } else {
-        l.format(
-            Msg::ScWindowOption,
-            &[
-                ("app", Arg::Str(&window.app)),
-                ("title", Arg::Str(&window.title)),
-            ],
-        )
-    }
-}
-
-/// What a configuration captures, in words.
-pub(crate) fn target_text(l: Locale, config: &ScreenCaptureConfig) -> String {
-    match &config.target {
-        ScreenCaptureTarget::Screen { index } => l.format(
-            Msg::ScTargetScreen,
-            &[("number", Arg::from(u64::from(*index) + 1))],
-        ),
-        ScreenCaptureTarget::Window(rule) if rule.is_picked() => {
-            l.text(Msg::ScTargetPickedWindow).to_owned()
-        }
-        ScreenCaptureTarget::Window(rule) => {
-            let app = if rule.app.is_empty() {
-                "?"
-            } else {
-                rule.app.as_str()
-            };
-            let args = [("app", Arg::Str(app)), ("title", Arg::Str(&rule.title))];
-            match rule.title_match {
-                TitleMatch::Exact => l.format(Msg::ScTargetWindow, &args),
-                TitleMatch::Contains => l.format(Msg::ScTargetContains, &args),
-                TitleMatch::Any => l.format(Msg::ScTargetAny, &args[..1]),
-            }
-        }
-    }
-}
-
-/// The line over the picker: the listing state, and whether it reads as a
-/// problem (amber).
-pub(crate) fn list_line(l: Locale, inventory: Option<&ScreenCaptureInventory>) -> (String, bool) {
-    let Some(inventory) = inventory else {
-        return (l.text(Msg::ScListUnknown).to_owned(), false);
-    };
-    if !inventory.supported {
-        let reason = inventory.error.as_deref().unwrap_or_default();
-        return (
-            l.format(Msg::ScListUnsupported, &[("reason", Arg::Str(reason))]),
-            true,
-        );
-    }
-    if let Some(error) = &inventory.error {
-        return (
-            l.format(Msg::ScListError, &[("error", Arg::Str(error))]),
-            true,
-        );
-    }
-    let screens = l.format(
-        Msg::ScListScreens,
-        &[("count", Arg::from(inventory.screens.len() as u64))],
-    );
-    let windows = l.format(
-        Msg::ScListWindows,
-        &[("count", Arg::from(inventory.windows.len() as u64))],
-    );
-    (
-        l.format(
-            Msg::ScListCount,
-            &[
-                ("screens", Arg::Str(&screens)),
-                ("windows", Arg::Str(&windows)),
-                ("backend", Arg::Str(&inventory.backend)),
-            ],
-        ),
-        inventory.screens.is_empty() && inventory.windows.is_empty(),
-    )
-}
+use fm_ui_model::network_stream_workflow::StreamBadgeTone;
+pub(crate) use fm_ui_model::screen_capture_workflow::{
+    FormOutcome, ScreenCaptureDraft, ScreenCaptureField, list_line, listed, screen_capture_details,
+    screen_label, shows_audio_badge, size, target_text, window_label,
+};
+use fm_ui_model::screen_capture_workflow::{
+    audio_badge as audio_badge_presentation,
+    screen_capture_badge as screen_capture_badge_presentation,
+};
 
 /// The picker: the listed screens, then the listed windows, as rows; a
 /// choice sets the target.
@@ -435,23 +180,6 @@ fn draw_portal_choice(
     }
 }
 
-/// Whether the configured target is in the listing.
-fn listed(draft: &ScreenCaptureDraft, inventory: &ScreenCaptureInventory) -> bool {
-    match &draft.config.target {
-        ScreenCaptureTarget::Screen { index } => inventory.screen(*index).is_some(),
-        ScreenCaptureTarget::Window(rule) => inventory.resolve_window(rule).is_some(),
-    }
-}
-
-/// What the form asks of its caller.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct FormOutcome {
-    /// The operator asked for the target list again.
-    pub(crate) rescan: bool,
-    /// The operator picked this window.
-    pub(crate) picked: Option<WindowInfo>,
-}
-
 /// Draws the target picker with Refresh targets, how a window is followed,
 /// the crop, the pointer, the rate cap, and the stall slate; `id` keeps the
 /// dialog's widgets apart.
@@ -468,17 +196,18 @@ pub(crate) fn draw_screen_capture_form(
         .view
         .as_ref()
         .and_then(|view| view.screen_capture_inventory.as_ref());
+    let refresh_refusal = edit_project_refusal(state);
     section_heading_with(ui, l, Msg::ScTarget, |ui| {
         if ui
             .add_enabled(
-                state.connection_status.controls_enabled(),
+                refresh_refusal.is_none(),
                 egui::Button::new(
                     RichText::new(l.text(Msg::ScRefresh)).size(crate::theme::legible(11.0)),
                 ),
             )
             .hint(
                 l.text(Msg::ScRefreshHover),
-                unavailable_reason(state, Capability::EditProject),
+                refresh_refusal.map_or("", fm_ui_model::input_workflow::InputRefusal::english),
             )
             .clicked()
         {
@@ -795,33 +524,6 @@ fn add_option_key(
     }
 }
 
-/// The tooltip line of a screen capture input's audio, or `None` while
-/// its audio is off.
-pub(crate) fn audio_line(
-    l: Locale,
-    audio: ScreenCaptureAudio,
-    status: &ScreenCaptureStatus,
-) -> Option<String> {
-    let source = l.text(match audio {
-        ScreenCaptureAudio::Application => Msg::ScAudioApp,
-        ScreenCaptureAudio::None | ScreenCaptureAudio::System => Msg::ScAudioSystem,
-    });
-    let reason = status
-        .audio_error
-        .as_deref()
-        .unwrap_or_else(|| l.text(Msg::ScAudioNoReason));
-    let args = [("source", Arg::Str(source)), ("reason", Arg::Str(reason))];
-    let line = match status.audio {
-        ScreenCaptureAudioState::Off => return None,
-        ScreenCaptureAudioState::Opening => l.format(Msg::ScAudioLineOpening, &args[..1]),
-        ScreenCaptureAudioState::Live => l.format(Msg::ScAudioLineLive, &args[..1]),
-        ScreenCaptureAudioState::NoStream => l.format(Msg::ScAudioLineNoStream, &args[..1]),
-        ScreenCaptureAudioState::Unsupported => l.format(Msg::ScAudioLineUnsupported, &args),
-        ScreenCaptureAudioState::Failed => l.format(Msg::ScAudioLineFailed, &args),
-    };
-    Some(line)
-}
-
 /// The audio state badge of a screen capture input (its text, colour,
 /// and hover help: the state's line with its reason, then what the state
 /// means), or `None` while its audio is off.
@@ -830,43 +532,18 @@ pub(crate) fn audio_badge(
     audio: ScreenCaptureAudio,
     status: &ScreenCaptureStatus,
 ) -> Option<(String, Color32, String)> {
-    let line = audio_line(l, audio, status)?;
-    let (text, color, meaning) = match status.audio {
-        ScreenCaptureAudioState::Off => return None,
-        ScreenCaptureAudioState::Opening => (
-            Msg::ScAudioBadgeOpening,
-            muted_color(),
-            Msg::ScAudioBadgeOpeningHover,
-        ),
-        ScreenCaptureAudioState::Live => (
-            Msg::ScAudioBadgeLive,
-            Color32::from_rgb(30, 150, 70),
-            Msg::ScAudioBadgeLiveHover,
-        ),
-        ScreenCaptureAudioState::NoStream => (
-            Msg::ScAudioBadgeNoStream,
-            AMBER,
-            Msg::ScAudioBadgeNoStreamHover,
-        ),
-        ScreenCaptureAudioState::Unsupported => (
-            Msg::ScAudioBadgeUnsupported,
-            ERROR,
-            Msg::ScAudioBadgeUnsupportedHover,
-        ),
-        ScreenCaptureAudioState::Failed => {
-            (Msg::ScAudioBadgeFailed, ERROR, Msg::ScAudioBadgeFailedHover)
-        }
-    };
-    Some((
-        l.text(text).to_owned(),
-        color,
-        format!("{line}\n{}", l.text(meaning)),
-    ))
+    let (text, tone, hover) = audio_badge_presentation(l, audio, status)?;
+    Some((text, tone_color(tone), hover))
 }
 
-/// Whether `entry` shows an audio state badge (its audio is not off).
-pub(crate) fn shows_audio_badge(entry: &ScreenCaptureEntry) -> bool {
-    entry.status.audio != ScreenCaptureAudioState::Off
+/// Maps a model presentation tone to the shell's colour.
+fn tone_color(tone: StreamBadgeTone) -> Color32 {
+    match tone {
+        StreamBadgeTone::Muted => muted_color(),
+        StreamBadgeTone::Live => Color32::from_rgb(30, 150, 70),
+        StreamBadgeTone::Pending => AMBER,
+        StreamBadgeTone::Fault => ERROR,
+    }
 }
 
 /// The audio state badge as a small key `width` wide (at least its text)
@@ -924,23 +601,8 @@ pub(crate) fn screen_capture_badge(
     l: Locale,
     status: &ScreenCaptureStatus,
 ) -> Option<(String, Color32)> {
-    Some(match status.state {
-        ScreenCaptureState::Idle => return None,
-        ScreenCaptureState::Opening => (l.text(Msg::SaBadgeOpening).to_owned(), muted_color()),
-        ScreenCaptureState::AwaitingSelection => (l.text(Msg::ScBadgePick).to_owned(), AMBER),
-        ScreenCaptureState::Live => (l.text(Msg::Live).to_owned(), Color32::from_rgb(30, 150, 70)),
-        ScreenCaptureState::TargetGone => (l.text(Msg::ScBadgeGone).to_owned(), AMBER),
-        ScreenCaptureState::Reopening { attempt, .. } => (
-            l.format(
-                Msg::SaBadgeReopening,
-                &[("attempt", Arg::from(u64::from(attempt)))],
-            ),
-            AMBER,
-        ),
-        ScreenCaptureState::Denied => (l.text(Msg::ScBadgeDenied).to_owned(), ERROR),
-        ScreenCaptureState::Unsupported => (l.text(Msg::ScBadgeUnsupported).to_owned(), ERROR),
-        ScreenCaptureState::Failed => (l.text(Msg::ConnFailed).to_owned(), ERROR),
-    })
+    let (text, tone) = screen_capture_badge_presentation(l, status)?;
+    Some((text, tone_color(tone)))
 }
 
 /// Paints the screen capture badge in the picture's bottom trailing corner.
@@ -955,50 +617,13 @@ pub(crate) fn paint_screen_capture_badge(
     }
 }
 
-/// The tile tooltip line for a screen capture input: the target, the
-/// state, the captured size, the reopens, and the last error.
-pub(crate) fn screen_capture_details(l: Locale, entry: &ScreenCaptureEntry) -> String {
-    let status = &entry.status;
-    let state = screen_capture_badge(l, status)
-        .map_or_else(|| l.text(Msg::NsBadgeIdle).to_owned(), |(text, _)| text);
-    let mut lines = vec![l.format(
-        Msg::ScDetail,
-        &[
-            ("target", Arg::Str(&target_text(l, &entry.config))),
-            ("state", Arg::Str(&state)),
-        ],
-    )];
-    if status.width > 0 && status.height > 0 {
-        lines.push(l.format(
-            Msg::ScDetailSize,
-            &[("size", Arg::Str(&size(status.width, status.height)))],
-        ));
-    }
-    if status.reopens > 0 {
-        lines.push(l.format(
-            Msg::SaDetailReopens,
-            &[("count", Arg::from(u64::from(status.reopens)))],
-        ));
-    }
-    if status.state == ScreenCaptureState::AwaitingSelection {
-        lines.push(l.text(Msg::ScDetailPick).to_owned());
-    }
-    if let ScreenCaptureState::Reopening { next_in_ms, .. } = status.state {
-        lines.push(l.format(
-            Msg::NsDetailNextAttempt,
-            &[("seconds", Arg::from(u64::from(next_in_ms.div_ceil(1_000))))],
-        ));
-    }
-    if let Some(error) = &status.last_error {
-        lines.push(l.format(Msg::CardLastError, &[("error", Arg::Str(error))]));
-    }
-    lines.extend(audio_line(l, entry.config.audio, status));
-    lines.join(" · ")
-}
-
 #[cfg(test)]
 mod tests {
+    use fm_protocol::{
+        ScreenCaptureAudioState, ScreenCaptureConfig, ScreenCaptureState, ScreenInfo, WindowRule,
+    };
     use fm_ui_model::i18n::Language;
+    use fm_ui_model::screen_capture_workflow::audio_line;
 
     use super::*;
 

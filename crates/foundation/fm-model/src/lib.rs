@@ -55,7 +55,7 @@ pub use display_output::{
 pub use fm_animation;
 pub use fm_types::{
     CUE_GAIN_MAX_MILLIDB, CUE_GAIN_MIN_MILLIDB, CueGain, CueMute, FireValue, InputTarget,
-    TargetBindings,
+    SceneFlattenMode, TargetBindings,
 };
 pub use grade::{
     GradeEditError, GradeId, GradeSource, LutId, MAX_GRADE_NAME_BYTES, MAX_LUT_FILE_BYTES,
@@ -121,10 +121,10 @@ pub use project::{
     RenameOutputError, RenameProjectError, RenameSceneError, ReplaceInputError, RestartPolicy,
     Rgba8, Rotation, Scene, SceneInputAudioSourceError, SceneLayerError, SchemaVersion,
     ScoreboardDocumentError, SetAudioMixerError, SetInputLockError, SetOutputRouteError,
-    SetOutputStartupError, SetSceneAnimationError, SetSceneBackgroundError, SetSceneLayersError,
-    SetStingerError, SimulatedAudio, SimulatedInput, SimulatedVideo, SolidColor, SourceRef,
-    StartupPolicy, StingerAudioPolicy, StingerConfig, StingerMissingMediaFallback,
-    StingerSlotNumber, UpdateStreamTargetError,
+    SetOutputStartupError, SetSceneAnimationError, SetSceneBackgroundError, SetSceneFlattenError,
+    SetSceneLayersError, SetStingerError, SimulatedAudio, SimulatedInput, SimulatedVideo,
+    SolidColor, SourceRef, StartupPolicy, StingerAudioPolicy, StingerConfig,
+    StingerMissingMediaFallback, StingerSlotNumber, UpdateStreamTargetError,
 };
 pub use resolve::{
     AudioRoute, FrameContext, LayerSource, MixFeedHistory, MixSelection, RenderSource,

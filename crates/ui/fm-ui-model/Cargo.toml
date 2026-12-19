@@ -13,5 +13,10 @@ fm-protocol = { path = "../../foundation/fm-protocol" }
 fm-script = { path = "../../foundation/fm-script" }
 fm-types = { path = "../../foundation/fm-types" }
 
+[dev-dependencies]
+# Checks the cue preview's copies of the engine's arithmetic;
+# fm-ui-model itself links no server-side crate.
+fm-model = { path = "../../foundation/fm-model" }
+
 [lints]
 workspace = true

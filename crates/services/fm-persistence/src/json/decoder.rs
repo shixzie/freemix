@@ -67,6 +67,7 @@ struct ProjectDto {
     logical_outputs: Vec<fm_model::LogicalOutputConfig>,
     secondary_mixes: Vec<fm_model::SecondaryMixConfig>,
     input_video_delays: Vec<(InputId, u32)>,
+    scene_flatten: Vec<(SceneId, fm_types::SceneFlattenMode)>,
     stream_targets: Vec<StreamTarget>,
     main_mix: Option<MainMix>,
     recording_desired: [bool; RECORDER_SLOT_COUNT],
@@ -91,6 +92,7 @@ struct ProjectDto {
     fade_to_black_output_durations: Vec<(fm_types::OutputId, u32)>,
     fade_to_black_curve: fm_types::FadeToBlackCurve,
     safe_area_guides: fm_model::SafeAreaGuideSelection,
+    scope_monitor: fm_types::ScopeMonitorSettings,
     display_outputs: Vec<(
         fm_types::display::DisplayOutputSlot,
         fm_types::display::DisplayOutputConfig,
@@ -141,6 +143,7 @@ impl ProjectDto {
             logical_outputs: super::logical_output::parse_logical_outputs(&mut object)?,
             secondary_mixes: super::secondary_mix::parse_secondary_mixes(&mut object)?,
             input_video_delays: super::input_video_delays::parse_input_video_delays(&mut object)?,
+            scene_flatten: super::scene_flatten::parse_scene_flatten(&mut object)?,
             stream_targets: parse_array(
                 object.take("stream_targets")?,
                 "stream_targets",
@@ -179,6 +182,7 @@ impl ProjectDto {
                 super::audio_mixer::parse_fade_to_black_output_durations(&mut object)?,
             fade_to_black_curve: super::audio_mixer::parse_fade_to_black_curve(&mut object)?,
             safe_area_guides: super::safe_areas::parse_safe_area_guides(&mut object)?,
+            scope_monitor: super::scope_monitor::parse_scope_monitor(&mut object)?,
             display_outputs: super::display_output::parse_display_outputs(&mut object)?,
             live_lan: super::live_lan::parse_live_lan(&mut object)?,
             replay: super::replay::parse_replay(&mut object)?,
@@ -223,6 +227,7 @@ impl ProjectDto {
         Ok(dto)
     }
 
+    #[allow(clippy::too_many_lines)] // one assignment per project section
     fn into_domain(self) -> Project {
         let mut project = Project::new(self.id, self.name, self.settings)
             .with_restart_policy(self.restart_policy);
@@ -271,6 +276,9 @@ impl ProjectDto {
         project.restore_logical_outputs(self.logical_outputs);
         project.restore_secondary_mixes(self.secondary_mixes);
         project.restore_input_video_delays(self.input_video_delays.into_iter().collect());
+        for (scene, mode) in self.scene_flatten {
+            project.restore_scene_flatten_mode(scene, mode);
+        }
         for target in self.stream_targets {
             project.add_stream_target(target);
         }
@@ -320,6 +328,7 @@ impl ProjectDto {
         }
         project.set_fade_to_black_curve(self.fade_to_black_curve);
         project.set_safe_area_guides(self.safe_area_guides);
+        project.set_scope_monitor(self.scope_monitor);
         // Unknown source outputs and displays both slots claim are reported
         // by project validation.
         for (slot, config) in self.display_outputs {
@@ -1100,6 +1109,16 @@ fn parse_stream_target(value: Value) -> Result<StreamTarget, DecodeError> {
         };
         u32::try_from(value).map_err(|_| syntax("field `srt_latency_ms` exceeds u32".to_owned()))
     })?;
+    let srt_mode = parse_optional(object.take("srt_mode")?, |value| {
+        let Value::String(value) = value else {
+            return Err(syntax(
+                "field `srt_mode` must be a string or null".to_owned(),
+            ));
+        };
+        fm_types::network_stream::StreamMode::from_token(&value).ok_or_else(|| {
+            syntax("field `srt_mode` must be caller, listener, or rendezvous".to_owned())
+        })
+    })?;
     let srt_passphrase = object
         .optional_string("srt_passphrase")?
         .map(|secret| {
@@ -1108,10 +1127,15 @@ fn parse_stream_target(value: Value) -> Result<StreamTarget, DecodeError> {
         })
         .transpose()?;
     object.finish()?;
-    // SRT carries its latency exactly, and nothing else carries one.
+    // SRT carries its latency and mode exactly, and nothing else carries them.
     if srt_latency_ms.is_some() != (protocol == StreamProtocol::Srt) {
         return Err(syntax(
             "field `srt_latency_ms` must be a number for SRT and null otherwise".to_owned(),
+        ));
+    }
+    if srt_mode.is_some() != (protocol == StreamProtocol::Srt) {
+        return Err(syntax(
+            "field `srt_mode` must be a string for SRT and null otherwise".to_owned(),
         ));
     }
     let target = StreamTarget::new(id, name, protocol, endpoint, key, output)
@@ -1124,6 +1148,10 @@ fn parse_stream_target(value: Value) -> Result<StreamTarget, DecodeError> {
         .with_ladder(ladder)
         .and_then(|target| match srt_latency_ms {
             Some(latency) => target.with_srt_latency_ms(latency),
+            None => Ok(target),
+        })
+        .and_then(|target| match srt_mode {
+            Some(mode) => target.with_srt_mode(mode),
             None => Ok(target),
         })
         .and_then(|target| target.with_srt_passphrase(srt_passphrase))

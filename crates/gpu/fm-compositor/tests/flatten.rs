@@ -12,10 +12,11 @@ use std::num::NonZeroU128;
 
 use fm_compositor::{
     AlphaMode, ChromaKey, CpuSourceFrame, CropRect, Effect, FlattenError, FlattenExecutionError,
-    FlattenLimits, FlattenMode, FlattenOutput, FlattenPlan, FlattenStep, HoistedLayer, Key,
-    KeyFill, KeyRefinement, LightWrap, LumaKey, OutputInclusion, OutputTarget, RectMask, Rgba8,
-    Rotation, Scene, SceneGraph, SourceId, SourceLayer, Transform, compile_scene, execute_cpu,
-    execute_flatten_cpu, execute_flatten_cpu_frame, plan_flatten,
+    FlattenLimits, FlattenMode, FlattenOutput, FlattenPlan, FlattenQuality, FlattenStep,
+    HoistedLayer, Key, KeyFill, KeyRefinement, LightWrap, LumaKey, OutputInclusion, OutputTarget,
+    RectMask, Rgba8, Rotation, Scene, SceneGraph, SourceId, SourceLayer, Transform, compile_scene,
+    execute_cpu, execute_flatten_cpu, execute_flatten_cpu_frame, execute_flatten_cpu_with_quality,
+    plan_flatten,
 };
 use fm_frame::{
     ClockDomainId, CpuVideoFrame, CpuVideoPayload, CpuVideoPlane, MediaTimestamp, MediaTiming,
@@ -134,6 +135,45 @@ fn assert_nontrivial(frame: &ImageFrame) {
     );
 }
 
+#[test]
+fn flatten_quality_measures_numeric_channel_error() {
+    let reference = image(2, 1, |x, _| {
+        if x == 0 {
+            Rgba8::new(0, 10, 20, 30)
+        } else {
+            Rgba8::new(40, 50, 60, 70)
+        }
+    });
+    let flattened = image(2, 1, |x, _| {
+        if x == 0 {
+            Rgba8::new(1, 10, 18, 30)
+        } else {
+            Rgba8::new(40, 55, 60, 70)
+        }
+    });
+    let quality = FlattenQuality::measure(&reference, &flattened).unwrap();
+    // Differences: |0-1|=1 (pixel 0), |20-18|=2 (pixel 0),
+    // |50-55|=5 (pixel 1): max 5, sum 8 over 8 channels.
+    assert_eq!(quality.max_channel_error, 5);
+    assert_eq!(quality.mean_channel_error_milli, 1_000);
+    assert_eq!(quality.differing_pixels, 2);
+    assert_eq!(quality.compared_pixels, 2);
+    let identical = FlattenQuality::measure(&reference, &reference).unwrap();
+    assert_eq!(
+        identical,
+        FlattenQuality {
+            max_channel_error: 0,
+            mean_channel_error_milli: 0,
+            differing_pixels: 0,
+            compared_pixels: 2,
+        }
+    );
+    assert_eq!(
+        FlattenQuality::measure(&reference, &image(1, 1, |_, _| Rgba8::new(0, 0, 0, 0))),
+        None
+    );
+}
+
 #[derive(Default)]
 struct Fixture {
     graph: SceneGraph,
@@ -190,6 +230,17 @@ impl Fixture {
         (plan, output)
     }
 
+    fn flatten_with_quality(
+        &self,
+        root: SourceId,
+        target: OutputTarget,
+        leaves: &[(SourceId, ImageFrame)],
+    ) -> (FlattenPlan, FlattenOutput, FlattenQuality) {
+        let plan = plan_flatten(&self.graph, root, target, FlattenLimits::default()).unwrap();
+        let (output, quality) = execute_flatten_cpu_with_quality(&plan, &bindings(leaves)).unwrap();
+        (plan, output, quality)
+    }
+
     /// Flattens, checks pixel equality with the oracle, and checks that the
     /// executor's measured peak matches the plan.
     fn assert_equivalent(
@@ -200,10 +251,20 @@ impl Fixture {
         let leaves = leaves();
         let mut oracle_renders = Vec::new();
         let expected = self.oracle(root, target, &leaves, &mut oracle_renders);
-        let (plan, output) = self.flatten(root, target, &leaves);
+        let (plan, output, quality) = self.flatten_with_quality(root, target, &leaves);
         assert_eq!(
             output.frame, expected,
             "flattened pixels differ for {target:?}"
+        );
+        assert_eq!(
+            quality,
+            FlattenQuality {
+                max_channel_error: 0,
+                mean_channel_error_milli: 0,
+                differing_pixels: 0,
+                compared_pixels: u64::from(output.frame.width()) * u64::from(output.frame.height()),
+            },
+            "flattened quality report differs for {target:?}"
         );
         assert_nontrivial(&output.frame);
         assert_eq!(output.peak_live_bytes, plan.peak_live_bytes());

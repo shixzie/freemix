@@ -32,7 +32,7 @@ pub(crate) fn set_locale(context: &Context, locale: Locale) {
 
 /// `Unavailable: {reason}`, with a known English reason translated.
 pub(crate) fn unavailable(locale: Locale, reason: &str) -> String {
-    locale.format(Msg::Unavailable, &[("reason", Arg::Str(locale.tr(reason)))])
+    fm_ui_model::i18n::unavailable(locale, reason)
 }
 
 /// `{action}` above `Unavailable: {reason}`, for a disabled control's
@@ -49,11 +49,9 @@ pub(crate) fn disabled_text(locale: Locale, action: &str, reason: &str) -> Strin
 /// A host message (such as the connection error) in the console language:
 /// each `; `-joined part that is catalog English is translated, anything
 /// else (daemon text, diagnostics) passes through.
+#[cfg(test)]
 pub(crate) fn host_message(locale: Locale, text: &str) -> String {
-    text.split("; ")
-        .map(|part| locale.tr(part))
-        .collect::<Vec<_>>()
-        .join("; ")
+    fm_ui_model::i18n::host_message(locale, text)
 }
 
 /// `{action}  [{key}]`: an action with its keyboard shortcut (in the

@@ -327,6 +327,7 @@ pub(crate) fn restore_engine_with_titles(
     .with_stream_targets(canonical.stream_targets())?;
     restore_input_audio_strips(&mut show, canonical)?;
     show.set_safe_area_guides(canonical.safe_area_guides());
+    show.set_scope_monitor(canonical.scope_monitor());
 
     restore_display_outputs(&mut show, canonical)?;
     let mut realized = SwitcherState::new(input_ids, realized_program, realized_preview)?
@@ -438,6 +439,7 @@ pub(crate) fn restore_scenes(show: &mut ShowState, project: &fm_model::Project) 
     let dimensions = project.settings().video.dimensions;
     for scene in project.scenes() {
         show.set_scene(scene.clone(), dimensions.width(), dimensions.height());
+        show.set_scene_flatten_mode(scene.id, project.scene_flatten_mode(scene.id));
     }
     for input in project.inputs() {
         if let fm_model::InputKind::Alias {
@@ -479,9 +481,9 @@ pub(crate) fn restore_scenes(show: &mut ShowState, project: &fm_model::Project) 
     Ok(())
 }
 
-/// Persists every engine scene's layers (live scene layer edits, SW-006)
-/// and animation back into the project. Layers go first: an animation track
-/// may name a layer an edit added.
+/// Persists every engine scene's layers (live scene layer edits, SW-006),
+/// animation, and flatten mode (SW-018) back into the project. Layers go
+/// first: an animation track may name a layer an edit added.
 pub(crate) fn sync_project_scenes(
     project: &mut fm_model::Project,
     show: &ShowState,
@@ -513,6 +515,19 @@ pub(crate) fn sync_project_scenes(
             .map_err(|error| {
                 AppFailure(format!(
                     "scene {} animation could not be persisted: {error}",
+                    scene.id()
+                ))
+            })?;
+    }
+    for scene in show.scenes().values() {
+        if project.scene_flatten_mode(scene.id()) == scene.flatten {
+            continue;
+        }
+        project
+            .set_scene_flatten_mode(scene.id(), scene.flatten)
+            .map_err(|error| {
+                AppFailure(format!(
+                    "scene {} flatten mode could not be persisted: {error}",
                     scene.id()
                 ))
             })?;
@@ -964,6 +979,7 @@ pub(crate) fn sync_project_audio_mixer(
     }
     project.set_fade_to_black_curve(show.desired_switcher().fade_to_black_curve());
     project.set_safe_area_guides(show.safe_area_guides());
+    project.set_scope_monitor(show.scope_monitor());
     Ok(())
 }
 
@@ -1013,5 +1029,77 @@ mod audio_plugin_chain_tests {
             model_plugin_chain(&fm_plugin_host_api::PluginChain::new()).unwrap(),
             empty
         );
+    }
+}
+
+#[cfg(test)]
+mod scene_flatten_sync_tests {
+    use core::num::NonZeroU128;
+
+    use fm_engine::ShowState;
+    use fm_model::{Project, ProjectSettings, Rgba8, Scene, SceneAnimation, SceneFlattenMode};
+    use fm_types::{
+        AudioFormat, ChannelLayout, ColorMetadata, FrameRate, InputId, PixelFormat, ProjectId,
+        SampleFormat, SampleRate, ScanMode, SceneId, VideoDimensions, VideoFormat,
+    };
+
+    use super::sync_project_scenes;
+
+    fn nonzero(value: u128) -> NonZeroU128 {
+        NonZeroU128::new(value).unwrap()
+    }
+
+    fn settings() -> ProjectSettings {
+        let frame_rate = FrameRate::new(25, 1).unwrap();
+        ProjectSettings {
+            frame_rate,
+            video: VideoFormat {
+                dimensions: VideoDimensions::new(1_920, 1_080).unwrap(),
+                frame_rate,
+                pixel_format: PixelFormat::Nv12,
+                scan: ScanMode::Progressive,
+                color: ColorMetadata::default(),
+            },
+            audio: AudioFormat {
+                sample_rate: SampleRate::new(48_000).unwrap(),
+                sample_format: SampleFormat::F32,
+                channels: ChannelLayout::stereo(),
+            },
+        }
+    }
+
+    #[test]
+    fn sync_project_scenes_persists_flatten_mode_edits() {
+        let scene = Scene {
+            id: SceneId::new(nonzero(1)),
+            name: "Scene".into(),
+            background: Rgba8::OPAQUE_BLACK,
+            layers: Vec::new(),
+            animation: SceneAnimation::default(),
+        };
+        let mut project = Project::new(ProjectId::new(nonzero(7)), "show", settings());
+        project.add_scene(scene.clone());
+        let mut show = ShowState::new(
+            "show",
+            vec![
+                (InputId::new(nonzero(1)), "Program".into()),
+                (InputId::new(nonzero(2)), "Preview".into()),
+            ],
+            InputId::new(nonzero(1)),
+            InputId::new(nonzero(2)),
+        )
+        .unwrap();
+        show.set_scene(scene.clone(), 1_920, 1_080);
+        show.set_scene_flatten_mode(scene.id, SceneFlattenMode::Precompose);
+        sync_project_scenes(&mut project, &show).unwrap();
+        assert_eq!(
+            project.scene_flatten_mode(scene.id),
+            SceneFlattenMode::Precompose
+        );
+
+        show.set_scene_flatten_mode(scene.id, SceneFlattenMode::Auto);
+        sync_project_scenes(&mut project, &show).unwrap();
+        assert_eq!(project.scene_flatten_mode(scene.id), SceneFlattenMode::Auto);
+        assert!(project.scene_flatten_modes().is_empty());
     }
 }

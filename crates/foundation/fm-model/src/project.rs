@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fm_types::{
     AudioFormat, BusId, FrameRate, InputId, InputOrderError, OutputId, ProjectId, RenameInputError,
-    SceneId, VideoFormat, validate_input_name, validate_input_order,
+    SceneFlattenMode, SceneId, VideoFormat, validate_input_name, validate_input_order,
 };
 
 use crate::{
@@ -197,6 +197,22 @@ pub enum RenameSceneError {
     DuplicateName,
 }
 
+/// Why [`Project::set_scene_flatten_mode`] refused (SW-018).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetSceneFlattenError {
+    UnknownScene(SceneId),
+}
+
+impl std::fmt::Display for SetSceneFlattenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownScene(scene) => write!(formatter, "scene {scene} does not exist"),
+        }
+    }
+}
+
+impl std::error::Error for SetSceneFlattenError {}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DuplicateSceneInputError {
     UnknownSourceScene(SceneId),
@@ -330,8 +346,9 @@ pub enum ReplaceInputError {
     MissingInput(InputId),
     /// The replacement would make the input's scene graph reach itself.
     SourceCycle,
-    /// The replacement would make this key/fill key input render a scene,
-    /// directly or through an alias chain (SW-008).
+    /// Legacy: a key/fill key input that would render a scene; Scene key
+    /// inputs are accepted since Protocol 2.194 and scene cycles are
+    /// reported as [`Self::SourceCycle`].
     SceneKeyInput(InputId),
 }
 
@@ -686,7 +703,9 @@ pub enum SceneLayerError {
     MissingInput(InputId),
     MissingScene(SceneId),
     SourceCycle,
-    /// A key/fill key input that is a Scene input (SW-008).
+    /// Legacy: a key/fill key input that is a Scene input; Scene key inputs
+    /// are accepted since Protocol 2.194 and scene cycles are reported as
+    /// [`Self::SourceCycle`].
     SceneKeyInput(InputId),
     /// The edit would leave `scene` with more than
     /// [`Scene::MAX_RENDERED_LAYERS`] enabled layers.
@@ -1083,7 +1102,7 @@ impl std::fmt::Display for RenameSceneError {
 
 impl std::error::Error for RenameSceneError {}
 
-pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(115);
+pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(118);
 
 /// Maximum stored scoreboard documents on one project (GX-003).
 pub const MAX_SCOREBOARDS: usize = 256;
@@ -1207,6 +1226,11 @@ pub struct Project {
     /// The canonical PTZ preset virtual-input document (IN-028, schema 106),
     /// if the show defines any.
     ptz_presets: Option<String>,
+    /// The persisted scope monitor session (SW-010, schema 116).
+    scope_monitor: fm_types::ScopeMonitorSettings,
+    /// Each scene's authored flatten mode when it is not the default Auto
+    /// (SW-018, schema 118), ascending by scene.
+    scene_flatten: BTreeMap<SceneId, SceneFlattenMode>,
 }
 
 impl Project {
@@ -1267,6 +1291,8 @@ impl Project {
             input_video_delays: BTreeMap::new(),
             crawls: BTreeMap::new(),
             ptz_presets: None,
+            scope_monitor: fm_types::ScopeMonitorSettings::default(),
+            scene_flatten: BTreeMap::new(),
         }
     }
 
@@ -1809,6 +1835,17 @@ impl Project {
     /// Replaces the operator safe-area guide selection.
     pub fn set_safe_area_guides(&mut self, guides: crate::SafeAreaGuideSelection) {
         self.safe_area_guides = guides;
+    }
+
+    /// The persisted scope monitor session (SW-010, schema 116).
+    #[must_use]
+    pub const fn scope_monitor(&self) -> fm_types::ScopeMonitorSettings {
+        self.scope_monitor
+    }
+
+    /// Replaces the persisted scope monitor session.
+    pub fn set_scope_monitor(&mut self, settings: fm_types::ScopeMonitorSettings) {
+        self.scope_monitor = settings;
     }
 
     pub const fn set_fade_to_black_curve(&mut self, curve: fm_types::FadeToBlackCurve) {
@@ -3248,9 +3285,8 @@ impl Project {
     /// Returns [`ReplaceInputError::UnknownInput`] when the input does not
     /// exist, [`ReplaceInputError::MissingScene`] when a scene source names a
     /// scene that does not exist, and [`ReplaceInputError::SourceCycle`] when
-    /// the replacement would make the input's scene graph reach itself, and
-    /// [`ReplaceInputError::SceneKeyInput`] when it would make a key/fill
-    /// key input render a scene (an alias re-pointed at a Scene input).
+    /// the replacement would make the input's scene graph reach itself
+    /// through a layer source or a key/fill key input.
     pub fn replace_input_source(
         &mut self,
         input: InputId,
@@ -3284,19 +3320,6 @@ impl Project {
             })
         }) {
             return Err(ReplaceInputError::SourceCycle);
-        }
-        // A key/fill key input is a leaf picture: refuse a replacement that
-        // makes one render a scene (validation would report it).
-        if let Some(key_input) = candidate
-            .scenes
-            .iter()
-            .flat_map(|scene| &scene.layers)
-            .filter_map(|layer| layer.key.and_then(crate::LayerKey::key_input))
-            .find(|key_input| {
-                candidate.input_renders_scene(*key_input) && !self.input_renders_scene(*key_input)
-            })
-        {
-            return Err(ReplaceInputError::SceneKeyInput(key_input));
         }
         // A desktop restore token restores a screen or a window: it is
         // kept only while the input still captures the same kind of target.
@@ -3695,6 +3718,52 @@ impl Project {
         Ok(())
     }
 
+    /// The authored flatten mode of `scene` (SW-018): [`SceneFlattenMode::Auto`]
+    /// unless the show deliberately marks it as a precompose boundary.
+    #[must_use]
+    pub fn scene_flatten_mode(&self, scene: SceneId) -> SceneFlattenMode {
+        self.scene_flatten.get(&scene).copied().unwrap_or_default()
+    }
+
+    /// Every scene with a non-default flatten mode, ascending by scene.
+    #[must_use]
+    pub const fn scene_flatten_modes(&self) -> &BTreeMap<SceneId, SceneFlattenMode> {
+        &self.scene_flatten
+    }
+
+    /// Sets a scene's flatten mode and returns the mode it had (SW-018).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetSceneFlattenError::UnknownScene`] when the scene does not
+    /// exist. Nothing changes on error.
+    pub fn set_scene_flatten_mode(
+        &mut self,
+        scene: SceneId,
+        mode: SceneFlattenMode,
+    ) -> Result<SceneFlattenMode, SetSceneFlattenError> {
+        if !self.scenes.iter().any(|candidate| candidate.id == scene) {
+            return Err(SetSceneFlattenError::UnknownScene(scene));
+        }
+        let previous = self.scene_flatten_mode(scene);
+        if mode == SceneFlattenMode::Auto {
+            self.scene_flatten.remove(&scene);
+        } else {
+            self.scene_flatten.insert(scene, mode);
+        }
+        Ok(previous)
+    }
+
+    /// Restores one persisted flatten mode without checking the scene;
+    /// [`Self::validate`] reports an unknown scene.
+    pub fn restore_scene_flatten_mode(&mut self, scene: SceneId, mode: SceneFlattenMode) {
+        if mode == SceneFlattenMode::Auto {
+            self.scene_flatten.remove(&scene);
+        } else {
+            self.scene_flatten.insert(scene, mode);
+        }
+    }
+
     /// Renames one scene while preserving the exact supplied text.
     ///
     /// # Errors
@@ -3903,7 +3972,7 @@ impl Project {
         if candidate.validate().is_err_and(|errors| {
             errors.iter().any(|error| {
                 error.entity == Some(EntityRef::Scene(scene))
-                    && error.field == "layers.source"
+                    && matches!(error.field, "layers.source" | "layers.key.key_input")
                     && matches!(
                         error.kind,
                         ValidationErrorKind::SelfReference | ValidationErrorKind::Cycle
@@ -4238,7 +4307,7 @@ impl Project {
             errors.iter().any(|error| {
                 error.kind == ValidationErrorKind::Cycle
                     && error.entity == Some(EntityRef::Scene(scene))
-                    && error.field == "layers.source"
+                    && matches!(error.field, "layers.source" | "layers.key.key_input")
             })
         }) {
             return Err(SceneLayerError::SourceCycle);
@@ -4452,8 +4521,9 @@ impl Project {
     /// beyond the scene's layer count, [`SceneLayerError::InvalidKey`]
     /// when the key breaks its bounds, [`SceneLayerError::MissingInput`]
     /// when a key/fill key input does not exist, and
-    /// [`SceneLayerError::SceneKeyInput`] when it is a Scene input or an
-    /// alias whose chain ends at one; the layer is unchanged on error.
+    /// [`SceneLayerError::SourceCycle`] when the key input would make the
+    /// scene draw itself directly or through aliases and nested scenes; the
+    /// layer is unchanged on error.
     pub fn set_scene_layer_key(
         &mut self,
         scene: SceneId,
@@ -4472,8 +4542,18 @@ impl Project {
                 if !self.inputs.iter().any(|candidate| candidate.id == input) {
                     return Err(SceneLayerError::MissingInput(input));
                 }
-                if self.input_renders_scene(input) {
-                    return Err(SceneLayerError::SceneKeyInput(input));
+                let mut cycle_probe = self.clone();
+                cycle_probe.scenes[scene_index].layers[index].key = Some(key);
+                cycle_probe.scenes[scene_index].layers =
+                    vec![cycle_probe.scenes[scene_index].layers[index].clone()];
+                if cycle_probe.validate().err().is_some_and(|errors| {
+                    errors.iter().any(|error| {
+                        error.kind == ValidationErrorKind::Cycle
+                            && error.entity == Some(EntityRef::Scene(scene))
+                            && matches!(error.field, "layers.source" | "layers.key.key_input")
+                    })
+                }) {
+                    return Err(SceneLayerError::SourceCycle);
                 }
             }
         }

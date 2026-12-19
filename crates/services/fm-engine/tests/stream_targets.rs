@@ -13,6 +13,7 @@ use fm_engine::{
 };
 use fm_model::{StartupPolicy, StreamProtocol, StreamReconnectPolicy};
 use fm_switcher::{RecorderSlot, StreamTargetId};
+use fm_types::network_stream::StreamMode;
 use fm_types::{FrameRate, InputId, OutputId};
 
 const KEY: &str = "live-secret-key-0001";
@@ -44,6 +45,7 @@ fn spec(name: &str) -> EngineStreamTargetSpec {
         reconnect_max_attempts: Some(6),
         ladder: None,
         srt_latency_ms: None,
+        srt_mode: None,
         srt_passphrase: None,
     }
 }
@@ -441,6 +443,7 @@ fn srt_destinations_carry_latency_and_a_secret_passphrase() {
         protocol: StreamProtocol::Srt,
         endpoint: "srt.example.test:9000".to_owned(),
         srt_latency_ms: latency,
+        srt_mode: Some(StreamMode::Caller),
         srt_passphrase: passphrase.map(str::to_owned),
         ..spec("SRT relay")
     };
@@ -507,4 +510,71 @@ fn srt_destinations_carry_latency_and_a_secret_passphrase() {
         restored.srt_passphrase().unwrap().expose_secret(),
         PASSPHRASE
     );
+    assert_eq!(restored.srt_mode(), Some(StreamMode::Caller));
+}
+
+/// Protocol 2.195: an SRT destination authors caller, listener, or rendezvous
+/// mode; it is undoable, defaults to caller when omitted, and is refused on
+/// another protocol.
+#[test]
+fn srt_destinations_carry_and_validate_their_connection_mode() {
+    let srt = |mode| EngineStreamTargetSpec {
+        protocol: StreamProtocol::Srt,
+        endpoint: "srt.example.test:9000".to_owned(),
+        srt_latency_ms: Some(200),
+        srt_mode: mode,
+        srt_passphrase: None,
+        ..spec("SRT relay")
+    };
+    let mut engine = engine();
+    accept(
+        &mut engine,
+        "add-srt",
+        set(1, srt(Some(StreamMode::Caller))),
+    );
+    assert_eq!(
+        engine.show().stream_target(target(1)).unwrap().srt_mode(),
+        Some(StreamMode::Caller)
+    );
+    for mode in [StreamMode::Listener, StreamMode::Rendezvous] {
+        accept(
+            &mut engine,
+            &format!("mode-{}", mode.token()),
+            set(1, srt(Some(mode))),
+        );
+        let stored = engine.show().stream_target(target(1)).unwrap();
+        assert_eq!(stored.srt_mode(), Some(mode));
+        assert!(format!("{stored:?}").contains("srt_mode"));
+    }
+    accept(&mut engine, "undo-mode", undo());
+    assert_eq!(
+        engine.show().stream_target(target(1)).unwrap().srt_mode(),
+        Some(StreamMode::Listener)
+    );
+    // An SRT spec without a mode uses the caller default.
+    accept(&mut engine, "default-mode", set(1, srt(None)));
+    assert_eq!(
+        engine.show().stream_target(target(1)).unwrap().srt_mode(),
+        Some(StreamMode::Caller)
+    );
+    // A mode on another protocol is refused on the `srt_mode` field.
+    let refused = submit(
+        &mut engine,
+        "rtmp-mode",
+        set(
+            2,
+            EngineStreamTargetSpec {
+                srt_mode: Some(StreamMode::Listener),
+                ..spec("RTMP")
+            },
+        ),
+    );
+    assert_eq!(
+        refusal(&refused),
+        (
+            RejectionCode::InvalidCommand,
+            Some("invalid_srt_mode".to_owned())
+        )
+    );
+    assert!(engine.show().stream_target(target(2)).is_none());
 }

@@ -98,3 +98,54 @@ fn a_raw_pair_reaches_an_omt_receiver() {
     sink.disconnect();
     assert!(sink.sender().is_none());
 }
+
+#[test]
+fn an_omt_transport_sink_advertises_its_source_name() {
+    let format = format();
+    let rendition = RenditionId::new(NonZeroU32::new(1).unwrap());
+    let mut sink = OmtTransportSink::new(RtmpSinkConfig::new(rendition, format))
+        .with_discovery_source("Program pair");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let port = NonZeroU16::new(port).unwrap();
+    let endpoint = Endpoint::new("127.0.0.1", port.get(), "/").unwrap();
+    let destination = DestinationConfig::new(
+        DestinationId::new(1).unwrap(),
+        OutputProtocol::Omt,
+        endpoint.clone(),
+        None,
+        None,
+        None,
+        QueueCapacity::new(4).unwrap(),
+        ReconnectPolicy::new(50, 100, 2, Some(3)).unwrap(),
+    )
+    .unwrap();
+    sink.connect(&destination, &endpoint).unwrap();
+    let bound = sink.sender().unwrap().local_addr().port();
+    let advertised = sink.advertised_name().expect("advertised source");
+    assert!(
+        advertised.ends_with(" (Program pair)._omt._tcp.local."),
+        "{advertised}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let found = loop {
+        let found = fm_io_omt::browse(Duration::from_millis(900)).unwrap_or_default();
+        if let Some(address) = found
+            .into_iter()
+            .find(|address| address.name.ends_with(" (Program pair)") && address.port == bound)
+        {
+            break Some(address);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+    };
+    assert!(
+        found.is_some(),
+        "the OMT destination did not advertise {advertised}"
+    );
+    sink.disconnect();
+    assert!(sink.sender().is_none());
+    assert!(sink.advertised_name().is_none());
+}

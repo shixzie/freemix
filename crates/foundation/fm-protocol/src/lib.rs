@@ -26,6 +26,8 @@ mod reel;
 mod replay;
 mod safe_areas;
 mod scene_layer;
+mod scope_monitor;
+mod scope_report;
 pub mod screen_capture;
 mod script;
 mod secondary_mix;
@@ -40,7 +42,7 @@ mod web_access;
 
 pub use fm_types::{
     CUE_GAIN_MAX_MILLIDB, CUE_GAIN_MIN_MILLIDB, CueGain, CueMute, FadeToBlackCurve, FireValue,
-    MAX_FADE_TO_BLACK_DURATION_FRAMES,
+    MAX_FADE_TO_BLACK_DURATION_FRAMES, SceneFlattenMode,
 };
 
 pub use audio_mixer::{
@@ -83,10 +85,11 @@ pub use cue::{
     CueArmedStatus, CueFaultStatus, CueListSpec, CueListStateMessage, CueListStatus,
     CueMediaTransport, CueOperation, CuePendingStatus, CueRunChange, CueRunStatus, CueScriptRun,
     CueTitleText, CueTitleValue, HIDDEN_TITLE_VALUE, MAX_CUE_ACTIONS, MAX_CUE_ARM_MS,
-    MAX_CUE_DELAY_MS, MAX_CUE_LIST_ACTIONS, MAX_CUE_LIST_SCRIPT_STEPS, MAX_CUE_LIST_TEXT_BYTES,
-    MAX_CUE_LISTS, MAX_CUE_NAME_BYTES, MAX_CUE_TEXT_BYTES, MAX_CUE_TITLE_NUMBER,
-    MAX_CUE_TRANSITION_FRAMES, MAX_CUE_WAIT_FRAMES, MAX_CUES, WireCue, WireCueAction,
-    WireCueClockOperation, WireCueMediaOperation, WireInputTarget, WireTargetBindings,
+    MAX_CUE_CLOCK_VALUE_NS, MAX_CUE_DELAY_MS, MAX_CUE_LIST_ACTIONS, MAX_CUE_LIST_SCRIPT_STEPS,
+    MAX_CUE_LIST_TEXT_BYTES, MAX_CUE_LISTS, MAX_CUE_NAME_BYTES, MAX_CUE_TEXT_BYTES,
+    MAX_CUE_TITLE_NUMBER, MAX_CUE_TRANSITION_FRAMES, MAX_CUE_WAIT_FRAMES, MAX_CUES, WireCue,
+    WireCueAction, WireCueClockOperation, WireCueMediaOperation, WireInputTarget,
+    WireTargetBindings,
 };
 pub use display_output::{
     DisplayId, DisplayInventory, DisplayInventoryEntry, DisplayInventoryMessage,
@@ -291,6 +294,12 @@ pub use scene_layer::{
     SCENE_LAYER_EFFECT_KINDS, SceneLayerEdit, SceneLayerOperation, WireChromaKey, WireFillKey,
     WireKeyDespill, WireKeyRefinement, WireLayerCrop, WireLayerEffect, WireLayerGeometry,
     WireLayerKey, WireLayerMask, WireLumaKey,
+};
+pub use scope_monitor::WireScopeMonitorSettings;
+pub use scope_report::{
+    SCOPE_REPORT_BINS, SCOPE_REPORT_HISTOGRAM_CELLS, SCOPE_REPORT_PARADE_CELLS,
+    SCOPE_REPORT_VECTORSCOPE_CELLS, SCOPE_REPORT_WAVEFORM_CELLS, ScopeReportError,
+    ScopeReportMessage,
 };
 pub use screen_capture::{
     DEFAULT_SCREEN_CAPTURE_FPS, MAX_SCREEN_CAPTURE_APP_BYTES, MAX_SCREEN_CAPTURE_CROP,

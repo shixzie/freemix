@@ -2966,7 +2966,7 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::NsModeRendezvousHover,
         t(
-            "Solo SRT: ambos extremos se conectan entre sí en el mismo puerto a la vez, lo que atraviesa cortafuegos sin un extremo a la escucha",
+            "Solo SRT: ambos extremos se conectan entre sí a la vez en el mismo puerto, lo que atraviesa cortafuegos sin un extremo a la escucha",
         ),
     ),
     (Msg::NsStreamKey, t("Clave de transmisión")),
@@ -7003,16 +7003,12 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     ),
     (
         Msg::DesignReasonNoKeyInput,
-        t(
-            "ninguna entrada puede ser la clave: añada una entrada de imagen que no muestre una escena",
-        ),
+        t("ninguna entrada puede ser la clave: añada una entrada de imagen al show"),
     ),
     (Msg::DesignKeyInput, t("Entrada de clave")),
     (
         Msg::DesignKeyInputHover,
-        t(
-            "La entrada cuya imagen es la clave: su brillo, o su alfa, decide dónde se ve esta capa. Las entradas que muestran una escena no pueden ser clave",
-        ),
+        t("La entrada cuya imagen es la clave: su brillo, o su alfa, decide dónde se ve esta capa"),
     ),
     (
         Msg::DesignKeyInputChoiceHover,
@@ -9358,6 +9354,22 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::StreamEndpointOmtHover,
         t("La interfaz y el puerto en los que escucha la fuente OMT: 0.0.0.0:6500"),
+    ),
+    (
+        Msg::StreamFieldModeCallerHover,
+        t("Se conecta al servidor en la dirección del destino y publica la señal"),
+    ),
+    (
+        Msg::StreamFieldModeListenerHover,
+        t(
+            "Espera en la dirección y el puerto del destino a que un receptor SRT se conecte y reciba la señal",
+        ),
+    ),
+    (
+        Msg::StreamFieldModeRendezvousHover,
+        t(
+            "Solo SRT: ambos extremos se conectan entre sí en el mismo puerto a la vez, lo que atraviesa cortafuegos sin un extremo a la escucha",
+        ),
     ),
     (
         Msg::StreamEndpointHlsHover,
@@ -12796,5 +12808,106 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::ReelExportDestinationHover,
         t("El archivo que escribe esta exportación"),
+    ),
+    // Ventana de visores en vivo (SW-010).
+    (
+        Msg::ScopesHover,
+        t("Abrir o cerrar la ventana de visores en vivo"),
+    ),
+    (Msg::ScopesClose, t("Cerrar visores")),
+    (
+        Msg::ScopesUnavailable,
+        t("Conéctese a un show para configurar y ver visores en vivo"),
+    ),
+    (Msg::ScopesPoint, t("Punto de monitoreo")),
+    (
+        Msg::ScopesPointHover,
+        t("La señal que analiza el daemon: Programa, Previo o una entrada"),
+    ),
+    (Msg::ScopesInputChoice, t("Entrada {number} · {name}")),
+    (Msg::ScopesSelection, t("Visores seleccionados")),
+    (
+        Msg::ScopesSelectionHover,
+        t(
+            "Qué paneles de visores analiza el daemon; los no seleccionados se omiten en los informes",
+        ),
+    ),
+    (Msg::ScopesSplit, t("División video/visores")),
+    (
+        Msg::ScopesSplitHover,
+        t(
+            "Cómo comparten una superficie la imagen en vivo y los visores: desactivada, lado a lado o apilada",
+        ),
+    ),
+    (Msg::ScopesSplitOff, t("Sin división")),
+    (Msg::ScopesSplitHorizontal, t("Lado a lado (horizontal)")),
+    (Msg::ScopesSplitVertical, t("Apilada")),
+    (Msg::ScopesVideoShare, t("Parte del video (puntos básicos)")),
+    (
+        Msg::ScopesVideoShareHover,
+        t(
+            "Cuánto de la superficie dividida conserva la imagen en vivo, de 1 a 9.999 puntos básicos; los visores toman el resto",
+        ),
+    ),
+    (
+        Msg::ScopesSplitSummary,
+        t("{video} / {scope} puntos básicos"),
+    ),
+    (Msg::ScopesCadence, t("Cadencia (fotogramas)")),
+    (
+        Msg::ScopesCadenceHover,
+        t("Analizar un fotograma de cada N fotogramas del motor, de 1 a 3.600"),
+    ),
+    (Msg::ScopesApply, t("Aplicar visores")),
+    (
+        Msg::ScopesApplyHover,
+        t(
+            "Guardar esta sesión de visores en el proyecto; es una edición del proyecto bloqueada y reversible",
+        ),
+    ),
+    (Msg::ScopesReset, t("Restablecer borrador")),
+    (
+        Msg::ScopesResetHover,
+        t("Descartar los cambios y volver a la sesión guardada"),
+    ),
+    (Msg::ScopesReasonSaved, t("esta sesión ya está guardada")),
+    (
+        Msg::ScopesWaiting,
+        t("Esperando un informe de visores del daemon"),
+    ),
+    (
+        Msg::ScopesReportMeta,
+        t("{point} · fotograma {frame} · {origin} · #{sequence}"),
+    ),
+    (
+        Msg::ScopesReportMetaHover,
+        t(
+            "El último informe de visores con pérdida que envió el daemon; un informe más nuevo lo reemplaza",
+        ),
+    ),
+    (Msg::ScopesOriginSimulated, t("INFORME SIMULADO")),
+    (Msg::ScopesOriginNative, t("NATIVO")),
+    (
+        Msg::ScopesNoSelection,
+        t("No hay visores seleccionados, así que los informes no llevan rejillas"),
+    ),
+    (Msg::ScopesSampler, t("Muestreador de píxeles")),
+    (
+        Msg::ScopesSamplerHover,
+        t(
+            "Pase el puntero sobre una imagen en vivo de Programa o Previo para leer el píxel bajo el puntero; al mover el puntero se actualiza la lectura",
+        ),
+    ),
+    (
+        Msg::ScopesSamplerHint,
+        t("Pase el puntero sobre una imagen de monitor en vivo para muestrear un píxel"),
+    ),
+    (
+        Msg::ScopesSample,
+        t("{point} píxel {x},{y} · RGB {red},{green},{blue} · Y {luma} Cb {cb} Cr {cr} · {hex}"),
+    ),
+    (
+        Msg::ScopesNoPicture,
+        t("No hay imagen en vivo para el punto de monitoreo"),
     ),
 ];

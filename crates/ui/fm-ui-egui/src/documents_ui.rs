@@ -22,18 +22,22 @@ use fm_protocol::{
     DocumentState, PagedNavigation, PagedPageAnswer, PagedPageKey, PagedPageRequest, PagedStatus,
 };
 use fm_types::InputId;
+pub use fm_ui_model::document_presentation::strip_pages;
+use fm_ui_model::document_presentation::{
+    document_navigation_block as model_document_navigation_block, sentence,
+    state_chip as model_state_chip, wanted_page_requests as model_wanted_page_requests,
+};
+use fm_ui_model::playback_workflow::PageIntent;
 
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
+use crate::media_transport::{playback_context, playback_gate};
 use crate::monitors::input_name;
 use crate::theme::{
     KeyIcon, Tone, add_icon_button, caption, card, mono, section_label, status_chip, text_color,
 };
-use crate::{StudioConnectionStatus, StudioIntent, StudioUiState};
+use crate::{StudioIntent, StudioUiState};
 
-/// Thumbnails in the strip: the current page and up to this many on each
-/// side.
-pub const THUMBNAIL_REACH: u32 = 3;
 /// The strip's thumbnail size in points (half the wire thumbnail).
 const THUMBNAIL_SIZE: Vec2 = Vec2::new(64.0, 36.0);
 
@@ -44,29 +48,7 @@ pub fn document_navigation_block(
     state: &StudioUiState,
     status: &PagedStatus,
 ) -> Option<&'static str> {
-    let ready = state.connection_status == StudioConnectionStatus::Ready
-        && state.view.is_some()
-        && state.can_transition;
-    if !ready {
-        return Some(unavailable_reason(state, Capability::Transition));
-    }
-    (status.count == 0).then_some(Msg::DocReasonPagesUnknown.en())
-}
-
-/// The pages of the thumbnail strip around `page` in a document of
-/// `count` pages, ascending.
-#[must_use]
-pub fn strip_pages(page: u32, count: u32) -> std::ops::Range<u32> {
-    if count == 0 {
-        return 0..0;
-    }
-    let page = page.min(count - 1);
-    let first = page.saturating_sub(THUMBNAIL_REACH);
-    let end = page
-        .saturating_add(THUMBNAIL_REACH)
-        .saturating_add(1)
-        .min(count);
-    first..end
+    model_document_navigation_block(playback_gate(state).transition_refusal(), status)
 }
 
 /// The `paged_page_request`s a card showing `status` still needs: the
@@ -80,50 +62,12 @@ pub fn wanted_page_requests(
     status: &PagedStatus,
     asked: &mut BTreeSet<(PagedPageKey, DocumentState)>,
 ) -> Vec<PagedPageRequest> {
-    let mut keys = Vec::new();
-    if status.count > 0 {
-        keys.push(PagedPageKey {
-            input: status.input,
-            page: status.page,
-            thumbnail: false,
-        });
-        if status.state == DocumentState::Ready {
-            keys.extend(
-                strip_pages(status.page, status.count).map(|page| PagedPageKey {
-                    input: status.input,
-                    page,
-                    thumbnail: true,
-                }),
-            );
-        }
-    }
-    keys.into_iter()
-        .filter(|key| match state.paged_pages.get(key) {
-            None | Some(PagedPageAnswer::Unavailable) => asked.insert((*key, status.state)),
-            Some(_) => false,
-        })
-        .map(|key| PagedPageRequest {
-            request_id: format!(
-                "studio-page-{}-{}-{}",
-                key.input,
-                key.page,
-                if key.thumbnail { "thumbnail" } else { "notes" }
-            ),
-            input: key.input,
-            page: key.page,
-            thumbnail: key.thumbnail,
-        })
-        .collect()
+    model_wanted_page_requests(&state.paged_pages, status, asked)
 }
 
 fn state_chip(state: DocumentState) -> (Msg, Tone) {
-    match state {
-        DocumentState::Loading => (Msg::DocStateLoading, Tone::Pending),
-        DocumentState::Converting => (Msg::DocStateConverting, Tone::Pending),
-        DocumentState::Ready => (Msg::StingerReady, Tone::Ready),
-        DocumentState::Unavailable => (Msg::StreamUnavailable, Tone::Fault),
-        DocumentState::Failed => (Msg::ConnFailed, Tone::Fault),
-    }
+    let (label, tone) = model_state_chip(state);
+    (label, tone.into())
 }
 
 /// The document cards of the Media tab; nothing when the project has no
@@ -174,7 +118,17 @@ fn draw_card(
     intents: &mut Vec<StudioIntent>,
 ) {
     let block = document_navigation_block(state, status);
-    let mut push = |navigation| intents.push(StudioIntent::PageNavigate { input, navigation });
+    let gate = playback_gate(state);
+    let context = playback_context(state);
+    let mut push = |navigation: PagedNavigation| {
+        let intent = PageIntent::new(input, navigation);
+        if let Ok(intent) = gate.resolve_page(context, intent) {
+            intents.push(StudioIntent::PageNavigate {
+                input: intent.input,
+                navigation: intent.navigation,
+            });
+        }
+    };
 
     // Name, state, and title.
     ui.horizontal(|ui| {
@@ -327,14 +281,6 @@ fn draw_card(
         });
 }
 
-/// `text` with its first letter in upper case.
-fn sentence(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
-
 /// The texture of one answered thumbnail, uploaded once per answer.
 pub(crate) fn thumbnail_texture(
     ui: &Ui,
@@ -373,6 +319,8 @@ pub(crate) fn thumbnail_texture(
 mod tests {
     use super::*;
     use fm_protocol::{PagedKind, WireInputId};
+
+    use crate::StudioConnectionStatus;
 
     fn status(page: u32, count: u32, state: DocumentState) -> PagedStatus {
         PagedStatus {

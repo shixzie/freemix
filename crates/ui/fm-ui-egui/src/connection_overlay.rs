@@ -4,103 +4,23 @@ use egui::{
     Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Stroke, StrokeKind, Ui, Vec2, pos2,
 };
 
+use crate::StudioUiState;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::theme::{
     AMBER, ERROR, border_strong_color, muted_color, raised_color, text_color, text_dim_color,
 };
-use crate::{StudioConnectionStatus, StudioUiState};
 
-/// Visual tone of the connection card.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CardTone {
-    /// Work in progress (connecting, synchronizing, retrying).
-    Busy,
-    /// Terminal failure that needs operator attention.
-    Error,
-    /// Idle without a connection.
-    Idle,
-}
-
-/// Content of the connection card.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ConnectionCard {
-    pub(crate) title: String,
-    pub(crate) detail: String,
-    pub(crate) tone: CardTone,
-    /// The last connection error while retrying, when one is known.
-    pub(crate) last_error: Option<String>,
-}
+pub(crate) use fm_ui_model::connection_card::{CardTone, ConnectionCard};
 
 /// Returns the card to show, or `None` when the console is Ready with state.
 pub(crate) fn connection_card(l: Locale, state: &StudioUiState) -> Option<ConnectionCard> {
-    // A terminal failure already shows its error as the detail.
-    let last_error = match state.connection_status {
-        StudioConnectionStatus::Failed => None,
-        _ => state
-            .error
-            .as_deref()
-            .map(|error| crate::l10n::host_message(l, error)),
-    };
-    let card = |title: Msg, detail: String, tone| {
-        Some(ConnectionCard {
-            title: l.text(title).to_owned(),
-            detail,
-            tone,
-            last_error: last_error.clone(),
-        })
-    };
-    match state.connection_status {
-        StudioConnectionStatus::Ready if state.view.is_some() => None,
-        StudioConnectionStatus::Ready | StudioConnectionStatus::Synchronizing => card(
-            Msg::CardSynchronizing,
-            l.text(Msg::CardSynchronizingDetail).to_owned(),
-            CardTone::Busy,
-        ),
-        StudioConnectionStatus::Launching => card(
-            Msg::CardStarting,
-            l.text(Msg::CardStartingDetail).to_owned(),
-            CardTone::Busy,
-        ),
-        StudioConnectionStatus::Connecting => card(
-            Msg::CardConnecting,
-            l.text(Msg::CardConnectingDetail).to_owned(),
-            CardTone::Busy,
-        ),
-        StudioConnectionStatus::Backoff => card(
-            Msg::CardReconnecting,
-            state.reconnect.map_or_else(
-                || l.text(Msg::CardReconnectWaiting).to_owned(),
-                |reconnect| {
-                    l.format(
-                        Msg::CardReconnectAttempt,
-                        &[
-                            ("attempt", Arg::from(reconnect.attempt)),
-                            ("delay", Arg::Str(&l.seconds_tenths(reconnect.delay_ms))),
-                        ],
-                    )
-                },
-            ),
-            CardTone::Busy,
-        ),
-        StudioConnectionStatus::Disconnected => card(
-            Msg::CardDisconnected,
-            l.text(Msg::CardDisconnectedDetail).to_owned(),
-            CardTone::Idle,
-        ),
-        StudioConnectionStatus::Failed => card(
-            Msg::StatusIdleFailed,
-            state.error.as_deref().map_or_else(
-                || l.text(Msg::CardFailedDetail).to_owned(),
-                |error| crate::l10n::host_message(l, error),
-            ),
-            CardTone::Error,
-        ),
-        StudioConnectionStatus::ProtocolMismatch => card(
-            Msg::CardProtocol,
-            l.text(Msg::CardProtocolDetail).to_owned(),
-            CardTone::Error,
-        ),
-    }
+    fm_ui_model::connection_card::connection_card(
+        l,
+        state.connection_status,
+        state.view.is_some(),
+        state.reconnect,
+        state.error.as_deref(),
+    )
 }
 
 /// Paints the card centered in `area` on a foreground layer.
@@ -225,7 +145,7 @@ pub(crate) fn paint_connection_card(ui: &Ui, area: Rect, card: &ConnectionCard) 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ReconnectStatus;
+    use crate::{ReconnectStatus, StudioConnectionStatus};
 
     #[test]
     fn ready_without_view_still_reports_synchronizing() {

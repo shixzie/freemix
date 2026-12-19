@@ -208,10 +208,20 @@ recorded here so the rest of the specification does not read as a promise:
   JavaScript over its WebSocket control transport. There is no `wasm32`
   target, no SPA build, and no WebRTC preview in the shipped web surface.
 - **No `fm-ui-widgets` crate.** Shared view state lives in `fm-ui-model`;
-  `fm-ui-egui` owns the current presentation. The [Rune migration](implementation-roadmap.md#whats-next)
-  keeps the worker, device bindings and supervisor in Studio. Both shells
-  must use the same reducer and intent queue during the transition. Only
-  one shell runs per process. UI rendering must remain independent of
+  `fm-ui-egui` owns the presentation. The worker (`freemix-studio`'s
+  `worker.rs`), device bindings and supervisor stay in Studio; Preview, Cut
+  and Fade already use
+  `fm-ui-model::switching`, Fade to Black and the manual T-bar use
+  `fm-ui-model::fade_to_black` and `fm-ui-model::manual_transition`, mixer
+  and output models live in `fm-ui-model::mixer` and
+  `fm-ui-model::output_workflow`, monitor picture freshness/upload accounting
+  lives in `fm-ui-model::monitor_frames`, the input/overlay/playback/title and
+  cue/script/device slices live in `fm-ui-model::{input_workflow,
+  overlay_workflow, playback_workflow, title_workflow, cue_workflow,
+  script_workflow, device_workflow}`, and the pending FIFO is
+  `fm-ui-model::command_queue`. Shell wakeups pass through
+  the narrow `notify::RepaintSignal` trait rather than an `egui::Context`.
+  Only one shell runs per process. UI rendering must remain independent of
   production GPU submission, audio timing and project durability.
 - **One portable wgpu backend.** There are no `fm-gpu-dx12`, `fm-gpu-metal`,
   or `fm-gpu-vulkan` crates. Platform interop is limited to the portable

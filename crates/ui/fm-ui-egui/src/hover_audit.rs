@@ -290,6 +290,7 @@ fn model_with(variant: Variant, shortcuts: Vec<fm_protocol::ShortcutStatus>) -> 
         fade_to_black_output_durations: vec![(output(1), 45)],
         fade_to_black_curve: fm_protocol::FadeToBlackCurve::Ease,
         safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+        scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
         logical_outputs: Vec::new(),
         secondary_mixes: Vec::new(),
         secondary_mix_states: Vec::new(),
@@ -1179,6 +1180,7 @@ fn stream_target_entries() -> Vec<fm_protocol::StreamTargetEntry> {
                 video_bitrate_kbps: 6_000,
                 reconnect: StreamReconnect::DEFAULT,
                 srt_latency_ms: None,
+                srt_mode: None,
             },
             has_key: false,
             ladder_rungs: 3,
@@ -1199,6 +1201,7 @@ fn stream_target_entries() -> Vec<fm_protocol::StreamTargetEntry> {
                     ..StreamReconnect::DEFAULT
                 },
                 srt_latency_ms: None,
+                srt_mode: None,
             },
             has_key: true,
             ladder_rungs: 0,
@@ -2500,6 +2503,7 @@ fn scene_layout() -> fm_protocol::WireSceneLayout {
     fm_protocol::WireSceneLayout {
         width: 1_920,
         height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Auto,
         layers: vec![host, guest],
     }
 }
@@ -5217,7 +5221,10 @@ fn audit_scene(scene: Scene) -> Vec<Control> {
     // from the next one, and a third settles popup and area sizes.
     pass(&mut draw, Vec::new());
     context.all_styles_mut(|style| {
-        style.debug.show_interactive_widgets = true;
+        #[cfg(debug_assertions)]
+        {
+            style.debug.show_interactive_widgets = true;
+        }
         // Selectable text is not a control; a label that acts on a click
         // still senses it and stays audited.
         style.interaction.selectable_labels = false;
@@ -5952,7 +5959,10 @@ fn the_audit_detects_a_widget_without_help_and_ignores_egui_chrome() {
     let context = egui::Context::default();
     context.memory_mut(|memory| memory.set_everything_is_visible(true));
     context.all_styles_mut(|style| {
-        style.debug.show_interactive_widgets = true;
+        #[cfg(debug_assertions)]
+        {
+            style.debug.show_interactive_widgets = true;
+        }
         style.interaction.selectable_labels = false;
     });
     let pass = || {

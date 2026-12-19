@@ -92,7 +92,7 @@ pub const SHORTCUT_WINDOW_SUFFIX: &str = "-window";
 /// `animation-window` (the keyframe Animation editor), and
 /// `designer-window` (the scene Designer). A tool window has no panel
 /// scope of its own.
-pub const SHORTCUT_TOOL_WINDOWS: [&str; 3] = ["color", "animation", "designer"];
+pub const SHORTCUT_TOOL_WINDOWS: [&str; 4] = ["color", "animation", "designer", "scopes"];
 
 /// Whether `scope` names a console panel ([`SHORTCUT_SCOPES`]), a panel's
 /// pop-out window (the panel's name and [`SHORTCUT_WINDOW_SUFFIX`]), or a

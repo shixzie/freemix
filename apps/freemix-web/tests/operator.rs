@@ -65,6 +65,8 @@ struct Show {
     realized_ftb: FadeToBlackState,
     recording: bool,
     stream_running: bool,
+    stingers: Vec<fm_protocol::StingerStatus>,
+    overlays: Vec<OverlayStatus>,
 }
 
 impl Default for Show {
@@ -78,6 +80,8 @@ impl Default for Show {
             realized_ftb: live,
             recording: false,
             stream_running: false,
+            stingers: Vec::new(),
+            overlays: OverlayStatus::empty_channels(),
         }
     }
 }
@@ -91,6 +95,7 @@ fn snapshot(show: &Show) -> WireMessage {
         fade_to_black_output_durations: Vec::new(),
         fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
         safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+        scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
         logical_outputs: Vec::new(),
         secondary_mixes: Vec::new(),
         secondary_mix_states: Vec::new(),
@@ -164,7 +169,7 @@ fn snapshot(show: &Show) -> WireMessage {
         realized_manual_transition: ManualTransitionStatus::Inactive,
         desired_fade_to_black: show.ftb,
         realized_fade_to_black: show.realized_ftb,
-        stingers: Vec::new(),
+        stingers: show.stingers.clone(),
         streams: vec![StreamStatus {
             target: WireStreamTargetId::new(target(STREAM)),
             name: "Main destination".to_owned(),
@@ -183,8 +188,8 @@ fn snapshot(show: &Show) -> WireMessage {
                 desired_active: slot == 1 && show.recording,
             })
             .collect(),
-        desired_overlays: OverlayStatus::empty_channels(),
-        realized_overlays: OverlayStatus::empty_channels(),
+        desired_overlays: show.overlays.clone(),
+        realized_overlays: show.overlays.clone(),
         edit_locks: fm_protocol::EditLockStatus::default(),
         edit_history: fm_protocol::EditHistoryStatus::EMPTY,
         titles: Vec::new(),
@@ -437,6 +442,7 @@ fn controls_send_the_exact_wire_commands_the_page_sends() {
             realized_ftb: black,
             recording: true,
             stream_running: true,
+            ..Show::default()
         },
     );
     let view = running.model().view();
@@ -467,6 +473,106 @@ fn controls_send_the_exact_wire_commands_the_page_sends() {
         })
     );
     assert_eq!(surface.fade_to_black(), Some(FadeToBlackPhase::Black));
+}
+
+/// Stinger and overlay keys: only a configured ready Stinger fires; an
+/// overlay with a source takes it on air or off according to its desired
+/// state; missing readiness/source and missing permissions explain why.
+#[test]
+fn stinger_and_overlay_keys_gate_readiness_and_toggle_exact_payloads() {
+    use fm_protocol::{
+        StingerAudioPolicy, StingerMissingMediaFallback, StingerReadiness, StingerStatus,
+        WireOverlayChannelId, WireStingerSlotId,
+    };
+    let stinger = |slot: u8, readiness| StingerStatus {
+        slot: WireStingerSlotId::new(slot).unwrap(),
+        media_input: wire(GUEST),
+        preload: true,
+        cut_point_frames: 2,
+        audio_policy: StingerAudioPolicy::Muted,
+        missing_media_fallback: StingerMissingMediaFallback::Cut,
+        readiness,
+    };
+    let mut overlays = OverlayStatus::empty_channels();
+    overlays[0].source = Some(wire(CAMERA));
+    overlays[1].source = Some(wire(SLIDES));
+    overlays[1].active = true;
+    let show = Show {
+        stingers: vec![
+            stinger(1, StingerReadiness::Ready),
+            stinger(2, StingerReadiness::Missing),
+        ],
+        overlays,
+        ..Show::default()
+    };
+    let client = ready(Role::Operator, &show);
+    let permissions = granted(&client);
+    let view = client.model().view();
+    let surface = OperatorSurface::new(view.as_ref(), &permissions);
+
+    let slot = |number| WireStingerSlotId::new(number).unwrap();
+    assert_eq!(surface.gate(OperatorControl::Stinger(slot(1))), Ok(()));
+    assert_eq!(
+        surface.command(OperatorControl::Stinger(slot(1)), 17),
+        Some(CommandPayload::Stinger {
+            slot: slot(1),
+            duration_frames: 17,
+        })
+    );
+    assert_eq!(
+        surface.gate(OperatorControl::Stinger(slot(2))),
+        Err(OperatorBlock::StingerNotReady)
+    );
+    assert_eq!(
+        OperatorBlock::StingerNotReady.reason(),
+        "This Stinger is not ready"
+    );
+    assert_eq!(surface.command(OperatorControl::Stinger(slot(2)), 17), None);
+    assert_eq!(
+        surface.gate(OperatorControl::Stinger(slot(3))),
+        Err(OperatorBlock::NotInShow)
+    );
+
+    let channel = |number| WireOverlayChannelId::new(number).unwrap();
+    assert_eq!(surface.gate(OperatorControl::Overlay(channel(1))), Ok(()));
+    assert_eq!(
+        surface.command(OperatorControl::Overlay(channel(1)), 25),
+        Some(CommandPayload::TakeOverlay {
+            channel: channel(1),
+            source: wire(CAMERA),
+        })
+    );
+    assert_eq!(
+        surface.command(OperatorControl::Overlay(channel(2)), 25),
+        Some(CommandPayload::OverlayOff {
+            channel: channel(2),
+        })
+    );
+    assert_eq!(
+        surface.gate(OperatorControl::Overlay(channel(3))),
+        Err(OperatorBlock::OverlayNoSource)
+    );
+    assert_eq!(
+        OperatorBlock::OverlayNoSource.reason(),
+        "This overlay has no source"
+    );
+    assert_eq!(
+        surface.command(OperatorControl::Overlay(channel(3)), 25),
+        None
+    );
+
+    let viewer = ready(Role::Viewer, &show);
+    let viewer_permissions = granted(&viewer);
+    let view = viewer.model().view();
+    let surface = OperatorSurface::new(view.as_ref(), &viewer_permissions);
+    assert_eq!(
+        surface.gate(OperatorControl::Stinger(slot(1))),
+        Err(OperatorBlock::MissingPermission("transition"))
+    );
+    assert_eq!(
+        surface.gate(OperatorControl::Overlay(channel(1))),
+        Err(OperatorBlock::MissingPermission("transition"))
+    );
 }
 
 #[test]

@@ -16,31 +16,29 @@
 //! daemon accepts; a refusal the console cannot foresee (a name taken by an
 //! edit that has not arrived yet) comes back as a refusal toast.
 
-use core::fmt;
+#[cfg(test)]
 use core::num::NonZeroU128;
+use core::ops::{Deref, DerefMut};
 
 use egui::{Button, DragValue, RichText, Sense, Stroke, Ui, Vec2};
 use fm_protocol::{
-    DEFAULT_STREAM_TARGET_SRT_LATENCY_MS, MAX_STREAM_RECONNECT_ATTEMPTS,
-    MAX_STREAM_RECONNECT_DELAY_MS, MAX_STREAM_TARGET_BITRATE_KBPS,
+    MAX_STREAM_RECONNECT_ATTEMPTS, MAX_STREAM_RECONNECT_DELAY_MS, MAX_STREAM_TARGET_BITRATE_KBPS,
     MAX_STREAM_TARGET_ENDPOINT_BYTES, MAX_STREAM_TARGET_KEY_BYTES, MAX_STREAM_TARGET_NAME_BYTES,
     MAX_STREAM_TARGET_PASSPHRASE_BYTES, MAX_STREAM_TARGET_SRT_LATENCY_MS, MAX_STREAM_TARGETS,
     MIN_STREAM_RECONNECT_DELAY_MS, MIN_STREAM_TARGET_BITRATE_KBPS,
-    MIN_STREAM_TARGET_SRT_LATENCY_MS, SecretEdit, StreamReconnect, StreamTargetConfig,
-    StreamTargetEntry, StreamTargetProtocol, WireCueAction, WireOutputId, WireStreamTargetId,
-    srt_passphrase_is_valid, stream_key_is_valid,
+    MIN_STREAM_TARGET_SRT_LATENCY_MS, StreamMode, StreamTargetProtocol, WireOutputId,
+    WireStreamTargetId,
 };
 
-use crate::edit_history::stinger_edit_lock_reason;
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::input_catalogue::{anchored_modal, capitalized, kind_key};
 use crate::l10n::{self, Arg, Locale, Msg, with_key};
 use crate::network_stream_ui::{
     FieldProblem, field_error, hint_slot, mark_invalid, reveal_key, section_heading, sub_label,
 };
 use crate::stream_control::{
-    StreamAction, StreamGroupAction, group_unavailable_reason, retry_unavailable_reason,
-    stream_action, stream_command_pending, stream_group_action,
+    StreamAction, StreamGroupAction, group_unavailable_reason, output_gate,
+    retry_unavailable_reason, stream_action, stream_group_action, stream_workflow,
 };
 use crate::theme::{
     ACCENT_FILL, AMBER, KeyIcon, PROGRAM, PROGRAM_FILL, Tone, accent_color, add_icon_button,
@@ -48,13 +46,6 @@ use crate::theme::{
 };
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
-/// Default video bitrate of a new destination, in kilobits per second.
-const DEFAULT_BITRATE_KBPS: u32 = 6_000;
-/// Shortest stream key the daemon accepts (`fm_model::MIN_STREAM_KEY_BYTES`,
-/// which this UI crate does not depend on).
-const MIN_STREAM_KEY_BYTES: usize = 4;
-/// The redaction marker, which the codec refuses as a key.
-const REDACTED_KEY: &str = "***";
 /// Width of the Add / Edit destination dialog.
 const DIALOG_WIDTH: f32 = 480.0;
 
@@ -62,45 +53,23 @@ const DIALOG_WIDTH: f32 = 480.0;
 // Gating
 // ---------------------------------------------------------------------------
 
-/// Why project edits of destinations are unavailable this frame: a session
-/// gate (connection, synchronized state, the project-edit permission), then
-/// the project padlock.
-fn edit_session_reason(state: &StudioUiState) -> Option<&'static str> {
-    if state.connection_status.controls_enabled() && state.view.is_some() && state.can_edit_project
-    {
-        stinger_edit_lock_reason(state)
-    } else {
-        Some(unavailable_reason(state, Capability::EditProject))
-    }
-}
-
-/// Every destination id the console knows: the roster, the configured
-/// entries, and targets of commands still in flight (a new destination's
-/// add is pending before it is in the roster).
-fn known_targets(state: &StudioUiState) -> Vec<NonZeroU128> {
-    let mut ids: Vec<NonZeroU128> = state.streams.iter().map(|stream| stream.target).collect();
-    if let Some(view) = &state.view {
-        ids.extend(view.stream_targets.iter().map(|entry| entry.target.get()));
-    }
-    ids.extend(state.stream_pending.iter().map(|target| target.get()));
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+/// Builds the toolkit-free stream-target context for this frame.
+fn with_target_context<R>(
+    state: &StudioUiState,
+    f: impl FnOnce(fm_ui_model::stream_target_workflow::StreamTargetContext<'_>) -> R,
+) -> R {
+    let workflow = stream_workflow(state);
+    f(fm_ui_model::stream_target_workflow::StreamTargetContext {
+        gate: output_gate(state),
+        view: state.view.as_ref(),
+        roster: &state.streams,
+        workflow: &workflow,
+    })
 }
 
 /// Why Add destination is unavailable, if it is.
 pub(crate) fn add_block(state: &StudioUiState) -> Option<&'static str> {
-    if let Some(reason) = edit_session_reason(state) {
-        return Some(reason);
-    }
-    if state
-        .view
-        .as_ref()
-        .is_some_and(|view| view.outputs.is_empty())
-    {
-        return Some(Msg::ReasonStreamNoOutputs.en());
-    }
-    (known_targets(state).len() >= MAX_STREAM_TARGETS).then_some(Msg::ReasonStreamTargetsFull.en())
+    with_target_context(state, |context| context.add_block())
 }
 
 /// Why destination `target` cannot be edited, if it cannot: a session gate,
@@ -111,38 +80,7 @@ pub(crate) fn edit_block(
     state: &StudioUiState,
     target: WireStreamTargetId,
 ) -> Option<&'static str> {
-    if let Some(reason) = edit_session_reason(state) {
-        return Some(reason);
-    }
-    if stream_command_pending(state, target) {
-        return Some(Msg::ReasonStreamPending.en());
-    }
-    let configured = state
-        .view
-        .as_ref()
-        .and_then(|view| view.stream_target(target.get()))
-        .is_some();
-    if !configured {
-        return Some(Msg::ReasonStreamNoConfig.en());
-    }
-    state
-        .streams
-        .iter()
-        .any(|stream| stream.target == target.get() && stream.desired_running)
-        .then_some(Msg::ReasonStreamRunning.en())
-}
-
-/// Whether a cue list starts or stops destination `target`.
-fn used_by_cue(state: &StudioUiState, target: WireStreamTargetId) -> bool {
-    state.project_state.as_ref().is_some_and(|project| {
-        project.cue_lists().iter().any(|list| {
-            list.spec.cues.iter().any(|cue| {
-                cue.actions.iter().any(|action| {
-                    matches!(action, WireCueAction::Stream { target: used, .. } if *used == target)
-                })
-            })
-        })
-    })
+    with_target_context(state, |context| context.edit_block(target))
 }
 
 /// Why destination `target` cannot be removed, if it cannot: as for an
@@ -151,542 +89,43 @@ pub(crate) fn remove_block(
     state: &StudioUiState,
     target: WireStreamTargetId,
 ) -> Option<&'static str> {
-    if let Some(reason) = edit_block(state, target) {
-        return Some(reason);
-    }
-    used_by_cue(state, target).then_some(Msg::ReasonStreamInCue.en())
+    with_target_context(state, |context| context.remove_block(target))
 }
 
 /// The id a new destination takes: one past the highest id the console
 /// knows, so it never collides with a destination or an add in flight.
+#[cfg(test)]
 pub(crate) fn next_target_id(state: &StudioUiState) -> Option<WireStreamTargetId> {
-    let next = known_targets(state)
-        .last()
-        .map_or(Some(1), |highest| highest.get().checked_add(1))?;
-    NonZeroU128::new(next).map(WireStreamTargetId::new)
+    with_target_context(state, |context| context.next_target_id())
 }
 
 // ---------------------------------------------------------------------------
 // The dialog's draft and its validation
 // ---------------------------------------------------------------------------
 
-/// A field of the destination form, so a problem shows under it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TargetField {
-    Name,
-    Endpoint,
-    Backup,
-    Key,
-    Output,
-    Bitrate,
-    /// The first and longest reconnect waits, checked together.
-    Delays,
-    Attempts,
-    /// The SRT send latency.
-    Latency,
-    /// The SRT encryption passphrase.
-    Passphrase,
-}
-
-impl TargetField {
-    /// The field's label, as the form shows it.
-    pub(crate) const fn label(self, protocol: StreamTargetProtocol) -> Msg {
-        match self {
-            Self::Name => Msg::AddInputName,
-            Self::Endpoint if matches!(protocol, StreamTargetProtocol::Hls) => {
-                Msg::StreamFieldDirectory
-            }
-            Self::Endpoint => Msg::StreamFieldEndpoint,
-            Self::Backup => Msg::StreamFieldBackup,
-            Self::Key => Msg::NsStreamKey,
-            Self::Output => Msg::MenuOutput,
-            Self::Bitrate => Msg::StreamFieldBitrate,
-            Self::Delays => Msg::StreamFieldMaxDelay,
-            Self::Attempts => Msg::StreamFieldAttempts,
-            Self::Latency => Msg::NsLatency,
-            Self::Passphrase => Msg::NsPassphrase,
-        }
-    }
-}
-
-/// The Add / Edit destination form. `Debug` never prints the typed key.
-#[allow(clippy::struct_excessive_bools)] // each bool is one form toggle
-#[derive(Clone, Eq, PartialEq)]
-pub(crate) struct TargetDraft {
-    pub(crate) target: WireStreamTargetId,
-    /// The configuration being edited; `None` while adding.
-    pub(crate) original: Option<StreamTargetConfig>,
-    /// Whether the edited destination has a stored key.
-    pub(crate) stored_key: bool,
-    pub(crate) name: String,
-    pub(crate) protocol: StreamTargetProtocol,
-    pub(crate) endpoint: String,
-    pub(crate) backup: String,
-    pub(crate) output: Option<WireOutputId>,
-    pub(crate) reconcile_on_startup: bool,
-    pub(crate) bitrate_kbps: u32,
-    pub(crate) initial_delay_ms: u32,
-    pub(crate) max_delay_ms: u32,
-    pub(crate) attempts: u32,
-    pub(crate) unlimited: bool,
-    /// A newly typed stream key; empty keeps a stored one when editing.
-    pub(crate) key: String,
-    /// Whether the key field shows what was typed.
-    pub(crate) reveal_key: bool,
-    /// The SRT send latency, in milliseconds.
-    pub(crate) srt_latency_ms: u32,
-    /// Whether the edited SRT destination has a stored passphrase.
-    pub(crate) stored_passphrase: bool,
-    /// Whether the SRT destination is encrypted.
-    pub(crate) encrypt: bool,
-    /// A newly typed SRT passphrase; empty keeps a stored one.
-    pub(crate) passphrase: String,
-    /// Whether the passphrase field shows what was typed.
-    pub(crate) reveal_passphrase: bool,
-}
-
-impl fmt::Debug for TargetDraft {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("TargetDraft")
-            .field("target", &self.target)
-            .field("name", &self.name)
-            .field("protocol", &self.protocol)
-            .field("endpoint", &self.endpoint)
-            .field("stored_key", &self.stored_key)
-            .field("key", &if self.key.is_empty() { "" } else { "***" })
-            .field("stored_passphrase", &self.stored_passphrase)
-            .field(
-                "passphrase",
-                &if self.passphrase.is_empty() {
-                    ""
-                } else {
-                    "***"
-                },
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-impl TargetDraft {
-    /// A fresh destination with id `target`, publishing `output`.
-    pub(crate) fn new(
-        l: Locale,
-        target: WireStreamTargetId,
-        output: Option<WireOutputId>,
-        position: usize,
-    ) -> Self {
-        let reconnect = StreamReconnect::DEFAULT;
-        Self {
-            target,
-            original: None,
-            stored_key: false,
-            name: format!("{} {position}", l.text(Msg::StreamSectionDestination)),
-            protocol: StreamTargetProtocol::Rtmp,
-            endpoint: String::new(),
-            backup: String::new(),
-            output,
-            reconcile_on_startup: false,
-            bitrate_kbps: DEFAULT_BITRATE_KBPS,
-            initial_delay_ms: reconnect.initial_delay_ms,
-            max_delay_ms: reconnect.max_delay_ms,
-            attempts: reconnect.max_attempts.unwrap_or(40),
-            unlimited: reconnect.max_attempts.is_none(),
-            key: String::new(),
-            reveal_key: false,
-            srt_latency_ms: DEFAULT_STREAM_TARGET_SRT_LATENCY_MS,
-            stored_passphrase: false,
-            encrypt: false,
-            passphrase: String::new(),
-            reveal_passphrase: false,
-        }
-    }
-
-    /// The form for editing one configured destination.
-    pub(crate) fn edit(entry: &StreamTargetEntry) -> Self {
-        let config = &entry.config;
-        Self {
-            target: entry.target,
-            original: Some(config.clone()),
-            stored_key: entry.has_key,
-            name: config.name.clone(),
-            protocol: config.protocol,
-            endpoint: config.endpoint.clone(),
-            backup: config.backup_endpoint.clone().unwrap_or_default(),
-            output: Some(config.output),
-            reconcile_on_startup: config.reconcile_on_startup,
-            bitrate_kbps: config.video_bitrate_kbps,
-            initial_delay_ms: config.reconnect.initial_delay_ms,
-            max_delay_ms: config.reconnect.max_delay_ms,
-            attempts: config.reconnect.max_attempts.unwrap_or(40),
-            unlimited: config.reconnect.max_attempts.is_none(),
-            key: String::new(),
-            reveal_key: false,
-            srt_latency_ms: config
-                .srt_latency_ms
-                .unwrap_or(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS),
-            stored_passphrase: entry.has_passphrase,
-            encrypt: entry.has_passphrase,
-            passphrase: String::new(),
-            reveal_passphrase: false,
-        }
-    }
-
-    /// Whether this form edits an existing destination.
-    pub(crate) const fn editing(&self) -> bool {
-        self.original.is_some()
-    }
-
-    /// Switches the protocol; HLS keeps neither a backup server nor a key.
-    pub(crate) fn set_protocol(&mut self, protocol: StreamTargetProtocol) {
-        self.protocol = protocol;
-        if !protocol.carries_key() {
-            self.key.clear();
-            self.backup.clear();
-        }
-        if protocol != StreamTargetProtocol::Srt {
-            self.passphrase.clear();
-        }
-    }
-
-    /// The SRT passphrase edit the form describes, or why the daemon would
-    /// refuse it. Only an encrypted SRT destination keeps or sets one.
-    pub(crate) fn passphrase_edit(&self) -> Result<SecretEdit, FieldProblem<TargetField>> {
-        if self.protocol != StreamTargetProtocol::Srt || !self.encrypt {
-            return Ok(if self.stored_passphrase {
-                SecretEdit::Clear
-            } else {
-                SecretEdit::Keep
-            });
-        }
-        if self.passphrase.is_empty() {
-            return if self.editing() && self.stored_passphrase {
-                Ok(SecretEdit::Keep)
-            } else {
-                Err(FieldProblem::prompt(
-                    TargetField::Passphrase,
-                    Msg::StreamErrPassphraseRequired.en(),
-                ))
-            };
-        }
-        if !srt_passphrase_is_valid(&self.passphrase) || self.passphrase == REDACTED_KEY {
-            return Err(FieldProblem::error(
-                TargetField::Passphrase,
-                Msg::StreamErrPassphraseChars.en(),
-            ));
-        }
-        Ok(SecretEdit::Set(self.passphrase.clone()))
-    }
-
-    /// The key edit the form describes, or why the daemon would refuse it.
-    fn key_edit(&self) -> Result<SecretEdit, FieldProblem<TargetField>> {
-        if !self.protocol.carries_key() {
-            return Ok(if self.stored_key {
-                SecretEdit::Clear
-            } else {
-                SecretEdit::Keep
-            });
-        }
-        if self.key.is_empty() {
-            return if self.editing() && self.stored_key {
-                Ok(SecretEdit::Keep)
-            } else {
-                Err(FieldProblem::prompt(
-                    TargetField::Key,
-                    Msg::StreamErrKeyRequired.en(),
-                ))
-            };
-        }
-        // The daemon validates through `fm_model::StreamKey::parse`, which
-        // also refuses a `/`, a key under `MIN_STREAM_KEY_BYTES`, and the
-        // codec refuses the redaction marker itself.
-        if !stream_key_is_valid(&self.key)
-            || self.key.len() > MAX_STREAM_TARGET_KEY_BYTES
-            || self.key.len() < MIN_STREAM_KEY_BYTES
-            || self.key.contains('/')
-            || self.key == REDACTED_KEY
-        {
-            return Err(FieldProblem::error(
-                TargetField::Key,
-                Msg::StreamErrKeyChars.en(),
-            ));
-        }
-        if self.protocol == StreamTargetProtocol::Srt && self.key.contains(['&', '?']) {
-            return Err(FieldProblem::error(
-                TargetField::Key,
-                Msg::StreamErrKeySrt.en(),
-            ));
-        }
-        Ok(SecretEdit::Set(self.key.clone()))
-    }
-
-    /// The configuration and key edit the form describes, or the first
-    /// problem (top to bottom) the daemon would refuse. `taken` holds the
-    /// other destinations' names; `outputs` the show's outputs.
-    pub(crate) fn checked(
-        &self,
-        taken: &[&str],
-        outputs: &[WireOutputId],
-    ) -> Result<(StreamTargetConfig, SecretEdit), FieldProblem<TargetField>> {
-        let name = self.name.trim();
-        if name.is_empty() {
-            return Err(FieldProblem::prompt(
-                TargetField::Name,
-                Msg::StreamErrNameEmpty.en(),
-            ));
-        }
-        if name.len() > MAX_STREAM_TARGET_NAME_BYTES {
-            return Err(FieldProblem::error(
-                TargetField::Name,
-                Msg::StreamErrNameLong.en(),
-            ));
-        }
-        if taken.iter().any(|other| other.eq_ignore_ascii_case(name)) {
-            return Err(FieldProblem::error(
-                TargetField::Name,
-                Msg::StreamErrNameTaken.en(),
-            ));
-        }
-        let endpoint = self.endpoint.trim();
-        if let Some(reason) = endpoint_problem(self.protocol, endpoint) {
-            return Err(if endpoint.is_empty() {
-                FieldProblem::prompt(TargetField::Endpoint, reason.en())
-            } else {
-                FieldProblem::error(TargetField::Endpoint, reason.en())
-            });
-        }
-        let backup = self.backup.trim();
-        let backup_endpoint = if self.protocol.carries_key() && !backup.is_empty() {
-            if let Some(reason) = endpoint_problem(self.protocol, backup) {
-                return Err(FieldProblem::error(TargetField::Backup, reason.en()));
-            }
-            Some(backup.to_owned())
-        } else {
-            None
-        };
-        let stream_key = self.key_edit()?;
-        let srt = self.protocol == StreamTargetProtocol::Srt;
-        if srt
-            && !(MIN_STREAM_TARGET_SRT_LATENCY_MS..=MAX_STREAM_TARGET_SRT_LATENCY_MS)
-                .contains(&self.srt_latency_ms)
-        {
-            return Err(FieldProblem::error(
-                TargetField::Latency,
-                Msg::StreamErrLatency.en(),
-            ));
-        }
-        self.passphrase_edit()?;
-        let output = self
-            .output
-            .filter(|output| outputs.contains(output))
-            .ok_or(FieldProblem::prompt(
-                TargetField::Output,
-                Msg::StreamErrOutput.en(),
-            ))?;
-        if !(MIN_STREAM_TARGET_BITRATE_KBPS..=MAX_STREAM_TARGET_BITRATE_KBPS)
-            .contains(&self.bitrate_kbps)
-        {
-            return Err(FieldProblem::error(
-                TargetField::Bitrate,
-                Msg::StreamErrBitrate.en(),
-            ));
-        }
-        let reconnect = StreamReconnect {
-            initial_delay_ms: self.initial_delay_ms,
-            max_delay_ms: self.max_delay_ms,
-            max_attempts: (!self.unlimited).then_some(self.attempts),
-        };
-        if !(StreamReconnect {
-            max_attempts: None,
-            ..reconnect
-        })
-        .is_valid()
-        {
-            return Err(FieldProblem::error(
-                TargetField::Delays,
-                Msg::StreamErrDelays.en(),
-            ));
-        }
-        if !reconnect.is_valid() {
-            return Err(FieldProblem::error(
-                TargetField::Attempts,
-                Msg::StreamErrAttempts.en(),
-            ));
-        }
-        let config = StreamTargetConfig {
-            name: name.to_owned(),
-            protocol: self.protocol,
-            endpoint: endpoint.to_owned(),
-            backup_endpoint,
-            output,
-            reconcile_on_startup: self.reconcile_on_startup,
-            video_bitrate_kbps: self.bitrate_kbps,
-            reconnect,
-            srt_latency_ms: srt.then_some(self.srt_latency_ms),
-        };
-        debug_assert!(config.is_valid());
-        Ok((config, stream_key))
-    }
-}
-
-/// Why `endpoint` is not a valid scheme-relative endpoint for `protocol`,
-/// mirroring the daemon's rules: `host[:port]/app[/path]` for RTMP/RTMPS,
-/// `host[:port]` for SRT, and an absolute directory for HLS.
-pub(crate) fn endpoint_problem(protocol: StreamTargetProtocol, endpoint: &str) -> Option<Msg> {
-    if endpoint.is_empty() {
-        return Some(Msg::StreamErrEndpointEmpty);
-    }
-    if endpoint.len() > MAX_STREAM_TARGET_ENDPOINT_BYTES {
-        return Some(Msg::StreamErrEndpointLong);
-    }
-    if !endpoint.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) {
-        return Some(Msg::StreamErrEndpointChars);
-    }
-    if endpoint.contains("://") {
-        return Some(Msg::StreamErrEndpointScheme);
-    }
-    if endpoint.contains(['?', '#']) {
-        return Some(Msg::StreamErrEndpointQuery);
-    }
-    match protocol {
-        StreamTargetProtocol::Rtmp | StreamTargetProtocol::Rtmps => {
-            let Some((authority, path)) = endpoint.split_once('/') else {
-                return Some(Msg::StreamErrEndpointApp);
-            };
-            if authority.is_empty() || authority.starts_with(':') {
-                return Some(Msg::StreamErrEndpointHost);
-            }
-            if authority.contains('@') {
-                return Some(Msg::StreamErrEndpointCredentials);
-            }
-            if path.split('/').any(str::is_empty) {
-                return Some(Msg::StreamErrEndpointSegments);
-            }
-        }
-        StreamTargetProtocol::Srt => {
-            if endpoint.contains('/') {
-                return Some(Msg::StreamErrEndpointSrtPath);
-            }
-            if endpoint.split(':').next().is_none_or(str::is_empty) {
-                return Some(Msg::StreamErrEndpointHost);
-            }
-            if endpoint.contains('@') {
-                return Some(Msg::StreamErrEndpointCredentials);
-            }
-        }
-        StreamTargetProtocol::Omt => {
-            let Some((host, port)) = endpoint.rsplit_once(':') else {
-                return Some(Msg::StreamErrEndpointPort);
-            };
-            if host.is_empty() {
-                return Some(Msg::StreamErrEndpointHost);
-            }
-            if port.parse::<u16>().ok().is_none_or(|port| port == 0) {
-                return Some(Msg::StreamErrEndpointPort);
-            }
-        }
-        StreamTargetProtocol::Hls => {
-            let Some(path) = endpoint.strip_prefix('/') else {
-                return Some(Msg::StreamErrEndpointAbsolute);
-            };
-            if path
-                .split('/')
-                .any(|segment| segment.is_empty() || segment == "." || segment == "..")
-            {
-                return Some(Msg::StreamErrEndpointSegments);
-            }
-        }
-    }
-    None
-}
-
 /// The names of every destination but `target`.
 fn other_names(state: &StudioUiState, target: WireStreamTargetId) -> Vec<String> {
-    let mut names: Vec<String> = state
-        .streams
-        .iter()
-        .filter(|stream| stream.target != target.get())
-        .map(|stream| stream.name.clone())
-        .collect();
-    if let Some(view) = &state.view {
-        names.extend(
-            view.stream_targets
-                .iter()
-                .filter(|entry| entry.target != target)
-                .map(|entry| entry.config.name.clone()),
-        );
-    }
-    names
+    with_target_context(state, |context| context.other_names(target))
 }
 
 /// The show's output ids.
 fn output_ids(state: &StudioUiState) -> Vec<WireOutputId> {
-    state.view.as_ref().map_or_else(Vec::new, |view| {
-        view.outputs
-            .iter()
-            .map(|status| WireOutputId::from_domain(status.output))
-            .collect()
-    })
+    with_target_context(state, |context| context.output_ids())
 }
 
-/// Why the dialog cannot submit, in the order the operator fixes it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Blocked {
-    /// A session gate, the padlock, or the destination's state.
-    Gate(&'static str),
-    /// A form field to fill in or fix.
-    Field(FieldProblem<TargetField>),
-    /// An edit that changes nothing.
-    Unchanged,
-}
-
-impl Blocked {
-    /// The English catalog reason.
-    pub(crate) const fn reason(self) -> &'static str {
-        match self {
-            Self::Gate(reason) => reason,
-            Self::Field(problem) => problem.reason,
-            Self::Unchanged => Msg::ReasonStreamUnchanged.en(),
-        }
-    }
-}
+pub(crate) use fm_ui_model::stream_target_workflow::{Blocked, TargetDraft, TargetField};
 
 /// The intent the dialog submits this frame, or why it cannot.
 pub(crate) fn submission(
     draft: &TargetDraft,
     state: &StudioUiState,
 ) -> Result<StudioIntent, Blocked> {
-    let gate = if draft.editing() {
-        edit_block(state, draft.target)
-    } else {
-        add_block(state)
-    };
-    if let Some(reason) = gate {
-        return Err(Blocked::Gate(reason));
-    }
-    // An add whose id another console took meanwhile would reconfigure
-    // that destination; [`StreamTargetsUi::reconcile`] moves the draft to a
-    // free id before it can submit.
-    if !draft.editing() && known_targets(state).contains(&draft.target.get()) {
-        return Err(Blocked::Gate(Msg::ReasonStreamPending.en()));
-    }
-    let names = other_names(state, draft.target);
-    let taken: Vec<&str> = names.iter().map(String::as_str).collect();
-    let (config, stream_key) = draft
-        .checked(&taken, &output_ids(state))
-        .map_err(Blocked::Field)?;
-    let srt_passphrase = draft.passphrase_edit().map_err(Blocked::Field)?;
-    if draft.original.as_ref() == Some(&config)
-        && stream_key == SecretEdit::Keep
-        && srt_passphrase == SecretEdit::Keep
-    {
-        return Err(Blocked::Unchanged);
-    }
+    let submission = with_target_context(state, |context| draft.submission(context))?;
     Ok(StudioIntent::SetStreamTarget {
-        target: draft.target,
-        config: Box::new(config),
-        stream_key,
-        srt_passphrase,
+        target: submission.target,
+        config: Box::new(submission.config),
+        stream_key: submission.stream_key,
+        srt_passphrase: submission.srt_passphrase,
     })
 }
 
@@ -694,119 +133,43 @@ pub(crate) fn submission(
 // Console state
 // ---------------------------------------------------------------------------
 
-/// A Remove confirmation for one destination.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct RemoveConfirm {
-    pub(crate) target: WireStreamTargetId,
-    pub(crate) name: String,
-    /// The destination's URL without its key.
-    pub(crate) url: String,
-}
-
 /// The destination dialogs open in the console.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct StreamTargetsUi {
-    pub(crate) dialog: Option<TargetDraft>,
-    pub(crate) remove: Option<RemoveConfirm>,
+pub(crate) struct StreamTargetsUi(pub(crate) fm_ui_model::stream_target_workflow::StreamTargetsUi);
+
+impl Deref for StreamTargetsUi {
+    type Target = fm_ui_model::stream_target_workflow::StreamTargetsUi;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for StreamTargetsUi {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl StreamTargetsUi {
     /// Opens the Add destination dialog when adding is available.
     pub(crate) fn open_add(&mut self, l: Locale, state: &StudioUiState) {
-        if add_block(state).is_some() {
-            return;
-        }
-        let Some(target) = next_target_id(state) else {
-            return;
-        };
-        let output = output_ids(state).first().copied();
-        let names = other_names(state, target);
-        let mut draft = TargetDraft::new(l, target, output, known_targets(state).len() + 1);
-        // The first default name no other destination uses.
-        for position in known_targets(state).len() + 1.. {
-            draft.name = format!("{} {position}", l.text(Msg::StreamSectionDestination));
-            if !names
-                .iter()
-                .any(|name| name.trim().eq_ignore_ascii_case(draft.name.trim()))
-            {
-                break;
-            }
-        }
-        self.dialog = Some(draft);
+        with_target_context(state, |context| self.0.open_add(l, context));
     }
 
     /// Opens the Edit dialog for `target` when editing is available.
     pub(crate) fn open_edit(&mut self, state: &StudioUiState, target: WireStreamTargetId) {
-        if edit_block(state, target).is_some() {
-            return;
-        }
-        if let Some(entry) = state
-            .view
-            .as_ref()
-            .and_then(|view| view.stream_target(target.get()))
-        {
-            self.dialog = Some(TargetDraft::edit(entry));
-        }
+        with_target_context(state, |context| self.0.open_edit(context, target));
     }
 
     /// Opens the Remove confirmation for `target`.
     pub(crate) fn open_remove(&mut self, state: &StudioUiState, target: WireStreamTargetId) {
-        let Some(view) = state.view.as_ref() else {
-            return;
-        };
-        let name = state
-            .streams
-            .iter()
-            .find(|stream| stream.target == target.get())
-            .map(|stream| stream.name.clone());
-        let entry = view.stream_target(target.get());
-        let Some(name) = name.or_else(|| entry.map(|entry| entry.config.name.clone())) else {
-            return;
-        };
-        self.remove = Some(RemoveConfirm {
-            target,
-            name,
-            url: entry.map_or_else(String::new, |entry| entry.config.display_url()),
-        });
+        with_target_context(state, |context| self.0.open_remove(context, target));
     }
 
-    /// Closes dialogs whose destination is gone.
+    /// Closes dialogs whose destination is gone and moves colliding adds.
     fn reconcile(&mut self, state: &StudioUiState) {
-        let Some(view) = state.view.as_ref() else {
-            return;
-        };
-        let gone = |target: WireStreamTargetId| {
-            view.stream_target(target.get()).is_none()
-                && !state
-                    .streams
-                    .iter()
-                    .any(|stream| stream.target == target.get())
-        };
-        if self
-            .dialog
-            .as_ref()
-            .is_some_and(|draft| draft.editing() && gone(draft.target))
-        {
-            self.dialog = None;
-        }
-        // Another console added a destination under this add's id: the add
-        // moves to the next free id instead of reconfiguring that one.
-        if let Some(draft) = self.dialog.as_mut()
-            && !draft.editing()
-            && known_targets(state).contains(&draft.target.get())
-        {
-            match next_target_id(state) {
-                Some(next) => draft.target = next,
-                None => self.dialog = None,
-            }
-        }
-        if self
-            .remove
-            .as_ref()
-            .is_some_and(|confirm| gone(confirm.target))
-        {
-            self.remove = None;
-        }
+        with_target_context(state, |context| self.0.reconcile(context));
     }
 }
 
@@ -1330,6 +693,35 @@ fn draw_srt_fields(
             );
         });
     hint_slot(ui, field_hint(l, problem, TargetField::Latency, None));
+    sub_label(ui, l, Msg::NsMode);
+    ui.horizontal(|ui| {
+        for (mode, label, hover) in [
+            (
+                StreamMode::Caller,
+                Msg::NsModeCaller,
+                Msg::StreamFieldModeCallerHover,
+            ),
+            (
+                StreamMode::Listener,
+                Msg::NsModeListener,
+                Msg::StreamFieldModeListenerHover,
+            ),
+            (
+                StreamMode::Rendezvous,
+                Msg::NsModeRendezvous,
+                Msg::StreamFieldModeRendezvousHover,
+            ),
+        ] {
+            let selected = draft.srt_mode == mode;
+            if ui
+                .add(kind_key(l.text(label), selected).min_size(Vec2::new(104.0, 26.0)))
+                .on_hover_text(l.text(hover))
+                .clicked()
+            {
+                draft.srt_mode = mode;
+            }
+        }
+    });
     ui.checkbox(&mut draft.encrypt, l.text(Msg::StreamFieldEncrypt))
         .on_hover_text(l.text(Msg::StreamFieldEncryptHover));
     sub_label(ui, l, Msg::NsPassphrase);
@@ -1765,7 +1157,10 @@ impl StudioShell {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use fm_protocol::{StreamRealizedState, StreamTargetEntry};
+    use fm_protocol::{
+        DEFAULT_STREAM_TARGET_SRT_LATENCY_MS, SecretEdit, StreamRealizedState, StreamReconnect,
+        StreamTargetConfig, StreamTargetEntry,
+    };
     use fm_types::OutputId;
     use fm_ui_model::{OutputStatus, StreamStatus};
 
@@ -1807,6 +1202,7 @@ pub(crate) mod tests {
                 reconnect: StreamReconnect::DEFAULT,
                 srt_latency_ms: (protocol == StreamTargetProtocol::Srt)
                     .then_some(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS),
+                srt_mode: (protocol == StreamTargetProtocol::Srt).then_some(StreamMode::Caller),
             },
             has_key: protocol.carries_key(),
             ladder_rungs: 0,
@@ -1926,7 +1322,7 @@ pub(crate) mod tests {
         ui.open_add(Locale::ENGLISH, &full);
         assert!(ui.dialog.is_none());
         ui.open_add(Locale::ENGLISH, &state);
-        let draft = ui.dialog.unwrap();
+        let draft = ui.dialog.clone().unwrap();
         assert_eq!(draft.target, target(5));
         assert_eq!(draft.output, Some(output(1)));
         let mut no_outputs = fixture(&[]);
@@ -1940,7 +1336,7 @@ pub(crate) mod tests {
     #[test]
     fn a_cue_naming_the_destination_blocks_its_removal_only() {
         let state = fixture(&[entry(1, "Twitch", StreamTargetProtocol::Rtmp)]);
-        assert!(!used_by_cue(&state, target(1)));
+        assert!(!stream_workflow(&state).is_used_by_cue(target(1)));
         // Without replicated cue lists nothing blocks; the daemon still
         // refuses with `stream_in_use`.
         assert_eq!(remove_block(&state, target(1)), None);
@@ -2131,7 +1527,7 @@ pub(crate) mod tests {
         ]);
         let mut ui = StreamTargetsUi::default();
         ui.open_add(Locale::ENGLISH, &state);
-        let mut draft = ui.dialog.unwrap();
+        let mut draft = ui.dialog.clone().unwrap();
         assert_eq!(draft.name, "Destination 4");
         draft.endpoint = "ingest.example/live".into();
         draft.key = SECRET.into();
@@ -2439,6 +1835,13 @@ pub(crate) mod tests {
             config.srt_latency_ms,
             Some(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS)
         );
+        assert_eq!(config.srt_mode, Some(StreamMode::Caller));
+        draft.srt_mode = StreamMode::Listener;
+        assert_eq!(
+            check(&draft).unwrap().0.srt_mode,
+            Some(StreamMode::Listener)
+        );
+        draft.srt_mode = StreamMode::Caller;
         assert_eq!(draft.passphrase_edit(), Ok(SecretEdit::Keep));
         draft.srt_latency_ms = 19;
         assert_eq!(check(&draft).unwrap_err().field, TargetField::Latency);
@@ -2464,12 +1867,26 @@ pub(crate) mod tests {
         draft.set_protocol(StreamTargetProtocol::Rtmp);
         draft.endpoint = "ingest.example/live".into();
         assert_eq!(draft.passphrase, "");
-        assert_eq!(check(&draft).unwrap().0.srt_latency_ms, None);
+        assert_eq!(draft.srt_mode, StreamMode::Caller);
+        let (config, _) = check(&draft).unwrap();
+        assert_eq!(config.srt_latency_ms, None);
+        assert_eq!(config.srt_mode, None);
 
-        // Editing an encrypted SRT destination.
+        // Editing an encrypted SRT rendezvous destination keeps its mode
+        // unless another one is chosen.
         let mut stored = entry(1, "Relay", StreamTargetProtocol::Srt);
         stored.has_passphrase = true;
+        stored.config.srt_mode = Some(StreamMode::Rendezvous);
+        let mut mode_draft = TargetDraft::edit(&stored);
+        assert_eq!(mode_draft.srt_mode, StreamMode::Rendezvous);
         let state = fixture(core::slice::from_ref(&stored));
+        assert_eq!(submission(&mode_draft, &state), Err(Blocked::Unchanged));
+        mode_draft.srt_mode = StreamMode::Listener;
+        let Ok(StudioIntent::SetStreamTarget { config, .. }) = submission(&mode_draft, &state)
+        else {
+            panic!("changing the SRT mode submits");
+        };
+        assert_eq!(config.srt_mode, Some(StreamMode::Listener));
         let mut draft = TargetDraft::edit(&stored);
         assert!(draft.encrypt);
         assert_eq!(submission(&draft, &state), Err(Blocked::Unchanged));

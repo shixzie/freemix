@@ -706,6 +706,39 @@ pub fn safe_area_guides(address: SocketAddr) -> RemoteResult<()> {
     Ok(())
 }
 
+/// Prints the daemon's persisted scope monitor session (SW-010, Protocol
+/// 2.193).
+pub fn scope_monitor(address: SocketAddr) -> RemoteResult<()> {
+    let remote = Remote::connect(address, Role::Viewer)?;
+    let state = remote
+        .client
+        .model()
+        .state()
+        .ok_or_else(|| RemoteFailure("remote project state is unavailable".into()))?;
+    println!("scope-monitor={}", state.scope_monitor().tokens());
+    Ok(())
+}
+
+/// Prints scene `scene`'s authored flatten mode from the daemon snapshot
+/// (SW-018, Protocol 2.197).
+pub fn scene_flatten(address: SocketAddr, scene: fm_types::SceneId) -> RemoteResult<()> {
+    let remote = Remote::connect(address, Role::Viewer)?;
+    let state = remote
+        .client
+        .model()
+        .state()
+        .ok_or_else(|| RemoteFailure("remote project state is unavailable".into()))?;
+    let layout = state
+        .scene_layout(scene)
+        .and_then(|status| status.layout.as_deref())
+        .ok_or_else(|| RemoteFailure(format!("scene {scene} is not in the remote snapshot")))?;
+    println!(
+        "scene-flatten: scene={scene} flatten={}",
+        layout.flatten.token()
+    );
+    Ok(())
+}
+
 /// Lists the daemon's configured secondary mixes and their live states
 /// (IN-023, Protocol 2.158/2.159).
 pub fn secondary_mixes(address: SocketAddr) -> RemoteResult<()> {
@@ -2720,6 +2753,18 @@ fn stream_target_config(
         } else {
             None
         },
+        srt_mode: if protocol == fm_protocol::StreamTargetProtocol::Srt {
+            Some(
+                options
+                    .srt_mode
+                    .or(current.and_then(|config| config.srt_mode))
+                    .unwrap_or(fm_protocol::StreamMode::Caller),
+            )
+        } else if options.srt_mode.is_some() {
+            return Err(RemoteFailure("--srt-mode requires an SRT destination".into()).into());
+        } else {
+            None
+        },
     };
     if config.srt_latency_ms.is_some_and(|latency| {
         !(fm_protocol::MIN_STREAM_TARGET_SRT_LATENCY_MS
@@ -2812,7 +2857,11 @@ fn print_stream_targets(rows: Vec<StreamTargetRow>) {
         // is stored, never the passphrase itself.
         let srt = config.srt_latency_ms.map_or_else(String::new, |latency| {
             format!(
-                ", srt_latency_ms={latency}, passphrase={}",
+                ", srt_latency_ms={latency}, srt_mode={}, passphrase={}",
+                config
+                    .srt_mode
+                    .unwrap_or(fm_protocol::StreamMode::Caller)
+                    .token(),
                 if row.entry.has_passphrase {
                     "yes"
                 } else {
@@ -3986,6 +4035,8 @@ impl CommandCompletion {
             | CommandPayload::SetInputVideoDelay { .. }
             | CommandPayload::SetAliasEffects { .. }
             | CommandPayload::SetSafeAreaGuides { .. }
+            | CommandPayload::SetScopeMonitor { .. }
+            | CommandPayload::SetSceneFlatten { .. }
             | CommandPayload::SceneLayer(_) => Self::Project,
             CommandPayload::SetInputAudioStrip { .. } => Self::Audio,
             CommandPayload::AudioMixer(operation) => Self::Mixer {
@@ -4310,6 +4361,7 @@ impl Remote {
                         | EventPayload::TitleExposureChanged { .. }
                         | EventPayload::SceneAnimationChanged { .. }
                         | EventPayload::SceneLayoutChanged { .. }
+                        | EventPayload::SceneFlattenChanged { .. }
                         | EventPayload::DisplayOutputChanged { .. }
                         | EventPayload::LogicalOutputChanged { .. }
                         | EventPayload::SecondaryMixChanged { .. }
@@ -4417,7 +4469,8 @@ impl Remote {
                             completion,
                             CommandCompletion::FadeToBlackOutput | CommandCompletion::History
                         ),
-                        EventPayload::SafeAreaGuidesChanged { .. } => matches!(
+                        EventPayload::SafeAreaGuidesChanged { .. }
+                        | EventPayload::ScopeMonitorChanged { .. } => matches!(
                             completion,
                             CommandCompletion::Project | CommandCompletion::History
                         ),

@@ -1304,6 +1304,9 @@ pub struct WireSceneLayout {
     /// `1..=`[`MAX_SCENE_CANVAS_SIDE`].
     pub width: u32,
     pub height: u32,
+    /// The scene's authored flatten mode when another scene or layer
+    /// references it (SW-018, Protocol 2.196).
+    pub flatten: fm_types::SceneFlattenMode,
     /// At most [`MAX_SCENE_LAYOUT_LAYERS`], ids unique.
     pub layers: Vec<WireSceneLayerOutline>,
 }
@@ -2589,6 +2592,13 @@ pub enum CommandPayload {
     /// project padlock and by the padlock of every Scene input showing the
     /// scene.
     SceneLayer(crate::SceneLayerEdit),
+    /// Sets one scene's authored flatten mode (SW-018, Protocol 2.197).
+    /// A padlocked, undoable project edit; `flatten` is `auto` or
+    /// `precompose`. Wire payload `scene_flatten_set`.
+    SetSceneFlatten {
+        scene: WireSceneId,
+        flatten: fm_types::SceneFlattenMode,
+    },
     /// A mixer label, group, or group-level operation (Protocol 2.40,
     /// AU-001; see [`crate::AudioMixerOperation`]).
     AudioMixer(crate::AudioMixerOperation),
@@ -2614,6 +2624,11 @@ pub enum CommandPayload {
     /// 2.173). A padlocked, undoable project edit.
     SetSafeAreaGuides {
         guides: crate::WireSafeAreaGuides,
+    },
+    /// Replaces the persisted scope monitor session (SW-010, Protocol
+    /// 2.192). A padlocked, undoable project edit.
+    SetScopeMonitor {
+        settings: crate::WireScopeMonitorSettings,
     },
     /// Configures one fullscreen display-output slot (Protocol 2.42,
     /// OR-011; see [`crate::DisplayOutputConfig`]). A padlocked, undoable
@@ -3223,6 +3238,8 @@ pub struct SnapshotMessage {
     /// The operator safe-area guides every console draws (SW-014, Protocol
     /// 2.173).
     pub safe_area_guides: crate::WireSafeAreaGuides,
+    /// The persisted scope monitor session (SW-010, Protocol 2.192).
+    pub scope_monitor: crate::WireScopeMonitorSettings,
     /// Every configured logical output, ascending by slot (Protocol 2.157).
     pub logical_outputs: Vec<crate::WireLogicalOutputConfig>,
     /// Every configured secondary mix, ascending by number (Protocol 2.158).
@@ -3459,6 +3476,12 @@ pub enum EventPayload {
         edit: crate::SceneLayerEdit,
         layout: Box<WireSceneLayout>,
     },
+    /// One scene's authored flatten mode changed, including through an undo
+    /// or redo (SW-018, Protocol 2.197).
+    SceneFlattenChanged {
+        scene: WireSceneId,
+        flatten: fm_types::SceneFlattenMode,
+    },
     /// A mixer label, group, or group-level operation (or its undo or
     /// redo) was accepted (Protocol 2.40).
     AudioMixerChanged(crate::AudioMixerOperation),
@@ -3481,6 +3504,11 @@ pub enum EventPayload {
     /// undo or redo (SW-014, Protocol 2.173).
     SafeAreaGuidesChanged {
         guides: crate::WireSafeAreaGuides,
+    },
+    /// The persisted scope monitor session changed, including through an
+    /// undo or redo (SW-010, Protocol 2.192).
+    ScopeMonitorChanged {
+        settings: crate::WireScopeMonitorSettings,
     },
     /// A display-output slot was configured (`Some`) or cleared (`None`),
     /// or that edit was undone or redone (Protocol 2.42).
@@ -4603,6 +4631,8 @@ pub enum WireMessage {
     /// One part of a [`crate::MultiviewFrameRequest`]'s answer (SW-011,
     /// Protocol 2.184).
     MultiviewFrame(crate::MultiviewFrameMessage),
+    /// Lossy scope monitor analysis telemetry (SW-010, Protocol 2.193).
+    ScopeReport(crate::ScopeReportMessage),
     /// Lossy highlight reel status (Protocol 2.107, OR-013).
     ReelStatus(Box<crate::ReelStatusMessage>),
     /// Asks for a [`crate::ReelStatusMessage`] (Protocol 2.107, OR-013).

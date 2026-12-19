@@ -23,8 +23,9 @@
 //! * **Key/fill** ([`FillLayerKey`]): the layer's source is the fill and the
 //!   matte is the luma ramp above applied to the key input's luma (a linear
 //!   key) or alpha ([`KeyChannel`]); `low` and `softness` act as clip and
-//!   gain. The key input is cropped like the fill and must be a non-Scene
-//!   input.
+//!   gain. The key input is an input of the project, including a Scene input
+//!   or an alias of one, rendered at the fill's grid and sampled for its
+//!   brightness or alpha.
 //!
 //! Every key carries a [`KeyRefinement`] (the identity by default): the raw
 //! matte is clipped, choked or spread, and softened before the mask, an
@@ -222,7 +223,7 @@ pub enum KeyChannel {
 /// the matte.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FillLayerKey {
-    /// The key signal; a non-Scene input of the project.
+    /// The key signal input of the project.
     pub key_input: InputId,
     pub channel: KeyChannel,
     /// Matte ramp, as [`LumaLayerKey`]: `low` clips the key signal's dark

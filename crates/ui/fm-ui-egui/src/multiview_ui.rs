@@ -15,9 +15,8 @@ use std::{
 
 use egui::{RichText, Sense, TextureHandle, TextureOptions, Ui};
 use fm_protocol::{
-    CURRENT_PROTOCOL_VERSION, MultiviewFrameImage, MultiviewFrameRequest, WireInputId,
-    WireMultiviewConfidence, WireMultiviewConfidenceDisplay, WireMultiviewDefinition,
-    WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource, WireMultiviewView,
+    CURRENT_PROTOCOL_VERSION, MultiviewFrameImage, MultiviewFrameRequest, WireMultiviewConfidence,
+    WireMultiviewView,
 };
 use fm_ui_model::i18n::{Arg, Msg};
 
@@ -38,267 +37,13 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct MultiviewDraft {
-    name: String,
-    columns: u8,
-    rows: u8,
-    sources: String,
-    confidence: String,
-    confidence_display: String,
-    overlays: WireMultiviewOverlays,
-    meters: String,
-    local_error: Option<&'static str>,
-}
+pub(crate) use fm_ui_model::multiview_workflow::MultiviewEditor;
+use fm_ui_model::multiview_workflow::{live_view as model_live_view, summary_line, view_token};
 
-impl Default for MultiviewDraft {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            columns: 2,
-            rows: 2,
-            sources: "program,preview".into(),
-            confidence: "none".into(),
-            confidence_display: "inline".into(),
-            overlays: WireMultiviewOverlays::NONE,
-            meters: String::new(),
-            local_error: None,
-        }
-    }
-}
-
-/// Local drafts for the two multiview slots, the last server state they
-/// were loaded from, and the live-frame refresh cadence.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct MultiviewEditor {
-    drafts: [MultiviewDraft; 2],
-    seen: Vec<WireMultiviewSlot>,
-    frame_requested_at: Option<Instant>,
-    next_frame_slot: u8,
-    /// Per-slot live-preview view selection (slot order).
-    confidence_views: [bool; 2],
-}
-
-impl MultiviewEditor {
-    fn sync(&mut self, state: &StudioUiState) {
-        if self.seen == state.multiviews {
-            return;
-        }
-        self.seen.clone_from(&state.multiviews);
-        for slot in 1..=2 {
-            let index = usize::from(slot - 1);
-            if let Some(configured) = state.multiviews.iter().find(|entry| entry.slot == slot) {
-                let definition = &configured.definition;
-                self.drafts[index] = MultiviewDraft {
-                    name: definition.name.clone(),
-                    columns: definition.columns,
-                    rows: definition.rows,
-                    sources: definition
-                        .sources
-                        .iter()
-                        .map(|source| match source {
-                            WireMultiviewSource::Program => "program".to_owned(),
-                            WireMultiviewSource::Preview => "preview".to_owned(),
-                            WireMultiviewSource::Input(input) => format!("input:{input}"),
-                            WireMultiviewSource::Mix(mix) => format!("mix:{mix}"),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    confidence: match definition.confidence {
-                        WireMultiviewConfidence::None => "none".to_owned(),
-                        WireMultiviewConfidence::InputsOnly => "inputs_only".to_owned(),
-                        WireMultiviewConfidence::SingleInput(input) => {
-                            format!("single_input:{input}")
-                        }
-                    },
-                    confidence_display: match definition.confidence_display {
-                        WireMultiviewConfidenceDisplay::Inline => "inline".to_owned(),
-                        WireMultiviewConfidenceDisplay::Separate => "separate".to_owned(),
-                    },
-                    overlays: definition.overlays,
-                    meters: definition
-                        .audio_meters
-                        .iter()
-                        .map(|source| source_summary(*source))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                    local_error: None,
-                };
-            } else if self.drafts[index].name.is_empty() {
-                self.drafts[index].name = format!("Multiview {slot}");
-            }
-        }
-    }
-}
-
-fn parse_source(value: &str) -> Option<WireMultiviewSource> {
-    match value.trim() {
-        "program" => Some(WireMultiviewSource::Program),
-        "preview" => Some(WireMultiviewSource::Preview),
-        value => {
-            if let Some(input) = value.strip_prefix("input:") {
-                return input
-                    .parse::<core::num::NonZeroU128>()
-                    .ok()
-                    .map(|input| WireMultiviewSource::Input(WireInputId::new(input)));
-            }
-            if let Some(mix) = value.strip_prefix("mix:") {
-                return mix
-                    .parse::<u8>()
-                    .ok()
-                    .filter(|mix| (1..=16).contains(mix))
-                    .map(WireMultiviewSource::Mix);
-            }
-            None
-        }
-    }
-}
-
-fn parse_sources(value: &str) -> Option<Vec<WireMultiviewSource>> {
-    let sources: Option<Vec<_>> = value
-        .split(',')
-        .filter(|token| !token.trim().is_empty())
-        .map(parse_source)
-        .collect();
-    let sources = sources?;
-    (!sources.is_empty()).then_some(sources)
-}
-
-fn parse_confidence(value: &str) -> Option<WireMultiviewConfidence> {
-    match value.trim() {
-        "none" => Some(WireMultiviewConfidence::None),
-        "inputs_only" => Some(WireMultiviewConfidence::InputsOnly),
-        value => value
-            .strip_prefix("single_input:")
-            .and_then(|input| input.parse::<core::num::NonZeroU128>().ok())
-            .map(|input| WireMultiviewConfidence::SingleInput(WireInputId::new(input))),
-    }
-}
-
-fn parse_confidence_display(value: &str) -> Option<WireMultiviewConfidenceDisplay> {
-    match value.trim() {
-        "inline" => Some(WireMultiviewConfidenceDisplay::Inline),
-        "separate" => Some(WireMultiviewConfidenceDisplay::Separate),
-        _ => None,
-    }
-}
-
-fn parse_meters(value: &str) -> Option<Vec<WireMultiviewSource>> {
-    let value = value.trim();
-    if value.is_empty() || value == "none" {
-        return Some(Vec::new());
-    }
-    value
-        .split(',')
-        .filter(|token| !token.trim().is_empty())
-        .map(parse_source)
-        .collect()
-}
-
-fn view_token(view: WireMultiviewView) -> &'static str {
-    match view {
-        WireMultiviewView::Multiview => "multiview",
-        WireMultiviewView::Confidence => "confidence",
-    }
-}
-
+/// Selects the live frame view for `index`, falling back to the multiview
+/// view when confidence mode is unavailable.
 fn live_view(state: &StudioUiState, editor: &MultiviewEditor, index: usize) -> WireMultiviewView {
-    let confidence_available = state.multiviews.iter().any(|entry| {
-        entry.slot == u8::try_from(index + 1).unwrap_or(1)
-            && !matches!(entry.definition.confidence, WireMultiviewConfidence::None)
-    });
-    if editor.confidence_views[index] && confidence_available {
-        WireMultiviewView::Confidence
-    } else {
-        WireMultiviewView::Multiview
-    }
-}
-
-fn source_summary(source: WireMultiviewSource) -> String {
-    match source {
-        WireMultiviewSource::Program => "program".to_owned(),
-        WireMultiviewSource::Preview => "preview".to_owned(),
-        WireMultiviewSource::Input(input) => format!("input:{input}"),
-        WireMultiviewSource::Mix(mix) => format!("mix:{mix}"),
-    }
-}
-
-fn confidence_summary(confidence: WireMultiviewConfidence) -> String {
-    match confidence {
-        WireMultiviewConfidence::None => "none".to_owned(),
-        WireMultiviewConfidence::InputsOnly => "inputs_only".to_owned(),
-        WireMultiviewConfidence::SingleInput(input) => format!("single_input:{input}"),
-    }
-}
-
-fn overlays_summary(overlays: WireMultiviewOverlays) -> String {
-    let mut parts = Vec::new();
-    if overlays.labels {
-        parts.push("labels");
-    }
-    if overlays.tally {
-        parts.push("tally");
-    }
-    if overlays.clocks {
-        parts.push("clocks");
-    }
-    if overlays.meters {
-        parts.push("meters");
-    }
-    if parts.is_empty() {
-        "none".to_owned()
-    } else {
-        parts.join(",")
-    }
-}
-
-fn summary_line(l: Locale, slot: &WireMultiviewSlot) -> String {
-    let definition = &slot.definition;
-    l.format(
-        Msg::MultiviewConfigured,
-        &[
-            ("slot", Arg::Count(u64::from(slot.slot))),
-            ("name", Arg::Str(&definition.name)),
-            ("columns", Arg::Count(u64::from(definition.columns))),
-            ("rows", Arg::Count(u64::from(definition.rows))),
-            (
-                "sources",
-                Arg::Str(
-                    &definition
-                        .sources
-                        .iter()
-                        .map(|source| source_summary(*source))
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
-            ),
-            (
-                "confidence",
-                Arg::Str(&confidence_summary(definition.confidence)),
-            ),
-            (
-                "confidence_display",
-                Arg::Str(match definition.confidence_display {
-                    WireMultiviewConfidenceDisplay::Inline => "inline",
-                    WireMultiviewConfidenceDisplay::Separate => "separate",
-                }),
-            ),
-            ("overlays", Arg::Str(&overlays_summary(definition.overlays))),
-            (
-                "meters",
-                Arg::Str(&if definition.audio_meters.is_empty() {
-                    "-".to_owned()
-                } else {
-                    definition
-                        .audio_meters
-                        .iter()
-                        .map(|source| source_summary(*source))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                }),
-            ),
-        ],
-    )
+    model_live_view(&state.multiviews, editor, index)
 }
 
 /// Requests the next configured slot's live frame at the refresh cadence.
@@ -402,7 +147,7 @@ pub(crate) fn draw_multiviews(
     editor: &mut MultiviewEditor,
     intents: &mut Vec<StudioIntent>,
 ) {
-    editor.sync(state);
+    editor.sync(&state.multiviews);
     request_live_frame(ui, state, editor, intents);
     ui.separator();
     ui.horizontal(|ui| {
@@ -538,52 +283,9 @@ pub(crate) fn draw_multiviews(
                     Msg::MultiviewReasonPending.en(),
                 )
                 .clicked()
+                && let Ok(definition) = draft.definition()
             {
-                let sources = parse_sources(&draft.sources);
-                let confidence = parse_confidence(&draft.confidence);
-                let confidence_display = parse_confidence_display(&draft.confidence_display);
-                let meters = parse_meters(&draft.meters);
-                match (sources, confidence, confidence_display, meters) {
-                    (Some(sources), Some(confidence), Some(confidence_display), Some(meters))
-                        if !draft.name.trim().is_empty() =>
-                    {
-                        let audio_meters = if draft.overlays.meters {
-                            if meters.is_empty() {
-                                sources.clone()
-                            } else {
-                                meters
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        draft.meters = audio_meters
-                            .iter()
-                            .map(|source| source_summary(*source))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        draft.local_error = None;
-                        intents.push(StudioIntent::SetMultiview {
-                            slot,
-                            definition: WireMultiviewDefinition {
-                                name: draft.name.trim().to_owned(),
-                                columns: draft.columns,
-                                rows: draft.rows,
-                                sources,
-                                confidence,
-                                confidence_display,
-                                overlays: draft.overlays,
-                                audio_meters,
-                            },
-                        });
-                    }
-                    (None, ..) => draft.local_error = Some("Invalid multiview sources"),
-                    (_, None, ..) => draft.local_error = Some("Invalid multiview confidence"),
-                    (_, _, None, _) => {
-                        draft.local_error = Some("Invalid multiview confidence display");
-                    }
-                    (_, _, _, None) => draft.local_error = Some("Invalid multiview meters"),
-                    _ => draft.local_error = Some("Enter a multiview name"),
-                }
+                intents.push(StudioIntent::SetMultiview { slot, definition });
             }
         }
         let configured_definition = state
@@ -674,6 +376,12 @@ pub(crate) fn draw_multiviews(
 
 #[cfg(test)]
 mod tests {
+    use fm_protocol::{
+        WireInputId, WireMultiviewConfidenceDisplay, WireMultiviewDefinition,
+        WireMultiviewOverlays, WireMultiviewSlot, WireMultiviewSource,
+    };
+    use fm_ui_model::multiview_workflow::{overlays_summary, parse_confidence, parse_sources};
+
     use super::*;
 
     #[test]
@@ -740,7 +448,7 @@ mod tests {
             },
         });
         let mut editor = MultiviewEditor::default();
-        editor.sync(&state);
+        editor.sync(&state.multiviews);
         assert_eq!(editor.drafts[0].name, "Studio A");
         assert_eq!(editor.drafts[0].sources, "program,input:7");
         assert_eq!(editor.drafts[0].confidence, "inputs_only");

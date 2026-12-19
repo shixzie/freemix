@@ -117,6 +117,7 @@ fn write_project(output: &mut String, project: &fm_model::Project) {
 /// the end of the project object.
 fn write_project_runtime(output: &mut String, project: &fm_model::Project) {
     super::safe_areas::write_safe_area_guides(output, project);
+    super::scope_monitor::write_scope_monitor(output, project);
     write_playlist(output, project.playlist());
     super::cue::write_cue_lists(output, project.cue_lists());
     super::grade::write_grading(output, project.grading());
@@ -127,6 +128,7 @@ fn write_project_runtime(output: &mut String, project: &fm_model::Project) {
     super::logical_output::write_logical_outputs(output, project);
     super::secondary_mix::write_secondary_mixes(output, project);
     super::input_video_delays::write_input_video_delays(output, project);
+    super::scene_flatten::write_scene_flatten(output, project);
     super::display_output::write_display_outputs(output, project);
     super::live_lan::write_live_lan(output, project);
     super::script::write_scripts(output, project.scripts());
@@ -530,6 +532,15 @@ fn write_stream_targets(output: &mut String, project: &fm_model::Project) {
         output.push_str(",\n        \"srt_latency_ms\": ");
         match target.srt_latency_ms() {
             Some(latency) => write!(output, "{latency}").expect("writing to a string cannot fail"),
+            None => output.push_str("null"),
+        }
+        output.push_str(",\n        \"srt_mode\": ");
+        match target.srt_mode() {
+            Some(mode) => {
+                output.push('"');
+                output.push_str(mode.token());
+                output.push('"');
+            }
             None => output.push_str("null"),
         }
         // The SRT passphrase shares the stream key's trust model: written in

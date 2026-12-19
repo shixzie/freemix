@@ -17,11 +17,11 @@
 
 use egui::{RichText, Ui};
 use fm_protocol::{
-    ImageInputConfig, PagedNavigation, PagedPageKey, PagedPageRequest, SlideOrder,
-    SlideTransitionStyle, SlideshowConfig, SlideshowItem, SlideshowSource, WireInputId,
+    PagedNavigation, PagedPageKey, PagedPageRequest, SlideTransitionStyle, WireInputId,
     WireStillSource,
 };
-use fm_types::{FrameRate, InputId, OutputScaling};
+use fm_types::{InputId, OutputScaling};
+use fm_ui_model::playback_workflow::PageIntent;
 use fm_ui_model::{ClientView, StillInputStatus};
 
 use crate::StudioIntent;
@@ -53,233 +53,7 @@ const MAX_SLIDE_SECONDS: f64 = 3_600.0;
 /// Longest fade the form offers, in seconds.
 const MAX_FADE_SECONDS: f64 = 60.0;
 
-/// The field of the Image or Slideshow form a problem belongs to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum StillField {
-    Picture,
-    Folder,
-    Pictures,
-}
-
-impl StillField {
-    pub(crate) const fn label(self) -> Msg {
-        match self {
-            Self::Picture => Msg::StPicture,
-            Self::Folder => Msg::StFolder,
-            Self::Pictures => Msg::StPictures,
-        }
-    }
-}
-
-/// A typed path: trimmed, without surrounding quotes, and a `file://` URL
-/// as its path.
-fn clean_path(text: &str) -> String {
-    let mut path = text.trim();
-    for quote in ['"', '\''] {
-        if path.len() >= 2 && path.starts_with(quote) && path.ends_with(quote) {
-            path = path[1..path.len() - 1].trim();
-        }
-    }
-    path.strip_prefix("file://").unwrap_or(path).to_owned()
-}
-
-/// The Image form of the Add input dialog.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct ImageDraft {
-    pub(crate) path: String,
-    pub(crate) fit: OutputScaling,
-}
-
-impl ImageDraft {
-    /// The configuration the server would accept, or the field to fix and
-    /// why.
-    pub(crate) fn checked(&self) -> Result<ImageInputConfig, FieldProblem<StillField>> {
-        let path = clean_path(&self.path);
-        if path.is_empty() {
-            return Err(FieldProblem::prompt(
-                StillField::Picture,
-                Msg::StReasonPictureEmpty.en(),
-            ));
-        }
-        if !fm_types::still::is_image_file_name(&path) {
-            return Err(FieldProblem::error(
-                StillField::Picture,
-                Msg::StReasonPictureType.en(),
-            ));
-        }
-        let config = ImageInputConfig::new(path, self.fit);
-        config
-            .validate_request()
-            .map_err(|_| FieldProblem::error(StillField::Picture, Msg::StReasonPathInvalid.en()))?;
-        Ok(config)
-    }
-
-    /// The configuration, or why not (an English catalog reason).
-    pub(crate) fn config(&self) -> Result<ImageInputConfig, &'static str> {
-        self.checked().map_err(|problem| problem.reason)
-    }
-}
-
-/// The Slideshow form of the Add input dialog.
-#[derive(Clone, Debug, PartialEq)]
-#[allow(clippy::struct_excessive_bools)]
-pub(crate) struct SlideshowDraft {
-    /// A folder; otherwise a list of pictures.
-    pub(crate) folder_mode: bool,
-    pub(crate) folder: String,
-    /// One picture per line, `path | caption` for a caption.
-    pub(crate) pictures: String,
-    pub(crate) slide_seconds: f64,
-    pub(crate) transition: SlideTransitionStyle,
-    pub(crate) fade_seconds: f64,
-    pub(crate) ken_burns: bool,
-    pub(crate) random: bool,
-    pub(crate) loop_show: bool,
-    pub(crate) auto_advance: bool,
-    pub(crate) fit: OutputScaling,
-    /// The show's frame rate, which turns seconds into frames.
-    pub(crate) rate: FrameRate,
-    /// The random order's seed, fixed when the form opened.
-    pub(crate) seed: u64,
-}
-
-// The seconds fields only ever hold finite numbers (the form's ranges), so
-// equality is reflexive.
-impl Eq for SlideshowDraft {}
-
-impl SlideshowDraft {
-    pub(crate) fn new(rate: FrameRate, seed: u64) -> Self {
-        Self {
-            folder_mode: true,
-            folder: String::new(),
-            pictures: String::new(),
-            slide_seconds: 5.0,
-            transition: SlideTransitionStyle::Fade,
-            fade_seconds: 1.0,
-            ken_burns: false,
-            random: false,
-            loop_show: true,
-            auto_advance: true,
-            fit: OutputScaling::Fit,
-            rate,
-            seed,
-        }
-    }
-
-    /// Whole frames of `seconds` at the show's rate, at least one.
-    fn frames(&self, seconds: f64) -> u32 {
-        let fps = f64::from(self.rate.numerator()) / f64::from(self.rate.denominator().max(1));
-        let frames = (seconds * fps).round();
-        if frames < 1.0 {
-            1
-        } else if frames >= f64::from(u32::MAX) {
-            u32::MAX
-        } else {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let frames = frames as u32;
-            frames
-        }
-    }
-
-    /// The pictures of the list, each with its caption.
-    fn items(&self) -> Vec<SlideshowItem> {
-        self.pictures
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .map(|line| match line.split_once(" | ") {
-                Some((path, caption)) if !caption.trim().is_empty() => {
-                    SlideshowItem::new(clean_path(path)).with_caption(caption.trim())
-                }
-                Some((path, _)) => SlideshowItem::new(clean_path(path)),
-                None => SlideshowItem::new(clean_path(line)),
-            })
-            .collect()
-    }
-
-    /// The configuration the server would accept, or the field to fix and
-    /// why.
-    pub(crate) fn checked(&self) -> Result<SlideshowConfig, FieldProblem<StillField>> {
-        let source = if self.folder_mode {
-            let folder = clean_path(&self.folder);
-            let folder = folder.trim_end_matches(['/', '\\']).to_owned();
-            if folder.is_empty() {
-                return Err(FieldProblem::prompt(
-                    StillField::Folder,
-                    Msg::StReasonFolderEmpty.en(),
-                ));
-            }
-            if !fm_types::still::request_uri_is_valid(
-                &folder,
-                fm_types::still::MAX_SLIDESHOW_FOLDER_BYTES,
-            ) {
-                return Err(FieldProblem::error(
-                    StillField::Folder,
-                    Msg::StReasonPathInvalid.en(),
-                ));
-            }
-            SlideshowSource::Folder { asset_uri: folder }
-        } else {
-            let items = self.items();
-            if items.is_empty() {
-                return Err(FieldProblem::prompt(
-                    StillField::Pictures,
-                    Msg::StReasonPicturesEmpty.en(),
-                ));
-            }
-            if items.len() > fm_types::still::MAX_SLIDESHOW_ITEMS {
-                return Err(FieldProblem::error(
-                    StillField::Pictures,
-                    Msg::StReasonPicturesTooMany.en(),
-                ));
-            }
-            if items
-                .iter()
-                .any(|item| !fm_types::still::is_image_file_name(&item.asset_uri))
-            {
-                return Err(FieldProblem::error(
-                    StillField::Pictures,
-                    Msg::StReasonPictureType.en(),
-                ));
-            }
-            SlideshowSource::List(items)
-        };
-        let config = SlideshowConfig {
-            source,
-            slide_frames: self
-                .frames(self.slide_seconds)
-                .min(fm_types::still::MAX_SLIDE_FRAMES),
-            transition: self.transition,
-            transition_frames: self
-                .frames(self.fade_seconds)
-                .min(fm_types::still::MAX_SLIDE_TRANSITION_FRAMES),
-            ken_burns: self.ken_burns,
-            order: if self.random {
-                SlideOrder::Random { seed: self.seed }
-            } else {
-                SlideOrder::Ordered
-            },
-            loop_show: self.loop_show,
-            auto_advance: self.auto_advance,
-            fit: self.fit,
-        };
-        config.validate_request().map_err(|_| {
-            FieldProblem::error(
-                if self.folder_mode {
-                    StillField::Folder
-                } else {
-                    StillField::Pictures
-                },
-                Msg::StReasonPathInvalid.en(),
-            )
-        })?;
-        Ok(config)
-    }
-
-    /// The configuration, or why not (an English catalog reason).
-    pub(crate) fn config(&self) -> Result<SlideshowConfig, &'static str> {
-        self.checked().map_err(|problem| problem.reason)
-    }
-}
+pub(crate) use fm_ui_model::still_input_workflow::{ImageDraft, SlideshowDraft, StillField};
 
 /// The paths of the files and folders dropped on the window this frame.
 fn dropped_paths(ui: &Ui) -> Vec<std::path::PathBuf> {
@@ -565,6 +339,24 @@ pub(crate) fn page_text(still: &StillInputStatus) -> String {
     }
 }
 
+/// Resolves one slideshow page step through the playback workflow before
+/// emitting it.
+fn push_page(
+    intents: &mut Vec<StudioIntent>,
+    state: &StudioUiState,
+    input: InputId,
+    navigation: PagedNavigation,
+) {
+    let gate = crate::media_transport::playback_gate(state);
+    let context = crate::media_transport::playback_context(state);
+    if let Ok(intent) = gate.resolve_page(context, PageIntent::new(input, navigation)) {
+        intents.push(StudioIntent::PageNavigate {
+            input: intent.input,
+            navigation: intent.navigation,
+        });
+    }
+}
+
 /// One slideshow's panel: the step keys, the slide on air, and the strip.
 /// `block` is why stepping is unavailable, if it is.
 #[allow(clippy::too_many_lines)]
@@ -579,9 +371,6 @@ pub(crate) fn draw_slideshow_panel(
 ) {
     let enabled = block.is_none() && still.status.page.count > 0;
     let reason = block.unwrap_or(Msg::StReasonNoSlides.en());
-    let mut navigate = |navigation| {
-        intents.push(StudioIntent::PageNavigate { input, navigation });
-    };
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new(name).strong().color(text_color()));
@@ -600,7 +389,7 @@ pub(crate) fn draw_slideshow_panel(
             .hint(l.text(Msg::StFirstHover), reason)
             .clicked()
         {
-            navigate(PagedNavigation::First);
+            push_page(intents, state, input, PagedNavigation::First);
         }
         if add_icon_button(
             ui,
@@ -612,7 +401,7 @@ pub(crate) fn draw_slideshow_panel(
         .hint(l.text(Msg::StPreviousHover), reason)
         .clicked()
         {
-            navigate(PagedNavigation::Previous);
+            push_page(intents, state, input, PagedNavigation::Previous);
         }
         if add_icon_button(
             ui,
@@ -624,14 +413,14 @@ pub(crate) fn draw_slideshow_panel(
         .hint(l.text(Msg::StNextHover), reason)
         .clicked()
         {
-            navigate(PagedNavigation::Next);
+            push_page(intents, state, input, PagedNavigation::Next);
         }
         if ui
             .add_enabled(enabled, key(l.text(Msg::StLast)))
             .hint(l.text(Msg::StLastHover), reason)
             .clicked()
         {
-            navigate(PagedNavigation::Last);
+            push_page(intents, state, input, PagedNavigation::Last);
         }
         let label = if still.status.label.is_empty() {
             l.text(Msg::StNoSlide).to_owned()
@@ -696,10 +485,7 @@ pub(crate) fn draw_slideshow_panel(
                         )
                         .clicked()
                     {
-                        intents.push(StudioIntent::PageNavigate {
-                            input,
-                            navigation: PagedNavigation::Goto(*index),
-                        });
+                        push_page(intents, state, input, PagedNavigation::Goto(*index));
                     }
                 }
             });
@@ -708,6 +494,9 @@ pub(crate) fn draw_slideshow_panel(
 
 #[cfg(test)]
 mod tests {
+    use fm_protocol::{ImageInputConfig, SlideOrder, SlideshowItem, SlideshowSource};
+    use fm_types::FrameRate;
+
     use super::*;
 
     fn rate() -> FrameRate {

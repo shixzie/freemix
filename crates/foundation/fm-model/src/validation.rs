@@ -71,12 +71,14 @@ pub(crate) fn validate_project(project: &Project) -> Vec<ValidationError> {
     validate_input_video_delays(project, &mut errors);
     validate_crawls(project, &mut errors);
     validate_ptz_presets(project, &mut errors);
+    validate_scope_monitor(project, &mut errors);
     validate_production_clocks(project, &mut errors);
     validate_grading(project, &mut errors);
     validate_animation_presets(project, &mut errors);
     validate_main_mix(project, &mut errors);
     validate_stingers(project, &mut errors);
     validate_scenes(project, &mut errors);
+    validate_scene_flatten(project, &mut errors);
     validate_buses(project, &mut errors);
     validate_outputs(project, &mut errors);
     validate_logical_outputs(project, &mut errors);
@@ -1659,6 +1661,22 @@ fn validate_main_mix(project: &Project, errors: &mut Vec<ValidationError>) {
     }
 }
 
+fn validate_scene_flatten(project: &Project, errors: &mut Vec<ValidationError>) {
+    for &scene in project.scene_flatten_modes().keys() {
+        if !project
+            .scenes()
+            .iter()
+            .any(|candidate| candidate.id == scene)
+        {
+            errors.push(ValidationError {
+                entity: None,
+                field: "scene_flatten",
+                kind: ValidationErrorKind::MissingReference(EntityRef::Scene(scene)),
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)] // one pass over every scene rule, layer ids and animation included
 fn validate_scenes(project: &Project, errors: &mut Vec<ValidationError>) {
     for scene in project.scenes() {
@@ -1743,22 +1761,14 @@ fn validate_scenes(project: &Project, errors: &mut Vec<ValidationError>) {
             // preserves them and only execution rejects an unrecognized
             // descriptor. The bounds themselves match the compositor plan.
             validate_layer_effects(layer, entity, errors);
-            if let Some(key_input) = layer.key.and_then(crate::LayerKey::key_input) {
-                if !project.inputs().iter().any(|input| input.id == key_input) {
-                    errors.push(ValidationError {
-                        entity,
-                        field: "layers.key.key_input",
-                        kind: ValidationErrorKind::MissingReference(EntityRef::Input(key_input)),
-                    });
-                } else if project.input_renders_scene(key_input) {
-                    // A key/fill key input is a leaf picture, never a scene
-                    // (directly or through an alias).
-                    errors.push(ValidationError {
-                        entity,
-                        field: "layers.key.key_input",
-                        kind: ValidationErrorKind::OutOfRange,
-                    });
-                }
+            if let Some(key_input) = layer.key.and_then(crate::LayerKey::key_input)
+                && !project.inputs().iter().any(|input| input.id == key_input)
+            {
+                errors.push(ValidationError {
+                    entity,
+                    field: "layers.key.key_input",
+                    kind: ValidationErrorKind::MissingReference(EntityRef::Input(key_input)),
+                });
             }
             match layer.source {
                 SourceRef::Input(id) if !project.inputs().iter().any(|input| input.id == id) => {
@@ -2425,6 +2435,39 @@ fn validate_display_outputs(project: &Project, errors: &mut Vec<ValidationError>
                 field: "display_outputs.source",
                 kind: ValidationErrorKind::OutOfRange,
             },
+        });
+    }
+}
+
+fn validate_scope_monitor(project: &Project, errors: &mut Vec<ValidationError>) {
+    if let fm_types::ScopeMonitorPoint::Input(input) = project.scope_monitor().point
+        && !project
+            .inputs()
+            .iter()
+            .any(|candidate| candidate.id == input)
+    {
+        errors.push(ValidationError {
+            entity: None,
+            field: "scope_monitor.point",
+            kind: ValidationErrorKind::MissingReference(EntityRef::Input(input)),
+        });
+    }
+    if let Some(split) = project.scope_monitor().split
+        && !split.is_valid()
+    {
+        errors.push(ValidationError {
+            entity: None,
+            field: "scope_monitor.split",
+            kind: ValidationErrorKind::OutOfRange,
+        });
+    }
+    if !(fm_types::MIN_SCOPE_CADENCE_FRAMES..=fm_types::MAX_SCOPE_CADENCE_FRAMES)
+        .contains(&project.scope_monitor().cadence_frames)
+    {
+        errors.push(ValidationError {
+            entity: None,
+            field: "scope_monitor.cadence_frames",
+            kind: ValidationErrorKind::OutOfRange,
         });
     }
 }

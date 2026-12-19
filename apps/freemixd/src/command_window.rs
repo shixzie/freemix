@@ -1750,11 +1750,13 @@ pub(crate) fn command_base_ticks(
         | CommandPayload::MediaList { .. }
         | CommandPayload::InputLifecycle(_)
         | CommandPayload::SceneLayer(_)
+        | CommandPayload::SetSceneFlatten { .. }
         | CommandPayload::AudioMixer(_)
         | CommandPayload::SetFadeToBlackOutput { .. }
         | CommandPayload::SetFadeToBlackOutputDuration { .. }
         | CommandPayload::SetFadeToBlackCurve { .. }
         | CommandPayload::SetSafeAreaGuides { .. }
+        | CommandPayload::SetScopeMonitor { .. }
         | CommandPayload::SetDisplayOutput { .. }
         | CommandPayload::ClearDisplayOutput { .. }
         | CommandPayload::SetLogicalOutput { .. }

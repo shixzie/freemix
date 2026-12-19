@@ -28,7 +28,6 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-#[cfg(unix)]
 use fm_codec_ffmpeg::stream::SrtOptions;
 use fm_codec_ffmpeg::stream::{
     CleanupStatus, DestinationKind, PairedFrame, RecordFormat, StopOutcome, StreamConfig,
@@ -39,6 +38,7 @@ use fm_frame::{
     NormalizedTimestamp, OriginalTimestamp, SampleRate, SequenceNumber, TimeBase,
 };
 use fm_types::FrameRate;
+use fm_types::network_stream::StreamMode;
 use tempfile::tempdir;
 
 const FPS: u64 = 30;
@@ -381,6 +381,97 @@ fn live_srt_stream_reaches_a_real_listener_as_nonempty_mpegts() {
         counted(audio, "nb_read_packets") > 0.0,
         "no audio packets were captured: {probed}"
     );
+    assert!(!publisher_alive(port), "an ffmpeg publisher survived stop");
+}
+
+/// Protocol 2.195: an SRT listener destination binds the authored port and
+/// waits for a real caller to connect and pull the same MPEG-TS stream. The
+/// sink's child carries `-mode listener` and still keeps the stream id out of
+/// argv.
+#[test]
+fn live_srt_listener_destination_accepts_a_real_caller_as_mpegts() {
+    let _guard = serialize();
+    if !tools_available() {
+        return;
+    }
+    let directory = tempdir().unwrap();
+    let captured_path = directory.path().join("listener-received.ts");
+    let key = unique_key("listen");
+    let port = free_port();
+    let format = format(320, 180);
+    let mut config = StreamConfig::new(format.clone(), srt_destination(port, &key));
+    config.srt = Some(
+        SrtOptions::new(120, None)
+            .unwrap()
+            .with_mode(StreamMode::Listener),
+    );
+    let mut streamer = match Streamer::start(config) {
+        Ok(streamer) => streamer,
+        Err(error) => panic!("listener sink never started: {error:?}"),
+    };
+    // FFmpeg opens the listener destination only after its raw inputs have
+    // filled their initial probe, so pump a short burst before waiting for
+    // the UDP bind.
+    let started = Instant::now();
+    let mut next = 0_u64;
+    let mut pump = |streamer: &mut Streamer, until: u64| {
+        while next < until {
+            let target = started + FRAME_PERIOD * u32::try_from(next).unwrap();
+            let now = Instant::now();
+            if target > now {
+                thread::sleep(target - now);
+            }
+            let elapsed = u64::try_from(started.elapsed().as_nanos() / FRAME_PERIOD.as_nanos())
+                .unwrap_or(u64::MAX);
+            let offset = elapsed.max(next);
+            next = offset + 1;
+            let _ = streamer.enqueue(frame(&format, offset));
+        }
+    };
+    pump(&mut streamer, 25);
+    assert!(
+        wait_for_udp_bind(port, Instant::now() + Duration::from_secs(10)),
+        "the SRT listener destination never bound its UDP port"
+    );
+    let argv = publisher_argv(port);
+    for cmdline in &argv {
+        assert!(cmdline.contains("-mode listener"), "{cmdline}");
+        assert!(
+            !cmdline.contains(&key),
+            "argv leaks the stream id: {cmdline}"
+        );
+        assert!(!cmdline.contains("-streamid"), "{cmdline}");
+    }
+    // The receiver calls into the destination's listening port.
+    let mut receiver = Command::new("ffmpeg")
+        .args(["-nostdin", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(format!("srt://127.0.0.1:{port}?streamid={key}"))
+        .args(["-c", "copy", "-y"])
+        .arg(&captured_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Give the caller a moment to complete the SRT induction handshake.
+    thread::sleep(Duration::from_millis(500));
+    pump(&mut streamer, 91);
+    let live = streamer.telemetry();
+    assert!(live.connected, "{live:?}");
+    assert!(live.muxed_bytes > 0, "{live:?}");
+    let report = streamer.stop();
+    assert_eq!(report.outcome, StopOutcome::Clean, "{report:?}");
+    assert_eq!(report.telemetry.failure, None, "{report:?}");
+    reap(&mut receiver, Instant::now() + Duration::from_secs(20));
+    let bytes = std::fs::read(&captured_path).unwrap_or_default();
+    assert!(
+        bytes.len() > 16 * 1024 && bytes[0] == 0x47,
+        "the listener destination delivered only {} bytes",
+        bytes.len()
+    );
+    let probed = probe(&captured_path);
+    assert_eq!(stream_of(&probed, "video")["codec_name"], "h264");
+    assert_eq!(stream_of(&probed, "audio")["codec_name"], "aac");
     assert!(!publisher_alive(port), "an ffmpeg publisher survived stop");
 }
 

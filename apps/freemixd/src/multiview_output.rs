@@ -23,7 +23,7 @@ use fm_control::ControlService;
 use fm_daemon_journal::documents::DocumentPages;
 use fm_daemon_render::monitor_tap::{RealizedMonitorState, SimulatedMonitorTap};
 use fm_daemon_render::scene_render::{self, SceneSources};
-use fm_engine::CompiledProjectGrades;
+use fm_engine::{CompiledProjectGrades, ShowState};
 use fm_model::{MixFeed, Project};
 use fm_protocol::{
     AUDIO_METER_LEVEL_SCALE, AudioMeterChannel, AudioMetersMessage, MultiviewFrameMessage,
@@ -264,7 +264,6 @@ pub(crate) fn spawn_worker(
 #[cfg(feature = "native-media")]
 pub(crate) fn display_multiview_requests(
     control: &ControlService<Policy>,
-    project: Option<&Project>,
     definitions: &[Option<MultiviewDefinition>; 2],
     live_meters: Option<&AudioMetersMessage>,
 ) -> [Option<freemixd::native_media::NativeDisplayMultiviewRequest>; 4] {
@@ -280,9 +279,7 @@ pub(crate) fn display_multiview_requests(
     if !wanted.iter().any(|wanted| *wanted) {
         return requests;
     }
-    let Some(project) = project else {
-        return requests;
-    };
+    let show = control.show();
     let state = RealizedMonitorState::from_control(control);
     let clock = crate::transport::wall_now()
         .unix_seconds()
@@ -306,7 +303,7 @@ pub(crate) fn display_multiview_requests(
         {
             continue;
         }
-        let overlays = overlay_state(project, &state, definition, clock_time_nanos, live_meters);
+        let overlays = overlay_state(show, &state, definition, clock_time_nanos, live_meters);
         requests[index] = Some(freemixd::native_media::NativeDisplayMultiviewRequest {
             definition: definition.clone(),
             view,
@@ -317,11 +314,11 @@ pub(crate) fn display_multiview_requests(
     requests
 }
 
-/// Overlay data for one live multiview slot: project input names for labels,
-/// realized Program/Preview tally, static stereo meter levels from persisted
-/// strip controls, and the wall clock in UTC.
+/// Overlay data for one live multiview slot: live show input names for
+/// labels, realized Program/Preview tally, static stereo meter levels from
+/// the show's strip controls, and the wall clock in UTC.
 pub(crate) fn overlay_state(
-    project: &Project,
+    show: &ShowState,
     state: &RealizedMonitorState,
     definition: &MultiviewDefinition,
     clock_time_nanos: u64,
@@ -332,14 +329,14 @@ pub(crate) fn overlay_state(
         overlays = overlays
             .with_label(
                 source,
-                source_label(project, source, state.program, state.preview),
+                source_label(show, source, state.program, state.preview),
             )
             .with_tally(source, source_tally(source, state.program, state.preview));
     }
     for &source in &definition.audio_meters {
         overlays = overlays.with_meter(
             source,
-            source_meter(project, source, state.program, state.preview, live_meters),
+            source_meter(show, source, state.program, state.preview, live_meters),
         );
     }
     overlays
@@ -352,28 +349,22 @@ fn compositor_view(view: WireMultiviewView) -> MultiviewView {
     }
 }
 
-fn project_input_name(project: &Project, input: InputId) -> Option<&str> {
-    project
-        .inputs()
-        .iter()
-        .find(|entry| entry.id == input)
-        .map(|entry| entry.name.as_str())
-}
-
 fn source_label(
-    project: &Project,
+    show: &ShowState,
     source: MultiviewSource,
     program: InputId,
     preview: InputId,
 ) -> String {
     match source {
-        MultiviewSource::Program => project_input_name(project, program)
+        MultiviewSource::Program => show
+            .input_name(program)
             .map_or_else(|| source.default_label(), |name| format!("PGM {name}")),
-        MultiviewSource::Preview => project_input_name(project, preview)
+        MultiviewSource::Preview => show
+            .input_name(preview)
             .map_or_else(|| source.default_label(), |name| format!("PVW {name}")),
-        MultiviewSource::Input(input) => {
-            project_input_name(project, input).map_or_else(|| source.default_label(), str::to_owned)
-        }
+        MultiviewSource::Input(input) => show
+            .input_name(input)
+            .map_or_else(|| source.default_label(), str::to_owned),
         MultiviewSource::Mix(_) => source.default_label(),
     }
 }
@@ -389,7 +380,7 @@ fn source_tally(source: MultiviewSource, program: InputId, preview: InputId) -> 
 }
 
 fn source_meter(
-    project: &Project,
+    show: &ShowState,
     source: MultiviewSource,
     program: InputId,
     preview: InputId,
@@ -404,13 +395,13 @@ fn source_meter(
         MultiviewSource::Input(input) => input,
         MultiviewSource::Mix(_) => return MultiviewAudioMeter::SILENT,
     };
-    let strip = project.input_audio_strip(input).unwrap_or_default();
+    let strip = show.input_audio_strip(input).unwrap_or_default();
     if strip.muted {
         return MultiviewAudioMeter::SILENT;
     }
-    let db = strip.gain.get().clamp(-60_000, 12_000);
+    let db = strip.gain_millidb.clamp(-60_000, 12_000);
     let base = u32::try_from(db + 60_000).unwrap_or(0) * 255 / 72_000;
-    let balance = strip.balance.get();
+    let balance = strip.balance_basis_points;
     let left_scale = if balance >= 0 {
         10_000 - balance
     } else {
@@ -497,7 +488,13 @@ pub(crate) fn prepare_job(
         .unix_seconds()
         .rem_euclid(86_400);
     let clock_time_nanos = u64::try_from(clock).unwrap_or(0) * 1_000_000_000;
-    let overlays = overlay_state(project, state, &definition, clock_time_nanos, live_meters);
+    let overlays = overlay_state(
+        control.show(),
+        state,
+        &definition,
+        clock_time_nanos,
+        live_meters,
+    );
     MultiviewFrameJob {
         server: server.clone(),
         request_id: request.request_id.clone(),

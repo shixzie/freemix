@@ -10,6 +10,8 @@
 //! exports to a `.fmkeys` file, and an imported file becomes one of the
 //! operator's own.
 
+use core::ops::{Deref, DerefMut};
+
 use egui::{Button, ComboBox, RichText, TextEdit, Ui, Vec2};
 
 use crate::StudioShell;
@@ -26,29 +28,35 @@ use crate::user_shortcuts::{Captured, capture};
 const WINDOW_WIDTH: f32 = 560.0;
 const WARN: egui::Color32 = egui::Color32::from_rgb(0xff, 0xb0, 0x00);
 
-/// The Key profiles window's state.
+/// The Key profiles window's shared core state and host file requests.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct KeyProfilesWindow {
-    pub(crate) open: bool,
-    /// The profile shown.
-    pub(crate) selected: ProfileChoice,
-    /// The action waiting for its key.
-    pub(crate) capturing: Option<ConsoleAction>,
-    /// Why the last key change was refused, in the console's words.
-    pub(crate) refusal: Option<String>,
-    /// The selected custom profile's name as typed.
-    pub(crate) name: String,
-    /// The `.fmkeys` path typed for export and import.
-    pub(crate) file_path: String,
+    core: fm_ui_model::key_profiles::KeyProfilesWindow<BuiltinProfile>,
     /// File work for the host, taken by
     /// [`StudioShell::take_preset_file_requests`].
     pub(crate) file_requests: Vec<PresetFileRequest>,
-    /// The action the next MIDI press binds (RC-005).
-    pub(crate) midi_learning: Option<ConsoleAction>,
-    /// The continuous value the next MIDI controller binds.
-    pub(crate) midi_value_learning: Option<crate::midi_bindings::MidiValueTarget>,
-    /// The action the next HID press binds (RC-005).
-    pub(crate) hid_learning: Option<ConsoleAction>,
+}
+
+impl KeyProfilesWindow {
+    /// Whether the window is open (available in const dialog gates).
+    #[must_use]
+    pub(crate) const fn is_open(&self) -> bool {
+        self.core.open
+    }
+}
+
+impl Deref for KeyProfilesWindow {
+    type Target = fm_ui_model::key_profiles::KeyProfilesWindow<BuiltinProfile>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DerefMut for KeyProfilesWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
 }
 
 /// Every profile the picker offers: the built-in ones, then the
@@ -95,14 +103,8 @@ fn stroke_of(captured: &fm_protocol::WireShortcutKey) -> Option<ConsoleStroke> {
 impl StudioShell {
     /// Opens the Key profiles window on the profile in use.
     pub(crate) fn open_key_profiles(&mut self) {
-        let window = &mut self.key_profiles_window;
-        if !window.open {
-            window.selected = self.key_profiles.active();
-            window.capturing = None;
-            window.refusal = None;
-            window.name = self.key_profiles.name(self.locale, window.selected);
-        }
-        window.open = true;
+        self.key_profiles_window
+            .open(self.locale, &self.key_profiles);
     }
 
     /// The Preferences window's Keyboard section: the profile the console
@@ -188,8 +190,7 @@ impl StudioShell {
             |ui| self.key_profiles_contents(ui),
         );
         if close {
-            self.key_profiles_window.open = false;
-            self.key_profiles_window.capturing = None;
+            self.key_profiles_window.close();
         }
     }
 

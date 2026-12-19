@@ -59,12 +59,12 @@ use fm_protocol::{
     WireTitleElementId,
 };
 use fm_types::InputId;
-use fm_ui_model::AnimationPresetsStatus;
 use fm_ui_model::animation_editor::PresetSource;
 use fm_ui_model::title_animation::{
     AnimationBinding, AnimationRefusal, AnimationSaveStatus, AnimationTarget, PresetHover,
     SCENE_LAYER_PROPERTIES, SceneAnimationBinding, SceneDesign, TitleAnimationBinding, TitleDesign,
 };
+use fm_ui_model::{AnimationPresetsStatus, ControlPermission};
 
 use crate::animation_timeline::text::preset_name;
 use crate::animation_timeline::{
@@ -73,14 +73,14 @@ use crate::animation_timeline::{
 };
 use crate::dock::ToolWindow;
 use crate::edit_history::{INPUT_LOCKED_REASON, PROJECT_LOCKED_REASON};
-use crate::gating::{Capability, Hint, unavailable_reason};
+use crate::gating::Hint;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::preset_files::PresetFileRequest;
 use crate::theme::{
     AMBER, MONITOR_BLACK, Tone, border_strong_color, caption, close_key, muted_color, raised_color,
     section_label, small_button, status_chip, status_chip_painted, text_dim_color,
 };
-use crate::titles::title_display_name;
+use crate::titles::{title_display_name, title_gate};
 use crate::{ConsoleLayout, StudioIntent, StudioShell, StudioUiState, workspace};
 
 /// The shortcut that opens and closes the Animation window.
@@ -246,14 +246,19 @@ impl PartialEq for AnimationWindow {
 
 impl Eq for AnimationWindow {}
 
+/// The first session gate that blocks title animation edits (catalog
+/// English), shared with the title workflow gate.
+fn title_edit_lock_reason(state: &StudioUiState) -> Option<&'static str> {
+    title_gate(state)
+        .permission_refusal(ControlPermission::EditProject)
+        .map(fm_ui_model::Refusal::english)
+}
+
 /// Why `input`'s animation cannot be saved now (catalog English): the
 /// session gates first, then a missing animation, then padlocks.
 pub(crate) fn animation_lock_reason(state: &StudioUiState, input: InputId) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled()
-        || state.view.is_none()
-        || !state.can_edit_project
-    {
-        return Some(unavailable_reason(state, Capability::EditProject));
+    if let Some(reason) = title_edit_lock_reason(state) {
+        return Some(reason);
     }
     let project = state.project_state.as_ref()?;
     if let Some(scene) = project.scene(input) {
@@ -281,11 +286,8 @@ pub(crate) fn animation_lock_reason(state: &StudioUiState, input: InputId) -> Op
 /// then the project padlock. Library edits are project edits; an input
 /// padlock does not cover them.
 pub(crate) fn library_lock_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled()
-        || state.view.is_none()
-        || !state.can_edit_project
-    {
-        return Some(unavailable_reason(state, Capability::EditProject));
+    if let Some(reason) = title_edit_lock_reason(state) {
+        return Some(reason);
     }
     if !state
         .project_state
@@ -303,11 +305,8 @@ pub(crate) fn library_lock_reason(state: &StudioUiState) -> Option<&'static str>
 
 /// Why exact previews cannot be asked for now (catalog English).
 pub(crate) fn preview_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled()
-        || state.view.is_none()
-        || !state.can_edit_project
-    {
-        Some(unavailable_reason(state, Capability::EditProject))
+    if let Some(reason) = title_edit_lock_reason(state) {
+        Some(reason)
     } else if !state.title_previews {
         Some(Msg::AnimReasonPreviewTransport.en())
     } else {
@@ -894,11 +893,13 @@ impl StudioShell {
         self.draw_color_window(context, state, intents);
         self.draw_animation_window(context, state, intents);
         self.draw_designer_window(context, state, intents);
+        self.draw_scopes_window(context, state, intents);
         // A closed tool's own window reopens where it was last left.
         for (tool, open) in [
             (ToolWindow::Color, self.color.open),
             (ToolWindow::Animation, self.animation.open),
             (ToolWindow::Designer, self.designer.open),
+            (ToolWindow::Scopes, self.scopes.open),
         ] {
             if !open {
                 self.forget_tool_popout(tool);
@@ -1205,7 +1206,7 @@ impl StudioShell {
             self.animation.resize = Some(ResizeDrag::Window);
         }
         if self.animation.resize == Some(ResizeDrag::Window) && !pointer_down {
-            self.layout.record_animation_size(inner);
+            self.layout.record_animation_size(inner.x, inner.y);
             self.animation.resize = None;
         }
         self.animation.last_size = Some(inner);

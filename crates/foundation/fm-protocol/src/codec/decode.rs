@@ -137,6 +137,7 @@ pub fn decode_line(line: &str) -> Result<WireMessage, CodecError> {
             WireMessage::HealthAlertRequest(decode_health_alert_request(&mut fields)?)
         }
         "monitor_frame" => WireMessage::MonitorFrame(decode_monitor_frame(&mut fields)?),
+        "scope_report" => WireMessage::ScopeReport(decode_scope_report(&mut fields)?),
         "input_thumbnail_subscription" => {
             WireMessage::InputThumbnailSubscription(crate::InputThumbnailSubscription {
                 enabled: fields.boolean("enabled")?,
@@ -1481,6 +1482,9 @@ fn decode_command_payload(
         "set_safe_area_guides" => CommandPayload::SetSafeAreaGuides {
             guides: parse_safe_area_guides(fields, "guides")?,
         },
+        "set_scope_monitor" => CommandPayload::SetScopeMonitor {
+            settings: parse_scope_monitor(fields, "settings")?,
+        },
         "set_display_output" => CommandPayload::SetDisplayOutput {
             slot: super::display_output::decode_slot(fields)?,
             config: Box::new(super::display_output::decode_config(fields)?),
@@ -1635,6 +1639,10 @@ fn decode_command_payload(
                 }
             })?,
         ),
+        "scene_flatten_set" => CommandPayload::SetSceneFlatten {
+            scene: fields.canonical_scene("scene")?,
+            flatten: flatten_mode(fields)?,
+        },
         "page_navigate" => CommandPayload::PageNavigate {
             input: fields.canonical_input("input")?,
             navigation: super::still::decode_navigation(fields)?,
@@ -2178,6 +2186,14 @@ fn decode_scene_animation_state(
     })
 }
 
+fn flatten_mode(fields: &mut Fields) -> Result<crate::SceneFlattenMode, CodecError> {
+    let value = fields.required("flatten")?;
+    crate::SceneFlattenMode::from_token(&value).ok_or(CodecError::InvalidField {
+        field: "flatten",
+        value,
+    })
+}
+
 fn decode_scene_layout_state(fields: &mut Fields) -> Result<SceneLayoutStateMessage, CodecError> {
     let revision = fields.canonical_required("revision")?;
     let scene = fields.canonical_scene("scene")?;
@@ -2197,7 +2213,9 @@ fn decode_scene_layout_state(fields: &mut Fields) -> Result<SceneLayoutStateMess
     };
     let width = side(fields, "width")?;
     let height = side(fields, "height")?;
-    let layout = decode_scene_layout(width, height, &fields.required("layers")?)?;
+    let flatten = flatten_mode(fields)?;
+    let mut layout = decode_scene_layout(width, height, &fields.required("layers")?)?;
+    layout.flatten = flatten;
     Ok(SceneLayoutStateMessage {
         revision,
         scene,
@@ -2511,6 +2529,15 @@ fn parse_safe_area_guides(
 ) -> Result<crate::WireSafeAreaGuides, CodecError> {
     let value = fields.required(name)?;
     crate::WireSafeAreaGuides::from_tokens(&value)
+        .ok_or(CodecError::InvalidField { field: name, value })
+}
+
+fn parse_scope_monitor(
+    fields: &mut dyn FieldSource,
+    name: &'static str,
+) -> Result<crate::WireScopeMonitorSettings, CodecError> {
+    let value = fields.required(name)?;
+    crate::WireScopeMonitorSettings::from_tokens(&value)
         .ok_or(CodecError::InvalidField { field: name, value })
 }
 
@@ -3084,6 +3111,7 @@ fn decode_snapshot(fields: &mut Fields) -> Result<SnapshotMessage, CodecError> {
         )?,
         fade_to_black_curve: super::audio_mixer::decode_snapshot_curve(fields)?,
         safe_area_guides: parse_safe_area_guides(fields, "safe_area_guides")?,
+        scope_monitor: parse_scope_monitor(fields, "scope_monitor")?,
         logical_outputs: super::logical_output::decode_entries(
             &fields.required("logical_outputs")?,
         )?,
@@ -3885,6 +3913,9 @@ fn decode_event(fields: &mut Fields) -> Result<EventMessage, CodecError> {
         "safe_area_guides_changed" => EventPayload::SafeAreaGuidesChanged {
             guides: parse_safe_area_guides(fields, "guides")?,
         },
+        "scope_monitor_changed" => EventPayload::ScopeMonitorChanged {
+            settings: parse_scope_monitor(fields, "settings")?,
+        },
         "capture_settings_changed" => EventPayload::CaptureSettingsChanged {
             input: fields.canonical_input("input")?,
             settings: Box::new(super::capture::decode_settings(fields)?),
@@ -3951,6 +3982,10 @@ fn decode_event(fields: &mut Fields) -> Result<EventMessage, CodecError> {
             input: fields.input("input")?,
             effects: super::scene_layout::decode_effect_list(&fields.required("effects")?)?,
         },
+        "scene_flatten_changed" => EventPayload::SceneFlattenChanged {
+            scene: fields.canonical_scene("scene")?,
+            flatten: flatten_mode(fields)?,
+        },
         "scene_layout_changed" => {
             let operation = fields.required("operation")?;
             let edit = super::scene_layer::decode_scene_layer_edit(&operation, fields)?.ok_or(
@@ -3968,13 +4003,12 @@ fn decode_event(fields: &mut Fields) -> Result<EventMessage, CodecError> {
             };
             let width = side(fields, "layout_width")?;
             let height = side(fields, "layout_height")?;
+            let flatten = flatten_mode(fields)?;
+            let mut layout = decode_scene_layout(width, height, &fields.required("layers")?)?;
+            layout.flatten = flatten;
             EventPayload::SceneLayoutChanged {
                 edit,
-                layout: Box::new(decode_scene_layout(
-                    width,
-                    height,
-                    &fields.required("layers")?,
-                )?),
+                layout: Box::new(layout),
             }
         }
         "input_lifecycle_changed" => {
@@ -4788,6 +4822,96 @@ fn decode_stream_status_sample(
         failure,
         local,
     })
+}
+
+fn decode_scope_report(fields: &mut Fields) -> Result<crate::ScopeReportMessage, CodecError> {
+    let server = decode_server_identity(fields)?;
+    let sequence = fields.parse_required("sequence")?;
+    let frame = fields.parse_required("frame")?;
+    let settings = parse_scope_monitor(fields, "settings")?;
+    let origin_value = fields.required("origin")?;
+    let origin = match origin_value.as_str() {
+        "simulated" => crate::MonitorFrameOrigin::Simulated,
+        "native" => crate::MonitorFrameOrigin::Native,
+        _ => {
+            return Err(CodecError::InvalidField {
+                field: "origin",
+                value: origin_value,
+            });
+        }
+    };
+    let waveform = decode_scope_grid(
+        fields,
+        "waveform",
+        settings.scopes[0],
+        crate::SCOPE_REPORT_WAVEFORM_CELLS,
+    )?;
+    let parade = decode_scope_grid(
+        fields,
+        "parade",
+        settings.scopes[1],
+        crate::SCOPE_REPORT_PARADE_CELLS,
+    )?;
+    let vectorscope = decode_scope_grid(
+        fields,
+        "vectorscope",
+        settings.scopes[2],
+        crate::SCOPE_REPORT_VECTORSCOPE_CELLS,
+    )?;
+    let histogram = decode_scope_grid(
+        fields,
+        "histogram",
+        settings.scopes[3],
+        crate::SCOPE_REPORT_HISTOGRAM_CELLS,
+    )?;
+    let message = crate::ScopeReportMessage {
+        server,
+        sequence,
+        frame,
+        settings,
+        origin,
+        waveform,
+        parade,
+        vectorscope,
+        histogram,
+    };
+    message
+        .validate()
+        .map_err(|error| CodecError::InvalidField {
+            field: "scope_report",
+            value: error.to_string(),
+        })?;
+    Ok(message)
+}
+
+fn decode_scope_grid(
+    fields: &mut Fields,
+    name: &'static str,
+    selected: bool,
+    expected: usize,
+) -> Result<Option<Vec<u16>>, CodecError> {
+    let value = fields.required(name)?;
+    if !selected {
+        if value == "-" {
+            return Ok(None);
+        }
+        return Err(CodecError::InvalidField { field: name, value });
+    }
+    if value == "-" {
+        return Err(CodecError::InvalidField { field: name, value });
+    }
+    let Some(bytes) = crate::monitor_image::base64url_decode(&value) else {
+        return Err(CodecError::InvalidField { field: name, value });
+    };
+    if bytes.len() != expected * 2 {
+        return Err(CodecError::InvalidField { field: name, value });
+    }
+    Ok(Some(
+        bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect(),
+    ))
 }
 
 fn decode_monitor_frame(fields: &mut Fields) -> Result<MonitorFrameMessage, CodecError> {

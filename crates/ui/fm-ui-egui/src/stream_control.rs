@@ -12,68 +12,57 @@
 
 use fm_protocol::WireStreamTargetId;
 use fm_ui_model::StreamStatus;
+pub(crate) use fm_ui_model::output_presentation::stream_action_text;
+pub use fm_ui_model::output_workflow::{
+    OutputGate, StreamAction, StreamGroupAction, StreamWorkflowState,
+};
+use fm_ui_model::output_workflow::{
+    retry_unavailable_reason as model_retry_unavailable_reason,
+    stream_action as model_stream_action, stream_cue_targets as model_stream_cue_targets,
+    stream_group_action as model_stream_group_action, stream_group_unavailable_reason,
+    stream_unavailable_reason as model_stream_unavailable_reason,
+};
 
 use crate::StudioUiState;
 use crate::gating::{Capability, unavailable_reason};
-use crate::l10n::{Arg, Locale, Msg};
 
-/// Stream operator actions emitted by the Streams rows and the Output menu.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StreamAction {
-    /// Starts the addressed configured stream target.
-    Start(WireStreamTargetId),
-    /// Stops the addressed configured stream target.
-    Stop(WireStreamTargetId),
-    /// Reconnects the addressed desired-running target now instead of
-    /// waiting for its next backoff (Protocol 2.52).
-    Retry(WireStreamTargetId),
+/// Projects the UI state's session fields and project padlock into the
+/// toolkit-free output gate.
+#[must_use]
+pub(crate) fn output_gate(state: &StudioUiState) -> OutputGate {
+    OutputGate::from_control(state.control_gate()).with_project_locked(
+        state
+            .view
+            .as_ref()
+            .is_some_and(|view| view.edit_locks.project),
+    )
 }
 
-impl StreamAction {
-    /// The stream target this action addresses.
-    #[must_use]
-    pub const fn target(self) -> WireStreamTargetId {
-        match self {
-            Self::Start(target) | Self::Stop(target) | Self::Retry(target) => target,
-        }
-    }
-
-    /// Whether this action starts (`true`) the addressed target.
-    #[must_use]
-    pub const fn starts(self) -> bool {
-        matches!(self, Self::Start(_))
-    }
-
-    /// The single Start/Stop action offered for one roster entry: Stop
-    /// while the authoritative desired flag is running, otherwise Start.
-    #[must_use]
-    pub const fn for_stream(stream: &StreamStatus) -> Self {
-        let target = WireStreamTargetId::new(stream.target);
-        if stream.desired_running {
-            Self::Stop(target)
-        } else {
-            Self::Start(target)
-        }
-    }
+/// Projects the UI state's pending stream commands and cue-list usage into
+/// the toolkit-free stream workflow state.
+#[must_use]
+pub(crate) fn stream_workflow(state: &StudioUiState) -> StreamWorkflowState {
+    StreamWorkflowState::new(
+        state.stream_pending.clone(),
+        state.stream_group_pending,
+        stream_cue_targets(state),
+    )
 }
 
-/// Starts or stops every configured destination at once (Protocol 2.52).
-/// Neither affects recording.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StreamGroupAction {
-    StartAll,
-    StopAll,
+/// Every destination a cue list starts or stops.
+fn stream_cue_targets(state: &StudioUiState) -> Vec<WireStreamTargetId> {
+    model_stream_cue_targets(
+        state
+            .project_state
+            .as_ref()
+            .map_or(&[][..], fm_ui_model::ProjectState::cue_lists),
+    )
 }
 
 /// Whether an unresolved stream command addresses `target`.
 #[must_use]
 pub fn stream_command_pending(state: &StudioUiState, target: WireStreamTargetId) -> bool {
-    state.stream_pending.contains(&target)
-}
-
-/// Whether the session permits stream transport control at all.
-fn session_ok(state: &StudioUiState) -> bool {
-    state.connection_status.controls_enabled() && state.view.is_some() && state.can_transition
+    stream_workflow(state).is_pending(target)
 }
 
 /// Validates one requested stream action against the session gates, the
@@ -81,23 +70,12 @@ fn session_ok(state: &StudioUiState) -> bool {
 /// returning it only when the current state permits exactly that action.
 #[must_use]
 pub fn stream_action(state: &StudioUiState, requested: StreamAction) -> Option<StreamAction> {
-    if !session_ok(state) {
-        return None;
-    }
-    let target = requested.target();
-    if stream_command_pending(state, target) {
-        return None;
-    }
-    let stream = state
-        .streams
-        .iter()
-        .find(|stream| stream.target == target.get())?;
-    match requested {
-        StreamAction::Retry(_) => stream.desired_running.then_some(requested),
-        StreamAction::Start(_) | StreamAction::Stop(_) => {
-            (StreamAction::for_stream(stream) == requested).then_some(requested)
-        }
-    }
+    model_stream_action(
+        output_gate(state),
+        &state.streams,
+        &stream_workflow(state),
+        requested,
+    )
 }
 
 /// Validates one group action: the session gates, no group command still
@@ -107,9 +85,12 @@ pub fn stream_group_action(
     state: &StudioUiState,
     requested: StreamGroupAction,
 ) -> Option<StreamGroupAction> {
-    group_unavailable_reason(state, requested)
-        .is_none()
-        .then_some(requested)
+    model_stream_group_action(
+        output_gate(state),
+        &state.streams,
+        &stream_workflow(state),
+        requested,
+    )
 }
 
 /// Why `requested` is unavailable, or `None` when it is available.
@@ -117,22 +98,12 @@ pub(crate) fn group_unavailable_reason(
     state: &StudioUiState,
     requested: StreamGroupAction,
 ) -> Option<&'static str> {
-    if !session_ok(state) {
-        return Some(unavailable_reason(state, Capability::Transition));
-    }
-    if state.streams.is_empty() {
-        return Some(Msg::ReasonNoStreamTargets.en());
-    }
-    if state.stream_group_pending {
-        return Some(Msg::ReasonStreamGroupPending.en());
-    }
-    let any_running = state.streams.iter().any(|stream| stream.desired_running);
-    let any_stopped = state.streams.iter().any(|stream| !stream.desired_running);
-    match requested {
-        StreamGroupAction::StartAll if !any_stopped => Some(Msg::ReasonAllStreamsStarted.en()),
-        StreamGroupAction::StopAll if !any_running => Some(Msg::ReasonNoStreamsStarted.en()),
-        _ => None,
-    }
+    stream_group_unavailable_reason(
+        output_gate(state),
+        &state.streams,
+        &stream_workflow(state),
+        requested,
+    )
 }
 
 /// The first reason the offered Start/Stop action for `stream` is
@@ -141,11 +112,12 @@ pub(crate) fn stream_unavailable_reason(
     state: &StudioUiState,
     stream: &StreamStatus,
 ) -> &'static str {
-    if session_ok(state) && stream_command_pending(state, WireStreamTargetId::new(stream.target)) {
-        Msg::ReasonStreamPending.en()
-    } else {
-        unavailable_reason(state, Capability::Transition)
-    }
+    model_stream_unavailable_reason(
+        output_gate(state),
+        &stream_workflow(state),
+        stream,
+        unavailable_reason(state, Capability::Transition),
+    )
 }
 
 /// The first reason Retry for `stream` is unavailable.
@@ -153,26 +125,11 @@ pub(crate) fn retry_unavailable_reason(
     state: &StudioUiState,
     stream: &StreamStatus,
 ) -> &'static str {
-    if !session_ok(state) {
-        unavailable_reason(state, Capability::Transition)
-    } else if stream_command_pending(state, WireStreamTargetId::new(stream.target)) {
-        Msg::ReasonStreamPending.en()
-    } else if !stream.desired_running {
-        Msg::ReasonStreamNotStarted.en()
-    } else {
-        Msg::ReasonStateDisallows.en()
-    }
-}
-
-/// Operator-facing description of one stream action.
-pub(crate) fn stream_action_text(l: Locale, action: StreamAction, name: &str) -> String {
-    l.format(
-        match action {
-            StreamAction::Start(_) => Msg::StartStreamTarget,
-            StreamAction::Stop(_) => Msg::StopStreamTarget,
-            StreamAction::Retry(_) => Msg::StreamRetryHover,
-        },
-        &[("name", Arg::Str(name))],
+    model_retry_unavailable_reason(
+        output_gate(state),
+        &stream_workflow(state),
+        stream,
+        unavailable_reason(state, Capability::Transition),
     )
 }
 
@@ -183,6 +140,7 @@ mod tests {
     use fm_protocol::StreamRealizedState;
 
     use super::*;
+    use crate::l10n::{Locale, Msg};
 
     fn target(value: u128) -> WireStreamTargetId {
         WireStreamTargetId::new(NonZeroU128::new(value).unwrap())

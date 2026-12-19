@@ -8,12 +8,16 @@
 //! unconfigured slot receives fixed defaults resolved by the native app.
 
 use egui::{Button, ComboBox, RichText, Stroke, Ui, Vec2};
-use fm_protocol::{StingerAudioPolicy, StingerMissingMediaFallback, WireStingerSlotId};
+use fm_protocol::WireStingerSlotId;
 use fm_types::InputId;
-use fm_ui_model::{ClientView, StingerStatus};
+use fm_ui_model::ClientView;
+pub use fm_ui_model::stinger_presentation::default_stinger_cut_point_frames;
+pub(crate) use fm_ui_model::stinger_presentation::{
+    StingerEditor, configured_stinger, stinger_details, stinger_editor_media, stinger_summary,
+};
 
 use crate::gating::{Capability, Hint, unavailable_reason};
-use crate::l10n::{self, Arg, Locale, Msg, frames};
+use crate::l10n::{self, Arg, Locale, Msg};
 use crate::panels::{stinger_slot_presentation, stinger_slot_state, stinger_slot_tone};
 use crate::theme::{
     ACCENT_FILL, accent_color, border_strong_color, card, lock_badge, mono, muted_color,
@@ -25,31 +29,6 @@ use crate::{
 
 /// Number of Stinger slots the protocol addresses.
 pub(crate) const STINGER_SLOT_COUNT: u8 = 8;
-
-/// Studio-local selection for the Stinger configuration row.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct StingerEditor {
-    /// The one-based slot being configured.
-    pub(crate) slot: u8,
-    /// The explicitly chosen media input, if any.
-    pub(crate) media: Option<InputId>,
-}
-
-impl Default for StingerEditor {
-    fn default() -> Self {
-        Self {
-            slot: 1,
-            media: None,
-        }
-    }
-}
-
-/// The default cut point Studio uses for an unconfigured slot: half of the
-/// shared transition duration, so firing at that duration is always valid.
-#[must_use]
-pub const fn default_stinger_cut_point_frames(duration_frames: u32) -> u32 {
-    duration_frames / 2
-}
 
 /// Whether Stinger slot configuration is available: control-ready, synchronized,
 /// the `transition` permission, and no manual transition in flight.
@@ -101,77 +80,8 @@ pub fn stinger_remove_intent(
     .then_some(StudioIntent::RemoveStinger { slot })
 }
 
-/// The replicated descriptor of one configured slot.
-pub(crate) fn configured_stinger(view: &ClientView, slot: u8) -> Option<&StingerStatus> {
-    view.stingers.iter().find(|status| status.slot == slot)
-}
-
-/// The media the configuration row would assign: the operator's explicit
-/// choice while it still exists, else the slot's current media, else Preview.
-pub(crate) fn stinger_editor_media(view: &ClientView, editor: StingerEditor) -> Option<InputId> {
-    editor
-        .media
-        .filter(|input| view.inputs.contains(input))
-        .or_else(|| {
-            configured_stinger(view, editor.slot)
-                .map(|status| status.media_input)
-                .filter(|input| view.inputs.contains(input))
-        })
-        .or_else(|| {
-            let preview = view.switcher.desired.preview;
-            view.inputs.contains(&preview).then_some(preview)
-        })
-}
-
 fn input_name(l: Locale, view: &ClientView, input: InputId) -> String {
     crate::monitors::label_for_input(l, view, input)
-}
-
-/// The audio policy in words.
-const fn audio_policy_text(policy: StingerAudioPolicy) -> Msg {
-    match policy {
-        StingerAudioPolicy::Muted => Msg::StingerAudioMuted,
-        StingerAudioPolicy::StingerOnly => Msg::StingerAudioOnly,
-        StingerAudioPolicy::MixWithProgram => Msg::StingerAudioMixed,
-    }
-}
-
-/// The missing-media fallback in words.
-const fn fallback_text(fallback: StingerMissingMediaFallback) -> Msg {
-    match fallback {
-        StingerMissingMediaFallback::Cut => Msg::StingerFallbackCut,
-        StingerMissingMediaFallback::Fade => Msg::StingerFallbackFade,
-        StingerMissingMediaFallback::KeepProgram => Msg::StingerFallbackKeep,
-    }
-}
-
-const fn yes_no(value: bool) -> Msg {
-    if value { Msg::WordYes } else { Msg::WordNo }
-}
-
-/// One-line summary of a slot's replicated configuration.
-pub(crate) fn stinger_summary(l: Locale, view: &ClientView, slot: u8) -> String {
-    let slot_arg = ("slot", Arg::Plain(u64::from(slot)));
-    let Some(status) = configured_stinger(view, slot) else {
-        return l.format(Msg::StingerNotConfigured, &[slot_arg]);
-    };
-    l.format(
-        Msg::StingerSummary,
-        &[
-            slot_arg,
-            ("media", Arg::Str(&input_name(l, view, status.media_input))),
-            ("cut", Arg::Str(&frames(l, status.cut_point_frames))),
-            ("preload", Arg::Str(l.text(yes_no(status.preload)))),
-            (
-                "audio",
-                Arg::Str(l.text(audio_policy_text(status.audio_policy))),
-            ),
-            (
-                "fallback",
-                Arg::Str(l.text(fallback_text(status.missing_media_fallback))),
-            ),
-        ],
-    )
 }
 
 /// The slot and media pickers of the configuration row.
@@ -249,52 +159,6 @@ fn draw_stinger_pickers(
             .response
             .on_hover_text(l.text(Msg::StingerMediaPickHover));
     });
-}
-
-/// Labelled facts about one slot for the Configure section: the replicated
-/// settings of a configured slot, or the defaults ASSIGN applies to an empty one.
-pub(crate) fn stinger_details(
-    l: Locale,
-    view: &ClientView,
-    slot: u8,
-    duration_frames: u32,
-) -> [(&'static str, String); 4] {
-    let labels = [
-        l.text(Msg::StingerCutPoint),
-        l.text(Msg::StingerPreload),
-        l.text(Msg::StingerAudio),
-        l.text(Msg::StingerFallback),
-    ];
-    let (values, defaults) = match configured_stinger(view, slot) {
-        Some(status) => (
-            [
-                frames(l, status.cut_point_frames),
-                l.text(yes_no(status.preload)).to_owned(),
-                l.text(audio_policy_text(status.audio_policy)).to_owned(),
-                l.text(fallback_text(status.missing_media_fallback))
-                    .to_owned(),
-            ],
-            false,
-        ),
-        // An empty slot lists exactly what ASSIGN would configure.
-        None => (
-            [
-                frames(l, default_stinger_cut_point_frames(duration_frames)),
-                l.text(Msg::WordYes).to_owned(),
-                l.text(Msg::StingerAudioMixed).to_owned(),
-                l.text(Msg::StingerFallbackCut).to_owned(),
-            ],
-            true,
-        ),
-    };
-    let mut values = values.into_iter().map(|value| {
-        if defaults {
-            l.format(Msg::WithDefault, &[("value", Arg::Str(&value))])
-        } else {
-            value
-        }
-    });
-    labels.map(|label| (label, values.next().unwrap_or_default()))
 }
 
 /// Draws the slot/media pickers with Assign and Clear keys.

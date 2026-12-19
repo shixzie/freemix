@@ -95,6 +95,7 @@ fn ready(edit: bool, locked: bool, animation_revision: u64) -> StudioUiState {
         fade_to_black_output_durations: Vec::new(),
         fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
         safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+        scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
         logical_outputs: Vec::new(),
         secondary_mixes: Vec::new(),
         secondary_mix_states: Vec::new(),
@@ -723,6 +724,7 @@ mod scenes {
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
+            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -857,6 +859,7 @@ mod scenes {
                 layout: Box::new(WireSceneLayout {
                     width: 1_920,
                     height: 1_080,
+                    flatten: fm_protocol::SceneFlattenMode::Auto,
                     layers: vec![outline(1, "Host", 0), outline(2, "Guest", 960)],
                 }),
             })

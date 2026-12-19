@@ -20,6 +20,11 @@ use fm_protocol::{
     AlertReading, AlertRuleSetting, AlertSeverity, DaemonHealth, HealthAlertAction,
     HealthAlertRule, MAX_ALERT_HOLD_MS,
 };
+pub(crate) use fm_ui_model::health_alert_workflow::HealthAlertsWindow;
+use fm_ui_model::health_alert_workflow::{
+    acknowledge_action, alert_block_reason as model_alert_block_reason, display_value, hold_ms,
+    milli_value, rule_edit_block_reason, rule_error_text, severity_label, silence_action, unit,
+};
 
 use crate::daemon_health_ui::{alert_text, rule_word};
 use crate::gating::Hint;
@@ -28,51 +33,11 @@ use crate::theme::{Tone, card, muted_color, status_chip};
 use crate::{StudioIntent, StudioShell, StudioUiState};
 
 const DIALOG_WIDTH: f32 = 620.0;
-/// How long the Acknowledge key acknowledges a firing alert.
-pub(crate) const ACKNOWLEDGE_MINUTES: u64 = 15;
-/// How long the Silence key silences a rule.
-pub(crate) const SILENCE_MINUTES: u64 = 60;
-
-/// Whether the window is open.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) struct HealthAlertsWindow {
-    pub(crate) open: bool,
-}
 
 /// Why no alert key works now, in English (see [`l10n::disabled_text`]):
 /// the session gates for transition authority, then a missing health report.
 pub(crate) fn alert_block_reason(state: &StudioUiState) -> Option<&'static str> {
-    if !state.connection_status.controls_enabled() || state.view.is_none() || !state.can_transition
-    {
-        return Some(crate::gating::unavailable_reason(
-            state,
-            crate::gating::Capability::Transition,
-        ));
-    }
-    state
-        .health
-        .is_none()
-        .then_some(Msg::HealthAlertsReasonNoReport.en())
-}
-
-/// A threshold (the reading times 1000) in the unit the window shows it.
-pub(crate) fn display_value(rule: HealthAlertRule, milli: i64) -> f64 {
-    rule.reading().shown(milli)
-}
-
-/// [`display_value`]'s inverse, rounded to a whole milli unit.
-pub(crate) fn milli_value(rule: HealthAlertRule, shown: f64) -> i64 {
-    rule.reading().milli(shown)
-}
-
-/// The unit a rule's thresholds are shown in.
-const fn unit(rule: HealthAlertRule) -> Msg {
-    match rule.reading() {
-        AlertReading::Share => Msg::HealthRuleUnitPercent,
-        AlertReading::Bytes => Msg::HealthRuleUnitGib,
-        AlertReading::PerSecond => Msg::HealthRuleUnitPerSecond,
-        AlertReading::Count => Msg::HealthRuleUnitCount,
-    }
+    model_alert_block_reason(state.control_gate(), state.health.is_some())
 }
 
 /// The intent one setting change sends.
@@ -105,7 +70,7 @@ impl StudioShell {
             |ui| draw_contents(ui, state, intents),
         );
         if close {
-            self.health_alerts.open = false;
+            self.health_alerts.close();
         }
     }
 }
@@ -120,7 +85,7 @@ fn draw_contents(ui: &mut Ui, state: &StudioUiState, intents: &mut Vec<StudioInt
     );
     ui.add_space(6.0);
     let blocked = alert_block_reason(state);
-    let edit = crate::cues::edit_block(state);
+    let edit = rule_edit_block_reason(state.control_gate(), state.view.as_ref());
     let health = state.health.as_ref().map(|status| &status.health);
     let settings = state
         .view
@@ -154,15 +119,6 @@ enum Field {
     Trigger,
     Clear,
     Hold,
-}
-
-/// The localized name of one alert severity.
-fn severity_label(severity: AlertSeverity) -> Msg {
-    match severity {
-        AlertSeverity::Info => Msg::AlertSeverityInfo,
-        AlertSeverity::Warning => Msg::AlertSeverityWarning,
-        AlertSeverity::Critical => Msg::AlertSeverityCritical,
-    }
 }
 
 /// The rule's setting: whether it is evaluated, its thresholds and hold,
@@ -263,14 +219,7 @@ fn draw_setting(
         .flatten()
     });
     if let Some(refusal) = refusal {
-        let text = match refusal {
-            fm_protocol::AlertRuleError::Hysteresis if rule.fires_above() => {
-                Msg::HealthRuleRefusedBandBelow
-            }
-            fm_protocol::AlertRuleError::Hysteresis => Msg::HealthRuleRefusedBandAbove,
-            _ => Msg::HealthRuleRefusedRange,
-        };
-        ui.label(RichText::new(l.text(text)).color(crate::theme::ERROR));
+        ui.label(RichText::new(l.text(rule_error_text(rule, refusal))).color(crate::theme::ERROR));
     }
 }
 
@@ -343,14 +292,6 @@ fn draw_field(
     (updated != setting).then_some(updated)
 }
 
-/// A hold typed in seconds, in milliseconds, within the protocol's bound.
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped first
-fn hold_ms(seconds: f64) -> u32 {
-    (seconds * 1000.0)
-        .round()
-        .clamp(0.0, f64::from(MAX_ALERT_HOLD_MS)) as u32
-}
-
 /// One rule's row: its name, its state, and its three keys.
 fn draw_rule(
     ui: &mut Ui,
@@ -414,12 +355,7 @@ fn draw_rule(
             )
             .clicked()
         {
-            intents.push(alert_intent(
-                rule,
-                HealthAlertAction::Acknowledge {
-                    duration_ms: ACKNOWLEDGE_MINUTES * 60_000,
-                },
-            ));
+            intents.push(alert_intent(rule, acknowledge_action()));
         }
         if ui
             .add_enabled(
@@ -432,12 +368,7 @@ fn draw_rule(
             )
             .clicked()
         {
-            intents.push(alert_intent(
-                rule,
-                HealthAlertAction::Silence {
-                    duration_ms: SILENCE_MINUTES * 60_000,
-                },
-            ));
+            intents.push(alert_intent(rule, silence_action()));
         }
         let unsilence = blocked.or_else(|| {
             silence
