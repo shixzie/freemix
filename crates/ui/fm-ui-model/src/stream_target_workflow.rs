@@ -12,7 +12,7 @@ use core::num::NonZeroU128;
 use fm_protocol::{
     DEFAULT_STREAM_TARGET_SRT_LATENCY_MS, MAX_STREAM_TARGET_BITRATE_KBPS,
     MAX_STREAM_TARGET_NAME_BYTES, MAX_STREAM_TARGET_SRT_LATENCY_MS, MIN_STREAM_TARGET_BITRATE_KBPS,
-    MIN_STREAM_TARGET_SRT_LATENCY_MS, SecretEdit, StreamReconnect, StreamTargetConfig,
+    MIN_STREAM_TARGET_SRT_LATENCY_MS, SecretEdit, StreamMode, StreamReconnect, StreamTargetConfig,
     StreamTargetEntry, StreamTargetProtocol, WireOutputId, WireStreamTargetId,
     srt_passphrase_is_valid,
 };
@@ -102,6 +102,8 @@ pub struct TargetDraft {
     pub stored_passphrase: bool,
     /// Whether the SRT destination is encrypted.
     pub encrypt: bool,
+    /// The SRT connection mode.
+    pub srt_mode: StreamMode,
     /// A newly typed SRT passphrase; empty keeps a stored one.
     pub passphrase: String,
     /// Whether the passphrase field shows what was typed.
@@ -161,6 +163,7 @@ impl TargetDraft {
             srt_latency_ms: DEFAULT_STREAM_TARGET_SRT_LATENCY_MS,
             stored_passphrase: false,
             encrypt: false,
+            srt_mode: StreamMode::Caller,
             passphrase: String::new(),
             reveal_passphrase: false,
         }
@@ -192,6 +195,7 @@ impl TargetDraft {
                 .unwrap_or(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS),
             stored_passphrase: entry.has_passphrase,
             encrypt: entry.has_passphrase,
+            srt_mode: config.srt_mode.unwrap_or(StreamMode::Caller),
             passphrase: String::new(),
             reveal_passphrase: false,
         }
@@ -212,6 +216,7 @@ impl TargetDraft {
         }
         if protocol != StreamTargetProtocol::Srt {
             self.passphrase.clear();
+            self.srt_mode = StreamMode::Caller;
         }
     }
 
@@ -388,6 +393,7 @@ impl TargetDraft {
             video_bitrate_kbps: self.bitrate_kbps,
             reconnect,
             srt_latency_ms: srt.then_some(self.srt_latency_ms),
+            srt_mode: srt.then_some(self.srt_mode),
         };
         debug_assert!(config.is_valid());
         Ok((config, stream_key))
@@ -819,6 +825,7 @@ mod tests {
                 reconnect: StreamReconnect::DEFAULT,
                 srt_latency_ms: (protocol == StreamTargetProtocol::Srt)
                     .then_some(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS),
+                srt_mode: (protocol == StreamTargetProtocol::Srt).then_some(StreamMode::Caller),
             },
         }
     }
@@ -986,6 +993,18 @@ mod tests {
             config.srt_latency_ms,
             Some(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS)
         );
+        assert_eq!(config.srt_mode, Some(StreamMode::Caller));
+        draft.srt_mode = StreamMode::Listener;
+        assert_eq!(
+            check(&draft).unwrap().0.srt_mode,
+            Some(StreamMode::Listener)
+        );
+        draft.srt_mode = StreamMode::Rendezvous;
+        assert_eq!(
+            draft.checked(&["Twitch"], &[output(1)]).unwrap().0.srt_mode,
+            Some(StreamMode::Rendezvous)
+        );
+        draft.srt_mode = StreamMode::Caller;
         assert_eq!(draft.passphrase_edit(), Ok(SecretEdit::Keep));
         draft.srt_latency_ms = 19;
         assert_eq!(check(&draft).unwrap_err().field, TargetField::Latency);
@@ -1010,7 +1029,10 @@ mod tests {
         draft.set_protocol(StreamTargetProtocol::Rtmp);
         draft.endpoint = "ingest.example/live".into();
         assert_eq!(draft.passphrase, "");
-        assert_eq!(check(&draft).unwrap().0.srt_latency_ms, None);
+        assert_eq!(draft.srt_mode, StreamMode::Caller);
+        let (config, _) = check(&draft).unwrap();
+        assert_eq!(config.srt_latency_ms, None);
+        assert_eq!(config.srt_mode, None);
         assert_eq!(Blocked::Unchanged.reason(), Msg::ReasonStreamUnchanged.en());
     }
 

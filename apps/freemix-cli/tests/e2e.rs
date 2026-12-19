@@ -5584,7 +5584,7 @@ fn local_simulated_solid_input_add_persists_exact_rgba() {
 /// A `.fmtitle` source document that needs no font: a rectangle tinted by a
 /// color field, plus a number field.
 const SHAPE_TITLE_SOURCE: &str = r##"{
-  "schema_version": 116,
+  "schema_version": 117,
   "template": {
     "id": 7,
     "name": "Score bar",
@@ -5792,7 +5792,7 @@ fn title_input_add_imports_the_template_and_adds_default_fields() {
     let stale = context.root.join("stale.fmtitle");
     fs::write(
         &stale,
-        SHAPE_TITLE_SOURCE.replace("\"schema_version\": 116", "\"schema_version\": 47"),
+        SHAPE_TITLE_SOURCE.replace("\"schema_version\": 117", "\"schema_version\": 47"),
     )
     .unwrap();
     assert_failure_contains(
@@ -5806,7 +5806,7 @@ fn title_input_add_imports_the_template_and_adds_default_fields() {
             "--template",
             stale.to_str().unwrap(),
         ]),
-        "title template schema 47 is unsupported; expected 116",
+        "title template schema 47 is unsupported; expected 117",
     );
     assert_eq!(
         fs::read(context.project.join("project.json")).unwrap(),
@@ -5824,7 +5824,7 @@ fn title_input_add_imports_the_template_and_adds_default_fields() {
 /// A 16x8 font-free `.fmtitle` source: one opaque red 8x4 rectangle at
 /// (4, 2) and no animation yet.
 const SLIDE_TITLE_SOURCE: &str = r##"{
-  "schema_version": 116,
+  "schema_version": 117,
   "template": {
     "id": 11,
     "name": "Slide",
@@ -6087,7 +6087,7 @@ fn title_animation_presets_retime_and_render_exact_frames() {
 /// a countdown to doors, US Eastern time of day, and a since-take stopwatch,
 /// all drawn with the `Clock Face` font family.
 const CLOCK_TITLE_SOURCE: &str = r##"{
-  "schema_version": 116,
+  "schema_version": 117,
   "template": {
     "id": 9,
     "name": "Clocks",
@@ -6317,7 +6317,7 @@ fn title_input_add_imports_a_production_clock_template_with_its_clock_table() {
 /// that stretches image field 1 nearest-neighbor; its default names
 /// `asset://images/logo.png`.
 const IMAGE_TITLE_SOURCE: &str = r##"{
-  "schema_version": 116,
+  "schema_version": 117,
   "template": {
     "id": 12,
     "name": "Logo",
@@ -7033,7 +7033,7 @@ fn image_golden() -> Vec<u8> {
 /// (0, 0) and the since-take stopwatch `on-air` at (0, 40), both
 /// `minutes_seconds` in the `Clock Face` family, and a 120-frame In phase.
 const CLOCK_RENDER_SOURCE: &str = r##"{
-  "schema_version": 116,
+  "schema_version": 117,
   "template": {
     "id": 13,
     "name": "Clock render",
@@ -7772,6 +7772,7 @@ fn local_stream_destinations_are_authored_offline_and_never_print_the_stream_key
 
 /// Authors and removes one `srt://` destination on the existing output,
 /// asserting the persisted scheme spelling and the redacted inventory line.
+#[allow(clippy::too_many_lines)]
 fn author_srt_stream_destination(context: &ContractContext) {
     assert_success(&invoke_bounded(&[
         "stream-add",
@@ -7792,12 +7793,13 @@ fn author_srt_stream_destination(context: &ContractContext) {
             "backup_url=\"none\" ",
             "output=30 output_name=\"Primary\" startup=stopped ",
             "video_bitrate_kbps=4500 ladder=none reconnect=250:2000:40 ",
-            "srt_latency_ms=120 passphrase=no running=false"
+            "srt_latency_ms=120 srt_mode=caller passphrase=no running=false"
         )
     );
 
-    // Protocol 2.54 / schema 51: an SRT caller's latency and passphrase. The
-    // passphrase is stored in the bundle like the key and never printed.
+    // Protocol 2.54 / schema 51 and Protocol 2.195 / schema 117: an SRT
+    // destination's latency, connection mode, and passphrase. The passphrase
+    // is stored in the bundle like the key and never printed.
     let srt_update = |options: &[&str]| {
         let mut arguments = vec![
             "stream-update",
@@ -7819,22 +7821,52 @@ fn author_srt_stream_destination(context: &ContractContext) {
     ]));
     let srt_manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
     assert!(srt_manifest.contains("\"srt_latency_ms\": 400"));
+    assert!(srt_manifest.contains("\"srt_mode\": \"caller\""));
     assert!(srt_manifest.contains(&format!("\"srt_passphrase\": \"{CLI_SRT_PASSPHRASE}\"")));
     let streams = stdout(&invoke_bounded(&["streams", context.project_path()]));
     assert!(
-        streams.ends_with("srt_latency_ms=400 passphrase=yes running=false"),
+        streams.ends_with("srt_latency_ms=400 srt_mode=caller passphrase=yes running=false"),
         "{streams}"
     );
     assert!(!streams.contains(CLI_SRT_PASSPHRASE));
-    // Out of range and too short are refused without echoing the secret.
-    for refused in [
-        ["--srt-latency-ms", "8001"],
-        ["--srt-passphrase", "tiny-pass"],
+    // The connection mode is authored like the latency and persists.
+    assert_success(&srt_update(&["--srt-mode", "listener"]));
+    let srt_manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
+    assert!(srt_manifest.contains("\"srt_mode\": \"listener\""));
+    let streams = stdout(&invoke_bounded(&["streams", context.project_path()]));
+    assert!(streams.contains("srt_mode=listener"), "{streams}");
+    assert_success(&srt_update(&["--srt-mode", "rendezvous"]));
+    let srt_manifest = fs::read_to_string(context.project.join("project.json")).unwrap();
+    assert!(srt_manifest.contains("\"srt_mode\": \"rendezvous\""));
+    assert!(
+        stdout(&invoke_bounded(&["streams", context.project_path()]))
+            .contains("srt_mode=rendezvous")
+    );
+    // Out of range, invalid choice, and too short are refused without
+    // echoing the secret.
+    for (refused, expected) in [
+        (
+            &["--srt-latency-ms", "8001"][..],
+            "SRT latency must be 20 to 8000 ms",
+        ),
+        (
+            &["--srt-passphrase", "tiny-pass"][..],
+            "SRT passphrase must be 10 to 79 bytes",
+        ),
+        (&["--srt-mode", "push"][..], "invalid SRT mode value `push`"),
+        (&["--srt-mode"][..], "missing value for SRT mode"),
     ] {
-        let output = srt_update(&refused);
+        let output = srt_update(refused);
         assert!(!output.status.success());
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("tiny-pass"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{refused:?}: {stderr}");
+        assert!(!stderr.contains("tiny-pass"));
     }
+    assert_eq!(
+        fs::read_to_string(context.project.join("project.json")).unwrap(),
+        srt_manifest,
+        "refused options change nothing"
+    );
     let output = invoke_bounded(&[
         "stream-update",
         context.project_path(),
@@ -7853,6 +7885,23 @@ fn author_srt_stream_destination(context: &ContractContext) {
         "{stderr}"
     );
     assert!(!stderr.contains(CLI_SRT_PASSPHRASE));
+    let output = invoke_bounded(&[
+        "stream-update",
+        context.project_path(),
+        "41",
+        "30",
+        "rtmp://relay.example.test/live",
+        STREAM_KEY,
+        "SRT relay",
+        "--srt-mode",
+        "listener",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("only srt:// stream destinations support --srt-mode"),
+        "{stderr}"
+    );
     assert_secret_options_need_a_value(context);
     assert_success(&invoke_bounded(&[
         "stream-remove",
@@ -8258,13 +8307,13 @@ fn local_stream_start_stop_round_trip_persists_desired_running() {
     let store = ProjectStore::new(&context.project).unwrap();
     assert_eq!(
         json_number(&manifest(&context.project), "schema_version"),
-        116
+        117
     );
 
     let started = invoke_bounded(&["stream-start", context.project_path(), "40"]);
     assert_success(&started);
     let started_manifest = manifest(&context.project);
-    assert_eq!(json_number(&started_manifest, "schema_version"), 116);
+    assert_eq!(json_number(&started_manifest, "schema_version"), 117);
     assert!(started_manifest.contains("\"running\": true"));
     let loaded = store.load().unwrap();
     let target = &loaded.project().stream_targets()[0];
@@ -8277,7 +8326,7 @@ fn local_stream_start_stop_round_trip_persists_desired_running() {
     let stopped = invoke_bounded(&["stream-stop", context.project_path(), "40"]);
     assert_success(&stopped);
     let stopped_manifest = manifest(&context.project);
-    assert_eq!(json_number(&stopped_manifest, "schema_version"), 116);
+    assert_eq!(json_number(&stopped_manifest, "schema_version"), 117);
     assert!(stopped_manifest.contains("\"running\": false"));
     assert!(!stopped_manifest.contains("\"running\": true"));
     assert!(!store.load().unwrap().project().stream_targets()[0].running());
@@ -8353,7 +8402,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let store = ProjectStore::new(&context.project).unwrap();
     assert_eq!(
         json_number(&manifest(&context.project), "schema_version"),
-        116
+        117
     );
     assert!(manifest(&context.project).contains("\"recording_desired\": [false, false]"));
 
@@ -8361,7 +8410,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let started = invoke_bounded(&["record-start", context.project_path()]);
     assert_success(&started);
     let started_manifest = manifest(&context.project);
-    assert_eq!(json_number(&started_manifest, "schema_version"), 116);
+    assert_eq!(json_number(&started_manifest, "schema_version"), 117);
     assert!(started_manifest.contains("\"recording_desired\": [true, false]"));
     assert!(stdout(&started).contains("recording_desired=[true,false]"));
     assert_eq!(status(&context.project), stdout(&started));
@@ -8371,7 +8420,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let second = invoke_bounded(&["record-start", context.project_path(), "--recorder", "2"]);
     assert_success(&second);
     let second_manifest = manifest(&context.project);
-    assert_eq!(json_number(&second_manifest, "schema_version"), 116);
+    assert_eq!(json_number(&second_manifest, "schema_version"), 117);
     assert!(second_manifest.contains("\"recording_desired\": [true, true]"));
     assert!(stdout(&second).contains("recording_desired=[true,true]"));
 
@@ -8379,7 +8428,7 @@ fn local_record_start_stop_round_trip_persists_per_slot_recording_desired() {
     let stopped = invoke_bounded(&["record-stop", context.project_path()]);
     assert_success(&stopped);
     let stopped_manifest = manifest(&context.project);
-    assert_eq!(json_number(&stopped_manifest, "schema_version"), 116);
+    assert_eq!(json_number(&stopped_manifest, "schema_version"), 117);
     assert!(stopped_manifest.contains("\"recording_desired\": [false, true]"));
     assert!(stdout(&stopped).contains("recording_desired=[false,true]"));
     assert_eq!(status(&context.project), stdout(&stopped));
@@ -15267,7 +15316,7 @@ fn local_scope_monitor_settings_persist_and_drive_scope_render() {
     assert_success(&listed);
     assert_eq!(stdout(&listed), format!("scope-monitor={tokens}"));
     let manifest = fs::read_to_string(project.join("project.json")).unwrap();
-    assert!(manifest.contains("\"schema_version\": 116"));
+    assert!(manifest.contains("\"schema_version\": 117"));
     assert!(manifest.contains(&format!("\"scope_monitor\": \"{tokens}\"")));
 
     // The persisted two-scope selection drives the rendered sheet size.
@@ -19052,6 +19101,7 @@ fn remote_stream_config() -> fm_protocol::StreamTargetConfig {
             max_attempts: None,
         },
         srt_latency_ms: None,
+        srt_mode: None,
     }
 }
 
@@ -19263,6 +19313,7 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
     srt.protocol = fm_protocol::StreamTargetProtocol::Srt;
     srt.endpoint = "relay.example.test:9000".into();
     srt.srt_latency_ms = Some(300);
+    srt.srt_mode = Some(fm_protocol::StreamMode::Listener);
     let mut srt_entry = remote_stream_entry(srt.clone(), true);
     srt_entry.has_passphrase = true;
     let server = start_stream_target_edit(
@@ -19296,6 +19347,8 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
         REMOTE_STREAM_KEY,
         "--srt-latency-ms",
         "300",
+        "--srt-mode",
+        "listener",
         "--srt-passphrase",
         REMOTE_SRT_PASSPHRASE,
         "--key",
@@ -19306,7 +19359,9 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
     assert_success(&output);
     assert_no_secrets(&output, &[REMOTE_STREAM_KEY, REMOTE_SRT_PASSPHRASE]);
     assert!(
-        stdout(&output).contains("ladder_rungs=0, srt_latency_ms=300, passphrase=yes, desired="),
+        stdout(&output).contains(
+            "ladder_rungs=0, srt_latency_ms=300, srt_mode=listener, passphrase=yes, desired="
+        ),
         "{}",
         stdout(&output)
     );
@@ -19378,6 +19433,18 @@ fn remote_stream_set_and_remove_send_exact_payloads_and_never_print_the_key() {
                 "50:100:1",
             ],
             "stream reconnect delays must be between",
+        ),
+        (
+            vec![
+                "remote-stream-set",
+                "127.0.0.1:9",
+                "40",
+                "--endpoint",
+                "srt://relay.example.test:9000",
+                "--srt-mode",
+                "push",
+            ],
+            "invalid SRT mode value `push`",
         ),
         (
             vec!["remote-stream-retry", "127.0.0.1:9"],
@@ -19499,6 +19566,7 @@ fn remote_streams_lists_destinations_with_their_latest_status_sample() {
                         video_bitrate_kbps: 2_500,
                         reconnect: fm_protocol::StreamReconnect::DEFAULT,
                         srt_latency_ms: None,
+                        srt_mode: None,
                     },
                     has_key: false,
                     ladder_rungs: 2,
@@ -20358,7 +20426,7 @@ fn local_plugin_chain_persists_for_a_strip_and_master() {
         text.contains("\"master_audio_plugins\": [{\"plugin\": \"freemix.reference.softclip\""),
         "{text}"
     );
-    assert!(text.contains("\"schema_version\": 116"), "{text}");
+    assert!(text.contains("\"schema_version\": 117"), "{text}");
 
     // No slots clears the chain; an unknown input changes nothing.
     assert_success(&invoke(&[

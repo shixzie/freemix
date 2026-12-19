@@ -250,6 +250,8 @@ pub struct StreamSpec {
     pub srt_latency_ms: Option<u32>,
     /// `--srt-passphrase` (srt:// only), a secret `Debug` redacts.
     pub srt_passphrase: Option<String>,
+    /// `--srt-mode` (srt:// only); `None` is caller.
+    pub srt_mode: Option<StreamMode>,
 }
 
 /// The options of `remote-stream-set` (OR-006): every field a destination
@@ -278,6 +280,8 @@ pub struct RemoteStreamTargetOptions {
     pub srt_latency_ms: Option<u32>,
     /// `--srt-passphrase` / `--clear-srt-passphrase`; omitted keeps it.
     pub srt_passphrase: SecretEdit,
+    /// `--srt-mode` (an SRT destination only); omitted keeps it.
+    pub srt_mode: Option<StreamMode>,
 }
 
 impl std::fmt::Debug for StreamSpec {
@@ -295,6 +299,7 @@ impl std::fmt::Debug for StreamSpec {
             .field("ladder", &self.ladder)
             .field("reconnect", &self.reconnect)
             .field("srt_latency_ms", &self.srt_latency_ms)
+            .field("srt_mode", &self.srt_mode)
             .field(
                 "srt_passphrase",
                 &self.srt_passphrase.as_ref().map(|_| "****"),
@@ -4679,7 +4684,7 @@ fn parse_output_startup(mut arguments: impl Iterator<Item = String>) -> Result<C
 
 /// The options `stream-add` and `stream-update` accept after their
 /// positionals.
-const STREAM_OPTIONS: [&str; 7] = [
+const STREAM_OPTIONS: [&str; 8] = [
     "--reconnect",
     "--backup",
     "--startup",
@@ -4687,6 +4692,7 @@ const STREAM_OPTIONS: [&str; 7] = [
     "--rung",
     "--srt-latency-ms",
     "--srt-passphrase",
+    "--srt-mode",
 ];
 
 /// One non-blank `stream-add`/`stream-update` positional. One of the
@@ -4704,6 +4710,7 @@ fn stream_positional(
     Ok(value)
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_stream(
     mut arguments: impl Iterator<Item = String>,
     build: fn(PathBuf, StreamSpec) -> Command,
@@ -4730,6 +4737,7 @@ fn parse_stream(
     let srt = url.starts_with("srt://");
     let mut srt_latency_ms = None;
     let mut srt_passphrase = None;
+    let mut srt_mode = None;
     while let Some(option) = arguments.next() {
         match option.as_str() {
             "--reconnect" => {
@@ -4753,6 +4761,18 @@ fn parse_stream(
                 srt_passphrase = Some(secret(
                     "--srt-passphrase",
                     nonblank(&mut arguments, "SRT passphrase")?,
+                )?);
+            }
+            "--srt-mode" => {
+                if !srt {
+                    return Err(ArgsError::SrtOptionNotAllowed("--srt-mode"));
+                }
+                let value = required(&mut arguments, "SRT mode")?;
+                srt_mode = Some(StreamMode::from_token(&value).ok_or(
+                    ArgsError::InvalidChoice {
+                        field: "SRT mode",
+                        value,
+                    },
                 )?);
             }
             "--backup" => {
@@ -4809,6 +4829,7 @@ fn parse_stream(
             reconnect,
             srt_latency_ms,
             srt_passphrase,
+            srt_mode,
         },
     ))
 }
@@ -4955,6 +4976,15 @@ fn parse_remote_stream_set(
                 options.srt_passphrase = SecretEdit::Set(secret(
                     "--srt-passphrase",
                     nonblank(&mut arguments, "SRT passphrase")?,
+                )?);
+            }
+            "--srt-mode" => {
+                let value = required(&mut arguments, "SRT mode")?;
+                options.srt_mode = Some(StreamMode::from_token(&value).ok_or(
+                    ArgsError::InvalidChoice {
+                        field: "SRT mode",
+                        value,
+                    },
                 )?);
             }
             "--clear-srt-passphrase" => {

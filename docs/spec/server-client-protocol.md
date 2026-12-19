@@ -5296,6 +5296,31 @@ Protocol 2.194 lets a key/fill key input render a scene (SW-008).
   until the next start. Studio's layer designer lists every input as a key
   choice, and its CLI export and help name the same.
 
+Protocol 2.195 adds SRT destination connection modes (OR-006, IN-017).
+
+- `payload=stream_target_set` adds `srt_mode` (`caller`, `listener`, or
+  `rendezvous`), present exactly when `stream_protocol=srt` (default `caller`
+  for a new SRT destination in Studio and the CLI). A mode off SRT or an
+  unknown token is refused at the codec (field issue `srt_mode`); a missing
+  mode on an SRT destination is refused too.
+- `event=stream_target_changed` and each snapshot `stream_targets` item carry
+  `srt_mode`; the snapshot item becomes
+  `...~<srt latency ms or empty>~<srt mode or empty>~<has_passphrase>`.
+- Durability: each stream target gains required `srt_mode` (a string exactly
+  for SRT, otherwise `null`) (schema 117).
+- The native daemon passes the authored mode to the stream sink as libsrt's
+  `-mode caller|listener|rendezvous` beside `-latency` and the optional
+  passphrase, under the same per-destination reconnect policy: a caller
+  connects out, a listener waits on the authored address and port for a
+  caller, and rendezvous meets its peer on the same port. On Unix the
+  stream id and passphrase still travel only through the child's stdin
+  preset, never argv.
+- Studio's destination dialog adds the three mode keys with English and
+  Spanish hover help; `stream-add` and `stream-update` take `--srt-mode`, and
+  `remote-stream-set` also takes `--srt-mode`. `streams` and `remote-streams`
+  print `srt_mode=...` beside the latency and passphrase presence.
+- 2.194 is refused.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

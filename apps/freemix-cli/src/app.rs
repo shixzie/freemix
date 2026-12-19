@@ -5052,6 +5052,12 @@ fn stream_target(spec: &StreamSpec) -> AppResult<StreamTarget> {
             .map_err(|error| AppFailure(error.to_string()))?,
         None => target,
     };
+    let target = match spec.srt_mode {
+        Some(mode) => target
+            .with_srt_mode(mode)
+            .map_err(|error| AppFailure(error.to_string()))?,
+        None => target,
+    };
     // The passphrase is a secret: the typed error names no text.
     let passphrase = spec
         .srt_passphrase
@@ -8164,7 +8170,11 @@ fn print_stream_targets(project: &Project) {
         // encrypted, never the passphrase.
         let srt = target.srt_latency_ms().map_or_else(String::new, |latency| {
             format!(
-                " srt_latency_ms={latency} passphrase={}",
+                " srt_latency_ms={latency} srt_mode={} passphrase={}",
+                target
+                    .srt_mode()
+                    .unwrap_or(fm_types::network_stream::StreamMode::Caller)
+                    .token(),
                 if target.srt_passphrase().is_some() {
                     "yes"
                 } else {
@@ -8667,8 +8677,8 @@ Usage:
   freemix-cli output-rename <show.freemix> <existing-output-id> <name>
   freemix-cli output-startup <show.freemix> <existing-output-id> <stopped|reconcile-desired-state>
   freemix-cli output-remove <show.freemix> <existing-output-id>
-  freemix-cli stream-add <show.freemix> <nonzero-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)]
-  freemix-cli stream-update <show.freemix> <existing-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)]
+  freemix-cli stream-add <show.freemix> <nonzero-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)] [--srt-mode <caller|listener|rendezvous> (srt:// only)]
+  freemix-cli stream-update <show.freemix> <existing-stream-id> <existing-output-id> <rtmp(s)://host/app|srt://host[:port]|hls:///abs/dir> [<stream-key>] <name> [--backup <url matching the primary scheme>] [--startup <stopped|reconcile-desired-state>] [--video-bitrate-kbps <1000..=100000>] [--rung <video_bitrate_kbps>:<width>x<height> (hls:// only, repeat 2..=8)] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--srt-latency-ms <20..=8000> (srt:// only)] [--srt-passphrase <10..=79 chars> (srt:// only)] [--srt-mode <caller|listener|rendezvous> (srt:// only)]
   freemix-cli stream-remove <show.freemix> <existing-stream-id>
   freemix-cli stream-start <show.freemix> <existing-stream-id>
   freemix-cli stream-stop <show.freemix> <existing-stream-id>
@@ -8680,9 +8690,10 @@ Usage:
       (100..=300000), each later one doubles up to max_ms, and after
       1..=10000 undelivered attempts it gives up (`none` retries forever);
       the default is 250:2000:40, printed by `streams` as reconnect=...
-      An srt:// destination connects as a caller with --srt-latency-ms
-      (default 120) and, with --srt-passphrase, AES encryption; `streams`
-      prints srt_latency_ms=... passphrase=yes|no, never the passphrase.
+      An srt:// destination connects in --srt-mode caller|listener|rendezvous
+      (default caller) with --srt-latency-ms (default 120) and, with
+      --srt-passphrase, AES encryption; `streams` prints srt_latency_ms=...,
+      srt_mode=..., passphrase=yes|no, never the passphrase.
       stream-update replaces the whole configuration, passphrase included.
   freemix-cli record-start <show.freemix> [--recorder <1|2>]
   freemix-cli record-stop <show.freemix> [--recorder <1|2>]
@@ -9107,11 +9118,12 @@ Usage:
   freemix-cli remote-stream-retry <127.0.0.1:port> <running-stream-id> [--key <key>] [--expect <revision>]
   freemix-cli remote-stream-start-all <127.0.0.1:port> [--key <key>] [--expect <revision>]
   freemix-cli remote-stream-stop-all <127.0.0.1:port> [--key <key>] [--expect <revision>]
-  freemix-cli remote-stream-set <127.0.0.1:port> <nonzero-stream-id> [--name <name>] [--protocol rtmp|rtmps|srt|hls|omt] [--endpoint <host/app|host:port|/abs/dir or full URL>] [--backup-endpoint <endpoint> | --clear-backup-endpoint] [--output <id>] [--bitrate-kbps <1000..=100000>] [--startup stopped|reconcile] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--stream-key <key> | --clear-stream-key] [--srt-latency-ms <20..=8000>] [--srt-passphrase <passphrase> | --clear-srt-passphrase] [--key <key>] [--expect <revision>]
+  freemix-cli remote-stream-set <127.0.0.1:port> <nonzero-stream-id> [--name <name>] [--protocol rtmp|rtmps|srt|hls|omt] [--endpoint <host/app|host:port|/abs/dir or full URL>] [--backup-endpoint <endpoint> | --clear-backup-endpoint] [--output <id>] [--bitrate-kbps <1000..=100000>] [--startup stopped|reconcile] [--reconnect <initial_ms>:<max_ms>:<attempts|none>] [--stream-key <key> | --clear-stream-key] [--srt-latency-ms <20..=8000>] [--srt-mode <caller|listener|rendezvous>] [--srt-passphrase <passphrase> | --clear-srt-passphrase] [--key <key>] [--expect <revision>]
       Adds or reconfigures a destination of a stopped stream. A new one needs
       --name, --protocol (or a full endpoint URL), --endpoint and --output;
-      for an existing one every omitted option keeps the daemon's value and
-      an omitted stream key or SRT passphrase is kept. Neither is printed.
+      for an existing one every omitted option keeps the daemon's value
+      (including an SRT destination's latency and mode) and an omitted stream
+      key or SRT passphrase is kept. Neither secret is printed.
   freemix-cli remote-stream-remove <127.0.0.1:port> <stopped-stream-id> [--key <key>] [--expect <revision>]
   freemix-cli remote-streams <127.0.0.1:port>
       Lists each destination's configuration (URL without key, key=yes|no)

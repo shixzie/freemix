@@ -2733,6 +2733,18 @@ fn stream_target_config(
         } else {
             None
         },
+        srt_mode: if protocol == fm_protocol::StreamTargetProtocol::Srt {
+            Some(
+                options
+                    .srt_mode
+                    .or(current.and_then(|config| config.srt_mode))
+                    .unwrap_or(fm_protocol::StreamMode::Caller),
+            )
+        } else if options.srt_mode.is_some() {
+            return Err(RemoteFailure("--srt-mode requires an SRT destination".into()).into());
+        } else {
+            None
+        },
     };
     if config.srt_latency_ms.is_some_and(|latency| {
         !(fm_protocol::MIN_STREAM_TARGET_SRT_LATENCY_MS
@@ -2825,7 +2837,11 @@ fn print_stream_targets(rows: Vec<StreamTargetRow>) {
         // is stored, never the passphrase itself.
         let srt = config.srt_latency_ms.map_or_else(String::new, |latency| {
             format!(
-                ", srt_latency_ms={latency}, passphrase={}",
+                ", srt_latency_ms={latency}, srt_mode={}, passphrase={}",
+                config
+                    .srt_mode
+                    .unwrap_or(fm_protocol::StreamMode::Caller)
+                    .token(),
                 if row.entry.has_passphrase {
                     "yes"
                 } else {

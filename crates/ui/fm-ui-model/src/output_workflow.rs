@@ -1731,6 +1731,8 @@ mod tests {
             video_bitrate_kbps: 6_000,
             reconnect: StreamReconnect::DEFAULT,
             srt_latency_ms: (protocol == StreamTargetProtocol::Srt).then_some(120),
+            srt_mode: (protocol == StreamTargetProtocol::Srt)
+                .then_some(fm_protocol::StreamMode::Caller),
         }
     }
 

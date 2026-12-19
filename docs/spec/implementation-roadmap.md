@@ -4109,13 +4109,29 @@ removal uses it, so the destination returns to its old place, live, after a
 journal replay, and in the saved project. A native process test covers
 this; before the fix it came back last.
 
+Protocol 2.195 (schema 117) adds SRT destination connection modes. An
+`srt://` destination persists `srt_mode` as `caller`, `listener`, or
+`rendezvous` (default `caller`) alongside its latency and optional
+passphrase; the model, wire codec, persistence, engine, control layer, CLI
+(`--srt-mode` on `stream-add`/`stream-update`, and on `remote-stream-set`
+with omitted mode kept), Studio destination dialog, and both daemons carry
+it. The native sink passes the authored mode to `FFmpeg`/libsrt as `-mode`
+with the same latency, encryption, secret-preset, reconnect, and masking
+rules. A real `ffmpeg` integration exercises both a caller destination into
+a listener receiver and a listener destination accepting a real caller as
+non-empty MPEG-TS with H.264/AAC; rendezvous mode is covered by model, wire,
+engine, CLI, UI, native option mapping, and sink argument tests. A
+single-host loopback pair cannot resolve libsrt's rendezvous cookie contest,
+so no loopback rendezvous receiver test is claimed.
+
 Remaining gaps:
 - on Windows the SRT passphrase, RTMP key, and SRT stream ID still reach
   the `ffmpeg` child's command line (on Unix the child reads them with
   `-fpre /dev/stdin`: the URL keeps only scheme and authority, the key
   travels as `rtmp_app`/`rtmp_playpath` split as `ffmpeg` splits the path,
   or as `streamid`, except an SRT stream ID holding `%` or `+`);
-- there is no SRT listener or rendezvous output, and no SRT link
+- rendezvous output has option and argument coverage only (no real
+  two-host receiver test on this host), and there are no SRT link
   statistics for destinations;
 - a running destination must be stopped before it can be edited;
 - there is no per-destination encoder override beyond bitrate;
@@ -4131,8 +4147,11 @@ listener, and rendezvous modes (listener stream-ID selection, rendezvous peer
 checks), validated latency, encryption, and reconnect settings, secret
 references redacted from debug output, bounded reconnect backoff, bounded
 packet queues, and RTT/loss/retransmit/bandwidth/queue-drop statistics. No
-other crate uses it yet. The only real SRT path is the FFmpeg output sink in
-caller mode, verified against a real listener as MPEG-TS with H.264/AAC.
+other crate uses it yet. The FFmpeg output sink carries the authored caller,
+listener, or rendezvous mode (Protocol 2.195); caller and listener modes are
+verified against real `ffmpeg` peers as MPEG-TS with H.264/AAC, while a
+single-host loopback pair cannot resolve libsrt's rendezvous cookie contest,
+so rendezvous is covered by option and argument tests only.
 SRT input now runs through the network stream input (see the IN-015
 boundary below): a `srt://` stream input (schema 46, Protocol 2.49) is a
 caller, listener, or rendezvous with a receive latency (20–8000 ms), an
@@ -4169,7 +4188,8 @@ that no receiver argv in `/proc` holds it.
 Remaining gaps: SRT link statistics (RTT, loss, retransmits) are not
 reported, since the `ffmpeg` CLI does not expose them (status keeps
 bitrate, buffer, dropped and late frames, and reconnects); `fm-io-srt` is
-still unused; no SRT listener or rendezvous output; tests skip without `libsrt` unless
+still unused; SRT output rendezvous has option and argument coverage only,
+not a real two-host receiver test; tests skip without `libsrt` unless
 `FM_REQUIRE_FFMPEG_SRT=1`; not verified on Windows or macOS or at UHD, so
 `IN-017` remains planned.
 

@@ -4909,6 +4909,7 @@ mod tests {
             video_bitrate_kbps: 6_000,
             reconnect: fm_protocol::StreamReconnect::DEFAULT,
             srt_latency_ms: None,
+            srt_mode: None,
         };
         assert_eq!(
             intent_payload(

@@ -717,6 +717,7 @@ fn rtmp_config(target: u128, port: u16, reconnect: StreamReconnectPolicy) -> Str
             max_attempts: reconnect.max_attempts(),
         },
         srt_latency_ms: None,
+        srt_mode: None,
     }
 }
 
@@ -821,6 +822,7 @@ fn five_destinations_run_together_fail_alone_and_never_touch_the_recording() {
                 video_bitrate_kbps: 2_500,
                 reconnect: StreamReconnect::DEFAULT,
                 srt_latency_ms: None,
+                srt_mode: None,
             }),
             stream_key: SecretEdit::Keep,
             srt_passphrase: SecretEdit::Keep,
@@ -1065,6 +1067,7 @@ fn hls_config(name: &str, directory: &Path) -> StreamTargetConfig {
         video_bitrate_kbps: 2_500,
         reconnect: StreamReconnect::DEFAULT,
         srt_latency_ms: None,
+        srt_mode: None,
     }
 }
 
@@ -1284,6 +1287,7 @@ fn an_encrypted_srt_destination_delivers_and_reconnects_without_leaking_its_pass
         protocol: StreamTargetProtocol::Srt,
         endpoint: format!("127.0.0.1:{port}"),
         srt_latency_ms: Some(200),
+        srt_mode: Some(fm_protocol::StreamMode::Caller),
         ..rtmp_config(SRT, port, patient())
     };
     client.command(
@@ -1355,6 +1359,10 @@ fn an_encrypted_srt_destination_delivers_and_reconnects_without_leaking_its_pass
     let target = &saved.project().stream_targets()[0];
     assert_eq!(target.protocol(), StreamProtocol::Srt);
     assert_eq!(target.srt_latency_ms(), Some(200));
+    assert_eq!(
+        target.srt_mode(),
+        Some(fm_types::network_stream::StreamMode::Caller)
+    );
     assert_eq!(
         target
             .srt_passphrase()

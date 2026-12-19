@@ -1217,17 +1217,19 @@ fn snapshot_stream_targets_carry_srt_latency_and_passphrase_presence() {
     let WireMessage::Snapshot(snapshot_message) = &mut message else {
         unreachable!();
     };
-    let config = |name: &str, protocol, endpoint: &str, latency| fm_protocol::StreamTargetConfig {
-        name: name.into(),
-        protocol,
-        endpoint: endpoint.into(),
-        backup_endpoint: None,
-        output: fm_protocol::WireOutputId::new(NonZeroU128::new(1).unwrap()),
-        reconcile_on_startup: false,
-        video_bitrate_kbps: 4_500,
-        reconnect: fm_protocol::StreamReconnect::DEFAULT,
-        srt_latency_ms: latency,
-    };
+    let config =
+        |name: &str, protocol, endpoint: &str, latency, mode| fm_protocol::StreamTargetConfig {
+            name: name.into(),
+            protocol,
+            endpoint: endpoint.into(),
+            backup_endpoint: None,
+            output: fm_protocol::WireOutputId::new(NonZeroU128::new(1).unwrap()),
+            reconcile_on_startup: false,
+            video_bitrate_kbps: 4_500,
+            reconnect: fm_protocol::StreamReconnect::DEFAULT,
+            srt_latency_ms: latency,
+            srt_mode: mode,
+        };
     snapshot_message.stream_targets = vec![
         fm_protocol::StreamTargetEntry {
             target: stream_target(1),
@@ -1236,6 +1238,7 @@ fn snapshot_stream_targets_carry_srt_latency_and_passphrase_presence() {
                 fm_protocol::StreamTargetProtocol::Srt,
                 "relay.example:9000",
                 Some(300),
+                Some(fm_protocol::StreamMode::Listener),
             ),
             has_key: true,
             ladder_rungs: 0,
@@ -1248,6 +1251,7 @@ fn snapshot_stream_targets_carry_srt_latency_and_passphrase_presence() {
                 fm_protocol::StreamTargetProtocol::Rtmp,
                 "ingest.example/live",
                 None,
+                None,
             ),
             has_key: true,
             ladder_rungs: 0,
@@ -1255,18 +1259,24 @@ fn snapshot_stream_targets_carry_srt_latency_and_passphrase_presence() {
         },
     ];
     let encoded = encode_line(&message).unwrap();
-    assert!(encoded.contains("%7E0%7E300%7E1%2C2%7E"), "{encoded}");
+    assert!(
+        encoded.contains("%7E0%7E300%7Elistener%7E1%2C2%7E"),
+        "{encoded}"
+    );
     assert!(
         encoded.ends_with(
-            "%7E1%7E0%7E%7E0\tlive_lan=0%7Eprogram%7E8%7E0\tlive_lan_status=off%7E0%7E0%7E\talert_rules=\ttransitions_in_flight=\n"
+            "%7E1%7E0%7E%7E%7E0\tlive_lan=0%7Eprogram%7E8%7E0\tlive_lan_status=off%7E0%7E0%7E\talert_rules=\ttransitions_in_flight=\n"
         ),
         "{encoded}"
     );
     assert_eq!(decode_line(&encoded).unwrap(), message);
-    // SRT without a latency, or a passphrase off SRT, is refused.
+    // SRT needs its latency and mode; a passphrase or mode off SRT is refused.
     for (from, to) in [
-        ("%7E0%7E300%7E1%2C", "%7E0%7E%7E1%2C"),
-        ("%7E1%7E0%7E%7E0\tlive", "%7E1%7E0%7E%7E1\tlive"),
+        ("%7E0%7E300%7Elistener%7E1%2C", "%7E0%7E%7Elistener%7E1%2C"),
+        ("%7E0%7E300%7Elistener%7E1%2C", "%7E0%7E300%7E%7E1%2C"),
+        ("%7E0%7E300%7Elistener%7E1%2C", "%7E0%7E300%7Epush%7E1%2C"),
+        ("%7E1%7E0%7E%7E%7E0\tlive", "%7E1%7E0%7E%7E%7E1\tlive"),
+        ("%7E1%7E0%7E%7E%7E0\tlive", "%7E1%7E0%7E%7Ecaller%7E0\tlive"),
     ] {
         assert!(encoded.contains(from), "{from}");
         assert!(decode_line(&encoded.replacen(from, to, 1)).is_err());
@@ -3002,7 +3012,7 @@ fn edit_history_and_padlock_commands_are_exact() {
         assert_eq!(
             encoded,
             format!(
-                "command\tprotocol=2.194\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
+                "command\tprotocol=2.195\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
             )
         );
         assert_eq!(decode_line(&encoded).unwrap(), message);
@@ -3011,7 +3021,7 @@ fn edit_history_and_padlock_commands_are_exact() {
 
 #[test]
 fn edit_commands_reject_out_of_contract_records() {
-    let prefix = "command\tprotocol=2.194\tid=a\tidempotency_key=k";
+    let prefix = "command\tprotocol=2.195\tid=a\tidempotency_key=k";
     for (tail, expected) in [
         (
             "\tpayload=undo\texpected_edit=0",
@@ -3336,7 +3346,7 @@ fn protocol_2_23_input_catalogue_commands_are_exact() {
         assert_eq!(
             encoded,
             format!(
-                "command\tprotocol=2.194\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
+                "command\tprotocol=2.195\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
             )
         );
         assert_eq!(decode_line(&encoded).unwrap(), message);
@@ -3346,7 +3356,7 @@ fn protocol_2_23_input_catalogue_commands_are_exact() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn input_catalogue_commands_reject_out_of_contract_records() {
-    let prefix = "command\tprotocol=2.194\tid=a\tidempotency_key=k";
+    let prefix = "command\tprotocol=2.195\tid=a\tidempotency_key=k";
     let invalid = |field: &'static str, value: &str| CodecError::InvalidField {
         field,
         value: value.to_owned(),
@@ -3534,7 +3544,7 @@ mod titles {
         WireTitleFieldId,
     };
 
-    const PREFIX: &str = "command\tprotocol=2.194\tid=a\tidempotency_key=k";
+    const PREFIX: &str = "command\tprotocol=2.195\tid=a\tidempotency_key=k";
 
     fn field(value: u128) -> WireTitleFieldId {
         WireTitleFieldId::new(NonZeroU128::new(value).unwrap())
@@ -3582,7 +3592,7 @@ mod titles {
 
     #[test]
     fn protocol_2_24_title_commands_are_exact() {
-        assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 194));
+        assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 195));
         let cases = [
             (
                 CommandPayload::SetTitleFields {
@@ -3636,7 +3646,7 @@ mod titles {
             assert_eq!(
                 encoded,
                 format!(
-                    "command\tprotocol=2.194\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
+                    "command\tprotocol=2.195\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
                 )
             );
             assert_eq!(decode_line(&encoded).unwrap(), message);
@@ -4500,7 +4510,7 @@ mod playlists {
         PlaylistRunState, PlaylistStart, PlaylistStateMessage, PlaylistTransitionKind,
     };
 
-    const PREFIX: &str = "command\tprotocol=2.194\tid=a\tidempotency_key=k";
+    const PREFIX: &str = "command\tprotocol=2.195\tid=a\tidempotency_key=k";
     const EVENT: &str = "event\tengine_id=engine-a\tstate_epoch=7\tlog_id=log-a\trevision=1842";
     const HISTORY: &str = "\tundo_depth=0\tredo_depth=0\n";
 
@@ -4542,7 +4552,7 @@ mod playlists {
 
     #[test]
     fn protocol_2_25_playlist_commands_are_exact() {
-        assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 194));
+        assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 195));
         let cases = [
             (
                 CommandPayload::SetPlaylist {
@@ -4614,7 +4624,7 @@ mod playlists {
             assert_eq!(
                 encoded,
                 format!(
-                    "command\tprotocol=2.194\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
+                    "command\tprotocol=2.195\tid=01K%3Atest\tidempotency_key=operator-7%3A01K{tail}"
                 )
             );
             assert_eq!(decode_line(&encoded).unwrap(), message);
@@ -4915,7 +4925,7 @@ mod playlists {
 
     #[test]
     fn protocol_2_26_playlist_state_is_exact_and_strict() {
-        assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 194));
+        assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 195));
         let message = playlist_state(
             sample_entries(),
             PlaylistRunState::Playing {
@@ -5221,10 +5231,10 @@ fn logical_outputs_round_trip_on_snapshot_commands_and_events() {
     assert_eq!(decode_line(&line).unwrap(), event);
 
     for malformed in [
-        "command\tprotocol=2.194\tid=x\tidempotency_key=x\tpayload=set_logical_output\tslot=0\toutput=8\tsource=program\toverlays=all\taudio=master\n",
-        "command\tprotocol=2.194\tid=x\tidempotency_key=x\tpayload=set_logical_output\tslot=2\toutput=8\tsource=mix%3A17\toverlays=all\taudio=master\n",
-        "command\tprotocol=2.194\tid=x\tidempotency_key=x\tpayload=set_logical_output\tslot=2\toutput=8\tsource=program\toverlays=channels%3A3%2F1\taudio=master\n",
-        "command\tprotocol=2.194\tid=x\tidempotency_key=x\tpayload=clear_logical_output\tslot=5\n",
+        "command\tprotocol=2.195\tid=x\tidempotency_key=x\tpayload=set_logical_output\tslot=0\toutput=8\tsource=program\toverlays=all\taudio=master\n",
+        "command\tprotocol=2.195\tid=x\tidempotency_key=x\tpayload=set_logical_output\tslot=2\toutput=8\tsource=mix%3A17\toverlays=all\taudio=master\n",
+        "command\tprotocol=2.195\tid=x\tidempotency_key=x\tpayload=set_logical_output\tslot=2\toutput=8\tsource=program\toverlays=channels%3A3%2F1\taudio=master\n",
+        "command\tprotocol=2.195\tid=x\tidempotency_key=x\tpayload=clear_logical_output\tslot=5\n",
     ] {
         assert!(decode_line(malformed).is_err(), "{malformed}");
     }

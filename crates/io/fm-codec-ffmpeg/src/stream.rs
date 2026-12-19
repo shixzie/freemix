@@ -73,7 +73,8 @@
 //! [`Streamer`] should be started at all. Also out of scope: per-output wiring
 //! into the engine, hardware encoders, and TLS certificate policy (`rtmps://`
 //! uses the child's default trust configuration). An `srt://` destination
-//! connects in caller mode; [`SrtOptions`] sets its send latency and optional
+//! connects as a caller, listens for a caller, or meets its peer in
+//! rendezvous mode; [`SrtOptions`] sets the mode, send latency, and optional
 //! AES passphrase, and the key length is libsrt's default.
 
 use std::collections::VecDeque;
@@ -89,6 +90,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use fm_frame::SequenceNumber;
+use fm_types::network_stream::StreamMode;
 use fm_types::{Channel, ChannelLayout};
 
 use crate::record::PROBE_SIZE;
@@ -697,10 +699,12 @@ impl fmt::Display for SrtOptionsError {
 
 impl std::error::Error for SrtOptionsError {}
 
-/// Caller-mode options of one `srt://` destination: the send latency and an
-/// optional AES encryption passphrase, a secret `Debug` never renders.
+/// Connection options of one `srt://` destination: the libsrt mode
+/// (`caller`, `listener`, or `rendezvous`), send latency, and an optional AES
+/// encryption passphrase, a secret `Debug` never renders.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SrtOptions {
+    mode: StreamMode,
     latency_ms: u32,
     passphrase: Option<String>,
 }
@@ -722,9 +726,23 @@ impl SrtOptions {
             return Err(SrtOptionsError::Passphrase);
         }
         Ok(Self {
+            mode: StreamMode::Caller,
             latency_ms,
             passphrase: passphrase.map(str::to_owned),
         })
+    }
+
+    /// The same options in `mode` (`caller`, `listener`, or `rendezvous`).
+    #[must_use]
+    pub const fn with_mode(mut self, mode: StreamMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// The libsrt connection mode.
+    #[must_use]
+    pub const fn mode(&self) -> StreamMode {
+        self.mode
     }
 
     /// The send latency, in milliseconds.
@@ -739,14 +757,14 @@ impl SrtOptions {
         self.passphrase.is_some()
     }
 
-    /// The caller-mode protocol options placed before the output URL.
+    /// The SRT protocol options placed before the output URL.
     ///
     /// On Unix the passphrase is never among them: the child reads it from
     /// a preset on its stdin ([`Self::preset`]), so it stays out of argv.
     fn args(&self) -> Vec<String> {
         let mut values = vec![
             "-mode".to_owned(),
-            "caller".to_owned(),
+            self.mode.token().to_owned(),
             // libsrt takes its latency in microseconds.
             "-latency".to_owned(),
             (u64::from(self.latency_ms) * 1_000).to_string(),
@@ -913,6 +931,7 @@ impl fmt::Debug for SrtOptions {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("SrtOptions")
+            .field("mode", &self.mode)
             .field("latency_ms", &self.latency_ms)
             .field(
                 "passphrase",
@@ -4210,8 +4229,43 @@ mod tests {
         assert!(text.iter().any(|argument| argument == "120000"));
 
         let options = SrtOptions::new(250, Some(PASSPHRASE)).unwrap();
+        assert_eq!(options.mode(), fm_types::network_stream::StreamMode::Caller);
         assert!(!format!("{options:?}").contains(PASSPHRASE));
         assert!(!format!("{srt:?}").contains(PASSPHRASE));
+        // Protocol 2.195: listener and rendezvous travel as libsrt's -mode.
+        for (mode, token) in [
+            (fm_types::network_stream::StreamMode::Listener, "listener"),
+            (
+                fm_types::network_stream::StreamMode::Rendezvous,
+                "rendezvous",
+            ),
+        ] {
+            let options = SrtOptions::new(250, Some(PASSPHRASE))
+                .unwrap()
+                .with_mode(mode);
+            assert_eq!(options.mode(), mode);
+            assert_eq!(options.latency_ms(), 250);
+            assert!(options.is_encrypted());
+            assert!(!format!("{options:?}").contains(PASSPHRASE));
+            assert!(format!("{options:?}").contains(&format!("mode: {mode:?}")));
+            srt.srt = Some(options);
+            let text = command_args(&srt, "stereo", &inputs)
+                .into_iter()
+                .map(|argument| argument.into_string().unwrap())
+                .collect::<Vec<_>>();
+            let mode_at = text
+                .iter()
+                .position(|argument| argument == "-mode")
+                .expect("-mode option");
+            assert_eq!(text[mode_at + 1], token);
+            assert!(text.iter().any(|argument| argument == "250000"));
+            assert!(text.iter().all(|argument| !argument.contains(PASSPHRASE)));
+            assert_eq!(
+                output_preset(&srt),
+                Some(format!("streamid=abcd1234\npassphrase={PASSPHRASE}\n"))
+            );
+        }
+        srt.srt = Some(SrtOptions::new(250, Some(PASSPHRASE)).unwrap());
         assert_eq!(SrtOptions::new(19, None), Err(SrtOptionsError::Latency));
         assert_eq!(SrtOptions::new(8_001, None), Err(SrtOptionsError::Latency));
         for bad in ["short", "has space inside", &"p".repeat(80)] {

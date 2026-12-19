@@ -533,6 +533,15 @@ fn write_stream_targets(output: &mut String, project: &fm_model::Project) {
             Some(latency) => write!(output, "{latency}").expect("writing to a string cannot fail"),
             None => output.push_str("null"),
         }
+        output.push_str(",\n        \"srt_mode\": ");
+        match target.srt_mode() {
+            Some(mode) => {
+                output.push('"');
+                output.push_str(mode.token());
+                output.push('"');
+            }
+            None => output.push_str("null"),
+        }
         // The SRT passphrase shares the stream key's trust model: written in
         // the clear here and nowhere else.
         output.push_str(",\n        \"srt_passphrase\": ");

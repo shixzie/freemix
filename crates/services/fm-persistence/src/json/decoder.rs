@@ -1103,6 +1103,16 @@ fn parse_stream_target(value: Value) -> Result<StreamTarget, DecodeError> {
         };
         u32::try_from(value).map_err(|_| syntax("field `srt_latency_ms` exceeds u32".to_owned()))
     })?;
+    let srt_mode = parse_optional(object.take("srt_mode")?, |value| {
+        let Value::String(value) = value else {
+            return Err(syntax(
+                "field `srt_mode` must be a string or null".to_owned(),
+            ));
+        };
+        fm_types::network_stream::StreamMode::from_token(&value).ok_or_else(|| {
+            syntax("field `srt_mode` must be caller, listener, or rendezvous".to_owned())
+        })
+    })?;
     let srt_passphrase = object
         .optional_string("srt_passphrase")?
         .map(|secret| {
@@ -1111,10 +1121,15 @@ fn parse_stream_target(value: Value) -> Result<StreamTarget, DecodeError> {
         })
         .transpose()?;
     object.finish()?;
-    // SRT carries its latency exactly, and nothing else carries one.
+    // SRT carries its latency and mode exactly, and nothing else carries them.
     if srt_latency_ms.is_some() != (protocol == StreamProtocol::Srt) {
         return Err(syntax(
             "field `srt_latency_ms` must be a number for SRT and null otherwise".to_owned(),
+        ));
+    }
+    if srt_mode.is_some() != (protocol == StreamProtocol::Srt) {
+        return Err(syntax(
+            "field `srt_mode` must be a string for SRT and null otherwise".to_owned(),
         ));
     }
     let target = StreamTarget::new(id, name, protocol, endpoint, key, output)
@@ -1127,6 +1142,10 @@ fn parse_stream_target(value: Value) -> Result<StreamTarget, DecodeError> {
         .with_ladder(ladder)
         .and_then(|target| match srt_latency_ms {
             Some(latency) => target.with_srt_latency_ms(latency),
+            None => Ok(target),
+        })
+        .and_then(|target| match srt_mode {
+            Some(mode) => target.with_srt_mode(mode),
             None => Ok(target),
         })
         .and_then(|target| target.with_srt_passphrase(srt_passphrase))

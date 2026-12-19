@@ -14,6 +14,11 @@
 //! nothing here muxes or serves a rendition. RTMP/RTMPS/SRT publish one
 //! rendition and refuse a ladder.
 //!
+//! An SRT destination carries its send latency, connection mode (`caller`,
+//! `listener`, or `rendezvous`), and optional AES passphrase. The mode is a
+//! destination option (Protocol 2.195), not part of the URL; it is carried
+//! like the latency and redacted with the passphrase in `Debug`.
+//!
 //! # The stream key is a secret
 //!
 //! [`StreamKey`] never renders its value. `Debug` shows `StreamKey(****)`, it
@@ -52,6 +57,7 @@
 use core::{fmt, num::NonZeroU128};
 
 use fm_types::OutputId;
+use fm_types::network_stream::StreamMode;
 
 use crate::StartupPolicy;
 
@@ -994,7 +1000,7 @@ pub enum StreamTargetError {
     /// The endpoint does not satisfy the destination protocol's endpoint
     /// rules, for example an RTMP `host/application` endpoint on SRT or HLS.
     EndpointProtocolMismatch,
-    /// An SRT latency or passphrase on a protocol other than SRT.
+    /// An SRT latency, mode, or passphrase on a protocol other than SRT.
     SrtOptionsNotAllowed,
     /// An SRT latency outside [`MIN_STREAM_SRT_LATENCY_MS`] through
     /// [`MAX_STREAM_SRT_LATENCY_MS`].
@@ -1072,6 +1078,8 @@ pub struct StreamTarget {
     srt_latency_ms: Option<u32>,
     /// SRT encryption passphrase; only SRT may carry one.
     srt_passphrase: Option<SrtPassphrase>,
+    /// SRT connection mode; `Some` exactly for SRT (Protocol 2.195).
+    srt_mode: Option<StreamMode>,
     output: OutputId,
 }
 
@@ -1137,6 +1145,7 @@ impl StreamTarget {
             srt_latency_ms: (protocol == StreamProtocol::Srt)
                 .then_some(DEFAULT_STREAM_SRT_LATENCY_MS),
             srt_passphrase: None,
+            srt_mode: (protocol == StreamProtocol::Srt).then_some(StreamMode::Caller),
             output,
         })
     }
@@ -1173,6 +1182,20 @@ impl StreamTarget {
             return Err(StreamTargetError::SrtOptionsNotAllowed);
         }
         self.srt_passphrase = passphrase;
+        Ok(self)
+    }
+
+    /// Sets how an SRT destination connects to its peer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamTargetError::SrtOptionsNotAllowed`] on a protocol other
+    /// than SRT.
+    pub fn with_srt_mode(mut self, mode: StreamMode) -> Result<Self, StreamTargetError> {
+        if self.protocol != StreamProtocol::Srt {
+            return Err(StreamTargetError::SrtOptionsNotAllowed);
+        }
+        self.srt_mode = Some(mode);
         Ok(self)
     }
 
@@ -1302,6 +1325,7 @@ impl StreamTarget {
         candidate.reconnect = self.reconnect;
         candidate.srt_latency_ms = self.srt_latency_ms;
         candidate.srt_passphrase.clone_from(&self.srt_passphrase);
+        candidate.srt_mode = self.srt_mode;
         *self = candidate;
         Ok(())
     }
@@ -1386,6 +1410,12 @@ impl StreamTarget {
     #[must_use]
     pub const fn srt_latency_ms(&self) -> Option<u32> {
         self.srt_latency_ms
+    }
+
+    /// The SRT connection mode, `Some` exactly for SRT.
+    #[must_use]
+    pub const fn srt_mode(&self) -> Option<StreamMode> {
+        self.srt_mode
     }
 
     /// The SRT encryption passphrase, when one is stored. Reading its value
@@ -1486,6 +1516,7 @@ impl fmt::Debug for StreamTarget {
             .field("startup", &self.startup)
             .field("reconnect", &self.reconnect)
             .field("srt_latency_ms", &self.srt_latency_ms)
+            .field("srt_mode", &self.srt_mode)
             .field("srt_passphrase", &self.srt_passphrase)
             .field("output", &self.output)
             .finish_non_exhaustive()

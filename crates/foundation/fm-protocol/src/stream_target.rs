@@ -1,5 +1,5 @@
-//! Configured stream destinations on the wire (Protocols 2.52, 2.54, and
-//! 2.122, OR-006, OR-009).
+//! Configured stream destinations on the wire (Protocols 2.52, 2.54, 2.122,
+//! and 2.195, OR-006, OR-009).
 //!
 //! A destination's authored configuration travels without its stream key:
 //! [`StreamTargetEntry::has_key`] says only whether one is stored, and an
@@ -14,6 +14,8 @@
 //! this foundation crate cannot depend on) so that an out-of-range value is
 //! refused at the codec instead of at the engine; the engine still validates
 //! every edit against the model.
+
+use fm_types::network_stream::StreamMode;
 
 use crate::{WireOutputId, WireStreamTargetId};
 
@@ -148,6 +150,8 @@ pub struct StreamTargetConfig {
     pub reconnect: StreamReconnect,
     /// The SRT send latency in milliseconds: `Some` exactly for SRT (2.54).
     pub srt_latency_ms: Option<u32>,
+    /// The SRT connection mode: `Some` exactly for SRT (2.195).
+    pub srt_mode: Option<StreamMode>,
 }
 
 fn endpoint_is_valid(endpoint: &str) -> bool {
@@ -170,13 +174,14 @@ impl StreamTargetConfig {
             && (MIN_STREAM_TARGET_BITRATE_KBPS..=MAX_STREAM_TARGET_BITRATE_KBPS)
                 .contains(&self.video_bitrate_kbps)
             && self.reconnect.is_valid()
-            && match self.srt_latency_ms {
-                Some(latency) => {
+            && match (self.srt_latency_ms, self.srt_mode) {
+                (Some(latency), Some(_)) => {
                     self.protocol == StreamTargetProtocol::Srt
                         && (MIN_STREAM_TARGET_SRT_LATENCY_MS..=MAX_STREAM_TARGET_SRT_LATENCY_MS)
                             .contains(&latency)
                 }
-                None => self.protocol != StreamTargetProtocol::Srt,
+                (None, None) => self.protocol != StreamTargetProtocol::Srt,
+                _ => false,
             }
     }
 

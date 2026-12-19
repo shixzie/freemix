@@ -26,7 +26,8 @@ use fm_protocol::{
     MAX_STREAM_TARGET_ENDPOINT_BYTES, MAX_STREAM_TARGET_KEY_BYTES, MAX_STREAM_TARGET_NAME_BYTES,
     MAX_STREAM_TARGET_PASSPHRASE_BYTES, MAX_STREAM_TARGET_SRT_LATENCY_MS, MAX_STREAM_TARGETS,
     MIN_STREAM_RECONNECT_DELAY_MS, MIN_STREAM_TARGET_BITRATE_KBPS,
-    MIN_STREAM_TARGET_SRT_LATENCY_MS, StreamTargetProtocol, WireOutputId, WireStreamTargetId,
+    MIN_STREAM_TARGET_SRT_LATENCY_MS, StreamMode, StreamTargetProtocol, WireOutputId,
+    WireStreamTargetId,
 };
 
 use crate::gating::Hint;
@@ -692,6 +693,35 @@ fn draw_srt_fields(
             );
         });
     hint_slot(ui, field_hint(l, problem, TargetField::Latency, None));
+    sub_label(ui, l, Msg::NsMode);
+    ui.horizontal(|ui| {
+        for (mode, label, hover) in [
+            (
+                StreamMode::Caller,
+                Msg::NsModeCaller,
+                Msg::StreamFieldModeCallerHover,
+            ),
+            (
+                StreamMode::Listener,
+                Msg::NsModeListener,
+                Msg::StreamFieldModeListenerHover,
+            ),
+            (
+                StreamMode::Rendezvous,
+                Msg::NsModeRendezvous,
+                Msg::StreamFieldModeRendezvousHover,
+            ),
+        ] {
+            let selected = draft.srt_mode == mode;
+            if ui
+                .add(kind_key(l.text(label), selected).min_size(Vec2::new(104.0, 26.0)))
+                .on_hover_text(l.text(hover))
+                .clicked()
+            {
+                draft.srt_mode = mode;
+            }
+        }
+    });
     ui.checkbox(&mut draft.encrypt, l.text(Msg::StreamFieldEncrypt))
         .on_hover_text(l.text(Msg::StreamFieldEncryptHover));
     sub_label(ui, l, Msg::NsPassphrase);
@@ -1172,6 +1202,7 @@ pub(crate) mod tests {
                 reconnect: StreamReconnect::DEFAULT,
                 srt_latency_ms: (protocol == StreamTargetProtocol::Srt)
                     .then_some(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS),
+                srt_mode: (protocol == StreamTargetProtocol::Srt).then_some(StreamMode::Caller),
             },
             has_key: protocol.carries_key(),
             ladder_rungs: 0,
@@ -1804,6 +1835,13 @@ pub(crate) mod tests {
             config.srt_latency_ms,
             Some(DEFAULT_STREAM_TARGET_SRT_LATENCY_MS)
         );
+        assert_eq!(config.srt_mode, Some(StreamMode::Caller));
+        draft.srt_mode = StreamMode::Listener;
+        assert_eq!(
+            check(&draft).unwrap().0.srt_mode,
+            Some(StreamMode::Listener)
+        );
+        draft.srt_mode = StreamMode::Caller;
         assert_eq!(draft.passphrase_edit(), Ok(SecretEdit::Keep));
         draft.srt_latency_ms = 19;
         assert_eq!(check(&draft).unwrap_err().field, TargetField::Latency);
@@ -1829,12 +1867,26 @@ pub(crate) mod tests {
         draft.set_protocol(StreamTargetProtocol::Rtmp);
         draft.endpoint = "ingest.example/live".into();
         assert_eq!(draft.passphrase, "");
-        assert_eq!(check(&draft).unwrap().0.srt_latency_ms, None);
+        assert_eq!(draft.srt_mode, StreamMode::Caller);
+        let (config, _) = check(&draft).unwrap();
+        assert_eq!(config.srt_latency_ms, None);
+        assert_eq!(config.srt_mode, None);
 
-        // Editing an encrypted SRT destination.
+        // Editing an encrypted SRT rendezvous destination keeps its mode
+        // unless another one is chosen.
         let mut stored = entry(1, "Relay", StreamTargetProtocol::Srt);
         stored.has_passphrase = true;
+        stored.config.srt_mode = Some(StreamMode::Rendezvous);
+        let mut mode_draft = TargetDraft::edit(&stored);
+        assert_eq!(mode_draft.srt_mode, StreamMode::Rendezvous);
         let state = fixture(core::slice::from_ref(&stored));
+        assert_eq!(submission(&mode_draft, &state), Err(Blocked::Unchanged));
+        mode_draft.srt_mode = StreamMode::Listener;
+        let Ok(StudioIntent::SetStreamTarget { config, .. }) = submission(&mode_draft, &state)
+        else {
+            panic!("changing the SRT mode submits");
+        };
+        assert_eq!(config.srt_mode, Some(StreamMode::Listener));
         let mut draft = TargetDraft::edit(&stored);
         assert!(draft.encrypt);
         assert_eq!(submission(&draft, &state), Err(Blocked::Unchanged));

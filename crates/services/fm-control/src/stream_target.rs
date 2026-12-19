@@ -91,6 +91,7 @@ pub(super) fn engine_command(show: &ShowState, payload: &CommandPayload) -> Opti
                     reconnect_max_attempts: config.reconnect.max_attempts,
                     ladder: current.and_then(StreamTarget::ladder).cloned(),
                     srt_latency_ms: config.srt_latency_ms,
+                    srt_mode: config.srt_mode,
                     // A kept passphrase does not survive a move off SRT; a
                     // new one on another protocol is refused by the engine.
                     srt_passphrase: match srt_passphrase {
@@ -128,6 +129,7 @@ pub(crate) fn wire_config(target: &StreamTarget) -> StreamTargetConfig {
             max_attempts: reconnect.max_attempts(),
         },
         srt_latency_ms: target.srt_latency_ms(),
+        srt_mode: target.srt_mode(),
     }
 }
 
@@ -174,6 +176,7 @@ pub(super) fn wire_edit_payload(command: &EngineCommand) -> Option<CommandPayloa
                     max_attempts: spec.reconnect_max_attempts,
                 },
                 srt_latency_ms: spec.srt_latency_ms,
+                srt_mode: spec.srt_mode,
             }),
             stream_key: SecretEdit::exact(spec.key.as_deref()),
             srt_passphrase: SecretEdit::exact(spec.srt_passphrase.as_deref()),

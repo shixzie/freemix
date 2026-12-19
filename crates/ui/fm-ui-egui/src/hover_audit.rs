@@ -1180,6 +1180,7 @@ fn stream_target_entries() -> Vec<fm_protocol::StreamTargetEntry> {
                 video_bitrate_kbps: 6_000,
                 reconnect: StreamReconnect::DEFAULT,
                 srt_latency_ms: None,
+                srt_mode: None,
             },
             has_key: false,
             ladder_rungs: 3,
@@ -1200,6 +1201,7 @@ fn stream_target_entries() -> Vec<fm_protocol::StreamTargetEntry> {
                     ..StreamReconnect::DEFAULT
                 },
                 srt_latency_ms: None,
+                srt_mode: None,
             },
             has_key: true,
             ladder_rungs: 0,

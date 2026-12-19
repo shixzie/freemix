@@ -83,10 +83,10 @@ fn crawl_text_and_state_round_trip() {
 #[test]
 fn malformed_crawl_records_are_refused() {
     for line in [
-        "command\tprotocol=2.194\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=set_texts\ttexts=!!!\n",
-        "command\tprotocol=2.194\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=unknown\n",
-        "crawl_state_response\tprotocol=2.194\trequest_id=r\tinput=9\tframe=01\tdistance_px=0\tcrawl_texts=\n",
-        "crawl_state_response\tprotocol=2.194\trequest_id=r\tinput=9\tframe=0\tdistance_px=0\tcrawl_texts=\textra=1\n",
+        "command\tprotocol=2.195\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=set_texts\ttexts=!!!\n",
+        "command\tprotocol=2.195\tid=a\tidempotency_key=k\tpayload=crawl\tinput=9\taction=unknown\n",
+        "crawl_state_response\tprotocol=2.195\trequest_id=r\tinput=9\tframe=01\tdistance_px=0\tcrawl_texts=\n",
+        "crawl_state_response\tprotocol=2.195\trequest_id=r\tinput=9\tframe=0\tdistance_px=0\tcrawl_texts=\textra=1\n",
     ] {
         assert!(decode_line(line).is_err(), "{line:?}");
     }

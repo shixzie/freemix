@@ -36,12 +36,12 @@ fn response(kind: ProjectSwitchKind, target_bundle: &str) -> WireMessage {
 
 #[test]
 fn project_switch_requests_and_responses_round_trip_exactly() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 194));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 195));
     let reload = request(ProjectSwitchOperation::Reload);
     let line = encode_line(&reload).unwrap();
     assert_eq!(
         line,
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=reload\n"
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=reload\n"
     );
     assert_eq!(decode_line(&line).unwrap(), reload);
 
@@ -71,12 +71,12 @@ fn project_switch_requests_and_responses_round_trip_exactly() {
     });
     assert_eq!(
         encode_line(&open).unwrap(),
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=open\tbundle=%2Ftmp%2Fnext.freemix\n"
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=open\tbundle=%2Ftmp%2Fnext.freemix\n"
     );
     let response = response(ProjectSwitchKind::Open, "/tmp/next.freemix");
     assert_eq!(
         encode_line(&response).unwrap(),
-        "project_switch_response\tprotocol=2.194\trequest_id=switch-1\toperation=open\ttarget_bundle=%2Ftmp%2Fnext.freemix\tengine_id=project-42\tproject_id=42\tstate_epoch=7\tlog_id=project-42-log\ttarget_revision=12\n"
+        "project_switch_response\tprotocol=2.195\trequest_id=switch-1\toperation=open\ttarget_bundle=%2Ftmp%2Fnext.freemix\tengine_id=project-42\tproject_id=42\tstate_epoch=7\tlog_id=project-42-log\ttarget_revision=12\n"
     );
 }
 
@@ -111,22 +111,22 @@ fn project_switch_tokens_are_exact() {
 #[test]
 fn project_switch_requests_refuse_missing_unknown_or_invalid_fields() {
     let valid =
-        "protocol=2.194\trequest_id=switch-1\toperation=open\tbundle=%2Ftmp%2Fnext.freemix\n";
+        "protocol=2.195\trequest_id=switch-1\toperation=open\tbundle=%2Ftmp%2Fnext.freemix\n";
     assert!(decode_line(&format!("project_switch_request\t{valid}")).is_ok());
     let long_path = format!("/{}", "x".repeat(MAX_PROJECT_BUNDLE_PATH_BYTES));
     for bad in [
         "project_switch_request\trequest_id=switch-1\toperation=reload\n".to_owned(),
-        "project_switch_request\tprotocol=2.194\toperation=reload\n".to_owned(),
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\n".to_owned(),
-        "project_switch_request\tprotocol=2.194\trequest_id=bad id\toperation=reload\n"
+        "project_switch_request\tprotocol=2.195\toperation=reload\n".to_owned(),
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\n".to_owned(),
+        "project_switch_request\tprotocol=2.195\trequest_id=bad id\toperation=reload\n"
             .to_owned(),
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=swap\n".to_owned(),
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=open\n".to_owned(),
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=reload\tbundle=%2Ftmp%2Fnext.freemix\n".to_owned(),
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=open\tbundle=relative\n".to_owned(),
-        "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=open\tbundle=%2Ftmp%2Fa%00\n".to_owned(),
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=swap\n".to_owned(),
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=open\n".to_owned(),
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=reload\tbundle=%2Ftmp%2Fnext.freemix\n".to_owned(),
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=open\tbundle=relative\n".to_owned(),
+        "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=open\tbundle=%2Ftmp%2Fa%00\n".to_owned(),
         format!(
-            "project_switch_request\tprotocol=2.194\trequest_id=switch-1\toperation=open\tbundle={long_path}\n"
+            "project_switch_request\tprotocol=2.195\trequest_id=switch-1\toperation=open\tbundle={long_path}\n"
         ),
         format!("project_switch_request\t{valid}").trim_end_matches('\n').to_owned() + "\textra=1\n",
     ] {
@@ -138,12 +138,12 @@ fn project_switch_requests_refuse_missing_unknown_or_invalid_fields() {
 fn project_switch_responses_refuse_missing_unknown_or_invalid_fields() {
     let identity = "engine_id=project-42\tproject_id=42\tstate_epoch=7\tlog_id=project-42-log";
     let valid = format!(
-        "project_switch_response\tprotocol=2.194\trequest_id=switch-1\toperation=reload\ttarget_bundle=%2Ftmp%2Fserved.freemix\t{identity}\ttarget_revision=12\n"
+        "project_switch_response\tprotocol=2.195\trequest_id=switch-1\toperation=reload\ttarget_bundle=%2Ftmp%2Fserved.freemix\t{identity}\ttarget_revision=12\n"
     );
     assert!(decode_line(&valid).is_ok());
     let replace = |old: &str, new: &str| valid.replacen(old, new, 1);
     for bad in [
-        replace("protocol=2.194\t", ""),
+        replace("protocol=2.195\t", ""),
         replace("request_id=switch-1\t", ""),
         replace("operation=reload\t", ""),
         replace("operation=reload", "operation=swap"),

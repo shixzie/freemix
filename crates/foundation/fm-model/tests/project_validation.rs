@@ -19,6 +19,7 @@ use fm_model::{
     StreamTargetError, StreamTargetId, StreamVideoBitrateError, ValidationError,
     ValidationErrorKind,
 };
+use fm_types::network_stream::StreamMode;
 use fm_types::{
     AudioFormat, BusId, ChannelLayout, ColorMetadata, FrameRate, InputId, MAX_INPUT_NAME_BYTES,
     OutputId, PixelFormat, ProjectId, SampleFormat, SampleRate, ScanMode, SceneId, VideoDimensions,
@@ -1316,6 +1317,65 @@ fn srt_endpoints_take_host_port_only_and_recompose_through_a_streamid_query() {
     assert_eq!(
         StreamEndpoint::parse("ingest.example.test:9710"),
         Err(StreamEndpointError::MissingApplicationPath)
+    );
+}
+
+#[test]
+fn srt_destinations_author_caller_listener_and_rendezvous_modes() {
+    let endpoint = StreamEndpoint::parse_url("srt://ingest.example.test:9710")
+        .unwrap()
+        .1;
+    let target = StreamTarget::new(
+        stream_target_id(7),
+        "SRT relay".to_owned(),
+        StreamProtocol::Srt,
+        endpoint.clone(),
+        Some(StreamKey::parse("srt-live-9f3c-key").unwrap()),
+        output_id(1),
+    )
+    .unwrap();
+    assert_eq!(target.srt_mode(), Some(StreamMode::Caller));
+    assert_eq!(target.srt_latency_ms(), Some(120));
+    for mode in [
+        StreamMode::Caller,
+        StreamMode::Listener,
+        StreamMode::Rendezvous,
+    ] {
+        let target = target.clone().with_srt_mode(mode).unwrap();
+        assert_eq!(target.srt_mode(), Some(mode));
+        assert!(format!("{target:?}").contains(&format!("srt_mode: Some({mode:?})")));
+        let mut exported = target.clone();
+        exported
+            .apply_exported(
+                "SRT exported".to_owned(),
+                endpoint.clone(),
+                None,
+                StartupPolicy::ReconcileDesiredState,
+                8_000,
+                output_id(1),
+            )
+            .unwrap();
+        assert_eq!(exported.srt_mode(), Some(mode));
+    }
+    let rtmp = stream_target(8, "RTMP", output_id(1));
+    assert_eq!(rtmp.srt_mode(), None);
+    assert_eq!(
+        rtmp.clone().with_srt_mode(StreamMode::Listener),
+        Err(StreamTargetError::SrtOptionsNotAllowed)
+    );
+    let hls = StreamTarget::new(
+        stream_target_id(9),
+        "HLS".to_owned(),
+        StreamProtocol::Hls,
+        StreamEndpoint::parse_for(StreamProtocol::Hls, "/var/lib/freemix/live").unwrap(),
+        None,
+        output_id(1),
+    )
+    .unwrap();
+    assert_eq!(hls.srt_mode(), None);
+    assert_eq!(
+        hls.with_srt_mode(StreamMode::Rendezvous),
+        Err(StreamTargetError::SrtOptionsNotAllowed)
     );
 }
 

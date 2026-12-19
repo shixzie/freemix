@@ -1,10 +1,11 @@
-//! Stream destination codec (Protocols 2.52 and 2.54, OR-006).
+//! Stream destination codec (Protocols 2.52, 2.54, and 2.195, OR-006).
 //!
 //! * A configuration is the fields `name`, `stream_protocol` (`rtmp`, `rtmps`,
 //!   `srt`, `hls`, `omt`), `endpoint`, optional `backup_endpoint`, `output`,
 //!   `startup` (`stopped` or `reconcile`), `video_bitrate_kbps`,
-//!   `reconnect` (`<initial ms>:<max ms>:<attempts or none>`), and
-//!   `srt_latency_ms` (2.54), present exactly for SRT.
+//!   `reconnect` (`<initial ms>:<max ms>:<attempts or none>`),
+//!   `srt_latency_ms` (2.54), and `srt_mode` (2.195), the last two present
+//!   exactly for SRT.
 //! * `stream_target_set` carries `target`, a configuration, an optional
 //!   `stream_key` and (2.54) `srt_passphrase`: absent keeps the stored
 //!   secret, empty clears it, and any other value replaces it. `***` is
@@ -12,7 +13,7 @@
 //!   (2.54, `0..5`) places the destination at that index of the authored
 //!   list.
 //! * `stream_targets` (snapshot) is a comma-separated list of
-//!   `<target>~<name>~<protocol>~<endpoint>~<backup>~<output>~<startup>~<kbps>~<reconnect>~<has_key 0|1>~<ladder rungs>~<srt latency ms or empty>~<has_passphrase 0|1>`
+//!   `<target>~<name>~<protocol>~<endpoint>~<backup>~<output>~<startup>~<kbps>~<reconnect>~<has_key 0|1>~<ladder rungs>~<srt latency ms or empty>~<srt mode or empty>~<has_passphrase 0|1>`
 //!   in authored order, with text percent-escaped and an empty backup for
 //!   none.
 //! * `stream_target_changed` carries `target`, `configured` (`0|1`), the
@@ -23,6 +24,8 @@
 //! one is reported as `***`.
 
 use core::num::NonZeroU128;
+
+use fm_types::network_stream::StreamMode;
 
 use crate::display_output::invalid;
 use crate::{
@@ -152,6 +155,9 @@ pub(super) fn encode_config(
     if let Some(latency) = config.srt_latency_ms {
         push("srt_latency_ms", latency.to_string())?;
     }
+    if let Some(mode) = config.srt_mode {
+        push("srt_mode", mode.token().to_owned())?;
+    }
     Ok(())
 }
 
@@ -176,6 +182,10 @@ pub(super) fn decode_config(
         srt_latency_ms: fields
             .optional("srt_latency_ms")
             .map(|value| parse_u32("srt_latency_ms", &value))
+            .transpose()?,
+        srt_mode: fields
+            .optional("srt_mode")
+            .map(|value| StreamMode::from_token(&value).ok_or_else(|| invalid("srt_mode", value)))
             .transpose()?,
     };
     check_config(&config)?;
@@ -364,7 +374,7 @@ pub(super) fn encode_entries(entries: &[StreamTargetEntry]) -> Result<String, Co
         check_entry(entry)?;
         let config = &entry.config;
         items.push(format!(
-            "{}~{}~{}~{}~{}~{}~{}~{}~{}~{}~{}~{}~{}",
+            "{}~{}~{}~{}~{}~{}~{}~{}~{}~{}~{}~{}~{}~{}",
             entry.target,
             escape_bounded(&config.name)?,
             config.protocol.token(),
@@ -382,6 +392,9 @@ pub(super) fn encode_entries(entries: &[StreamTargetEntry]) -> Result<String, Co
             config
                 .srt_latency_ms
                 .map_or_else(String::new, |latency| latency.to_string()),
+            config
+                .srt_mode
+                .map_or_else(String::new, |mode| mode.token().to_owned()),
             u8::from(entry.has_passphrase),
         ));
     }
@@ -414,6 +427,7 @@ pub(super) fn decode_entries(value: &str) -> Result<Vec<StreamTargetEntry>, Code
             has_key,
             ladder,
             srt_latency,
+            srt_mode,
             has_passphrase,
         ] = parts.as_slice()
         else {
@@ -438,6 +452,11 @@ pub(super) fn decode_entries(value: &str) -> Result<Vec<StreamTargetEntry>, Code
                     None
                 } else {
                     Some(parse_u32("stream_targets", srt_latency)?)
+                },
+                srt_mode: if srt_mode.is_empty() {
+                    None
+                } else {
+                    Some(StreamMode::from_token(srt_mode).ok_or_else(error)?)
                 },
             },
             has_key: parse_flag("stream_targets", has_key)?,

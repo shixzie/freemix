@@ -38,7 +38,7 @@ fn request(operation: TitleRowCursorOperation) -> WireMessage {
 
 #[test]
 fn title_row_cursor_requests_round_trip() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 194));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 195));
     let operations = [
         TitleRowCursorOperation::Load {
             rows: vec![row("Ada", "1"), row("Bo", "2")],
@@ -107,7 +107,7 @@ fn title_row_cursor_responses_round_trip() {
     });
     let line = encode_line(&loaded).unwrap();
     assert!(
-        line.starts_with("title_row_cursor_response\tprotocol=2.194\trequest_id=cursor-1\t"),
+        line.starts_with("title_row_cursor_response\tprotocol=2.195\trequest_id=cursor-1\t"),
         "{line}"
     );
     assert_eq!(decode_line(&line).unwrap(), loaded);
@@ -144,20 +144,20 @@ fn title_row_cursor_responses_round_trip() {
 
 #[test]
 fn malformed_title_row_cursor_records_are_refused() {
-    let base_load = "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=load";
+    let base_load = "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=load";
     for line in [
         format!("{base_load}\tedge=nope\trows=\n"),
         format!("{base_load}\tedge=stop\trows=!!!\n"),
         format!("{base_load}\tedge=stop\trows=invalid\n"),
         format!("{base_load}\tedge=stop\n"),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=navigate\tnavigation=sideways\n".into(),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=navigate\tnavigation=index\n".into(),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=navigate\tnavigation=index\tindex=01\n".into(),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=select_where\tkey=\tvalue=x\n".into(),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=stage\tpolicy=nope\n".into(),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=bind\tbase_revision=01\trequire=off_air\tkeep_live=0\n".into(),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=bind\tbase_revision=1\trequire=maybe\tkeep_live=0\n".into(),
-        "title_row_cursor_request\tprotocol=2.194\trequest_id=r\tinput=9\taction=status\textra=1\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=navigate\tnavigation=sideways\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=navigate\tnavigation=index\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=navigate\tnavigation=index\tindex=01\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=select_where\tkey=\tvalue=x\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=stage\tpolicy=nope\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=bind\tbase_revision=01\trequire=off_air\tkeep_live=0\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=bind\tbase_revision=1\trequire=maybe\tkeep_live=0\n".into(),
+        "title_row_cursor_request\tprotocol=2.195\trequest_id=r\tinput=9\taction=status\textra=1\n".into(),
     ] {
         assert!(decode_line(&line).is_err(), "{line:?}");
     }
@@ -174,14 +174,14 @@ fn malformed_title_row_cursor_records_are_refused() {
     });
     assert!(encode_line(&too_many).is_err());
 
-    let base = "title_row_cursor_response\tprotocol=2.194\trequest_id=r\tinput=9\tedge=stop";
+    let base = "title_row_cursor_response\tprotocol=2.195\trequest_id=r\tinput=9\tedge=stop";
     for line in [
         format!("{base}\tloaded=0\trows=1\trow=\n"),
         format!("{base}\tloaded=1\trows=2\tselected=2\trow=QQ5zY29yZQ\n"),
         format!("{base}\tloaded=1\trows=2\tselected=0\trow=\n"),
         format!("{base}\tloaded=1\trows=2\tselected=00\trow=QQ5zY29yZQ\n"),
         format!("{base}\tloaded=1\trows=2\trow=QQ5zY29yZQ\n"),
-        "title_row_cursor_response\tprotocol=2.194\trequest_id=r\tinput=9\tloaded=0\tedge=wrap\trows=0\trow=\n".into(),
+        "title_row_cursor_response\tprotocol=2.195\trequest_id=r\tinput=9\tloaded=0\tedge=wrap\trows=0\trow=\n".into(),
     ] {
         assert!(decode_line(&line).is_err(), "{line:?}");
     }

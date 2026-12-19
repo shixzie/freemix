@@ -2966,7 +2966,7 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::NsModeRendezvousHover,
         t(
-            "Solo SRT: ambos extremos se conectan entre sí en el mismo puerto a la vez, lo que atraviesa cortafuegos sin un extremo a la escucha",
+            "Solo SRT: ambos extremos se conectan entre sí a la vez en el mismo puerto, lo que atraviesa cortafuegos sin un extremo a la escucha",
         ),
     ),
     (Msg::NsStreamKey, t("Clave de transmisión")),
@@ -9354,6 +9354,22 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
     (
         Msg::StreamEndpointOmtHover,
         t("La interfaz y el puerto en los que escucha la fuente OMT: 0.0.0.0:6500"),
+    ),
+    (
+        Msg::StreamFieldModeCallerHover,
+        t("Se conecta al servidor en la dirección del destino y publica la señal"),
+    ),
+    (
+        Msg::StreamFieldModeListenerHover,
+        t(
+            "Espera en la dirección y el puerto del destino a que un receptor SRT se conecte y reciba la señal",
+        ),
+    ),
+    (
+        Msg::StreamFieldModeRendezvousHover,
+        t(
+            "Solo SRT: ambos extremos se conectan entre sí en el mismo puerto a la vez, lo que atraviesa cortafuegos sin un extremo a la escucha",
+        ),
     ),
     (
         Msg::StreamEndpointHlsHover,
