@@ -45,12 +45,16 @@ fn command(payload: CommandPayload) -> WireMessage {
     })
 }
 
-const PREFIX: &str = "command\tprotocol=2.195\tid=a\tidempotency_key=k";
+const PREFIX: &str = "command\tprotocol=2.196\tid=a\tidempotency_key=k";
 
 fn round_trip(message: &WireMessage) -> String {
     let line = encode_line(message).unwrap();
     assert_eq!(&decode_line(&line).unwrap(), message, "{line}");
     line
+}
+
+fn refused(line: &str) {
+    assert!(decode_line(line).is_err(), "accepted {line:?}");
 }
 
 fn base64url(bytes: &[u8]) -> String {
@@ -107,7 +111,7 @@ fn clip_bytes() -> Vec<u8> {
 
 #[test]
 fn protocol_is_2_39() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 195));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 196));
 }
 
 #[test]
@@ -341,6 +345,7 @@ fn layout_state(layers: Vec<WireSceneLayerOutline>) -> WireMessage {
         layout: Box::new(WireSceneLayout {
             width: 1_920,
             height: 1_080,
+            flatten: fm_protocol::SceneFlattenMode::Auto,
             layers,
         }),
     })
@@ -355,14 +360,27 @@ fn layout_records_are_exact_and_strict() {
         line,
         format!(
             "scene_layout_state\trevision=12\tscene=3\tname=Studio\twidth=1920\theight=1080\t\
-             layers={}\n",
+             flatten=auto\tlayers={}\n",
             base64url(&bytes)
         )
     );
+    // SW-018 (Protocol 2.196): a deliberate precompose boundary travels in
+    // the layout record exactly, and an unknown token is refused both ways.
+    let WireMessage::SceneLayoutState(mut precomposed) = layout_state(Vec::new()) else {
+        unreachable!()
+    };
+    precomposed.layout.flatten = fm_protocol::SceneFlattenMode::Precompose;
+    let precomposed = round_trip(&WireMessage::SceneLayoutState(precomposed));
+    assert!(
+        precomposed.contains("\theight=1080\tflatten=precompose\tlayers="),
+        "{precomposed}"
+    );
+    refused(&line.replacen("flatten=auto", "flatten=never", 1));
+    refused(&line.replacen("\tflatten=auto", "", 1));
     assert_eq!(
         round_trip(&layout_state(Vec::new())),
         "scene_layout_state\trevision=12\tscene=3\tname=Studio\twidth=1920\theight=1080\t\
-         layers=AA\n"
+         flatten=auto\tlayers=AA\n"
     );
     // A layer drawing a scene directly (Protocol 2.35).
     let direct = WireSceneLayerOutline {
@@ -548,7 +566,7 @@ fn scene_preview_requests_round_trip_and_are_bounded() {
     let line = round_trip(&preview_request(TitlePreviewSample::In { frame: 4 }, None));
     assert_eq!(
         line,
-        "scene_preview_request\tprotocol=2.195\trequest_id=anim-preview-3\tinput=12\tphase=in\t\
+        "scene_preview_request\tprotocol=2.196\trequest_id=anim-preview-3\tinput=12\tphase=in\t\
          frame=4\twidth=640\theight=360\n"
     );
     let with_clip = round_trip(&preview_request(TitlePreviewSample::Hold, Some(clip())));
@@ -568,7 +586,7 @@ fn scene_preview_requests_round_trip_and_are_bounded() {
         ("phase=in\tframe=0\twidth=641\theight=360", "width"),
         ("phase=in\tframe=0\twidth=64\theight=0", "height"),
     ] {
-        let line = format!("scene_preview_request\tprotocol=2.195\trequest_id=p\tinput=7\t{bad}\n");
+        let line = format!("scene_preview_request\tprotocol=2.196\trequest_id=p\tinput=7\t{bad}\n");
         match decode_line(&line) {
             Err(CodecError::InvalidField { field: actual, .. }) => {
                 assert_eq!(actual, field, "{bad}");

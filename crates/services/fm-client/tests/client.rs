@@ -2573,6 +2573,7 @@ mod scene_animation {
             layout: Box::new(fm_protocol::WireSceneLayout {
                 width: 1_920,
                 height: 1_080,
+                flatten: fm_protocol::SceneFlattenMode::Auto,
                 layers: vec![fm_protocol::WireSceneLayerOutline {
                     id: layer(1),
                     name: "Cam".into(),

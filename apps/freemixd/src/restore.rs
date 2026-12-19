@@ -439,6 +439,7 @@ pub(crate) fn restore_scenes(show: &mut ShowState, project: &fm_model::Project) 
     let dimensions = project.settings().video.dimensions;
     for scene in project.scenes() {
         show.set_scene(scene.clone(), dimensions.width(), dimensions.height());
+        show.set_scene_flatten_mode(scene.id, project.scene_flatten_mode(scene.id));
     }
     for input in project.inputs() {
         if let fm_model::InputKind::Alias {

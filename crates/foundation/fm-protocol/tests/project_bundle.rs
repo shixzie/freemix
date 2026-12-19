@@ -25,7 +25,7 @@ fn response(outcome: ProjectBundleOutcome) -> WireMessage {
 
 #[test]
 fn project_bundle_requests_round_trip_exactly() {
-    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 195));
+    assert_eq!(CURRENT_PROTOCOL_VERSION, ProtocolVersion::new(2, 196));
     let export = request(ProjectBundleOperation::Export {
         source: "/tmp/source.freemix".into(),
         destination: "/tmp/dest.freemix".into(),
@@ -33,7 +33,7 @@ fn project_bundle_requests_round_trip_exactly() {
     let line = encode_line(&export).unwrap();
     assert_eq!(
         line,
-        "project_bundle_request\tprotocol=2.195\trequest_id=bundle-1\toperation=export\tsource=%2Ftmp%2Fsource.freemix\tdestination=%2Ftmp%2Fdest.freemix\n"
+        "project_bundle_request\tprotocol=2.196\trequest_id=bundle-1\toperation=export\tsource=%2Ftmp%2Fsource.freemix\tdestination=%2Ftmp%2Fdest.freemix\n"
     );
     assert_eq!(decode_line(&line).unwrap(), export);
 
@@ -149,7 +149,7 @@ fn project_bundle_outcomes_round_trip_exactly() {
     });
     assert_eq!(
         encode_line(&exported).unwrap(),
-        "project_bundle_response\tprotocol=2.195\trequest_id=bundle-1\toutcome=exported\tproject_id=42\tname=Show\tassets=1\tbytes=2\n"
+        "project_bundle_response\tprotocol=2.196\trequest_id=bundle-1\toutcome=exported\tproject_id=42\tname=Show\tassets=1\tbytes=2\n"
     );
 }
 
@@ -162,22 +162,22 @@ fn project_bundle_records_are_strict() {
     let long_path = format!("/{}", "a".repeat(MAX_PROJECT_BUNDLE_PATH_BYTES));
     for bad in [
         "project_bundle_request\trequest_id=r\toperation=export\tsource=%2Ftmp%2Fs\tdestination=%2Ftmp%2Fd\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=export\tsource=%2Ftmp%2Fs\tdestination=%2Ftmp%2Fd\textra=1\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=missing\tsource=%2Ftmp%2Fs\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=export\tsource=relative\tdestination=%2Ftmp%2Fd\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=export\tsource=%2Ftmp%2Fs%00\tdestination=%2Ftmp%2Fd\n".to_owned(),
-        format!("project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=export\tsource={long_path}\tdestination=%2Ftmp%2Fd\n"),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=relink\tpath=%2Ftmp%2Fs\tsearch=%2Ftmp%2Fa\tapply=2\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=relink\tpath=%2Ftmp%2Fs\tsearch=%2Ftmp%2Fa;relative\tapply=1\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=recent_add\tfile=%2Ftmp%2Fr\tproject=%2Ftmp%2Fs\tcapacity=0\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=recent_add\tfile=%2Ftmp%2Fr\tproject=%2Ftmp%2Fs\tcapacity=101\n".to_owned(),
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=recent_add\tfile=%2Ftmp%2Fr\tproject=%2Ftmp%2Fs\tcapacity=01\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=export\tsource=%2Ftmp%2Fs\tdestination=%2Ftmp%2Fd\textra=1\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=missing\tsource=%2Ftmp%2Fs\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=export\tsource=relative\tdestination=%2Ftmp%2Fd\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=export\tsource=%2Ftmp%2Fs%00\tdestination=%2Ftmp%2Fd\n".to_owned(),
+        format!("project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=export\tsource={long_path}\tdestination=%2Ftmp%2Fd\n"),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=relink\tpath=%2Ftmp%2Fs\tsearch=%2Ftmp%2Fa\tapply=2\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=relink\tpath=%2Ftmp%2Fs\tsearch=%2Ftmp%2Fa;relative\tapply=1\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=recent_add\tfile=%2Ftmp%2Fr\tproject=%2Ftmp%2Fs\tcapacity=0\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=recent_add\tfile=%2Ftmp%2Fr\tproject=%2Ftmp%2Fs\tcapacity=101\n".to_owned(),
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=recent_add\tfile=%2Ftmp%2Fr\tproject=%2Ftmp%2Fs\tcapacity=01\n".to_owned(),
     ] {
         assert!(decode_line(&bad).is_err(), "{bad:?}");
     }
     assert!(matches!(
         decode_line(
-            "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=export\tsource=rel\tdestination=%2Ftmp%2Fd\n"
+            "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=export\tsource=rel\tdestination=%2Ftmp%2Fd\n"
         ),
         Err(CodecError::InvalidField {
             field: "source",
@@ -189,7 +189,7 @@ fn project_bundle_records_are_strict() {
         .collect::<Vec<_>>()
         .join(";");
     let too_many = format!(
-        "project_bundle_request\tprotocol=2.195\trequest_id=r\toperation=relink\tpath=%2Ftmp%2Fs\tsearch={search}\tapply=1\n"
+        "project_bundle_request\tprotocol=2.196\trequest_id=r\toperation=relink\tpath=%2Ftmp%2Fs\tsearch={search}\tapply=1\n"
     );
     assert!(matches!(
         decode_line(&too_many),
@@ -197,12 +197,12 @@ fn project_bundle_records_are_strict() {
     ));
 
     for bad in [
-        "project_bundle_response\tprotocol=2.195\trequest_id=r\toutcome=exported\tproject_id=1\tname=x\tassets=1\n".to_owned(),
-        "project_bundle_response\tprotocol=2.195\trequest_id=r\toutcome=relinked\tresolved=1\tunresolved=0\trelinked=1\timported_bytes=0\tapplied=yes\n".to_owned(),
-        "project_bundle_response\tprotocol=2.195\trequest_id=r\toutcome=recent\tcapacity=20\ttotal=0\ttruncated=0\tentries=\tremoved=\textra=1\n".to_owned(),
-        "project_bundle_response\tprotocol=2.195\trequest_id=r\toutcome=recent\tcapacity=20\ttotal=1\ttruncated=0\tentries=%2Ftmp%2Fa~A~not-a-time~available\tremoved=\n".to_owned(),
-        "project_bundle_response\tprotocol=2.195\trequest_id=r\toutcome=recent\tcapacity=20\ttotal=1\ttruncated=0\tentries=%2Ftmp%2Fa~A~1~unknown\tremoved=\n".to_owned(),
-        "project_bundle_response\tprotocol=2.195\trequest_id=r\toutcome=unknown\n".to_owned(),
+        "project_bundle_response\tprotocol=2.196\trequest_id=r\toutcome=exported\tproject_id=1\tname=x\tassets=1\n".to_owned(),
+        "project_bundle_response\tprotocol=2.196\trequest_id=r\toutcome=relinked\tresolved=1\tunresolved=0\trelinked=1\timported_bytes=0\tapplied=yes\n".to_owned(),
+        "project_bundle_response\tprotocol=2.196\trequest_id=r\toutcome=recent\tcapacity=20\ttotal=0\ttruncated=0\tentries=\tremoved=\textra=1\n".to_owned(),
+        "project_bundle_response\tprotocol=2.196\trequest_id=r\toutcome=recent\tcapacity=20\ttotal=1\ttruncated=0\tentries=%2Ftmp%2Fa~A~not-a-time~available\tremoved=\n".to_owned(),
+        "project_bundle_response\tprotocol=2.196\trequest_id=r\toutcome=recent\tcapacity=20\ttotal=1\ttruncated=0\tentries=%2Ftmp%2Fa~A~1~unknown\tremoved=\n".to_owned(),
+        "project_bundle_response\tprotocol=2.196\trequest_id=r\toutcome=unknown\n".to_owned(),
     ] {
         assert!(decode_line(&bad).is_err(), "{bad:?}");
     }

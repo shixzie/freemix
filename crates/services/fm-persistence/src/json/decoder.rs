@@ -67,6 +67,7 @@ struct ProjectDto {
     logical_outputs: Vec<fm_model::LogicalOutputConfig>,
     secondary_mixes: Vec<fm_model::SecondaryMixConfig>,
     input_video_delays: Vec<(InputId, u32)>,
+    scene_flatten: Vec<(SceneId, fm_types::SceneFlattenMode)>,
     stream_targets: Vec<StreamTarget>,
     main_mix: Option<MainMix>,
     recording_desired: [bool; RECORDER_SLOT_COUNT],
@@ -142,6 +143,7 @@ impl ProjectDto {
             logical_outputs: super::logical_output::parse_logical_outputs(&mut object)?,
             secondary_mixes: super::secondary_mix::parse_secondary_mixes(&mut object)?,
             input_video_delays: super::input_video_delays::parse_input_video_delays(&mut object)?,
+            scene_flatten: super::scene_flatten::parse_scene_flatten(&mut object)?,
             stream_targets: parse_array(
                 object.take("stream_targets")?,
                 "stream_targets",
@@ -225,6 +227,7 @@ impl ProjectDto {
         Ok(dto)
     }
 
+    #[allow(clippy::too_many_lines)] // one assignment per project section
     fn into_domain(self) -> Project {
         let mut project = Project::new(self.id, self.name, self.settings)
             .with_restart_policy(self.restart_policy);
@@ -273,6 +276,9 @@ impl ProjectDto {
         project.restore_logical_outputs(self.logical_outputs);
         project.restore_secondary_mixes(self.secondary_mixes);
         project.restore_input_video_delays(self.input_video_delays.into_iter().collect());
+        for (scene, mode) in self.scene_flatten {
+            project.restore_scene_flatten_mode(scene, mode);
+        }
         for target in self.stream_targets {
             project.add_stream_target(target);
         }

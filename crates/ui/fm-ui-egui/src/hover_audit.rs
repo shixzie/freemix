@@ -2503,6 +2503,7 @@ fn scene_layout() -> fm_protocol::WireSceneLayout {
     fm_protocol::WireSceneLayout {
         width: 1_920,
         height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Auto,
         layers: vec![host, guest],
     }
 }

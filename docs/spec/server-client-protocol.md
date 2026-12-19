@@ -5321,6 +5321,24 @@ Protocol 2.195 adds SRT destination connection modes (OR-006, IN-017).
   print `srt_mode=...` beside the latency and passphrase presence.
 - 2.194 is refused.
 
+Protocol 2.196 wires scene flatten modes into the project and layout wire
+(SW-018).
+
+- Project schema 118 adds the sparse optional `scene_flatten` list:
+  `[{"scene": <nonzero scene id>, "mode": "auto"|"precompose"}]` in strictly
+  ascending scene order; canonical output writes only non-default
+  `precompose` entries. The model defaults every scene to `auto`, validates
+  that each named scene exists, and the CLI authors the mode offline with
+  `scene-flatten <show> <scene> <auto|precompose>` (`scenes` appends
+  `flatten=precompose` only for a non-default scene).
+- The engine seeds each scene's authored mode on restore.
+- `scene_layout_state` gains required `flatten=auto|precompose` between
+  `height` and `layers`; `event=scene_layout_changed` gains the same field
+  between `layout_height` and `layers`. A missing or unknown token is
+  refused in either direction; there is no live flatten-mode edit command
+  yet, so the value changes only by restoring a project.
+- 2.195 is refused.
+
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.
 Slow clients receive coalesced latest data, never unbounded queues.
 

@@ -13,6 +13,7 @@ use fm_types::network_stream::{
     RtspTransport, SecretEdit, SrtKeyLength, StallSlate, StreamMode, StreamUrl,
 };
 use fm_types::paged::PagedNavigation;
+use fm_types::scene::SceneFlattenMode;
 use fm_types::screen_capture::{
     ScreenCaptureConfig, ScreenCaptureCrop, ScreenCaptureError, ScreenCaptureTarget, TitleMatch,
     WindowRule,
@@ -663,6 +664,12 @@ pub enum Command {
         path: PathBuf,
         scene: u128,
         name: String,
+    },
+    /// Sets one scene's authored flatten mode (SW-018).
+    SceneFlatten {
+        path: PathBuf,
+        scene: u128,
+        mode: SceneFlattenMode,
     },
     SceneLayerAdd {
         path: PathBuf,
@@ -3050,6 +3057,7 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
         "scene-background" => parse_scene_background(arguments),
         "scene-remove" => parse_scene_remove(arguments),
         "scene-rename" => parse_scene_rename(arguments),
+        "scene-flatten" => parse_scene_flatten(arguments),
         "scene-layer-add" => parse_scene_layer_add(arguments),
         "scene-layer-add-scene" => parse_scene_layer_add_scene(arguments),
         "scene-layer-remove" => parse_scene_layer_remove(arguments),
@@ -7247,6 +7255,18 @@ fn parse_scene_rename(mut arguments: impl Iterator<Item = String>) -> Result<Com
     let name = nonblank(&mut arguments, "scene name")?;
     reject_extra(&mut arguments)?;
     Ok(Command::SceneRename { path, scene, name })
+}
+
+fn parse_scene_flatten(mut arguments: impl Iterator<Item = String>) -> Result<Command, ArgsError> {
+    let path = required_path(&mut arguments, "project path")?;
+    let scene = number(&required(&mut arguments, "scene")?, "scene")?;
+    let token = required(&mut arguments, "scene flatten mode")?;
+    let mode = SceneFlattenMode::from_token(&token).ok_or(ArgsError::InvalidChoice {
+        field: "scene flatten mode",
+        value: token,
+    })?;
+    reject_extra(&mut arguments)?;
+    Ok(Command::SceneFlatten { path, scene, mode })
 }
 
 fn parse_scene_layer_add(

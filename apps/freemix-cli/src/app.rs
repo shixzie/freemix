@@ -22,11 +22,11 @@ use fm_model::{
     AudioBus, CropRect, Input, InputAudioStripState, InputBalanceBasisPoints, InputDelaySamples,
     InputGainMilliDb, InputKind, Layer, LayerEffect, LayerGeometry, MainMix, MixFeed,
     MixFeedHistory, MixSelection, Project, ProjectSettings, RecorderSlot as ModelRecorderSlot,
-    RectMask, RenderSource, ResolvedInput, Rgba8 as ModelRgba8, Rotation, SceneLayerError,
-    SimulatedAudio, SimulatedInput, SimulatedVideo, SolidColor, SourceRef, SourceResolver,
-    SrtPassphrase, StartupPolicy, StingerAudioPolicy as ModelStingerAudioPolicy, StingerConfig,
-    StingerMissingMediaFallback, StingerSlotNumber, StreamEndpoint, StreamKey, StreamProtocol,
-    StreamTarget, StreamTargetId,
+    RectMask, RenderSource, ResolvedInput, Rgba8 as ModelRgba8, Rotation, SceneFlattenMode,
+    SceneLayerError, SimulatedAudio, SimulatedInput, SimulatedVideo, SolidColor, SourceRef,
+    SourceResolver, SrtPassphrase, StartupPolicy, StingerAudioPolicy as ModelStingerAudioPolicy,
+    StingerConfig, StingerMissingMediaFallback, StingerSlotNumber, StreamEndpoint, StreamKey,
+    StreamProtocol, StreamTarget, StreamTargetId,
 };
 use fm_persistence::validate_asset_uri;
 use fm_persistence::{
@@ -382,6 +382,9 @@ pub fn run(command: Command) -> AppResult<()> {
         }
         Command::SceneRemove { path, scene } => remove_scene(&path, scene_id(scene)?)?,
         Command::SceneRename { path, scene, name } => rename_scene(&path, scene_id(scene)?, name)?,
+        Command::SceneFlatten { path, scene, mode } => {
+            set_scene_flatten(&path, scene_id(scene)?, mode)?;
+        }
         Command::SceneLayerAdd {
             path,
             scene,
@@ -5334,6 +5337,24 @@ fn rename_scene(path: &Path, scene: SceneId, name: String) -> AppResult<()> {
     Ok(())
 }
 
+fn set_scene_flatten(path: &Path, scene: SceneId, mode: SceneFlattenMode) -> AppResult<()> {
+    let stored = load_stored_project(path)?;
+    let mut project = stored.project().clone();
+    project.set_scene_flatten_mode(scene, mode)?;
+    let configured = StoredProject::from_project_with_complete_runtime_state(
+        project,
+        stored.runtime_routing(),
+        stored.runtime_manual_transitions(),
+        stored.runtime_fade_to_black(),
+        stored.runtime_overlays().clone(),
+        stored.position(),
+        stored.idempotency_receipts().to_vec(),
+    )?;
+    ProjectStore::new(path)?.save(&configured)?;
+    print_status(&load_engine(path)?);
+    Ok(())
+}
+
 fn remove_scene_layer(path: &Path, scene: SceneId, index: usize) -> AppResult<()> {
     let store = ProjectStore::new(path)?;
     let stored = load_stored_project(path)?;
@@ -8352,8 +8373,12 @@ fn format_key_kind(key: fm_model::LayerKey) -> String {
 fn print_scenes(project: &Project) {
     for scene in project.scenes() {
         let background = scene.background;
+        let flatten = match project.scene_flatten_mode(scene.id) {
+            SceneFlattenMode::Auto => String::new(),
+            SceneFlattenMode::Precompose => " flatten=precompose".to_owned(),
+        };
         println!(
-            "scene id={} name={:?} background=rgba({},{},{},{}) layers={}",
+            "scene id={} name={:?} background=rgba({},{},{},{}) layers={}{flatten}",
             scene.id,
             scene.name,
             background.red,
@@ -8724,6 +8749,7 @@ Usage:
   freemix-cli scene-background <show.freemix> <scene-id> <premultiplied-red:0..=255> <premultiplied-green:0..=255> <premultiplied-blue:0..=255> <alpha:0..=255>
   freemix-cli scene-remove <show.freemix> <existing-scene-id>
   freemix-cli scene-rename <show.freemix> <existing-scene-id> <scene-name>
+  freemix-cli scene-flatten <show.freemix> <existing-scene-id> <auto|precompose>
   freemix-cli scene-layer-add <show.freemix> <scene-id> <source-input-id> <z-order> <layer-name>
   freemix-cli scene-layer-add-scene <show.freemix> <target-scene-id> <source-scene-id> <z-order> <layer-name>
   freemix-cli scene-layer-remove <show.freemix> <scene-id> <zero-based-layer-index>

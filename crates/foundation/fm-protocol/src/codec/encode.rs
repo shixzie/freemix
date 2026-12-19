@@ -1982,6 +1982,7 @@ fn encode_scene_layout_state(
     record.field_string("name", message.name.clone())?;
     record.field("width", message.layout.width)?;
     record.field("height", message.layout.height)?;
+    record.field("flatten", message.layout.flatten.token())?;
     record.field_string("layers", layers)
 }
 
@@ -3690,6 +3691,7 @@ fn encode_event(record: &mut Record, message: &EventMessage) -> Result<(), Codec
             })?;
             record.field("layout_width", layout.width)?;
             record.field("layout_height", layout.height)?;
+            record.field("flatten", layout.flatten.token())?;
             record.field_string("layers", layers)?;
         }
         EventPayload::InputLifecycleChanged {

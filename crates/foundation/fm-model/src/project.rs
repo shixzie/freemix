@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fm_types::{
     AudioFormat, BusId, FrameRate, InputId, InputOrderError, OutputId, ProjectId, RenameInputError,
-    SceneId, VideoFormat, validate_input_name, validate_input_order,
+    SceneFlattenMode, SceneId, VideoFormat, validate_input_name, validate_input_order,
 };
 
 use crate::{
@@ -196,6 +196,22 @@ pub enum RenameSceneError {
     EmptyName,
     DuplicateName,
 }
+
+/// Why [`Project::set_scene_flatten_mode`] refused (SW-018).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SetSceneFlattenError {
+    UnknownScene(SceneId),
+}
+
+impl std::fmt::Display for SetSceneFlattenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownScene(scene) => write!(formatter, "scene {scene} does not exist"),
+        }
+    }
+}
+
+impl std::error::Error for SetSceneFlattenError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DuplicateSceneInputError {
@@ -1086,7 +1102,7 @@ impl std::fmt::Display for RenameSceneError {
 
 impl std::error::Error for RenameSceneError {}
 
-pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(117);
+pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(118);
 
 /// Maximum stored scoreboard documents on one project (GX-003).
 pub const MAX_SCOREBOARDS: usize = 256;
@@ -1212,6 +1228,9 @@ pub struct Project {
     ptz_presets: Option<String>,
     /// The persisted scope monitor session (SW-010, schema 116).
     scope_monitor: fm_types::ScopeMonitorSettings,
+    /// Each scene's authored flatten mode when it is not the default Auto
+    /// (SW-018, schema 118), ascending by scene.
+    scene_flatten: BTreeMap<SceneId, SceneFlattenMode>,
 }
 
 impl Project {
@@ -1273,6 +1292,7 @@ impl Project {
             crawls: BTreeMap::new(),
             ptz_presets: None,
             scope_monitor: fm_types::ScopeMonitorSettings::default(),
+            scene_flatten: BTreeMap::new(),
         }
     }
 
@@ -3696,6 +3716,52 @@ impl Project {
             .map_err(DuplicateSceneInputError::InvalidProject)?;
         *self = candidate;
         Ok(())
+    }
+
+    /// The authored flatten mode of `scene` (SW-018): [`SceneFlattenMode::Auto`]
+    /// unless the show deliberately marks it as a precompose boundary.
+    #[must_use]
+    pub fn scene_flatten_mode(&self, scene: SceneId) -> SceneFlattenMode {
+        self.scene_flatten.get(&scene).copied().unwrap_or_default()
+    }
+
+    /// Every scene with a non-default flatten mode, ascending by scene.
+    #[must_use]
+    pub const fn scene_flatten_modes(&self) -> &BTreeMap<SceneId, SceneFlattenMode> {
+        &self.scene_flatten
+    }
+
+    /// Sets a scene's flatten mode and returns the mode it had (SW-018).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetSceneFlattenError::UnknownScene`] when the scene does not
+    /// exist. Nothing changes on error.
+    pub fn set_scene_flatten_mode(
+        &mut self,
+        scene: SceneId,
+        mode: SceneFlattenMode,
+    ) -> Result<SceneFlattenMode, SetSceneFlattenError> {
+        if !self.scenes.iter().any(|candidate| candidate.id == scene) {
+            return Err(SetSceneFlattenError::UnknownScene(scene));
+        }
+        let previous = self.scene_flatten_mode(scene);
+        if mode == SceneFlattenMode::Auto {
+            self.scene_flatten.remove(&scene);
+        } else {
+            self.scene_flatten.insert(scene, mode);
+        }
+        Ok(previous)
+    }
+
+    /// Restores one persisted flatten mode without checking the scene;
+    /// [`Self::validate`] reports an unknown scene.
+    pub fn restore_scene_flatten_mode(&mut self, scene: SceneId, mode: SceneFlattenMode) {
+        if mode == SceneFlattenMode::Auto {
+            self.scene_flatten.remove(&scene);
+        } else {
+            self.scene_flatten.insert(scene, mode);
+        }
     }
 
     /// Renames one scene while preserving the exact supplied text.

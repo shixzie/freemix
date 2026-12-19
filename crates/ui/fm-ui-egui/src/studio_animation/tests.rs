@@ -859,6 +859,7 @@ mod scenes {
                 layout: Box::new(WireSceneLayout {
                     width: 1_920,
                     height: 1_080,
+                    flatten: fm_protocol::SceneFlattenMode::Auto,
                     layers: vec![outline(1, "Host", 0), outline(2, "Guest", 960)],
                 }),
             })

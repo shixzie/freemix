@@ -3173,11 +3173,18 @@ slots, and peak bytes are bounded with typed errors; each intermediate reports
 its bytes, consumers, rescales, and straight-alpha reads; and output timing
 passes through unchanged. Results are pixel-identical to recursive nested
 composition across crops, masks, keys, effects, rotations, and Program,
-Preview, and Operator outputs. Remaining gaps: no mapping from the project
-model, no flatten flag in the model, persistence, or protocol, no freemixd, CLI,
-or engine use, no GPU path, no cross-tick caching or memory fallback, and
-counts rather than numeric error in the quality report. `SW-018` remains
-planned.
+Preview, and Operator outputs. The project model now records a sparse
+per-scene flatten mode (`auto` or `precompose`, default `auto`; schema 118)
+with strict validation; persistence writes only non-default entries in
+ascending scene order. `freemix-cli scene-flatten` authors it offline,
+`scenes` reports non-default modes, engine restore seeds each engine scene,
+and Protocol 2.196 carries the mode as `flatten=auto|precompose` in
+`scene_layout_state` and `scene_layout_changed`. Remaining gaps: no live
+protocol command or undoable engine edit changes a scene's mode; no renderer
+or planner consumes the authored mode yet (no project-model mapping into the
+flatten planner, CPU/native renderer, or `freemixd`), no GPU path, no
+cross-tick caching or memory fallback, and counts rather than numeric error
+in the quality report. `SW-018` remains planned.
 
 
 Current implementation boundary for vertical and arbitrary canvases

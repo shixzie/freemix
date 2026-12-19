@@ -78,6 +78,7 @@ pub(crate) fn validate_project(project: &Project) -> Vec<ValidationError> {
     validate_main_mix(project, &mut errors);
     validate_stingers(project, &mut errors);
     validate_scenes(project, &mut errors);
+    validate_scene_flatten(project, &mut errors);
     validate_buses(project, &mut errors);
     validate_outputs(project, &mut errors);
     validate_logical_outputs(project, &mut errors);
@@ -1657,6 +1658,22 @@ fn validate_main_mix(project: &Project, errors: &mut Vec<ValidationError>) {
             field: "main_mix.desired_preview",
             kind: ValidationErrorKind::DuplicateReference,
         });
+    }
+}
+
+fn validate_scene_flatten(project: &Project, errors: &mut Vec<ValidationError>) {
+    for &scene in project.scene_flatten_modes().keys() {
+        if !project
+            .scenes()
+            .iter()
+            .any(|candidate| candidate.id == scene)
+        {
+            errors.push(ValidationError {
+                entity: None,
+                field: "scene_flatten",
+                kind: ValidationErrorKind::MissingReference(EntityRef::Scene(scene)),
+            });
+        }
     }
 }
 

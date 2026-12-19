@@ -115,7 +115,7 @@ fn scope_monitor_settings_round_trip_and_reject_malformed_tokens() {
     assert_eq!(loaded.project().scope_monitor(), settings);
 
     let text = fs::read_to_string(directory.path("show.freemix/project.json")).unwrap();
-    assert!(text.contains("\"schema_version\": 117"), "{text}");
+    assert!(text.contains("\"schema_version\": 118"), "{text}");
     assert!(
         text.contains("\"scope_monitor\": \"input:10;waveform,vectorscope;vertical:4000:6000;15\""),
         "{text}"

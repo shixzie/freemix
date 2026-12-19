@@ -24,6 +24,7 @@ mod reel;
 mod replay;
 mod safe_areas;
 mod scene_animation;
+mod scene_flatten;
 mod scope_monitor;
 mod scoreboard;
 mod screen_capture;

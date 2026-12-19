@@ -535,6 +535,7 @@ fn scene_bindings_design_from_layouts_and_save_scene_clips() {
     let design = SceneDesign::from_layout(&WireSceneLayout {
         width: 1_920,
         height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Auto,
         layers: vec![outline(3, 1, true), outline(4, 2, false)],
     });
     assert_eq!(design.canvas, (1_920, 1_080));
@@ -643,6 +644,7 @@ fn scene_user_presets_measure_crop_in_the_layer_frame() {
     let design = SceneDesign::from_layout(&WireSceneLayout {
         width: 1_920,
         height: 1_080,
+        flatten: fm_protocol::SceneFlattenMode::Auto,
         layers: vec![outline(3, 1), outline(4, 0)],
     });
     // Layer 3 (turned a quarter) wipes half its own width away.

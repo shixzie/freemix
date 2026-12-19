@@ -42,7 +42,7 @@ mod web_access;
 
 pub use fm_types::{
     CUE_GAIN_MAX_MILLIDB, CUE_GAIN_MIN_MILLIDB, CueGain, CueMute, FadeToBlackCurve, FireValue,
-    MAX_FADE_TO_BLACK_DURATION_FRAMES,
+    MAX_FADE_TO_BLACK_DURATION_FRAMES, SceneFlattenMode,
 };
 
 pub use audio_mixer::{

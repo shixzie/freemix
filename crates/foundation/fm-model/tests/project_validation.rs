@@ -11,13 +11,13 @@ use fm_model::{
     MIN_STREAM_LADDER_RUNGS, MIN_VIDEO_BITRATE_KBPS, MainMix, Output, OutputFormat, Project,
     ProjectSettings, RECORDER_SLOT_COUNT, REDACTED_STREAM_KEY, RecorderSlot, RecorderSlotError,
     RectMask, RemoveAudioBusError, RemoveInputError, RemoveOutputError, RemoveSceneError,
-    RenameSceneError, ReplaceInputError, RestartPolicy, Rgba8, Rotation, Scene, SceneLayerError,
-    SetInputLockError, SetStingerError, SimulatedAudio, SimulatedInput, SimulatedVideo, SolidColor,
-    SourceRef, StartupPolicy, StingerAudioPolicy, StingerConfig, StingerMissingMediaFallback,
-    StingerSlotNumber, StreamEndpoint, StreamEndpointError, StreamKey, StreamKeyError,
-    StreamLadder, StreamLadderError, StreamLadderRung, StreamProtocol, StreamTarget,
-    StreamTargetError, StreamTargetId, StreamVideoBitrateError, ValidationError,
-    ValidationErrorKind,
+    RenameSceneError, ReplaceInputError, RestartPolicy, Rgba8, Rotation, Scene, SceneFlattenMode,
+    SceneLayerError, SetInputLockError, SetSceneFlattenError, SetStingerError, SimulatedAudio,
+    SimulatedInput, SimulatedVideo, SolidColor, SourceRef, StartupPolicy, StingerAudioPolicy,
+    StingerConfig, StingerMissingMediaFallback, StingerSlotNumber, StreamEndpoint,
+    StreamEndpointError, StreamKey, StreamKeyError, StreamLadder, StreamLadderError,
+    StreamLadderRung, StreamProtocol, StreamTarget, StreamTargetError, StreamTargetId,
+    StreamVideoBitrateError, ValidationError, ValidationErrorKind,
 };
 use fm_types::network_stream::StreamMode;
 use fm_types::{
@@ -1037,6 +1037,47 @@ fn duplicate_routes_are_rejected() {
             .count(),
         2
     );
+}
+
+#[test]
+fn scene_flatten_modes_default_to_auto_and_validate_known_scenes() {
+    let mut project = valid_project();
+    assert_eq!(
+        project.scene_flatten_mode(scene_id(1)),
+        SceneFlattenMode::Auto
+    );
+    assert!(project.scene_flatten_modes().is_empty());
+    assert_eq!(
+        project.set_scene_flatten_mode(scene_id(1), SceneFlattenMode::Precompose),
+        Ok(SceneFlattenMode::Auto)
+    );
+    assert_eq!(
+        project.scene_flatten_mode(scene_id(1)),
+        SceneFlattenMode::Precompose
+    );
+    assert_eq!(
+        project.scene_flatten_modes(),
+        &[(scene_id(1), SceneFlattenMode::Precompose)]
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        project.set_scene_flatten_mode(scene_id(99), SceneFlattenMode::Precompose),
+        Err(SetSceneFlattenError::UnknownScene(scene_id(99)))
+    );
+    assert_eq!(project.scene_flatten_modes().len(), 1);
+    assert_eq!(
+        project.set_scene_flatten_mode(scene_id(1), SceneFlattenMode::Auto),
+        Ok(SceneFlattenMode::Precompose)
+    );
+    assert!(project.scene_flatten_modes().is_empty());
+    // A restored sparse entry for an unknown scene is a validation error.
+    project.restore_scene_flatten_mode(scene_id(99), SceneFlattenMode::Precompose);
+    assert!(project.validate().unwrap_err().contains(&ValidationError {
+        entity: None,
+        field: "scene_flatten",
+        kind: ValidationErrorKind::MissingReference(EntityRef::Scene(scene_id(99))),
+    }));
 }
 
 #[test]

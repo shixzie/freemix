@@ -1304,6 +1304,9 @@ pub struct WireSceneLayout {
     /// `1..=`[`MAX_SCENE_CANVAS_SIDE`].
     pub width: u32,
     pub height: u32,
+    /// The scene's authored flatten mode when another scene or layer
+    /// references it (SW-018, Protocol 2.196).
+    pub flatten: fm_types::SceneFlattenMode,
     /// At most [`MAX_SCENE_LAYOUT_LAYERS`], ids unique.
     pub layers: Vec<WireSceneLayerOutline>,
 }

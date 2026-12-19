@@ -2182,6 +2182,14 @@ fn decode_scene_animation_state(
     })
 }
 
+fn flatten_mode(fields: &mut Fields) -> Result<crate::SceneFlattenMode, CodecError> {
+    let value = fields.required("flatten")?;
+    crate::SceneFlattenMode::from_token(&value).ok_or(CodecError::InvalidField {
+        field: "flatten",
+        value,
+    })
+}
+
 fn decode_scene_layout_state(fields: &mut Fields) -> Result<SceneLayoutStateMessage, CodecError> {
     let revision = fields.canonical_required("revision")?;
     let scene = fields.canonical_scene("scene")?;
@@ -2201,7 +2209,9 @@ fn decode_scene_layout_state(fields: &mut Fields) -> Result<SceneLayoutStateMess
     };
     let width = side(fields, "width")?;
     let height = side(fields, "height")?;
-    let layout = decode_scene_layout(width, height, &fields.required("layers")?)?;
+    let flatten = flatten_mode(fields)?;
+    let mut layout = decode_scene_layout(width, height, &fields.required("layers")?)?;
+    layout.flatten = flatten;
     Ok(SceneLayoutStateMessage {
         revision,
         scene,
@@ -3985,13 +3995,12 @@ fn decode_event(fields: &mut Fields) -> Result<EventMessage, CodecError> {
             };
             let width = side(fields, "layout_width")?;
             let height = side(fields, "layout_height")?;
+            let flatten = flatten_mode(fields)?;
+            let mut layout = decode_scene_layout(width, height, &fields.required("layers")?)?;
+            layout.flatten = flatten;
             EventPayload::SceneLayoutChanged {
                 edit,
-                layout: Box::new(decode_scene_layout(
-                    width,
-                    height,
-                    &fields.required("layers")?,
-                )?),
+                layout: Box::new(layout),
             }
         }
         "input_lifecycle_changed" => {

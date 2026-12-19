@@ -1908,6 +1908,20 @@ impl ShowState {
         self.scenes.get(self.scene_inputs.get(&input)?)
     }
 
+    /// Sets registered scene `scene`'s authored flatten mode (SW-018);
+    /// returns whether the scene exists.
+    pub fn set_scene_flatten_mode(
+        &mut self,
+        scene: SceneId,
+        mode: fm_model::SceneFlattenMode,
+    ) -> bool {
+        let Some(entry) = self.scenes.get_mut(&scene) else {
+            return false;
+        };
+        entry.flatten = mode;
+        true
+    }
+
     /// Every Scene input and the scene it shows, in identifier order.
     #[must_use]
     pub const fn scene_inputs(&self) -> &BTreeMap<InputId, SceneId> {

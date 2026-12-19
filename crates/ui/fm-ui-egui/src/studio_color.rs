@@ -1961,6 +1961,7 @@ mod tests {
                         layout: Box::new(fm_protocol::WireSceneLayout {
                             width: 16,
                             height: 9,
+                            flatten: fm_protocol::SceneFlattenMode::Auto,
                             layers,
                         }),
                     })

@@ -5609,6 +5609,7 @@ fn operator_page_scene_effects_codec_matches_the_wire_encoding() {
         layout: Box::new(WireSceneLayout {
             width: 1_280,
             height: 720,
+            flatten: fm_protocol::SceneFlattenMode::Auto,
             layers: layers.clone(),
         }),
     };
