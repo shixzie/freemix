@@ -69,8 +69,8 @@ use fm_engine::CompiledProjectGrades;
 use fm_model::fm_animation::ClipState;
 use fm_model::{Input, Project};
 use fm_protocol::{
-    ScenePreviewFrameMessage, ScenePreviewRequest, ServerIdentity, StructuredError, WireInputId,
-    encode_qoi_rgba, title_preview_parts,
+    CURRENT_PROTOCOL_VERSION, ScenePreviewFrameMessage, ScenePreviewRequest, ServerIdentity,
+    StructuredError, TitlePreviewSample, WireInputId, encode_qoi_rgba, title_preview_parts,
 };
 use fm_sim::SimulatedPipeline;
 use fm_types::InputId;
@@ -340,6 +340,44 @@ impl ScenePreviewJob {
         ))
     }
 
+    /// The composed preview picture (straight leaf or scene output) before
+    /// QOI encoding, for the native daemon's input scope monitor.
+    pub(crate) fn compose_picture(&self) -> Option<ImageFrame> {
+        let input = self.input;
+        let size = (u32::from(self.width), u32::from(self.height));
+        let simulated = scene_render::simulated_pipeline(&self.project, size.0, size.1)?;
+        let live;
+        let sources: &dyn SceneSources = match &self.live {
+            None => &simulated,
+            Some(frames) => {
+                live = LiveSources {
+                    live: frames,
+                    simulated: &simulated,
+                };
+                &live
+            }
+        };
+        let Some(scene) = &self.scene else {
+            let input = self
+                .project
+                .inputs()
+                .iter()
+                .find(|candidate| candidate.id == input)
+                .filter(|candidate| sources.draws(candidate))?;
+            return sources.leaf(input, self.frame, size.0, size.1);
+        };
+        scene_render::render_scene_model(
+            &self.project,
+            scene,
+            sources,
+            size,
+            self.frame,
+            self.pose,
+            Some(&self.grades),
+            Some(self.input),
+        )
+    }
+
     /// The composed preview as one QOI stream.
     fn compose(&self) -> Result<Vec<u8>, StructuredError> {
         let input = self.input;
@@ -440,6 +478,41 @@ fn straight_rgba(pixels: &[u8], stride: usize, width: u16, height: u16) -> Optio
         }
     }
     (rgba.len() == row_bytes * usize::from(height)).then_some(rgba)
+}
+
+/// One input's exact picture for the native daemon's scope monitor
+/// (SW-010): a leaf input's newest source or simulated picture with its
+/// input grade, or a Scene input's composed scene at the fitted monitor
+/// size.
+#[allow(clippy::too_many_arguments)] // control, project, server, input, size, grades, and live snapshot
+pub(crate) fn input_picture(
+    control: &ControlService<Policy>,
+    project: &Project,
+    server: &ServerIdentity,
+    input: InputId,
+    width: u16,
+    height: u16,
+    grades: &Arc<CompiledProjectGrades>,
+    live: Option<LiveSourceFrames>,
+) -> Option<ImageFrame> {
+    let request = ScenePreviewRequest {
+        protocol: CURRENT_PROTOCOL_VERSION,
+        request_id: String::new(),
+        input: WireInputId::from_domain(input),
+        sample: TitlePreviewSample::Hold,
+        width,
+        height,
+        clip: None,
+    };
+    let job =
+        prepare_scene_preview(control, project, server, &request, Arc::clone(grades), live).ok()?;
+    let picture = job.compose_picture()?;
+    if job.scene.is_none()
+        && let Some(grade) = grades.input(input)
+    {
+        return fm_compositor::apply_grade(&picture, grade).ok();
+    }
+    Some(picture)
 }
 
 /// Resolves the exact scene preview `request` asks for: everything but the

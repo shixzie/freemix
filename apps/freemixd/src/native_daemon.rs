@@ -225,6 +225,8 @@ pub(crate) struct NativeDaemon {
     pub(crate) monitor_control_skips: u64,
     /// Encoded monitor frames the realizer produced, waiting to be published.
     pub(crate) pending_monitor_frames: Vec<(MonitorTap, Vec<u8>)>,
+    /// Latest scope monitor report scheduling state (SW-010, Protocol 2.193).
+    pub(crate) scope_tracker: native_scope::NativeScopeTracker,
     /// Title inputs realized as live source frames rendered off the loop;
     /// see [`native_titles`].
     pub(crate) titles: native_titles::NativeTitleSources,
@@ -619,6 +621,7 @@ impl NativeDaemon {
             preview_pacing: display_outputs::PresentationPacing::default(),
             monitor_control_skips: 0,
             pending_monitor_frames: Vec::new(),
+            scope_tracker: native_scope::NativeScopeTracker::default(),
             titles,
             documents: native_documents::NativeDocumentSources::start(native_clock_domain())?,
             files,
@@ -2029,6 +2032,99 @@ impl NativeDaemon {
     /// first.
     pub(crate) fn take_monitor_frames(&mut self) -> Vec<(MonitorTap, Vec<u8>)> {
         std::mem::take(&mut self.pending_monitor_frames)
+    }
+
+    /// A tap's newest composed readback as an sRGB RGBA frame and the
+    /// engine frame it shows (for the scope monitor, Protocol 2.193).
+    fn scope_tap_picture(&self, tap: MonitorTap) -> Option<(u64, fm_video::ImageFrame)> {
+        let latest = self
+            .feed_taps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let image = latest[tap.index()].as_ref()?;
+        let picture = fm_video::ImageFrame::new(
+            u32::from(image.width),
+            u32::from(image.height),
+            image.stride,
+            image.pixels.clone(),
+        )
+        .ok()?;
+        Some((image.frame, picture))
+    }
+
+    /// The latest monitor readback tick (Program first, then Preview).
+    fn scope_tick(&self) -> Option<u64> {
+        let latest = self
+            .feed_taps
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        latest[MonitorTap::Program.index()]
+            .as_ref()
+            .map(|image| image.frame)
+            .or_else(|| {
+                latest[MonitorTap::Preview.index()]
+                    .as_ref()
+                    .map(|image| image.frame)
+            })
+    }
+
+    /// One monitoring input's newest source picture at the fitted monitor
+    /// size, with its input grade (SW-010, Protocol 2.193).
+    fn scope_input_picture(
+        &mut self,
+        control: &ControlService<Policy>,
+        project: &fm_model::Project,
+        input: InputId,
+        server: &ServerIdentity,
+    ) -> Option<fm_video::ImageFrame> {
+        let dimensions = project.settings().video.dimensions;
+        let (width, height) = monitor_tap::fit_monitor(dimensions.width(), dimensions.height())?;
+        let grades = self.grade_cache.at(control);
+        let live = Some(scene_preview::LiveSourceFrames::snapshot(
+            &self.latest_frames,
+        ));
+        scene_preview::input_picture(
+            control, project, server, input, width, height, &grades, live,
+        )
+    }
+
+    /// Produces the newest native scope monitor report for the persisted
+    /// session, analysing Program or Preview readbacks or a monitoring
+    /// input's newest source picture once per cadence bucket and readback
+    /// tick (SW-010, Protocol 2.193).
+    pub(crate) fn poll_scope_report(
+        &mut self,
+        control: &ControlService<Policy>,
+        project: &fm_model::Project,
+        demand: bool,
+        server: &ServerIdentity,
+    ) -> Option<fm_protocol::ScopeReportMessage> {
+        if !demand {
+            self.scope_tracker.suspend();
+            return None;
+        }
+        let settings = control.show().scope_monitor();
+        let tick = self.scope_tick()?;
+        let (frame, picture) = match settings.point {
+            fm_types::ScopeMonitorPoint::Program => {
+                let (frame, picture) = self.scope_tap_picture(MonitorTap::Program)?;
+                (frame, Some(picture))
+            }
+            fm_types::ScopeMonitorPoint::Preview => {
+                let (frame, picture) = self.scope_tap_picture(MonitorTap::Preview)?;
+                (frame, Some(picture))
+            }
+            fm_types::ScopeMonitorPoint::Input(_) => (control.frame_cursor(), None),
+        };
+        let bucket = self.scope_tracker.begin(tick, frame, settings)?;
+        let picture = match settings.point {
+            fm_types::ScopeMonitorPoint::Input(input) => {
+                self.scope_input_picture(control, project, input, server)
+            }
+            fm_types::ScopeMonitorPoint::Program | fm_types::ScopeMonitorPoint::Preview => picture,
+        };
+        self.scope_tracker
+            .finish(server, frame, settings, bucket, picture)
     }
 
     /// Applies one realizer outcome's monitor frames and counters, folding in
@@ -4058,6 +4154,17 @@ impl NativeDaemon {
 
     #[allow(clippy::unused_self)]
     pub(crate) fn set_monitor_demand(&mut self, _demand: bool) {}
+
+    #[allow(clippy::unused_self, clippy::needless_pass_by_value)]
+    pub(crate) fn poll_scope_report(
+        &mut self,
+        _control: &ControlService<Policy>,
+        _project: &fm_model::Project,
+        _demand: bool,
+        _server: &ServerIdentity,
+    ) -> Option<fm_protocol::ScopeReportMessage> {
+        None
+    }
 
     #[allow(clippy::unused_self)]
     pub(crate) fn composed_feed_frames(

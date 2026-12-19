@@ -1829,6 +1829,13 @@ pub(super) fn run(
             for (tap, bytes) in native.take_monitor_frames() {
                 publish_monitor_frame(&mut peers, tap, &bytes);
             }
+            let report = {
+                let control = control.borrow();
+                native.poll_scope_report(&control, durable.project(), scope_demand, authority)
+            };
+            if let Some(report) = report {
+                publish_scope_report(&mut peers, report);
+            }
         } else if let Some(monitor) = simulated_monitor.as_mut() {
             let frames = monitor.poll_scoped(
                 &control.borrow(),
