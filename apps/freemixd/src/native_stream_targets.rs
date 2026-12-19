@@ -1108,20 +1108,25 @@ impl NativeProgramStream {
         output_set
             .add_destination(config)
             .map_err(|error| AppFailure(format!("output set: {error}")))?;
+        let redacted_destination = redacted_destination_url(
+            split.protocol,
+            &split.endpoint,
+            sink_config.stream_key.is_some(),
+        );
+        let sink = if split.protocol == OutputProtocol::Omt {
+            ProgramStreamSink::Omt(
+                OmtTransportSink::new(sink_config)
+                    .with_discovery_source(split.target.name().to_owned()),
+            )
+        } else {
+            ProgramStreamSink::Ffmpeg(FfmpegRtmpSink::new(sink_config))
+        };
         Ok(Self {
             target: SwitcherStreamTargetId::from_non_zero(split.target.id().get()),
             destination_id,
-            redacted_destination: redacted_destination_url(
-                split.protocol,
-                &split.endpoint,
-                sink_config.stream_key.is_some(),
-            ),
+            redacted_destination,
             sink: stream_transport::BackgroundTransport::new(
-                if split.protocol == OutputProtocol::Omt {
-                    ProgramStreamSink::Omt(OmtTransportSink::new(sink_config))
-                } else {
-                    ProgramStreamSink::Ffmpeg(FfmpegRtmpSink::new(sink_config))
-                },
+                sink,
                 format!("freemix-native-stream-{}", destination_id.get()),
             ),
             ledger: StreamPairLedger {

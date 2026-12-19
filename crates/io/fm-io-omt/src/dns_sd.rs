@@ -14,6 +14,46 @@ use crate::discovery::{DiscoveryError, OmtAddress};
 
 /// The service type with its DNS-SD domain.
 pub const OMT_DNS_SD_SERVICE: &str = "_omt._tcp.local.";
+/// The host name used when the operating system offers none and a source
+/// needs a DNS-SD record.
+const DEFAULT_HOSTNAME: &str = "freemix";
+/// Longest DNS label, in bytes.
+const MAX_HOST_LABEL_BYTES: usize = 63;
+
+/// The local machine's host name as a valid DNS-SD label, or `"freemix"`
+/// when the operating system gives none. It is the `HOSTNAME` half of the
+/// `HOSTNAME (Source Name)` OMT instance name.
+#[must_use]
+pub fn local_hostname() -> String {
+    let raw = gethostname::gethostname().into_string().unwrap_or_default();
+    let host = raw
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let mut label = String::with_capacity(host.len());
+    for character in host.chars() {
+        let character = if character.is_ascii_alphanumeric() {
+            character
+        } else {
+            '-'
+        };
+        if !(character == '-' && (label.is_empty() || label.ends_with('-'))) {
+            label.push(character);
+        }
+    }
+    let label = label.trim_end_matches('-');
+    if label.is_empty() {
+        return DEFAULT_HOSTNAME.to_owned();
+    }
+    let label = &label[..label.len().min(MAX_HOST_LABEL_BYTES)];
+    let label = label.trim_end_matches('-');
+    if label.is_empty() {
+        DEFAULT_HOSTNAME.to_owned()
+    } else {
+        label.to_owned()
+    }
+}
 
 /// The DNS-SD record for `source` on `hostname` at `port`.
 ///

@@ -31,7 +31,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     num::NonZeroU128,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -1369,6 +1369,98 @@ fn an_encrypted_srt_destination_delivers_and_reconnects_without_leaking_its_pass
             .map(fm_model::SrtPassphrase::expose_secret),
         Some(SRT_PASSPHRASE)
     );
+}
+
+/// An OMT stream destination (Protocol 2.122) binds its authored port,
+/// advertises itself on `_omt._tcp` as `HOSTNAME (destination name)`, and
+/// delivers Program pictures to a receiver that discovers and subscribes to
+/// it.
+#[test]
+fn an_omt_destination_advertises_its_name_and_publishes_program_frames() {
+    const OMT: u128 = 4;
+    if !tools_available() {
+        return;
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("omt-destination.freemix");
+    let ingest = directory.path().join("ingest");
+    fs::create_dir_all(&ingest).unwrap();
+    let port = free_port();
+    let endpoint = StreamEndpoint::parse_url(&format!("omt://127.0.0.1:{port}"))
+        .unwrap()
+        .1;
+    save_project_with(&project, |output| {
+        vec![
+            StreamTarget::new(
+                StreamTargetId::new(id(OMT)),
+                "Program OMT".into(),
+                StreamProtocol::Omt,
+                endpoint.clone(),
+                None,
+                output,
+            )
+            .unwrap(),
+        ]
+    });
+    let Some(daemon) = DaemonProcess::start(&project, &directory.path().join("program.mp4")) else {
+        return;
+    };
+    let mut client = Client::connect(daemon.address);
+    client.command(
+        "start-omt",
+        CommandPayload::StreamStart {
+            target: wire_target(OMT),
+        },
+    );
+    client.wait_for("the OMT destination to go live", |client| {
+        client.state(OMT) == Some(StreamRealizedState::Live)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let advertised = loop {
+        let found = fm_io_omt::browse(Duration::from_millis(900)).unwrap_or_default();
+        if let Some(address) = found
+            .into_iter()
+            .find(|address| address.name.ends_with(" (Program OMT)") && address.port == port)
+        {
+            break Some(address);
+        }
+        if Instant::now() >= deadline {
+            break None;
+        }
+    }
+    .expect("the OMT destination was not advertised on _omt._tcp");
+    assert!(!advertised.removed && !advertised.addresses.is_empty());
+
+    let mut receiver =
+        fm_io_omt::Receiver::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).unwrap();
+    receiver.subscribe(true, false, false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut video = None;
+    while Instant::now() < deadline && video.is_none() {
+        if let Some(frame) = receiver.receive(Some(Duration::from_millis(100))).unwrap()
+            && let fm_io_omt::Frame::Video(frame) = frame
+        {
+            video = Some(frame);
+        }
+    }
+    let video = video.expect("the advertised OMT destination delivered no picture");
+    assert_eq!(video.codec, fm_io_omt::VideoCodec::Bgra);
+    assert_eq!((video.width, video.height), (64, 48));
+
+    client.command(
+        "stop-omt",
+        CommandPayload::StreamStop {
+            target: wire_target(OMT),
+        },
+    );
+    client.wait_for("the OMT destination to stop", |client| {
+        client.state(OMT) == Some(StreamRealizedState::Stopped)
+    });
+    drop(receiver);
+    drop(client);
+    let stderr = daemon.stop();
+    assert!(stderr.is_empty() || !stderr.contains("panic"), "{stderr}");
 }
 
 /// The authored destination ids, in order, of a fresh session's snapshot.

@@ -12,12 +12,16 @@ use crate::output::{
     SinkWrite, TransportSink,
 };
 use crate::rtmp::RtmpSinkConfig;
-use fm_io_omt::{AudioFrame, Sender, SenderInfo, VideoCodec, VideoFrame};
+use fm_io_omt::{
+    AudioFrame, OmtAdvertiser, Sender, SenderInfo, VideoCodec, VideoFrame, local_hostname,
+};
 
 /// An OMT source driven by the shared output set.
 pub struct OmtTransportSink {
     config: RtmpSinkConfig,
     sender: Option<Sender>,
+    advertiser: Option<OmtAdvertiser>,
+    discovery_source: Option<String>,
     info: SenderInfo,
 }
 
@@ -28,6 +32,8 @@ impl OmtTransportSink {
         Self {
             config,
             sender: None,
+            advertiser: None,
+            discovery_source: None,
             info: SenderInfo {
                 product_name: "FreeMix".to_owned(),
                 manufacturer: "FreeMix".to_owned(),
@@ -36,10 +42,26 @@ impl OmtTransportSink {
         }
     }
 
+    /// Advertises this source on `_omt._tcp` as `HOSTNAME (source)` while
+    /// connected, withdrawing the record when it disconnects or is dropped.
+    /// The source still streams if the DNS-SD responder cannot start.
+    #[must_use]
+    pub fn with_discovery_source(mut self, source: impl Into<String>) -> Self {
+        self.discovery_source = Some(source.into());
+        self
+    }
+
     /// The bound sender, once connected.
     #[must_use]
     pub const fn sender(&self) -> Option<&Sender> {
         self.sender.as_ref()
+    }
+
+    /// The DNS-SD instance name advertised while connected, when a discovery
+    /// source was configured and the responder started.
+    #[must_use]
+    pub fn advertised_name(&self) -> Option<&str> {
+        self.advertiser.as_ref().map(OmtAdvertiser::fullname)
     }
 
     fn reject(message: &str) -> SinkError {
@@ -63,6 +85,10 @@ impl TransportSink for OmtTransportSink {
             SinkError::new(FailureStage::Connect, None, error.to_string(), false)
                 .with_cause(FailureCause::IoError)
         })?;
+        let advertiser = self.discovery_source.as_deref().and_then(|source| {
+            OmtAdvertiser::start(&local_hostname(), source, sender.local_addr().port(), &[]).ok()
+        });
+        self.advertiser = advertiser;
         self.sender = Some(sender);
         Ok(ConnectionObservation::default())
     }
@@ -130,6 +156,7 @@ impl TransportSink for OmtTransportSink {
     }
 
     fn disconnect(&mut self) {
+        self.advertiser = None;
         self.sender = None;
     }
 
@@ -144,7 +171,9 @@ impl std::fmt::Debug for OmtTransportSink {
             .debug_struct("OmtTransportSink")
             .field("rendition", &self.config.rendition)
             .field("listening", &self.sender.is_some())
+            .field("discovery_source", &self.discovery_source)
+            .field("advertised", &self.advertised_name())
             .field("info", &self.info)
-            .finish()
+            .finish_non_exhaustive()
     }
 }

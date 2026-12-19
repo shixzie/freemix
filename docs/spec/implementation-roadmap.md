@@ -7645,7 +7645,12 @@ network stream input through the receiver and converts BGRA, UYVY, or NV12
 pictures to program RGBA and stereo audio (Protocol 2.121); a stream
 destination with `stream_protocol=omt` binds an OMT sender and publishes the
 same raw Program pair after converting it to BGRA and planar audio
-(Protocol 2.122); no discovery catalogue entry is wired yet; a corrupt
+(Protocol 2.122). A published OMT destination advertises itself on
+`_omt._tcp` DNS-SD as `HOSTNAME (destination name)` while its sender is
+bound and withdraws when it stops or disconnects; the host name is the
+sanitized local machine label, and `OmtSink` advertises the same way when its
+configuration names a host. The daemon does not bind the TCP
+discovery-server registry yet. A corrupt
 payload with an intact declared length is skipped as a dropped frame so the
 stream continues; VMX-compressed frames and hardware certification remain. FreeMix's plugin
 SDK is `fm-plugin-api` with the `fm-plugin-host` sandbox (manifest,

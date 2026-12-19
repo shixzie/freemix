@@ -1935,6 +1935,7 @@ dependencies = [
  "fm-frame",
  "fm-io-api",
  "fm-types",
+ "gethostname",
  "mdns-sd",
 ]
 
