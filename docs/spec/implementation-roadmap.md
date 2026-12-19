@@ -6889,11 +6889,13 @@ per title from the snapshot summaries and following `title_state` records,
 taking an off-air title on air on the selected overlay channel with
 `title_take` at its field revision or taking a shown title off with
 `title_off_air`; Cut needs a second press within 2.5 seconds (any other
-command or timeout disarms it) before sending `cut`. The tally page now
-reads only the label of an
+command or timeout disarms it) before sending `cut`. A Monitors section
+draws low-rate Preview and Program frames from the Web monitor feed (at most
+5 Hz per tap, assembled from `monitor_frame` parts and decoded from QOI,
+badged SIMULATED or NATIVE). The tally page now reads only the label of an
 input's `id~name~lifecycle` entry (it showed the lifecycle suffix).
-Remaining operator gaps: no monitor video for Web peers, and the pages are
-verified by page-source and wire tests plus headless-Chromium screenshots
+Remaining operator gaps: the pages are verified by page-source and wire
+tests plus headless-Chromium screenshots
 (`docs/progress/web-operator-*.png`, `docs/progress/web-tally-*.png`), not by
 an automated browser test. `RC-014` remains planned.
 

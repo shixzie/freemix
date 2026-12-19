@@ -1240,6 +1240,11 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "name === \"stinger_slots_changed\"",
         "confirmCut: \"CONFIRM CUT\"",
         "cutArmedUntil = now + CUT_CONFIRM_MS",
+        "id=\"program-monitor\"",
+        "id=\"preview-monitor\"",
+        "case \"monitor_frame\":",
+        "decodeMonitorQoi",
+        "acceptMonitorFrame",
     ] {
         assert!(page.contains(reason), "{reason}");
     }

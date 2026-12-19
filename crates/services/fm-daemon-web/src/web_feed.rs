@@ -41,17 +41,25 @@
 //! The answer to the page's own alert action is a queued reply instead,
 //! so [`WebFeed::discard_health_status`] drops an older sample still
 //! waiting here first, keeping the page's `sequence` increasing.
+//!
+//! Web peers with `view_status` also get low-rate Preview and Program
+//! monitor-frame groups (at most 5 Hz per tap): each tap keeps the newest
+//! group, a group's `monitor_frame` lines are sent in order, and a newer
+//! group replaces one that has not started yet.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use fm_protocol::AudioMetersMessage;
+use fm_protocol::{AudioMetersMessage, MonitorTap};
 
 /// Shortest spacing of two meter records to one Web peer (about 15 Hz).
 pub const WEB_METER_INTERVAL: Duration = Duration::from_millis(66);
 /// Shortest spacing of two `stream_status` or two `recorder_status` records
 /// to one Web peer.
 pub const WEB_STATUS_INTERVAL: Duration = Duration::from_millis(250);
+/// Shortest spacing of two monitor-frame groups of one tap to a Web peer
+/// (about 5 Hz).
+pub const WEB_MONITOR_INTERVAL: Duration = Duration::from_millis(200);
 /// A feed record is handed over only while at most this many records are
 /// queued for the peer and not yet acknowledged by its relay.
 pub const WEB_FEED_MAX_QUEUED: usize = 2;
@@ -77,6 +85,42 @@ impl Slot {
     }
 }
 
+/// One tap's latest monitor-frame group and the lines still being sent.
+#[derive(Default)]
+struct MonitorSlot {
+    /// The newest group not yet started.
+    next: Option<Vec<Vec<u8>>>,
+    /// Remaining encoded `monitor_frame` lines of the current group.
+    sending: VecDeque<Vec<u8>>,
+    /// When the next group may start.
+    due: Option<Instant>,
+}
+
+impl MonitorSlot {
+    fn offer(&mut self, lines: Vec<Vec<u8>>) {
+        if !lines.is_empty() {
+            self.next = Some(lines);
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        (!self.sending.is_empty() || self.next.is_some()) && self.due.is_none_or(|due| now >= due)
+    }
+
+    fn take(&mut self, now: Instant, interval: Duration) -> Option<Vec<u8>> {
+        if self.sending.is_empty() {
+            self.sending = self.next.take()?.into();
+        }
+        let line = self.sending.pop_front()?;
+        self.due = if self.sending.is_empty() {
+            now.checked_add(interval)
+        } else {
+            None
+        };
+        Some(line)
+    }
+}
+
 /// The latest record of each kind waiting for one Web peer.
 #[derive(Default)]
 pub struct WebFeed {
@@ -90,6 +134,8 @@ pub struct WebFeed {
     sync: Slot,
     /// The `health_status` record (Protocol 2.110), paced like a status.
     health: Slot,
+    /// Preview and Program monitor-frame groups (latest-wins per tap).
+    monitor: [MonitorSlot; 2],
     /// The parts of the exact title preview being handed over, one record
     /// each, in order (Protocol 2.90).
     preview: VecDeque<Vec<u8>>,
@@ -138,6 +184,21 @@ impl WebFeed {
         self.health.latest = Some(bytes);
     }
 
+    /// Offers one tap's encoded `monitor_frame` group, split into lines so
+    /// each fits one WebSocket text message. A group not started yet is
+    /// replaced by the newest one; a started group finishes its lines first.
+    pub fn offer_monitor_frame(&mut self, tap: MonitorTap, bytes: &[u8]) {
+        let lines: Vec<Vec<u8>> = bytes
+            .split_inclusive(|&byte| byte == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
+        let slot = match tap {
+            MonitorTap::Preview => &mut self.monitor[0],
+            MonitorTap::Program => &mut self.monitor[1],
+        };
+        slot.offer(lines);
+    }
+
     /// Drops a `health_status` sample not handed over yet, before the
     /// answer to the page's alert action is queued behind it.
     pub fn discard_health_status(&mut self) {
@@ -160,20 +221,45 @@ impl WebFeed {
         if let Some(part) = self.preview.pop_front() {
             return Some(part);
         }
-        let (slot, interval) = [
-            (&mut self.meters, WEB_METER_INTERVAL),
-            (&mut self.recorders, WEB_STATUS_INTERVAL),
-            (&mut self.streams, WEB_STATUS_INTERVAL),
-            (&mut self.phases, WEB_STATUS_INTERVAL),
-            (&mut self.sync, WEB_STATUS_INTERVAL),
-            (&mut self.health, WEB_STATUS_INTERVAL),
+        let mut best: Option<(Option<Instant>, u8)> = None;
+        for (index, slot) in [
+            &mut self.meters,
+            &mut self.recorders,
+            &mut self.streams,
+            &mut self.phases,
+            &mut self.sync,
+            &mut self.health,
         ]
         .into_iter()
-        .filter(|(slot, _)| slot.is_due(now))
-        // `None` (never sent) orders before every instant; `min_by_key`
-        // keeps the first of equal keys.
-        .min_by_key(|(slot, _)| slot.due)?;
-        slot.take(now, interval)
+        .enumerate()
+        {
+            if slot.is_due(now) {
+                let candidate = (slot.due, u8::try_from(index).unwrap_or(u8::MAX));
+                if best.is_none_or(|current| candidate < current) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        for (offset, slot) in self.monitor.iter().enumerate() {
+            if slot.is_due(now) {
+                let candidate = (slot.due, 6 + u8::try_from(offset).unwrap_or(u8::MAX));
+                if best.is_none_or(|current| candidate < current) {
+                    best = Some(candidate);
+                }
+            }
+        }
+        let (_, chosen) = best?;
+        match chosen {
+            0 => self.meters.take(now, WEB_METER_INTERVAL),
+            1 => self.recorders.take(now, WEB_STATUS_INTERVAL),
+            2 => self.streams.take(now, WEB_STATUS_INTERVAL),
+            3 => self.phases.take(now, WEB_STATUS_INTERVAL),
+            4 => self.sync.take(now, WEB_STATUS_INTERVAL),
+            5 => self.health.take(now, WEB_STATUS_INTERVAL),
+            6 => self.monitor[0].take(now, WEB_MONITOR_INTERVAL),
+            7 => self.monitor[1].take(now, WEB_MONITOR_INTERVAL),
+            _ => None,
+        }
     }
 }
 
@@ -381,6 +467,39 @@ mod tests {
         ]));
         assert_eq!(web.dynamics, [meter(strip(3), Some(2_000))]);
         assert_eq!(web_meters(&record(Vec::new())).dynamics, Vec::new());
+    }
+
+    fn monitor_groups_are_latest_wins_and_sent_line_by_line_paced() {
+        let mut feed = WebFeed::default();
+        let start = Instant::now();
+        feed.offer_monitor_frame(MonitorTap::Program, b"a1\na2\n");
+        feed.offer_monitor_frame(MonitorTap::Program, b"b1\nb2\n");
+        feed.offer_monitor_frame(MonitorTap::Preview, b"p1\n");
+        // The older Program group is replaced; the two lines of the newest
+        // group go first, then Preview's.
+        assert_eq!(feed.next(start).as_deref(), Some(&b"b1\n"[..]));
+        assert_eq!(feed.next(start).as_deref(), Some(&b"b2\n"[..]));
+        assert_eq!(feed.next(start).as_deref(), Some(&b"p1\n"[..]));
+        assert!(feed.next(start).is_none());
+        // A group waits its tap's interval after the previous one finished.
+        feed.offer_monitor_frame(MonitorTap::Program, b"c1\nc2\n");
+        assert!(feed.next(start + Duration::from_millis(10)).is_none());
+        assert_eq!(
+            feed.next(start + WEB_MONITOR_INTERVAL).as_deref(),
+            Some(&b"c1\n"[..])
+        );
+        assert_eq!(
+            feed.next(start + WEB_MONITOR_INTERVAL).as_deref(),
+            Some(&b"c2\n"[..])
+        );
+        assert!(feed.next(start + WEB_MONITOR_INTERVAL).is_none());
+        // Preview has its own interval and latest-wins state.
+        feed.offer_monitor_frame(MonitorTap::Preview, b"q1\n");
+        feed.offer_monitor_frame(MonitorTap::Preview, b"q2\n");
+        assert_eq!(
+            feed.next(start + WEB_MONITOR_INTERVAL).as_deref(),
+            Some(&b"q2\n"[..])
+        );
     }
 
     #[test]

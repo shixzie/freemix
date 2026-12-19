@@ -59,6 +59,10 @@
   #tbar { flex: 1 1 8rem; min-height: 44px; accent-color: #f0f0f0; }
   #cut { background: #3a0d12; border-color: #ff6b7a; }
   #cut[data-confirm="1"] { background: #4a2608; border-color: #ffb347; }
+  .monitors { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: .75rem; }
+  .monitors figure { margin: 0; }
+  .monitors figcaption { display: flex; align-items: center; gap: .4rem; font-size: .85rem; font-weight: 650; margin-bottom: .25rem; }
+  .monitors canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border: 1px solid var(--line); border-radius: 8px; object-fit: contain; }
   #auto { background: #10301a; border-color: #6fe08d; }
   fieldset { border: 0; padding: 0; margin: .6rem 0 0; }
   legend { font-size: .85rem; color: var(--muted); margin-bottom: .35rem; padding: 0; }
@@ -250,6 +254,21 @@
       <button type="submit" data-i18n="connect">Connect</button>
     </form>
     </details>
+  </section>
+
+  <section class="wide" aria-labelledby="monitors-heading">
+    <h2 id="monitors-heading" data-i18n="monitors">Monitors</h2>
+    <div class="monitors">
+      <figure>
+        <figcaption><span data-i18n="programMonitor">Program</span> <span id="program-monitor-state" class="badge" role="status" data-i18n="monitorWaiting">WAITING</span></figcaption>
+        <canvas id="program-monitor" width="320" height="180" role="img" data-i18n-label="programMonitorLabel" aria-label="Program monitor"></canvas>
+      </figure>
+      <figure>
+        <figcaption><span data-i18n="previewMonitor">Preview</span> <span id="preview-monitor-state" class="badge" role="status" data-i18n="monitorWaiting">WAITING</span></figcaption>
+        <canvas id="preview-monitor" width="320" height="180" role="img" data-i18n-label="previewMonitorLabel" aria-label="Preview monitor"></canvas>
+      </figure>
+    </div>
+    <p id="monitor-note" class="why" style="color:var(--muted)" data-i18n="monitorNote">Low-rate monitor previews; simulated frames are marked SIMULATED.</p>
   </section>
 
   <section class="wide" aria-labelledby="program-heading">
@@ -649,6 +668,15 @@
       roleViewer: "viewer",
       program: "Program",
       programBus: "Program bus",
+      monitors: "Monitors",
+      programMonitor: "Program",
+      previewMonitor: "Preview",
+      programMonitorLabel: "Program monitor",
+      previewMonitorLabel: "Preview monitor",
+      monitorWaiting: "WAITING",
+      monitorSimulated: "SIMULATED",
+      monitorNative: "NATIVE",
+      monitorNote: "Low-rate monitor previews; simulated frames are marked SIMULATED.",
       preview: "Preview",
       previewHint: "(tap an input to put it on Preview)",
       previewBus: "Preview bus",
@@ -1084,6 +1112,15 @@
       roleViewer: "observador",
       program: "Programa",
       programBus: "Bus de Programa",
+      monitors: "Monitores",
+      programMonitor: "Programa",
+      previewMonitor: "Previo",
+      programMonitorLabel: "Monitor de Programa",
+      previewMonitorLabel: "Monitor de Previo",
+      monitorWaiting: "ESPERANDO",
+      monitorSimulated: "SIMULADO",
+      monitorNative: "NATIVO",
+      monitorNote: "Vistas previas de monitor a baja frecuencia; los fotogramas simulados se marcan como SIMULADO.",
       preview: "Previo",
       previewHint: "(toque una entrada para ponerla en Previo)",
       previewBus: "Bus de Previo",
@@ -1484,6 +1521,8 @@
     pairCodeField: $("pair-code-field"), pairCode: $("pair-code"), deviceName: $("device-name"),
     pairSubmit: $("pair-submit"), pairError: $("pair-error"), tokenOption: $("token-option"),
     programBus: $("program-bus"), previewBus: $("preview-bus"),
+    programMonitor: $("program-monitor"), previewMonitor: $("preview-monitor"),
+    programMonitorState: $("program-monitor-state"), previewMonitorState: $("preview-monitor-state"),
     cut: $("cut"), auto: $("auto"), autoKind: $("auto-kind"), ftb: $("ftb"), ftbState: $("ftb-state"),
     tbar: $("tbar"), tbarPosition: $("tbar-position"),
     kindChoices: $("kind-choices"), durationChoices: $("duration-choices"),
@@ -1586,6 +1625,8 @@
     // and desired overlay channel states: { slot, media, ready },
     // { id, name, fieldRevision, phase, shown, ready }, and { channel, source, active }.
     stingers: [], titles: new Map(), overlays: [],
+    // Monitor-frame part assembly per tap and the last frame shown.
+    monitorAssemblers: new Map(), monitorSeen: new Map(),
     // Media lists (IN-006) by input: see parseMediaList.
     mediaLists: new Map(),
   };
@@ -1670,6 +1711,126 @@
   }
   function base64Url(text) {
     return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  function fromBase64Url(text) {
+    const decode = text.replace(/-/g, "+").replace(/_/g, "/");
+    const raw = atob(decode + "===".slice((decode.length + 3) % 4));
+    const bytes = new Uint8Array(raw.length);
+    for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
+    return bytes;
+  }
+  // Decodes an opaque three- or four-channel QOI monitor image to RGBA.
+  function decodeMonitorQoi(bytes, width, height) {
+    const u32 = (at) => ((bytes[at] << 24) >>> 0) + (bytes[at + 1] << 16) + (bytes[at + 2] << 8) + bytes[at + 3];
+    const channels = bytes[12];
+    if (bytes.length < 22 || bytes[0] !== 0x71 || bytes[1] !== 0x6f || bytes[2] !== 0x69 || bytes[3] !== 0x66
+      || u32(4) !== width || u32(8) !== height || (channels !== 3 && channels !== 4) || bytes[13] !== 0) {
+      throw new Error("not a monitor QOI image");
+    }
+    const out = new Uint8ClampedArray(width * height * 4);
+    const seen = new Uint8Array(256);
+    let r = 0, g = 0, b = 0, a = 255, at = 14, run = 0;
+    const end = bytes.length - 8;
+    for (let o = 0; o < out.length; o += 4) {
+      if (run > 0) {
+        run -= 1;
+      } else {
+        if (at >= end) throw new Error("truncated monitor image");
+        const op = bytes[at++];
+        if (op === 0xfe) {
+          if (at + 3 > end) throw new Error("truncated monitor image");
+          r = bytes[at++]; g = bytes[at++]; b = bytes[at++];
+        } else if (op === 0xff) {
+          if (channels !== 4 || at + 4 > end) throw new Error("invalid monitor RGBA op");
+          r = bytes[at++]; g = bytes[at++]; b = bytes[at++]; a = bytes[at++];
+        } else if ((op & 0xc0) === 0x00) {
+          const i = (op & 0x3f) * 4; r = seen[i]; g = seen[i + 1]; b = seen[i + 2]; a = seen[i + 3];
+        } else if ((op & 0xc0) === 0x40) {
+          r = (r + ((op >> 4) & 3) - 2) & 255; g = (g + ((op >> 2) & 3) - 2) & 255; b = (b + (op & 3) - 2) & 255;
+        } else if ((op & 0xc0) === 0x80) {
+          if (at >= end) throw new Error("truncated monitor image");
+          const next = bytes[at++];
+          const dg = (op & 0x3f) - 32;
+          r = (r + dg - 8 + ((next >> 4) & 15)) & 255; g = (g + dg) & 255; b = (b + dg - 8 + (next & 15)) & 255;
+        } else {
+          run = op & 0x3f;
+        }
+        const i = ((r * 3 + g * 5 + b * 7 + a * 11) % 64) * 4;
+        seen[i] = r; seen[i + 1] = g; seen[i + 2] = b; seen[i + 3] = a;
+      }
+      out[o] = r; out[o + 1] = g; out[o + 2] = b;
+      out[o + 3] = channels === 4 ? a : 255;
+    }
+    if (at !== end || bytes[end] !== 0 || bytes[end + 7] !== 1) throw new Error("invalid monitor end marker");
+    return out;
+  }
+  function monitorTarget(tap) {
+    return tap === "program"
+      ? { canvas: ui.programMonitor, state: ui.programMonitorState, label: "programMonitorLabel" }
+      : { canvas: ui.previewMonitor, state: ui.previewMonitorState, label: "previewMonitorLabel" };
+  }
+  function paintMonitorState() {
+    for (const tap of ["program", "preview"]) {
+      const target = monitorTarget(tap);
+      const seen = show.monitorSeen.get(tap);
+      const origin = seen ? seen.origin : "";
+      target.state.textContent = tr(origin === "simulated" ? "monitorSimulated"
+        : origin ? "monitorNative" : "monitorWaiting");
+      if (origin) target.state.dataset.origin = origin; else delete target.state.dataset.origin;
+      if (origin) target.canvas.dataset.origin = origin; else delete target.canvas.dataset.origin;
+      target.canvas.setAttribute("aria-label", tr(target.label));
+    }
+  }
+  function clearMonitors() {
+    show.monitorAssemblers.clear();
+    show.monitorSeen.clear();
+    for (const canvas of [ui.programMonitor, ui.previewMonitor]) {
+      canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+      delete canvas.dataset.origin;
+    }
+    paintMonitorState();
+  }
+  function acceptMonitorFrame(record) {
+    if (link.phase !== "live" || !sameServer(record)) return;
+    const tap = required(record, "tap");
+    if (tap !== "program" && tap !== "preview") return;
+    const width = Number(required(record, "width"));
+    const height = Number(required(record, "height"));
+    const part = Number(required(record, "part"));
+    const parts = Number(required(record, "parts"));
+    if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1
+      || !Number.isInteger(part) || part < 0 || !Number.isInteger(parts) || parts < 1) return;
+    const key = [required(record, "sequence"), required(record, "frame"), required(record, "input"),
+      required(record, "origin"), width, height, parts].join("|");
+    let assembler = show.monitorAssemblers.get(tap);
+    if (!assembler || part === 0) {
+      assembler = { key, next: 0, chunks: [] };
+      show.monitorAssemblers.set(tap, assembler);
+    }
+    if (assembler.key !== key || assembler.next !== part || part >= parts) {
+      show.monitorAssemblers.delete(tap);
+      return;
+    }
+    assembler.chunks.push(fromBase64Url(required(record, "data")));
+    assembler.next += 1;
+    if (assembler.next < parts) return;
+    show.monitorAssemblers.delete(tap);
+    const size = assembler.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const qoi = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of assembler.chunks) { qoi.set(chunk, offset); offset += chunk.length; }
+    let pixels;
+    try {
+      pixels = decodeMonitorQoi(qoi, width, height);
+    } catch (error) {
+      return;
+    }
+    const target = monitorTarget(tap);
+    target.canvas.width = width;
+    target.canvas.height = height;
+    target.canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+    show.monitorSeen.set(tap, { origin: required(record, "origin"), sequence: required(record, "sequence") });
+    paintMonitorState();
   }
 
   // `id~name~category:color:paused:closed:offline`, comma separated.
@@ -2196,6 +2357,7 @@
     alertsSent.clear();
     muteRetries = [];
     fxClear();
+    clearMonitors();
     if (link.phase === "stopped" || link.phase === "idle") { render(); return; }
     link.attempt += 1;
     if (!link.everLive || link.attempt >= 3) checkCredential();
@@ -2303,6 +2465,7 @@
         show.stingers = parseStingers(required(record, "stingers"));
         show.overlays = parseOverlays(required(record, "desired_overlays"));
         show.titles = parseTitleSummaries(required(record, "titles"));
+        clearMonitors();
         // Its `shortcut_state` and `media_list_state` records follow it.
         show.shortcuts = [];
         show.mediaLists = new Map();
@@ -2382,6 +2545,9 @@
           link.nextHeartbeat = Date.now() + HEARTBEAT_INTERVAL_MS;
         }
         return;
+      case "monitor_frame":
+        acceptMonitorFrame(record);
+        return LOSSY;
       case "command_result": {
         const id = required(record, "id");
         if (fxResult(id, record)) return;
@@ -2778,6 +2944,7 @@
     ui.reconnect.hidden = link.phase !== "waiting";
     ui.setupPanel.hidden = link.phase !== "idle" && link.phase !== "stopped";
     renderPairing();
+    paintMonitorState();
     ui.status.textContent = statusText() + (lastNote && Date.now() - lastNoteAt < 8000 ? " · " + lastNote : "");
 
     const ids = live ? show.inputs.map((input) => input.id) : [];

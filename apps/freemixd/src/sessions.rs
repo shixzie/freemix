@@ -664,9 +664,15 @@ impl Peer {
         }
     }
 
-    /// Coalesces one tap's latest encoded monitor frame group in its own slot.
+    /// Coalesces one tap's latest encoded monitor frame group in its own slot
+    /// for a raw Studio peer, or offers it to a Web page's monitor feed.
     fn replace_monitor_frame(&mut self, tap: MonitorTap, bytes: &[u8]) {
-        if self.wants_monitor_frames() {
+        if self.phase != Phase::Active {
+            return;
+        }
+        if let Some(feed) = self.web_feed.as_mut() {
+            feed.offer_monitor_frame(tap, bytes);
+        } else if self.monitor_frames {
             self.lossy.replace(LossySlot::monitor(tap), bytes.to_vec());
         }
     }
@@ -748,7 +754,11 @@ impl Peer {
     }
 
     fn wants_monitor_frames(&self) -> bool {
-        self.monitor_frames && self.phase == Phase::Active
+        self.monitor_frames || self.web_feed.is_some()
+    }
+
+    fn is_active_monitor_peer(&self) -> bool {
+        self.phase == Phase::Active && self.wants_monitor_frames()
     }
 
     fn wants_thumbnails(&self) -> bool {
@@ -1787,7 +1797,8 @@ pub(super) fn run(
                 .inputs()
                 .iter()
                 .any(|input| matches!(input.kind, fm_model::InputKind::MixFeed(_)));
-        let monitor_demand = peers.iter().any(Peer::wants_monitor_frames) || feed_thumbnail_demand;
+        let monitor_demand =
+            peers.iter().any(Peer::is_active_monitor_peer) || feed_thumbnail_demand;
         if let Some(native) = native.as_deref_mut() {
             native.set_monitor_demand(monitor_demand);
             for (tap, bytes) in native.take_monitor_frames() {
@@ -4518,8 +4529,9 @@ impl Runtime<'_> {
     }
 }
 
-/// Monitor frames go only to raw (non-Web) Studio peers whose granted role
-/// carries `view_status`.
+/// Raw monitor frames go only to non-Web Studio peers whose granted role
+/// carries `view_status`; Web pages with `view_status` get a low-rate
+/// latest-wins monitor feed through [`WebFeed`].
 fn monitor_frames_eligible(web: bool, client_type: ClientType, permissions: &[String]) -> bool {
     !web && client_type == ClientType::Studio
         && permissions
@@ -5678,6 +5690,33 @@ mod tests {
     /// a newer record of a kind replaces the waiting one.
     #[test]
     #[allow(clippy::too_many_lines)]
+    /// A Web page with `view_status` receives monitor frame groups through
+    /// its feed as separate wire lines (never the raw lossy slots), one line
+    /// per outbound acknowledgement.
+    #[test]
+    fn web_monitor_feed_sends_group_lines_without_raw_lossy_slots() {
+        let (mut peer, outbound, acknowledge, _inbound) = web_peer();
+        peer.web_feed = Some(WebFeed::default());
+        assert!(peer.wants_monitor_frames());
+        assert!(peer.is_active_monitor_peer());
+        let group = monitor_group(MonitorTap::Program, 4);
+        publish_monitor_frame(std::slice::from_mut(&mut peer), MonitorTap::Program, &group);
+        assert!(peer.lossy.is_empty());
+        let lines: Vec<&[u8]> = group
+            .split_inclusive(|&byte| byte == b'\n')
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            assert!(matches!(write_peer(&mut peer), WriteOutcome::Pending));
+            assert_eq!(outbound.try_recv().unwrap(), line);
+            acknowledge.send(()).unwrap();
+        }
+        assert!(peer.lossy.is_empty());
+        assert!(matches!(write_peer(&mut peer), WriteOutcome::Pending));
+        assert!(outbound.try_recv().is_err());
+    }
+
+    #[test]
     fn web_status_feed_is_lossy_paced_and_never_ahead_of_owed_records() {
         let (mut peer, outbound, acknowledge, _inbound) = web_peer();
         peer.web_feed = Some(WebFeed::default());
