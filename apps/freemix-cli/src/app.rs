@@ -1892,6 +1892,18 @@ pub fn run(command: Command) -> AppResult<()> {
             key,
             expected_revision,
         )?,
+        Command::RemoteScopeMonitor { address } => remote::scope_monitor(address)?,
+        Command::RemoteScopeMonitorSet {
+            address,
+            settings,
+            key,
+            expected_revision,
+        } => remote::execute(
+            address,
+            fm_protocol::CommandPayload::SetScopeMonitor { settings },
+            key,
+            expected_revision,
+        )?,
         Command::FadeToBlack {
             path,
             target,
@@ -9110,6 +9122,8 @@ Usage:
   freemix-cli scope-render <show.freemix> <output.ppm|png> [--width <px>] [--height <px>]
   freemix-cli scope-monitor <show.freemix>
   freemix-cli scope-monitor-set <show.freemix> <point>;<scopes>;<split>;<cadence>
+  freemix-cli remote-scope-monitor <127.0.0.1:port>
+  freemix-cli remote-scope-monitor-set <127.0.0.1:port> <point>;<scopes>;<split>;<cadence> [--key <key>] [--expect <revision>]
       Prints or replaces the show's persisted scope monitor session.
       Renders the Program frame at the requested size and writes a deterministic
       scope sheet (waveform, RGB parade, vectorscope, histogram) for monitoring.

@@ -1550,6 +1550,20 @@ pub enum Command {
         key: Option<String>,
         expected_revision: Option<u64>,
     },
+    /// `remote-scope-monitor <127.0.0.1:port>`: prints the daemon's
+    /// persisted scope monitor session (SW-010, Protocol 2.192).
+    RemoteScopeMonitor {
+        address: SocketAddr,
+    },
+    /// `remote-scope-monitor-set <127.0.0.1:port> <tokens> [--key <key>]
+    /// [--expect <revision>]`: replaces the daemon's persisted scope monitor
+    /// session (SW-010, Protocol 2.192).
+    RemoteScopeMonitorSet {
+        address: SocketAddr,
+        settings: fm_types::ScopeMonitorSettings,
+        key: Option<String>,
+        expected_revision: Option<u64>,
+    },
     /// Labels a strip, assigns it to a group, renames a group, or moves a
     /// group fader (AU-001).
     AudioMixer {
@@ -4334,6 +4348,28 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 },
             )?;
             Ok(Command::ScopeMonitorSet { path, settings })
+        }
+        "remote-scope-monitor" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            reject_extra(&mut arguments)?;
+            Ok(Command::RemoteScopeMonitor { address })
+        }
+        "remote-scope-monitor-set" => {
+            let address = socket_address(&required(&mut arguments, "address")?)?;
+            let tokens = required(&mut arguments, "scope monitor tokens")?;
+            let settings = fm_types::ScopeMonitorSettings::from_tokens(&tokens).ok_or(
+                ArgsError::InvalidChoice {
+                    field: "scope monitor",
+                    value: tokens,
+                },
+            )?;
+            let (key, expected_revision) = command_options(arguments)?;
+            Ok(Command::RemoteScopeMonitorSet {
+                address,
+                settings,
+                key,
+                expected_revision,
+            })
         }
         "demo" => {
             let path = required_path(&mut arguments, "project path")?;

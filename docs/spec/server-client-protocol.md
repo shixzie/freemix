@@ -5236,7 +5236,9 @@ operator Web page reads the same persisted session from its snapshot,
 follows `scope_monitor_changed`, and edits the monitoring point (Program,
 Preview, or a project input), scope selection, split, and cadence under
 `edit_project`, sending `set_scope_monitor`; its Scopes section draws the
-server's `scope_report` below.
+server's `scope_report` below. `freemix-cli remote-scope-monitor` reads the
+session from the daemon's snapshot and `remote-scope-monitor-set` sends
+`set_scope_monitor` with an idempotency key and expected revision.
 
 Protocol 2.193 adds `scope_report`, a lossy, non-resumable, latest-wins
 telemetry record like `audio_meters`: server identity, an independent

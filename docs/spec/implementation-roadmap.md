@@ -1988,12 +1988,15 @@ labels. Web peers with `view_status` receive `scope_report` through their
 lossy feed (latest-wins, paced at most 4 Hz); the page validates settings,
 origin, and canonical grids with a JavaScript codec checked against the
 Rust wire codec under Node.js, then paints only the selected scope panels
-with platform, frame, origin, and sequence metadata. The live session is
-still not complete: the native daemon has no scope readback tap, the CLI
-has no remote `scope-monitor` command, Studio still has no pixel sampler
-on the live monitor pictures, and the persisted video/scope split is not
-yet drawn as a split surface. Item 8 therefore remains incomplete, and
-`SW-007`/`SW-010` remain planned.
+with platform, frame, origin, and sequence metadata.
+`freemix-cli remote-scope-monitor` prints the daemon's persisted scope
+monitor session from its snapshot, and `remote-scope-monitor-set` sends
+the exact `set_scope_monitor` record under a Graphics session with an
+idempotency key and expected revision. The live session is still not
+complete: the native daemon has no scope readback tap, Studio still has
+no pixel sampler on the live monitor pictures, and the persisted
+video/scope split is not yet drawn as a split surface. Item 8 therefore
+remains incomplete, and `SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,

@@ -706,6 +706,19 @@ pub fn safe_area_guides(address: SocketAddr) -> RemoteResult<()> {
     Ok(())
 }
 
+/// Prints the daemon's persisted scope monitor session (SW-010, Protocol
+/// 2.193).
+pub fn scope_monitor(address: SocketAddr) -> RemoteResult<()> {
+    let remote = Remote::connect(address, Role::Viewer)?;
+    let state = remote
+        .client
+        .model()
+        .state()
+        .ok_or_else(|| RemoteFailure("remote project state is unavailable".into()))?;
+    println!("scope-monitor={}", state.scope_monitor().tokens());
+    Ok(())
+}
+
 /// Lists the daemon's configured secondary mixes and their live states
 /// (IN-023, Protocol 2.158/2.159).
 pub fn secondary_mixes(address: SocketAddr) -> RemoteResult<()> {

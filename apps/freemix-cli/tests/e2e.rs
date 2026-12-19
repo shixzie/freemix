@@ -181,6 +181,23 @@ impl FakeRemoteServer {
         Self { address, worker }
     }
 
+    /// Serves a Viewer snapshot carrying `settings` as the persisted scope
+    /// monitor session (SW-010, Protocol 2.193).
+    fn start_scope_monitor(settings: fm_protocol::WireScopeMonitorSettings) -> Self {
+        Self::start_test_peer(move |stream| {
+            let engine = EngineIdentity {
+                engine_id: "project-42".into(),
+                state_epoch: 1,
+                log_id: "fake-remote-log".into(),
+            };
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            assert_handshake_request_viewer(read_message(&mut reader));
+            SNAPSHOT_SCOPE_MONITOR.with(|cell| *cell.borrow_mut() = Some(settings));
+            write_handshake_role(&mut writer, &engine, 0, Role::Viewer);
+        })
+    }
+
     /// Serves one alias-effect read (IN-024, Protocol 2.168).
     fn start_alias_effects(effects: Vec<fm_protocol::WireLayerEffect>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2047,6 +2064,11 @@ std::thread_local! {
     /// instead of input 1 (GX-005).
     static SNAPSHOT_PROGRAM: std::cell::RefCell<Option<fm_protocol::WireInputId>> =
         const { std::cell::RefCell::new(None) };
+    /// Scope monitor session the fake daemon's snapshot carries on this
+    /// thread (SW-010, Protocol 2.193).
+    static SNAPSHOT_SCOPE_MONITOR:
+        std::cell::RefCell<Option<fm_protocol::WireScopeMonitorSettings>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`serve_edit`] with scene layouts in the snapshot, so a
@@ -2101,7 +2123,7 @@ fn write_handshake_snapshot(
             fade_to_black_output_durations: Vec::new(),
             fade_to_black_curve: fm_protocol::FadeToBlackCurve::default(),
             safe_area_guides: fm_protocol::WireSafeAreaGuides::default(),
-            scope_monitor: fm_protocol::WireScopeMonitorSettings::default(),
+            scope_monitor: SNAPSHOT_SCOPE_MONITOR.with(|cell| cell.borrow().unwrap_or_default()),
             logical_outputs: Vec::new(),
             secondary_mixes: Vec::new(),
             secondary_mix_states: Vec::new(),
@@ -15281,6 +15303,54 @@ fn local_scope_monitor_settings_persist_and_drive_scope_render() {
     ]);
     assert_failure_contains(&refused, "persisted monitoring point must be program");
     fs::remove_dir_all(root).unwrap();
+}
+
+/// SW-010, Protocols 2.192/2.193: `remote-scope-monitor` reads the
+/// daemon's persisted session from its snapshot and
+/// `remote-scope-monitor-set` replaces it as the exact `set_scope_monitor`
+/// project edit under a Graphics session.
+#[test]
+fn remote_scope_monitor_reads_snapshot_and_set_sends_the_exact_session() {
+    let settings = fm_protocol::WireScopeMonitorSettings::from_tokens(
+        "input:2;waveform,histogram;horizontal:6000:4000;15",
+    )
+    .unwrap();
+    let tokens = settings.tokens();
+
+    let server = FakeRemoteServer::start_scope_monitor(settings);
+    let listed = invoke(&["remote-scope-monitor", &server.address()]);
+    assert_success(&listed);
+    assert_eq!(stdout(&listed), format!("scope-monitor={tokens}"));
+    server.finish();
+
+    let server = FakeRemoteServer::start_edit(RemoteEdit {
+        role: Role::Graphics,
+        key: "remote-scope-monitor-set",
+        payload: CommandPayload::SetScopeMonitor { settings },
+        event: EventPayload::ScopeMonitorChanged { settings },
+        domain: "project",
+    });
+    let output = invoke(&[
+        "remote-scope-monitor-set",
+        &server.address(),
+        &tokens,
+        "--key",
+        "remote-scope-monitor-set",
+        "--expect",
+        "0",
+    ]);
+    assert_success(&output);
+    server.finish();
+
+    let bad = invoke(&[
+        "remote-scope-monitor-set",
+        "127.0.0.1:9",
+        "program;waveform;-;0",
+    ]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("scope monitor"));
+    let non_loopback = invoke(&["remote-scope-monitor", "192.0.2.1:9123"]);
+    assert_failure_contains(&non_loopback, "requires a loopback address");
 }
 
 #[test]
