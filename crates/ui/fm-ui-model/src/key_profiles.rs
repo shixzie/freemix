@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use crate::device_workflow::{
     ConsoleAction, ConsoleKeymap, HidBindings, KeyStroke, KeymapRefusal, MidiBindings,
+    MidiValueTarget,
 };
 use crate::i18n::{Locale, Msg};
 
@@ -227,6 +228,64 @@ impl<B: ProfileBase> Default for ConsoleKeyProfiles<B> {
             midi: MidiBindings::default(),
             hid: HidBindings::default(),
         }
+    }
+}
+
+/// The Key profiles window's open, selection, capture and learning state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyProfilesWindow<B: ProfileBase> {
+    pub open: bool,
+    /// The profile shown.
+    pub selected: ProfileChoice<B>,
+    /// The action waiting for its key.
+    pub capturing: Option<ConsoleAction>,
+    /// Why the last key change was refused, in the console's words.
+    pub refusal: Option<String>,
+    /// The selected custom profile's name as typed.
+    pub name: String,
+    /// The `.fmkeys` path typed for export and import.
+    pub file_path: String,
+    /// The action the next MIDI press binds (RC-005).
+    pub midi_learning: Option<ConsoleAction>,
+    /// The continuous value the next MIDI controller binds.
+    pub midi_value_learning: Option<MidiValueTarget>,
+    /// The action the next HID press binds (RC-005).
+    pub hid_learning: Option<ConsoleAction>,
+}
+
+impl<B: ProfileBase> Default for KeyProfilesWindow<B> {
+    fn default() -> Self {
+        Self {
+            open: false,
+            selected: ProfileChoice::default(),
+            capturing: None,
+            refusal: None,
+            name: String::new(),
+            file_path: String::new(),
+            midi_learning: None,
+            midi_value_learning: None,
+            hid_learning: None,
+        }
+    }
+}
+
+impl<B: ProfileBase> KeyProfilesWindow<B> {
+    /// Opens the window on the active profile, resetting the selected
+    /// profile, name, capture and refusal when it was closed.
+    pub fn open(&mut self, l: Locale, profiles: &ConsoleKeyProfiles<B>) {
+        if !self.open {
+            self.selected = profiles.active();
+            self.capturing = None;
+            self.refusal = None;
+            self.name = profiles.name(l, self.selected);
+        }
+        self.open = true;
+    }
+
+    /// Closes the window and cancels key capture.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.capturing = None;
     }
 }
 
@@ -904,6 +963,40 @@ mod tests {
         assert_eq!(read.custom().len(), 1);
         assert_eq!(read.custom()[0], CustomProfile::new("Kept", TestBase::Vmix));
         assert_eq!(read.active(), Choice::Builtin(TestBase::FreeMix));
+    }
+
+    #[test]
+    fn key_profiles_window_opens_on_active_profile_and_resets_after_close() {
+        let mut profiles = Profiles::default();
+        let choice = profiles
+            .add("Booth", Choice::Builtin(TestBase::Vmix))
+            .unwrap();
+        let mut window = KeyProfilesWindow::<TestBase>::default();
+        assert!(!window.open);
+        assert_eq!(window.selected, Choice::Builtin(TestBase::FreeMix));
+        window.refusal = Some("old".into());
+        window.capturing = Some(ConsoleAction::Cut);
+        window.name = "stale".into();
+        window.open(Locale::ENGLISH, &profiles);
+        assert!(window.open);
+        assert_eq!(window.selected, Choice::Builtin(TestBase::FreeMix));
+        assert_eq!(window.capturing, None);
+        assert_eq!(window.refusal, None);
+        assert_eq!(window.name, "FreeMix");
+        assert!(profiles.choose(choice));
+        window.selected = choice;
+        window.name = "Booth".into();
+        window.capturing = Some(ConsoleAction::Fade);
+        window.open(Locale::ENGLISH, &profiles);
+        assert_eq!(window.selected, choice);
+        assert_eq!(window.name, "Booth");
+        assert_eq!(window.capturing, Some(ConsoleAction::Fade));
+        window.close();
+        assert!(!window.open);
+        assert_eq!(window.capturing, None);
+        window.open(Locale::ENGLISH, &profiles);
+        assert_eq!(window.selected, choice);
+        assert_eq!(window.name, "Booth");
     }
 
     #[test]

@@ -127,7 +127,7 @@ impl StudioShell {
             || self.lifecycle.dialog_open()
             || self.layout_dialog_open()
             || self.user_shortcuts.is_open()
-            || self.key_profiles_window.open
+            || self.key_profiles_window.is_open()
     }
 
     /// Whether any dialog blocks the window keys (Ctrl+G, Ctrl+Shift+A/L/S/N):

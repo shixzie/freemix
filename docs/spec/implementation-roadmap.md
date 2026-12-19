@@ -266,10 +266,12 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   The studio host's MIDI reader/output and Linux HID reader use
   `fm_ui_model::device_io::{NoteParser, feedback_bytes, decode_hid_key,
   is_xkeys_panel}` for byte parsing/encoding and panel matching. Console
-  key-profile storage, preference parsing, `.fmkeys` export/import and profile
-  rules are `fm_ui_model::key_profiles::*`; `fm_ui_egui::{ConsoleKeyProfiles,
-  CustomProfile, ProfileChoice}` are aliases over the model store with the
-  egui `BuiltinProfile`/`ConsoleStroke`/`ConsoleKeymap` adapters preserving
+  key-profile storage, preference parsing, `.fmkeys` export/import, profile
+  rules and the Key profiles window's open/selection/capture/learning/name/file
+  state with open/close resets are `fm_ui_model::key_profiles::*`;
+  `fm_ui_egui::{ConsoleKeyProfiles, CustomProfile, ProfileChoice}` are aliases
+  over the model store with the egui
+  `BuiltinProfile`/`ConsoleStroke`/`ConsoleKeymap` adapters preserving
   public paths and the F13+ key fallback. Network stream form validation,
   field problems, URL password masking and localized tile badge/details are
   `fm_ui_model::network_stream_workflow::*`, re-exported through the egui form
@@ -448,7 +450,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 657 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 658 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
