@@ -1023,7 +1023,14 @@ fn fade_to_black_phase_follows_realized_switcher_state_and_hides_offline() {
     };
     assert_eq!(
         link.receive(
-            snapshot_fading(4, CAMERA, SLIDES, Default::default(), fading, fading),
+            snapshot_fading(
+                4,
+                CAMERA,
+                SLIDES,
+                fm_protocol::EditLockStatus::default(),
+                fading,
+                fading,
+            ),
             0
         ),
         None
@@ -1062,7 +1069,14 @@ fn fade_to_black_phase_follows_realized_switcher_state_and_hides_offline() {
     };
     assert_eq!(
         link.receive(
-            snapshot_fading(4, CAMERA, SLIDES, Default::default(), up, up),
+            snapshot_fading(
+                4,
+                CAMERA,
+                SLIDES,
+                fm_protocol::EditLockStatus::default(),
+                up,
+                up,
+            ),
             0
         ),
         None

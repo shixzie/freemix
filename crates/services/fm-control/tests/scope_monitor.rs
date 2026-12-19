@@ -1,4 +1,4 @@
-//! SW-010: the scope monitor session is an EditProject command with a
+//! SW-010: the scope monitor session is an `EditProject` command with a
 //! replicated snapshot field, durable event, and undo/redo in control.
 
 use core::num::NonZeroU128;
