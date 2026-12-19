@@ -14,6 +14,7 @@
 //! text is never shown.
 
 use core::fmt::Write as _;
+use core::ops::{Deref, DerefMut};
 
 use egui::{
     Button, Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Response, RichText, Sense,
@@ -27,12 +28,15 @@ use fm_ui_model::title_draft_workflow::{
     parse_title_row_draft, preview_bound_text, row_preview_text,
 };
 #[cfg(test)]
+use fm_ui_model::title_editor::TitleEditor;
+#[cfg(test)]
 use fm_ui_model::title_editor::{FieldError, TitleRejection};
 use fm_ui_model::title_editor::{
-    FieldPresentation, FieldType, PreviewSource, TitleAccess, TitleBlocked, TitleEditor,
+    FieldPresentation, FieldType, PreviewSource, TitleAccess, TitleBlocked,
     TitleEditorPresentation, TitleListEntry, TitleNotice, TitleOperation, TitlePreview, TitleReply,
     format_field_value, parse_field_input,
 };
+use fm_ui_model::title_panel::OrderedTime;
 pub(crate) use fm_ui_model::title_presentation::title_display_name;
 use fm_ui_model::title_presentation::{
     TitleAirState, TitleLocation, blocked_reason as model_blocked_reason, field_error_text,
@@ -74,58 +78,25 @@ impl TitleUpdate {
     }
 }
 
-/// The title editor and the panel's local selection.
+/// The title editor and the panel's local selection and drafts.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct TitlesPanel {
-    editor: TitleEditor,
-    selected: Option<InputId>,
-    /// The values the last preview armed, shown while they stay armed.
-    preview: Option<TitlePreview>,
-    /// Move keyboard focus to the editor's first field on the next draw,
-    /// after a title row was selected.
-    focus_field: bool,
-    /// The title whose `Animate…` key or menu item was chosen this frame.
-    animate: Option<InputId>,
-    /// The engine frame of the newest `title_phases` record and the egui
-    /// time it was first drawn, so the timeline playhead runs on between
-    /// records (Protocol 2.90).
-    phases_seen: Option<(u64, OrderedTime)>,
-    /// The title data row being authored (GX-005).
-    row_draft: String,
-    row_preview: Option<String>,
-    row_keep_live: bool,
-    /// The multi-row draft for the title row-cursor editor (GX-005).
-    cursor_draft: String,
-    cursor_edge_wrap: bool,
-    cursor_select_key: String,
-    cursor_select_value: String,
-    crawl_draft: String,
-    crawl_document_draft: String,
-    crawl_config: Option<CrawlConfigDraft>,
-    crawl_loaded: Option<(InputId, String)>,
-    scoreboard_loaded: Option<(InputId, String, u64)>,
-    home_name: String,
-    home_abbreviation: String,
-    home_player: String,
-    away_name: String,
-    away_abbreviation: String,
-    away_player: String,
-    clock_ms_draft: String,
-    shot_clock_ms_draft: String,
-    home_roster_add: String,
-    away_roster_add: String,
-    shot_clock_duration_draft: String,
-    clock_format: fm_protocol::ScoreboardClockFormat,
-    shot_clock_format: fm_protocol::ScoreboardClockFormat,
-    home_roster_number: String,
-    away_roster_number: String,
+    core: fm_ui_model::title_panel::TitlesPanel,
 }
 
-/// An egui time in seconds, compared bit for bit (the panel is `Eq`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct OrderedTime(f64);
+impl Deref for TitlesPanel {
+    type Target = fm_ui_model::title_panel::TitlesPanel;
 
-impl Eq for OrderedTime {}
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DerefMut for TitlesPanel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
 
 /// The text field of `field` in `title`'s editor.
 fn field_edit_id(title: InputId, field: WireTitleFieldId) -> egui::Id {
@@ -323,8 +294,8 @@ impl TitlesPanel {
     /// Updates access from the connection and observes the replicated
     /// titles. Without synchronized state the drafts are kept as they are.
     pub(crate) fn sync(&mut self, state: &StudioUiState) {
-        self.editor
-            .set_access(title_access(state, self.editor.access()));
+        let access = title_access(state, self.editor.access());
+        self.editor.set_access(access);
         if let Some(project) = &state.project_state {
             // A refused snapshot keeps that title's last known values.
             let _ = self.editor.sync(project);
@@ -352,23 +323,13 @@ impl TitlesPanel {
         }
     }
 
-    /// The selected title, if any.
-    pub(crate) const fn selected(&self) -> Option<InputId> {
-        self.selected
-    }
-
-    /// The title the operator asked to animate this frame, if any.
-    pub(crate) const fn take_animate_request(&mut self) -> Option<InputId> {
-        self.animate.take()
-    }
-
     #[cfg(test)]
-    pub(crate) const fn editor(&self) -> &TitleEditor {
+    pub(crate) fn editor(&self) -> &TitleEditor {
         &self.editor
     }
 
     #[cfg(test)]
-    pub(crate) const fn editor_mut(&mut self) -> &mut TitleEditor {
+    pub(crate) fn editor_mut(&mut self) -> &mut TitleEditor {
         &mut self.editor
     }
 
@@ -909,7 +870,8 @@ impl TitlesPanel {
                 .shot_clock
                 .as_ref()
                 .map_or_else(String::new, |clock| clock.value_ms.to_string());
-            self.shot_clock_duration_draft = self.shot_clock_ms_draft.clone();
+            let shot_clock_ms = self.shot_clock_ms_draft.clone();
+            self.shot_clock_duration_draft.clone_from(&shot_clock_ms);
             self.home_roster_add.clear();
             self.away_roster_add.clear();
             self.home_roster_number.clear();
@@ -921,20 +883,21 @@ impl TitlesPanel {
             );
             self.scoreboard_loaded = Some(loaded);
         }
+        let core = &mut self.core;
         for (side, label, name, abbreviation, player) in [
             (
                 "home",
                 l.text(Msg::ScoreboardHomeTeam),
-                &mut self.home_name,
-                &mut self.home_abbreviation,
-                &mut self.home_player,
+                &mut core.home_name,
+                &mut core.home_abbreviation,
+                &mut core.home_player,
             ),
             (
                 "away",
                 l.text(Msg::ScoreboardAwayTeam),
-                &mut self.away_name,
-                &mut self.away_abbreviation,
-                &mut self.away_player,
+                &mut core.away_name,
+                &mut core.away_abbreviation,
+                &mut core.away_player,
             ),
         ] {
             ui.horizontal_wrapped(|ui| {
@@ -1121,18 +1084,19 @@ impl TitlesPanel {
                 );
             }
         });
+        let core = &mut self.core;
         for (side, roster, add_draft, number_draft) in [
             (
                 "home",
                 &board.home.roster,
-                &mut self.home_roster_add,
-                &mut self.home_roster_number,
+                &mut core.home_roster_add,
+                &mut core.home_roster_number,
             ),
             (
                 "away",
                 &board.away.roster,
-                &mut self.away_roster_add,
-                &mut self.away_roster_number,
+                &mut core.away_roster_add,
+                &mut core.away_roster_number,
             ),
         ] {
             if !roster.is_empty() {

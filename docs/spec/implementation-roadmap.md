@@ -141,7 +141,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `stream_target_workflow.rs`, `recorder_track_workflow.rs`,
   `script_window.rs`,
   `media_list_workflow.rs`, `media_presentation.rs`, `title_draft_workflow.rs`,
-  `title_presentation.rs`, `script_presentation.rs`,
+  `title_panel.rs`, `title_presentation.rs`, `script_presentation.rs`,
   `replay_workflow.rs`, `web_access_workflow.rs`, `live_lan_workflow.rs`,
   `bundle_ops_workflow.rs`, `project_switch_workflow.rs`, `playlist_workflow.rs`,
   `toast_queue.rs`, `transition_workflow.rs` and `workspace_presentation.rs` provide typed intents, gates/refusals, exact
@@ -311,7 +311,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `fm_ui_model::title_draft_workflow::*` and title locations/display names,
   operation/rejection wording and field validation text are
   `fm_ui_model::title_presentation::*`, re-exported through the egui titles
-  module. Media speed multipliers, transport state chips and audio-track
+  module. The Titles panel's editor, selection/preview/focus/animation state
+  and row/cursor/crawl/scoreboard draft state with selection and
+  animate-request helpers live in `fm_ui_model::title_panel::TitlesPanel`
+  (with `OrderedTime`), dereferenced by the egui panel while drawing and
+  worker-update handling stay in egui. Media speed multipliers, transport state chips and audio-track
   labels are `fm_ui_model::media_presentation::*`, re-exported through the
   egui media transport module. Output row clause trimming and extra-key
   geometry are part of `fm_ui_model::output_presentation::*`, re-exported
@@ -455,7 +459,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 660 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 661 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
@@ -468,7 +472,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `keymap`, `stinger_presentation`, `system_audio_workflow`, `screen_capture_workflow`,
   `capture_input_workflow`,
   `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
-  `media_presentation`, `title_draft_workflow`, `title_presentation`,
+  `media_presentation`, `title_draft_workflow`, `title_panel`, `title_presentation`,
   `script_presentation`, `script_window`, `replay_workflow`, `web_access_workflow`,
   `live_lan_workflow`, `bundle_ops_workflow`, `project_switch_workflow`,
   `playlist_workflow`, `health_alert_workflow`,
