@@ -36,6 +36,8 @@
 //! client changes it, and keeps an edit this console sent until its echo
 //! lands; an edit refused (resolved without an echo) snaps back.
 
+use core::ops::{Deref, DerefMut};
+
 use egui::{Button, ComboBox, DragValue, Frame, RichText, Stroke, TextEdit, Ui, Vec2};
 use std::time::{Duration, Instant};
 
@@ -47,7 +49,9 @@ use fm_protocol::{
     WireInputId, WireInputTarget, WireOverlayChannelId, WireRecorderSlot, WireStingerSlotId,
     WireStreamTargetId, WireTargetBindings, WireTitleFieldId,
 };
-use fm_types::{FrameRate, InputId};
+#[cfg(test)]
+use fm_types::FrameRate;
+use fm_types::InputId;
 pub use fm_ui_model::cue_action_workflow::ActionKind;
 use fm_ui_model::cue_action_workflow::{media_inputs, number_field, paged_inputs};
 use fm_ui_model::cue_note_workflow::{
@@ -55,8 +59,9 @@ use fm_ui_model::cue_note_workflow::{
     gain_mode_label, mute_mode_label, role_chip as model_role_chip,
 };
 pub(crate) use fm_ui_model::cue_note_workflow::{target_hover, target_name};
+use fm_ui_model::cue_panel::DEFAULT_ARM_DELAY;
 use fm_ui_model::cue_workflow::{
-    CueContext, CueGate, CueListDraft, CueRefusal, chain_block as model_chain_block,
+    CueContext, CueGate, CueRefusal, chain_block as model_chain_block,
     control_block as model_control_block, edit_block as model_edit_block,
     go_key_list as model_go_key_list, list_edit_block as model_list_edit_block,
 };
@@ -73,7 +78,7 @@ use crate::gating::{Capability, Hint, unavailable_reason};
 use crate::keymap;
 use crate::l10n::{self, Arg, Locale, Msg};
 use crate::monitors::input_name;
-use crate::playlist::{estimated_frame, key_button};
+use crate::playlist::key_button;
 use crate::theme::{
     AMBER, ERROR, KeyIcon, PREVIEW, PROGRAM, Tone, add_icon_button, border_color, caption,
     empty_state, field_label, legible, paint_key_icon, raised_color, small_button, status_chip,
@@ -81,6 +86,8 @@ use crate::theme::{
 use crate::{StudioIntent, StudioUiState};
 #[cfg(test)]
 use fm_protocol::CueRunStatus;
+#[cfg(test)]
+use fm_ui_model::playlist_workflow::estimated_frame;
 
 /// The strip gain range the engine accepts, in millidecibels.
 const MIN_GAIN_MILLIDB: i32 = fm_protocol::CUE_GAIN_MIN_MILLIDB;
@@ -256,24 +263,25 @@ const fn settle_step(add: bool, value: &mut i64, editing: bool) {
     }
 }
 
-/// The Cues tab's local state.
+/// The Cues tab's local state and host-independent working-copy behavior.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct CuePanel {
-    selected: Option<u64>,
-    /// The cue whose actions are shown.
-    expanded: Option<u64>,
-    draft: Option<CueListDraft>,
-    /// The arm delay as typed (Protocol 2.64); `None` until the arm row is
-    /// first drawn, which offers [`DEFAULT_ARM_DELAY`]. An emptied field
-    /// stays empty while the operator types a new delay.
-    arm_delay: Option<String>,
-    /// The newest cue frame seen and when it arrived ([`Self::sync`]), for
-    /// the armed GO's countdown.
-    clock: Option<(u64, Instant)>,
+    core: fm_ui_model::cue_panel::CuePanel,
 }
 
-/// The arm delay a fresh panel offers: one minute.
-const DEFAULT_ARM_DELAY: &str = "1:00";
+impl Deref for CuePanel {
+    type Target = fm_ui_model::cue_panel::CuePanel;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl DerefMut for CuePanel {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
+    }
+}
 
 /// One edit the rows asked for this frame.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -285,15 +293,6 @@ enum Change {
 }
 
 impl CuePanel {
-    /// The list the tab shows: the selected one while it exists, else the
-    /// first.
-    fn shown<'a>(&self, project: &'a ProjectState) -> Option<&'a CueListStatus> {
-        let lists = project.cue_lists();
-        self.selected
-            .and_then(|id| lists.iter().find(|list| list.id == id))
-            .or_else(|| lists.first())
-    }
-
     /// The intent an external binding's `key` (a console key or an OSC
     /// message) sends for the shown list ([`key_intent`]), arming with the
     /// "Fire in" field's delay. `G` fires the shown list while it has a
@@ -351,34 +350,15 @@ impl CuePanel {
         )
     }
 
-    /// Shows list `list` (for tests and fixtures).
-    pub(crate) fn select(&mut self, list: u64, expanded: Option<u64>) {
-        self.selected = Some(list);
-        self.expanded = expanded;
-    }
-
     /// Re-anchors the armed GO's countdown when a newer cue frame arrives.
     /// Called every frame, whichever tab is shown, so the anchor is the
     /// moment the frame arrived, not when the Cues tab was next drawn.
     pub(crate) fn sync(&mut self, state: &StudioUiState, now: Instant) {
-        let Some(frame) = state
+        let frame = state
             .project_state
             .as_ref()
-            .and_then(ProjectState::cue_frame)
-        else {
-            self.clock = None;
-            return;
-        };
-        if self.clock.is_none_or(|(seen, _)| seen != frame) {
-            self.clock = Some((frame, now));
-        }
-    }
-
-    /// The engine frame at `now`, extrapolated at `rate` from the newest
-    /// cue frame seen.
-    fn now_frame(&self, rate: FrameRate, now: Instant) -> Option<u64> {
-        self.clock
-            .map(|(seen, at)| estimated_frame(seen, now.saturating_duration_since(at), rate))
+            .and_then(ProjectState::cue_frame);
+        self.core.sync_frame(frame, now);
     }
 
     /// The arm row (Protocol 2.64): the delay field, Arm GO (gated like GO
@@ -457,27 +437,6 @@ impl CuePanel {
                 intents.push(intent);
             }
         });
-    }
-
-    /// Keeps the working copy in step with the replicated list. The echo of
-    /// an edit this console sent keeps the copy (and any later edits in it);
-    /// any other change to the replicated list, or a sent edit that resolved
-    /// without an echo (`pending` is whether this session still awaits
-    /// command results), takes a fresh copy, so a refused edit snaps back.
-    fn sync_draft(&mut self, list: &CueListStatus, pending: bool) {
-        match self.draft.as_mut() {
-            Some(draft) => {
-                draft.sync(list, pending);
-            }
-            None => self.draft = Some(CueListDraft::new(list)),
-        }
-    }
-
-    /// The edit that sends the working copy, unless it holds nothing new
-    /// or would take Program twice on one frame (see [`take_conflicts`];
-    /// the rows say why and the copy stays drafted until it is fixed).
-    fn commit_draft(&mut self) -> Option<CueIntent> {
-        self.draft.as_mut()?.commit()
     }
 
     #[allow(clippy::too_many_lines)] // one immediate-mode tab
@@ -740,7 +699,8 @@ impl CuePanel {
         }
         ui.add_space(6.0);
 
-        let Some(draft) = self.draft.as_mut() else {
+        let core = &mut self.core;
+        let Some(draft) = core.draft.as_mut() else {
             return;
         };
         let mut change = None;
@@ -808,7 +768,7 @@ impl CuePanel {
                 (&list, gate, context),
                 (&mut draft.spec.cues, index),
                 (control, fire, list_edit, remove),
-                (self.expanded, conflict),
+                (core.expanded, conflict),
                 intents,
             );
             if let Some(row) = row {
@@ -817,7 +777,7 @@ impl CuePanel {
         }
         match edit_row {
             Some(RowEdit::Expand(cue)) => {
-                self.expanded = (self.expanded != Some(cue)).then_some(cue);
+                core.expanded = (core.expanded != Some(cue)).then_some(cue);
             }
             Some(RowEdit::Change(row_change)) => change = Some(row_change),
             None => {}
@@ -840,11 +800,11 @@ impl CuePanel {
                 auto_follow: false,
                 actions: Vec::new(),
             });
-            self.expanded = Some(id);
+            core.expanded = Some(id);
             change = Some(Change::Commit);
         }
         if matches!(change, Some(Change::Commit))
-            && let Some(intent) = self.commit_draft()
+            && let Some(intent) = core.commit_draft()
             && let Some(intent) = resolved_studio_intent(gate, context, intent)
         {
             intents.push(intent);

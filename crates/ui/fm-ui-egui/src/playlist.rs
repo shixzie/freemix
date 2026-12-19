@@ -40,11 +40,12 @@ use fm_ui_model::playback_workflow::{
 use fm_ui_model::{ClientView, PlaylistStatus};
 
 pub use fm_ui_model::playback_workflow::{PlaylistEdit as ListEdit, PlaylistIntent};
+#[cfg(test)]
+use fm_ui_model::playlist_workflow::estimated_frame;
 pub use fm_ui_model::playlist_workflow::{
     Countdown, EntryForm, EntryRole, TRANSITIONS, TransportAvailability, countdown,
-    countdown_timecode, entry_role, entry_transition_text, estimated_frame, index_of, list_edit,
-    next_entry, on_air_entry, parse_duration, row_take, timecode, transition_label,
-    transport_availability,
+    countdown_timecode, entry_role, entry_transition_text, index_of, list_edit, next_entry,
+    on_air_entry, parse_duration, row_take, timecode, transition_label, transport_availability,
 };
 #[cfg(test)]
 use fm_ui_model::playlist_workflow::{new_entry_id, nominal_fps, transition_frames_for};

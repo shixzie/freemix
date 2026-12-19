@@ -133,7 +133,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `health_presentation.rs`, `health_strip.rs`, `strip_fx_workflow.rs`,
   `chrome_presentation.rs`, `connection_card.rs`, `display_output_workflow.rs`,
   `document_presentation.rs`, `edit_history.rs`, `mixer_presentation.rs`, `monitor_presentation.rs`,
-  `output_presentation.rs`, `cue_note_workflow.rs`,
+  `output_presentation.rs`, `cue_note_workflow.rs`, `cue_panel.rs`,
   `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`, `keymap.rs`,
   `network_stream_workflow.rs`, `multiview_workflow.rs`,
   `still_input_workflow.rs`, `stinger_presentation.rs`, `system_audio_workflow.rs`,
@@ -331,7 +331,13 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   module; cue control/edit/chain/GO/remove gate decisions live in
   `fm_ui_model::cue_workflow`, and cue preview GO-chain simulation and wording
   live in `fm_ui_model::cue_preview`, re-exported through the egui cue-preview
-  drawing module. Cue notes, role chips, target labels and
+  drawing module. The Cues tab's selected/expanded ids, working list draft,
+  typed arm-delay field and frame-clock countdown anchor, with selection,
+  frame-sync/extrapolation and draft sync/commit behavior, live in
+  `fm_ui_model::cue_panel::CuePanel` (and `DEFAULT_ARM_DELAY`), re-exported
+  and dereferenced through the egui cues module while drawing, key/cue intent
+  adaptation and host state extraction stay in egui. Cue notes, role chips,
+  target labels and
   gain/mute mode labels live in `fm_ui_model::cue_note_workflow`, re-exported
   through the egui cues module. Document thumbnail strips, page-request
   deduplication, state
@@ -459,9 +465,9 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 661 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 663 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
-  `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
+  `cue_action_workflow`, `cue_workflow`, `cue_panel`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
   `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
   `shortcut_workflow`, `selection`, `dock`, `console_layout`,
