@@ -15,10 +15,10 @@ use fm_protocol::{
 };
 use fm_types::{InputId, ProjectId};
 use freemix_web::{
-    TALLY_HEARTBEAT_ACK_TIMEOUT_MS, TALLY_HEARTBEAT_INTERVAL_MS, TALLY_INITIAL_BACKOFF_MS,
-    TALLY_MAX_BACKOFF_MS, TALLY_SYNC_TIMEOUT_MS, TallyAction, TallyConnection, TallyIndicator,
-    TallyLight, TallyLink, TallyLock, TallyScreen, TallyShortcut, TallyStop,
-    TransitionControlState, client_config,
+    FadeToBlackPhase, TALLY_CUT_CONFIRM_MS, TALLY_HEARTBEAT_ACK_TIMEOUT_MS,
+    TALLY_HEARTBEAT_INTERVAL_MS, TALLY_INITIAL_BACKOFF_MS, TALLY_MAX_BACKOFF_MS,
+    TALLY_SYNC_TIMEOUT_MS, TallyAction, TallyConnection, TallyIndicator, TallyLight, TallyLink,
+    TallyLock, TallyScreen, TallyShortcut, TallyStop, TransitionControlState, client_config,
 };
 
 const CAMERA: u128 = 11;
@@ -148,6 +148,17 @@ fn snapshot_locked(
     preview: u128,
     edit_locks: fm_protocol::EditLockStatus,
 ) -> WireMessage {
+    snapshot_fading(revision, program, preview, edit_locks, live(), live())
+}
+
+fn snapshot_fading(
+    revision: u64,
+    program: u128,
+    preview: u128,
+    edit_locks: fm_protocol::EditLockStatus,
+    desired_fade_to_black: FadeToBlackState,
+    realized_fade_to_black: FadeToBlackState,
+) -> WireMessage {
     on_wire(WireMessage::Snapshot(SnapshotMessage {
         production_clocks: Vec::new(),
         audio_mixer: fm_protocol::AudioMixerStatus::default(),
@@ -189,8 +200,8 @@ fn snapshot_locked(
         realized_preview: wire(preview),
         desired_manual_transition: ManualTransitionStatus::Inactive,
         realized_manual_transition: ManualTransitionStatus::Inactive,
-        desired_fade_to_black: live(),
-        realized_fade_to_black: live(),
+        desired_fade_to_black,
+        realized_fade_to_black,
         stingers: Vec::new(),
         streams: Vec::new(),
         recordings: [1, 2]
@@ -260,6 +271,15 @@ fn realized(
     sequence: u64,
     manual_transition: ManualTransitionStatus,
 ) -> WireMessage {
+    realized_with_fade(revision, sequence, manual_transition, live())
+}
+
+fn realized_with_fade(
+    revision: u64,
+    sequence: u64,
+    manual_transition: ManualTransitionStatus,
+    fade_to_black: FadeToBlackState,
+) -> WireMessage {
     on_wire(WireMessage::RuntimeEvent(RuntimeEventMessage {
         server: server(),
         revision,
@@ -268,7 +288,7 @@ fn realized(
         event: RuntimeLifecycleEvent::Realized {
             domain: "switcher".to_owned(),
             manual_transition,
-            fade_to_black: live(),
+            fade_to_black,
         },
     }))
 }
@@ -877,23 +897,39 @@ fn operator_tally_shortcuts_are_permission_and_state_gated_commands() {
         TallyIndicator::Light(TallyLight::Idle)
     );
 
+    // A first Cut press only arms the button; the confirming second press
+    // within the window sends the command.
     assert!(link.press(TallyShortcut::Cut, &mut screen, "phone-tally-1:cut:1", 0));
+    assert!(link.cut_armed(0));
+    assert!(sent(link.poll(0)).is_none());
+    assert!(link.press(
+        TallyShortcut::Cut,
+        &mut screen,
+        "phone-tally-1:cut:2",
+        1_000
+    ));
+    assert!(!link.cut_armed(1_000));
     assert!(matches!(
-        sent(link.poll(0)),
+        sent(link.poll(1_000)),
         Some(WireMessage::Command(command))
             if command.payload == CommandPayload::Cut
     ));
 
     // Offline: permissioned shortcuts are hidden because no role is granted.
-    link.transport_closed(1);
+    link.transport_closed(2_000);
     assert_eq!(
-        link.presentation(&screen, 1).shortcuts,
+        link.presentation(&screen, 2_000).shortcuts,
         [(
             TallyShortcut::ToggleFullScreen,
             TransitionControlState::Enabled
         )]
     );
-    assert!(!link.press(TallyShortcut::Cut, &mut screen, "phone-tally-1:cut:2", 1));
+    assert!(!link.press(
+        TallyShortcut::Cut,
+        &mut screen,
+        "phone-tally-1:cut:3",
+        2_000
+    ));
 
     // No selected input: Preview is shown but disabled.
     let mut link = self::link(Role::Operator);
@@ -906,4 +942,136 @@ fn operator_tally_shortcuts_are_permission_and_state_gated_commands() {
         TallyShortcut::Cut.accessibility_label(),
         "Cut Preview to Program"
     );
+}
+
+#[test]
+fn cut_confirmation_expires_and_other_commands_or_disconnect_disarm_it() {
+    let mut link = link(Role::Operator);
+    connect(&mut link, Role::Operator, 0, CAMERA, SLIDES);
+    let mut tally_screen = screen(GUEST);
+
+    // The arm expires at the window without a second press.
+    assert!(link.press(TallyShortcut::Cut, &mut tally_screen, "cut:arm:1", 1_000));
+    assert!(link.cut_armed(1_000));
+    assert!(link.cut_armed(1_000 + TALLY_CUT_CONFIRM_MS - 1));
+    assert!(!link.cut_armed(1_000 + TALLY_CUT_CONFIRM_MS));
+    assert!(sent(link.poll(1_000 + TALLY_CUT_CONFIRM_MS)).is_none());
+    assert!(!link.cut_armed(1_000 + TALLY_CUT_CONFIRM_MS));
+
+    // A second press after expiry arms again instead of cutting.
+    assert!(link.press(TallyShortcut::Cut, &mut tally_screen, "cut:arm:2", 4_000));
+    assert!(link.cut_armed(4_000));
+    assert!(sent(link.poll(4_000)).is_none());
+
+    // A Preview command disarms the pending Cut; the next Cut arms again.
+    assert!(link.press(
+        TallyShortcut::PreviewSelected,
+        &mut tally_screen,
+        "preview:1",
+        4_100
+    ));
+    assert!(!link.cut_armed(4_100));
+    let Some(WireMessage::Command(preview)) = sent(link.poll(4_100)) else {
+        panic!("preview command queued");
+    };
+    assert_eq!(
+        preview.payload,
+        CommandPayload::SelectPreview { input: wire(GUEST) }
+    );
+    assert!(link.press(TallyShortcut::Cut, &mut tally_screen, "cut:arm:3", 4_200));
+    assert!(link.cut_armed(4_200));
+
+    // Local full screen does not disarm Cut.
+    assert!(link.press(
+        TallyShortcut::ToggleFullScreen,
+        &mut tally_screen,
+        "local",
+        4_300
+    ));
+    assert!(link.cut_armed(4_300));
+
+    // Losing the transport disarms it and online delivery resumes cleanly.
+    link.transport_closed(4_400);
+    assert!(!link.cut_armed(4_400));
+
+    let mut link = self::link(Role::Operator);
+    connect(&mut link, Role::Operator, 0, CAMERA, SLIDES);
+    let mut resumed_screen = screen(GUEST);
+    assert!(link.press(TallyShortcut::Cut, &mut resumed_screen, "cut:arm:4", 0));
+    link.transport_closed(100);
+    assert!(!link.cut_armed(100));
+}
+
+#[test]
+fn fade_to_black_phase_follows_realized_switcher_state_and_hides_offline() {
+    let mut link = link(Role::Viewer);
+    connect(&mut link, Role::Viewer, 0, CAMERA, SLIDES);
+    assert_eq!(
+        link.presentation(&screen(CAMERA), 0).fade_to_black,
+        Some(FadeToBlackPhase::Live)
+    );
+
+    // Snapshot with Program fading to black.
+    let mut link = self::link(Role::Viewer);
+    link.start();
+    link.transport_opened(0).unwrap();
+    assert_eq!(link.receive(handshake(Role::Viewer, 4), 0), None);
+    let fading = FadeToBlackState {
+        target_active: true,
+        position: FadeToBlackPosition::new(4_000),
+    };
+    assert_eq!(
+        link.receive(
+            snapshot_fading(4, CAMERA, SLIDES, Default::default(), fading, fading),
+            0
+        ),
+        None
+    );
+    assert_eq!(
+        link.presentation(&screen(CAMERA), 0).fade_to_black,
+        Some(FadeToBlackPhase::FadingToBlack)
+    );
+
+    // The realized event completes the fade to black while the target stays black.
+    let black = FadeToBlackState {
+        target_active: true,
+        position: FadeToBlackPosition::BLACK,
+    };
+    assert_eq!(
+        link.receive(
+            realized_with_fade(4, 1, ManualTransitionStatus::Inactive, black),
+            10
+        ),
+        None
+    );
+    assert_eq!(
+        link.presentation(&screen(CAMERA), 10).fade_to_black,
+        Some(FadeToBlackPhase::Black)
+    );
+
+    // A new target (fade up) with the realized position still black reads
+    // as fading up, matching the operator page.
+    let mut link = self::link(Role::Viewer);
+    link.start();
+    link.transport_opened(0).unwrap();
+    link.receive(handshake(Role::Viewer, 4), 0);
+    let up = FadeToBlackState {
+        target_active: false,
+        position: FadeToBlackPosition::new(8_000),
+    };
+    assert_eq!(
+        link.receive(
+            snapshot_fading(4, CAMERA, SLIDES, Default::default(), up, up),
+            0
+        ),
+        None
+    );
+    assert_eq!(
+        link.presentation(&screen(CAMERA), 0).fade_to_black,
+        Some(FadeToBlackPhase::FadingUp)
+    );
+
+    // Offline: no stale Fade-to-Black phase.
+    link.transport_closed(20);
+    assert_eq!(link.presentation(&screen(CAMERA), 20).fade_to_black, None);
 }

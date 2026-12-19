@@ -14,7 +14,7 @@ use fm_protocol::{CommandPayload, WireInputId, WireMessage};
 use fm_types::InputId;
 use fm_ui_model::{ClientView, ManualTransitionStatus, SwitcherState};
 
-use crate::TransitionControlState;
+use crate::{FadeToBlackPhase, TransitionControlState};
 
 /// Interval between client heartbeats once a session is established. The
 /// daemon expires a session after 15 s without one.
@@ -24,6 +24,8 @@ pub const TALLY_HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 pub const TALLY_HEARTBEAT_ACK_TIMEOUT_MS: u64 = 5_000;
 /// How long an opened transport may take to complete handshake and snapshot.
 pub const TALLY_SYNC_TIMEOUT_MS: u64 = 5_000;
+/// How long the first Cut press waits for a confirming second press.
+pub const TALLY_CUT_CONFIRM_MS: u64 = 2_500;
 /// First reconnect delay; later delays double up to [`TALLY_MAX_BACKOFF_MS`].
 pub const TALLY_INITIAL_BACKOFF_MS: u64 = 500;
 /// Largest reconnect delay.
@@ -322,6 +324,8 @@ pub struct TallyPresentation {
     pub show_name: Option<String>,
     pub board: TallyBoard,
     pub selected: Option<SelectedTally>,
+    /// The realized Fade-to-Black phase, `None` while not live.
+    pub fade_to_black: Option<FadeToBlackPhase>,
     pub full_screen: bool,
     pub shortcuts: Vec<(TallyShortcut, TransitionControlState)>,
 }
@@ -357,6 +361,7 @@ pub struct TallyLink {
     sync_deadline_ms: Option<u64>,
     next_heartbeat_ms: Option<u64>,
     heartbeat_deadline_ms: Option<u64>,
+    cut_armed_until_ms: Option<u64>,
 }
 
 impl TallyLink {
@@ -376,6 +381,7 @@ impl TallyLink {
             sync_deadline_ms: None,
             next_heartbeat_ms: None,
             heartbeat_deadline_ms: None,
+            cut_armed_until_ms: None,
         })
     }
 
@@ -472,6 +478,9 @@ impl TallyLink {
     /// Advances timers and drains queued records. Call repeatedly until it
     /// returns `None`.
     pub fn poll(&mut self, now_ms: u64) -> Option<TallyAction> {
+        if self.cut_armed_until_ms.is_some_and(|until| now_ms >= until) {
+            self.cut_armed_until_ms = None;
+        }
         match self.phase {
             LinkPhase::Idle | LinkPhase::Stopped | LinkPhase::Connecting => None,
             LinkPhase::Waiting { retry_at_ms, .. } => (now_ms >= retry_at_ms)
@@ -479,6 +488,12 @@ impl TallyLink {
                 .flatten(),
             LinkPhase::Open => self.poll_open(now_ms),
         }
+    }
+
+    /// Whether a first Cut press is waiting for the confirming second press.
+    #[must_use]
+    pub fn cut_armed(&self, now_ms: u64) -> bool {
+        self.cut_armed_until_ms.is_some_and(|until| now_ms < until)
     }
 
     fn poll_open(&mut self, now_ms: u64) -> Option<TallyAction> {
@@ -597,11 +612,20 @@ impl TallyLink {
                 let Some(input) = screen.selected else {
                     return false;
                 };
+                self.cut_armed_until_ms = None;
                 CommandPayload::SelectPreview {
                     input: WireInputId::from_domain(input),
                 }
             }
-            TallyShortcut::Cut => CommandPayload::Cut,
+            TallyShortcut::Cut => {
+                if self.cut_armed(now_ms) {
+                    self.cut_armed_until_ms = None;
+                } else {
+                    self.cut_armed_until_ms = Some(now_ms.saturating_add(TALLY_CUT_CONFIRM_MS));
+                    return true;
+                }
+                CommandPayload::Cut
+            }
         };
         self.client
             .queue_command(payload, idempotency_key, None, None)
@@ -632,11 +656,22 @@ impl TallyLink {
             .map(|shortcut| (shortcut, self.shortcut_state(shortcut, screen, now_ms)))
             .filter(|(_, state)| state.is_exposed())
             .collect();
+        let fade_to_black = if connection.is_live() {
+            view.as_ref().map(|view| {
+                FadeToBlackPhase::from_state(
+                    view.switcher.desired_fade_to_black.target_active,
+                    view.switcher.realized_fade_to_black.position,
+                )
+            })
+        } else {
+            None
+        };
         TallyPresentation {
             connection,
             show_name: view.map(|view| view.show_name),
             board,
             selected,
+            fade_to_black,
             full_screen: screen.full_screen,
             shortcuts,
         }
@@ -658,6 +693,7 @@ impl TallyLink {
         self.sync_deadline_ms = None;
         self.next_heartbeat_ms = None;
         self.heartbeat_deadline_ms = None;
+        self.cut_armed_until_ms = None;
     }
 }
 

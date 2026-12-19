@@ -6779,7 +6779,10 @@ reducer with realized-state program/preview/idle lights (both sides of an
 active manual transition count as on air), an offline state that never shows
 stale red, capped exponential reconnect, heartbeat and sync timeouts, terminal
 handling of role denial and protocol mismatch, and permission-gated
-full-screen, Preview, and Cut shortcuts. The `freemixd` WebSocket gateway serves
+full-screen, Preview, and Cut shortcuts. The page and model carry the
+realized Fade-to-Black phase (shown while Program is not cleanly live) and
+require a confirming second Cut press within 2.5 seconds, with any other
+command, disconnect, or timeout disarming it. The `freemixd` WebSocket gateway serves
 a self-contained `/tally` page with `no-store`, strict CSP, `nosniff`, and
 frame-denial headers. Because browsers cannot set `Authorization`, the page
 presents the same `FREEMIXD_WEB_TOKEN` as a `freemix.bearer.<base64url>`
@@ -6852,11 +6855,10 @@ was made is left out of the leaf), HSTS covers names only (browsers
 ignore it for addresses), Android Chrome may not resolve `.local`
 names, the fingerprint in the QR link is that of the current leaf (a
 reissue changes it), and pairing expiry is tested with an injected clock;
-Web peers
-receive no monitor frames, so there is no low-latency web preview; the page's
-JavaScript duplicates the Rust model and is checked by page-source, wire, and
-`node --check` tests and screenshots, not an automated browser test; and FTB, audio
-tally, and Cut confirmation are not modelled on the tally page.
+Web peers with `view_status` now receive low-rate monitor frames through the
+Web feed for the operator page's monitors; the pages' JavaScript duplicates
+the Rust model and is checked by page-source, wire, and `node --check` tests
+and screenshots, not an automated browser test.
 
 The same gateway also serves a phone and tablet operator page at
 `/operator` (no protocol change; it pins the current protocol), with the tally page's

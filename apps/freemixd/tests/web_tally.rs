@@ -1425,6 +1425,27 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "streamRunning: \"{name} LIVE {time}\"",
         "id=\"outputs\" role=\"status\" aria-live=\"off\"",
         "id=\"vu\" aria-hidden=\"true\"",
+        // Fade-to-Black phase from the realized switcher and Cut needing a
+        // confirming second press (same wording and window as /operator).
+        "id=\"ftb\"",
+        "const CUT_CONFIRM_MS = 2500;",
+        "const FTB_BLACK = 65535;",
+        "show.ftb = parseFtb(record, \"desired_\");",
+        "show.realizedFtb = parseFtb(record, \"realized_\");",
+        "if (record.fields.has(\"ftb_target_active\")) show.ftb = parseFtb(record, \"\");",
+        "if (record.fields.has(\"ftb_target_active\")) show.realizedFtb = parseFtb(record, \"\");",
+        "function ftbPhase()",
+        "ui.ftb.hidden = phase === \"live\" || link.phase !== \"live\";",
+        "ftbFading: \"FADING TO BLACK\"",
+        "ftbFading: \"FUNDIENDO A NEGRO\"",
+        "if (cutArmedUntil && now < cutArmedUntil)",
+        "if (cutArmedUntil && now >= cutArmedUntil)",
+        "cutArmedUntil = now + CUT_CONFIRM_MS;",
+        "ui.cut.textContent = tr(confirmCut ? \"confirmCut\" : \"cut\");",
+        "confirmCut: \"CONFIRM CUT\"",
+        "confirmCut: \"CONFIRMAR CORTE\"",
+        "confirmCutLabel: \"Press Cut again to cut Preview to Program\"",
+        "confirmCutLabel: \"Pulse Corte otra vez para pasar Previo a Programa\"",
     ] {
         assert!(tally.contains(source), "{source}");
     }
