@@ -2522,6 +2522,13 @@ pub enum Command {
         width: u32,
         height: u32,
     },
+    /// Renders the Program frame into a deterministic scope sheet.
+    ScopeRender {
+        path: PathBuf,
+        output: PathBuf,
+        width: u32,
+        height: u32,
+    },
     Demo {
         path: PathBuf,
         output: Option<PathBuf>,
@@ -4273,6 +4280,29 @@ pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<Command, Arg
                 }
             }
             Ok(Command::Render {
+                path,
+                output,
+                width,
+                height,
+            })
+        }
+        "scope-render" => {
+            let path = required_path(&mut arguments, "project path")?;
+            let output = required_path(&mut arguments, "output path")?;
+            let mut width = 640;
+            let mut height = 360;
+            while let Some(option) = arguments.next() {
+                match option.as_str() {
+                    "--width" => {
+                        width = number(&required(&mut arguments, "width")?, "width")?;
+                    }
+                    "--height" => {
+                        height = number(&required(&mut arguments, "height")?, "height")?;
+                    }
+                    _ => return Err(ArgsError::UnknownOption(option)),
+                }
+            }
+            Ok(Command::ScopeRender {
                 path,
                 output,
                 width,

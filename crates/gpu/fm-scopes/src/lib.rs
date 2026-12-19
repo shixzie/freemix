@@ -1,6 +1,7 @@
 //! Deterministic, bounded CPU reference implementations of video scopes.
 
 mod monitor;
+mod render;
 
 use core::fmt;
 
@@ -10,6 +11,9 @@ pub use monitor::{
     FalseColorBand, FalseColorCounts, MAX_CADENCE_FRAMES, MAX_MONITOR_SCOPES, MIN_CADENCE_FRAMES,
     MonitorError, MonitorScopeKind, MonitorScopeSelection, MonitoringPoint, ScopeMonitor,
     ScopeMonitorConfig, ScopeMonitorReport, ScopeSplitView, SplitOrientation, false_color_band,
+};
+pub use render::{
+    SCOPE_PANEL_GAP, SCOPE_PANEL_HEIGHT, SCOPE_PANEL_WIDTH, ScopeRenderError, render_scope_report,
 };
 
 /// Maximum number of horizontal buckets in a waveform or parade.

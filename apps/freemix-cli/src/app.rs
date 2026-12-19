@@ -3617,6 +3617,12 @@ pub fn run(command: Command) -> AppResult<()> {
             width,
             height,
         } => render(&path, &output, width, height)?,
+        Command::ScopeRender {
+            path,
+            output,
+            width,
+            height,
+        } => scope_render(&path, &output, width, height)?,
         Command::Demo { path, output } => demo(&path, output.as_deref())?,
         Command::ProjectExportBundle {
             source,
@@ -7589,7 +7595,11 @@ pub(crate) fn simulated_pipeline(
     Ok(pipeline)
 }
 
-fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> {
+fn render_program_frame(
+    path: &Path,
+    width: u32,
+    height: u32,
+) -> AppResult<(ImageFrame, fm_types::InputId)> {
     let project = inspect_engine(path)?;
     let engine = &project.engine;
     let realized = engine.realized_switcher();
@@ -7660,12 +7670,39 @@ fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> 
         fm_compositor::ROUTED_GUIDE_COLOR,
     )
     .map_err(|error| AppFailure(format!("cannot draw the routed safe-area guides: {error}")))?;
+    Ok((frame, realized.program()))
+}
+
+fn render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> {
+    let (frame, program) = render_program_frame(path, width, height)?;
     write_title_frame(output, &frame)?;
     println!(
         "rendered {}x{} Program input {} to {}",
         width,
         height,
-        engine.realized_switcher().program(),
+        program,
+        output.display()
+    );
+    Ok(())
+}
+
+fn scope_render(path: &Path, output: &Path, width: u32, height: u32) -> AppResult<()> {
+    let (frame, program) = render_program_frame(path, width, height)?;
+    let monitor = fm_scopes::ScopeMonitor::new(fm_scopes::ScopeMonitorConfig::default())
+        .map_err(|error| AppFailure(format!("scope monitor configuration is invalid: {error}")))?;
+    let report = monitor
+        .analyse(0, &frame)
+        .ok_or_else(|| AppFailure("scope monitor skipped the Program frame".into()))?;
+    let sheet = fm_scopes::render_scope_report(&report)
+        .map_err(|error| AppFailure(format!("scope render failed: {error}")))?;
+    write_title_frame(output, &sheet)?;
+    println!(
+        "rendered {}x{} scope sheet from {}x{} Program input {} to {}",
+        sheet.width(),
+        sheet.height(),
+        frame.width(),
+        frame.height(),
+        program,
         output.display()
     );
     Ok(())
@@ -8986,6 +9023,9 @@ Usage:
   freemix-cli remote-record-start <127.0.0.1:port> [--recorder <1|2>] [--key <key>] [--expect <revision>]
   freemix-cli remote-record-stop <127.0.0.1:port> [--recorder <1|2>] [--key <key>] [--expect <revision>]
   freemix-cli render <show.freemix> <output.ppm> [--width <px>] [--height <px>]
+  freemix-cli scope-render <show.freemix> <output.ppm|png> [--width <px>] [--height <px>]
+      Renders the Program frame at the requested size and writes a deterministic
+      scope sheet (waveform, RGB parade, vectorscope, histogram) for monitoring.
   freemix-cli demo <show.freemix> [output.ppm]
   freemix-cli project-export-bundle <source.freemix> <destination.freemix> [--progress] [--cancel-file <path>]
   freemix-cli project-from-template <template.freemix> <destination.freemix> --name <name>

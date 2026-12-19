@@ -1937,10 +1937,15 @@ page: it lists every project scene layer from the snapshot's
 each layer's ordered effects, and replaces a layer's list with
 `scene_layer_effects_set` under `edit_project` (or clears it); its
 JavaScript token parser, effects encoder, and layout decoder match the wire
-codec under Node.js and its strings are in English and Spanish. The scope session
-is still unsurfaced: no scope renderer, monitoring-point frame tap, overlay,
-telemetry, or scope persistence exists. Item 8 therefore remains incomplete,
-and `SW-007`/`SW-010` remain planned.
+codec under Node.js and its strings are in English and Spanish. `fm-scopes` now renders a scope report into a deterministic RGBA sheet
+(up to two columns of 256x192 panels for the selected waveform, RGB parade,
+vectorscope, and histogram, with fixed integer occupancy scaling), and
+`freemix-cli scope-render <show.freemix> <out.ppm|png> [--width] [--height]`
+renders the Program frame through a default `ScopeMonitor` and writes that
+sheet. The scope session is still unsurfaced live: no monitoring-point frame
+tap, operator overlay, telemetry, or scope persistence exists, and the CLI
+uses the default Program point and all four scopes. Item 8 therefore remains
+incomplete, and `SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,

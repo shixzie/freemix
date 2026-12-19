@@ -15160,6 +15160,65 @@ fn assert_edited_configuration(saved: &str) {
 }
 
 #[test]
+fn scope_render_writes_a_deterministic_scope_sheet_from_the_program_frame() {
+    let root = unique_test_root();
+    let project = root.join("scopes.freemix");
+    let sheet = root.join("scopes.ppm");
+    let again = root.join("scopes-again.ppm");
+    let png = root.join("scopes.png");
+    fs::create_dir_all(&root).unwrap();
+    assert_success(&invoke(&["new", project.to_str().unwrap()]));
+    let path = project.to_str().unwrap();
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        sheet.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        again.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    let bytes = fs::read(&sheet).unwrap();
+    let header = b"P6\n520 392\n255\n";
+    assert!(bytes.starts_with(header));
+    assert_eq!(
+        bytes.len(),
+        header.len() + usize::try_from(520_u32 * 392).unwrap() * 3
+    );
+    assert_eq!(
+        bytes,
+        fs::read(&again).unwrap(),
+        "scope sheets are deterministic"
+    );
+    // The sheet carries both panel backgrounds and non-background trace pixels.
+    let pixels = &bytes[header.len()..];
+    assert!(pixels.chunks_exact(3).any(|pixel| pixel == [14, 14, 18]));
+    assert!(pixels.chunks_exact(3).any(|pixel| pixel != [14, 14, 18]));
+
+    assert_success(&invoke(&[
+        "scope-render",
+        path,
+        png.to_str().unwrap(),
+        "--width",
+        "64",
+        "--height",
+        "36",
+    ]));
+    let png_bytes = fs::read(&png).unwrap();
+    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn render_rejects_non_simulated_inputs_clearly() {
     let root = unique_test_root();
     let project = root.join("unsupported.freemix");
