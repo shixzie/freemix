@@ -3191,10 +3191,20 @@ scene's authored mode to `plan_flatten`, and executes it with
 scene, `precompose` keeps a deliberate shared intermediate, and nested scene
 pictures use premultiplied alpha. The CLI reference scene renderer (`render`
 and `scene-render-frame`) maps reachable project scenes through the same
-planner and authored mode. Remaining gaps: native GPU scene composition does
-not consume the mode yet, there is no GPU path or cross-tick caching or
-memory fallback, and the quality report still carries counts rather than a
-numeric error. `SW-018` remains planned.
+planner and authored mode. The native GPU scene planner maps reachable
+project scenes and grades into the compositor `SceneGraph` with each scene's
+authored mode: a static scene draws its flattened plan (`auto` hoists an
+exact full-frame transparent single-layer nested scene using its source
+token and drops the child render dependency; `precompose` keeps the shared
+child output and dependency), while a posed or graded scene, or one whose
+hoisted child recompiles that frame, draws its unflattened composition and
+requires the child output. Live scene-model and flatten-mode edits re-plan
+or fall back to the unflattened composition so a hoisted copy never goes
+stale. Remaining gaps: the native GPU path has plan-level coverage only
+(no real-adapter execution/readback evidence), there is no GPU execution of
+the flatten schedule or cross-tick caching or memory fallback, and the
+quality report still carries counts rather than a numeric error. `SW-018`
+remains planned.
 
 
 Current implementation boundary for vertical and arbitrary canvases

@@ -3234,6 +3234,12 @@ impl NativeDaemon {
             self.display_shows_preview() || self.project_plan.has_feed(fm_model::MixFeed::Preview);
         self.project_plan
             .refresh_scene_models(|scene| control.scene_model(scene));
+        self.project_plan.refresh_scene_flatten_modes(|scene| {
+            control
+                .show()
+                .scene(scene)
+                .map_or(fm_model::SceneFlattenMode::Auto, |shown| shown.flatten)
+        });
         let video = &mut self.video;
         let audio_handle = &mut self.audio;
         let monitor_output = &mut self.monitor_output;

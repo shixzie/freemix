@@ -693,10 +693,20 @@ impl NativeMediaRuntime {
             if !execution.required.contains(&scene.id) {
                 continue;
             }
+            let (composition, binding_sources) = project.frame_scene_draw(
+                scene,
+                frame,
+                project.dimensions.width(),
+                project.dimensions.height(),
+                NativeSceneGrades {
+                    layers: &project.grades.layers,
+                    scene_inputs: &project.grades.scene_inputs,
+                },
+            );
             // Cropped aliases are composed once per source, then bound to
             // every layer token that reads them (IN-024).
             let mut cropped: BTreeMap<usize, NativeTexture> = BTreeMap::new();
-            for (index, (_, source)) in scene.sources.iter().enumerate() {
+            for (index, (_, source)) in binding_sources.iter().enumerate() {
                 let NativeSceneSource::Alias {
                     input,
                     source: alias_source,
@@ -752,8 +762,7 @@ impl NativeMediaRuntime {
                     .await?;
                 cropped.insert(index, texture);
             }
-            let sources = scene
-                .sources
+            let sources = binding_sources
                 .iter()
                 .enumerate()
                 .map(|(index, (token, source))| {
@@ -799,15 +808,6 @@ impl NativeMediaRuntime {
                     Ok(NativeSourceFrame::new(*token, texture))
                 })
                 .collect::<Result<Vec<_>, NativeSourceRenderError>>()?;
-            let composition = scene.frame_composition(
-                frame,
-                project.dimensions.width(),
-                project.dimensions.height(),
-                NativeSceneGrades {
-                    layers: &project.grades.layers,
-                    scene_inputs: &project.grades.scene_inputs,
-                },
-            );
             let output = self
                 .composition_renderer
                 .render(&self.context, &composition, &sources)
@@ -815,7 +815,12 @@ impl NativeMediaRuntime {
                 .map_err(NativeSourceRenderError::SceneCompositor)?;
             drop(sources);
             outputs.insert(scene.id, (scene.output, output));
-            for dependency in scene.scene_dependencies() {
+            let dependencies = execution
+                .dependencies
+                .get(&scene.id)
+                .cloned()
+                .unwrap_or_default();
+            for dependency in dependencies {
                 let consumers = execution
                     .remaining_consumers
                     .get_mut(&dependency)
@@ -1161,7 +1166,7 @@ impl NativeMediaRuntime {
         leaf_inputs.sort_unstable();
         leaf_inputs.dedup();
         let mut execution = project
-            .scene_execution(&inputs)
+            .scene_execution_for_frame(&inputs, frame)
             .ok_or(NativeSourceRenderError::ResourceBounds)?;
         let _frame_slot = self.begin_project_frame()?;
         let mut graded = self

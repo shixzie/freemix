@@ -14,14 +14,15 @@ use std::{
 use fm_audio::{GroupState, MasterMixer, MixBus, MixerGroup};
 use fm_clock::ClockTime;
 use fm_compositor::{
-    CompiledGrade, CompositionPlan, Effect as CompositorEffect, OutputTarget, PlanError,
-    RectMask as CompositorRectMask, Rgba8 as CompositorRgba8, Rotation as CompositorRotation,
-    Scene as CompositorScene, SourceId, SourceLayer, Transform, compile_scene,
+    AlphaMode, CompiledGrade, CompositionPlan, Effect as CompositorEffect, FlattenError,
+    FlattenLimits, FlattenMode, OutputTarget, PlanError, RectMask as CompositorRectMask,
+    Rgba8 as CompositorRgba8, Rotation as CompositorRotation, Scene as CompositorScene, SceneGraph,
+    SourceId, SourceLayer, Transform, compile_scene, plan_flatten,
 };
 use fm_engine::FrameResult;
 use fm_gpu::NativeTexture;
 use fm_model::{
-    InputAudioStripState, InputKind, Project, Rotation, SceneLayerRef, SourceRef,
+    InputAudioStripState, InputKind, Project, Rotation, SceneFlattenMode, SceneLayerRef, SourceRef,
     StingerAudioPolicy as ModelStingerAudioPolicy,
 };
 use fm_types::{BusId, FrameRate, InputId, OutputId, SceneId, VideoDimensions};
@@ -164,6 +165,22 @@ pub(super) struct NativeScenePlan {
     /// Each alias input's own layer state, merged into a scene layer that
     /// draws it (IN-024).
     pub(super) alias_layers: BTreeMap<InputId, NativeAliasLayer>,
+    /// The scene's authored flatten mode when another scene references it
+    /// (SW-018).
+    pub(super) flatten_mode: SceneFlattenMode,
+    /// Layers hoisted out of nested Auto scenes into this static plan
+    /// (SW-018).
+    pub(super) hoisted_layers: usize,
+    /// Nested scenes whose layers were hoisted into this static plan.
+    pub(super) hoisted_scenes: BTreeSet<SceneId>,
+    /// The unflattened static composition, used when a hoisted nested
+    /// scene has to recompile this frame or a recompilation declines.
+    pub(super) plain_composition: CompositionPlan,
+    /// Source bindings needed by the static flattened composition.
+    pub(super) flatten_sources: Vec<(SourceId, NativeSceneSource)>,
+    /// Scene dependencies of `flatten_sources`, used when the static plan
+    /// renders without recompiling for a pose or grade.
+    pub(super) flatten_dependencies: Vec<SceneId>,
 }
 
 #[cfg(test)]
@@ -220,7 +237,7 @@ fn resolved_scene(model: &fm_model::Scene) -> fm_model::Scene {
 /// drawing a nested scene through a Scene input first carries that input's
 /// grade over the nested scene's picture (a leaf's input grade is applied to
 /// its frame before composition instead).
-fn native_scene_composition(
+fn native_scene_build(
     scene_id: SceneId,
     model: &fm_model::Scene,
     layer_tokens: &[SourceId],
@@ -228,7 +245,7 @@ fn native_scene_composition(
     width: u32,
     height: u32,
     grades: NativeSceneGrades<'_>,
-) -> Result<CompositionPlan, NativeProjectPlanError> {
+) -> Result<CompositorScene, NativeProjectPlanError> {
     let mut scene = CompositorScene::new(
         width,
         height,
@@ -264,7 +281,11 @@ fn native_scene_composition(
         )
         .with_rotation_millidegrees(geometry.tilt_millidegrees)
         .with_enabled(layer.enabled)
-        .with_opacity(layer.opacity);
+        .with_opacity(layer.opacity)
+        // Native source textures are premultiplied linear-light working
+        // pixels; the GPU executor ignores alpha_mode, while the flatten
+        // planner uses it to prove Auto hoisting exact.
+        .with_alpha_mode(AlphaMode::Premultiplied);
         if let Some(crop) = layer.crop {
             native_layer = native_layer.with_crop(fm_compositor::CropRect::new(
                 crop.x,
@@ -296,6 +317,27 @@ fn native_scene_composition(
         }
         scene.push_layer(native_layer);
     }
+    Ok(scene)
+}
+
+fn native_scene_composition(
+    scene_id: SceneId,
+    model: &fm_model::Scene,
+    layer_tokens: &[SourceId],
+    key_tokens: &[Option<SourceId>],
+    width: u32,
+    height: u32,
+    grades: NativeSceneGrades<'_>,
+) -> Result<CompositionPlan, NativeProjectPlanError> {
+    let scene = native_scene_build(
+        scene_id,
+        model,
+        layer_tokens,
+        key_tokens,
+        width,
+        height,
+        grades,
+    )?;
     let (composition, _) = compile_scene(&scene, OutputTarget::Program).map_err(|error| {
         NativeProjectPlanError::Composition {
             scene: scene_id,
@@ -378,6 +420,105 @@ fn with_native_layer_key(
     layer.with_key_refinement(compositor)
 }
 
+const fn native_flatten_mode(mode: SceneFlattenMode) -> FlattenMode {
+    match mode {
+        SceneFlattenMode::Auto => FlattenMode::Auto,
+        SceneFlattenMode::Precompose => FlattenMode::Precompose,
+    }
+}
+
+fn native_flatten_limits(limits: NativeProjectLimits) -> FlattenLimits {
+    FlattenLimits {
+        max_depth: limits.max_reachable_scenes,
+        max_scenes: limits.max_reachable_scenes,
+        max_live_intermediates: limits.max_reachable_scenes,
+        max_intermediate_bytes: limits.max_transient_rgba16f_bytes,
+    }
+}
+
+fn native_plan_error(
+    error: FlattenError,
+    outputs: &BTreeMap<SourceId, SceneId>,
+) -> NativeProjectPlanError {
+    match error {
+        FlattenError::SceneCycle { scene } => match outputs.get(&scene) {
+            Some(&scene) => NativeProjectPlanError::SceneCycle { scene },
+            None => NativeProjectPlanError::Flatten(FlattenError::SceneCycle { scene }),
+        },
+        FlattenError::Plan { scene, error } => match outputs.get(&scene) {
+            Some(&scene) => NativeProjectPlanError::Composition { scene, error },
+            None => NativeProjectPlanError::Flatten(FlattenError::Plan { scene, error }),
+        },
+        other => NativeProjectPlanError::Flatten(other),
+    }
+}
+
+fn native_source_token(
+    source: NativeSceneSource,
+    outputs: &BTreeMap<SceneId, SourceId>,
+    tokens: &mut BTreeMap<NativeSceneSource, SourceId>,
+    next_source: &mut u64,
+) -> Result<SourceId, NativeProjectPlanError> {
+    if let Some(&token) = tokens.get(&source) {
+        return Ok(token);
+    }
+    let token = if let NativeSceneSource::Scene(scene) = source {
+        outputs
+            .get(&scene)
+            .copied()
+            .ok_or(NativeProjectPlanError::MissingScene(scene))?
+    } else {
+        let token = SourceId::new(*next_source);
+        *next_source = next_source
+            .checked_add(1)
+            .ok_or(NativeProjectPlanError::SourceTokenExhausted)?;
+        token
+    };
+    tokens.insert(source, token);
+    Ok(token)
+}
+
+fn native_composition_sources(
+    composition: &CompositionPlan,
+    token_sources: &BTreeMap<SourceId, NativeSceneSource>,
+) -> Result<Vec<(SourceId, NativeSceneSource)>, NativeProjectPlanError> {
+    let mut tokens = BTreeSet::new();
+    for layer in composition.layers() {
+        tokens.insert(layer.source());
+        if let Some(fill) = layer.key_fill() {
+            tokens.insert(fill.key_source);
+        }
+    }
+    let mut sources = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let source = token_sources
+            .get(&token)
+            .copied()
+            .ok_or(NativeProjectPlanError::MissingSource(token))?;
+        sources.push((token, source));
+    }
+    Ok(sources)
+}
+
+fn native_scene_dependencies(
+    sources: &[(SourceId, NativeSceneSource)],
+    black_scene: Option<SceneId>,
+) -> Vec<SceneId> {
+    sources
+        .iter()
+        .filter_map(|(_, source)| match source {
+            NativeSceneSource::Scene(scene) => Some(*scene),
+            NativeSceneSource::Feed { .. } => black_scene,
+            NativeSceneSource::Alias { source, .. } => match source {
+                NativeAliasSource::Scene(scene) => Some(*scene),
+                NativeAliasSource::Feed(_) => black_scene,
+                NativeAliasSource::Leaf(_) => None,
+            },
+            NativeSceneSource::Leaf(_) => None,
+        })
+        .collect()
+}
+
 /// The compiled grades a native scene composition attaches to its layers
 /// (SW-019): each layer's own grade, and the grade of a Scene input a layer
 /// draws.
@@ -412,33 +553,49 @@ impl NativeScenePlan {
     /// recompiled in the pose the engine reports for the Scene input
     /// showing it (the Program input's pose first when several inputs
     /// show the scene in different poses) and with its layers' grades.
-    pub(super) fn frame_composition(
-        &self,
-        frame: &FrameResult,
-        width: u32,
-        height: u32,
-        grades: NativeSceneGrades<'_>,
-    ) -> std::borrow::Cow<'_, CompositionPlan> {
-        let has_grades = grades.grades_scene(self.id, &self.model);
+    fn frame_pose(&self, frame: &FrameResult) -> Option<fm_model::fm_animation::ClipState> {
         let candidates = frame
             .scenes
             .iter()
             .filter(|scene| self.inputs.contains(&scene.input))
             .filter(|scene| scene.frame.sample != fm_model::fm_animation::ClipState::Hold);
-        let pose = candidates
+        candidates
             .clone()
             .find(|scene| scene.input == frame.program.primary)
-            .or_else(|| candidates.clone().next());
-        let posed = match pose {
-            Some(pose) => std::borrow::Cow::Owned(scene_with_alias_layers(
-                &self.model.posed(pose.frame.sample, width, height),
+            .or_else(|| candidates.clone().next())
+            .map(|scene| scene.frame.sample)
+    }
+
+    /// Whether `frame` must recompile the scene instead of drawing its
+    /// static flattened plan: a non-Hold pose or any scene/layer grade.
+    pub(super) fn will_recompile(
+        &self,
+        frame: &FrameResult,
+        grades: NativeSceneGrades<'_>,
+    ) -> bool {
+        grades.grades_scene(self.id, &self.model) || self.frame_pose(frame).is_some()
+    }
+
+    /// The scene's unflattened composition in the pose and grades this
+    /// frame reports, or `None` when the static unflattened picture is
+    /// what must be drawn.
+    fn recompiled(
+        &self,
+        frame: &FrameResult,
+        width: u32,
+        height: u32,
+        grades: NativeSceneGrades<'_>,
+    ) -> Option<CompositionPlan> {
+        let has_grades = grades.grades_scene(self.id, &self.model);
+        let posed = match self.frame_pose(frame) {
+            Some(sample) => scene_with_alias_layers(
+                &self.model.posed(sample, width, height),
                 &self.alias_layers,
-            )),
-            None if has_grades => std::borrow::Cow::Owned(scene_with_alias_layers(
-                &resolved_scene(&self.model),
-                &self.alias_layers,
-            )),
-            None => return std::borrow::Cow::Borrowed(&self.composition),
+            ),
+            None if has_grades => {
+                scene_with_alias_layers(&resolved_scene(&self.model), &self.alias_layers)
+            }
+            None => return None,
         };
         // Posing keeps every layer's source and only shrinks crops and
         // masks, and a grade changes no geometry, so the scene compiles
@@ -453,23 +610,34 @@ impl NativeScenePlan {
             height,
             grades,
         )
-        .map_or(
-            std::borrow::Cow::Borrowed(&self.composition),
-            std::borrow::Cow::Owned,
-        )
+        .ok()
+    }
+
+    #[cfg(test)]
+    pub(super) fn frame_composition(
+        &self,
+        frame: &FrameResult,
+        width: u32,
+        height: u32,
+        grades: NativeSceneGrades<'_>,
+    ) -> std::borrow::Cow<'_, CompositionPlan> {
+        if !self.will_recompile(frame, grades) {
+            return std::borrow::Cow::Borrowed(&self.composition);
+        }
+        match self.recompiled(frame, width, height, grades) {
+            Some(composition) => std::borrow::Cow::Owned(composition),
+            None => std::borrow::Cow::Borrowed(&self.plain_composition),
+        }
     }
 
     pub(super) fn scene_dependencies(&self) -> impl Iterator<Item = SceneId> + '_ {
-        self.sources.iter().filter_map(|(_, source)| match source {
-            NativeSceneSource::Scene(scene) => Some(*scene),
-            NativeSceneSource::Feed { .. } => self.black_scene,
-            NativeSceneSource::Alias { source, .. } => match source {
-                NativeAliasSource::Scene(scene) => Some(*scene),
-                NativeAliasSource::Feed(_) => self.black_scene,
-                NativeAliasSource::Leaf(_) => None,
-            },
-            NativeSceneSource::Leaf(_) => None,
-        })
+        native_scene_dependencies(&self.sources, self.black_scene).into_iter()
+    }
+
+    /// Scene dependencies of the static flattened plan (hoisted Auto
+    /// children removed when no fallback dependencies are needed).
+    pub(super) fn flattened_dependencies(&self) -> std::slice::Iter<'_, SceneId> {
+        self.flatten_dependencies.iter()
     }
 }
 
@@ -478,6 +646,10 @@ pub(super) struct NativeSceneExecution {
     pub(super) roots: BTreeSet<SceneId>,
     pub(super) required: BTreeSet<SceneId>,
     pub(super) remaining_consumers: BTreeMap<SceneId, usize>,
+    /// Scene dependencies each required scene actually consumes this frame:
+    /// the flattened dependencies for a static draw, or the full planned
+    /// dependencies when the scene recompiles for a pose or grade.
+    pub(super) dependencies: BTreeMap<SceneId, Vec<SceneId>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -536,6 +708,8 @@ pub enum NativeProjectPlanError {
         error: PlanError,
     },
     SourceTokenExhausted,
+    MissingSource(SourceId),
+    Flatten(FlattenError),
 }
 
 impl fmt::Display for NativeProjectPlanError {
@@ -589,6 +763,14 @@ impl fmt::Display for NativeProjectPlanError {
             Self::SourceTokenExhausted => {
                 formatter.write_str("native scene source tokens are exhausted")
             }
+            Self::MissingSource(source) => {
+                write!(
+                    formatter,
+                    "native scene source token {} is missing",
+                    source.0
+                )
+            }
+            Self::Flatten(error) => error.fmt(formatter),
         }
     }
 }
@@ -598,6 +780,7 @@ impl Error for NativeProjectPlanError {
         match self {
             Self::Scene { error, .. } => Some(error),
             Self::Composition { error, .. } => Some(error),
+            Self::Flatten(error) => Some(error),
             _ => None,
         }
     }
@@ -632,6 +815,28 @@ pub struct NativeProjectPlan {
     /// The next unused source token, for leaf sources a live scene edit
     /// starts drawing.
     next_source: u64,
+}
+
+struct NativeSceneSeed {
+    id: SceneId,
+    output: SourceId,
+    model: Arc<fm_model::Scene>,
+    layer_tokens: Vec<SourceId>,
+    key_tokens: Vec<Option<SourceId>>,
+    inputs: Vec<InputId>,
+    sources: Vec<(SourceId, NativeSceneSource)>,
+    black_scene: Option<SceneId>,
+    alias_layers: BTreeMap<InputId, NativeAliasLayer>,
+    flatten_mode: SceneFlattenMode,
+}
+
+struct FlatUpdate {
+    mode: SceneFlattenMode,
+    composition: CompositionPlan,
+    hoisted_layers: usize,
+    hoisted_scenes: BTreeSet<SceneId>,
+    sources: Vec<(SourceId, NativeSceneSource)>,
+    dependencies: Vec<SceneId>,
 }
 
 impl NativeProjectPlan {
@@ -775,11 +980,21 @@ impl NativeProjectPlan {
 
         let dimensions = project.settings().video.dimensions;
         let mut next_source = 0_u64;
-        let mut scenes = Vec::with_capacity(order.len());
-        for scene_id in order {
+        let mut scene_outputs = BTreeMap::new();
+        let mut output_to_scene = BTreeMap::new();
+        for scene_id in order.iter().copied().chain(black_scene.iter().copied()) {
+            let output = SourceId::new(next_source);
+            next_source = next_source
+                .checked_add(1)
+                .ok_or(NativeProjectPlanError::SourceTokenExhausted)?;
+            scene_outputs.insert(scene_id, output);
+            output_to_scene.insert(output, scene_id);
+        }
+        let mut seeds = Vec::with_capacity(reachable_scenes);
+        for scene_id in &order {
             let model = scene_models
-                .get(&scene_id)
-                .ok_or(NativeProjectPlanError::MissingScene(scene_id))?;
+                .get(scene_id)
+                .ok_or(NativeProjectPlanError::MissingScene(*scene_id))?;
             let mut tokens = BTreeMap::new();
             let mut layer_tokens = Vec::with_capacity(model.layers.len());
             let mut key_tokens = Vec::with_capacity(model.layers.len());
@@ -802,22 +1017,13 @@ impl NativeProjectPlan {
                             .is_none_or(|bottom| bottom > source_height)
                 }) {
                     return Err(NativeProjectPlanError::Composition {
-                        scene: scene_id,
+                        scene: *scene_id,
                         error: PlanError::InvalidMask { layer: layer_index },
                     });
                 }
                 let token = if layer.enabled {
                     let source = resolve_scene_source(layer.source, &inputs, &scene_models)?;
-                    if let Some(token) = tokens.get(&source) {
-                        *token
-                    } else {
-                        let token = SourceId::new(next_source);
-                        next_source = next_source
-                            .checked_add(1)
-                            .ok_or(NativeProjectPlanError::SourceTokenExhausted)?;
-                        tokens.insert(source, token);
-                        token
-                    }
+                    native_source_token(source, &scene_outputs, &mut tokens, &mut next_source)?
                 } else {
                     SourceId::new(0)
                 };
@@ -842,47 +1048,28 @@ impl NativeProjectPlan {
                         )
                     });
                 let key_token = match key_source {
-                    Some(source) => Some(if let Some(token) = tokens.get(&source) {
-                        *token
-                    } else {
-                        let token = SourceId::new(next_source);
-                        next_source = next_source
-                            .checked_add(1)
-                            .ok_or(NativeProjectPlanError::SourceTokenExhausted)?;
-                        tokens.insert(source, token);
-                        token
-                    }),
+                    Some(source) => Some(native_source_token(
+                        source,
+                        &scene_outputs,
+                        &mut tokens,
+                        &mut next_source,
+                    )?),
                     None => None,
                 };
                 key_tokens.push(key_token);
             }
-            let composition = native_scene_composition(
-                scene_id,
-                &scene_with_alias_layers(&resolved_scene(model), &alias_layers),
-                &layer_tokens,
-                &key_tokens,
-                dimensions.width(),
-                dimensions.height(),
-                NativeSceneGrades {
-                    layers: &BTreeMap::new(),
-                    scene_inputs: &BTreeMap::new(),
-                },
-            )?;
-            let output = SourceId::new(next_source);
-            next_source = next_source
-                .checked_add(1)
-                .ok_or(NativeProjectPlanError::SourceTokenExhausted)?;
-            scenes.push(NativeScenePlan {
-                id: scene_id,
-                output,
-                composition,
+            seeds.push(NativeSceneSeed {
+                id: *scene_id,
+                output: scene_outputs
+                    .get(scene_id)
+                    .copied()
+                    .ok_or(NativeProjectPlanError::MissingScene(*scene_id))?,
                 model: Arc::new((*model).clone()),
-                followed: Arc::new((*model).clone()),
                 layer_tokens,
                 key_tokens,
                 inputs: video_routes
                     .iter()
-                    .filter(|(_, route)| **route == NativeVideoRoute::Scene(scene_id))
+                    .filter(|(_, route)| **route == NativeVideoRoute::Scene(*scene_id))
                     .map(|(input, _)| *input)
                     .collect(),
                 sources: tokens
@@ -890,24 +1077,62 @@ impl NativeProjectPlan {
                     .map(|(source, token)| (token, source))
                     .collect(),
                 black_scene,
-                rejected: None,
                 alias_layers: alias_layers.clone(),
+                flatten_mode: project.scene_flatten_mode(*scene_id),
             });
         }
-
-        if let Some(black_scene) = black_scene {
+        if let Some(black_id) = black_scene {
             let model = fm_model::Scene {
-                id: black_scene,
+                id: black_id,
                 name: "Feed black".into(),
                 background: fm_model::Rgba8::OPAQUE_BLACK,
                 layers: Vec::new(),
                 animation: fm_model::SceneAnimation::default(),
             };
-            let composition = native_scene_composition(
-                black_scene,
-                &model,
-                &[],
-                &[],
+            seeds.insert(
+                0,
+                NativeSceneSeed {
+                    id: black_id,
+                    output: scene_outputs
+                        .get(&black_id)
+                        .copied()
+                        .ok_or(NativeProjectPlanError::MissingScene(black_id))?,
+                    model: Arc::new(model),
+                    layer_tokens: Vec::new(),
+                    key_tokens: Vec::new(),
+                    inputs: video_routes
+                        .iter()
+                        .filter(|(_, route)| **route == NativeVideoRoute::Scene(black_id))
+                        .map(|(input, _)| *input)
+                        .collect(),
+                    sources: Vec::new(),
+                    black_scene: None,
+                    alias_layers: BTreeMap::new(),
+                    flatten_mode: project.scene_flatten_mode(black_id),
+                },
+            );
+        }
+
+        // Map each native scene into the compositor's flatten planner with
+        // its authored mode. Source tokens are chosen so a layer drawing a
+        // nested scene uses that scene's output token; hoisted layers reuse
+        // the nested scene layer's own source token.
+        let mut token_sources = BTreeMap::new();
+        for seed in &seeds {
+            for (token, source) in &seed.sources {
+                token_sources.insert(*token, *source);
+            }
+        }
+        for seed in &seeds {
+            token_sources.insert(seed.output, NativeSceneSource::Scene(seed.id));
+        }
+        let mut graph = SceneGraph::new();
+        for seed in &seeds {
+            let built = native_scene_build(
+                seed.id,
+                &scene_with_alias_layers(&resolved_scene(&seed.model), &seed.alias_layers),
+                &seed.layer_tokens,
+                &seed.key_tokens,
                 dimensions.width(),
                 dimensions.height(),
                 NativeSceneGrades {
@@ -915,33 +1140,70 @@ impl NativeProjectPlan {
                     scene_inputs: &BTreeMap::new(),
                 },
             )?;
-            let output = SourceId::new(next_source);
-            next_source = next_source
-                .checked_add(1)
-                .ok_or(NativeProjectPlanError::SourceTokenExhausted)?;
-            // Feed layers fall back to this scene, so it must render before
-            // the scenes that read it.
-            scenes.insert(
-                0,
-                NativeScenePlan {
-                    id: black_scene,
-                    output,
-                    composition,
-                    model: Arc::new(model.clone()),
-                    followed: Arc::new(model),
-                    layer_tokens: Vec::new(),
-                    key_tokens: Vec::new(),
-                    inputs: video_routes
-                        .iter()
-                        .filter(|(_, route)| **route == NativeVideoRoute::Scene(black_scene))
-                        .map(|(input, _)| *input)
-                        .collect(),
-                    sources: Vec::new(),
-                    black_scene: None,
-                    rejected: None,
-                    alias_layers: BTreeMap::new(),
-                },
-            );
+            graph
+                .insert_with_mode(seed.output, built, native_flatten_mode(seed.flatten_mode))
+                .map_err(NativeProjectPlanError::Flatten)?;
+        }
+        let flatten_limits = native_flatten_limits(limits);
+        let mut scenes = Vec::with_capacity(seeds.len());
+        for seed in seeds {
+            let flattened =
+                plan_flatten(&graph, seed.output, OutputTarget::Program, flatten_limits)
+                    .map_err(|error| native_plan_error(error, &output_to_scene))?;
+            let composition = flattened.scene_plan(seed.output).cloned().ok_or(
+                NativeProjectPlanError::Flatten(FlattenError::UnknownScene(seed.output)),
+            )?;
+            let hoisted = flattened
+                .hoisted()
+                .iter()
+                .filter(|hoisted| hoisted.consumer == seed.output)
+                .collect::<Vec<_>>();
+            let hoisted_layers = hoisted.len();
+            let hoisted_scenes = hoisted
+                .iter()
+                .filter_map(|hoisted| output_to_scene.get(&hoisted.bypassed).copied())
+                .collect::<BTreeSet<_>>();
+            let (plain_composition, flatten_sources, flatten_dependencies) = if hoisted_layers == 0
+            {
+                let dependencies = native_scene_dependencies(&seed.sources, seed.black_scene);
+                (composition.clone(), seed.sources.clone(), dependencies)
+            } else {
+                let sources = native_composition_sources(&composition, &token_sources)?;
+                let dependencies = native_scene_dependencies(&sources, seed.black_scene);
+                let plain = native_scene_composition(
+                    seed.id,
+                    &scene_with_alias_layers(&resolved_scene(&seed.model), &seed.alias_layers),
+                    &seed.layer_tokens,
+                    &seed.key_tokens,
+                    dimensions.width(),
+                    dimensions.height(),
+                    NativeSceneGrades {
+                        layers: &BTreeMap::new(),
+                        scene_inputs: &BTreeMap::new(),
+                    },
+                )?;
+                (plain, sources, dependencies)
+            };
+            scenes.push(NativeScenePlan {
+                id: seed.id,
+                output: seed.output,
+                composition,
+                model: Arc::clone(&seed.model),
+                followed: seed.model,
+                layer_tokens: seed.layer_tokens,
+                key_tokens: seed.key_tokens,
+                inputs: seed.inputs,
+                sources: seed.sources,
+                black_scene: seed.black_scene,
+                rejected: None,
+                alias_layers: seed.alias_layers,
+                flatten_mode: seed.flatten_mode,
+                hoisted_layers,
+                hoisted_scenes,
+                plain_composition,
+                flatten_sources,
+                flatten_dependencies,
+            });
         }
 
         let stinger_routes = project
@@ -1390,6 +1652,7 @@ impl NativeProjectPlan {
         current: impl Fn(SceneId) -> Option<Arc<fm_model::Scene>>,
     ) -> bool {
         let mut changed = false;
+        let mut refreshed_scenes = BTreeSet::new();
         let width = self.dimensions.width();
         let height = self.dimensions.height();
         for index in 0..self.scenes.len() {
@@ -1606,11 +1869,158 @@ impl NativeProjectPlan {
             plan.followed = model;
             plan.layer_tokens = tokens;
             plan.key_tokens = key_tokens;
+            plan.plain_composition = composition.clone();
             plan.composition = composition;
+            // A live model refresh rebuilds the unhoisted scene plan; the
+            // child scenes stay in `sources` and the planned render order.
+            plan.hoisted_layers = 0;
+            plan.hoisted_scenes.clear();
+            plan.flatten_sources = plan.sources.clone();
+            plan.flatten_dependencies = plan.scene_dependencies().collect();
+            refreshed_scenes.insert(plan.id);
             self.next_source = next_source;
             changed = true;
         }
+        if !refreshed_scenes.is_empty() {
+            // A parent whose flattened plan hoisted a refreshed scene must
+            // stop drawing the hoisted copy and read the child's output.
+            for plan in &mut self.scenes {
+                if plan
+                    .hoisted_scenes
+                    .iter()
+                    .any(|scene| refreshed_scenes.contains(scene))
+                {
+                    plan.composition = plan.plain_composition.clone();
+                    plan.hoisted_layers = 0;
+                    plan.hoisted_scenes.clear();
+                    plan.flatten_sources = plan.sources.clone();
+                    plan.flatten_dependencies = plan.scene_dependencies().collect();
+                    changed = true;
+                }
+            }
+        }
         changed
+    }
+
+    /// Re-plans every scene's static flattened composition for the current
+    /// authored flatten modes (SW-018), following live mode edits. Returns
+    /// whether any planned mode changed.
+    ///
+    /// The unflattened compositions stay as authored; a changed mode only
+    /// selects whether a nested `auto` layer may hoist or a `precompose`
+    /// boundary keeps the child output. If a changed graph cannot be
+    /// planned within the plan's bounds, every scene falls back to its
+    /// unflattened static composition until a mode edit is reconcilable.
+    #[allow(clippy::too_many_lines)] // re-plans every scene's graph in one pass
+    pub fn refresh_scene_flatten_modes(
+        &mut self,
+        current: impl Fn(SceneId) -> SceneFlattenMode,
+    ) -> bool {
+        let modes = self
+            .scenes
+            .iter()
+            .map(|scene| (scene.id, current(scene.id)))
+            .collect::<Vec<_>>();
+        if self
+            .scenes
+            .iter()
+            .zip(&modes)
+            .all(|(scene, (_, mode))| scene.flatten_mode == *mode)
+        {
+            return false;
+        }
+        let update = || -> Option<Vec<FlatUpdate>> {
+            let dimensions = self.dimensions;
+            let mut token_sources = BTreeMap::new();
+            for scene in &self.scenes {
+                for (token, source) in &scene.sources {
+                    token_sources.insert(*token, *source);
+                }
+            }
+            for scene in &self.scenes {
+                token_sources.insert(scene.output, NativeSceneSource::Scene(scene.id));
+            }
+            let output_to_scene = self
+                .scenes
+                .iter()
+                .map(|scene| (scene.output, scene.id))
+                .collect::<BTreeMap<_, _>>();
+            let mut graph = SceneGraph::new();
+            for (scene, (_, mode)) in self.scenes.iter().zip(&modes) {
+                let built = native_scene_build(
+                    scene.id,
+                    &scene_with_alias_layers(&resolved_scene(&scene.model), &scene.alias_layers),
+                    &scene.layer_tokens,
+                    &scene.key_tokens,
+                    dimensions.width(),
+                    dimensions.height(),
+                    NativeSceneGrades {
+                        layers: &BTreeMap::new(),
+                        scene_inputs: &BTreeMap::new(),
+                    },
+                )
+                .ok()?;
+                graph
+                    .insert_with_mode(scene.output, built, native_flatten_mode(*mode))
+                    .ok()?;
+            }
+            let limits = native_flatten_limits(self.limits);
+            let mut updates = Vec::with_capacity(self.scenes.len());
+            for (scene, (_, mode)) in self.scenes.iter().zip(&modes) {
+                let flattened =
+                    plan_flatten(&graph, scene.output, OutputTarget::Program, limits).ok()?;
+                let composition = flattened.scene_plan(scene.output)?.clone();
+                let hoisted = flattened
+                    .hoisted()
+                    .iter()
+                    .filter(|hoisted| hoisted.consumer == scene.output)
+                    .collect::<Vec<_>>();
+                let hoisted_layers = hoisted.len();
+                let hoisted_scenes = hoisted
+                    .iter()
+                    .filter_map(|hoisted| output_to_scene.get(&hoisted.bypassed).copied())
+                    .collect::<BTreeSet<_>>();
+                let (sources, dependencies) = if hoisted_layers == 0 {
+                    (
+                        scene.sources.clone(),
+                        native_scene_dependencies(&scene.sources, scene.black_scene),
+                    )
+                } else {
+                    let sources = native_composition_sources(&composition, &token_sources).ok()?;
+                    let dependencies = native_scene_dependencies(&sources, scene.black_scene);
+                    (sources, dependencies)
+                };
+                updates.push(FlatUpdate {
+                    mode: *mode,
+                    composition,
+                    hoisted_layers,
+                    hoisted_scenes,
+                    sources,
+                    dependencies,
+                });
+            }
+            Some(updates)
+        }();
+        if let Some(updates) = update {
+            for (scene, update) in self.scenes.iter_mut().zip(updates) {
+                scene.flatten_mode = update.mode;
+                scene.composition = update.composition;
+                scene.hoisted_layers = update.hoisted_layers;
+                scene.hoisted_scenes = update.hoisted_scenes;
+                scene.flatten_sources = update.sources;
+                scene.flatten_dependencies = update.dependencies;
+            }
+        } else {
+            for (scene, (_, mode)) in self.scenes.iter_mut().zip(modes) {
+                scene.flatten_mode = mode;
+                scene.composition = scene.plain_composition.clone();
+                scene.hoisted_layers = 0;
+                scene.hoisted_scenes.clear();
+                scene.flatten_sources = scene.sources.clone();
+                scene.flatten_dependencies = scene.scene_dependencies().collect();
+            }
+        }
+        true
     }
 
     #[must_use]
@@ -1644,12 +2054,112 @@ impl NativeProjectPlan {
         &self.program_outputs
     }
 
+    #[cfg(test)]
     pub(super) fn scene_execution(&self, inputs: &[InputId]) -> Option<NativeSceneExecution> {
         scene_execution_for_routes(
             inputs
                 .iter()
                 .map(|input| self.video_routes.get(input).copied()),
             &self.scenes,
+        )
+    }
+
+    fn scene_recompiles(
+        &self,
+        scene: SceneId,
+        frame: &FrameResult,
+        grades: NativeSceneGrades<'_>,
+    ) -> bool {
+        self.scenes
+            .iter()
+            .find(|candidate| candidate.id == scene)
+            .is_some_and(|candidate| candidate.will_recompile(frame, grades))
+    }
+
+    /// Whether any nested scene hoisted into `scene`'s static plan has to
+    /// recompile this frame, so the hoisted copy is stale and the scene
+    /// must draw its unflattened composition instead.
+    fn flattened_child_recompiles(
+        &self,
+        scene: &NativeScenePlan,
+        frame: &FrameResult,
+        grades: NativeSceneGrades<'_>,
+    ) -> bool {
+        scene
+            .hoisted_scenes
+            .iter()
+            .any(|child| self.scene_recompiles(*child, frame, grades))
+    }
+
+    /// The composition and source bindings for one scene this frame: the
+    /// static flattened plan while no hoisted child recompiles, otherwise
+    /// the unflattened recompilation or static fallback.
+    pub(super) fn frame_scene_draw<'a>(
+        &'a self,
+        scene: &'a NativeScenePlan,
+        frame: &FrameResult,
+        width: u32,
+        height: u32,
+        grades: NativeSceneGrades<'_>,
+    ) -> (
+        std::borrow::Cow<'a, CompositionPlan>,
+        &'a [(SourceId, NativeSceneSource)],
+    ) {
+        if !scene.will_recompile(frame, grades)
+            && !self.flattened_child_recompiles(scene, frame, grades)
+        {
+            return (
+                std::borrow::Cow::Borrowed(&scene.composition),
+                &scene.flatten_sources,
+            );
+        }
+        match scene
+            .will_recompile(frame, grades)
+            .then(|| scene.recompiled(frame, width, height, grades))
+            .flatten()
+        {
+            Some(composition) => (std::borrow::Cow::Owned(composition), &scene.sources),
+            None => (
+                std::borrow::Cow::Borrowed(&scene.plain_composition),
+                &scene.sources,
+            ),
+        }
+    }
+
+    /// Scene execution for one authoritative frame: a static flattened
+    /// scene uses the planner's effective dependency closure (an Auto
+    /// hoisted child need not render), while a posed or graded scene, or
+    /// one whose hoisted child recompiles, draws unflattened and requires
+    /// its planned dependencies.
+    pub(super) fn scene_execution_for_frame(
+        &self,
+        inputs: &[InputId],
+        frame: &FrameResult,
+    ) -> Option<NativeSceneExecution> {
+        let grades = NativeSceneGrades {
+            layers: &self.grades.layers,
+            scene_inputs: &self.grades.scene_inputs,
+        };
+        let dependencies = self
+            .scenes
+            .iter()
+            .map(|scene| {
+                let recompiles = scene.will_recompile(frame, grades)
+                    || self.flattened_child_recompiles(scene, frame, grades);
+                let dependencies = if recompiles {
+                    scene.scene_dependencies().collect()
+                } else {
+                    scene.flattened_dependencies().copied().collect()
+                };
+                (scene.id, dependencies)
+            })
+            .collect();
+        scene_execution_with_dependencies(
+            inputs
+                .iter()
+                .map(|input| self.video_routes.get(input).copied()),
+            &self.scenes,
+            dependencies,
         )
     }
 
@@ -1710,6 +2220,18 @@ fn scene_execution_for_routes(
     routes: impl IntoIterator<Item = Option<NativeVideoRoute>>,
     scenes: &[NativeScenePlan],
 ) -> Option<NativeSceneExecution> {
+    let dependencies = scenes
+        .iter()
+        .map(|scene| (scene.id, scene.scene_dependencies().collect()))
+        .collect();
+    scene_execution_with_dependencies(routes, scenes, dependencies)
+}
+
+fn scene_execution_with_dependencies(
+    routes: impl IntoIterator<Item = Option<NativeVideoRoute>>,
+    scenes: &[NativeScenePlan],
+    mut dependencies: BTreeMap<SceneId, Vec<SceneId>>,
+) -> Option<NativeSceneExecution> {
     let roots = routes
         .into_iter()
         .flatten()
@@ -1721,7 +2243,7 @@ fn scene_execution_for_routes(
     let mut required = roots.clone();
     for scene in scenes.iter().rev() {
         if required.contains(&scene.id) {
-            required.extend(scene.scene_dependencies());
+            required.extend(dependencies.get(&scene.id)?.iter().copied());
         }
     }
     let mut remaining_consumers = required
@@ -1732,15 +2254,17 @@ fn scene_execution_for_routes(
         if !required.contains(&scene.id) {
             continue;
         }
-        for dependency in scene.scene_dependencies() {
+        for &dependency in dependencies.get(&scene.id)? {
             let consumers = remaining_consumers.get_mut(&dependency)?;
             *consumers = consumers.checked_add(1)?;
         }
     }
+    dependencies.retain(|scene, _| required.contains(scene));
     Some(NativeSceneExecution {
         roots,
         required,
         remaining_consumers,
+        dependencies,
     })
 }
 

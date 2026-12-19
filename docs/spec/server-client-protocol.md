@@ -5335,7 +5335,9 @@ Protocol 2.196 wires scene flatten modes into the project and layout wire
   CPU scene renderer and the CLI reference scene renderer (`render` and
   `scene-render-frame`) map project scenes and grades into the compositor's
   flatten planner with that mode (`auto` may hoist an exact single-layer
-  full-frame nested scene; `precompose` keeps an intermediate).
+  full-frame nested scene; `precompose` keeps an intermediate). The daemon
+  native GPU scene planner consumes the same mode in its project plan, and
+  falls back to the unflattened composition when a hoisted child recompiles.
 - `scene_layout_state` gains required `flatten=auto|precompose` between
   `height` and `layers`; `event=scene_layout_changed` gains the same field
   between `layout_height` and `layers`. A missing or unknown token is
@@ -5356,7 +5358,8 @@ Protocol 2.197 makes the authored scene flatten mode editable live (SW-018).
   replicated layout from the event, and the daemon persists non-default
   modes in `scene_flatten` when saving. `freemix-cli remote-scene-flatten`
   reads a scene's mode from the daemon snapshot and
-  `remote-scene-flatten-set` sends the edit.
+  `remote-scene-flatten-set` sends the edit. A live edit also re-plans the
+  daemon native GPU scene flattening on the next frame.
 - 2.196 is refused.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.

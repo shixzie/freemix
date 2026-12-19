@@ -2110,6 +2110,329 @@ mod tests {
         assert!(!primary_only.required.contains(&scene(30)));
     }
 
+    /// SW-018: the native GPU scene plan consumes the authored scene
+    /// flatten mode. An exact full-frame transparent single-layer nested
+    /// scene is hoisted in the static plan under Auto (using its layer's
+    /// source token and no child render dependency), while Precompose keeps
+    /// the child scene output intermediate and its dependency.
+    #[test]
+    fn native_project_plan_consumes_authored_scene_flatten_mode() {
+        let mut project = native_plan_project(4, 2);
+        add_leaf(&mut project, input(1));
+        add_scene_input(&mut project, input(2), scene(10), None);
+        project.add_scene(ModelScene {
+            id: scene(20),
+            name: "Nested".into(),
+            background: ModelRgba8::new(0, 0, 0, 0),
+            layers: vec![layer(SourceRef::Input(input(1)), 0)],
+            animation: fm_model::SceneAnimation::default(),
+        });
+        add_scene(
+            &mut project,
+            scene(10),
+            vec![layer(SourceRef::Scene(scene(20)), 0)],
+        );
+        let frame = frame_result(0, input(2), None);
+
+        let plan = NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        let parent = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        let child = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(20))
+            .unwrap();
+        assert_eq!(parent.flatten_mode, fm_model::SceneFlattenMode::Auto);
+        assert_eq!(parent.hoisted_layers, 1);
+        assert_eq!(parent.hoisted_scenes, BTreeSet::from([scene(20)]));
+        assert_eq!(
+            parent.composition.layers()[0].source(),
+            child.layer_tokens[0]
+        );
+        assert_eq!(parent.plain_composition.layers()[0].source(), child.output);
+        assert!(parent.flatten_sources.iter().any(|(token, source)| {
+            *token == child.layer_tokens[0] && *source == NativeSceneSource::Leaf(input(1))
+        }));
+        assert!(parent.flatten_dependencies.is_empty());
+        let execution = plan.scene_execution_for_frame(&[input(2)], &frame).unwrap();
+        assert_eq!(execution.required, BTreeSet::from([scene(10)]));
+        assert_eq!(
+            execution.dependencies.get(&scene(10)).map(Vec::as_slice),
+            Some([].as_slice())
+        );
+        // The conservative closure still carries the fallback dependency,
+        // so a posed or graded scene always has its planned child texture.
+        let fallback = plan.scene_execution(&[input(2)]).unwrap();
+        assert!(fallback.required.contains(&scene(20)));
+
+        project
+            .set_scene_flatten_mode(scene(20), fm_model::SceneFlattenMode::Precompose)
+            .unwrap();
+        let plan = NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        let parent = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        let child = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(20))
+            .unwrap();
+        assert_eq!(child.flatten_mode, fm_model::SceneFlattenMode::Precompose);
+        assert_eq!(parent.hoisted_layers, 0);
+        assert!(parent.hoisted_scenes.is_empty());
+        assert_eq!(parent.composition.layers()[0].source(), child.output);
+        assert_eq!(parent.flatten_dependencies, vec![scene(20)]);
+        let execution = plan.scene_execution_for_frame(&[input(2)], &frame).unwrap();
+        assert_eq!(execution.required, BTreeSet::from([scene(10), scene(20)]));
+    }
+
+    /// SW-018: a live flatten-mode edit re-plans the native scene plan:
+    /// Precompose keeps the child output and its render dependency, and
+    /// Auto hoists the exact child layer again.
+    #[test]
+    fn native_project_plan_follows_live_scene_flatten_modes() {
+        let mut project = native_plan_project(4, 2);
+        add_leaf(&mut project, input(1));
+        add_scene_input(&mut project, input(2), scene(10), None);
+        project.add_scene(ModelScene {
+            id: scene(20),
+            name: "Nested".into(),
+            background: ModelRgba8::new(0, 0, 0, 0),
+            layers: vec![layer(SourceRef::Input(input(1)), 0)],
+            animation: fm_model::SceneAnimation::default(),
+        });
+        add_scene(
+            &mut project,
+            scene(10),
+            vec![layer(SourceRef::Scene(scene(20)), 0)],
+        );
+        let mut plan =
+            NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        assert_eq!(
+            plan.scenes
+                .iter()
+                .find(|candidate| candidate.id == scene(10))
+                .unwrap()
+                .hoisted_layers,
+            1
+        );
+        assert!(!plan.refresh_scene_flatten_modes(|_| fm_model::SceneFlattenMode::Auto));
+        assert!(plan.refresh_scene_flatten_modes(|id| {
+            if id == scene(20) {
+                fm_model::SceneFlattenMode::Precompose
+            } else {
+                fm_model::SceneFlattenMode::Auto
+            }
+        }));
+        let frame = frame_result(0, input(2), None);
+        let parent = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        let child = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(20))
+            .unwrap();
+        assert_eq!(child.flatten_mode, fm_model::SceneFlattenMode::Precompose);
+        assert_eq!(parent.hoisted_layers, 0);
+        assert!(parent.hoisted_scenes.is_empty());
+        assert_eq!(parent.composition.layers()[0].source(), child.output);
+        assert_eq!(parent.flatten_dependencies, vec![scene(20)]);
+        assert_eq!(
+            plan.scene_execution_for_frame(&[input(2)], &frame)
+                .unwrap()
+                .required,
+            BTreeSet::from([scene(10), scene(20)])
+        );
+
+        assert!(plan.refresh_scene_flatten_modes(|_| fm_model::SceneFlattenMode::Auto));
+        let parent = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        let child = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(20))
+            .unwrap();
+        assert_eq!(child.flatten_mode, fm_model::SceneFlattenMode::Auto);
+        assert_eq!(parent.hoisted_layers, 1);
+        assert_eq!(
+            parent.composition.layers()[0].source(),
+            child.layer_tokens[0]
+        );
+        assert_eq!(
+            plan.scene_execution_for_frame(&[input(2)], &frame)
+                .unwrap()
+                .required,
+            BTreeSet::from([scene(10)])
+        );
+    }
+
+    /// SW-018: a hoisted child that has to recompile this frame (a layer
+    /// grade) makes its parent draw the unflattened composition and require
+    /// the child render, then returns to the flattened plan once ungraded.
+    #[test]
+    fn native_project_plan_falls_back_when_a_hoisted_child_recompiles() {
+        let mut project = native_plan_project(4, 2);
+        add_leaf(&mut project, input(1));
+        add_scene_input(&mut project, input(2), scene(10), None);
+        let child_layer = layer(SourceRef::Input(input(1)), 0);
+        let child_layer_id = child_layer.id;
+        project.add_scene(ModelScene {
+            id: scene(20),
+            name: "Nested".into(),
+            background: ModelRgba8::new(0, 0, 0, 0),
+            layers: vec![child_layer],
+            animation: fm_model::SceneAnimation::default(),
+        });
+        add_scene(
+            &mut project,
+            scene(10),
+            vec![layer(SourceRef::Scene(scene(20)), 0)],
+        );
+        let frame = frame_result(0, input(2), None);
+        let mut plan =
+            NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        let (child_token, child_output, parent_flatten_sources, parent_sources) = {
+            let parent = plan
+                .scenes
+                .iter()
+                .find(|candidate| candidate.id == scene(10))
+                .unwrap();
+            let child = plan
+                .scenes
+                .iter()
+                .find(|candidate| candidate.id == scene(20))
+                .unwrap();
+            let no_layers = BTreeMap::new();
+            let no_inputs = BTreeMap::new();
+            let no_grades = NativeSceneGrades {
+                layers: &no_layers,
+                scene_inputs: &no_inputs,
+            };
+            let (composition, bindings) = plan.frame_scene_draw(parent, &frame, 4, 2, no_grades);
+            assert!(matches!(composition, std::borrow::Cow::Borrowed(_)));
+            assert_eq!(composition.layers()[0].source(), child.layer_tokens[0]);
+            assert_eq!(bindings, parent.flatten_sources.as_slice());
+            (
+                child.layer_tokens[0],
+                child.output,
+                parent.flatten_sources.clone(),
+                parent.sources.clone(),
+            )
+        };
+        assert_ne!(child_token, child_output);
+
+        let grade = Arc::new(
+            fm_grade::CompiledGrade::new(
+                &fm_grade::Grade {
+                    exposure_millistops: 500,
+                    ..fm_grade::Grade::IDENTITY
+                },
+                None,
+            )
+            .unwrap(),
+        );
+        let layers = BTreeMap::from([(SceneLayerRef::new(scene(20), child_layer_id), grade)]);
+        plan.set_grades(NativeProjectGrades {
+            revision: Some(1),
+            layers,
+            ..NativeProjectGrades::default()
+        });
+        let execution = plan.scene_execution_for_frame(&[input(2)], &frame).unwrap();
+        assert_eq!(execution.required, BTreeSet::from([scene(10), scene(20)]));
+        assert_eq!(
+            execution.dependencies.get(&scene(10)).map(Vec::as_slice),
+            Some([scene(20)].as_slice())
+        );
+        let parent = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        let child = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(20))
+            .unwrap();
+        let grades = NativeSceneGrades {
+            layers: &plan.grades.layers,
+            scene_inputs: &plan.grades.scene_inputs,
+        };
+        let (composition, bindings) = plan.frame_scene_draw(parent, &frame, 4, 2, grades);
+        assert!(matches!(composition, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(composition.layers()[0].source(), child_output);
+        assert_eq!(bindings, parent_sources.as_slice());
+        assert_eq!(parent.flatten_sources, parent_flatten_sources);
+        let (child_composition, _) = plan.frame_scene_draw(child, &frame, 4, 2, grades);
+        assert!(matches!(child_composition, std::borrow::Cow::Owned(_)));
+        assert!(child_composition.layers()[0].layer_grade().is_some());
+    }
+
+    /// SW-018: a live edit of a hoisted nested scene invalidates its
+    /// parent's flattened plan so the next frame reads the refreshed child
+    /// output instead of the stale hoisted copy.
+    #[test]
+    fn refreshed_hoisted_child_invalidates_the_parent_flatten_plan() {
+        let mut project = native_plan_project(4, 2);
+        add_leaf(&mut project, input(1));
+        add_scene_input(&mut project, input(2), scene(10), None);
+        project.add_scene(ModelScene {
+            id: scene(20),
+            name: "Nested".into(),
+            background: ModelRgba8::new(0, 0, 0, 0),
+            layers: vec![layer(SourceRef::Input(input(1)), 0)],
+            animation: fm_model::SceneAnimation::default(),
+        });
+        add_scene(
+            &mut project,
+            scene(10),
+            vec![layer(SourceRef::Scene(scene(20)), 0)],
+        );
+        let mut plan =
+            NativeProjectPlan::compile(&project, NativeProjectLimits::default()).unwrap();
+        let parent = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        assert_eq!(parent.hoisted_layers, 1);
+        let mut moved = project.scene(scene(20)).unwrap().clone();
+        moved.layers[0].geometry = LayerGeometry::new(1, 1, 2, 1, Rotation::Deg0);
+        let moved = Arc::new(moved);
+        assert!(plan.refresh_scene_models(|scene_id| {
+            (scene_id == scene(20)).then(|| Arc::clone(&moved))
+        }));
+        let parent = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(10))
+            .unwrap();
+        let child = plan
+            .scenes
+            .iter()
+            .find(|candidate| candidate.id == scene(20))
+            .unwrap();
+        assert_eq!(parent.hoisted_layers, 0);
+        assert!(parent.hoisted_scenes.is_empty());
+        assert_eq!(parent.composition.layers()[0].source(), child.output);
+        assert!(parent.flatten_sources.iter().any(|(token, source)| {
+            *token == child.output && *source == NativeSceneSource::Scene(scene(20))
+        }));
+        let frame = frame_result(0, input(2), None);
+        let execution = plan.scene_execution_for_frame(&[input(2)], &frame).unwrap();
+        assert_eq!(execution.required, BTreeSet::from([scene(10), scene(20)]));
+    }
+
     #[test]
     fn native_project_plan_accounts_for_three_independent_stinger_scene_roots() {
         let mut project = native_plan_project(4, 2);
