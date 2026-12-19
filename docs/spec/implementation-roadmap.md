@@ -6788,7 +6788,10 @@ handling of role denial and protocol mismatch, and permission-gated
 full-screen, Preview, and Cut shortcuts. The page and model carry the
 realized Fade-to-Black phase (shown while Program is not cleanly live) and
 require a confirming second Cut press within 2.5 seconds, with any other
-command, disconnect, or timeout disarming it. The `freemixd` WebSocket gateway serves
+command, disconnect, or timeout disarming it. The page also draws the
+low-rate Program monitor from the Web monitor feed (assembling in-order
+`monitor_frame` parts, decoding three- or four-channel QOI, badging
+`SIMULATED` or `NATIVE`, and clearing on reconnect). The `freemixd` WebSocket gateway serves
 a self-contained `/tally` page with `no-store`, strict CSP, `nosniff`, and
 frame-denial headers. Because browsers cannot set `Authorization`, the page
 presents the same `FREEMIXD_WEB_TOKEN` as a `freemix.bearer.<base64url>`
@@ -6862,7 +6865,8 @@ ignore it for addresses), Android Chrome may not resolve `.local`
 names, the fingerprint in the QR link is that of the current leaf (a
 reissue changes it), and pairing expiry is tested with an injected clock;
 Web peers with `view_status` now receive low-rate monitor frames through the
-Web feed for the operator page's monitors; the pages' JavaScript duplicates
+Web feed for the operator page's monitors and the tally page's Program
+monitor; the pages' JavaScript duplicates
 the Rust model and is checked by page-source, wire, and `node --check` tests
 and screenshots, not an automated browser test.
 

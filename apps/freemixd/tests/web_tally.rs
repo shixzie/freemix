@@ -1473,6 +1473,21 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "confirmCut: \"CONFIRMAR CORTE\"",
         "confirmCutLabel: \"Press Cut again to cut Preview to Program\"",
         "confirmCutLabel: \"Pulse Corte otra vez para pasar Previo a Programa\"",
+        // RC-014: the viewer tally also draws the low-rate Program monitor
+        // from the Web monitor feed (assembling parts and decoding QOI).
+        "id=\"monitor-panel\"",
+        "id=\"program-monitor\"",
+        "case \"monitor_frame\":",
+        "decodeMonitorQoi",
+        "acceptMonitorFrame",
+        "if (required(record, \"tap\") !== \"program\") return;",
+        "show.monitorSeen = { origin: required(record, \"origin\"), sequence: required(record, \"sequence\") };",
+        "ui.monitorPanel.hidden = link.phase !== \"live\";",
+        "programMonitorLabel: \"Program monitor\"",
+        "programMonitorLabel: \"Monitor de Programa\"",
+        "monitorSimulated: \"SIMULATED\"",
+        "monitorSimulated: \"SIMULADO\"",
+        "clearMonitors();",
     ] {
         assert!(tally.contains(source), "{source}");
     }
@@ -5485,6 +5500,75 @@ fn operator_page_scene_effects_codec_matches_the_wire_encoding() {
     }
     let directory = TestDirectory::new("scene-effects");
     let path = directory.0.join("scene_effects.js");
+    fs::write(&path, script).unwrap();
+    let output = ProcessCommand::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}
+
+/// The tally page's monitor-frame QOI codec block (RC-014), which uses
+/// nothing else on the page.
+fn page_tally_monitor_codec(page: &str) -> &str {
+    let begin = "  // ---- Tally monitor frame codec (RC-014) begin ----\n";
+    let start = page.find(begin).expect("tally monitor codec begin");
+    let end = page[start..]
+        .find("  // ---- Tally monitor frame codec (RC-014) end ----")
+        .expect("tally monitor codec end");
+    &page[start..start + end]
+}
+
+/// RC-014: the phone tally decodes the same three- and four-channel QOI
+/// monitor images the protocol encodes, with opaque alpha for RGB, and
+/// refuses a truncated image.
+#[test]
+fn tally_page_monitor_frame_codec_matches_protocol_qoi() {
+    let page = include_str!("../../../crates/services/fm-daemon-web/src/tally.html");
+    let codec = page_tally_monitor_codec(page);
+    for outside in [
+        "tr(", "show.", "link.", "ui.", "document", "send(", "render(",
+    ] {
+        assert!(
+            !codec.contains(outside),
+            "the tally monitor block uses {outside}"
+        );
+    }
+    let rgb = fm_protocol::encode_qoi_rgb(2, 1, &[255, 0, 0, 0, 255, 0], 6, 3).unwrap();
+    let rgba = fm_protocol::encode_qoi_rgba(2, 1, &[10, 20, 30, 40, 50, 60, 70, 80]).unwrap();
+    let rgb_text = base64url(&rgb);
+    let rgba_text = base64url(&rgba);
+    let script = format!(
+        "{codec}\n\
+         const failures = [];\n\
+         const check = (what, ok) => {{ if (!ok) failures.push(what); }};\n\
+         const rgb = decodeMonitorQoi(fromBase64Url({rgb_text:?}), 2, 1);\n\
+         check(\"rgb\", Array.from(rgb).join(\",\") === \"255,0,0,255,0,255,0,255\");\n\
+         const rgba = decodeMonitorQoi(fromBase64Url({rgba_text:?}), 2, 1);\n\
+         check(\"rgba\", Array.from(rgba).join(\",\") === \"10,20,30,40,50,60,70,80\");\n\
+         let refused = false;\n\
+         try {{ decodeMonitorQoi(fromBase64Url({rgb_text:?}).slice(0, 10), 2, 1); }} catch (error) {{ refused = true; }}\n\
+         check(\"truncated\", refused);\n\
+         let wrongSize = false;\n\
+         try {{ decodeMonitorQoi(fromBase64Url({rgb_text:?}), 3, 1); }} catch (error) {{ wrongSize = true; }}\n\
+         check(\"wrong size\", wrongSize);\n\
+         if (failures.length) {{ console.error(failures.join(\"\\n\")); process.exit(1); }}\n\
+         console.log(\"ok\");\n"
+    );
+    if ProcessCommand::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("node unavailable: the tally monitor codec check skipped");
+        return;
+    }
+    let directory = TestDirectory::new("tally-monitor");
+    let path = directory.0.join("tally_monitor.js");
     fs::write(&path, script).unwrap();
     let output = ProcessCommand::new("node").arg(&path).output().unwrap();
     assert!(

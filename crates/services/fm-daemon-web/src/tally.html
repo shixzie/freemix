@@ -50,6 +50,14 @@
   #ftb[data-phase="fading"] { color: #ffb000; }
   #ftb[data-phase="black"] { color: #ff6b7a; }
   #cut[data-confirm="1"] { background: #4a2608; border-color: #ffb347; }
+  #monitor-panel { margin-top: .75rem; width: min(100%, 24rem); }
+  #monitor-panel canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000;
+    border: 1px solid #fff3; border-radius: 8px; object-fit: contain; }
+  #monitor-panel figcaption { display: flex; gap: .4rem; align-items: center; justify-content: center;
+    margin-top: .25rem; font-size: .8rem; font-weight: 700; }
+  #program-monitor-state { font-weight: 800; letter-spacing: .05em; color: #ddd; }
+  #program-monitor-state[data-origin="simulated"] { color: #ffd27a; }
+  #program-monitor-state[data-origin="native"] { color: #8af0a3; }
   #board button .padlock { margin-right: .35em; color: #ffd27a; }
   #pair h2 { margin: 0; font-size: 1.3rem; }
   #pair p { margin: 0; }
@@ -98,6 +106,12 @@
   <div id="state" role="status" aria-live="polite">OFFLINE</div>
   <div id="lock" hidden><span id="lock-text"></span></div>
   <div id="ftb" role="status" aria-live="polite" hidden></div>
+  <figure id="monitor-panel" hidden>
+    <canvas id="program-monitor" width="320" height="180" role="img"
+      data-i18n-label="programMonitorLabel" aria-label="Program monitor"></canvas>
+    <figcaption><span data-i18n="programMonitor">Program</span>
+      <span id="program-monitor-state" role="status" aria-live="polite">WAITING</span></figcaption>
+  </figure>
   <div id="outputs" role="status" aria-live="off" data-i18n-label="outputsLabel" aria-label="Recording and streaming" hidden></div>
   <div id="vu" aria-hidden="true" hidden></div>
   <div id="cue" hidden aria-live="polite"></div>
@@ -250,6 +264,11 @@
       statePreview: "PREVIEW",
       stateIdle: "IDLE",
       stateOffline: "OFFLINE",
+      programMonitor: "Program",
+      programMonitorLabel: "Program monitor",
+      monitorWaiting: "WAITING",
+      monitorSimulated: "SIMULATED",
+      monitorNative: "NATIVE",
       fadeToBlack: "Fade to Black",
       ftbLive: "LIVE",
       ftbBlack: "BLACK",
@@ -384,6 +403,11 @@
       statePreview: "PREVIO",
       stateIdle: "INACTIVA",
       stateOffline: "DESCONECTADO",
+      programMonitor: "Programa",
+      programMonitorLabel: "Monitor de Programa",
+      monitorWaiting: "ESPERANDO",
+      monitorSimulated: "SIMULADO",
+      monitorNative: "NATIVO",
       fadeToBlack: "Fundido a negro",
       ftbLive: "VIVO",
       ftbBlack: "NEGRO",
@@ -460,6 +484,8 @@
     pairSubmit: $("pair-submit"), pairError: $("pair-error"), tokenOption: $("token-option"), signout: $("signout"),
     inputs: $("inputs"), preview: $("preview"), cut: $("cut"), fullscreen: $("fullscreen"),
     lock: $("lock"), lockText: $("lock-text"), ftb: $("ftb"),
+    monitorPanel: $("monitor-panel"), programMonitor: $("program-monitor"),
+    programMonitorState: $("program-monitor-state"),
     go: $("go"), standby: $("standby"), cue: $("cue"), language: $("language"),
     armDelay: $("arm-delay"), arm: $("arm"), disarm: $("disarm"),
     outputs: $("outputs"), vu: $("vu"),
@@ -573,6 +599,8 @@
     cueFrame: null,
     // Stream destination names by target id, for the outputs line.
     streamNames: new Map(),
+    // Program monitor-frame part assembly and the last frame's origin/sequence.
+    monitorAssemblers: new Map(), monitorSeen: null,
   };
   // Lossy live status (Protocol 2.66), latest-wins, with the local time each
   // kind arrived and its sequence; cleared with the connection.
@@ -740,6 +768,120 @@
   }
   function base64Url(text) {
     return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  }
+  // ---- Tally monitor frame codec (RC-014) begin ----
+  function fromBase64Url(text) {
+    const decode = text.replace(/-/g, "+").replace(/_/g, "/");
+    const raw = atob(decode + "===".slice((decode.length + 3) % 4));
+    const bytes = new Uint8Array(raw.length);
+    for (let index = 0; index < raw.length; index += 1) bytes[index] = raw.charCodeAt(index);
+    return bytes;
+  }
+  // Decodes an opaque three- or four-channel QOI monitor image to RGBA.
+  function decodeMonitorQoi(bytes, width, height) {
+    const u32 = (at) => ((bytes[at] << 24) >>> 0) + (bytes[at + 1] << 16) + (bytes[at + 2] << 8) + bytes[at + 3];
+    const channels = bytes[12];
+    if (bytes.length < 22 || bytes[0] !== 0x71 || bytes[1] !== 0x6f || bytes[2] !== 0x69 || bytes[3] !== 0x66
+      || u32(4) !== width || u32(8) !== height || (channels !== 3 && channels !== 4) || bytes[13] !== 0) {
+      throw new Error("not a monitor QOI image");
+    }
+    const out = new Uint8ClampedArray(width * height * 4);
+    const seen = new Uint8Array(256);
+    let r = 0, g = 0, b = 0, a = 255, at = 14, run = 0;
+    const end = bytes.length - 8;
+    for (let o = 0; o < out.length; o += 4) {
+      if (run > 0) {
+        run -= 1;
+      } else {
+        if (at >= end) throw new Error("truncated monitor image");
+        const op = bytes[at++];
+        if (op === 0xfe) {
+          if (at + 3 > end) throw new Error("truncated monitor image");
+          r = bytes[at++]; g = bytes[at++]; b = bytes[at++];
+        } else if (op === 0xff) {
+          if (channels !== 4 || at + 4 > end) throw new Error("invalid monitor RGBA op");
+          r = bytes[at++]; g = bytes[at++]; b = bytes[at++]; a = bytes[at++];
+        } else if ((op & 0xc0) === 0x00) {
+          const i = (op & 0x3f) * 4; r = seen[i]; g = seen[i + 1]; b = seen[i + 2]; a = seen[i + 3];
+        } else if ((op & 0xc0) === 0x40) {
+          r = (r + ((op >> 4) & 3) - 2) & 255; g = (g + ((op >> 2) & 3) - 2) & 255; b = (b + (op & 3) - 2) & 255;
+        } else if ((op & 0xc0) === 0x80) {
+          if (at >= end) throw new Error("truncated monitor image");
+          const next = bytes[at++];
+          const dg = (op & 0x3f) - 32;
+          r = (r + dg - 8 + ((next >> 4) & 15)) & 255; g = (g + dg) & 255; b = (b + dg - 8 + (next & 15)) & 255;
+        } else {
+          run = op & 0x3f;
+        }
+        const i = ((r * 3 + g * 5 + b * 7 + a * 11) % 64) * 4;
+        seen[i] = r; seen[i + 1] = g; seen[i + 2] = b; seen[i + 3] = a;
+      }
+      out[o] = r; out[o + 1] = g; out[o + 2] = b;
+      out[o + 3] = channels === 4 ? a : 255;
+    }
+    if (at !== end || bytes[end] !== 0 || bytes[end + 7] !== 1) throw new Error("invalid monitor end marker");
+    return out;
+  }
+  // ---- Tally monitor frame codec (RC-014) end ----
+  function paintMonitorState() {
+    const seen = show.monitorSeen;
+    const origin = seen ? seen.origin : "";
+    ui.programMonitorState.textContent = tr(origin === "simulated" ? "monitorSimulated"
+      : origin ? "monitorNative" : "monitorWaiting");
+    if (origin) ui.programMonitorState.dataset.origin = origin;
+    else delete ui.programMonitorState.dataset.origin;
+    if (origin) ui.programMonitor.dataset.origin = origin;
+    else delete ui.programMonitor.dataset.origin;
+    ui.programMonitor.setAttribute("aria-label", tr("programMonitorLabel"));
+  }
+  function clearMonitors() {
+    show.monitorAssemblers.clear();
+    show.monitorSeen = null;
+    ui.programMonitor.getContext("2d").clearRect(0, 0, ui.programMonitor.width, ui.programMonitor.height);
+    delete ui.programMonitor.dataset.origin;
+    paintMonitorState();
+  }
+  // The Web monitor feed's `monitor_frame` parts: assemble the Program tap
+  // in order and decode its QOI image onto the small tally monitor.
+  function acceptMonitorFrame(record) {
+    if (link.phase !== "live" || !sameServer(record)) return;
+    if (required(record, "tap") !== "program") return;
+    const width = Number(required(record, "width"));
+    const height = Number(required(record, "height"));
+    const part = Number(required(record, "part"));
+    const parts = Number(required(record, "parts"));
+    if (!Number.isInteger(width) || width < 1 || !Number.isInteger(height) || height < 1
+      || !Number.isInteger(part) || part < 0 || !Number.isInteger(parts) || parts < 1) return;
+    const key = [required(record, "sequence"), required(record, "frame"), required(record, "input"),
+      required(record, "origin"), width, height, parts].join("|");
+    let assembler = show.monitorAssemblers.get("program");
+    if (!assembler || part === 0) {
+      assembler = { key, next: 0, chunks: [] };
+      show.monitorAssemblers.set("program", assembler);
+    }
+    if (assembler.key !== key || assembler.next !== part || part >= parts) {
+      show.monitorAssemblers.delete("program");
+      return;
+    }
+    assembler.chunks.push(fromBase64Url(required(record, "data")));
+    assembler.next += 1;
+    if (assembler.next < parts) return;
+    show.monitorAssemblers.delete("program");
+    const size = assembler.chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const qoi = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of assembler.chunks) { qoi.set(chunk, offset); offset += chunk.length; }
+    let pixels;
+    try {
+      pixels = decodeMonitorQoi(qoi, width, height);
+    } catch (error) {
+      return;
+    }
+    ui.programMonitor.width = width;
+    ui.programMonitor.height = height;
+    ui.programMonitor.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
+    show.monitorSeen = { origin: required(record, "origin"), sequence: required(record, "sequence") };
+    paintMonitorState();
   }
 
   // ---- Credentials: a paired device's token (localStorage, shared by
@@ -985,6 +1127,7 @@
     goSent = goRetry = null;
     cutArmedUntil = 0;
     link.permissions = [];
+    clearMonitors();
     clearTelemetry();
     if (link.phase === "stopped" || link.phase === "idle") { render(); return; }
     link.attempt += 1;
@@ -999,6 +1142,7 @@
     link.phase = "stopped";
     link.stopReason = key ? { key, values } : null;
     cutArmedUntil = 0;
+    clearMonitors();
     const socket = link.socket;
     link.socket = null;
     if (socket) try { socket.close(); } catch (error) { /* closed */ }
@@ -1075,6 +1219,7 @@
         show.desiredByRevision.clear();
         trackDesired(link.revision, show.desired.program, show.desired.preview);
         cutArmedUntil = 0;
+        clearMonitors();
         if (!show.inputs.some((input) => input.id === selected)) { selected = ""; choosing = true; }
         link.phase = "live";
         link.everLive = true;
@@ -1223,6 +1368,9 @@
       case "source_sync_status":
         // Live source sync (Protocol 2.101 on the Web) is shown on /operator.
         return LOSSY;
+      case "monitor_frame":
+        acceptMonitorFrame(record);
+        return LOSSY;
       case "error":
         // Includes server_shutting_down: reconnect after backoff.
         closeSocket();
@@ -1341,6 +1489,8 @@
     // normal tally keeps its busy screen uncluttered.
     const [phase, phaseKey] = link.phase === "live" ? ftbPhase() : ["live", "ftbUnknown"];
     ui.ftb.hidden = phase === "live" || link.phase !== "live";
+    ui.monitorPanel.hidden = link.phase !== "live";
+    paintMonitorState();
     ui.ftb.dataset.phase = phase;
     if (!ui.ftb.hidden) {
       const phaseLabel = tr(phaseKey);
