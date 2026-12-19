@@ -302,6 +302,14 @@
     <p id="why-shortcuts" class="why" aria-live="polite"></p>
   </section>
 
+  <section class="fit" aria-labelledby="graphics-heading">
+    <h2 id="graphics-heading" data-i18n="graphics">Overlays and Stingers</h2>
+    <div id="overlay-buttons" class="bus" role="group" data-i18n-label="overlaysLabel" aria-label="Overlay channels"></div>
+    <div id="stinger-buttons" class="bus" role="group" data-i18n-label="stingersLabel" aria-label="Stingers"></div>
+    <p id="no-graphics" class="why" hidden style="color:var(--muted)" data-i18n="noGraphics">This show has no overlays or stingers.</p>
+    <p id="why-graphics" class="why" aria-live="polite"></p>
+  </section>
+
   <section aria-labelledby="outputs-heading">
     <h2 id="outputs-heading" data-i18n="outputs">Record and stream</h2>
     <div id="recorders"></div>
@@ -715,6 +723,21 @@
       shortcuts: "Shortcuts",
       shortcutsLabel: "Project shortcuts",
       noShortcuts: "This show has no shortcuts.",
+      graphics: "Overlays and Stingers",
+      overlaysLabel: "Overlays",
+      stingersLabel: "Stingers",
+      noGraphics: "This show has no overlays or stingers.",
+      overlayOnKey: "Overlay {channel} ON",
+      overlayOffKey: "Overlay {channel} OFF",
+      overlayOnLabel: "Take overlay {channel} on air",
+      overlayOffLabel: "Remove overlay {channel} from Program",
+      stingerKey: "Stinger {slot}",
+      fireStinger: "Fire Stinger {slot}",
+      commandOverlayOn: "Overlay {channel} on air",
+      commandOverlayOff: "Overlay {channel} off air",
+      commandStinger: "Stinger {slot}",
+      stingerNotReady: "This Stinger is not ready",
+      overlayNoSource: "This overlay has no source",
       shortcutDisabled: "This shortcut is disabled",
       shortcutOff: "Off",
       fireShortcut: "Fire shortcut {name}",
@@ -1120,6 +1143,21 @@
       shortcuts: "Atajos",
       shortcutsLabel: "Atajos del proyecto",
       noShortcuts: "Este show no tiene atajos.",
+      graphics: "Overlays y Stingers",
+      overlaysLabel: "Overlays",
+      stingersLabel: "Stingers",
+      noGraphics: "Este show no tiene overlays ni stingers.",
+      overlayOnKey: "Overlay {channel} TOMAR",
+      overlayOffKey: "Overlay {channel} RETIRAR",
+      overlayOnLabel: "Tomar el overlay {channel} al aire",
+      overlayOffLabel: "Quitar el overlay {channel} de Programa",
+      stingerKey: "Stinger {slot}",
+      fireStinger: "Disparar Stinger {slot}",
+      commandOverlayOn: "Overlay {channel} al aire",
+      commandOverlayOff: "Overlay {channel} retirado",
+      commandStinger: "Stinger {slot}",
+      stingerNotReady: "Este Stinger no está listo",
+      overlayNoSource: "Este overlay no tiene fuente",
       shortcutDisabled: "Este atajo está desactivado",
       shortcutOff: "Desactivado",
       fireShortcut: "Disparar el atajo {name}",
@@ -1416,6 +1454,8 @@
     recorders: $("recorders"), streams: $("streams"), noStreams: $("no-streams"), strips: $("strips"),
     auxBuses: $("aux-buses"),
     shortcuts: $("shortcut-buttons"), noShortcuts: $("no-shortcuts"), whyShortcuts: $("why-shortcuts"),
+    overlays: $("overlay-buttons"), stingers: $("stinger-buttons"),
+    noGraphics: $("no-graphics"), whyGraphics: $("why-graphics"),
     selectBus: $("select-bus"), selectedNote: $("selected-note"),
     whyProgram: $("why-program"), whyPreview: $("why-preview"), whyTransition: $("why-transition"), whyOutputs: $("why-outputs"),
     whyAudio: $("why-audio"), recorderNote: $("recorder-note"), language: $("language"),
@@ -1505,6 +1545,9 @@
     strips: new Map(), recordings: [false, false], streams: [],
     // Project shortcuts (RC-004), in project order: { id, name, enabled, action }.
     shortcuts: [],
+    // Configured Stingers and the desired overlay channel states:
+    // { slot, media, ready } and { channel, source, active }.
+    stingers: [], overlays: [],
     // Media lists (IN-006) by input: see parseMediaList.
     mediaLists: new Map(),
   };
@@ -1597,6 +1640,35 @@
         id: parts[0], label: decodeURIComponent(parts[1]),
         offline: lifecycle[3] === "1" || (lifecycle[4] !== undefined && lifecycle[4] !== "-"),
       };
+    });
+  }
+  // Stingers (`stingers`): `slot:input:preload:cut:audio:fallback:readiness`,
+  // comma separated.
+  function parseStingers(value) {
+    if (!value) return [];
+    return value.split(",").map((entry) => {
+      const parts = entry.split(":");
+      if (parts.length !== 7) throw new Error("malformed stinger");
+      const slot = Number(parts[0]);
+      const media = Number(parts[1]);
+      if (!Number.isInteger(slot) || slot < 1 || slot > 8 || !Number.isInteger(media)) {
+        throw new Error("malformed stinger");
+      }
+      return { slot, media, ready: parts[6] === "ready" };
+    });
+  }
+  // Desired overlay channels (`desired_overlays`, or an event's `overlays`):
+  // `channel:source:active:...`, `;` separated; 0 means no source.
+  function parseOverlays(value) {
+    if (!value) return [];
+    return value.split(";").map((entry) => {
+      const parts = entry.split(":");
+      if (parts.length !== 10) throw new Error("malformed overlay");
+      const channel = Number(parts[0]);
+      if (!Number.isInteger(channel) || channel < 1 || channel > 8) {
+        throw new Error("malformed overlay");
+      }
+      return { channel, source: parts[1] === "0" ? "" : parts[1], active: parts[2] === "1" };
     });
   }
   // A media list status (`media_list_state`, `event=media_list_changed`,
@@ -2172,6 +2244,8 @@
         fxTakeSnapshot(record);
         show.recordings = parseRecordings(required(record, "recordings"));
         show.streams = parseStreams(required(record, "streams"));
+        show.stingers = parseStingers(required(record, "stingers"));
+        show.overlays = parseOverlays(required(record, "desired_overlays"));
         // Its `shortcut_state` and `media_list_state` records follow it.
         show.shortcuts = [];
         show.mediaLists = new Map();
@@ -2344,10 +2418,16 @@
       show.manual = parseManual(record, "");
       show.ftb = parseFtb(record, "");
       show.strips = parseStrips(required(record, "input_audio_strips"));
+      if (name === "stinger_slots_changed") {
+        show.stingers = parseStingers(required(record, "stingers"));
+        show.overlays = parseOverlays(required(record, "overlays"));
+      }
       if (name === "cue_run_changed" || name === "script_ran" || name === "shortcut_fired") {
         show.streams = parseStreams(required(record, "streams"));
         show.recordings = parseRecordings(required(record, "recordings"));
       }
+    } else if (name === "title_changed") {
+      show.overlays = parseOverlays(required(record, "overlays"));
     } else if (name === "playlist_changed") {
       // A playlist take moves Program too.
       show.desired = { program: required(record, "program"), preview: required(record, "preview") };
@@ -2469,6 +2549,17 @@
       if (!show.strips.has(subject)) return tr("noAudioStrip");
     }
     return "";
+  }
+  // Mirrors OperatorSurface::gate for Stingers and overlay channels.
+  function stingerGate(stinger) {
+    if (link.phase !== "live") return tr("notLive");
+    if (!link.permissions.includes(PERMISSION.transition)) return tr("permission", { name: PERMISSION.transition });
+    return stinger.ready ? "" : tr("stingerNotReady");
+  }
+  function overlayGate(overlay) {
+    if (link.phase !== "live") return tr("notLive");
+    if (!link.permissions.includes(PERMISSION.transition)) return tr("permission", { name: PERMISSION.transition });
+    return overlay.source ? "" : tr("overlayNoSource");
   }
   function sectionReason(kind) {
     return link.phase !== "live" ? tr("notLive")
@@ -2731,6 +2822,47 @@
     });
     ui.noShortcuts.hidden = !live || show.shortcuts.length > 0;
     ui.whyShortcuts.textContent = live && show.shortcuts.length > 0
+      ? (link.permissions.includes(PERMISSION.transition) ? "" : tr("permission", { name: PERMISSION.transition }))
+      : (live ? "" : tr("notLive"));
+
+    const overlayIds = live
+      ? show.overlays.filter((overlay) => overlay.source !== "").map((overlay) => overlay.channel)
+      : [];
+    syncChildren(ui.overlays, overlayIds, (channel) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-describedby", "why-graphics");
+      button.addEventListener("click", () => toggleOverlay(channel));
+      return button;
+    }, (button, channel) => {
+      const overlay = show.overlays.find((candidate) => candidate.channel === channel);
+      const active = overlay.active;
+      const blocked = overlayGate(overlay);
+      const hover = tr(active ? "overlayOffLabel" : "overlayOnLabel", { channel });
+      button.textContent = tr(active ? "overlayOffKey" : "overlayOnKey", { channel });
+      button.setAttribute("aria-pressed", String(active));
+      button.setAttribute("aria-label", blocked || hover);
+      setDisabled(button, blocked);
+      if (!blocked) button.title = hover;
+    });
+    const stingerIds = live ? show.stingers.map((stinger) => stinger.slot) : [];
+    syncChildren(ui.stingers, stingerIds, (slot) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-describedby", "why-graphics");
+      button.addEventListener("click", () => fireStinger(slot));
+      return button;
+    }, (button, slot) => {
+      const stinger = show.stingers.find((candidate) => candidate.slot === slot);
+      const blocked = stingerGate(stinger);
+      const hover = tr("fireStinger", { slot });
+      button.textContent = tr("stingerKey", { slot });
+      button.setAttribute("aria-label", blocked || hover);
+      setDisabled(button, blocked);
+      if (!blocked) button.title = hover;
+    });
+    ui.noGraphics.hidden = !live || overlayIds.length > 0 || stingerIds.length > 0;
+    ui.whyGraphics.textContent = live && (overlayIds.length > 0 || stingerIds.length > 0)
       ? (link.permissions.includes(PERMISSION.transition) ? "" : tr("permission", { name: PERMISSION.transition }))
       : (live ? "" : tr("notLive"));
 
@@ -4132,6 +4264,23 @@
     const selected = selectedInput();
     sendCommand(tr("commandShortcut", { name: shortcut.name }),
       [["payload", "shortcut_fire"], ["shortcut", id], ...(selected ? [["selected", selected]] : [])]);
+  }
+  function toggleOverlay(channel) {
+    const overlay = show.overlays.find((candidate) => candidate.channel === channel);
+    if (!overlay || overlayGate(overlay)) return;
+    if (overlay.active) {
+      sendCommand(tr("commandOverlayOff", { channel }),
+        [["payload", "overlay_off"], ["channel", String(channel)]]);
+    } else {
+      sendCommand(tr("commandOverlayOn", { channel }),
+        [["payload", "overlay_take"], ["channel", String(channel)], ["source", overlay.source]]);
+    }
+  }
+  function fireStinger(slot) {
+    const stinger = show.stingers.find((candidate) => candidate.slot === slot);
+    if (!stinger || stingerGate(stinger)) return;
+    sendCommand(tr("commandStinger", { slot }),
+      [["payload", "stinger"], ["slot", String(slot)], ["duration_frames", String(durationFrames())]]);
   }
   function toggleRecorder(slot) {
     const on = show.recordings[slot - 1];

@@ -1186,6 +1186,9 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "stream.desired ? \"stream_stop\" : \"stream_start\"",
         "[\"payload\", \"input_audio_strip\"]",
         "[\"payload\", \"shortcut_fire\"], [\"shortcut\", id]",
+        "[\"payload\", \"stinger\"], [\"slot\", String(slot)]",
+        "[\"payload\", \"overlay_take\"], [\"channel\", String(channel)], [\"source\", overlay.source]",
+        "[\"payload\", \"overlay_off\"]",
         "[\"payload\", \"audio_loudness_reset\"], [\"target\", target]",
     ] {
         assert!(page.contains(payload), "{payload}");
@@ -1208,6 +1211,8 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "alreadyOnPreview: \"Already on Preview\"",
         "notInShow: \"No longer in the show\"",
         "noAudioStrip: \"Waiting for this input's audio state\"",
+        "stingerNotReady: \"This Stinger is not ready\"",
+        "overlayNoSource: \"This overlay has no source\"",
         "shortcutDisabled: \"This shortcut is disabled\"",
     ] {
         assert!(page.contains(reason), "{reason}");
@@ -1223,6 +1228,9 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "preview: \"select_preview\", title_text: \"edit_project\", title_number: \"edit_project\"",
         "audio_gain: \"control_audio\", audio_mute: \"control_audio\"",
         "id=\"shortcut-buttons\"",
+        "id=\"overlay-buttons\"",
+        "id=\"stinger-buttons\"",
+        "name === \"stinger_slots_changed\"",
     ] {
         assert!(page.contains(reason), "{reason}");
     }

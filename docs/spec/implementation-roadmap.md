@@ -6878,12 +6878,17 @@ strip is unchanged, and an `audio_group_solo` event resynchronizes. Markup
 uses labelled sections, live status regions, `aria-pressed` toggles, and
 key shortcuts (`C`, `A`, `B`, `1`-`9`). `freemix-web`'s `OperatorSurface`
 is the transport-free model of the gating, disabled reasons, commands, and
-badges that the page mirrors. The tally page now reads only the label of an
+badges that the page mirrors. The operator page's Overlays and Stingers
+section shows a key per configured overlay channel (taking its configured
+source on air, or taking the channel off) and a key per configured Stinger
+slot (firing the current transition duration), gated by the transition
+permission and each control's source/readiness; it parses the snapshot and
+`stinger_slots_changed`/`title_changed` overlay records and sends the exact
+`overlay_take`, `overlay_off`, and `stinger` payloads. The tally page now
+reads only the label of an
 input's `id~name~lifecycle` entry (it showed the lifecycle suffix).
-Remaining operator gaps: no monitor video or per-input meters for Web peers
-(Protocol 2.66 below adds Master meters and realized recorder and
-destination status), no stinger, overlay, or title keys, no Cut confirmation,
-and the pages are
+Remaining operator gaps: no monitor video for Web peers, no title keys, no
+Cut confirmation, and the pages are
 verified by page-source and wire tests plus headless-Chromium screenshots
 (`docs/progress/web-operator-*.png`, `docs/progress/web-tally-*.png`), not by
 an automated browser test. `RC-014` remains planned.
