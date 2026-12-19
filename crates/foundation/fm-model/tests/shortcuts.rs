@@ -512,7 +512,7 @@ fn tool_window_scopes_are_bounded_and_clash_only_with_themselves() {
     };
     assert_eq!(
         fm_model::SHORTCUT_TOOL_WINDOWS,
-        ["color", "animation", "designer"]
+        ["color", "animation", "designer", "scopes"]
     );
     for tool in fm_model::SHORTCUT_TOOL_WINDOWS {
         let scope = format!("{tool}{}", fm_model::SHORTCUT_WINDOW_SUFFIX);

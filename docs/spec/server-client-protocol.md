@@ -4137,10 +4137,11 @@ schema 81).
 
 - A `scope` may also name one of Studio's tool windows, the tool's name
   followed by `-window`: `color-window` (the Colour window),
-  `animation-window` (the keyframe Animation editor), or `designer-window`
-  (the scene Designer), as in `K.1.0.0@color-window`. The key answers only
-  while that window has the focus. A tool has no panel scope: `@color`
-  and any other name are refused.
+  `animation-window` (the keyframe Animation editor), `designer-window`
+  (the scene Designer), or `scopes-window` (the live scope monitor), as in
+  `K.1.0.0@color-window`. The key answers only while that window has the
+  focus. A tool has no panel scope: `@color` and any other name are
+  refused.
 - A tool window scope overlaps only itself and an unscoped key: `F9` and
   `F9@color-window` clash; `F9@color-window`, `F9@animation-window`,
   `F9@mixer`, and `F9@mixer-window` do not.
@@ -5229,7 +5230,8 @@ accepted edit, undo, and redo. The value is the canonical token
 `horizontal|vertical:<video>:<scope>` with nonzero basis points summing to
 10,000; and cadence is 1–3,600 frames. Parameters in JSON project schema 116
 are the same token, and validation rejects an unknown input point, bad
-split, or out-of-range cadence.
+split, or out-of-range cadence. Studio's Scopes tool window edits this
+session with edit-project gating and draws the scope report below.
 
 Protocol 2.193 adds `scope_report`, a lossy, non-resumable, latest-wins
 telemetry record like `audio_meters`: server identity, an independent

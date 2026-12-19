@@ -88,10 +88,11 @@ pub const SHORTCUT_WINDOW_SUFFIX: &str = "-window";
 /// The tool windows a shortcut key may be scoped to (Protocol 2.105), each
 /// followed by [`SHORTCUT_WINDOW_SUFFIX`]: `color-window` (the Colour
 /// window), `animation-window` (the keyframe Animation editor), and
-/// `designer-window` (the scene Designer). A key scoped to one answers only
-/// while that window has the focus, over the console or popped out. A tool
-/// window has no panel scope of its own.
-pub const SHORTCUT_TOOL_WINDOWS: [&str; 3] = ["color", "animation", "designer"];
+/// `designer-window` (the scene Designer), and `scopes-window` (the live
+/// scope monitor). A key scoped to one answers only while that window has
+/// the focus, over the console or popped out. A tool window has no panel
+/// scope of its own.
+pub const SHORTCUT_TOOL_WINDOWS: [&str; 4] = ["color", "animation", "designer", "scopes"];
 
 /// The panel or tool window a scope names: the panel itself, or the panel
 /// or tool ([`SHORTCUT_TOOL_WINDOWS`]) whose window it is.

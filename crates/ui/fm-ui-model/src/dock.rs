@@ -604,11 +604,12 @@ pub enum ToolWindow {
     Color,
     Animation,
     Designer,
+    Scopes,
 }
 
 impl ToolWindow {
     /// Every tool window, in View menu order.
-    pub const ALL: [Self; 3] = [Self::Color, Self::Animation, Self::Designer];
+    pub const ALL: [Self; 4] = [Self::Color, Self::Animation, Self::Designer, Self::Scopes];
 
     /// The tool's name in `studio.conf`.
     #[must_use]
@@ -617,6 +618,7 @@ impl ToolWindow {
             Self::Color => "color",
             Self::Animation => "animation",
             Self::Designer => "designer",
+            Self::Scopes => "scopes",
         }
     }
 
@@ -627,6 +629,7 @@ impl ToolWindow {
             Self::Color => Msg::GradeTitle,
             Self::Animation => Msg::AnimSection,
             Self::Designer => Msg::DesignTitle,
+            Self::Scopes => Msg::GradeScopes,
         }
     }
 
@@ -637,6 +640,7 @@ impl ToolWindow {
             Self::Color => Msg::ToolColorHover,
             Self::Animation => Msg::ToolAnimationHover,
             Self::Designer => Msg::ToolDesignerHover,
+            Self::Scopes => Msg::ScopesHover,
         }
     }
 }

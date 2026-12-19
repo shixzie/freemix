@@ -3488,6 +3488,7 @@ pub(crate) fn intent_payload(
             );
         }
         StudioIntent::SetSafeAreaGuides { guides } => CommandPayload::SetSafeAreaGuides { guides },
+        StudioIntent::SetScopeMonitor { settings } => CommandPayload::SetScopeMonitor { settings },
         StudioIntent::SetInputAudioStrip { input, update } => {
             return resolve_input_audio_strip(view, input, update);
         }

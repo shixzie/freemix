@@ -1520,6 +1520,7 @@ fn tool_window_id(tool: ToolWindow) -> Id {
         ToolWindow::Color => "studio-color-window",
         ToolWindow::Animation => "studio-animation-window",
         ToolWindow::Designer => "studio-designer-window",
+        ToolWindow::Scopes => "studio-scopes-window",
     })
 }
 
@@ -1528,6 +1529,7 @@ fn open_tool(shell: &mut StudioShell, tool: ToolWindow) {
         ToolWindow::Color => shell.open_color(None),
         ToolWindow::Animation => shell.open_animation(None),
         ToolWindow::Designer => shell.open_designer(None),
+        ToolWindow::Scopes => shell.open_scopes(),
     }
 }
 

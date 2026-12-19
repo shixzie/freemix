@@ -893,11 +893,13 @@ impl StudioShell {
         self.draw_color_window(context, state, intents);
         self.draw_animation_window(context, state, intents);
         self.draw_designer_window(context, state, intents);
+        self.draw_scopes_window(context, state, intents);
         // A closed tool's own window reopens where it was last left.
         for (tool, open) in [
             (ToolWindow::Color, self.color.open),
             (ToolWindow::Animation, self.animation.open),
             (ToolWindow::Designer, self.designer.open),
+            (ToolWindow::Scopes, self.scopes.open),
         ] {
             if !open {
                 self.forget_tool_popout(tool);

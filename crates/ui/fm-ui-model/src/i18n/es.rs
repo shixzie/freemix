@@ -12797,4 +12797,86 @@ pub(super) const CATALOG: &[(Msg, Entry)] = &[
         Msg::ReelExportDestinationHover,
         t("El archivo que escribe esta exportación"),
     ),
+    // Ventana de visores en vivo (SW-010).
+    (
+        Msg::ScopesHover,
+        t("Abrir o cerrar la ventana de visores en vivo"),
+    ),
+    (Msg::ScopesClose, t("Cerrar visores")),
+    (
+        Msg::ScopesUnavailable,
+        t("Conéctese a un show para configurar y ver visores en vivo"),
+    ),
+    (Msg::ScopesPoint, t("Punto de monitoreo")),
+    (
+        Msg::ScopesPointHover,
+        t("La señal que analiza el daemon: Programa, Previo o una entrada"),
+    ),
+    (Msg::ScopesInputChoice, t("Entrada {number} · {name}")),
+    (Msg::ScopesSelection, t("Visores seleccionados")),
+    (
+        Msg::ScopesSelectionHover,
+        t(
+            "Qué paneles de visores analiza el daemon; los no seleccionados se omiten en los informes",
+        ),
+    ),
+    (Msg::ScopesSplit, t("División video/visores")),
+    (
+        Msg::ScopesSplitHover,
+        t(
+            "Cómo comparten una superficie la imagen en vivo y los visores: desactivada, lado a lado o apilada",
+        ),
+    ),
+    (Msg::ScopesSplitOff, t("Sin división")),
+    (Msg::ScopesSplitHorizontal, t("Lado a lado (horizontal)")),
+    (Msg::ScopesSplitVertical, t("Apilada")),
+    (Msg::ScopesVideoShare, t("Parte del video (puntos básicos)")),
+    (
+        Msg::ScopesVideoShareHover,
+        t(
+            "Cuánto de la superficie dividida conserva la imagen en vivo, de 1 a 9.999 puntos básicos; los visores toman el resto",
+        ),
+    ),
+    (
+        Msg::ScopesSplitSummary,
+        t("{video} / {scope} puntos básicos"),
+    ),
+    (Msg::ScopesCadence, t("Cadencia (fotogramas)")),
+    (
+        Msg::ScopesCadenceHover,
+        t("Analizar un fotograma de cada N fotogramas del motor, de 1 a 3.600"),
+    ),
+    (Msg::ScopesApply, t("Aplicar visores")),
+    (
+        Msg::ScopesApplyHover,
+        t(
+            "Guardar esta sesión de visores en el proyecto; es una edición del proyecto bloqueada y reversible",
+        ),
+    ),
+    (Msg::ScopesReset, t("Restablecer borrador")),
+    (
+        Msg::ScopesResetHover,
+        t("Descartar los cambios y volver a la sesión guardada"),
+    ),
+    (Msg::ScopesReasonSaved, t("esta sesión ya está guardada")),
+    (
+        Msg::ScopesWaiting,
+        t("Esperando un informe de visores del daemon"),
+    ),
+    (
+        Msg::ScopesReportMeta,
+        t("{point} · fotograma {frame} · {origin} · #{sequence}"),
+    ),
+    (
+        Msg::ScopesReportMetaHover,
+        t(
+            "El último informe de visores con pérdida que envió el daemon; un informe más nuevo lo reemplaza",
+        ),
+    ),
+    (Msg::ScopesOriginSimulated, t("INFORME SIMULADO")),
+    (Msg::ScopesOriginNative, t("NATIVO")),
+    (
+        Msg::ScopesNoSelection,
+        t("No hay visores seleccionados, así que los informes no llevan rejillas"),
+    ),
 ];

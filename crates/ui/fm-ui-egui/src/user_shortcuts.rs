@@ -1257,6 +1257,7 @@ impl StudioShell {
             crate::dock::ToolWindow::Color => self.color.open,
             crate::dock::ToolWindow::Animation => self.animation.open,
             crate::dock::ToolWindow::Designer => self.designer.open,
+            crate::dock::ToolWindow::Scopes => self.scopes.open,
         }
     }
 
@@ -1266,6 +1267,7 @@ impl StudioShell {
             crate::dock::ToolWindow::Color => self.color_owns_keyboard(),
             crate::dock::ToolWindow::Animation => self.animation_owns_keyboard(),
             crate::dock::ToolWindow::Designer => self.designer_owns_keyboard(),
+            crate::dock::ToolWindow::Scopes => false,
         }
     }
 

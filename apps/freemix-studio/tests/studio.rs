@@ -425,6 +425,18 @@ fn scoreboard_intents_map_to_the_wire_commands() {
 }
 
 #[test]
+fn scope_monitor_intent_maps_to_the_wire_command() {
+    let settings = fm_protocol::WireScopeMonitorSettings::from_tokens(
+        "input:1;waveform,vectorscope;horizontal:6000:4000;15",
+    )
+    .unwrap();
+    assert_eq!(
+        studio_intent_payload(StudioIntent::SetScopeMonitor { settings }, None).unwrap(),
+        CommandPayload::SetScopeMonitor { settings }
+    );
+}
+
+#[test]
 fn safe_area_guides_intent_maps_to_the_wire_command() {
     let guides = fm_protocol::WireSafeAreaGuides::from_tokens(
         "action,4:3,9:16,rect:500:250:9000:7500,outputs",

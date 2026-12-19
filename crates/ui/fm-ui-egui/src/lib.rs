@@ -143,6 +143,7 @@ mod recorder_tracks;
 mod replay_ui;
 pub mod safe_areas;
 mod scene_designer;
+mod scopes_window;
 mod screen_capture_ui;
 mod scripts;
 mod secondary_mixes;
@@ -341,6 +342,11 @@ pub enum StudioIntent {
     /// Protocol 2.173); a padlocked, undoable project edit.
     SetSafeAreaGuides {
         guides: fm_protocol::WireSafeAreaGuides,
+    },
+    /// Replaces the persisted scope monitor session (SW-010, Protocol
+    /// 2.192); a padlocked, undoable project edit.
+    SetScopeMonitor {
+        settings: fm_protocol::WireScopeMonitorSettings,
     },
     /// Updates changed Master-strip controls on one input.
     SetInputAudioStrip {
@@ -2608,6 +2614,8 @@ pub struct StudioShell {
     animation: studio_animation::AnimationWindow,
     /// The layer designer and its scene layout drafts (SW-006).
     designer: scene_designer::DesignerWindow,
+    /// The live scope monitor window and its session draft (SW-010).
+    scopes: scopes_window::ScopesWindow,
     /// The Fullscreen outputs dialog and its slot drafts (OR-011).
     display_outputs: display_outputs::DisplayOutputsDialog,
     /// The Outputs panel's two multiview editors (SW-011).
@@ -3443,6 +3451,7 @@ impl Default for StudioShell {
             color: studio_color::ColorWindow::default(),
             animation: studio_animation::AnimationWindow::default(),
             designer: scene_designer::DesignerWindow::default(),
+            scopes: scopes_window::ScopesWindow::default(),
             display_outputs: display_outputs::DisplayOutputsDialog::default(),
             multiview_editor: multiview_ui::MultiviewEditor::default(),
             secondary_mixes: secondary_mixes::SecondaryMixesDialog::default(),

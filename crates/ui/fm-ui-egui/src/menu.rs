@@ -737,6 +737,16 @@ impl StudioShell {
         ) {
             self.open_designer(None);
         }
+        if item(
+            ui,
+            true,
+            l.text(Msg::GradeScopes),
+            None,
+            l.text(Msg::ScopesHover),
+            "",
+        ) {
+            self.open_scopes();
+        }
         ui.separator();
         if ui
             .button(l.text(Msg::MenuClocks))

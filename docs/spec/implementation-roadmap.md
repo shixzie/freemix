@@ -1971,13 +1971,20 @@ daemon now renders the persisted Program, Preview, or full-width input
 monitoring point once per cadence bucket, analyses it through `fm-scopes`
 (`ScopeMonitorConfig::from_settings`), and publishes `scope_report` in its
 own slot to eligible raw Studio peers; the client validates and retains
-the latest report, and Studio's UI state carries it. The live session is
-still not complete: the native daemon has no scope readback tap, the
-operator Web page has no server overlay or input monitoring point bound
-to the session, the CLI has no remote `scope-monitor` command, and Studio
-has no scope controls, split/cadence editing, pixel sampler, or scope
-panel reading the report yet. Item 8 therefore remains incomplete, and
-`SW-007`/`SW-010` remain planned.
+the latest report, and Studio's UI state carries it. Studio now has a
+Scopes tool window (View menu) with the monitoring point Program, Preview,
+or any project input; four scope checkboxes; split off, side by side, or
+stacked with the video share editable in basis points and the scope share
+completing 10,000; cadence 1–3,600; edit-gated Apply and Reset; draft
+reconciliation across server edits and undo/redo; and live waveform, RGB
+parade, vectorscope, and histogram panels drawn from the latest
+`scope_report` with its point, frame, origin, and sequence metadata. The
+window is registered as the `scopes` shortcut tool window. The live
+session is still not complete: the native daemon has no scope readback
+tap, the operator Web page has no server overlay or input monitoring
+point bound to the session, the CLI has no remote `scope-monitor` command,
+and Studio still has no pixel sampler on the live monitor pictures. Item
+8 therefore remains incomplete, and `SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,
