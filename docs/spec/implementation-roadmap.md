@@ -252,9 +252,10 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `resolve_osc_selection`/`osc_input` helpers. Appearance is
   `fm_ui_model::Appearance`, safe-area guides are
   `fm_ui_model::safe_areas::*`, shortcut key overrides/key text are
-  `fm_ui_model::shortcut_keys::*`, and shortcut intents, answer scopes and
-  key words plus selected-input
-  binding are `fm_ui_model::shortcut_workflow`/`fm_ui_model::selection`,
+  `fm_ui_model::shortcut_keys::*`, and shortcut intents, answer scopes,
+  key words, the Shortcuts window's draft selection/follow/input-draft
+  state and local-capture refusal types plus selected-input binding are
+  `fm_ui_model::shortcut_workflow`/`fm_ui_model::selection`,
   re-exported through `fm_ui_egui` and the egui user-shortcuts module, and
   used by host preferences. Dock and
   console-layout state are `fm_ui_model::dock::*`/`fm_ui_model::ConsoleLayout`,
@@ -447,7 +448,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 656 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 657 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

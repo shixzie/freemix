@@ -7,7 +7,11 @@
 //! here so every shell names panels, pop-out windows and tool windows the
 //! same way.
 
-use fm_protocol::{CommandPayload, ShortcutSpec, WireShortcutKey, WireTargetBindings};
+use fm_protocol::{
+    CommandPayload, ShortcutSpec, ShortcutStatus, WireCueAction, WireInputId, WireInputTarget,
+    WireShortcutAction, WireShortcutKey, WireTargetBindings,
+};
+use fm_types::InputId;
 
 use crate::dock::{PanelId, ToolWindow};
 use crate::i18n::{Arg, Locale, Msg};
@@ -160,6 +164,157 @@ pub fn key_words(l: Locale, key: &WireShortcutKey, local: bool) -> String {
     }
 }
 
+/// Why a console key capture bound nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LocalRefusal {
+    /// A key a shortcut cannot name.
+    Unsupported,
+    /// One of the console's own keys, by its reference text.
+    Reserved(String),
+    /// The key another shortcut already answers here.
+    Taken(String),
+    /// The console keeps the maximum number of overrides already.
+    Limit,
+}
+
+/// The Shortcuts window's open state and the draft being edited.
+#[allow(clippy::struct_excessive_bools)] // the open window and its two captures
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ShortcutsWindow {
+    pub open: bool,
+    /// The shortcut the draft edits; a new shortcut's id until it is saved.
+    pub selected: Option<u64>,
+    pub draft: Option<ShortcutSpec>,
+    /// The replicated definition the draft was loaded from (`None` for a
+    /// new shortcut), so an unchanged draft follows the project.
+    loaded: Option<ShortcutSpec>,
+    /// Whether the next key press binds the draft's key.
+    pub capturing: bool,
+    /// Whether that capture binds the key's second stroke (a chord).
+    pub capturing_then: bool,
+    /// The last capture pressed a key a shortcut cannot name.
+    pub unsupported: bool,
+    /// Whether the next key press binds the selected shortcut's key on
+    /// this console.
+    pub capturing_local: bool,
+    /// Whether that capture binds the console key's second stroke (a chord).
+    pub capturing_local_then: bool,
+    /// Why the last console key capture bound nothing.
+    pub local_refusal: Option<LocalRefusal>,
+    /// The `.fmshortcuts` path typed in the set file row.
+    pub file_path: String,
+}
+
+impl ShortcutsWindow {
+    /// Edits `shortcut` (or nothing when the project has none).
+    pub fn select(&mut self, shortcuts: &[ShortcutStatus], shortcut: Option<u64>) {
+        let found = shortcut.and_then(|id| shortcuts.iter().find(|found| found.id == id));
+        self.selected = found.map(|found| found.id);
+        self.draft = found.map(|found| found.spec.clone());
+        self.loaded.clone_from(&self.draft);
+        self.capturing = false;
+        self.capturing_then = false;
+        self.unsupported = false;
+        self.capturing_local = false;
+        self.capturing_local_then = false;
+        self.local_refusal = None;
+    }
+
+    /// Starts a new draft under the next free id (the lowest free one once
+    /// the largest id is taken): cue actions, none yet.
+    pub fn new_draft(&mut self, l: Locale, shortcuts: &[ShortcutStatus]) {
+        let taken = |id: u64| shortcuts.iter().any(|found| found.id == id);
+        let next = shortcuts
+            .iter()
+            .map(|found| found.id)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .or_else(|| (1..=u64::MAX).find(|id| !taken(*id)))
+            .unwrap_or(1);
+        self.selected = Some(next);
+        self.draft = Some(ShortcutSpec {
+            name: l.format(Msg::IdKindShortcut, &[("id", Arg::Plain(next))]),
+            enabled: true,
+            key: None,
+            osc: None,
+            action: WireShortcutAction::Actions(Vec::new()),
+        });
+        self.loaded = None;
+        self.capturing = false;
+        self.capturing_then = false;
+        self.unsupported = false;
+        self.capturing_local = false;
+        self.capturing_local_then = false;
+        self.local_refusal = None;
+    }
+
+    /// Starts a new draft that puts `input` on Preview when fired: the
+    /// first step of an alias's or any input's independent shortcut
+    /// (IN-024). The operator sets the key or OSC name and saves.
+    pub fn new_input_draft(
+        &mut self,
+        l: Locale,
+        shortcuts: &[ShortcutStatus],
+        input: InputId,
+        input_name: &str,
+    ) {
+        self.new_draft(l, shortcuts);
+        let Some(draft) = &mut self.draft else {
+            return;
+        };
+        draft.name = l.format(Msg::InputShortcutName, &[("name", Arg::Str(input_name))]);
+        draft.action = WireShortcutAction::Actions(vec![WireCueAction::Preview {
+            input: WireInputTarget::Fixed(WireInputId::from_domain(input)),
+        }]);
+    }
+
+    /// Whether the draft differs from what it was loaded from.
+    #[must_use]
+    pub fn dirty(&self) -> bool {
+        self.draft != self.loaded
+    }
+
+    /// Keeps the draft in step with the replicated shortcuts: an unchanged
+    /// draft follows its shortcut, a removed one moves to the first, and a
+    /// just-saved draft becomes the loaded one.
+    pub fn follow(&mut self, shortcuts: &[ShortcutStatus]) {
+        let Some(id) = self.selected else {
+            if let Some(first) = shortcuts.first() {
+                self.select(shortcuts, Some(first.id));
+            }
+            return;
+        };
+        let replicated = shortcuts
+            .iter()
+            .find(|found| found.id == id)
+            .map(|found| found.spec.clone());
+        if self.loaded == replicated {
+            return;
+        }
+        match (&self.loaded, replicated) {
+            (Some(_), None) => {
+                let first = shortcuts.first().map(|found| found.id);
+                self.select(shortcuts, first);
+            }
+            (_, Some(replicated)) if Some(&replicated) == self.draft.as_ref() => {
+                self.loaded = Some(replicated);
+            }
+            (Some(_), Some(_)) if !self.dirty() => {
+                let (capturing, capturing_then) = (self.capturing, self.capturing_then);
+                let (capturing_local, capturing_local_then) =
+                    (self.capturing_local, self.capturing_local_then);
+                self.select(shortcuts, Some(id));
+                self.capturing = capturing;
+                self.capturing_then = capturing_then;
+                self.capturing_local = capturing_local;
+                self.capturing_local_then = capturing_local_then;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use fm_protocol::{FireValue, WireInputId, WireShortcutAction, WireTargetBindings};
@@ -261,6 +416,76 @@ mod tests {
         assert!(
             key_words(spanish, &key("F9", Some("mixer-window")), true)
                 .starts_with("Mayús+F9 en la ventana de ")
+        );
+    }
+
+    #[test]
+    fn shortcuts_window_selects_drafts_inputs_and_follows_changes() {
+        let spec = |name: &str| ShortcutSpec {
+            name: name.into(),
+            enabled: true,
+            key: None,
+            osc: None,
+            action: WireShortcutAction::Actions(Vec::new()),
+        };
+        let shortcuts = vec![
+            ShortcutStatus {
+                id: 1,
+                spec: spec("One"),
+            },
+            ShortcutStatus {
+                id: 3,
+                spec: spec("Three"),
+            },
+        ];
+        let mut window = ShortcutsWindow::default();
+        assert!(!window.open);
+        window.select(&shortcuts, Some(3));
+        assert_eq!(window.selected, Some(3));
+        assert_eq!(window.draft.as_ref().unwrap().name, "Three");
+        assert!(!window.dirty());
+        window.capturing = true;
+        window.select(&shortcuts, Some(9));
+        assert_eq!(window.selected, None);
+        assert_eq!(window.draft, None);
+        assert!(!window.capturing);
+
+        window.new_draft(Locale::ENGLISH, &shortcuts);
+        assert_eq!(window.selected, Some(4));
+        assert_eq!(
+            window.draft.as_ref().unwrap().name,
+            Locale::ENGLISH.format(Msg::IdKindShortcut, &[("id", Arg::Plain(4))])
+        );
+        assert!(window.dirty());
+        let input = InputId::new(core::num::NonZeroU128::new(7).unwrap());
+        window.new_input_draft(Locale::ENGLISH, &shortcuts, input, "Camera 1");
+        let draft = window.draft.as_ref().unwrap();
+        assert_eq!(draft.name, "Camera 1 shortcut");
+        assert_eq!(
+            draft.action,
+            WireShortcutAction::Actions(vec![WireCueAction::Preview {
+                input: WireInputTarget::Fixed(WireInputId::from_domain(input)),
+            }])
+        );
+
+        window.select(&shortcuts, Some(1));
+        window.capturing = true;
+        let mut changed = shortcuts.clone();
+        changed[0].spec.name = "Renamed".into();
+        window.follow(&changed);
+        assert_eq!(window.draft.as_ref().unwrap().name, "Renamed");
+        assert!(window.capturing);
+        window.draft.as_mut().unwrap().name = "Edited".into();
+        window.follow(&changed);
+        assert_eq!(window.draft.as_ref().unwrap().name, "Edited");
+        window.follow(&shortcuts[1..]);
+        assert_eq!(window.selected, Some(3));
+
+        window.file_path = "desk.fmshortcuts".into();
+        assert_eq!(window.file_path, "desk.fmshortcuts");
+        assert_eq!(
+            LocalRefusal::Taken("Lower third".into()),
+            LocalRefusal::Taken("Lower third".into())
         );
     }
 }

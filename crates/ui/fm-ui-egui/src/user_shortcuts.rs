@@ -29,6 +29,7 @@
 //! the server.
 
 use core::fmt::Write as _;
+use core::ops::{Deref, DerefMut};
 
 use egui::{Button, ComboBox, Event, Key, Modifiers, PointerButton, RichText, TextEdit, Ui};
 use fm_preset_file::shortcuts::{ShortcutImportError, ShortcutImportPlan, plan_shortcut_import};
@@ -43,7 +44,7 @@ use fm_ui_model::device_workflow::{
     resolve_shortcut_fire, resolve_shortcut_osc_fire, validate_shortcut_save,
 };
 pub use fm_ui_model::shortcut_workflow::ShortcutIntent;
-pub(crate) use fm_ui_model::shortcut_workflow::{AnswerScope, key_words};
+pub(crate) use fm_ui_model::shortcut_workflow::{AnswerScope, LocalRefusal, key_words};
 use fm_ui_model::{ControlGate, ControlPermission};
 
 use crate::{ConsoleKeymap, ConsoleStroke};
@@ -1002,145 +1003,33 @@ pub fn import_plan(
 // The window
 // ---------------------------------------------------------------------------
 
-/// The window's open state and the draft being edited.
-#[allow(clippy::struct_excessive_bools)] // the open window and its two captures
+/// The window's shared draft state and the host file requests it owns.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ShortcutsWindow {
-    pub(crate) open: bool,
-    /// The shortcut the draft edits; a new shortcut's id until it is saved.
-    pub(crate) selected: Option<u64>,
-    pub(crate) draft: Option<ShortcutSpec>,
-    /// The replicated definition the draft was loaded from (`None` for a
-    /// new shortcut), so an unchanged draft follows the project.
-    loaded: Option<ShortcutSpec>,
-    /// Whether the next key press binds the draft's key.
-    pub(crate) capturing: bool,
-    /// Whether that capture binds the key's second stroke (a chord).
-    pub(crate) capturing_then: bool,
-    /// The last capture pressed a key a shortcut cannot name.
-    unsupported: bool,
-    /// Whether the next key press binds the selected shortcut's key on
-    /// this console.
-    pub(crate) capturing_local: bool,
-    /// Whether that capture binds the console key's second stroke (a
-    /// chord).
-    pub(crate) capturing_local_then: bool,
-    /// Why the last console key capture bound nothing.
-    pub(crate) local_refusal: Option<LocalRefusal>,
-    /// The `.fmshortcuts` path typed in the set file row.
-    pub(crate) file_path: String,
+    core: fm_ui_model::shortcut_workflow::ShortcutsWindow,
     /// Set exports and imports waiting for the host.
     pub(crate) file_requests: Vec<PresetFileRequest>,
 }
 
 impl ShortcutsWindow {
-    /// Edits `shortcut` (or nothing when the project has none).
-    pub(crate) fn select(&mut self, shortcuts: &[ShortcutStatus], shortcut: Option<u64>) {
-        let found = shortcut.and_then(|id| shortcuts.iter().find(|found| found.id == id));
-        self.selected = found.map(|found| found.id);
-        self.draft = found.map(|found| found.spec.clone());
-        self.loaded.clone_from(&self.draft);
-        self.capturing = false;
-        self.capturing_then = false;
-        self.unsupported = false;
-        self.capturing_local = false;
-        self.capturing_local_then = false;
-        self.local_refusal = None;
+    /// Whether the window is open (available in const dialog gates).
+    #[must_use]
+    pub(crate) const fn is_open(&self) -> bool {
+        self.core.open
     }
+}
 
-    /// Starts a new draft under the next free id (the lowest free one once
-    /// the largest id is taken): cue actions, none yet.
-    pub(crate) fn new_draft(&mut self, l: Locale, shortcuts: &[ShortcutStatus]) {
-        let taken = |id: u64| shortcuts.iter().any(|found| found.id == id);
-        let next = shortcuts
-            .iter()
-            .map(|found| found.id)
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .or_else(|| (1..=u64::MAX).find(|id| !taken(*id)))
-            .unwrap_or(1);
-        self.selected = Some(next);
-        self.draft = Some(ShortcutSpec {
-            name: l.format(Msg::IdKindShortcut, &[("id", Arg::Plain(next))]),
-            enabled: true,
-            key: None,
-            osc: None,
-            action: WireShortcutAction::Actions(Vec::new()),
-        });
-        self.loaded = None;
-        self.capturing = false;
-        self.capturing_then = false;
-        self.unsupported = false;
-        self.capturing_local = false;
-        self.capturing_local_then = false;
-        self.local_refusal = None;
+impl Deref for ShortcutsWindow {
+    type Target = fm_ui_model::shortcut_workflow::ShortcutsWindow;
+
+    fn deref(&self) -> &Self::Target {
+        &self.core
     }
+}
 
-    /// Starts a new draft that puts `input` on Preview when fired: the
-    /// first step of an alias's or any input's independent shortcut
-    /// (IN-024). The operator sets the key or OSC name and saves.
-    pub(crate) fn new_input_draft(
-        &mut self,
-        l: Locale,
-        shortcuts: &[ShortcutStatus],
-        input: InputId,
-        input_name: &str,
-    ) {
-        self.new_draft(l, shortcuts);
-        let Some(draft) = &mut self.draft else {
-            return;
-        };
-        draft.name = l.format(Msg::InputShortcutName, &[("name", Arg::Str(input_name))]);
-        draft.action = WireShortcutAction::Actions(vec![WireCueAction::Preview {
-            input: fm_protocol::WireInputTarget::Fixed(fm_protocol::WireInputId::from_domain(
-                input,
-            )),
-        }]);
-    }
-
-    /// Whether the draft differs from what it was loaded from.
-    pub(crate) fn dirty(&self) -> bool {
-        self.draft != self.loaded
-    }
-
-    /// Keeps the draft in step with the replicated shortcuts: an unchanged
-    /// draft follows its shortcut, a removed one moves to the first, and a
-    /// just-saved draft becomes the loaded one.
-    pub(crate) fn follow(&mut self, shortcuts: &[ShortcutStatus]) {
-        let Some(id) = self.selected else {
-            if let Some(first) = shortcuts.first() {
-                self.select(shortcuts, Some(first.id));
-            }
-            return;
-        };
-        let replicated = shortcuts
-            .iter()
-            .find(|found| found.id == id)
-            .map(|found| found.spec.clone());
-        if self.loaded == replicated {
-            return;
-        }
-        match (&self.loaded, replicated) {
-            (Some(_), None) => {
-                let first = shortcuts.first().map(|found| found.id);
-                self.select(shortcuts, first);
-            }
-            (_, Some(replicated)) if Some(&replicated) == self.draft.as_ref() => {
-                self.loaded = Some(replicated);
-            }
-            (Some(_), Some(_)) if !self.dirty() => {
-                let (capturing, capturing_then) = (self.capturing, self.capturing_then);
-                let (capturing_local, capturing_local_then) =
-                    (self.capturing_local, self.capturing_local_then);
-                self.select(shortcuts, Some(id));
-                self.capturing = capturing;
-                self.capturing_then = capturing_then;
-                self.capturing_local = capturing_local;
-                self.capturing_local_then = capturing_local_then;
-            }
-            _ => {}
-        }
+impl DerefMut for ShortcutsWindow {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.core
     }
 }
 
@@ -1190,8 +1079,9 @@ impl StudioShell {
         if window.capturing {
             match context.input_mut(|input| capture(&mut input.events)) {
                 Some(Captured::Key(stroke)) => {
+                    let then = window.capturing_then;
                     if let Some(draft) = &mut window.draft {
-                        draft.key = Some(match (draft.key.take(), window.capturing_then) {
+                        draft.key = Some(match (draft.key.take(), then) {
                             // The second stroke of a chord.
                             (Some(mut key), true) => {
                                 key.then = Some(Box::new(stroke));
@@ -1801,19 +1691,6 @@ fn draw_list(
 // ---------------------------------------------------------------------------
 // This console's key
 // ---------------------------------------------------------------------------
-
-/// Why a console key capture bound nothing.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum LocalRefusal {
-    /// A key a shortcut cannot name.
-    Unsupported,
-    /// One of the console's own keys, by its reference text.
-    Reserved(String),
-    /// The key another shortcut already answers here.
-    Taken(String),
-    /// The console keeps [`MAX_KEY_OVERRIDES`] overrides already.
-    Limit,
-}
 
 /// What a console key capture for `shortcut` binds: the key, or why it
 /// binds nothing; `None` for Esc (nothing changes).

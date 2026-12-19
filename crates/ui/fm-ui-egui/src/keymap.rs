@@ -126,7 +126,7 @@ impl StudioShell {
             || self.remove_input.is_some()
             || self.lifecycle.dialog_open()
             || self.layout_dialog_open()
-            || self.user_shortcuts.open
+            || self.user_shortcuts.is_open()
             || self.key_profiles_window.open
     }
 
