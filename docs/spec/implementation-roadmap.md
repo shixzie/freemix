@@ -1979,12 +1979,21 @@ completing 10,000; cadence 1–3,600; edit-gated Apply and Reset; draft
 reconciliation across server edits and undo/redo; and live waveform, RGB
 parade, vectorscope, and histogram panels drawn from the latest
 `scope_report` with its point, frame, origin, and sequence metadata. The
-window is registered as the `scopes` shortcut tool window. The live
-session is still not complete: the native daemon has no scope readback
-tap, the operator Web page has no server overlay or input monitoring
-point bound to the session, the CLI has no remote `scope-monitor` command,
-and Studio still has no pixel sampler on the live monitor pictures. Item
-8 therefore remains incomplete, and `SW-007`/`SW-010` remain planned.
+window is registered as the `scopes` shortcut tool window. The operator
+Web page now reads the persisted session from its snapshot, follows
+`scope_monitor_changed`, and edits the same monitoring point (Program,
+Preview, or any project input), selected scopes, split, and cadence under
+`edit_project` by sending `set_scope_monitor`, with English and Spanish
+labels. Web peers with `view_status` receive `scope_report` through their
+lossy feed (latest-wins, paced at most 4 Hz); the page validates settings,
+origin, and canonical grids with a JavaScript codec checked against the
+Rust wire codec under Node.js, then paints only the selected scope panels
+with platform, frame, origin, and sequence metadata. The live session is
+still not complete: the native daemon has no scope readback tap, the CLI
+has no remote `scope-monitor` command, Studio still has no pixel sampler
+on the live monitor pictures, and the persisted video/scope split is not
+yet drawn as a split surface. Item 8 therefore remains incomplete, and
+`SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,

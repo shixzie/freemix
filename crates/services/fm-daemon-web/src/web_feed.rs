@@ -46,6 +46,11 @@
 //! monitor-frame groups (at most 5 Hz per tap): each tap keeps the newest
 //! group, a group's `monitor_frame` lines are sent in order, and a newer
 //! group replaces one that has not started yet.
+//!
+//! Protocol 2.193 adds the latest-wins `scope_report` of the persisted
+//! scope monitor session to the same feed, paced like a status (at most
+//! 4 Hz). Only the newest report is kept; a Web page that may view status
+//! receives it as one record.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -134,6 +139,8 @@ pub struct WebFeed {
     sync: Slot,
     /// The `health_status` record (Protocol 2.110), paced like a status.
     health: Slot,
+    /// The `scope_report` record (Protocol 2.193), paced like a status.
+    scope: Slot,
     /// Preview and Program monitor-frame groups (latest-wins per tap).
     monitor: [MonitorSlot; 2],
     /// The parts of the exact title preview being handed over, one record
@@ -184,6 +191,11 @@ impl WebFeed {
         self.health.latest = Some(bytes);
     }
 
+    /// Offers the newest `scope_report` record (Protocol 2.193).
+    pub fn offer_scope_report(&mut self, bytes: Vec<u8>) {
+        self.scope.latest = Some(bytes);
+    }
+
     /// Offers one tap's encoded `monitor_frame` group, split into lines so
     /// each fits one WebSocket text message. A group not started yet is
     /// replaced by the newest one; a started group finishes its lines first.
@@ -193,8 +205,8 @@ impl WebFeed {
             .map(<[u8]>::to_vec)
             .collect();
         let slot = match tap {
-            MonitorTap::Preview => &mut self.monitor[0],
-            MonitorTap::Program => &mut self.monitor[1],
+            MonitorTap::Program => &mut self.monitor[0],
+            MonitorTap::Preview => &mut self.monitor[1],
         };
         slot.offer(lines);
     }
@@ -229,6 +241,7 @@ impl WebFeed {
             &mut self.phases,
             &mut self.sync,
             &mut self.health,
+            &mut self.scope,
         ]
         .into_iter()
         .enumerate()
@@ -242,7 +255,7 @@ impl WebFeed {
         }
         for (offset, slot) in self.monitor.iter().enumerate() {
             if slot.is_due(now) {
-                let candidate = (slot.due, 6 + u8::try_from(offset).unwrap_or(u8::MAX));
+                let candidate = (slot.due, 7 + u8::try_from(offset).unwrap_or(u8::MAX));
                 if best.is_none_or(|current| candidate < current) {
                     best = Some(candidate);
                 }
@@ -256,8 +269,9 @@ impl WebFeed {
             3 => self.phases.take(now, WEB_STATUS_INTERVAL),
             4 => self.sync.take(now, WEB_STATUS_INTERVAL),
             5 => self.health.take(now, WEB_STATUS_INTERVAL),
-            6 => self.monitor[0].take(now, WEB_MONITOR_INTERVAL),
-            7 => self.monitor[1].take(now, WEB_MONITOR_INTERVAL),
+            6 => self.scope.take(now, WEB_STATUS_INTERVAL),
+            7 => self.monitor[0].take(now, WEB_MONITOR_INTERVAL),
+            8 => self.monitor[1].take(now, WEB_MONITOR_INTERVAL),
             _ => None,
         }
     }
@@ -469,6 +483,7 @@ mod tests {
         assert_eq!(web_meters(&record(Vec::new())).dynamics, Vec::new());
     }
 
+    #[test]
     fn monitor_groups_are_latest_wins_and_sent_line_by_line_paced() {
         let mut feed = WebFeed::default();
         let start = Instant::now();
@@ -585,6 +600,24 @@ mod tests {
         assert_eq!(
             feed.next(now + WEB_STATUS_INTERVAL).as_deref(),
             Some(&b"y3"[..])
+        );
+    }
+
+    /// SW-010 (Protocol 2.193): the scope monitor report is latest-wins
+    /// and paced like a status on a Web page's feed.
+    #[test]
+    fn scope_report_is_latest_wins_and_paced_like_a_status() {
+        let mut feed = WebFeed::default();
+        let now = Instant::now();
+        feed.offer_scope_report(b"s1".to_vec());
+        feed.offer_scope_report(b"s2".to_vec());
+        assert_eq!(feed.next(now).as_deref(), Some(&b"s2"[..]));
+        assert!(feed.next(now).is_none());
+        feed.offer_scope_report(b"s3".to_vec());
+        assert!(feed.next(now + Duration::from_millis(10)).is_none());
+        assert_eq!(
+            feed.next(now + WEB_STATUS_INTERVAL).as_deref(),
+            Some(&b"s3"[..])
         );
     }
 

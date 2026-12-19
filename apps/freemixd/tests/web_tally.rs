@@ -425,6 +425,7 @@ fn next_event(socket: &mut Browser) -> EventMessage {
             | WireMessage::HealthStatus(_)
             | WireMessage::AudioMeters(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::TitlePhases(_)
             | WireMessage::RecorderStatus(_)
             | WireMessage::SourceSyncStatus(_)
@@ -446,6 +447,7 @@ fn next_result(socket: &mut Browser) -> CommandResult {
             | WireMessage::HealthStatus(_)
             | WireMessage::AudioMeters(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::TitlePhases(_)
             | WireMessage::RecorderStatus(_)
             | WireMessage::SourceSyncStatus(_)
@@ -466,6 +468,7 @@ fn next_runtime(socket: &mut Browser) -> RuntimeEventMessage {
             | WireMessage::HealthStatus(_)
             | WireMessage::AudioMeters(_)
             | WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::TitlePhases(_)
             | WireMessage::RecorderStatus(_)
             | WireMessage::SourceSyncStatus(_)
@@ -614,6 +617,7 @@ impl RawOperator {
             if !matches!(
                 message,
                 WireMessage::MonitorFrame(_)
+                    | WireMessage::ScopeReport(_)
                     | WireMessage::AudioMeters(_)
                     | WireMessage::TitlePhases(_)
             ) {
@@ -848,6 +852,7 @@ fn browser_tally_follows_realized_cuts_with_role_limits_and_reconnects() {
                 panic!("unexpected heartbeat acknowledgement");
             }
             WireMessage::MonitorFrame(_)
+            | WireMessage::ScopeReport(_)
             | WireMessage::AudioMeters(_)
             | WireMessage::HealthStatus(_)
             | WireMessage::RecorderStatus(_)
@@ -1394,27 +1399,47 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "applyEffectsHover: \"Replace this layer's effects with these tokens (one undo step)\"",
         "clearEffectsHover: \"Quita todos los efectos de esta capa (un solo paso de deshacer)\"",
         "ui.effectNote.hidden = !live;",
-        // Live scopes (SW-010): Program/Preview monitor taps analyzed into
-        // the four scope canvases.
+        // Live scopes (SW-010): the session controls edit the persisted
+        // scope monitor and the four canvases draw the server report.
         "id=\"scopes-panel\"",
+        "id=\"scope-session\"",
         "id=\"scope-point\"",
-        "name=\"scope-point\"",
+        "id=\"scope-kinds\"",
+        "name=\"scope-kind\"",
+        "id=\"scope-split\"",
+        "id=\"scope-video-share\"",
+        "id=\"scope-split-summary\"",
+        "id=\"scope-cadence\"",
+        "id=\"scope-apply\"",
+        "id=\"scope-reset\"",
+        "id=\"why-scopes\"",
+        "id=\"scope-panels\"",
         "id=\"scope-waveform\"",
         "id=\"scope-parade\"",
         "id=\"scope-vectorscope\"",
         "id=\"scope-histogram\"",
-        "const SCOPES = (() => {",
-        "SCOPES.analyse(seen.pixels, seen.width, seen.height)",
-        "width, height, pixels,",
-        "if (tap === scopePoint) paintScopes();",
+        "const SCOPE_MONITOR = (() => {",
+        "SCOPE_MONITOR.parseSettings(required(record, \"scope_monitor\"))",
+        "case \"scope_report\":",
+        "const sequence = freshLossy(record, telemetry.scopeSequence)",
+        "SCOPE_MONITOR.parseSettings(required(record, \"settings\"))",
+        "SCOPE_MONITOR.decodeGrid(value, cells)",
+        "name === \"scope_monitor_changed\"",
+        "[\"payload\", \"set_scope_monitor\"]",
+        "[\"settings\", token]",
+        "function renderScopes()",
+        "paintScopes();",
         "scopes: \"Scopes\"",
         "scopes: \"Visores\"",
+        "scopeSession: \"Scope monitor session\"",
+        "scopeSession: \"Sesión de monitores\"",
         "scopeWaveform: \"Forma de onda\"",
         "scopeParade: \"Desfile RGB\"",
         "scopeVectorscope: \"Vectorscopio\"",
         "scopeHistogram: \"Histograma\"",
         "scopeWaiting: \"Waiting for the {point} frame\"",
         "scopeWaiting: \"Esperando el fotograma de {point}\"",
+        "scopeReportMeta: \"{active} · frame {frame} · sequence {sequence}\"",
     ] {
         assert!(page.contains(source), "{source}");
     }
@@ -1897,6 +1922,100 @@ fn web_graphics_session_edits_scene_layer_effects_without_other_roles() {
     assert!(layout.layers[0].effects.is_empty());
     page.close(None).unwrap();
     drop(page);
+}
+
+/// SW-010: a Web page reads the persisted scope monitor from the snapshot,
+/// follows its changed event, and receives the newest `scope_report`
+/// through its lossy feed; only `edit_project` roles may replace the session.
+#[test]
+fn web_pages_follow_the_scope_monitor_and_receive_its_report() {
+    use fm_protocol::{
+        MonitorFrameOrigin, SCOPE_REPORT_HISTOGRAM_CELLS, SCOPE_REPORT_WAVEFORM_CELLS,
+        WireScopeMonitorSettings,
+    };
+
+    let directory = TestDirectory::new("web-scopes");
+    let project = directory.0.join("show.freemix");
+    create_project(&project);
+    let daemon = Daemon::start(&project);
+    let default_settings = WireScopeMonitorSettings::default();
+    let tokens = "program;waveform,histogram;-;2";
+    let settings = WireScopeMonitorSettings::from_tokens(tokens).unwrap();
+    let payload = format!("payload=set_scope_monitor\tsettings={tokens}");
+
+    for role in [Role::Viewer, Role::Operator] {
+        let (mut page, _, _, snapshot) = web_session(daemon.web, role);
+        assert_eq!(snapshot.scope_monitor, default_settings);
+        assert_eq!(
+            page_command(&mut page, "scope-denied", None, &payload)
+                .unwrap_err()
+                .0,
+            "permission_denied",
+            "{role:?}"
+        );
+        page.close(None).unwrap();
+        drop(page);
+    }
+
+    let (mut graphics, server, permissions, snapshot) = web_session(daemon.web, Role::Graphics);
+    assert!(permissions.iter().any(|granted| granted == "edit_project"));
+    assert_eq!(snapshot.scope_monitor, default_settings);
+    let (revision, event) = page_command(&mut graphics, "scope-set", None, &payload)
+        .unwrap_or_else(|refusal| panic!("scope monitor refused: {refusal:?}"));
+    assert_eq!(revision, snapshot.revision + 1);
+    assert_eq!(event, EventPayload::ScopeMonitorChanged { settings });
+
+    // The simulated daemon reports the selected scopes at its cadence.
+    let report = loop {
+        match receive(&mut graphics) {
+            WireMessage::ScopeReport(report) if report.settings == settings => break report,
+            WireMessage::ScopeReport(_)
+            | WireMessage::Event(_)
+            | WireMessage::RuntimeEvent(_)
+            | WireMessage::CommandResult(_)
+            | WireMessage::HealthStatus(_)
+            | WireMessage::AudioMeters(_)
+            | WireMessage::MonitorFrame(_)
+            | WireMessage::TitlePhases(_)
+            | WireMessage::RecorderStatus(_)
+            | WireMessage::SourceSyncStatus(_)
+            | WireMessage::StreamStatus(_)
+            | WireMessage::ReplayStatus(_) => {}
+            other => panic!("unexpected record while awaiting scope report: {other:?}"),
+        }
+    };
+    assert_eq!(report.server, server);
+    assert_eq!(report.origin, MonitorFrameOrigin::Simulated);
+    assert!(report.sequence > 0);
+    assert_eq!(
+        report.waveform.as_ref().map(Vec::len),
+        Some(SCOPE_REPORT_WAVEFORM_CELLS)
+    );
+    assert!(report.parade.is_none());
+    assert!(report.vectorscope.is_none());
+    assert_eq!(
+        report.histogram.as_ref().map(Vec::len),
+        Some(SCOPE_REPORT_HISTOGRAM_CELLS)
+    );
+    report.validate().unwrap();
+
+    // A fresh page snapshot carries the persisted session, and an unknown
+    // monitoring point is refused by the engine without changing it.
+    let (mut viewer, _, _, snapshot) = web_session(daemon.web, Role::Viewer);
+    assert_eq!(snapshot.scope_monitor, settings);
+    assert_eq!(
+        page_command(
+            &mut graphics,
+            "scope-unknown",
+            None,
+            "payload=set_scope_monitor\tsettings=input:99;waveform;-;1",
+        )
+        .unwrap_err()
+        .0,
+        "not_found"
+    );
+    graphics.close(None).unwrap();
+    viewer.close(None).unwrap();
 }
 
 /// Waits on `socket` for the realization of `revision`, skipping the
@@ -5329,7 +5448,7 @@ fn operator_page_scene_effects_codec_matches_the_wire_encoding() {
         name: name.to_owned(),
         parameters: parameters.to_vec(),
     };
-    let vectors = vec![
+    let vectors = [
         Vec::new(),
         vec![effect("blur", &[4])],
         vec![
@@ -5562,6 +5681,7 @@ fn page_tally_monitor_codec(page: &str) -> &str {
 /// monitor images the protocol encodes, with opaque alpha for RGB, and
 /// refuses a truncated image.
 #[test]
+#[allow(clippy::similar_names)]
 fn tally_page_monitor_frame_codec_matches_protocol_qoi() {
     let page = include_str!("../../../crates/services/fm-daemon-web/src/tally.html");
     let codec = page_tally_monitor_codec(page);
@@ -5616,99 +5736,140 @@ fn tally_page_monitor_frame_codec_matches_protocol_qoi() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
 }
 
-/// The operator page's live scope analysis block (SW-010), which uses
+/// The operator page's scope monitor codec block (SW-010), which uses
 /// nothing else on the page.
-fn page_live_scope_codec(page: &str) -> &str {
-    let begin = "  // ---- Live scope analysis (SW-010) begin ----\n";
-    let start = page.find(begin).expect("live scope block begin");
+fn page_scope_monitor_codec(page: &str) -> &str {
+    let begin = "  // ---- Scope monitor settings and report codec (SW-010) begin ----\n";
+    let start = page.find(begin).expect("scope monitor codec block begin");
     let end = page[start..]
-        .find("  // ---- Live scope analysis (SW-010) end ----")
-        .expect("live scope block end");
+        .find("  // ---- Scope monitor settings and report codec (SW-010) end ----")
+        .expect("scope monitor codec block end");
     &page[start..start + end]
 }
 
-/// SW-010: the operator page's live scope analysis matches `fm-scopes` for
-/// the default 64-bin BT.709 limited-range waveform, RGB parade,
-/// vectorscope, and histogram planes.
+/// SW-010: the operator page's canonical scope monitor settings parser and
+/// Protocol 2.193 grid decoder agree with `fm-types` and the Rust wire
+/// codec, and reject malformed tokens and non-canonical grids (checked
+/// under Node.js when available).
 #[test]
 #[allow(clippy::too_many_lines)]
-fn operator_page_live_scope_analysis_matches_fm_scopes() {
-    use fm_scopes::{ScopeMonitorConfig, histogram, luma_waveform, rgb_parade, vectorscope};
-    use fm_video::ImageFrame;
+fn operator_page_scope_monitor_codec_matches_protocol() {
+    use fm_protocol::{
+        MonitorFrameOrigin, SCOPE_REPORT_PARADE_CELLS, SCOPE_REPORT_WAVEFORM_CELLS,
+        ScopeReportMessage, ServerIdentity, WireMessage, WireScopeMonitorSettings,
+    };
 
     let page = include_str!("../../../crates/services/fm-daemon-web/src/operator.html");
-    let codec = page_live_scope_codec(page);
+    let codec = page_scope_monitor_codec(page);
     for outside in [
         "tr(", "show.", "link.", "ui.", "document", "send(", "render(",
     ] {
         assert!(
             !codec.contains(outside),
-            "the live scope block uses {outside}"
+            "the scope monitor codec block uses {outside}"
         );
     }
-    let width = 6_u32;
-    let height = 4_u32;
-    let mut bytes = Vec::new();
-    for y in 0..height {
-        for x in 0..width {
-            let red = u8::try_from(x * 37 + y * 11).unwrap();
-            let green = u8::try_from(y * 53 + x * 7).unwrap();
-            let blue = u8::try_from((x + y) * 29).unwrap();
-            bytes.extend_from_slice(&[red, green, blue, 255]);
-        }
+
+    let valid = [
+        "program;waveform,parade,vectorscope,histogram;-;1",
+        "preview;waveform,histogram;horizontal:6000:4000;15",
+        "input:42;parade,vectorscope;vertical:7500:2500;3600",
+        "program;-;-;100",
+    ];
+    for token in valid {
+        assert!(
+            WireScopeMonitorSettings::from_tokens(token).is_some(),
+            "{token}"
+        );
     }
-    let frame = ImageFrame::new(width, height, (width * 4) as usize, bytes.clone()).unwrap();
-    let config = ScopeMonitorConfig::default();
-    let wave = luma_waveform(&frame, config.waveform).unwrap();
-    let parade = rgb_parade(&frame, config.parade).unwrap();
-    let vector = vectorscope(&frame, config.vectorscope).unwrap();
-    let hist = histogram(&frame, config.histogram).unwrap();
-    let array = |values: &[u32]| {
-        format!(
-            "[{}]",
-            values
-                .iter()
-                .map(u32::to_string)
-                .collect::<Vec<_>>()
-                .join(",")
-        )
+    let invalid = [
+        "program;waveform;horizontal:6000:4000;0",
+        "program;waveform;horizontal:6000:4000;3601",
+        "program;parade,waveform;-;1",
+        "program;waveform,waveform;-;1",
+        "program;waveform;horizontal:0:10000;1",
+        "program;waveform;horizontal:6000:3000;1",
+        "program;waveform;horizontal:06000:4000;1",
+        "program;waveform;sideways:6000:4000;1",
+        "input:0;waveform;-;1",
+        "input:01;waveform;-;1",
+        "program;waveform;-;1;extra",
+        "",
+    ];
+    for token in invalid {
+        assert!(
+            WireScopeMonitorSettings::from_tokens(token).is_none(),
+            "{token}"
+        );
+    }
+
+    let exact_settings =
+        WireScopeMonitorSettings::from_tokens("input:42;waveform,parade;horizontal:6000:4000;15")
+            .unwrap();
+    let mut waveform = vec![0_u16; SCOPE_REPORT_WAVEFORM_CELLS];
+    waveform[0] = 1;
+    waveform[7] = 4_000;
+    waveform[SCOPE_REPORT_WAVEFORM_CELLS - 1] = u16::MAX;
+    let mut parade = vec![0_u16; SCOPE_REPORT_PARADE_CELLS];
+    parade[0] = 2;
+    parade[4096] = 300;
+    parade[8191] = 5;
+    parade[SCOPE_REPORT_PARADE_CELLS - 1] = 17;
+    let report = ScopeReportMessage {
+        server: ServerIdentity {
+            engine_id: "engine-a".to_owned(),
+            project_id: "project-1".to_owned(),
+            state_epoch: 3,
+            log_id: "log-a".to_owned(),
+        },
+        sequence: 9,
+        frame: 1234,
+        settings: exact_settings,
+        origin: MonitorFrameOrigin::Simulated,
+        waveform: Some(waveform),
+        parade: Some(parade),
+        vectorscope: None,
+        histogram: None,
     };
-    let rgba = format!(
-        "[{}]",
-        bytes
-            .iter()
-            .map(u8::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    );
-    let plane = |channel: fm_scopes::RgbChannel| array(parade.bins(channel));
-    let hist_plane = |channel: fm_scopes::HistogramChannel| array(hist.bins(channel));
+    let line = fm_protocol::encode_line(&WireMessage::ScopeReport(report)).unwrap();
     let script = format!(
         "{codec}\n\
          const failures = [];\n\
          const check = (what, ok) => {{ if (!ok) failures.push(what); }};\n\
-         const rgba = new Uint8ClampedArray({rgba});\n\
-         const out = SCOPES.analyse(rgba, {width}, {height});\n\
-         check(\"waveform\", JSON.stringify(Array.from(out.waveform)) === JSON.stringify({wave}));\n\
-         check(\"parade red\", JSON.stringify(Array.from(out.parade[0])) === JSON.stringify({red}));\n\
-         check(\"parade green\", JSON.stringify(Array.from(out.parade[1])) === JSON.stringify({green}));\n\
-         check(\"parade blue\", JSON.stringify(Array.from(out.parade[2])) === JSON.stringify({blue}));\n\
-         check(\"vectorscope\", JSON.stringify(Array.from(out.vectorscope)) === JSON.stringify({vector}));\n\
-         check(\"histogram luma\", JSON.stringify(Array.from(out.histogram[0])) === JSON.stringify({hl}));\n\
-         check(\"histogram red\", JSON.stringify(Array.from(out.histogram[1])) === JSON.stringify({hr}));\n\
-         check(\"histogram green\", JSON.stringify(Array.from(out.histogram[2])) === JSON.stringify({hg}));\n\
-         check(\"histogram blue\", JSON.stringify(Array.from(out.histogram[3])) === JSON.stringify({hb}));\n\
+         for (const token of {valid:?}) {{\n\
+           const settings = SCOPE_MONITOR.parseSettings(token);\n\
+           check(\"parse \" + token, settings !== null);\n\
+           check(\"format \" + token, settings !== null && SCOPE_MONITOR.formatSettings(settings) === token);\n\
+         }}\n\
+         for (const token of {invalid:?}) check(\"reject \" + token, SCOPE_MONITOR.parseSettings(token) === null);\n\
+         const fields = new Map();\n\
+         for (const part of {line:?}.trimEnd().split(\"\\t\").slice(1)) {{\n\
+           const at = part.indexOf(\"=\");\n\
+           fields.set(part.slice(0, at), decodeURIComponent(part.slice(at + 1)));\n\
+         }}\n\
+         const settings = SCOPE_MONITOR.parseSettings(fields.get(\"settings\"));\n\
+         check(\"wire settings\", settings !== null && settings.point === \"input:42\"\n\
+           && JSON.stringify(settings.scopes) === \"[true,true,false,false]\"\n\
+           && settings.cadence_frames === 15\n\
+           && settings.split.orientation === \"horizontal\"\n\
+           && settings.split.video_basis_points === 6000 && settings.split.scope_basis_points === 4000\n\
+           && SCOPE_MONITOR.formatSettings(settings) === fields.get(\"settings\"));\n\
+         const wave = SCOPE_MONITOR.decodeGrid(fields.get(\"waveform\"), SCOPE_MONITOR.CELLS.waveform);\n\
+         check(\"wave length\", wave.length === 4096);\n\
+         check(\"wave values\", wave[0] === 1 && wave[7] === 4000 && wave[4095] === 65535 && wave[1] === 0);\n\
+         const parade = SCOPE_MONITOR.decodeGrid(fields.get(\"parade\"), SCOPE_MONITOR.CELLS.parade);\n\
+         check(\"parade length\", parade.length === 12288);\n\
+         check(\"parade values\", parade[0] === 2 && parade[4096] === 300 && parade[8191] === 5 && parade[12287] === 17);\n\
+         check(\"unselected grid\", fields.get(\"vectorscope\") === \"-\" && SCOPE_MONITOR.decodeGrid(\"-\", 1) === null);\n\
+         const one = SCOPE_MONITOR.decodeGrid(\"EjQ\", 1);\n\
+         check(\"one cell\", one.length === 1 && one[0] === 0x1234);\n\
+         let badGrids = 0;\n\
+         for (const bad of [\"A\", \"Zg==\", \"Zh\", \"Zm9v\"]) {{\n\
+           try {{ SCOPE_MONITOR.decodeGrid(bad, 1); }} catch (error) {{ badGrids += 1; }}\n\
+         }}\n\
+         check(\"bad grids\", badGrids === 4);\n\
          if (failures.length) {{ console.error(failures.join(\"\\n\")); process.exit(1); }}\n\
          console.log(\"ok\");\n",
-        wave = array(wave.bins()),
-        red = plane(fm_scopes::RgbChannel::Red),
-        green = plane(fm_scopes::RgbChannel::Green),
-        blue = plane(fm_scopes::RgbChannel::Blue),
-        vector = array(vector.bins()),
-        hl = hist_plane(fm_scopes::HistogramChannel::Luma),
-        hr = hist_plane(fm_scopes::HistogramChannel::Red),
-        hg = hist_plane(fm_scopes::HistogramChannel::Green),
-        hb = hist_plane(fm_scopes::HistogramChannel::Blue),
     );
     if ProcessCommand::new("node")
         .arg("--version")
@@ -5717,11 +5878,11 @@ fn operator_page_live_scope_analysis_matches_fm_scopes() {
         .status()
         .is_err()
     {
-        eprintln!("node unavailable: the live scope analysis check skipped");
+        eprintln!("node unavailable: the scope monitor codec check skipped");
         return;
     }
-    let directory = TestDirectory::new("live-scopes");
-    let path = directory.0.join("live_scopes.js");
+    let directory = TestDirectory::new("scope-monitor-codec");
+    let path = directory.0.join("scope_monitor_codec.js");
     fs::write(&path, script).unwrap();
     let output = ProcessCommand::new("node").arg(&path).output().unwrap();
     assert!(

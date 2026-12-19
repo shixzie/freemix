@@ -681,17 +681,24 @@ impl Peer {
     }
 
     /// Coalesces the newest scope monitor report in its own latest-wins
-    /// slot for a raw Studio peer permitted to view status.
+    /// slot for a raw Studio peer permitted to view status, or offers it to
+    /// a Web page's feed (Protocol 2.193).
     fn replace_scope_report(&mut self, bytes: Vec<u8>) {
-        if self.phase == Phase::Active && self.monitor_frames {
+        if self.phase != Phase::Active {
+            return;
+        }
+        if let Some(feed) = self.web_feed.as_mut() {
+            feed.offer_scope_report(bytes);
+        } else if self.monitor_frames {
             self.lossy.replace(LossySlot::ScopeReport, bytes);
         }
     }
 
-    /// Whether this session takes scope monitor reports (raw Studio peers
-    /// permitted to view status, like monitor frames).
+    /// Whether this session takes scope monitor reports: a raw Studio peer
+    /// permitted to view status, or a Web page granted the lossy status
+    /// feed.
     fn wants_scope_report(&self) -> bool {
-        self.phase == Phase::Active && self.monitor_frames
+        self.phase == Phase::Active && (self.monitor_frames || self.web_feed.is_some())
     }
 
     /// Coalesces the latest exact title or scene preview answer (its
@@ -5742,18 +5749,11 @@ mod tests {
         }
     }
 
-    /// Protocol 2.66: a Web peer that may view status gets a lossy feed of
-    /// Master meters, recorder status, and stream status. One feed record is
-    /// handed over at a time, only behind a nearly idle queue and never
-    /// charged to the rate window, so everything else the peer is owed goes
-    /// first; a peer that does not acknowledge it gets no further one, and
-    /// a newer record of a kind replaces the waiting one.
-    #[test]
-    #[allow(clippy::too_many_lines)]
     /// A Web page with `view_status` receives monitor frame groups through
     /// its feed as separate wire lines (never the raw lossy slots), one line
     /// per outbound acknowledgement.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn web_monitor_feed_sends_group_lines_without_raw_lossy_slots() {
         let (mut peer, outbound, acknowledge, _inbound) = web_peer();
         peer.web_feed = Some(WebFeed::default());
@@ -5776,6 +5776,12 @@ mod tests {
         assert!(outbound.try_recv().is_err());
     }
 
+    /// Protocol 2.66: a Web peer that may view status gets a lossy feed of
+    /// Master meters, recorder status, and stream status. One feed record is
+    /// handed over at a time, only behind a nearly idle queue and never
+    /// charged to the rate window, so everything else the peer is owed goes
+    /// first; a peer that does not acknowledge it gets no further one, and
+    /// a newer record of a kind replaces the waiting one.
     #[test]
     fn web_status_feed_is_lossy_paced_and_never_ahead_of_owed_records() {
         let (mut peer, outbound, acknowledge, _inbound) = web_peer();
@@ -5913,6 +5919,24 @@ mod tests {
             .flat_map(|bytes| LineDecoder::new().push(&bytes).unwrap())
             .collect();
         assert_eq!(handed, [WireMessage::SourceSyncStatus(status)]);
+    }
+
+    /// SW-010 (Protocol 2.193): a Web page's feed hands over the newest
+    /// `scope_report` line and never the raw lossy slot.
+    #[test]
+    fn web_feeds_take_scope_report_without_raw_lossy_slots() {
+        let (mut peer, outbound, _acknowledge, _inbound) = web_peer();
+        peer.web_feed = Some(WebFeed::default());
+        assert!(peer.wants_scope_report());
+        let report = scope_report_for_test(7);
+        publish_scope_report(std::slice::from_mut(&mut peer), report.clone());
+        assert!(peer.lossy.is_empty());
+        assert!(matches!(write_peer(&mut peer), WriteOutcome::Pending));
+        let handed: Vec<WireMessage> = outbound
+            .try_iter()
+            .flat_map(|bytes| LineDecoder::new().push(&bytes).unwrap())
+            .collect();
+        assert_eq!(handed, [WireMessage::ScopeReport(report)]);
     }
 
     /// RC-015 (Protocol 2.110): a Web page's feed hands over the daemon's

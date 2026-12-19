@@ -5231,7 +5231,12 @@ accepted edit, undo, and redo. The value is the canonical token
 10,000; and cadence is 1–3,600 frames. Parameters in JSON project schema 116
 are the same token, and validation rejects an unknown input point, bad
 split, or out-of-range cadence. Studio's Scopes tool window edits this
-session with edit-project gating and draws the scope report below.
+session with edit-project gating and draws the scope report below. The
+operator Web page reads the same persisted session from its snapshot,
+follows `scope_monitor_changed`, and edits the monitoring point (Program,
+Preview, or a project input), scope selection, split, and cadence under
+`edit_project`, sending `set_scope_monitor`; its Scopes section draws the
+server's `scope_report` below.
 
 Protocol 2.193 adds `scope_report`, a lossy, non-resumable, latest-wins
 telemetry record like `audio_meters`: server identity, an independent
@@ -5243,10 +5248,15 @@ selected. Grids are fixed: waveform 64x64 (`[level][horizontal]`), parade
 three 64x64 planes (red, green, blue), vectorscope 64x64 (`[V][U]`), and
 histogram four 64-bin channels (luma, red, green, blue). The worst case fits
 one record under the line bound. The simulated daemon emits it to raw Studio
-peers granted `view_status`, once per persisted cadence bucket, from the
-selected Program, Preview, or simulated input picture; unrenderable points
-produce no report. The client validates identity, strict sequence, and grid
-shapes, retains only the latest report, and clears it on disconnect. No
+peers granted `view_status` in their latest-wins slot and to Web peers
+granted `view_status` through their lossy status feed (latest-wins, paced at
+most 4 Hz), once per persisted cadence bucket, from the selected Program,
+Preview, or simulated input picture; unrenderable points produce no report.
+The client validates identity, strict sequence, and grid shapes, retains
+only the latest report, and clears it on disconnect. The operator Web page
+validates the same settings, origin, and canonical grids with a JavaScript
+codec checked against the Rust wire codec under Node.js, and paints only
+the selected scopes with platform, frame, origin, and sequence metadata. No
 native-daemon scope readback or subscription command exists yet.
 
 Each telemetry class has requested cadence, aggregation, and maximum bandwidth.

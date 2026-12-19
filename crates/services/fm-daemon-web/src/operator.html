@@ -63,7 +63,7 @@
   .monitors figure { margin: 0; }
   .monitors figcaption { display: flex; align-items: center; gap: .4rem; font-size: .85rem; font-weight: 650; margin-bottom: .25rem; }
   .monitors canvas { display: block; width: 100%; aspect-ratio: 16 / 9; background: #000; border: 1px solid var(--line); border-radius: 8px; object-fit: contain; }
-  /* Live scopes (SW-010): four panels from the monitored monitor frame. */
+  /* Live scopes (SW-010): session controls and server scope report panels. */
   .scopes { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .75rem; margin-top: .5rem; }
   .scopes figure { margin: 0; }
   .scopes figcaption { font-size: .8rem; font-weight: 650; color: var(--muted); margin-bottom: .25rem; }
@@ -288,24 +288,52 @@
 
   <section id="scopes-panel" class="wide" aria-labelledby="scopes-heading">
     <h2 id="scopes-heading" data-i18n="scopes">Scopes</h2>
-    <fieldset id="scope-point">
-      <legend data-i18n="scopePoint">Monitoring point</legend>
-      <div class="choices">
-        <label><input type="radio" name="scope-point" value="program" checked><span data-i18n="programMonitor">Program</span></label>
-        <label><input type="radio" name="scope-point" value="preview"><span data-i18n="previewMonitor">Preview</span></label>
+    <fieldset id="scope-session">
+      <legend data-i18n="scopeSession">Scope monitor session</legend>
+      <div class="row">
+        <label class="name" for="scope-point" data-i18n="scopePoint">Monitoring point</label>
+        <select id="scope-point" data-i18n-label="scopePoint" aria-label="Monitoring point" disabled></select>
       </div>
+      <div class="choices" id="scope-kinds" role="group" data-i18n-label="scopeKindsLabel" aria-label="Selected scopes">
+        <label><input type="checkbox" name="scope-kind" value="waveform" checked><span data-i18n="scopeWaveform">Waveform</span></label>
+        <label><input type="checkbox" name="scope-kind" value="parade" checked><span data-i18n="scopeParade">Parade</span></label>
+        <label><input type="checkbox" name="scope-kind" value="vectorscope" checked><span data-i18n="scopeVectorscope">Vectorscope</span></label>
+        <label><input type="checkbox" name="scope-kind" value="histogram" checked><span data-i18n="scopeHistogram">Histogram</span></label>
+      </div>
+      <div class="row">
+        <label class="name" for="scope-split" data-i18n="scopeSplit">Video/scope split</label>
+        <select id="scope-split" data-i18n-label="scopeSplit" aria-label="Video/scope split" disabled>
+          <option value="off" data-i18n="scopeSplitOff">Off</option>
+          <option value="horizontal" data-i18n="scopeSplitHorizontal">Side by side</option>
+          <option value="vertical" data-i18n="scopeSplitVertical">Stacked</option>
+        </select>
+      </div>
+      <div class="row">
+        <label for="scope-video-share" data-i18n="scopeVideoShare">Video share (basis points)</label>
+        <input id="scope-video-share" type="number" min="1" max="9999" step="100" inputmode="numeric" disabled>
+        <span id="scope-split-summary" class="why" style="margin:0"></span>
+      </div>
+      <div class="row">
+        <label for="scope-cadence" data-i18n="scopeCadence">Analysis cadence (frames)</label>
+        <input id="scope-cadence" type="number" min="1" max="3600" step="1" inputmode="numeric" disabled>
+      </div>
+      <div class="row">
+        <button type="button" id="scope-apply" data-i18n="scopeApply">Apply scopes</button>
+        <button type="button" id="scope-reset" data-i18n="scopeReset">Reset draft</button>
+      </div>
+      <p id="why-scopes" class="why" aria-live="polite"></p>
     </fieldset>
-    <div class="scopes">
-      <figure><figcaption data-i18n="scopeWaveform">Waveform</figcaption>
-        <canvas id="scope-waveform" width="256" height="192" role="img" aria-label="Waveform"></canvas></figure>
-      <figure><figcaption data-i18n="scopeParade">Parade</figcaption>
-        <canvas id="scope-parade" width="256" height="192" role="img" aria-label="Parade"></canvas></figure>
-      <figure><figcaption data-i18n="scopeVectorscope">Vectorscope</figcaption>
-        <canvas id="scope-vectorscope" width="256" height="192" role="img" aria-label="Vectorscope"></canvas></figure>
-      <figure><figcaption data-i18n="scopeHistogram">Histogram</figcaption>
-        <canvas id="scope-histogram" width="256" height="192" role="img" aria-label="Histogram"></canvas></figure>
+    <div class="scopes" id="scope-panels">
+      <figure data-scope="waveform"><figcaption data-i18n="scopeWaveform">Waveform</figcaption>
+        <canvas id="scope-waveform" width="256" height="192" role="img" data-i18n-label="scopeWaveform" aria-label="Waveform"></canvas></figure>
+      <figure data-scope="parade"><figcaption data-i18n="scopeParade">Parade</figcaption>
+        <canvas id="scope-parade" width="256" height="192" role="img" data-i18n-label="scopeParade" aria-label="Parade"></canvas></figure>
+      <figure data-scope="vectorscope"><figcaption data-i18n="scopeVectorscope">Vectorscope</figcaption>
+        <canvas id="scope-vectorscope" width="256" height="192" role="img" data-i18n-label="scopeVectorscope" aria-label="Vectorscope"></canvas></figure>
+      <figure data-scope="histogram"><figcaption data-i18n="scopeHistogram">Histogram</figcaption>
+        <canvas id="scope-histogram" width="256" height="192" role="img" data-i18n-label="scopeHistogram" aria-label="Histogram"></canvas></figure>
     </div>
-    <p id="scope-note" class="why" style="color:var(--muted)" data-i18n="scopeNote">Live from the monitored Program or Preview frame; simulated frames are marked SIMULATED.</p>
+    <p id="scope-note" class="why" style="color:var(--muted)" data-i18n="scopeNote">Live from the monitored Program, Preview, or input frame; simulated frames are marked SIMULATED.</p>
   </section>
 
   <section class="wide" aria-labelledby="program-heading">
@@ -447,7 +475,7 @@
 "use strict";
 (() => {
   // Exact current protocol identifier; a daemon on any other one rejects us.
-  const PROTOCOL = "2.191";
+  const PROTOCOL = "2.193";
   const CONTROL_SUBPROTOCOL = "freemix.control.v1";
   const BEARER_SUBPROTOCOL_PREFIX = "freemix.bearer.";
   const HEARTBEAT_INTERVAL_MS = 5000;
@@ -729,7 +757,25 @@
       scopeHistogram: "Histogram",
       scopeWaiting: "Waiting for the {point} frame",
       scopeActive: "{point} · {origin}",
-      scopeNote: "Live from the monitored Program or Preview frame; simulated frames are marked SIMULATED.",
+      scopeNote: "Live from the monitored Program, Preview, or input frame; simulated frames are marked SIMULATED.",
+      scopeSession: "Scope monitor session",
+      scopeKindsLabel: "Selected scopes",
+      scopeSplit: "Video/scope split",
+      scopeSplitOff: "Off",
+      scopeSplitHorizontal: "Side by side",
+      scopeSplitVertical: "Stacked",
+      scopeVideoShare: "Video share (basis points)",
+      scopeSplitSummary: "Video {video} · scopes {scope}",
+      scopeCadence: "Analysis cadence (frames)",
+      scopeApply: "Apply scopes",
+      scopeReset: "Reset draft",
+      scopeSaved: "No unsaved changes",
+      scopeInvalid: "Enter a cadence from 1 to 3,600 frames and a video share from 1 to 9,999 basis points.",
+      scopeNoSelection: "No scopes are selected.",
+      scopeInputOption: "{number}: {name}",
+      scopeMissingInput: "Input {input}",
+      scopeReportMeta: "{active} · frame {frame} · sequence {sequence}",
+      commandScopeMonitor: "Set scope monitor",
       preview: "Preview",
       previewHint: "(tap an input to put it on Preview)",
       previewBus: "Preview bus",
@@ -1196,7 +1242,25 @@
       scopeHistogram: "Histograma",
       scopeWaiting: "Esperando el fotograma de {point}",
       scopeActive: "{point} · {origin}",
-      scopeNote: "En vivo desde el fotograma monitoreado de Programa o Previo; los fotogramas simulados se marcan como SIMULADO.",
+      scopeNote: "En vivo desde el fotograma monitoreado de Programa, Previo o entrada; los fotogramas simulados se marcan como SIMULADO.",
+      scopeSession: "Sesión de monitores",
+      scopeKindsLabel: "Visores seleccionados",
+      scopeSplit: "División vídeo/visores",
+      scopeSplitOff: "Desactivada",
+      scopeSplitHorizontal: "Lado a lado",
+      scopeSplitVertical: "Apilada",
+      scopeVideoShare: "Proporción de vídeo (puntos base)",
+      scopeSplitSummary: "Vídeo {video} · visores {scope}",
+      scopeCadence: "Cadencia de análisis (cuadros)",
+      scopeApply: "Aplicar visores",
+      scopeReset: "Restablecer borrador",
+      scopeSaved: "Sin cambios pendientes",
+      scopeInvalid: "Introduzca una cadencia de 1 a 3.600 cuadros y una proporción de vídeo de 1 a 9.999 puntos base.",
+      scopeNoSelection: "No hay visores seleccionados.",
+      scopeInputOption: "{number}: {name}",
+      scopeMissingInput: "Entrada {input}",
+      scopeReportMeta: "{active} · cuadro {frame} · secuencia {sequence}",
+      commandScopeMonitor: "Configurar visores",
       preview: "Previo",
       previewHint: "(toque una entrada para ponerla en Previo)",
       previewBus: "Bus de Previo",
@@ -1615,7 +1679,11 @@
     programMonitorState: $("program-monitor-state"), previewMonitorState: $("preview-monitor-state"),
     scopeCanvases: { waveform: $("scope-waveform"), parade: $("scope-parade"),
       vectorscope: $("scope-vectorscope"), histogram: $("scope-histogram") },
-    scopeNote: $("scope-note"),
+    scopePoint: $("scope-point"), scopeKinds: [...document.querySelectorAll("input[name='scope-kind']")],
+    scopeSplit: $("scope-split"), scopeVideoShare: $("scope-video-share"),
+    scopeSplitSummary: $("scope-split-summary"), scopeCadence: $("scope-cadence"),
+    scopeApply: $("scope-apply"), scopeReset: $("scope-reset"), whyScopes: $("why-scopes"),
+    scopePanels: $("scope-panels"), scopeNote: $("scope-note"),
     cut: $("cut"), auto: $("auto"), autoKind: $("auto-kind"), ftb: $("ftb"), ftbState: $("ftb-state"),
     tbar: $("tbar"), tbarPosition: $("tbar-position"),
     kindChoices: $("kind-choices"), durationChoices: $("duration-choices"),
@@ -1721,6 +1789,8 @@
     stingers: [], titles: new Map(), overlays: [],
     // Monitor-frame part assembly per tap and the last frame shown.
     monitorAssemblers: new Map(), monitorSeen: new Map(),
+    // Persisted scope monitor session (Protocols 2.192/2.193).
+    scopeMonitor: null,
     // Media lists (IN-006) by input: see parseMediaList.
     mediaLists: new Map(),
     // Project scene layouts by scene id (keyed by layout_scenes and
@@ -1746,13 +1816,17 @@
     sync: [], syncAt: 0, syncSequence: -1,
     // `health_status` (Protocol 2.110 on the Web): HEALTH.parse's reading.
     health: null, healthAt: 0, healthSequence: -1,
+    // `scope_report` (Protocol 2.193 on the Web): newest report and sequence.
+    scope: null, scopeAt: 0, scopeSequence: -1,
   };
   // Alert actions this page sent and has not seen answered:
   // request_id -> { rule, label }.
   const alertsSent = new Map();
   // Per-channel peak hold and CLIP lamp: { holdDb, holdAt, clipAt }.
   let meterHolds = [];
-  let scopePoint = store.getItem("freemix.operator.scopePoint") === "preview" ? "preview" : "program";
+  // Scope monitor session draft and the last replicated session it follows.
+  let scopeDraft = null;
+  let scopeLoaded = null;
   const choice = {
     kind: store.getItem("freemix.operator.kind") || "fade",
     durationMs: Number(store.getItem("freemix.operator.duration")) || 1000,
@@ -1862,48 +1936,114 @@
     if (at !== end || bytes[end] !== 0 || bytes[end + 7] !== 1) throw new Error("invalid monitor end marker");
     return out;
   }
-  // ---- Live scope analysis (SW-010) begin ----
-  // Mirrors fm-scopes' 64-bin BT.709 limited-range analysis: luma waveform
-  // [level][horizontal], RGB parade planes, U/V vectorscope, and luma/RGB
-  // histograms. Pure pixel analysis so the daemon's tests can compare it
-  // under Node.js against the Rust reference functions.
-  const SCOPES = (() => {
+  // ---- Scope monitor settings and report codec (SW-010) begin ----
+  // Mirrors fm-types' canonical ScopeMonitorSettings token and the
+  // Protocol 2.193 scope_report grids: fixed 64-bin 16-bit big-endian
+  // counts carried as unpadded base64url. The daemon's tests run this
+  // block under Node.js against values the Rust codec renders.
+  const SCOPE_MONITOR = (() => {
     const BINS = 64;
-    function clamp(value) { return value < 0 ? 0 : value > 255 ? 255 : value; }
-    function analyse(rgba, width, height) {
-      const waveform = new Uint32Array(BINS * BINS);
-      const parade = [new Uint32Array(BINS * BINS), new Uint32Array(BINS * BINS), new Uint32Array(BINS * BINS)];
-      const vectorscope = new Uint32Array(BINS * BINS);
-      const histogram = [new Uint32Array(BINS), new Uint32Array(BINS), new Uint32Array(BINS), new Uint32Array(BINS)];
-      for (let y = 0; y < height; y += 1) {
-        for (let x = 0; x < width; x += 1) {
-          const at = (y * width + x) * 4;
-          const red = rgba[at], green = rgba[at + 1], blue = rgba[at + 2];
-          const bx = Math.floor(x * BINS / width);
-          const luma = clamp(16 + ((47 * red + 157 * green + 16 * blue + 128) >> 8));
-          const u = clamp(128 + ((-26 * red - 86 * green + 112 * blue + 128) >> 8));
-          const v = clamp(128 + ((112 * red - 102 * green - 10 * blue + 128) >> 8));
-          const lumaBin = Math.floor(luma * BINS / 256);
-          waveform[lumaBin * BINS + bx] += 1;
-          const channels = [red, green, blue];
-          for (let c = 0; c < 3; c += 1) {
-            const bin = Math.floor(channels[c] * BINS / 256);
-            parade[c][bin * BINS + bx] += 1;
-          }
-          const ub = Math.floor(u * BINS / 256);
-          const vb = Math.floor(v * BINS / 256);
-          vectorscope[vb * BINS + ub] += 1;
-          histogram[0][lumaBin] += 1;
-          histogram[1][Math.floor(red * BINS / 256)] += 1;
-          histogram[2][Math.floor(green * BINS / 256)] += 1;
-          histogram[3][Math.floor(blue * BINS / 256)] += 1;
-        }
-      }
-      return { waveform, parade, vectorscope, histogram };
+    const KINDS = ["waveform", "parade", "vectorscope", "histogram"];
+    const CELLS = { waveform: BINS * BINS, parade: 3 * BINS * BINS, vectorscope: BINS * BINS,
+      histogram: 4 * BINS };
+    const MAX_INPUT = (1n << 128n) - 1n;
+    function parsePoint(value) {
+      if (value === "program" || value === "preview") return value;
+      if (typeof value !== "string" || !/^input:[1-9][0-9]*$/.test(value)) return null;
+      try {
+        if (BigInt(value.slice(6)) > MAX_INPUT) return null;
+      } catch (error) { return null; }
+      return value;
     }
-    return { BINS, analyse };
+    function parseScopes(token) {
+      const scopes = [false, false, false, false];
+      if (token === "-") return scopes;
+      let next = 0;
+      for (const kind of token.split(",")) {
+        const index = KINDS.indexOf(kind);
+        if (index < next) return null;
+        scopes[index] = true;
+        next = index + 1;
+      }
+      return scopes;
+    }
+    function parseSplit(token) {
+      if (token === "-") return null;
+      const parts = token.split(":");
+      if (parts.length !== 3 || (parts[0] !== "horizontal" && parts[0] !== "vertical")) return null;
+      if (!/^[1-9][0-9]*$/.test(parts[1]) || !/^[1-9][0-9]*$/.test(parts[2])) return null;
+      const video = Number(parts[1]), scope = Number(parts[2]);
+      if (video > 65535 || scope > 65535 || video + scope !== 10000) return null;
+      return { orientation: parts[0], video_basis_points: video, scope_basis_points: scope };
+    }
+    function splitToken(split) {
+      if (split === null) return "-";
+      if (typeof split !== "object") return null;
+      const { orientation, video_basis_points: video, scope_basis_points: scope } = split;
+      if ((orientation !== "horizontal" && orientation !== "vertical")
+        || !Number.isInteger(video) || !Number.isInteger(scope)
+        || video < 1 || video > 9999 || scope < 1 || scope > 9999 || video + scope !== 10000) return null;
+      return orientation + ":" + video + ":" + scope;
+    }
+    function validScopes(scopes) {
+      return Array.isArray(scopes) && scopes.length === 4 && scopes.every((selected) => typeof selected === "boolean");
+    }
+    function formatSettings(settings) {
+      if (!settings || typeof settings !== "object") return null;
+      if (parsePoint(settings.point) === null || !validScopes(settings.scopes)) return null;
+      if (!Number.isInteger(settings.cadence_frames) || settings.cadence_frames < 1 || settings.cadence_frames > 3600) return null;
+      const split = settings.split === undefined ? "-" : splitToken(settings.split);
+      if (split === null) return null;
+      const kinds = KINDS.filter((kind, index) => settings.scopes[index]);
+      return settings.point + ";" + (kinds.length ? kinds.join(",") : "-") + ";" + split + ";" + settings.cadence_frames;
+    }
+    function parseSettings(value) {
+      if (typeof value !== "string") return null;
+      const parts = value.split(";");
+      if (parts.length !== 4) return null;
+      const point = parsePoint(parts[0]);
+      const scopes = parseScopes(parts[1]);
+      const split = parseSplit(parts[2]);
+      if (point === null || scopes === null) return null;
+      if (parts[2] !== "-" && split === null) return null;
+      if (!/^[1-9][0-9]*$/.test(parts[3])) return null;
+      const cadence = Number(parts[3]);
+      if (!Number.isInteger(cadence) || cadence < 1 || cadence > 3600) return null;
+      const settings = { point, scopes, split, cadence_frames: cadence };
+      return formatSettings(settings) === value ? settings : null;
+    }
+    function encodeBase64Url(bytes) {
+      let text = "";
+      for (let at = 0; at < bytes.length; at += 0x8000) {
+        text += String.fromCharCode.apply(null, bytes.subarray(at, at + 0x8000));
+      }
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function decodeGrid(value, cells) {
+      if (value === "-") return null;
+      if (typeof value !== "string" || value.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(value)) {
+        throw new Error("malformed scope grid");
+      }
+      const decode = value.replace(/-/g, "+").replace(/_/g, "/");
+      let raw;
+      try {
+        raw = atob(decode + "===".slice((decode.length + 3) % 4));
+      } catch (error) {
+        throw new Error("malformed scope grid");
+      }
+      const bytes = new Uint8Array(raw.length);
+      for (let at = 0; at < raw.length; at += 1) bytes[at] = raw.charCodeAt(at);
+      if (encodeBase64Url(bytes) !== value) throw new Error("non-canonical scope grid");
+      if (bytes.length !== cells * 2) throw new Error("wrong scope grid size");
+      const grid = new Uint16Array(cells);
+      for (let index = 0; index < cells; index += 1) {
+        grid[index] = (bytes[index * 2] << 8) | bytes[index * 2 + 1];
+      }
+      return grid;
+    }
+    return { KINDS, CELLS, parseSettings, formatSettings, decodeGrid };
   })();
-  // ---- Live scope analysis (SW-010) end ----
+  // ---- Scope monitor settings and report codec (SW-010) end ----
   function rgb(red, green, blue) { return (red << 16) | (green << 8) | blue; }
   function fillScopeImage(canvas, pixel) {
     const width = canvas.width, height = canvas.height;
@@ -1940,7 +2080,14 @@
     });
   }
   function paintParade(result, canvas) {
-    const peaks = result.parade.map((plane) => plane.reduce((peak, value) => Math.max(peak, value), 0));
+    const plane = 64 * 64;
+    const peaks = [0, 1, 2].map((channel) => {
+      let peak = 0;
+      for (let index = channel * plane; index < (channel + 1) * plane; index += 1) {
+        peak = Math.max(peak, result.parade[index]);
+      }
+      return peak;
+    });
     const starts = [0, 85, 170], ends = [85, 170, 256];
     fillScopeImage(canvas, (x, y) => {
       const edge = x === 0 || y === 0 || x === 255 || y === 191;
@@ -1951,7 +2098,7 @@
         const local = Math.min(Math.max(x - start, 0), span - 1);
         const bx = Math.floor(local * 64 / span);
         const level = Math.floor((191 - y) * 64 / 192);
-        const count = result.parade[channel][level * 64 + bx];
+        const count = result.parade[channel * plane + level * 64 + bx];
         if (count > 0) {
           const intensity = 64 + Math.floor(Math.min(count, peaks[channel]) * 191 / peaks[channel]);
           if (channel === 0) return rgb(intensity, Math.floor(intensity / 4), Math.floor(intensity / 5));
@@ -1983,7 +2130,11 @@
     });
   }
   function paintHistogram(result, canvas) {
-    const peaks = result.histogram.map((plane) => plane.reduce((peak, value) => Math.max(peak, value), 0));
+    const peaks = [0, 1, 2, 3].map((channel) => {
+      let peak = 0;
+      for (let bin = 0; bin < 64; bin += 1) peak = Math.max(peak, result.histogram[channel * 64 + bin]);
+      return peak;
+    });
     const colors = [rgb(225, 225, 225), rgb(255, 90, 90), rgb(90, 255, 130), rgb(110, 160, 255)];
     fillScopeImage(canvas, (x, y) => {
       const edge = x === 0 || y === 0 || x === 255 || y === 191;
@@ -1991,7 +2142,7 @@
         const channel = Math.min(3, Math.floor(x * 4 / 256));
         const start = channel * 64, end = start + 64;
         const bin = Math.floor((x - start) * 64 / (end - start));
-        const count = result.histogram[channel][bin];
+        const count = result.histogram[channel * 64 + bin];
         if (peaks[channel] > 0 && count > 0) {
           const bar = Math.min(190, Math.floor(count * 192 / peaks[channel]));
           if (191 - y <= bar) return colors[channel];
@@ -2000,32 +2151,140 @@
       return edge ? rgb(60, 60, 70) : rgb(14, 14, 18);
     });
   }
+  function copyScopeSettings(settings) {
+    return {
+      point: settings.point,
+      scopes: settings.scopes.slice(),
+      split: settings.split ? { orientation: settings.split.orientation,
+        video_basis_points: settings.split.video_basis_points,
+        scope_basis_points: settings.split.scope_basis_points } : null,
+      cadence_frames: settings.cadence_frames,
+    };
+  }
+  function sameScopeSettings(left, right) {
+    if (!left || !right) return left === right;
+    if (left.point !== right.point || left.cadence_frames !== right.cadence_frames) return false;
+    for (let index = 0; index < 4; index += 1) {
+      if (left.scopes[index] !== right.scopes[index]) return false;
+    }
+    if (Boolean(left.split) !== Boolean(right.split)) return false;
+    return !left.split || (left.split.orientation === right.split.orientation
+      && left.split.video_basis_points === right.split.video_basis_points
+      && left.split.scope_basis_points === right.split.scope_basis_points);
+  }
+  function syncScopeSettings(incoming) {
+    const next = copyScopeSettings(incoming);
+    if (!scopeLoaded || !sameScopeSettings(scopeLoaded, next)) {
+      if (!scopeLoaded || (scopeDraft && sameScopeSettings(scopeDraft, scopeLoaded))) {
+        scopeDraft = copyScopeSettings(next);
+      }
+      scopeLoaded = copyScopeSettings(next);
+    }
+    show.scopeMonitor = next;
+  }
+  function scopePointText(point) {
+    if (point === "program") return tr("programMonitor");
+    if (point === "preview") return tr("previewMonitor");
+    const id = point.startsWith("input:") ? point.slice("input:".length) : point;
+    const input = show.inputs.find((candidate) => candidate.id === id);
+    return input ? input.label : tr("scopeMissingInput", { input: id });
+  }
   function paintScopes() {
     const canvases = ui.scopeCanvases;
+    const figures = [...ui.scopePanels.children];
     const clear = () => {
       for (const canvas of Object.values(canvases)) {
         canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
       }
     };
     if (link.phase !== "live") {
+      for (const figure of figures) figure.hidden = false;
       clear();
       ui.scopeNote.textContent = tr("notLive");
       return;
     }
-    const seen = show.monitorSeen.get(scopePoint);
-    const point = tr(scopePoint === "program" ? "programMonitor" : "previewMonitor");
-    if (!seen || !seen.pixels) {
+    const report = telemetry.scope;
+    const active = report ? report.settings : show.scopeMonitor;
+    if (!active) {
+      for (const figure of figures) figure.hidden = false;
       clear();
-      ui.scopeNote.textContent = tr("scopeWaiting", { point });
+      ui.scopeNote.textContent = tr("notLive");
       return;
     }
-    const result = SCOPES.analyse(seen.pixels, seen.width, seen.height);
-    paintWaveform(result, canvases.waveform);
-    paintParade(result, canvases.parade);
-    paintVectorscope(result, canvases.vectorscope);
-    paintHistogram(result, canvases.histogram);
-    const origin = seen.origin === "simulated" ? tr("monitorSimulated") : tr("monitorNative");
-    ui.scopeNote.textContent = tr("scopeActive", { point, origin });
+    for (const [index, figure] of figures.entries()) figure.hidden = !active.scopes[index];
+    if (!active.scopes.some(Boolean)) {
+      clear();
+      ui.scopeNote.textContent = tr("scopeNoSelection");
+      return;
+    }
+    if (!report) {
+      clear();
+      ui.scopeNote.textContent = tr("scopeWaiting", { point: scopePointText(active.point) });
+      return;
+    }
+    const painted = [
+      [0, report.waveform, canvases.waveform, paintWaveform],
+      [1, report.parade, canvases.parade, paintParade],
+      [2, report.vectorscope, canvases.vectorscope, paintVectorscope],
+      [3, report.histogram, canvases.histogram, paintHistogram],
+    ];
+    for (const [index, grid, canvas, paint] of painted) {
+      if (report.settings.scopes[index] && grid) paint(report, canvas);
+      else canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+    }
+    const point = scopePointText(report.settings.point);
+    const origin = report.origin === "simulated" ? tr("monitorSimulated") : tr("monitorNative");
+    const activeText = tr("scopeActive", { point, origin });
+    ui.scopeNote.textContent = tr("scopeReportMeta", { active: activeText, frame: report.frame, sequence: report.sequence });
+  }
+  function renderScopes() {
+    const live = link.phase === "live";
+    const reason = sectionReason("edit");
+    const settings = scopeDraft || show.scopeMonitor;
+    const pointIds = ["program", "preview"];
+    if (live) for (const input of show.inputs) pointIds.push("input:" + input.id);
+    if (settings && settings.point.startsWith("input:") && !pointIds.includes(settings.point)) {
+      pointIds.push(settings.point);
+    }
+    syncChildren(ui.scopePoint, pointIds, () => document.createElement("option"), (option, id) => {
+      if (id === "program" || id === "preview") {
+        option.textContent = tr(id === "program" ? "programMonitor" : "previewMonitor");
+      } else {
+        const inputId = id.slice("input:".length);
+        const at = show.inputs.findIndex((candidate) => candidate.id === inputId);
+        option.textContent = at >= 0
+          ? tr("scopeInputOption", { number: at + 1, name: show.inputs[at].label })
+          : tr("scopeMissingInput", { input: inputId });
+      }
+      option.value = id;
+    });
+    ui.scopePoint.value = settings ? settings.point : "program";
+    ui.scopePoint.disabled = !live || Boolean(reason);
+    for (const [index, checkbox] of ui.scopeKinds.entries()) {
+      checkbox.checked = settings ? settings.scopes[index] : true;
+      checkbox.disabled = !live || Boolean(reason);
+    }
+    ui.scopeSplit.value = settings && settings.split ? settings.split.orientation : "off";
+    ui.scopeSplit.disabled = !live || Boolean(reason);
+    const split = settings ? settings.split : null;
+    if (document.activeElement !== ui.scopeVideoShare) {
+      ui.scopeVideoShare.value = split ? String(split.video_basis_points) : "6000";
+    }
+    ui.scopeVideoShare.disabled = !live || Boolean(reason) || !split;
+    ui.scopeSplitSummary.textContent = split && Number.isInteger(split.video_basis_points)
+      ? tr("scopeSplitSummary", { video: split.video_basis_points, scope: split.scope_basis_points }) : "";
+    if (document.activeElement !== ui.scopeCadence) {
+      ui.scopeCadence.value = settings ? String(settings.cadence_frames) : "1";
+    }
+    ui.scopeCadence.disabled = !live || Boolean(reason);
+    const valid = settings ? SCOPE_MONITOR.formatSettings(settings) !== null : false;
+    const dirty = Boolean(scopeDraft && scopeLoaded && !sameScopeSettings(scopeDraft, scopeLoaded));
+    const why = !live ? tr("notLive")
+      : reason || (scopeDraft && !valid ? tr("scopeInvalid") : "");
+    ui.whyScopes.textContent = why;
+    setDisabled(ui.scopeApply, why || (scopeDraft && !valid ? tr("scopeInvalid") : "") || (!dirty ? tr("scopeSaved") : ""));
+    setDisabled(ui.scopeReset, reason || (!dirty ? tr("scopeSaved") : ""));
+    paintScopes();
   }
 
   function monitorTarget(tap) {
@@ -2096,10 +2355,9 @@
     target.canvas.getContext("2d").putImageData(new ImageData(pixels, width, height), 0, 0);
     show.monitorSeen.set(tap, {
       origin: required(record, "origin"), sequence: required(record, "sequence"),
-      width, height, pixels,
+      width, height,
     });
     paintMonitorState();
-    if (tap === scopePoint) paintScopes();
   }
 
   // `id~name~category:color:paused:closed:offline`, comma separated.
@@ -2676,6 +2934,12 @@
     telemetry.health = null;
     telemetry.healthAt = 0;
     telemetry.healthSequence = -1;
+    telemetry.scope = null;
+    telemetry.scopeAt = 0;
+    telemetry.scopeSequence = -1;
+    show.scopeMonitor = null;
+    scopeDraft = null;
+    scopeLoaded = null;
     meterHolds = [];
   }
   // What `receive` returns for a lossy status record.
@@ -2734,6 +2998,13 @@
         show.stingers = parseStingers(required(record, "stingers"));
         show.overlays = parseOverlays(required(record, "desired_overlays"));
         show.titles = parseTitleSummaries(required(record, "titles"));
+        const scopeMonitor = SCOPE_MONITOR.parseSettings(required(record, "scope_monitor"));
+        if (!scopeMonitor) throw new Error("malformed scope monitor");
+        scopeDraft = null;
+        scopeLoaded = null;
+        telemetry.scope = null;
+        telemetry.scopeSequence = -1;
+        syncScopeSettings(scopeMonitor);
         clearMonitors();
         // Its `shortcut_state` and `media_list_state` records follow it.
         show.shortcuts = [];
@@ -2827,6 +3098,36 @@
           link.nextHeartbeat = Date.now() + HEARTBEAT_INTERVAL_MS;
         }
         return;
+      case "scope_report": {
+        const sequence = freshLossy(record, telemetry.scopeSequence);
+        if (sequence < 0) return LOSSY;
+        const settings = SCOPE_MONITOR.parseSettings(required(record, "settings"));
+        if (!settings) throw new Error("malformed scope report settings");
+        const origin = required(record, "origin");
+        if (origin !== "simulated" && origin !== "native") throw new Error("malformed scope report origin");
+        const frame = Number(required(record, "frame"));
+        if (!Number.isSafeInteger(frame) || frame < 0) throw new Error("malformed scope report frame");
+        const grid = (name, selected, cells) => {
+          const value = required(record, name);
+          if (!selected) {
+            if (value !== "-") throw new Error("unexpected scope report grid");
+            return null;
+          }
+          if (value === "-") throw new Error("missing scope report grid");
+          return SCOPE_MONITOR.decodeGrid(value, cells);
+        };
+        telemetry.scope = {
+          sequence, frame, origin, settings,
+          waveform: grid("waveform", settings.scopes[0], SCOPE_MONITOR.CELLS.waveform),
+          parade: grid("parade", settings.scopes[1], SCOPE_MONITOR.CELLS.parade),
+          vectorscope: grid("vectorscope", settings.scopes[2], SCOPE_MONITOR.CELLS.vectorscope),
+          histogram: grid("histogram", settings.scopes[3], SCOPE_MONITOR.CELLS.histogram),
+        };
+        telemetry.scopeSequence = sequence;
+        telemetry.scopeAt = Date.now();
+        paintScopes();
+        return LOSSY;
+      }
       case "monitor_frame":
         acceptMonitorFrame(record);
         return LOSSY;
@@ -2999,6 +3300,10 @@
       // A group solo re-solos its members; resynchronize so a mute never
       // writes back a stale solo.
       closeSocket();
+    } else if (name === "scope_monitor_changed") {
+      const settings = SCOPE_MONITOR.parseSettings(required(record, "settings"));
+      if (!settings) throw new Error("malformed scope monitor");
+      syncScopeSettings(settings);
     } else if (name === "scene_layout_changed") {
       const scene = required(record, "scene");
       const layer = required(record, "layer");
@@ -3238,7 +3543,7 @@
     ui.setupPanel.hidden = link.phase !== "idle" && link.phase !== "stopped";
     renderPairing();
     paintMonitorState();
-    paintScopes();
+    renderScopes();
     ui.status.textContent = statusText() + (lastNote && Date.now() - lastNoteAt < 8000 ? " · " + lastNote : "");
 
     const ids = live ? show.inputs.map((input) => input.id) : [];
@@ -5290,15 +5595,55 @@
     store.setItem("freemix.operator.titleChannel", String(titleChannel));
     render();
   });
-  for (const radio of document.querySelectorAll("input[name='scope-point']")) {
-    radio.checked = radio.value === scopePoint;
-    radio.addEventListener("change", () => {
-      if (!radio.checked) return;
-      scopePoint = radio.value === "preview" ? "preview" : "program";
-      store.setItem("freemix.operator.scopePoint", scopePoint);
-      paintScopes();
+  ui.scopePoint.addEventListener("change", () => {
+    if (!scopeDraft) return;
+    scopeDraft.point = ui.scopePoint.value;
+    renderScopes();
+  });
+  for (const [index, checkbox] of ui.scopeKinds.entries()) {
+    checkbox.addEventListener("change", () => {
+      if (!scopeDraft) return;
+      scopeDraft.scopes[index] = checkbox.checked;
+      renderScopes();
     });
   }
+  ui.scopeSplit.addEventListener("change", () => {
+    if (!scopeDraft) return;
+    const mode = ui.scopeSplit.value;
+    if (mode === "off") scopeDraft.split = null;
+    else {
+      const video = scopeDraft.split ? scopeDraft.split.video_basis_points : 6000;
+      scopeDraft.split = {
+        orientation: mode === "vertical" ? "vertical" : "horizontal",
+        video_basis_points: video,
+        scope_basis_points: 10000 - video,
+      };
+    }
+    renderScopes();
+  });
+  ui.scopeVideoShare.addEventListener("input", () => {
+    if (!scopeDraft || !scopeDraft.split) return;
+    const video = Number(ui.scopeVideoShare.value);
+    scopeDraft.split.video_basis_points = video;
+    scopeDraft.split.scope_basis_points = 10000 - video;
+    renderScopes();
+  });
+  ui.scopeCadence.addEventListener("input", () => {
+    if (!scopeDraft) return;
+    scopeDraft.cadence_frames = Number(ui.scopeCadence.value);
+    renderScopes();
+  });
+  ui.scopeApply.addEventListener("click", () => {
+    if (!scopeDraft || gate("edit")) return;
+    const token = SCOPE_MONITOR.formatSettings(scopeDraft);
+    if (!token) { renderScopes(); return; }
+    sendCommand(tr("commandScopeMonitor"), [["payload", "set_scope_monitor"], ["settings", token]]);
+  });
+  ui.scopeReset.addEventListener("click", () => {
+    if (!scopeLoaded || gate("edit")) return;
+    scopeDraft = copyScopeSettings(scopeLoaded);
+    renderScopes();
+  });
   ui.cut.addEventListener("click", cut);
   ui.auto.addEventListener("click", auto);
   ui.ftb.addEventListener("click", fadeToBlack);
