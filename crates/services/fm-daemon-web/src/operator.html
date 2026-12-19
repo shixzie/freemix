@@ -58,6 +58,7 @@
   .take button { min-height: 72px; font-size: 1.35rem; letter-spacing: .06em; }
   #tbar { flex: 1 1 8rem; min-height: 44px; accent-color: #f0f0f0; }
   #cut { background: #3a0d12; border-color: #ff6b7a; }
+  #cut[data-confirm="1"] { background: #4a2608; border-color: #ffb347; }
   #auto { background: #10301a; border-color: #6fe08d; }
   fieldset { border: 0; padding: 0; margin: .6rem 0 0; }
   legend { font-size: .85rem; color: var(--muted); margin-bottom: .35rem; padding: 0; }
@@ -304,9 +305,14 @@
 
   <section class="fit" aria-labelledby="graphics-heading">
     <h2 id="graphics-heading" data-i18n="graphics">Overlays and Stingers</h2>
-    <div id="overlay-buttons" class="bus" role="group" data-i18n-label="overlaysLabel" aria-label="Overlay channels"></div>
+    <div id="overlay-buttons" class="bus" role="group" data-i18n-label="overlaysLabel" aria-label="Overlays"></div>
     <div id="stinger-buttons" class="bus" role="group" data-i18n-label="stingersLabel" aria-label="Stingers"></div>
-    <p id="no-graphics" class="why" hidden style="color:var(--muted)" data-i18n="noGraphics">This show has no overlays or stingers.</p>
+    <div class="row" style="margin-top:.6rem">
+      <label class="name" for="title-channel" data-i18n="titleChannel">Title take channel</label>
+      <select id="title-channel" aria-label="Overlay channel for taking titles"></select>
+    </div>
+    <div id="title-buttons" class="bus" role="group" data-i18n-label="titlesLabel" aria-label="Titles"></div>
+    <p id="no-graphics" class="why" hidden style="color:var(--muted)" data-i18n="noGraphics">This show has no overlays, stingers, or titles.</p>
     <p id="why-graphics" class="why" aria-live="polite"></p>
   </section>
 
@@ -726,7 +732,7 @@
       graphics: "Overlays and Stingers",
       overlaysLabel: "Overlays",
       stingersLabel: "Stingers",
-      noGraphics: "This show has no overlays or stingers.",
+      noGraphics: "This show has no overlays, stingers, or titles.",
       overlayOnKey: "Overlay {channel} ON",
       overlayOffKey: "Overlay {channel} OFF",
       overlayOnLabel: "Take overlay {channel} on air",
@@ -738,6 +744,21 @@
       commandStinger: "Stinger {slot}",
       stingerNotReady: "This Stinger is not ready",
       overlayNoSource: "This overlay has no source",
+      titleChannel: "Title take channel",
+      titleChannelLabel: "Overlay channel for taking titles",
+      overlayOption: "Overlay {channel}",
+      titlesLabel: "Titles",
+      titleFallback: "Title {input}",
+      titleTakeKey: "Take {name}",
+      titleOffKey: "Off {name}",
+      titleTakeLabel: "Take {name} on air on overlay {channel}",
+      titleOffLabel: "Take {name} off air",
+      commandTitleTake: "Take {name} on air",
+      commandTitleOff: "Take {name} off air",
+      titleLoading: "Waiting for this title's state",
+      confirmCut: "CONFIRM CUT",
+      confirmCutLabel: "Press Cut again to cut Preview to Program",
+      cutLabel: "Cut Preview to Program",
       shortcutDisabled: "This shortcut is disabled",
       shortcutOff: "Off",
       fireShortcut: "Fire shortcut {name}",
@@ -1146,7 +1167,7 @@
       graphics: "Overlays y Stingers",
       overlaysLabel: "Overlays",
       stingersLabel: "Stingers",
-      noGraphics: "Este show no tiene overlays ni stingers.",
+      noGraphics: "Este show no tiene overlays, stingers ni títulos.",
       overlayOnKey: "Overlay {channel} TOMAR",
       overlayOffKey: "Overlay {channel} RETIRAR",
       overlayOnLabel: "Tomar el overlay {channel} al aire",
@@ -1158,6 +1179,21 @@
       commandStinger: "Stinger {slot}",
       stingerNotReady: "Este Stinger no está listo",
       overlayNoSource: "Este overlay no tiene fuente",
+      titleChannel: "Canal de título",
+      titleChannelLabel: "Canal de overlay para poner títulos al aire",
+      overlayOption: "Overlay {channel}",
+      titlesLabel: "Títulos",
+      titleFallback: "Título {input}",
+      titleTakeKey: "Tomar {name}",
+      titleOffKey: "Retirar {name}",
+      titleTakeLabel: "Poner {name} al aire en el overlay {channel}",
+      titleOffLabel: "Quitar {name} de Programa",
+      commandTitleTake: "{name} al aire",
+      commandTitleOff: "Quitar {name}",
+      titleLoading: "Esperando el estado de este título",
+      confirmCut: "CONFIRMAR CORTE",
+      confirmCutLabel: "Pulse Corte otra vez para pasar Previo a Programa",
+      cutLabel: "Cortar Previo a Programa",
       shortcutDisabled: "Este atajo está desactivado",
       shortcutOff: "Desactivado",
       fireShortcut: "Disparar el atajo {name}",
@@ -1455,6 +1491,7 @@
     auxBuses: $("aux-buses"),
     shortcuts: $("shortcut-buttons"), noShortcuts: $("no-shortcuts"), whyShortcuts: $("why-shortcuts"),
     overlays: $("overlay-buttons"), stingers: $("stinger-buttons"),
+    titles: $("title-buttons"), titleChannel: $("title-channel"),
     noGraphics: $("no-graphics"), whyGraphics: $("why-graphics"),
     selectBus: $("select-bus"), selectedNote: $("selected-note"),
     whyProgram: $("why-program"), whyPreview: $("why-preview"), whyTransition: $("why-transition"), whyOutputs: $("why-outputs"),
@@ -1545,9 +1582,10 @@
     strips: new Map(), recordings: [false, false], streams: [],
     // Project shortcuts (RC-004), in project order: { id, name, enabled, action }.
     shortcuts: [],
-    // Configured Stingers and the desired overlay channel states:
-    // { slot, media, ready } and { channel, source, active }.
-    stingers: [], overlays: [],
+    // Configured Stingers, titles (from snapshot summaries and title_state),
+    // and desired overlay channel states: { slot, media, ready },
+    // { id, name, fieldRevision, phase, shown, ready }, and { channel, source, active }.
+    stingers: [], titles: new Map(), overlays: [],
     // Media lists (IN-006) by input: see parseMediaList.
     mediaLists: new Map(),
   };
@@ -1583,6 +1621,10 @@
   let tbarDragging = false;
   let tbarLastSent = 0;
   let tbarPendingStart = false;
+  let titleChannel = Number(store.getItem("freemix.operator.titleChannel")) || 1;
+  if (!Number.isInteger(titleChannel) || titleChannel < 1 || titleChannel > 8) titleChannel = 1;
+  const CUT_CONFIRM_MS = 2500;
+  let cutArmedUntil = 0;
   if (!TRANSITIONS.some(([token]) => token === choice.kind)) choice.kind = "fade";
   if (!DURATIONS_MS.includes(choice.durationMs)) choice.durationMs = 1000;
   // Commands this page sent and has not seen resolve: id -> label.
@@ -1641,6 +1683,20 @@
         offline: lifecycle[3] === "1" || (lifecycle[4] !== undefined && lifecycle[4] !== "-"),
       };
     });
+  }
+  // Title summaries (`titles`): `<input>:<field_revision>`, comma separated;
+  // the following `title_state` records supply the name and shown state.
+  function parseTitleSummaries(value) {
+    const titles = new Map();
+    if (!value) return titles;
+    for (const entry of value.split(",")) {
+      const parts = entry.split(":");
+      if (parts.length !== 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+        throw new Error("malformed title summary");
+      }
+      titles.set(parts[0], { id: parts[0], name: "", fieldRevision: parts[1], phase: "idle", shown: "none", ready: false });
+    }
+    return titles;
   }
   // Stingers (`stingers`): `slot:input:preload:cut:audio:fallback:readiness`,
   // comma separated.
@@ -2246,6 +2302,7 @@
         show.streams = parseStreams(required(record, "streams"));
         show.stingers = parseStingers(required(record, "stingers"));
         show.overlays = parseOverlays(required(record, "desired_overlays"));
+        show.titles = parseTitleSummaries(required(record, "titles"));
         // Its `shortcut_state` and `media_list_state` records follow it.
         show.shortcuts = [];
         show.mediaLists = new Map();
@@ -2258,6 +2315,17 @@
         link.syncDeadline = 0;
         link.nextHeartbeat = Date.now() + HEARTBEAT_INTERVAL_MS;
         requestWakeLock();
+        return;
+      }
+      case "title_state": {
+        if (link.phase !== "live") return;
+        const title = show.titles.get(required(record, "input"));
+        if (!title) return;
+        title.name = required(record, "name");
+        title.fieldRevision = required(record, "field_revision");
+        title.phase = required(record, "phase");
+        title.shown = record.fields.get("shown") || "none";
+        title.ready = true;
         return;
       }
       case "shortcut_state":
@@ -2427,6 +2495,8 @@
         show.recordings = parseRecordings(required(record, "recordings"));
       }
     } else if (name === "title_changed") {
+      const title = show.titles.get(required(record, "input"));
+      if (title) title.fieldRevision = required(record, "field_revision");
       show.overlays = parseOverlays(required(record, "overlays"));
     } else if (name === "playlist_changed") {
       // A playlist take moves Program too.
@@ -2448,6 +2518,7 @@
     } else if (name === "input_removed") {
       const id = required(record, "input");
       show.inputs = show.inputs.filter((candidate) => candidate.id !== id);
+      show.titles.delete(id);
       show.strips.delete(id);
       show.mediaLists.delete(id);
       fxForget(id);
@@ -2512,6 +2583,10 @@
 
   function tick() {
     const now = Date.now();
+    if (cutArmedUntil && now >= cutArmedUntil) {
+      cutArmedUntil = 0;
+      if (link.phase === "live") render();
+    }
     if (muteRetries.some((retry) => now >= retry.deadline)) {
       muteRetries = muteRetries.filter((retry) => now < retry.deadline);
       note(tr("noteMuteGaveUp"));
@@ -2560,6 +2635,15 @@
     if (link.phase !== "live") return tr("notLive");
     if (!link.permissions.includes(PERMISSION.transition)) return tr("permission", { name: PERMISSION.transition });
     return overlay.source ? "" : tr("overlayNoSource");
+  }
+  function titleGate(title) {
+    if (link.phase !== "live") return tr("notLive");
+    if (!link.permissions.includes(PERMISSION.transition)) return tr("permission", { name: PERMISSION.transition });
+    return title.ready ? "" : tr("titleLoading");
+  }
+  function titleOnAir(title) {
+    return title.shown === "air"
+      || show.overlays.some((overlay) => overlay.active && overlay.source === title.id);
   }
   function sectionReason(kind) {
     return link.phase !== "live" ? tr("notLive")
@@ -2738,11 +2822,20 @@
     ui.whyPreview.textContent = sectionReason("preview");
 
     const transitionReason = gate("transition");
+    if (!live || transitionReason) cutArmedUntil = 0;
+    const confirmCut = cutArmedUntil > 0;
     setDisabled(ui.cut, transitionReason);
     setDisabled(ui.auto, transitionReason);
     const kindLabel = tr((TRANSITIONS.find(([token]) => token === choice.kind) || TRANSITIONS[0])[1]);
     const duration = seconds(choice.durationMs, 0);
-    ui.cut.textContent = tr("cut");
+    ui.cut.textContent = tr(confirmCut ? "confirmCut" : "cut");
+    if (confirmCut) {
+      ui.cut.dataset.confirm = "1";
+      ui.cut.setAttribute("aria-label", tr("confirmCutLabel"));
+    } else {
+      delete ui.cut.dataset.confirm;
+      ui.cut.setAttribute("aria-label", tr("cutLabel"));
+    }
     ui.auto.textContent = "AUTO";
     ui.autoKind.textContent = tr("autoKind", { kind: kindLabel, seconds: duration });
     ui.auto.setAttribute("aria-label", tr("autoLabel", { kind: kindLabel, seconds: duration }));
@@ -2861,10 +2954,35 @@
       setDisabled(button, blocked);
       if (!blocked) button.title = hover;
     });
-    ui.noGraphics.hidden = !live || overlayIds.length > 0 || stingerIds.length > 0;
-    ui.whyGraphics.textContent = live && (overlayIds.length > 0 || stingerIds.length > 0)
+    ui.noGraphics.hidden = !live || overlayIds.length > 0 || stingerIds.length > 0 || show.titles.size > 0;
+    ui.whyGraphics.textContent = live && (overlayIds.length > 0 || stingerIds.length > 0 || show.titles.size > 0)
       ? (link.permissions.includes(PERMISSION.transition) ? "" : tr("permission", { name: PERMISSION.transition }))
       : (live ? "" : tr("notLive"));
+
+    for (const option of ui.titleChannel.options) {
+      option.textContent = tr("overlayOption", { channel: Number(option.value) });
+    }
+    ui.titleChannel.value = String(titleChannel);
+    ui.titleChannel.setAttribute("aria-label", tr("titleChannelLabel"));
+    const titleIds = live ? [...show.titles.values()].map((title) => title.id) : [];
+    syncChildren(ui.titles, titleIds, (id) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.setAttribute("aria-describedby", "why-graphics");
+      button.addEventListener("click", () => toggleTitle(id));
+      return button;
+    }, (button, id) => {
+      const title = show.titles.get(id);
+      const name = title.name || tr("titleFallback", { input: id });
+      const onAir = titleOnAir(title);
+      const blocked = titleGate(title);
+      const hover = tr(onAir ? "titleOffLabel" : "titleTakeLabel", { name, channel: titleChannel });
+      button.textContent = tr(onAir ? "titleOffKey" : "titleTakeKey", { name });
+      button.setAttribute("aria-pressed", String(onAir));
+      button.setAttribute("aria-label", blocked || hover);
+      setDisabled(button, blocked);
+      if (!blocked) button.title = hover;
+    });
 
     syncChildren(ui.strips, ids, (id) => {
       const row = document.createElement("div");
@@ -4197,6 +4315,7 @@
 
   // ---- Commands. The server authorizes every command again. ----
   function sendCommand(label, payload, expectedRevision) {
+    cutArmedUntil = 0;
     commandCounter += 1;
     const id = "operator-" + sessionNonce + "-" + commandCounter;
     const fields = [["protocol", PROTOCOL], ["id", id], ["idempotency_key", id]];
@@ -4214,7 +4333,14 @@
   }
   function cut() {
     if (gate("transition")) return;
-    sendCommand(tr("commandCut"), [["payload", "cut"]]);
+    const now = Date.now();
+    if (cutArmedUntil && now < cutArmedUntil) {
+      cutArmedUntil = 0;
+      sendCommand(tr("commandCut"), [["payload", "cut"]]);
+      return;
+    }
+    cutArmedUntil = now + CUT_CONFIRM_MS;
+    render();
   }
   function auto() {
     if (gate("transition")) return;
@@ -4281,6 +4407,19 @@
     if (!stinger || stingerGate(stinger)) return;
     sendCommand(tr("commandStinger", { slot }),
       [["payload", "stinger"], ["slot", String(slot)], ["duration_frames", String(durationFrames())]]);
+  }
+  function toggleTitle(id) {
+    const title = show.titles.get(id);
+    if (!title || titleGate(title)) return;
+    const name = title.name || tr("titleFallback", { input: id });
+    if (titleOnAir(title)) {
+      sendCommand(tr("commandTitleOff", { name }), [["payload", "title_off_air"], ["input", id]]);
+    } else {
+      sendCommand(tr("commandTitleTake", { name, channel: titleChannel }), [
+        ["payload", "title_take"], ["input", id], ["channel", String(titleChannel)],
+        ["base_revision", title.fieldRevision], ["fields", ""],
+      ]);
+    }
   }
   function toggleRecorder(slot) {
     const on = show.recordings[slot - 1];
@@ -4383,6 +4522,16 @@
     store.setItem("freemix.operator.duration", value);
   });
 
+  for (let channel = 1; channel <= 8; channel += 1) {
+    const option = document.createElement("option");
+    option.value = String(channel);
+    ui.titleChannel.append(option);
+  }
+  ui.titleChannel.addEventListener("change", () => {
+    titleChannel = Number(ui.titleChannel.value) || 1;
+    store.setItem("freemix.operator.titleChannel", String(titleChannel));
+    render();
+  });
   ui.cut.addEventListener("click", cut);
   ui.auto.addEventListener("click", auto);
   ui.ftb.addEventListener("click", fadeToBlack);

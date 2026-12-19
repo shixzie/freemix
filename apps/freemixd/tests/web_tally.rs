@@ -1189,6 +1189,8 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "[\"payload\", \"stinger\"], [\"slot\", String(slot)]",
         "[\"payload\", \"overlay_take\"], [\"channel\", String(channel)], [\"source\", overlay.source]",
         "[\"payload\", \"overlay_off\"]",
+        "[\"payload\", \"title_take\"]",
+        "[\"payload\", \"title_off_air\"]",
         "[\"payload\", \"audio_loudness_reset\"], [\"target\", target]",
     ] {
         assert!(page.contains(payload), "{payload}");
@@ -1213,6 +1215,7 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "noAudioStrip: \"Waiting for this input's audio state\"",
         "stingerNotReady: \"This Stinger is not ready\"",
         "overlayNoSource: \"This overlay has no source\"",
+        "titleLoading: \"Waiting for this title's state\"",
         "shortcutDisabled: \"This shortcut is disabled\"",
     ] {
         assert!(page.contains(reason), "{reason}");
@@ -1230,7 +1233,13 @@ fn operator_page_is_served_with_the_tally_security_model() {
         "id=\"shortcut-buttons\"",
         "id=\"overlay-buttons\"",
         "id=\"stinger-buttons\"",
+        "id=\"title-buttons\"",
+        "id=\"title-channel\"",
+        "case \"title_state\":",
+        "parseTitleSummaries",
         "name === \"stinger_slots_changed\"",
+        "confirmCut: \"CONFIRM CUT\"",
+        "cutArmedUntil = now + CUT_CONFIRM_MS",
     ] {
         assert!(page.contains(reason), "{reason}");
     }
