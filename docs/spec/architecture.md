@@ -208,10 +208,9 @@ recorded here so the rest of the specification does not read as a promise:
   JavaScript over its WebSocket control transport. There is no `wasm32`
   target, no SPA build, and no WebRTC preview in the shipped web surface.
 - **No `fm-ui-widgets` crate.** Shared view state lives in `fm-ui-model`;
-  `fm-ui-egui` owns the current presentation. The [Rune migration](implementation-roadmap.md#whats-next)
-  keeps the worker (`freemix-studio`'s `worker.rs`), device bindings and
-  supervisor in Studio. Both shells must use the same reducer and intent
-  queue during the transition; Preview, Cut and Fade already use
+  `fm-ui-egui` owns the presentation. The worker (`freemix-studio`'s
+  `worker.rs`), device bindings and supervisor stay in Studio; Preview, Cut
+  and Fade already use
   `fm-ui-model::switching`, Fade to Black and the manual T-bar use
   `fm-ui-model::fade_to_black` and `fm-ui-model::manual_transition`, mixer
   and output models live in `fm-ui-model::mixer` and

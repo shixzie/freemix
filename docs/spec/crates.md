@@ -169,10 +169,9 @@ adapters into narrow registries and owns process lifecycle.
 | `freemix-capture-node` | Per-user-session permission broker and camera/screen/application-audio publisher |
 
 Studio consumes monitor renditions. Keep texture upload local to the selected
-shell. UI crates never link capture card SDKs or FFmpeg. The
-[Rune plan](implementation-roadmap.md#whats-next) moves reusable state into
-`fm-ui-model` and retires `fm-ui-egui` after workflow verification. It adds
-no shared widget crate.
+shell. UI crates never link capture card SDKs or FFmpeg. Reusable state lives
+in `fm-ui-model`; `fm-ui-egui` keeps the presentation. It adds no shared
+widget crate.
 
 ## 9. Dependency direction
 

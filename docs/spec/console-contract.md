@@ -2,9 +2,8 @@
 
 Status: captured baseline for roadmap step 1.2 (2026-12-17)
 
-Scope: the current egui Studio shell (`fm-ui-egui`, `freemix-studio`) and the
-toolkit-free model slices in `fm-ui-model` that a future Rune shell is meant to
-share. This is an inventory of what the source currently does, not a new
+Scope: the native egui Studio shell (`fm-ui-egui`, `freemix-studio`) and the
+toolkit-free model slices in `fm-ui-model` that it shares. This is an inventory of what the source currently does, not a new
 product promise. Where a protocol comment or older prose disagrees with the
 running code, the source classification is recorded here and the disagreement
 is listed under [Current failures and gaps](#8-current-failures-and-gaps).
@@ -876,13 +875,13 @@ and have Spanish entries in `es.rs` (validated by `i18n/tests.rs`).
   and workspace review tests (`workspace/tests.rs` ignored render tests).
   Screenshot captures are manual/ignored, not a CI-enforced pixel baseline.
 
-## 7. Shared fixtures and event sequences for both renderers
+## 7. Shared fixtures and event sequences
 
-The current tree has one renderer (egui) and a future Rune shell is not yet in
-the workspace; the shared contract is the toolkit-free model layer. Any Rune
-renderer must consume the same `ClientModel` snapshots/event sequences, resolve
-the same `StudioIntent`/`ExternalStudioAction` through the shared model types,
-and produce identical `CommandPayload`s via `fm_ui_model`/`studio_intent_payload`.
+The current tree has one renderer (egui); the shared contract is the
+toolkit-free model layer. Shell callers consume the same `ClientModel`
+snapshots/event sequences, resolve the same
+`StudioIntent`/`ExternalStudioAction` through the shared model types, and
+produce identical `CommandPayload`s via `fm_ui_model`/`studio_intent_payload`.
 
 - **`fm-ui-model` switching fixture** (`src/tests.rs`,
   `switching_fixture_is_identical_across_saturation_stale_denial_disconnect_and_resume`):
@@ -927,12 +926,12 @@ and produce identical `CommandPayload`s via `fm_ui_model`/`studio_intent_payload
   scoreboard/crawl, cue/scripts/shortcuts, mixer, lifecycle) and `scenes`
   renders it in every configured variant; `hover_audit` tests cover English and
   Spanish. This is currently egui-only.
-- **Gap for parallel renderers:** only `switching`, `fade_to_black`,
+- **Model coverage gap:** only `switching`, `fade_to_black`,
   `manual_transition`, `command_queue`, `meter_ballistics` and some model types
   (`title_editor`, `input_lifecycle`, etc.) are toolkit-free; the remaining
-  workflows have no shared reducer/fixture equivalent yet (see below). A Rune
-  renderer must add equivalent `fm-ui-model` slices and reuse these fixture
-  event sequences before its behavior can be compared with egui.
+  workflows have no shared reducer/fixture equivalent yet (see below). A
+  future renderer must add equivalent `fm-ui-model` slices and reuse these
+  fixture event sequences before its behavior can be compared with egui.
 
 ## 8. Current failures and gaps
 
@@ -941,7 +940,7 @@ inconsistencies found in this tree, not promises already met.
 
 1. **Shared slices cover switching, Fade-to-Black/manual T-bar, mixer, output,
    monitor, input, overlay, playback, title, cue, script and device-binding
-   workflows; no Rune renderer exists.** `fm-ui-model` owns `switching.rs`,
+   workflows.** `fm-ui-model` owns `switching.rs`,
    `fade_to_black.rs`, `manual_transition.rs`, `mixer.rs`, `output_workflow.rs`,
    `monitor_frames.rs`, `input_workflow.rs`, `overlay_workflow.rs`,
    `playback_workflow.rs`, `title_workflow.rs`, `cue_workflow.rs`,
@@ -963,11 +962,9 @@ inconsistencies found in this tree, not promises already met.
    selected-input resolution use the model tracker/selection helpers. Direct
    glue remains for OS MIDI/HID scanning and byte encoding, keyboard/OSC
    drawing and selection binding, profile preference formatting and all
-   evidence hooks in `fm-ui-egui`/`freemix-studio`. No `rune` dependency or
-   opt-in view exists, and both dependency-tree tests forbid `rune` in
-   `fm-ui-model` and `freemixd`; "identical snapshots and event sequences for
-   both renderers" is therefore only testable today at the model/worker level,
-   not between two actual renderers.
+   evidence hooks in `fm-ui-egui`/`freemix-studio`. Mapping a shared shell
+   boundary to another renderer remains testable at the model/worker level;
+   no second renderer exists.
 2. **Audio permission classification disagrees across docs, authority, UI and
    the new mixer slice.** `fm-protocol/src/audio_mixer.rs` labels strip labels/
    groups/group parent/solo mode/monitor device/strip DSP as "project edit",
@@ -1020,8 +1017,8 @@ inconsistencies found in this tree, not promises already met.
    screenshot writer tests are ignored; `docs/progress` captures span older
    protocol rounds (README notes 2.41–2.67 plus later additions) and simulated
    or synthetic meter feeds rather than current native captures. There is no
-   Rune hover audit or automated pixel diff.
-7. **No additional shared renderer fixtures for the remaining workflows.**
+   automated pixel diff.
+7. **No additional shared model fixtures for the remaining workflows.**
    Switching, Fade-to-Black/manual T-bar, mixer, output_workflow,
    monitor_frames, input_workflow, overlay_workflow, playback_workflow,
    title_workflow, cue_workflow, script_workflow and device_workflow have

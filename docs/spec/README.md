@@ -55,7 +55,7 @@ FreeMix shall:
 | Concern | Baseline decision |
 |---|---|
 | GPU API | `wgpu`, using D3D12 on Windows, Metal on Apple platforms, and Vulkan on Linux |
-| Native studio UI | egui/eframe today, [Rune migration](implementation-roadmap.md#whats-next) planned over the same replicated model |
+| Native studio UI | egui/eframe over the replicated model and shared `fm-ui-model` state |
 | Browser control UI | Server-rendered HTML pages from `freemixd` (operator, tally, titles, live LAN) with inline JavaScript; no Wasm client build |
 | Media interoperability | FFmpeg-backed codec/demux/mux adapter behind narrow Rust traits |
 | Real-time scheduling | Dedicated media threads; no async executor on render/audio hot paths |

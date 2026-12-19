@@ -1,646 +1,306 @@
-# Step-by-step implementation roadmap
-
-[Specification index](README.md)
-
 ## What's next
 
-**Active plan, 2026-12-17.** Keep one production authority and one Studio
-client. Replace Studio's egui/eframe presentation with
-[Anomaly Rune](https://github.com/anomalyco/rune) in stages. Keep the
-daemon's wgpu compositor, audio pipeline, Web pages and current project and
-wire contracts independent of the UI toolkit. The order below supersedes
-the older feature rankings and staffing estimates in this document.
+> **2026-12-18 update: Rune migration cancelled.** The Rune plan is dropped.
+> A headless probe against the pinned fork compiled slower than the current
+> egui Studio in the same 8-vCPU Linux sandbox (check 23.1 s vs 12.0 s, test
+> build 35.2 s vs 21.2 s, release 73.9 s vs 29.1 s) and the native/cross-OS
+> gates remained unproven, so a second shell is not justified for compile
+> time. Keep the egui/eframe Studio shell and continue with the ranked feature
+> list below. The toolkit-free `fm-ui-model` state remains in use; no `rune`
+> dependency is in the workspace.
 
-The next deliverable is a repeatable two-source HD production and a Rune
-console that can operate it. Switching UI frameworks alone cannot establish
-media reliability. Treat the following steps as separately reviewable changes.
-Record the commit, OS, device, driver, workload, commands, skips and results
-with each gate. A proposed test or a compiled target is insufficient evidence.
+Audited against source, tests, and `parity.toml` at protocol 2.68 / schema 59
+(2026-10-19); items refreshed through protocol 2.191 / schema 115 (2026-12-17).
+Every parity row is still `planned` (or `blocked`); these are
+the highest-value remaining feature items, ranked. The structural work the
+2026-10-30 architecture review found (the daemon's size and its one-thread
+frame loop) is ranked separately in [Structural work before more
+breadth](#structural-work-before-more-breadth), and the first two items
+there come before any new breadth below.
 
-### 1. Establish the baseline
+1. **Web gateway on the LAN: trust and reach (`RC-007`, `RC-014`, `RC-008`).**
+   `freemixd serve` serves the pages over TLS on LAN addresses with
+   Studio-driven device pairing (Protocol 2.71), and the windowed program
+   daemon Studio supervises serves them too. Trust (Protocol 2.87) is a
+   per-install local CA whose root phones install from `/freemix-ca.crt`
+   (Studio shows it with a QR code, fingerprint, and iOS / Android steps;
+   the leaf is reissued for new LAN addresses and the mDNS name), or the
+   operator's own validated, hot-reloaded certificate, with the leaf
+   fingerprint kept as the fallback check; the gateway advertises
+   `_freemix._tcp` / `_https._tcp` over mDNS as `<name>.local`, and Studio
+   lists every address with a QR code. New roots carry critical name
+   constraints (private, CGNAT, link-local, and loopback ranges, `.local` /
+   `localhost` / `home.arpa` / `.internal`, and the gateway's own names
+   when the root was made), so a stolen root cannot mint a certificate for
+   a public site; a root made earlier is kept unconstrained until the
+   operator removes it. HTTPS answers for a DNS name the served certificate
+   names (the `.local` name, a `--web-host`) carry a one-week
+   `Strict-Transport-Security` for that host only (none for addresses,
+   `localhost`, or plain HTTP). Still missing: proof on real phones (the
+   pairing flow and the CA install are proven in headless Chromium and
+   rustls clients only, and mDNS by unit-level records).
+2. ~~**Native Preview monitor tap (`SW-001`, `SW-002`).**~~ Landed: the native
+   daemon publishes a Preview `monitor_frame` tap (the incoming source during a
+   transition) through nonblocking readbacks, and Studio shows it with a
+   `PVW FEED` lamp. Timed transitions and title phases run on the native
+   frame loop like a held T-bar (Protocol 2.86), so the tap streams through
+   them too. The rows stay `planned` for their wider acceptance.
+3. **Strip DSP on the live mix (`AU-005`), remaining parts.** Every input
+   strip and Master now carry a persisted, undoable delay / polarity /
+   high-pass / five-band EQ / gate / expander / compressor / limiter chain
+   that the native daemon applies and meters (the sample-accurate delay
+   stage since Protocol 2.94, schema 76), with BS.1770 / EBU R128 loudness,
+   the EBU Tech 3342 loudness range, and true peak per strip and on Master,
+   and an operator reset per bus (Protocol 2.92), which the Web operator
+   page now shows and resets (Protocol 2.94; see the item 3 boundary
+   below), and whose chains a browser with `control_audio` edits from the
+   Web operator page's Strip FX disclosures (no protocol change), with each
+   strip's gain reduction shown there too (Protocol 2.103); the simulated
+   daemon now renders a synthetic tone through the persisted strips and
+   chains and meters it, and a counting global allocator now shows the
+   native daemon's Master mix entry point allocates nothing once warmed up
+   with every strip and Master stage on, so hardware acceptance remains.
+4. **Finish user shortcuts (`RC-004`).** Project shortcuts now persist, travel
+   on the wire, fire on the authority under per-action permissions, and are
+   edited and dispatched in Studio (keys and OSC), with `.fmshortcuts`
+   import/export from Studio and the CLI, Studio-local per-console key
+   overrides, Web operator page buttons, and panel-scoped and chorded keys
+   (Protocol 2.83, schema 70), dynamic input targets (the input on
+   Preview, on Program, or selected on the firing console; Protocol 2.88,
+   schema 73) with a selection from the Web pages, OSC, and the CLI and a
+   run's bound targets in the cue status (Protocol 2.89), mouse-button
+   keys and keys scoped to a pop-out window (Protocol 2.93, schema 75), and
+   dynamic value targets (a gain step, a mute toggle, and a gain read from
+   the firing control's OSC value; Protocol 2.99, schema 80), and chorded
+   and panel- or window-scoped console key overrides in Studio's local
+   preferences, and mouse buttons as either stroke of a chord (Protocol
+   2.99, schema 80), and keys scoped to the Colour, Animation, and
+   Designer tool windows, with a pop-out the platform embeds in the main
+   window answering its panel's and window's keys (Protocol 2.105, schema
+   81). Console key profiles (built-in FreeMix and vMix style, and up to
+   eight of the operator's own, carried between consoles as `.fmkeys`
+   files) now choose the console's switching, transition, overlay, replay
+   mark, and cue keys (see the RC-004 boundary below). This closes
+   the gaps this item named; the row stays planned until
+   its acceptance evidence covers its Windows and macOS profiles (see the
+   RC-004 boundary below). This is a P0 row.
+5. **Finish the Media List (`IN-006`) and `OR-015`.** The Media List is now
+   a real input end to end (engine, protocol, persistence, both daemons,
+   Studio), and the native daemon prefetches each list's next, previous,
+   first, and last items so Auto Next, Next, Previous, First, and Last
+   switch files gaplessly, Studio's list card shows each item's own picture, and each
+   list has its own transition between items
+   (cut, fade, dip to black, or wipe, with a length; Protocol 2.95, schema
+   77) that both daemons run on Auto Next and Next, the native one
+   compositing the two items; it still lacks Windows/macOS evidence. (The slideshow,
+   `IN-009`, is now wired end to end; see its boundary below.)
+6. **The remaining keyer refinements (`SW-008`).** Key/fill (luma or
+   alpha), clip, choke, edge softness, despill, light wrap, and polygon
+   garbage mattes now run natively, persist, and are edited in Studio (the
+   matte's points dragged on the canvas), chroma keys measure a perceptual
+   BT.709 Cb/Cr distance, and one-click auto key (Studio's Auto key button
+   and eyedropper, `scene-layer-auto-key`) sets a whole chroma key from a
+   picture of the input up to 640x360 that Studio asks the server for
+   (Protocol 2.97), which the CLI's remote auto key now asks for too
+   (keeping the layer's matte refinement unless given new options). What
+   remains: key/fill is not tied to paired SDI/OMT fill and key inputs.
+   The matte's points, invert flag, and feather animate as scene properties
+   (Protocol 2.145, schema 102), and animation may add points up to the
+   eight-point bound.
+7. **Source clock drift on real devices and other OSes (`AU-004`).** Every
+   live source the native daemon ingests (V4L2/ALSA capture, network
+   streams, system audio) runs its audio through a drift-correcting
+   `LiveSourceClock` with pictures following it, and its drift, correction,
+   ratio, backlog, and recovery counts now reach clients (Protocol 2.76
+   `source_sync_status` and `diagnostics_response`), Studio (a `SYNC`
+   health lamp and per-strip `SYNC` keys), `freemix-cli
+   remote-diagnostics`, and (Protocol 2.101) the Web operator page's
+   read-only Source sync section. Sources that deliver timed
+   `AudioBlock`s instead (the `fm-io-api` contract: native capture
+   adapters, browser inputs, WebRTC guests) now have the same loop through
+   `fm-audio`'s `LiveBlockSource` adapter, with pictures following and
+   the same telemetry, tested against jittered, gapped, bursty, ±200 ppm
+   synthetic clocks, plus an ignored hours-long soak harness. There is
+   still no real-device soak evidence, no daemon input realizes a block
+   source yet, and the Windows/macOS live paths do not exist yet.
+8. **Windows and macOS ports of the Linux-only live paths (`IN-001`, `AU-011`,
+   `AU-001`, `IN-011`).** Live capture hot-plug, system audio inputs, and device
+   listing are Linux-only, and screen/window capture runs only on Linux (X11,
+   and Wayland through its portal in `PipeWire` builds) (its Windows `gdigrab` and macOS ScreenCaptureKit backends are
+   compile-checked, never run); the roadmap requires the vertical slice on all Tier-1 OSes
+   before more breadth.
+9. **Finish titles that start at the take and the browser title editor
+   (`GX-001`, `GX-006`).** Title timelines now start on the frame a title is
+   taken to Program, an overlay, or Preview, replay deterministically, and
+   persist (schema 68); `/titles` edits, takes, updates, and clears titles
+   from a browser paired as Graphics. Protocol 2.90 (schema 74) adds
+   per-field browser exposure (set in Studio's TITLES tab), server-rendered
+   draft previews and an image picker with uploads in the page, live
+   `title_phases`, and a read-only In / Hold / Out strip in Studio.
+   Protocol 2.96 (schema 78) adds per-field revisions, so editors of
+   different fields of one title never clobber each other while a stale
+   edit of the same field is refused as a conflict; a live `title_state`
+   after every exposure change, so newly exposed fields reach open pages
+   (and hidden ones leave them) without a reconnect; tighter image uploads;
+   and a native-daemon check of the browser flow. Protocol 2.104 keeps
+   hidden values out of the cue lists, shortcuts, and scripts a browser is
+   sent, and its edits keep the stored values. A browser's rendered
+   preview now draws hidden fields at their template defaults, never their
+   stored values. Still missing: `GX-006` awaits its capability-profile
+   certification.
 
-1. **Make acceptance commands runnable.** Extend the typed command grammar
-   in `tools/xtask` and `parity.toml` with an allowlisted feature set and
-   required capabilities. Keep validation free of arbitrary shell execution.
-   Start with IN-003. Check test discovery for the 10 native-gated daemon
-   targets referenced by 20 commands across 15 rows. Require nonzero cases
-   and fail designated native runs on missing adapters or FFmpeg. Record
-   skips explicitly on general CI. Keep the feature ledger and generated
-   matrix synchronized. Test invalid flags and empty discovery.
+10. **Instant replay, end to end (`OR-012`).** The show persists replay
+    settings (Protocol 2.106, schema 82), the engine owns marks, Capture and
+    Last 5/10/20 events, and up to two Replay players, the native daemon
+    records up to eight inputs into rolling segment files and plays an event's
+    angle back through a Replay input, Studio creates Replay inputs and
+    edits recording in a dockable Replay panel, and the CLI has local and
+    remote `replay` and `replay-set` plus `remote-replay-do`, with argument
+    validation for sources, retention, and the storage root. Segments now
+    record each source's own audio, which a Replay input plays at 25, 50,
+    75, or 100 percent while playing forward (paused, cued, and shuttling
+    stay silent). Each Replay input now carries a playlist
+    of up to sixteen events with their own angle and speed (Protocol 2.119),
+    played back to back into the same player, in Studio, the CLI, and on the
+    wire. Two Replay inputs can now be linked for A/B playback (Protocol
+    2.124): cueing, playing, pausing, cue-in, and stepping one moves both at
+    the same instant while each keeps its own angle, and their playlists
+    advance only together. A player now shuttles at any rate from -16x to
+    +16x in thousandths of real time, forwards or backwards, pausing at its
+    event's ends, with the rate and shuttling state on the wire (Protocol
+    2.131) and `remote-replay-do shuttle`; a player also jogs frame by frame
+    (Protocol 2.114) and a finished replay returns Program to the live
+    source (Protocol 2.116). Studio's Replay panel has 2x shuttle buttons and
+    console keys play or pause the Replay player on Preview (else Program),
+    step it a frame each way, and shuttle it at 2x each way, next to the
+    marks and capture keys, and the Key profiles window binds a controller's
+    transport (channel 1 notes 36–43) to the replay marks, capture,
+    play/pause, stepping, and shuttling in one click. Console keys can also
+    play at 25, 50, 75, or 100 percent and select any of the eight recorded
+    angles, with a second copy of each on the other Replay input. A Replay
+    take now uses
+    the show's configured transition — a cut or a fade of its own length
+    (Protocol 2.137, schema 97), set in Studio's Replay panel and the CLI.
+    A Replay input's playlist can also be built from a named event list whose
+    entries carry their own angle, marks, and speed (Protocol 2.154), with
+    Studio's Replay panel creating, editing, and applying the lists and
+    `replay_status` reporting them (Protocol 2.155). A Replay input toggles
+    between its cued event and its angle's live picture (Protocol 2.156),
+    from the panel, console keys, or `remote-replay-do live`.
+    Remaining: the
+    recorder takes a source's last
+    decoded picture rather than a genlocked one, the typed controller
+    surface's explicit channel-selection profile (the console covers the
+    marks, play/pause, play speeds, stepping, shuttling, angles, live/recorded,
+    and a second profile for the second Replay input), and certification are
+    absent; Studio's
+    Replay panel and the CLI record up to eight inputs and render their angles
+    in an adaptive grid (Protocol 2.127), now led by the input and its linked
+    A/B partner as channel tiles; storage health reaches Studio and the CLI (Protocol 2.125,
+    now with the drive's SMART health, Protocol 2.139; see the
+    Phase 7 boundary).
+11. **Highlight reels, end to end (`OR-013`).** The show persists up to eight
+    reels of up to 64 clips (Protocol 2.107, schema 83), the engine compiles
+    them against captured events, protects the segments they read, and
+    resolves exact segment frames, the native daemon encodes a reel to an
+    H.264/AAC MP4 with progress and cancellation, Studio edits and exports
+    them in the Replay panel, and the CLI has local and remote reel commands.
+    Exports are now remuxed to faststart MP4s and start only with room on
+    the destination's disk, and a clip dissolves in from the one before for
+    up to 600 frames (Protocol 2.111, schema 84), and exports carry each
+    real-time clip's recorded audio (crossfaded through a dissolve; slow
+    motion is silent), with an optional music bed under it, ducked while
+    clip audio plays and faded at the end (Protocol 2.113, schema 86).
+    Exports whose clips read a segment that is still open are queued and
+    start once the recorder closes it (Protocol 2.123), holding their media
+    against retention meanwhile; a recording restart fails them with a
+    reason. Remaining: nothing is certified (see the Phase 7 boundary).
+12. **OMT on the network, end to end (Phase 8 items 1-4).** `fm-io-omt` is
+    FreeMix's own OMT 1.0 implementation: the native daemon reads an
+    `omt://` network stream input (Protocol 2.121) and a stream destination
+    with `stream_protocol=omt` publishes the Program pair (Protocol 2.122),
+    with `_omt._tcp` DNS-SD advertisement and browsing. A receiver now
+    skips a frame whose payload is corrupt while its declared length is
+    intact, so one bad frame never ends the stream; the skipped frames
+    count as dropped. Studio browses `_omt._tcp` and lists the senders it
+    finds in the Add Input network form when the URL is an `omt://` one, so
+    a discovered source fills the URL instead of being typed. Remaining: no
+    VMX-compressed frames, no alpha or tally round trip proven against
+    another OMT implementation, and no hardware certification (see the
+    Phase 8 boundary).
+13. **Aux buses through the show (`AU-002`).** Master plus aux buses A-G
+    are live (Protocol 2.118, schema 90), metered on the wire (Protocol
+    2.120), edited in Studio's BUSES window and the CLI, and a project
+    output can hear a bus instead of Master. Every aux send now carries its
+    own level and pre- or post-fader tap through the project (schema 92),
+    the wire (Protocol 2.130), the native mixer, the CLI (`--sends`), and
+    Studio's BUSES window. Each bus now carries a persisted DSP chain that
+    the native mixer processes after its fader, the snapshot reports it, and
+    Studio's BUSES window opens the FX editor on it (Protocol 2.133); the
+    Web operator page lists the seven buses with their level and mute and
+    edits each chain in place. A project output that hears an aux bus can
+    now leave one input out of its feed (mix-minus, Protocol 2.134, schema
+    94), chosen in Studio's BUSES window and the CLI, and the native mixer
+    re-sums the feed without that strip exactly as the bus with the send
+    disabled, chain processing included. Each bus can now play on its own
+    local audio output device (Protocol 2.135, schema 95), chosen in
+    Studio's BUSES window and the CLI (`audio-aux-device`), with the
+    device reopened on its own after a failure. Remaining: network
+    destinations are not wired; the legacy project audio bus graph resolves
+    logical-output `AudioMap::Bus` maps and each project output's
+    `audio_source` capture fallback (see the Phase 3 `AU-002` boundary).
+14. **Audio plugin chains (`AU-006`).** `fm-plugin-host-api` models an
+    ordered chain of up to eight bypassable, latency-reporting plugins, the
+    native daemon renders the `freemix.reference.*` processors on input
+    strips and Master (Protocol 2.128), the CLI sends a chain and edits a
+    project's persisted chain offline, and Studio's FX window reads and
+    edits it (Protocol 2.129). A chain is now a
+    padlocked, undoable project edit persisted since schema 91 (now 92) for every strip
+    and Master, so it survives a save, a restart, and a journal replay.
+    Studio edits each reference plugin's saved parameter (the trim's gain,
+    the soft clipper's threshold, and the polarity inverter's fixed action),
+    and a Master plugin stage that panics is quarantined: the mixer keeps the
+    summed Program bus and the next render is clean. A native daemon now
+    scans `<bundle>/plugins/<id>/plugin.ini` manifests and lists their ids
+    (with the built-in reference processors) in `audio_plugin_status`, so
+    Studio shows what is installed. A plugin slot now keeps up to 64
+    bounded, finite parameter values at the API level (name-addressed, in
+    name order); they persist in `project.json` (schema 105) and travel on
+    the wire as exact `f32` bit patterns (Protocol 2.148), strictly
+    validated and canonically ordered in both forms. The reference trim and
+    soft clipper read their named `gain_millidb` and `threshold_millidb`
+    parameters as whole millidB when present, falling back to their opaque
+    state; parameters for plugins beyond the reference set are still stored
+    without an effect, and a real sandboxed plugin in the chain is still
+    absent (see the Phase 8 boundary).
+15. **MIDI and controller surfaces (`RC-005`).** Studio reads ALSA raw MIDI
+    ports on Linux, `CoreMIDI` on macOS, and `WinMM` on Windows, and binds
+    notes, controls, and NRPN/RPN parameters to console actions, with LED
+    and motor-fader feedback through the router. On Linux it also reads
+    X-keys-style HID button panels from `/dev/input`, binds each button by
+    Learn, and saves the bindings with the key profile.
+    Remaining: no MIDI 2.0 or GPIO (see
+    the Phase 5 boundary).
 
-   **Done in source** — ledger commands follow
-   `[FM_REQUIRE_<CAPABILITY>=1 ...] cargo test -p <package> [--features <a,b>] --test <target>`
-   with features allowlisted (`native-media`, `native-wgpu`, `std-tcp`) and
-   declared by the package. `xtask parity check` rejects a command whose
-   target is gated on a feature it does not enable, declares no `#[test]`,
-   or omits a capability variable that its features or source use; 55
-   commands gained `--features` and 71 gained capability variables.
-   `xtask parity run <FEATURE-ID>...` executes them as argument vectors,
-   reports commit, host, mode and per-command discovered, passed, failed,
-   ignored and skip-notice counts, fails when no case ran, and reports
-   platform-gated targets as skipped. `--lenient` drops the capability
-   variables for general CI. Still open: per-host evidence records and a
-   CI job that runs designated commands on a native runner.
-2. **Capture the existing console contract.** Captured baseline:
-   [console contract](console-contract.md). Inventory controls from
-   `StudioIntent`, Studio's worker dispatch, keyboard profiles, MIDI/HID/OSC,
-   hover audit and [screenshots](../progress/README.md). For each workflow
-   record permission, command payload, confirmation, realized state, refusal,
-   reconnect behavior and EN/ES labels. Capture current failures separately.
-   Use identical simulated snapshots and event sequences for both renderers.
-3. **Record the baseline show.** Runbook:
-   [baseline show runbook](../progress/baseline-show-runbook.md). A headless
-   25-second sandbox smoke validated the corrected command path and found the
-   native mix-feed startup blocker; the native `InputKind::MixFeed` startup
-   path is now fixed and covered by a focused daemon test, and the runbook
-   again uses the Program-feed scene shape; see
-   [baseline smoke evidence](../progress/baseline-smoke-2026-12-17.md). On one
-   named host, run two 1080p60 sources
-   with audio, Preview and Program, cuts and fades, recording and one stream
-   for 30 minutes. Measure daemon alone, then with egui attached. Record
-   frame p50/p95/p99/max, late and dropped frames, audio gaps, A/V offset,
-   command-to-realization latency, GPU readback time, memory and queue depths.
-   Save the recording and verify its decoded audio and video timeline.
+Audio-only media files (`IN-005`, `IN-003`), ranked third in this audit, have
+since landed: WAV/MP3/AAC/FLAC/Ogg music beds and stings play on both daemons
+(see the `IN-003` boundary).
 
-### 2. Simplify before porting
-
-- **Done in source** — peak hold, clip reset and sample freshness now live
-  in `fm-ui-model::meter_ballistics`. egui consumes the same public state
-  that Rune can use. Keep elapsed time explicit for deterministic replay.
-- **Done in source, first workflow slice** — Preview, Cut and Fade now live
-  in `fm-ui-model::switching` as the toolkit-free `SwitchingIntent`,
-  `SessionPermissions`, `ControlGate`, `Refusal` and availability rules.
-  `StudioIntent::Switching` wraps the model intent; `external_intent`,
-  disabled-control reasons, keyboard/OSC gating and the worker's protocol
-  payload use the same types, including EN/ES refusal text. The bounded
-  adjacent-coalescing FIFO is `fm-ui-model::command_queue::PendingQueue`;
-  the worker uses it for its pending intents and the switching workflow
-  explicitly keeps ordered Preview/Cut/Fade commands lossless. Studio's
-  worker ownership, mailbox, recovery and reconnect loop moved from
-  `native.rs` to `src/worker.rs`, and worker/OSC/MIDI/HID wakeups go through
-  the narrow `notify::RepaintSignal` trait instead of `egui::Context`.
-  Headless model tests cover identical fixtures under saturation, stale
-  revisions, permission denial, disconnect and snapshot resumption. New
-  dependency-tree tests assert no UI toolkit in `fm-ui-model`, and in
-  `freemixd`'s default and `native-media` builds (winit remains gated only
-  behind the optional borderless `display-surface` feature).
-- **Done in source, second workflow slice** — Fade to Black and the manual
-  T-bar now live in `fm-ui-model::fade_to_black` and
-  `fm-ui-model::manual_transition`: `FadeToBlackIntent`,
-  `FadeToBlackGate`/`FadeToBlackAvailability`, `ManualTransitionIntent`,
-  `ManualTransitionGate`/`ManualTransitionAvailability`, `TBarGesture`,
-  typed refusals, exact protocol payload mapping, and coalescing (adjacent
-  lever positions replace a queued position; ordered Fade-to-Black, start,
-  commit and cancel commands never merge); the realized/pending phase tone
-  and text (`PhaseTone`/`FadeToBlackPhase`/`fade_to_black_phase`), the
-  desired/realized tooltip labels (`fade_to_black_label`) and their localized
-  headless tests live there too, re-exported through the egui module.
-  `StudioIntent::FadeToBlack` and
-  `StudioIntent::ManualTransition` wrap the model intents; external actions,
-  menu/column/shortcut gating, worker queue coalescing and payload dispatch
-  use the same types. Headless model tests cover the availability and
-  refusal matrices, T-bar gesture reduction, coalescing, and deterministic
-  fixtures under saturation, permission denial, disconnect, in-flight gates
-  and latest-snapshot target reversal.
-- **Done in source, mixer and output workflow wiring** —
-  `fm-ui-model::mixer` provides typed mixer intents, gates/refusals, payload
-  mapping and coalescing, and `mixer_presentation` provides strip/fader/meter
-  layout geometry, the fader taper, meter scale/segments, gain/balance
-  parsing/formatting, loudness readouts and lookup, group membership/names
-  and stale/clip labels, meter placeholder/refusal fallback and headphone
-  output device labels, missing-device detection and picker hover; egui
-  re-exports the shared
-  `InputAudioStripUpdate` and presentation helpers, mixer/strip-FX controls
-  use `MixerGate` and `mixer_availability`, and the worker's mixer payload and
-  coalescing paths delegate to the model. `fm-ui-model::output_workflow` provides typed
-  recording/streaming actions, gates/refusals, payload validation and ordered
-  coalescing policy; egui's recording/stream gating and `outputs`/`menu`
-  reasons use `OutputGate`/`RecordingState`/`StreamWorkflowState`, and worker
-  payload resolution delegates through `OutputIntent`/`StreamTargetIntent`.
-  Remaining direct checks are confined to UI roster/form presentation and
-  source/desired lookups; stream roster/form/pending helpers and form key/
-  endpoint validation now live in the model as well.
-  `fm-ui-model::monitor_frames` drives egui's monitor texture uploads,
-  epoch/source/sequence invalidation, stale/simulated/current classification,
-  canvas shape and bounded upload accounting, with headless and egui tests.
-- **Done in source, workflow slices wired into egui and worker** — toolkit-free
-  model modules `input_catalogue.rs`, `input_workflow.rs`, `overlay_workflow.rs`,
-  `playback_workflow.rs`, `title_workflow.rs`, `cue_action_workflow.rs`,
-  `cue_preview.rs`, `cue_workflow.rs`, `script_workflow.rs`, `device_workflow.rs`,
-  `secondary_mix_workflow.rs`,
-  `appearance.rs`, `safe_areas.rs`, `shortcut_keys.rs`, `shortcut_workflow.rs`,
-  `selection.rs`, `dock.rs`, `console_layout.rs`, `health_alert_workflow.rs`,
-  `health_presentation.rs`, `health_strip.rs`, `strip_fx_workflow.rs`,
-  `chrome_presentation.rs`, `connection_card.rs`, `display_output_workflow.rs`,
-  `document_presentation.rs`, `edit_history.rs`, `mixer_presentation.rs`, `monitor_presentation.rs`,
-  `output_presentation.rs`, `cue_note_workflow.rs`, `cue_panel.rs`,
-  `production_clock_workflow.rs`, `device_io.rs`, `key_profiles.rs`, `keymap.rs`,
-  `network_stream_workflow.rs`, `multiview_workflow.rs`,
-  `still_input_workflow.rs`, `stinger_presentation.rs`, `system_audio_workflow.rs`,
-  `screen_capture_workflow.rs`, `capture_input_workflow.rs`,
-  `stream_target_workflow.rs`, `recorder_track_workflow.rs`,
-  `script_window.rs`,
-  `media_list_workflow.rs`, `media_presentation.rs`, `title_draft_workflow.rs`,
-  `title_panel.rs`, `title_presentation.rs`, `script_presentation.rs`,
-  `replay_workflow.rs`, `web_access_workflow.rs`, `live_lan_workflow.rs`,
-  `bundle_ops_workflow.rs`, `project_switch_workflow.rs`, `playlist_workflow.rs`,
-  `toast_queue.rs`, `transition_workflow.rs` and `workspace_presentation.rs` provide typed intents, gates/refusals, exact
-  payload mapping and validation, pending/preview/draft/run/feedback state,
-  secondary-mix draft defaults/validation/source, dialog open/load/close
-  state and live-summary helpers,
-  display-scale/contrast preferences and preference entries, safe-area guide
-  preference/wire conversion and normalized geometry, shortcut-key override
-  storage and key text/preference formatting, shortcut intent payloads,
-  answer scopes and key words, and
-  selected-input target binding, the shared dock tree/pop-out/preference model,
-  console layout preferences, source-sync and daemon-health labels and tones,
-  connection-card wording, the display-output dialog state machine with
-  selector/mode/slot-status helpers, recorder/stream row, diagnostics and
-  destination-statistics presentation, production-clock window state with
-  kind/state labels and tone, MIDI note/controller/NRPN/RPN byte parsing and
-  feedback encoding, Linux HID input-event decoding and X-keys panel-name
-  matching, console key-profile storage with preference parsing, `.fmkeys`
-  export/import and headless profile-rule tests driven through shell
-  `ProfileBase`/`ProfileKey`/`ProfileKeymap` adapters, network-stream Add-input
-  form validation/field problems and URL password masking plus badge/tooltip
-  presentation, multiview editor drafts/token parsing/definition validation/
-  live-view selection/summary presentation, still-image/slideshow form drafts
-  with path cleaning, caption parsing, frame conversion and validation,
-  system-audio form drafts/device selection/validation plus device labels,
-  listing lines, badges and tooltip details, screen-capture form drafts/window
-  following/validation plus target and listing labels, audio badges and tooltip
-  details, capture-input form drafts/device and format filtering/validation plus
-  inventory wording, suggested names, capture badges and tooltip details,
-  stream-destination form drafts with secret key/passphrase edits and
-  field-ordered validation plus submit-block reasons, recorder-track map
-  drafts, validation, canonical document generation, rollover-limit and
-  loudness metadata drafts plus recording/file/layout labels and tones,
-  media-list form drafts, pasted path/M3U expansion, item search/reorder and
-  shuffle seeds, transition option helpers and out-mark/duration presentation,
-  plus pasted import-path parsing and import limit checks, structured crawl
-  configuration drafts with canonical document parse/write and item-section
-  preservation, `Name=value` data-row draft parsing and preview mapping,
-  replay highlight-reel operation builders/validation, export job selection
-  and state labels/tones, recorded-source edits and event-list id/entry
-  helpers, input bank filters/visibility, lifecycle badges/tile status lines,
-  category numbering/name/draft validation and replacement source-kind
-  labels/drafts, web-access window poll timing, reach URL selection, grouped
-  pairing codes, timestamp and refusal/trust/problem/role wording,
-  playlist entry forms with duration/timecode parsing and add/update intents,
-  row roles/countdowns, transport availability, list edits and transition
-  wording, playlist panel selection/form/countdown-anchor state, health-alert threshold unit conversion/bounds, severity labels and
-  refused-setting wording, strip-FX preset/band/plugin naming, stage summaries,
-  plugin-status request ids, saved trim/softclip state and gain-reduction
-  readouts, display-output source/display/inventory labels, transition
-  mix/overlay names, manual effect/kind conversion, route/travel summaries,
-  T-bar position mapping and manual status labels, UTC clock/tooltip
-  formatting, armed cue countdown/late notes, dynamic target labels/hovers,
-  action-count and run-role labels, bound/fault notes, gain/mute mode labels,
-  cue action-kind round-tripping/labels and fresh action defaults, cue preview
-  GO-chain simulation with titles, overlays, mixers, recording/streams,
-  dynamic targets, permission/no-change/refusal marks and localized wording,
-  input-bank
-  grid geometry, thumbnail tap/tag selection, neighbour move-lock checks and
-  tile menu notes, live input catalogue request/refusal types, new-input
-  kinds/names/name validation, alias-effects parsing/formatting, add/remove
-  availability and reference reasons, health-strip throughput tracking, complete lamp assembly
-  and feed/meter/stream/disk/sync/daemon wording, media transport/settings,
-  playlist and stream-control blocked-gate/action adapters, title
-  locations/display names, operation/rejection
-  wording, field validation text, title air-state/empty-state/access decisions
-  and blocked-operation reasons, media speed/state/track labels, output
-  row clause trimming and extras layout geometry, script run failure-detail
-  extraction and localized fault-detail wording, script save/remove/run gate
-  decisions and run validation, Scripts window draft/echo/failure/last-run
-  state and run-state/cue-usage queries, cue control/edit/chain/GO/remove
-  blocks and
-  cue-list presentation, document page strip/request deduplication, state
-  chips and sentence casing, Stinger slot readiness/card click and tooltip
-  wording, editor media choice, replicated/default slot summaries and
-  details, mixer strip/fader/meter layout geometry and scale math,
-  gain/balance parsing and formatting, loudness readouts and target lookup,
-  group
-  membership/names and stale/clip labels, meter placeholder/refusal wording,
-  headphone output device labels, missing-device detection and picker hover,
-  monitor routing/height/caption/
-  freshness helpers,
-  top-bar on-air summaries and queued-notice coalescing/localization,
-  one-line status selection across refusal remainder, uncertainty, notice
-  and connection tone,
-  bounded toast queue observation with locale-worded refusals, keyed
-  replacement, expiry and per-command uncertainties,
-  undo/redo history availability, labels and padlock state, edit-lock
-  summaries and lock reasons, and localized command-refusal notices and
-  rejection wording, and coalescing policies with headless tests.
-  egui delegates gating, validation and intent adaptation to these modules for
-  the input bank/catalogue/lifecycle and capture forms, overlay channels, media
-  transport/settings/paged documents/media lists/playlists, title rows/
-  previews/cursors/scoreboard/crawl/exposure/animation, cue lists and scripts,
-  MIDI/HID bindings and console keymap/profile lookup, shortcut save/fire/
-  value/key-reservation guards, console-local override preferences and
-  selected-input binding, MIDI feedback lamps and monitor value intents,
-  console-action resolution and external switcher/manual/FTB actions, plus
-  remaining mixer/strip-FX bounds/target checks, secondary-mix form/open/T-bar
-  fallback, safe-area preference and geometry helpers, dock layout and
-  console-layout preferences, health/source-sync wording and tones, connection
-  card wording, display-output dialog/preferences presentation, output rows/
-  diagnostics/statistics presentation, production-clock window state and
-  labels, overlay diagnostics, host-message localization, and shared
-  `ControlGate` uses in menu/transitions/FTB/clocks/alerts/display/LAN/web/
-  bundle/project switch/cue preview. The worker delegates payload resolution
-  (including shortcut intents) and adjacent-coalescing policy for input,
-  overlay, playback, title, cue and script intents (in addition to switching,
-  FTB/manual, mixer and output). The studio OSC decoder delegates to
-  `device_workflow::decode_osc`; native MIDI feedback diffing uses
-  `MidiFeedbackTracker` and OSC selected-input resolution uses the shared
-  `resolve_osc_selection`/`osc_input` helpers. Appearance is
-  `fm_ui_model::Appearance`, safe-area guides are
-  `fm_ui_model::safe_areas::*`, shortcut key overrides/key text are
-  `fm_ui_model::shortcut_keys::*`, and shortcut intents, answer scopes,
-  key words, the Shortcuts window's draft selection/follow/input-draft
-  state and local-capture refusal types plus selected-input binding are
-  `fm_ui_model::shortcut_workflow`/`fm_ui_model::selection`,
-  re-exported through `fm_ui_egui` and the egui user-shortcuts module, and
-  used by host preferences. Dock and
-  console-layout state are `fm_ui_model::dock::*`/`fm_ui_model::ConsoleLayout`,
-  and health, connection, overlay and host-message presentation come from
-  `fm_ui_model::health_presentation`, `fm_ui_model::health_strip`,
-  `fm_ui_model::connection_card`,
-  `fm_ui_model::overlay_workflow` and `fm_ui_model::i18n::host_message`.
-  The studio host's MIDI reader/output and Linux HID reader use
-  `fm_ui_model::device_io::{NoteParser, feedback_bytes, decode_hid_key,
-  is_xkeys_panel}` for byte parsing/encoding and panel matching. Console
-  key-profile storage, preference parsing, `.fmkeys` export/import, profile
-  rules and the Key profiles window's open/selection/capture/learning/name/file
-  state with open/close resets are `fm_ui_model::key_profiles::*`;
-  `fm_ui_egui::{ConsoleKeyProfiles, CustomProfile, ProfileChoice}` are aliases
-  over the model store with the egui
-  `BuiltinProfile`/`ConsoleStroke`/`ConsoleKeymap` adapters preserving
-  public paths and the F13+ key fallback. Network stream form validation,
-  field problems, URL password masking and localized tile badge/details are
-  `fm_ui_model::network_stream_workflow::*`, re-exported through the egui form
-  module. Multiview draft/editor state, token parsing, definition construction,
-  live-view selection and summary wording are
-  `fm_ui_model::multiview_workflow::*`, re-exported through the egui multiview
-  panel. Still-image and slideshow form drafts and validation are
-  `fm_ui_model::still_input_workflow::*`, re-exported through the egui stills
-  form module. System-audio draft/validation, device choices, labels, listing
-  lines, badges and tooltip details are
-  `fm_ui_model::system_audio_workflow::*`, re-exported through the egui system
-  audio form module. Screen-capture draft/window-following/validation, target
-  and listing labels, audio badges and tooltip details are
-  `fm_ui_model::screen_capture_workflow::*`, re-exported through the egui
-  screen-capture form module. Capture-input draft/format filtering/validation,
-  inventory wording, suggested names, capture badges and tooltip details are
-  `fm_ui_model::capture_input_workflow::*`, re-exported through the egui
-  capture form module. Stream-destination form drafts, secret edits,
-  validation, add/edit/remove dialog state and reconciliation, gated
-  submission resolution and colliding-add id moves are
-  `fm_ui_model::stream_target_workflow::*`, re-exported through the egui
-  stream-targets module. Recorder-track drafts, document generation,
-  limits/loudness drafts, labels/tones and the window's one-time seeding,
-  throttled live-refresh and close/reset state are
-  `fm_ui_model::recorder_track_workflow::*`, with the recorder view types
-  re-exported from `fm_ui_egui` at their existing public paths. Media-list form
-  drafts, playlist expansion, item ordering/filtering, transition options and
-  out-mark/total presentation are `fm_ui_model::media_list_workflow::*`,
-  re-exported through the egui media-list module; pasted import-path parsing
-  and the batch import pre-check live in `fm_ui_model::input_workflow` and are
-  re-exported through the egui input-lifecycle module. Structured crawl
-  configuration drafts and data-row parse/preview helpers are
-  `fm_ui_model::title_draft_workflow::*` and title locations/display names,
-  operation/rejection wording and field validation text are
-  `fm_ui_model::title_presentation::*`, re-exported through the egui titles
-  module. The Titles panel's editor, selection/preview/focus/animation state
-  and row/cursor/crawl/scoreboard draft state with selection and
-  animate-request helpers live in `fm_ui_model::title_panel::TitlesPanel`
-  (with `OrderedTime`), dereferenced by the egui panel while drawing and
-  worker-update handling stay in egui. Media speed multipliers, transport state chips and audio-track
-  labels are `fm_ui_model::media_presentation::*`, re-exported through the
-  egui media transport module. Output row clause trimming and extra-key
-  geometry are part of `fm_ui_model::output_presentation::*`, re-exported
-  through the egui outputs module. Script failure-detail extraction and
-  localized fault-detail wording are
-  `fm_ui_model::script_presentation::*`, re-exported through the egui scripts
-  module; script save/remove/run gate decisions live in
-  `fm_ui_model::script_workflow`, and the Scripts window draft/echo,
-  failure-supersession and last-run state machine lives in
-  `fm_ui_model::script_window`, re-exported through the egui scripts module.
-  Cue action kinds and fresh-action construction live in
-  `fm_ui_model::cue_action_workflow`, re-exported through the egui cues
-  module; cue control/edit/chain/GO/remove gate decisions live in
-  `fm_ui_model::cue_workflow`, and cue preview GO-chain simulation and wording
-  live in `fm_ui_model::cue_preview`, re-exported through the egui cue-preview
-  drawing module. The Cues tab's selected/expanded ids, working list draft,
-  typed arm-delay field and frame-clock countdown anchor, with selection,
-  frame-sync/extrapolation and draft sync/commit behavior, live in
-  `fm_ui_model::cue_panel::CuePanel` (and `DEFAULT_ARM_DELAY`), re-exported
-  and dereferenced through the egui cues module while drawing, key/cue intent
-  adaptation and host state extraction stay in egui. Cue notes, role chips,
-  target labels and
-  gain/mute mode labels live in `fm_ui_model::cue_note_workflow`, re-exported
-  through the egui cues module. Document thumbnail strips, page-request
-  deduplication, state
-  chips and sentence casing are
-  `fm_ui_model::document_presentation::*`, re-exported through the egui
-  documents module. Monitor routing/input names, video-height geometry, frame
-  freshness and caption semantics are
-  `fm_ui_model::monitor_presentation::*`, re-exported through the egui
-  monitors module. Mixer strip/fader/meter layout geometry and math,
-  loudness/group labels and stale/clip wording, target loudness lookup,
-  meter placeholder/refusal decisions and headphone output device
-  label/missing/picker-hover wording are
-  `fm_ui_model::mixer_presentation::*`, used/re-exported through the egui
-  mixer module while drawing and state adapters stay in egui. Stinger slot
-  readiness, card click/tooltip wording, editor media choice, summaries and
-  details are `fm_ui_model::stinger_presentation::*`, re-exported through the
-  egui Stingers panel/configuration modules while colors and drawing stay in
-  egui. Top-bar on-air
-  summaries and toast notice
-  coalescing/localization are `fm_ui_model::chrome_presentation::*`,
-  re-exported through the egui chrome/toasts modules. Replay highlight-reel
-  operations, export state presentation,
-  recording-source edits, event-list helpers and repeated jog-step
-  acceleration (`JogAcceleration`, window/cap constants) are
-  `fm_ui_model::replay_workflow::*`, re-exported through the egui replay
-  module. Input bank filters and tile lifecycle presentation, category draft
-  helpers, source-kind labels, the Replace-source draft with scalar colour
-  and per-kind source validation, the lifecycle panel's filter/dialog
-  reconciliation and fresh-id reservations, and the category/import dialog
-  drafts are `fm_ui_model::input_workflow::*`, re-exported through the egui
-  input-lifecycle module; input-bank grid geometry, thumbnail tap/tag
-  selection, neighbour move-lock checks and tile menu notes also live in
-  `fm_ui_model::input_workflow`, reused by the egui input-bank module.
-  `fm_ui_model::input_catalogue::*` provides live input catalogue
-  request/refusal types and wording, new-input kinds/names/name problems,
-  alias-effect parsing/formatting, add/remove availability reasons, the
-  Add input dialog draft with its scalar colour, nested forms, kind/name
-  re-suggestion, alias/source validation and footer summaries, plus
-  pending-to-success/refusal/timeout request tracking with in-flight
-  names/ids/pending-input state, re-exported through the egui
-  input-catalogue module while dialogs, drawing and intent extraction stay
-  in egui.
-  Web-access window polling/closing, pairing block reason and action
-  eligibility, reach URL selection, pairing-code/timestamp wording and
-  refusal/trust/problem/role messages are
-  `fm_ui_model::web_access_workflow::*`, re-exported through the egui web
-  access module. LiveLAN window open/PIN state, digit sanitizing and PIN
-  readiness, edit gating/source resolution and status-chip wording are
-  `fm_ui_model::live_lan_workflow::*`, re-exported through the egui LiveLAN
-  module. Remote project-bundle dialog state, operation kinds/edit
-  classification and trimmed protocol-operation construction are
-  `fm_ui_model::bundle_ops_workflow::*`, re-exported through the egui
-  bundle-operations module. Project-switch dialog state, kind labels and
-  operation resolution, package action availability and Open bundle
-  trimming are `fm_ui_model::project_switch_workflow::*`, re-exported
-  through the egui project-switch module. Playlist entry forms, timecode/duration parsing, row roles
-  and countdowns, transport/list edits, transition wording and selected-row/
-  form/countdown-anchor panel state are
-  `fm_ui_model::playlist_workflow::*` and re-exported through the egui
-  playlist module while drawing stays in egui. Health-alert unit
-  conversion/bounds, severity labels and refused-setting wording, the
-  window state, alert/rule-edit gating and acknowledge/silence action
-  timing are `fm_ui_model::health_alert_workflow::*`, re-exported through
-  the egui health-alerts module. Strip-FX preset/band/
-  plugin naming, stage summaries, plugin-status ids, saved trim/softclip
-  state and gain-reduction readouts are
-  `fm_ui_model::strip_fx_workflow::*`, re-exported through the egui strip-FX
-  module; the FX window's binding/clipboard state and throttled plugin-status
-  requests live in `fm_ui_model::strip_dsp::StripFxPanel`. Display-output
-  source/display/inventory labels are part of
-  `fm_ui_model::display_output_workflow::*`, re-exported through the egui
-  display-outputs module. Transition mix/overlay naming, manual effect/kind
-  helpers, T-bar summaries and labels are
-  `fm_ui_model::transition_workflow::*`, re-exported through the egui
-  transitions module. UTC clock/timestamp formatting is part of
-  `fm_ui_model::production_clock_workflow::*`, re-exported through egui chrome;
-  armed cue notes, target labels/hovers and action-count labels are
-  `fm_ui_model::cue_note_workflow::*`, re-exported through the egui cues
-  module. Undo/redo availability, padlock toggles, edit-lock summaries and
-  lock reasons, command-refusal notices and rejection wording are
-  `fm_ui_model::edit_history::*`, re-exported through the egui edit-history
-  module while its `StudioIntent` and keyboard-shortcut adapters stay in
-  egui. The bounded toast queue and `TerminalUncertaintyNotice` are
-  `fm_ui_model::toast_queue::*`, re-exported through the egui toasts module
-  while frame-state observation and drawing stay in egui. Status-line
-  selection over error/refusal remainder, uncertainties, notices and
-  connection state is `fm_ui_model::chrome_presentation::status_message`
-  (`StatusInput`/`StatusTone`), with egui mapping the tone to its palette.
-  Console Ctrl+Shift chord/key-text/group metadata, shortcut groups,
-  preference shortcut mapping, help-key matching and cue-step key decoding
-  are `fm_ui_model::keymap::*`; egui re-exports the constants/types and
-  maps egui keys/modifiers while its key-event handling and drawing stay in
-  egui.
-  Workspace split extents, drop-zone hit testing/no-op drops, group/zone
-  titles, tab fitting, and monitor-well fit/offset/meter-strip geometry and
-  monitor header/meter constants are `fm_ui_model::workspace_presentation::*`
-  and `fm_ui_model::monitor_presentation::*`; the Save/Rename layout dialog
-  state, trimmed-name validation and save/rename application live in
-  `fm_ui_model::console_layout::LayoutNameDialog`, re-exported through the
-  egui workspace module. Remaining direct glue is keyboard/OSC drawing, OS MIDI/HID port
-  discovery and thread plumbing, and remaining panel/form presentation
-  helpers and mixer state adapters; there is still one session, one
-  pending-command queue and one reducer.
-  Native daemon startup resolves `InputKind::MixFeed` to a silent placeholder
-  so Program/Preview feed scenes start; `InputKind::Alias` and
-  `InputKind::Color` remain refused.
-- **Next** — complete Step 3's pinned Rune fork/opt-in view after native
-  macOS/Windows/Linux smoke checks, and execute the Step 1.3 baseline show on
-  a named capable host; then port the remaining operator workflows (Steps
-  4–6). Keep one session, one pending-command queue and one reducer. No
-  generic widget framework or second command bus.
-- Keep ordered command results and revisions lossless. Coalesce only
-  replaceable values. Keep the newest monitor picture per tap, bound upload
-  buffers and invalidate stale frames on epoch or source changes. Show
-  disconnected, stale, simulated and unavailable states distinctly.
-- **Exit** — model tests run without a GUI. Identical fixtures produce
-  identical commands and authoritative state under saturation, stale
-  revisions, denial, disconnect and snapshot resumption. The daemon and
-  model dependency trees contain neither UI toolkit.
-
-  **Verified (2026-12-18, Debian 13 x86_64 Daytona sandbox, Rust 1.97.0,
-  base `fdec54d9` plus this working tree):** `cargo fmt --all -- --check`,
-  `cargo check --workspace --all-targets --all-features`, `cargo clippy
-  --workspace --all-targets --all-features -- -D warnings`, and the three
-  `xtask` gates pass (`parity` 106 features, `deps` 370 local path
-  dependencies, `matrix` 8 profiles/106 features).
-  `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 663 lib + 13 + 1 + 20 tests, including the headless workflow slices
-  (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
-  `cue_action_workflow`, `cue_workflow`, `cue_panel`, `cue_preview`, `script_workflow`, `device_workflow`,
-  `device_io`,
-  `secondary_mix_workflow`, `appearance`, `safe_areas`, `shortcut_keys`,
-  `shortcut_workflow`, `selection`, `dock`, `console_layout`,
-  `health_presentation`, `health_strip`, `connection_card`, `display_output_workflow`,
-  `document_presentation`, `edit_history`, `monitor_presentation`, `chrome_presentation`,
-  `output_presentation`, `production_clock_workflow`, `key_profiles`,
-  `network_stream_workflow`, `multiview_workflow`, `still_input_workflow`,
-  `keymap`, `stinger_presentation`, `system_audio_workflow`, `screen_capture_workflow`,
-  `capture_input_workflow`,
-  `stream_target_workflow`, `recorder_track_workflow`, `media_list_workflow`,
-  `media_presentation`, `title_draft_workflow`, `title_panel`, `title_presentation`,
-  `script_presentation`, `script_window`, `replay_workflow`, `web_access_workflow`,
-  `live_lan_workflow`, `bundle_ops_workflow`, `project_switch_workflow`,
-  `playlist_workflow`, `health_alert_workflow`,
-  `strip_fx_workflow`, `transition_workflow`, `cue_note_workflow`, `mixer`,
-  `mixer_presentation`, `output_workflow`, `toast_queue`, `workspace_presentation`,
-  `monitor_frames`, `switching`, `fade_to_black`, `manual_transition`, plus
-  shortcut/OSC/MIDI/HID
-  and external-action delegation). `cargo test -p fm-ui-egui --lib` passed 544
-  tests (7 ignored) and `cargo test -p fm-ui-egui --all-targets --all-features`
-  passed its 544 lib, 1 glyph-coverage and 17 hover-audit tests. `cargo test -p
-  freemix-studio --all-targets --all-features` passed 87 + 49 + 1 tests. `cargo test -p fm-daemon-native --lib --all-features --
-  --test-threads=1` passed 138 tests (2 ignored), `virtual_inputs` passed 5,
-  and `cargo test -p freemixd --bin freemixd --features native-media --
-  --test-threads=1` passed 449 (the simulated bin passed 252).
-  `dependency_tree`, `project_switch` (10) and `autosave_recovery` (5) all
-  passed. The patched Rune shared-model probe
-  passed 4/4 headless tests (meter/monitor/pixels, IME/focus/repeat/scale/a11y,
-  shared windows) on Linux Rust 1.97.0; its metadata/tree resolved on five
-  target triples without `wgpu`/`winit`/`naga`/`egui`/`eframe`, and a default
-  release probe build took 1 m 36 s (39 MiB binary) (see
-  [Rune compatibility](../progress/rune-compatibility.md)). The
-  workspace-wide test run also passed the daemon's 448 lib tests and 5
-  autosave tests before stopping at the pre-existing `native_capture`
-  native-media suite, which needs a host capture/GPU fixture that this
-  sandbox lacks.
-
-### 3. Prove Rune in isolation
-
-The inspected [Rune revision](https://github.com/anomalyco/rune/tree/d72137dd89095dedbe59e677477ad34992bc52a0)
-is a research baseline; the source-level compatibility audit, patched-probe
-results and Linux shared-model probe are recorded in
-[Rune compatibility](../progress/rune-compatibility.md). Cargo 1.97 rejected
-inherited default-feature settings in its manifests, beginning with
-`rune-codecs`. The runtime also uses unstable `Option::map_or_default`. The
-reviewed two-file patch is recorded in
-[`rune-compatibility.patch`](../progress/rune-compatibility.patch), and the
-headless research probe in [rune-probe/](../progress/rune-probe/) now passes
-four tests on Linux Rust 1.97.0: shared meter ballistics (sample, latch,
-pointer reset, hold/decay), actual monitor-message picture replacement with
-stale/duplicate rejection, text input/IME/focus/keyboard repeat/scale
-changes/accessibility tree and semantic actions, and headless shared windows.
-The probe graph (`rune` features `a11y-tree`, `headless`, `text-edit`,
-`text-full`, `virtual-list`) resolves without `wgpu`, `winit`, `naga`, `egui`
-or `eframe` on five target triples (macOS arm64/x64, Windows x64 and Linux
-x64/arm64 metadata/tree checks), and a default-release probe build took
-1 m 36 s and produced a 39 MiB binary on 4 vCPUs. The reviewed two-file patch
-is now published at `https://github.com/shixzie/rune` rev
-`651a84d197dab47074229bb02789157e2c69126b` and pinned with its lockfile in the
-research probe. A same-sandbox 8-vCPU benchmark found the minimal headless
-Rune probe slower than the current egui studio at every compile step
-(check ~1.9x, test build ~1.7x, release ~2.5x, both 39 MiB release binaries),
-so Rune has not shown a compile-time win and the full-view cost remains
-unmeasured. This still does not prove
-macOS/Windows compilation, native window behavior,
-real-OS IME/focus, GPU reset recovery or motion latency, nor full-feature,
-lean/LTO or per-platform size/cost.
-The upstream changes and probe remain outside the shipping workspace. Resolve
-compatibility using a compatible immutable upstream revision or a reviewed
-minimal patch in a pinned fork before adding a workspace dependency. Verify
-clean dependency resolution on all three desktop systems. Document enabled
-features, binary size and build cost. Do not change the pinned Rust toolchain
-just for this experiment.
-
-1. Use Rune's [headless example](https://github.com/anomalyco/rune/blob/d72137dd89095dedbe59e677477ad34992bc52a0/examples/hello/src/main.rs)
-   to exercise the shared meter with simulated samples, a latched clip and
-   pointer reset, then prove dynamic image replacement using actual monitor
-   messages, text input and IME, focus, keyboard repeat, scale changes,
-   multiple windows and accessibility. Those headless checks now pass in the
-   Linux probe; GPU reset recovery and native-window behavior remain to prove.
-2. Add the opt-in Rune view inside `freemix-studio` once dependency
-   resolution passes. Keep egui as the default during migration. Choose
-   one shell at startup, with one worker and one daemon connection. Test
-   each build separately and keep the workspace all-features build valid.
-   The proposed feature gate, shell/worker boundary and prerequisite checklist
-   are in [the opt-in Rune view plan](../progress/rune-view-plan.md).
-3. **Exit** — run headless input and element-tree assertions in CI and a
-   native window smoke test on macOS, Windows, Linux X11 and Wayland.
-   Compare upload cost and input latency with step 1. No presentation
-   callback may block on the network, a device or a durable write.
-
-### 4. Port complete operator workflows
-
-| Order | Deliverable | Required evidence before continuing |
-|---|---|---|
-| A | Connection, project identity, status, Preview/Program, input bank, Cut, Fade, FTB and T-bar | Compare exact intents, pending and realized tallies, offline inhibition, keyboard focus and reconnect |
-| B | Mixer, meters, buses, routing, monitor, recording and streaming | Prove clip reset, stale meters, permission changes, failed starts, confirmed stops and recovery |
-| C | Sources, playback, playlists, overlays, scenes, titles, animation, grading and replay | Preserve unsaved drafts, conflict resolution, undo, preview cancellation and quick source changes |
-| D | Docking, pop-outs, shortcuts, device bindings, alerts, pairing, preferences, bundle and project operations | Test scale and monitor changes, EN/ES, help, accessibility, shutdown, restore, refused switches and supervisor restart |
-
-For each row compare the rendered state and commands with step 1. Test
-headless and native paths. Replace egui-specific hover checks with equivalent
-semantic labels, help, focus and action assertions in Rune before removing
-any evidence. Track gaps against the existing feature IDs.
-
-### 5. Protect the live show
-
-Run this work independently of the UI port so regressions can be attributed
-to one change. Preserve single-writer authority, bounded queues, journal
-ordering, process isolation and deterministic simulation.
-
-- **Done in source, module split steps 1–6** — project operations
-  (`sessions/project_ops.rs`, `ProjectOperations`) and scheduled title data
-  sources (`sessions/data_sources.rs`, `TitleDataSources`) are out of
-  `sessions.rs` (7,026 → 6,082 lines) while scheduling, fairness, admission and
-  loop order stay in place. `fm-daemon-native`'s `native_media.rs` (21,098 →
-  8,054 lines) is now a facade over `native_media/plan/` (`mod.rs` +
-  `audio.rs`/`AudioPlanState`), `native_media/audio/` (`mod/master/mix/source/
-  stinger`) and `native_media/gpu/` (`mod/grades/runtime/source/render`),
-  preserving public paths and tests. Step 6 removed the state mirrors:
-  `PublishedAudioMeters` is the one shared published-Master-meter slot for
-  live and native display multiview overlays (the session loop is the sole
-  publisher, and `NativeDaemon.latest_audio_meters` is gone), while
-  `NativeDaemon.display_project`/`display_project_revision` are replaced by
-  `ControlService::show()`'s borrowed `ShowState` for overlay labels and
-  static strip fallback meters; focused tests cover both owners. Remaining in
-  [daemon module split](../progress/daemon-module-split.md):
-  hardware-gated native validation and full workspace soak runs.
-- **Done in source, project-switch hardening and tests** — marker bytes sync
-  before exclusive publication, unique staging files are preserved, failed
-  startup consumes bad one-shot markers safely, and `tests/project_switch.rs`
-  (10 tests) plus `project_switch.rs` unit tests cover missing/invalid
-  destinations, interruption before/after publication, corrupt autosaves,
-  invalid marker paths/fields, target-pointer chains/conflicts and
-  restart-loop avoidance.
-- **Verified (2026-12-17, Debian 13 x86_64 Daytona sandbox, Rust 1.97.0):**
-  `cargo fmt --all -- --check`, `cargo check --workspace --all-targets
-  --all-features`, `cargo clippy --workspace --all-targets --all-features --
-  -D warnings`, `cargo test -p fm-daemon-native --lib --all-features` (138
-  passed, 2 ignored), `cargo test -p fm-daemon-native --test virtual_inputs`
-  (5 passed), `cargo test -p freemixd --bin freemixd --features native-media --
-  --test-threads=1` (449 passed; non-native 252 passed), `cargo test -p
-  freemixd --test project_switch` (10 passed),
-  `cargo test -p freemixd --test autosave_recovery` (5 passed), and the three
-  `xtask` gates pass. The Daytona project currently refuses GPU sandbox
-  creation (`FEATURE_NOT_ENABLED`), has no available macOS reservation slots,
-  and exposes no Windows sandbox create path, so native GPU/FFmpeg proof and
-  the named-host baseline remain hardware-gated.
-- Measure time between frame submission and collection, worker waits,
-  display presentation and journal sync. Inject slow peers, disk stalls,
-  encoder restarts, lost monitors and a killed remote Studio. Move remaining
-  display work and pacing off control where traces demonstrate interference.
-  Preserve command ordering and report overload explicitly.
-- Repeat step 1 with Rune. Require zero audio gaps, zero application-caused
-  drops after warm-up, no sustained A/V offset above 20 ms and bounded memory.
-  Verify recorded output, daemon survival and reconnection without duplicate
-  commands. Then run the full four-hour [Profile A](testing-and-performance.md#profile-a-hd-studio)
-  workload on each target platform. The smaller show does not certify a profile.
-
-### 6. Cut over and remove duplication
-
-Switch the default only after A–D and the live comparison pass on the
-target platforms. Retain the previous tested build for rollback at the same
-wire and project versions. On regressions stop rollout, reconnect the old
-client to the running daemon and preserve its journal. Never run two
-supervisors for one production. Rehearse rollback before retiring egui.
-
-Remove `fm-ui-egui`, eframe, temporary selection flags and superseded tests
-together. Replace affected ledger commands and paths, update the crate map,
-regenerate the matrix and inspect Cargo trees for unwanted toolkit edges.
-Run formatting, workspace check, tests and Clippy with all targets and
-features, the three xtask gates and desktop smoke tests. Resume the feature
-backlog using measured gaps. Keep the Web and media renderers independent.
+Smaller follow-ups found by the audit: the Colour window now asks the
+server for its target's source picture when no monitor shows it ungraded
+(`SW-019`, see its boundary below). Headphone output device enumeration has
+since landed (`AU-001`, Protocol 2.102): Studio picks the monitor bus's device
+from the server's ALSA outputs and a failed or unplugged device is reopened
+on its own; macOS and Windows still list and open no output device.
+`fm-observability`'s `MetricRegistry` and `AlertEngine` now run in
+both daemons with CPU and GPU-proxy utilization, default alert rules, and a
+`health_status` view in Studio and `remote-diagnostics` (`RC-015`), and
+operators acknowledge and silence alerts (Protocol 2.109) from Studio, the
+CLI, and the Web operator page, which shows the daemon's health too
+(Protocol 2.110), and a show sets each rule's thresholds, hold, and severity or
+switches it off (Protocol 2.142, schema 99). Native daemons now group commit the
+commands queued at a command turn (see Native group commit below), but the
+group's disk sync still runs in front of its frame.
 
 ## Feature backlog and implementation history
 
