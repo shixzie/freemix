@@ -1947,11 +1947,17 @@ sheet. The operator page's live Scopes section now reads the Program or Preview
 new frame with a JavaScript mirror of `fm-scopes`' 64-bin BT.709
 limited-range waveform, RGB parade, vectorscope, and histogram (checked
 against the Rust reference functions under Node.js), and draws the four
-scope panels. The scope session is still not persisted and has no server
-operator overlay, telemetry, input-point frame tap, split view, cadence
-control, or Studio section; the CLI uses the default Program point and all
-four scopes. Item 8 therefore remains incomplete, and `SW-007`/`SW-010`
-remain planned.
+scope panels. Project schema 116 now persists the scope monitor session in
+`project.json` as a strict canonical token (`scope_monitor`: monitoring
+point program/preview/input, ordered scope flags, optional horizontal or
+vertical video/scope split summing to 10,000 basis points, and a 1–3,600
+frame cadence); validation rejects an unknown input point, split, or
+cadence, and an absent key defaults to Program with all scopes at cadence 1.
+The live session is still not wired through the protocol, daemon, or
+Studio: no server operator overlay, telemetry, input-point frame tap, or
+Studio scope section reads the setting yet; the CLI uses the default
+Program point and all four scopes. Item 8 therefore remains incomplete,
+and `SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,

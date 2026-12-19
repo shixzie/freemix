@@ -22,6 +22,7 @@ pub mod reel;
 pub mod replay;
 mod safe_area;
 mod scaling;
+pub mod scope_monitor;
 pub mod screen_capture;
 pub mod still;
 pub mod strip_dsp;
@@ -54,6 +55,10 @@ pub use safe_area::{
     SafeAreaGuideSelection,
 };
 pub use scaling::{OutputScaling, ParseOutputScalingError, ScaledViewport};
+pub use scope_monitor::{
+    MAX_SCOPE_CADENCE_FRAMES, MIN_SCOPE_CADENCE_FRAMES, SCOPE_SPLIT_FULL_BASIS_POINTS,
+    ScopeMonitorPoint, ScopeMonitorSettings, ScopeMonitorSplit, ScopeSplitOrientation,
+};
 pub use target::{InputTarget, TargetBindings};
 pub use time::{
     FrameRate, MediaDuration, MediaTimestamp, RateError, TimeBase, Timecode, TimecodeError,

@@ -1083,7 +1083,7 @@ impl std::fmt::Display for RenameSceneError {
 
 impl std::error::Error for RenameSceneError {}
 
-pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(115);
+pub const CURRENT_SCHEMA_VERSION: SchemaVersion = SchemaVersion::new(116);
 
 /// Maximum stored scoreboard documents on one project (GX-003).
 pub const MAX_SCOREBOARDS: usize = 256;
@@ -1207,6 +1207,8 @@ pub struct Project {
     /// The canonical PTZ preset virtual-input document (IN-028, schema 106),
     /// if the show defines any.
     ptz_presets: Option<String>,
+    /// The persisted scope monitor session (SW-010, schema 116).
+    scope_monitor: fm_types::ScopeMonitorSettings,
 }
 
 impl Project {
@@ -1267,6 +1269,7 @@ impl Project {
             input_video_delays: BTreeMap::new(),
             crawls: BTreeMap::new(),
             ptz_presets: None,
+            scope_monitor: fm_types::ScopeMonitorSettings::default(),
         }
     }
 
@@ -1809,6 +1812,17 @@ impl Project {
     /// Replaces the operator safe-area guide selection.
     pub fn set_safe_area_guides(&mut self, guides: crate::SafeAreaGuideSelection) {
         self.safe_area_guides = guides;
+    }
+
+    /// The persisted scope monitor session (SW-010, schema 116).
+    #[must_use]
+    pub const fn scope_monitor(&self) -> fm_types::ScopeMonitorSettings {
+        self.scope_monitor
+    }
+
+    /// Replaces the persisted scope monitor session.
+    pub fn set_scope_monitor(&mut self, settings: fm_types::ScopeMonitorSettings) {
+        self.scope_monitor = settings;
     }
 
     pub const fn set_fade_to_black_curve(&mut self, curve: fm_types::FadeToBlackCurve) {

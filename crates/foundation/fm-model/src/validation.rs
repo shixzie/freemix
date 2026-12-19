@@ -71,6 +71,7 @@ pub(crate) fn validate_project(project: &Project) -> Vec<ValidationError> {
     validate_input_video_delays(project, &mut errors);
     validate_crawls(project, &mut errors);
     validate_ptz_presets(project, &mut errors);
+    validate_scope_monitor(project, &mut errors);
     validate_production_clocks(project, &mut errors);
     validate_grading(project, &mut errors);
     validate_animation_presets(project, &mut errors);
@@ -2425,6 +2426,39 @@ fn validate_display_outputs(project: &Project, errors: &mut Vec<ValidationError>
                 field: "display_outputs.source",
                 kind: ValidationErrorKind::OutOfRange,
             },
+        });
+    }
+}
+
+fn validate_scope_monitor(project: &Project, errors: &mut Vec<ValidationError>) {
+    if let fm_types::ScopeMonitorPoint::Input(input) = project.scope_monitor().point
+        && !project
+            .inputs()
+            .iter()
+            .any(|candidate| candidate.id == input)
+    {
+        errors.push(ValidationError {
+            entity: None,
+            field: "scope_monitor.point",
+            kind: ValidationErrorKind::MissingReference(EntityRef::Input(input)),
+        });
+    }
+    if let Some(split) = project.scope_monitor().split
+        && !split.is_valid()
+    {
+        errors.push(ValidationError {
+            entity: None,
+            field: "scope_monitor.split",
+            kind: ValidationErrorKind::OutOfRange,
+        });
+    }
+    if !(fm_types::MIN_SCOPE_CADENCE_FRAMES..=fm_types::MAX_SCOPE_CADENCE_FRAMES)
+        .contains(&project.scope_monitor().cadence_frames)
+    {
+        errors.push(ValidationError {
+            entity: None,
+            field: "scope_monitor.cadence_frames",
+            kind: ValidationErrorKind::OutOfRange,
         });
     }
 }
