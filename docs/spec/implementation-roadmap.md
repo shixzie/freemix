@@ -524,7 +524,14 @@ The probe graph (`rune` features `a11y-tree`, `headless`, `text-edit`,
 `text-full`, `virtual-list`) resolves without `wgpu`, `winit`, `naga`, `egui`
 or `eframe` on five target triples (macOS arm64/x64, Windows x64 and Linux
 x64/arm64 metadata/tree checks), and a default-release probe build took
-1 m 36 s and produced a 39 MiB binary on 4 vCPUs. This does not yet prove
+1 m 36 s and produced a 39 MiB binary on 4 vCPUs. The reviewed two-file patch
+is now published at `https://github.com/shixzie/rune` rev
+`651a84d197dab47074229bb02789157e2c69126b` and pinned with its lockfile in the
+research probe. A same-sandbox 8-vCPU benchmark found the minimal headless
+Rune probe slower than the current egui studio at every compile step
+(check ~1.9x, test build ~1.7x, release ~2.5x, both 39 MiB release binaries),
+so Rune has not shown a compile-time win and the full-view cost remains
+unmeasured. This still does not prove
 macOS/Windows compilation, native window behavior,
 real-OS IME/focus, GPU reset recovery or motion latency, nor full-feature,
 lean/LTO or per-platform size/cost.

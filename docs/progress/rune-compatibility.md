@@ -247,15 +247,50 @@ Wayland; GPU device-loss/reset recovery (this headless probe has no GPU
 device); real-OS IME/focus/keyboard-repeat behavior; upload-cost and
 input-latency comparison with step 1; the guarantee that no presentation
 callback blocks on the network, a device or a durable write; full default
-feature and release build cost/binary size; a pinned upstream revision or
-fork commit containing the reviewed two-file patch; and an opt-in Rune view
-inside `freemix-studio` sharing one worker and daemon connection with egui.
+feature and release build cost/binary size; and an opt-in Rune view inside
+`freemix-studio` sharing one worker and daemon connection with egui.
+
+## Pinned fork and compile-time check (2026-12-18)
+
+The reviewed [two-file patch](rune-compatibility.patch) is now published as
+the immutable branch/commit
+`https://github.com/shixzie/rune` rev
+`651a84d197dab47074229bb02789157e2c69126b`
+(branch `freemix-rust-1.97-compat`). The research probe
+`docs/progress/rune-probe/Cargo.toml` pins both `rune` and `rune-runtime` to
+that same git URL/rev and commits the resulting `Cargo.lock`; nothing was
+added to the shipping workspace.
+
+A fresh Debian 13 x86_64 Daytona sandbox (8 vCPU, 16 GiB, Rust 1.97.0) ran
+the probe against that fork commit and a clean egui baseline in the same
+sandbox:
+
+| Command | Rune probe (headless/text) | egui baseline |
+| --- | ---: | ---: |
+| dependency lock/fetch | 15.6 s | n/a (`Cargo.lock` committed) |
+| `cargo metadata --locked` | 0.22 s | untimed |
+| `cargo check` (clean target, warm crate cache) | 23.1 s | 12.0 s (`-p freemix-studio --all-targets`) |
+| cold `cargo check` (first fetch) | 21.4 s | 13.5 s |
+| test build/codegen (`cargo test` for probe; `cargo test -p fm-ui-egui --all-targets --all-features --no-run` for egui) | 35.2 s | 21.2 s |
+| release build | 73.9 s (39 MiB binary) | 29.1 s (39 MiB binary) |
+| debug target after check | 280 MiB | 1.1 GiB |
+| target after test build | 3.2 GiB | 2.8 GiB |
+
+The probe's 4/4 tests passed; `cargo tree -p rune` printed 222 lines with no
+`wgpu`, `winit`, `naga`, `egui` or `eframe`. The minimal headless Rune probe
+was **slower** than the current egui studio at every compared compile step
+(about 1.9x check, 1.7x test build, 2.5x release) and produced no smaller
+binary here; it also has not yet added the native GPU/window backends a real
+view would need. This evidence argues against expecting a compile-time win
+from Rune in its current minimal form, while the full-view cost remains
+unmeasured.
 
 ## What remains unproven before adding a workspace dependency
 
-- No upstream revision with both fixes is available yet; the reviewed
-  two-file patch is recorded in this repository, but no pinned fork commit,
-  lockfile or workspace `Cargo.toml` entry has been added.
+- The pinned fork commit now exists and the probe lockfile is committed, but
+  no workspace `Cargo.toml` entry has been added and the prerequisite gate in
+  [rune-view-plan.md](rune-view-plan.md) still requires cross-OS compilation
+  and native/GPU checks.
 - Dependency resolution is clean on five target triples (see above), but only
   the Linux probe actually compiled and ran on Rust 1.97; macOS and Windows
   builds, macOS x86_64 and CI evidence remain unverified. Other Rune optional

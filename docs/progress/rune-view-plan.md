@@ -3,7 +3,11 @@
 Status: design only. No Rune dependency is in the shipping workspace and egui
 remains the default Studio shell. The compatibility evidence is in
 [Rune compatibility](rune-compatibility.md) and the research probe is in
-[rune-probe/](rune-probe/).
+[rune-probe/](rune-probe/). The pinned fork commit
+`https://github.com/shixzie/rune` rev
+`651a84d197dab47074229bb02789157e2c69126b` and the probe lockfile exist, but
+the remaining cross-OS/native/GPU gate below still prevents adding the view;
+the minimal-probe compile benchmarks also did not show a compile-time win.
 
 ## Prerequisite gate before editing `freemix-studio`
 
@@ -12,7 +16,8 @@ Do not add `rune` to `apps/freemix-studio/Cargo.toml` until all of these hold:
 1. One immutable Rune fork commit (or upstream revision) contains the reviewed
    [two-file patch](rune-compatibility.patch); every Rune dependency or patch
    entry uses that same URL and rev and the resulting `Cargo.lock` is
-   committed.
+   committed. *(Fork commit and probe lockfile now exist; the final workspace
+   lockfile arrives with the opt-in view.)*
 2. `cargo +1.97.0 metadata --locked`, `cargo +1.97.0 tree --locked -p rune` and
    `cargo +1.97.0 check --locked` pass on macOS (arm64 and x86_64), Windows
    MSVC and Linux, using the exact planned feature set. The five-target
