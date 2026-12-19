@@ -12,7 +12,9 @@ use fm_protocol::{
     reel_name_is_valid,
 };
 use fm_types::InputId;
+use std::time::{Duration, Instant};
 
+use crate::device_workflow::ConsoleAction;
 use crate::health_presentation::HealthTone;
 use crate::i18n::Msg;
 
@@ -262,6 +264,39 @@ pub const fn new_list_entry(event: &ReplayEventStatus) -> ReplayListEntry {
         angle: None,
         marks: None,
         speed: None,
+    }
+}
+
+/// How long repeated jog steps accelerate, and the largest step.
+pub const JOG_ACCELERATION_WINDOW: Duration = Duration::from_millis(400);
+/// The largest jog step in frames.
+pub const JOG_MAX_FRAMES: i32 = 30;
+
+/// The acceleration of repeated replay step keys: a repeat within
+/// [`JOG_ACCELERATION_WINDOW`] doubles the step up to [`JOG_MAX_FRAMES`],
+/// and another action or a pause starts over at one frame (OR-012).
+#[derive(Default)]
+pub struct JogAcceleration {
+    action: Option<ConsoleAction>,
+    at: Option<Instant>,
+    frames: i32,
+}
+
+impl JogAcceleration {
+    /// The frame step for `action` at `now`, accelerating repeated presses.
+    pub fn step(&mut self, action: ConsoleAction, now: Instant) -> i32 {
+        let repeated = self.action == Some(action)
+            && self
+                .at
+                .is_some_and(|at| now.duration_since(at) <= JOG_ACCELERATION_WINDOW);
+        self.frames = if repeated {
+            self.frames.saturating_mul(2).min(JOG_MAX_FRAMES)
+        } else {
+            1
+        };
+        self.action = Some(action);
+        self.at = Some(now);
+        self.frames
     }
 }
 
@@ -636,5 +671,26 @@ mod tests {
             })
             .collect();
         assert_eq!(next_list_id(&replay_status(Vec::new(), full)), None);
+    }
+
+    #[test]
+    fn repeated_jog_steps_accelerate_and_reset_after_a_pause() {
+        let mut jog = JogAcceleration::default();
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        assert_eq!(jog.step(ConsoleAction::ReplayStepForward, start), 1);
+        assert_eq!(jog.step(ConsoleAction::ReplayStepForward, after(100)), 2);
+        assert_eq!(jog.step(ConsoleAction::ReplayStepForward, after(200)), 4);
+        // Another action starts over.
+        assert_eq!(jog.step(ConsoleAction::ReplayStepBack, after(250)), 1);
+        // A pause starts over too.
+        assert_eq!(jog.step(ConsoleAction::ReplayStepForward, after(2_000)), 1);
+        // The step caps at 30 frames.
+        let mut jog = JogAcceleration::default();
+        let mut frames = 0;
+        for _ in 0..10 {
+            frames = jog.step(ConsoleAction::ReplayStepForward, start);
+        }
+        assert_eq!(frames, JOG_MAX_FRAMES);
     }
 }

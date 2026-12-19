@@ -350,7 +350,8 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   coalescing/localization are `fm_ui_model::chrome_presentation::*`,
   re-exported through the egui chrome/toasts modules. Replay highlight-reel
   operations, export state presentation,
-  recording-source edits and event-list helpers are
+  recording-source edits, event-list helpers and repeated jog-step
+  acceleration (`JogAcceleration`, window/cap constants) are
   `fm_ui_model::replay_workflow::*`, re-exported through the egui replay
   module. Input bank filters and tile lifecycle presentation, category draft
   helpers, source-kind labels, the Replace-source draft with scalar colour
@@ -454,7 +455,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 659 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 660 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,

@@ -43,6 +43,9 @@ use fm_protocol::{
 use fm_types::replay::{MAX_REPLAY_TRANSITION_FRAMES, ReplayTransition, ReplayTransitionKind};
 use fm_types::{FrameRate, InputId};
 #[cfg(test)]
+use fm_ui_model::replay_workflow::JOG_MAX_FRAMES;
+pub(crate) use fm_ui_model::replay_workflow::JogAcceleration;
+#[cfg(test)]
 use fm_ui_model::replay_workflow::{DEFAULT_MUSIC_DUCK, DEFAULT_MUSIC_LEVEL};
 use fm_ui_model::replay_workflow::{
     add_event_clip, export_is_active, export_reel, export_state_msg, export_tone, move_clip,
@@ -257,37 +260,6 @@ pub(crate) fn angle_active(state: &StudioUiState, second: bool, slot: u8) -> Opt
 pub(crate) fn play_speed_active(state: &StudioUiState, second: bool, percent: u8) -> Option<bool> {
     let player = transport_player_for(state, second)?;
     Some(player.playing && player.speed == ReplaySpeed::from_percent(percent)?)
-}
-
-/// How long repeated jog steps accelerate, and the largest step.
-const JOG_ACCELERATION_WINDOW: std::time::Duration = std::time::Duration::from_millis(400);
-const JOG_MAX_FRAMES: i32 = 30;
-
-/// The acceleration of repeated replay step keys: a repeat within
-/// [`JOG_ACCELERATION_WINDOW`] doubles the step up to [`JOG_MAX_FRAMES`],
-/// and another action or a pause starts over at one frame (OR-012).
-#[derive(Default)]
-pub(crate) struct JogAcceleration {
-    action: Option<ConsoleAction>,
-    at: Option<std::time::Instant>,
-    frames: i32,
-}
-
-impl JogAcceleration {
-    pub(crate) fn step(&mut self, action: ConsoleAction, now: std::time::Instant) -> i32 {
-        let repeated = self.action == Some(action)
-            && self
-                .at
-                .is_some_and(|at| now.duration_since(at) <= JOG_ACCELERATION_WINDOW);
-        self.frames = if repeated {
-            self.frames.saturating_mul(2).min(JOG_MAX_FRAMES)
-        } else {
-            1
-        };
-        self.action = Some(action);
-        self.at = Some(now);
-        self.frames
-    }
 }
 
 thread_local! {
