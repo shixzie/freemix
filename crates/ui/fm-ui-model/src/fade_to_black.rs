@@ -4,8 +4,9 @@
 //! live here so both the current egui shell and a future Rune shell apply the
 //! same session gates and target-reversal rules.
 
-use fm_protocol::{CommandPayload, FadeToBlackState};
+use fm_protocol::{CommandPayload, FadeToBlackPosition, FadeToBlackState};
 
+use crate::i18n::{Arg, Locale, Msg};
 use crate::switching::{ControlGate, ControlPermission, Refusal, StudioConnectionStatus};
 
 /// Pure Fade-to-Black control availability derived from replicated state and session gates.
@@ -236,12 +237,109 @@ impl FadeToBlackIntent {
     }
 }
 
+/// How prominently the Fade-to-Black status line is drawn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhaseTone {
+    /// Program is live and settled.
+    Quiet,
+    /// Program is (partly) black on air.
+    Black,
+    /// The desired target is not yet reflected in the realized state.
+    Pending,
+}
+
+/// One-line operator summary of the realized Fade-to-Black state.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FadeToBlackPhase {
+    pub text: String,
+    pub tone: PhaseTone,
+    /// Realized black level in whole percent while not fully live.
+    pub black_percent: Option<u8>,
+}
+
+/// Summarizes the realized (on-air) Fade-to-Black state, flagging a desired
+/// target the daemon has not yet adopted.
+#[must_use]
+pub fn fade_to_black_phase(
+    l: Locale,
+    desired: Option<FadeToBlackState>,
+    realized: Option<FadeToBlackState>,
+) -> FadeToBlackPhase {
+    let Some(realized) = realized else {
+        return FadeToBlackPhase {
+            text: l.text(Msg::FtbStateUnavailable).to_owned(),
+            tone: PhaseTone::Quiet,
+            black_percent: None,
+        };
+    };
+    let numerator = u32::from(realized.position.numerator());
+    #[allow(clippy::cast_possible_truncation)] // at most 100
+    let percent = (numerator * 100 / FadeToBlackPosition::DENOMINATOR) as u8;
+    let pending = desired.is_some_and(|desired| desired.target_active != realized.target_active);
+    let percent_text = l.percent(i64::from(percent));
+    let percent_arg = [("percent", Arg::Str(&percent_text))];
+    let (text, tone) = match (realized.target_active, numerator) {
+        (false, 0) => (l.text(Msg::FtbProgramLive).to_owned(), PhaseTone::Quiet),
+        (true, n) if n == FadeToBlackPosition::DENOMINATOR => {
+            (l.text(Msg::FtbProgramBlack).to_owned(), PhaseTone::Black)
+        }
+        (true, _) => (l.format(Msg::FtbFading, &percent_arg), PhaseTone::Black),
+        (false, _) => (l.format(Msg::FtbRestoring, &percent_arg), PhaseTone::Black),
+    };
+    if pending {
+        let requested = if desired.is_some_and(|desired| desired.target_active) {
+            Msg::FtbBlackRequested
+        } else {
+            Msg::FtbLiveRequested
+        };
+        return FadeToBlackPhase {
+            text: l.format(requested, &[("state", Arg::Str(&text))]),
+            tone: PhaseTone::Pending,
+            black_percent: (numerator > 0).then_some(percent),
+        };
+    }
+    FadeToBlackPhase {
+        text,
+        tone,
+        black_percent: (numerator > 0).then_some(percent),
+    }
+}
+
+/// Describes a desired or realized Fade-to-Black state in the status tooltip.
+#[must_use]
+pub fn fade_to_black_label(l: Locale, state: Option<FadeToBlackState>) -> String {
+    state.map_or_else(
+        || l.text(Msg::StreamUnavailable).to_owned(),
+        |state| {
+            l.format(
+                Msg::FtbTarget,
+                &[
+                    (
+                        "target",
+                        Arg::Str(l.text(if state.target_active {
+                            Msg::FtbWordBlack
+                        } else {
+                            Msg::Live
+                        })),
+                    ),
+                    (
+                        "position",
+                        Arg::Str(&format!(
+                            "{}/{}",
+                            state.position.numerator(),
+                            FadeToBlackPosition::DENOMINATOR
+                        )),
+                    ),
+                ],
+            )
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use fm_protocol::FadeToBlackPosition;
-
     use super::*;
-    use crate::i18n::{Language, Locale};
+    use crate::i18n::Language;
 
     const AVAILABLE: FadeToBlackGate = FadeToBlackGate {
         connection_status: StudioConnectionStatus::Ready,
@@ -495,5 +593,65 @@ mod tests {
             }
         );
         assert_eq!(tail.duration_frames(), 25);
+    }
+
+    #[test]
+    fn phase_and_target_labels_summarize_realized_state_and_pending_target() {
+        let live = state(false, 0);
+        let black = state(true, 65_535);
+        assert_eq!(
+            fade_to_black_label(Locale::ENGLISH, Some(state(true, 40_000))),
+            "TARGET BLACK @ 40000/65535"
+        );
+        assert_eq!(
+            fade_to_black_label(Locale::ENGLISH, Some(state(false, 20_000))),
+            "TARGET LIVE @ 20000/65535"
+        );
+        assert_eq!(fade_to_black_label(Locale::ENGLISH, None), "UNAVAILABLE");
+        assert_eq!(
+            fade_to_black_phase(Locale::ENGLISH, Some(live), Some(live)),
+            FadeToBlackPhase {
+                text: "PROGRAM LIVE".to_owned(),
+                tone: PhaseTone::Quiet,
+                black_percent: None,
+            }
+        );
+        assert_eq!(
+            fade_to_black_phase(Locale::ENGLISH, Some(black), Some(black)),
+            FadeToBlackPhase {
+                text: "PROGRAM BLACK".to_owned(),
+                tone: PhaseTone::Black,
+                black_percent: Some(100),
+            }
+        );
+        let fading = fade_to_black_phase(Locale::ENGLISH, Some(black), Some(state(true, 32_768)));
+        assert_eq!(fading.text, "FADING TO BLACK 50%");
+        assert_eq!(fading.tone, PhaseTone::Black);
+        assert_eq!(fading.black_percent, Some(50));
+        let restoring =
+            fade_to_black_phase(Locale::ENGLISH, Some(live), Some(state(false, 16_384)));
+        assert_eq!(restoring.text, "RESTORING · 25% BLACK");
+        assert_eq!(restoring.tone, PhaseTone::Black);
+        let requested = fade_to_black_phase(Locale::ENGLISH, Some(black), Some(live));
+        assert_eq!(requested.text, "PROGRAM LIVE · BLACK REQUESTED");
+        assert_eq!(requested.tone, PhaseTone::Pending);
+        assert_eq!(requested.black_percent, None);
+        assert_eq!(
+            fade_to_black_phase(Locale::ENGLISH, Some(live), None),
+            FadeToBlackPhase {
+                text: "FTB STATE UNAVAILABLE".to_owned(),
+                tone: PhaseTone::Quiet,
+                black_percent: None,
+            }
+        );
+        let spanish = Locale::new(Language::Spanish);
+        assert_eq!(
+            fade_to_black_phase(spanish, Some(live), Some(state(false, 16_384))).text,
+            "RESTAURANDO · 25\u{a0}% NEGRO"
+        );
+        assert_eq!(
+            fade_to_black_phase(spanish, Some(black), Some(live)).text,
+            "PROGRAMA EN VIVO · NEGRO PEDIDO"
+        );
     }
 }

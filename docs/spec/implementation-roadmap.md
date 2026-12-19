@@ -91,7 +91,11 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `ManualTransitionGate`/`ManualTransitionAvailability`, `TBarGesture`,
   typed refusals, exact protocol payload mapping, and coalescing (adjacent
   lever positions replace a queued position; ordered Fade-to-Black, start,
-  commit and cancel commands never merge). `StudioIntent::FadeToBlack` and
+  commit and cancel commands never merge); the realized/pending phase tone
+  and text (`PhaseTone`/`FadeToBlackPhase`/`fade_to_black_phase`), the
+  desired/realized tooltip labels (`fade_to_black_label`) and their localized
+  headless tests live there too, re-exported through the egui module.
+  `StudioIntent::FadeToBlack` and
   `StudioIntent::ManualTransition` wrap the model intents; external actions,
   menu/column/shortcut gating, worker queue coalescing and payload dispatch
   use the same types. Headless model tests cover the availability and
@@ -450,7 +454,7 @@ with each gate. A proposed test or a compiled target is insufficient evidence.
   `xtask` gates pass (`parity` 106 features, `deps` 370 local path
   dependencies, `matrix` 8 profiles/106 features).
   `cargo test -p fm-ui-model --all-targets --all-features`
-  passed 658 lib + 13 + 1 + 20 tests, including the headless workflow slices
+  passed 659 lib + 13 + 1 + 20 tests, including the headless workflow slices
   (`input_workflow`, `input_catalogue`, `overlay_workflow`, `playback_workflow`, `title_workflow`,
   `cue_action_workflow`, `cue_workflow`, `cue_preview`, `script_workflow`, `device_workflow`,
   `device_io`,
