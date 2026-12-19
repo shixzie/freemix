@@ -206,6 +206,15 @@
   .fx .gr .fill { position: absolute; top: 0; right: 0; bottom: 0; width: 0; background: #ffb347; }
   .fx .gr output { min-width: 4.4rem; text-align: right; font-variant-numeric: tabular-nums; }
   .fx .gr[data-stale="1"] .fill, .fx .gr[data-stale="1"] output { opacity: .35; }
+  /* Scene layer effects (SW-007): one token editor per scene layer. */
+  .effect-row { display: grid; gap: .4rem; grid-template-columns: 1fr auto auto; align-items: center;
+    padding: .45rem 0; border-top: 1px solid #ffffff14; }
+  #effect-layers > .effect-row:first-child { border-top: 0; }
+  .effect-row .name { grid-column: 1 / -1; font-weight: 650; overflow-wrap: anywhere; }
+  .effect-row input { min-height: 44px; padding: 0 .5rem; border-radius: 8px; border: 1px solid var(--line);
+    background: #111; width: 100%; min-width: 8rem; }
+  .effect-row button { min-height: 44px; min-width: 4.5rem; }
+  .effect-row .why { grid-column: 1 / -1; margin: 0; }
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   [hidden] { display: none !important; }
 </style>
@@ -372,6 +381,13 @@
     <div id="fx-strips"></div>
     <p id="fx-note" class="why" style="color:var(--muted)" data-i18n="fxGainReductionNote"></p>
     <p id="why-fx" class="why" aria-live="polite"></p>
+  </section>
+
+  <section id="effects-panel" aria-labelledby="effects-heading">
+    <h2 id="effects-heading" data-i18n="layerEffects">Layer effects</h2>
+    <div id="effect-layers"></div>
+    <p id="effects-note" class="why" style="color:var(--muted)" data-i18n="layerEffectsNote">Scene layer effects apply in order to the layer's picture, at most eight.</p>
+    <p id="why-effects" class="why" aria-live="polite"></p>
   </section>
 
   <section id="sync-panel" hidden aria-labelledby="sync-heading">
@@ -842,6 +858,20 @@
       alreadyOnPreview: "Already on Preview",
       notInShow: "No longer in the show",
       noAudioStrip: "Waiting for this input's audio state",
+      layerEffects: "Layer effects",
+      layerEffectsNote: "Scene layer effects apply in order to the layer's picture, at most eight.",
+      noSceneLayers: "This show has no scene layers.",
+      effectsPlaceholder: "blur:4 saturation:-50",
+      effectsInvalid: "Use known effect tokens such as blur:4, saturation:-50, or levels:0,255 with parameters in range",
+      layerEffectsInputLabel: "Effects for {layer}",
+      layerEffectsInputHover: "Space-separated effect tokens in order: levels, brightness_contrast, saturation, sharpen, flip, deinterlace, or blur",
+      applyEffects: "Apply",
+      applyEffectsLabel: "Apply effects to {layer}",
+      applyEffectsHover: "Replace this layer's effects with these tokens (one undo step)",
+      clearEffects: "Clear",
+      clearEffectsLabel: "Clear effects from {layer}",
+      clearEffectsHover: "Remove every effect from this layer (one undo step)",
+      commandEffects: "Effects for {layer}",
       fxHeading: "Strip FX",
       fxGainReductionNote: "Each running gate, expander, compressor, and limiter shows its gain reduction (GR); the bars dim when the daemon's meters stop arriving.",
       fxMasterName: "Master bus",
@@ -1286,6 +1316,20 @@
       alreadyOnPreview: "Ya está en Previo",
       notInShow: "Ya no está en el show",
       noAudioStrip: "Esperando el estado de audio de esta entrada",
+      layerEffects: "Efectos de capa",
+      layerEffectsNote: "Los efectos de capa se aplican en orden a la imagen de la capa, como máximo ocho.",
+      noSceneLayers: "Este show no tiene capas de escena.",
+      effectsPlaceholder: "blur:4 saturation:-50",
+      effectsInvalid: "Use fichas de efectos conocidas como blur:4, saturation:-50 o levels:0,255 con parámetros en rango",
+      layerEffectsInputLabel: "Efectos para {layer}",
+      layerEffectsInputHover: "Fichas de efectos separadas por espacios y en orden: levels, brightness_contrast, saturation, sharpen, flip, deinterlace o blur",
+      applyEffects: "Aplicar",
+      applyEffectsLabel: "Aplicar efectos a {layer}",
+      applyEffectsHover: "Reemplaza los efectos de esta capa por estas fichas (un solo paso de deshacer)",
+      clearEffects: "Quitar",
+      clearEffectsLabel: "Quitar los efectos de {layer}",
+      clearEffectsHover: "Quita todos los efectos de esta capa (un solo paso de deshacer)",
+      commandEffects: "Efectos para {layer}",
       fxHeading: "FX de canales",
       fxGainReductionNote: "Cada puerta, expansor, compresor y limitador en marcha muestra su reducción de ganancia (GR); las barras se atenúan cuando dejan de llegar los medidores del servidor.",
       fxMasterName: "Bus máster",
@@ -1538,6 +1582,7 @@
     meters: $("meters"), meterScale: $("meter-scale"), meterNote: $("meter-note"),
     loudness: $("loudness"), loudnessReset: $("loudness-reset"), whyLoudness: $("why-loudness"),
     mediaListsPanel: $("media-lists-panel"), mediaLists: $("media-lists"),
+    effectLayers: $("effect-layers"), effectNote: $("effects-note"), whyEffects: $("why-effects"),
     syncPanel: $("sync-panel"), syncHeading: $("sync-heading"), syncSources: $("sync-sources"), syncNote: $("sync-note"),
     healthPanel: $("health-panel"), healthHeading: $("health-heading"), healthUsage: $("health-usage"),
     healthRules: $("health-rules"), healthNote: $("health-note"), whyHealth: $("why-health"),
@@ -1629,6 +1674,9 @@
     monitorAssemblers: new Map(), monitorSeen: new Map(),
     // Media lists (IN-006) by input: see parseMediaList.
     mediaLists: new Map(),
+    // Project scene layouts by scene id (keyed by layout_scenes and
+    // scene_layout_state): { name, layers: [{ id, name, enabled, effects }] }.
+    scenes: new Map(),
   };
   // Lossy live status (Protocol 2.66), latest-wins, each kind with its own
   // sequence and the local time it arrived; cleared with the connection.
@@ -2469,6 +2517,10 @@
         // Its `shortcut_state` and `media_list_state` records follow it.
         show.shortcuts = [];
         show.mediaLists = new Map();
+        // Its `scene_layout_state` records follow it.
+        show.scenes = new Map();
+        effectDrafts.clear();
+        effectErrors.clear();
         show.desiredByRevision.clear();
         trackDesired(link.revision);
         link.phase = "live";
@@ -2494,6 +2546,15 @@
       case "shortcut_state":
         if (link.phase === "live") upsertShortcut(record);
         return;
+      case "scene_layout_state": {
+        if (link.phase !== "live") return;
+        const scene = required(record, "scene");
+        show.scenes.set(scene, {
+          name: required(record, "name"),
+          layers: SCENE_EFFECTS.decodeLayers(required(record, "layers")),
+        });
+        return;
+      }
       case "audio_strip_dsp_state":
         if (link.phase === "live") fxTakeChain(required(record, "input"), required(record, "chain"));
         return;
@@ -2717,6 +2778,16 @@
       // A group solo re-solos its members; resynchronize so a mute never
       // writes back a stale solo.
       closeSocket();
+    } else if (name === "scene_layout_changed") {
+      const scene = required(record, "scene");
+      const layer = required(record, "layer");
+      const existing = show.scenes.get(scene);
+      show.scenes.set(scene, {
+        name: existing ? existing.name : scene,
+        layers: SCENE_EFFECTS.decodeLayers(required(record, "layers")),
+      });
+      effectDrafts.delete(scene + ":" + layer);
+      effectErrors.delete(scene + ":" + layer);
     }
   }
 
@@ -2777,7 +2848,8 @@
   }
 
   // ---- Control gating: mirrors freemix-web's OperatorSurface::gate. ----
-  const PERMISSION = { preview: "select_preview", transition: "transition", audio: "control_audio" };
+  const PERMISSION = { preview: "select_preview", transition: "transition", audio: "control_audio",
+    edit: "edit_project" };
   // "" when enabled, otherwise the disabled reason shown beside the control.
   function gate(kind, subject) {
     if (link.phase !== "live") return tr("notLive");
@@ -3194,6 +3266,7 @@
     ui.whyAudio.textContent = sectionReason("audio");
     paintLoudness();
     renderFx(ids);
+    renderEffects(live);
     renderMediaLists(live, inputOf);
   }
 
@@ -3741,6 +3814,188 @@
     });
   }
 
+  // ---- Scene layer effects (SW-007) begin ----
+  // Mirrors fm-protocol's scene layer layout and effect binary encodings
+  // (SCENE_LAYER_EFFECT_KINDS). `parse` turns the page's space-separated
+  // `name:params` tokens into effects, refusing malformed, unknown, or
+  // out-of-range ones; `format` writes them back; `encode` renders the
+  // base64url `effects` field; `decodeLayers` reads a scene layout's
+  // base64url `layers` field and returns each layer's id, name, and effects.
+  const SCENE_EFFECTS = (() => {
+    const KINDS = [
+      ["levels", [[0, 255], [0, 255]]],
+      ["brightness_contrast", [[-100, 100], [-100, 100]]],
+      ["saturation", [[-100, 100]]],
+      ["sharpen", [[0, 1000]]],
+      ["flip", [[0, 1], [0, 1]]],
+      ["deinterlace", [[0, 2]]],
+      ["blur", [[0, 16]]],
+    ];
+    const MAX_EFFECTS = 8;
+    function valid(effect) {
+      const kind = KINDS.find(([name]) => name === effect.name);
+      if (!kind || effect.parameters.length !== kind[1].length) return false;
+      for (let i = 0; i < effect.parameters.length; i += 1) {
+        const [min, max] = kind[1][i];
+        if (effect.parameters[i] < min || effect.parameters[i] > max) return false;
+      }
+      return effect.name !== "levels" || effect.parameters[0] < effect.parameters[1];
+    }
+    function parse(text) {
+      const effects = [];
+      for (const token of String(text).trim().split(/\s+/)) {
+        if (!token) continue;
+        if (effects.length === MAX_EFFECTS) return null;
+        const at = token.indexOf(":");
+        const name = at < 0 ? token : token.slice(0, at);
+        const rest = at < 0 ? "" : token.slice(at + 1);
+        const parameters = rest === "" ? [] : rest.split(",").map((part) => {
+          if (!/^[+-]?[0-9]+$/.test(part)) return null;
+          const value = Number(part);
+          return Number.isInteger(value) && value >= -2147483648 && value <= 2147483647 ? value : null;
+        });
+        if (parameters.includes(null)) return null;
+        const effect = { name, parameters };
+        if (!valid(effect)) return null;
+        effects.push(effect);
+      }
+      return effects;
+    }
+    function format(effects) {
+      return effects.map((effect) => effect.parameters.length
+        ? effect.name + ":" + effect.parameters.join(",") : effect.name).join(" ");
+    }
+    function pushVarint(out, value) {
+      let remaining = BigInt(value);
+      do {
+        let byte = Number(remaining & 0x7fn);
+        remaining >>= 7n;
+        if (remaining !== 0n) byte |= 0x80;
+        out.push(byte);
+      } while (remaining !== 0n);
+    }
+    function base64UrlBytes(bytes) {
+      let text = "";
+      for (const byte of bytes) text += String.fromCharCode(byte);
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function encode(effects) {
+      if (!Array.isArray(effects) || effects.length > MAX_EFFECTS || !effects.every(valid)) return null;
+      const out = [];
+      pushVarint(out, effects.length);
+      for (const effect of effects) {
+        out.push(KINDS.findIndex(([name]) => name === effect.name));
+        for (const parameter of effect.parameters) {
+          pushVarint(out, parameter >= 0 ? parameter * 2 : -parameter * 2 - 1);
+        }
+      }
+      return base64UrlBytes(out);
+    }
+    function bytesFromBase64Url(text) {
+      const decode = text.replace(/-/g, "+").replace(/_/g, "/");
+      const raw = atob(decode + "===".slice((decode.length + 3) % 4));
+      const bytes = new Uint8Array(raw.length);
+      for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
+      return bytes;
+    }
+    function decodeLayers(encoded) {
+      const bytes = bytesFromBase64Url(encoded);
+      const state = { at: 0 };
+      const byte = () => {
+        if (state.at >= bytes.length) throw new Error("truncated scene layers");
+        return bytes[state.at++];
+      };
+      const varint = () => {
+        let value = 0n;
+        let shift = 0n;
+        for (let i = 0; i < 19; i += 1) {
+          const b = byte();
+          value |= BigInt(b & 0x7f) << shift;
+          if (!(b & 0x80)) return value;
+          shift += 7n;
+        }
+        throw new Error("malformed scene layers");
+      };
+      const u32 = () => {
+        const value = Number(varint());
+        if (!Number.isSafeInteger(value) || value < 0 || value > 0xffffffff) throw new Error("malformed scene layers");
+        return value;
+      };
+      const i32 = () => {
+        const value = varint();
+        const signed = (value >> 1n) ^ (-(value & 1n));
+        if (signed < -2147483648n || signed > 2147483647n) throw new Error("malformed scene layers");
+        return Number(signed);
+      };
+      const skip = (count) => {
+        if (state.at + count > bytes.length) throw new Error("truncated scene layers");
+        state.at += count;
+      };
+      const skipMatte = () => {
+        const header = byte();
+        if (header === 0) return;
+        const count = header >> 1;
+        if (count < 3 || count > 8) throw new Error("malformed scene layers");
+        skip(Math.ceil((20 * count) / 8));
+        byte(); // feather
+      };
+      const skipRefinement = () => {
+        byte(); byte(); varint(); byte(); byte(); byte(); byte(); byte();
+        skipMatte();
+      };
+      const skipKey = () => {
+        const kind = byte();
+        if (kind === 0) { skip(6); }
+        else if (kind === 1) { skip(3); byte(); }
+        else if (kind === 2) { varint(); byte(); skip(3); byte(); }
+        else throw new Error("malformed scene layers");
+        skipRefinement();
+      };
+      const decodeEffects = () => {
+        const count = Number(varint());
+        if (count > MAX_EFFECTS) throw new Error("malformed scene layers");
+        const effects = [];
+        for (let i = 0; i < count; i += 1) {
+          const index = byte();
+          if (index >= KINDS.length) throw new Error("malformed scene layers");
+          const parameters = KINDS[index][1].map(() => i32());
+          const effect = { name: KINDS[index][0], parameters };
+          if (!valid(effect)) throw new Error("malformed scene layers");
+          effects.push(effect);
+        }
+        return effects;
+      };
+      const count = Number(varint());
+      if (count > 128) throw new Error("malformed scene layers");
+      const layers = [];
+      const decoder = new TextDecoder();
+      for (let i = 0; i < count; i += 1) {
+        const id = varint().toString();
+        const flags = byte();
+        if ((flags & 0xe0) !== 0 || ((flags & 0x08) !== 0 && (flags & 0x04) === 0)) {
+          throw new Error("malformed scene layers");
+        }
+        byte(); // quarter turns
+        const nameLength = Number(varint());
+        if (nameLength > 256 || state.at + nameLength > bytes.length) {
+          throw new Error("truncated scene layers");
+        }
+        const name = decoder.decode(bytes.subarray(state.at, state.at + nameLength));
+        state.at += nameLength;
+        byte(); varint(); // source kind and id
+        i32(); i32(); u32(); u32(); byte(); i32(); u32(); u32(); i32();
+        if (flags & 0x02) { u32(); u32(); u32(); u32(); }
+        if (flags & 0x04) { u32(); u32(); u32(); u32(); }
+        if (flags & 0x10) skipKey();
+        layers.push({ id, name, enabled: (flags & 1) === 1, effects: decodeEffects() });
+      }
+      if (state.at !== bytes.length) throw new Error("trailing scene layers");
+      return layers;
+    }
+    return { KINDS, MAX_EFFECTS, parse, format, encode, decodeLayers };
+  })();
+  // ---- Scene layer effects (SW-007) end ----
+
   // ---- Strip DSP chain codec (AU-005) begin ----
   // Mirrors fm_types::strip_dsp exactly (Protocol 2.94): a chain packs
   // big-endian into 107 bytes written as 143 characters of unpadded
@@ -3998,6 +4253,9 @@
   // ---- Strip FX gain reduction (AU-005) end ----
   const FX_RETRY_TIMEOUT_MS = 2000;
   const FX_DEFAULT_CODE = STRIP_DSP.encode(STRIP_DSP.defaults());
+  // Scene layer effect drafts and parse errors by "scene:layer".
+  const effectDrafts = new Map();
+  const effectErrors = new Map();
   ui.fxStrips = $("fx-strips");
   ui.fxNote = $("fx-note");
   ui.whyFx = $("why-fx");
@@ -4478,6 +4736,117 @@
     for (const target of [...fxPanels.keys()]) if (!targets.includes(target)) fxPanels.delete(target);
     ui.fxNote.hidden = !live;
     ui.whyFx.textContent = sectionReason("audio");
+  }
+  function effectKey(scene, layer) { return scene + ":" + layer; }
+  function effectEntry(key) {
+    const cut = key.indexOf(":");
+    if (cut <= 0) return null;
+    const scene = key.slice(0, cut);
+    const layout = show.scenes.get(scene);
+    const layer = layout && layout.layers.find((candidate) => candidate.id === key.slice(cut + 1));
+    return layout && layer ? { key, scene, layout, layer } : null;
+  }
+  function effectTitle(entry) {
+    return (entry.layout.name || entry.scene) + " › " + (entry.layer.name || entry.layer.id);
+  }
+  function paintEffectRow(row, key) {
+    const entry = effectEntry(key);
+    if (!entry) return;
+    const reason = gate("edit");
+    const draft = effectDrafts.get(key);
+    const text = draft !== undefined ? draft : SCENE_EFFECTS.format(entry.layer.effects);
+    const parsed = SCENE_EFFECTS.parse(text);
+    const error = effectErrors.get(key) || (parsed ? "" : tr("effectsInvalid"));
+    const why = row.querySelector(".why");
+    why.textContent = error;
+    why.style.color = error ? "var(--warn)" : "";
+    const title = effectTitle(entry);
+    const input = row.querySelector("input");
+    input.disabled = Boolean(reason);
+    input.title = reason || tr("layerEffectsInputHover");
+    input.setAttribute("aria-label", tr("layerEffectsInputLabel", { layer: title }));
+    const apply = row.querySelector(".apply");
+    apply.textContent = tr("applyEffects");
+    apply.setAttribute("aria-label", tr("applyEffectsLabel", { layer: title }));
+    apply.disabled = Boolean(reason) || !parsed;
+    apply.title = reason || (parsed ? tr("applyEffectsHover") : tr("effectsInvalid"));
+    const clear = row.querySelector(".clear");
+    clear.textContent = tr("clearEffects");
+    clear.setAttribute("aria-label", tr("clearEffectsLabel", { layer: title }));
+    const hasEffects = entry.layer.effects.length > 0 || (draft !== undefined && draft.trim() !== "");
+    clear.hidden = !hasEffects;
+    clear.disabled = Boolean(reason) || !hasEffects;
+    clear.title = reason || tr("clearEffectsHover");
+  }
+  function renderEffects(live) {
+    const entries = [];
+    if (live) {
+      for (const [scene, layout] of show.scenes) {
+        for (const layer of layout.layers) {
+          entries.push({ key: effectKey(scene, layer.id), scene, layout, layer });
+        }
+      }
+    }
+    syncChildren(ui.effectLayers, entries.map((entry) => entry.key), () => {
+      const row = document.createElement("div");
+      row.className = "effect-row";
+      row.innerHTML = "<span class=\"name\"></span><input type=\"text\" maxlength=\"512\" spellcheck=\"false\" autocomplete=\"off\"><button type=\"button\" class=\"apply\"></button><button type=\"button\" class=\"clear\"></button><p class=\"why\" role=\"status\"></p>";
+      const input = row.querySelector("input");
+      input.addEventListener("input", () => {
+        const key = row.dataset.effect;
+        if (!key) return;
+        effectDrafts.set(key, input.value);
+        effectErrors.delete(key);
+        paintEffectRow(row, key);
+      });
+      row.querySelector(".apply").addEventListener("click", () => applyEffects(row.dataset.effect));
+      row.querySelector(".clear").addEventListener("click", () => clearEffects(row.dataset.effect));
+      return row;
+    }, (row, key) => {
+      const entry = effectEntry(key);
+      if (!entry) return;
+      row.dataset.effect = key;
+      row.querySelector(".name").textContent = effectTitle(entry);
+      const input = row.querySelector("input");
+      const draft = effectDrafts.get(key);
+      if (document.activeElement !== input) {
+        input.value = draft !== undefined ? draft : SCENE_EFFECTS.format(entry.layer.effects);
+      }
+      input.placeholder = tr("effectsPlaceholder");
+      paintEffectRow(row, key);
+    });
+    ui.effectNote.hidden = !live;
+    const reason = sectionReason("edit");
+    ui.whyEffects.textContent = !live ? tr("notLive")
+      : reason || (entries.length === 0 ? tr("noSceneLayers") : "");
+  }
+  function setLayerEffects(entry, effects, draft) {
+    if (!entry || gate("edit")) return;
+    const encoded = SCENE_EFFECTS.encode(effects);
+    if (!encoded) return;
+    if (draft !== undefined) effectDrafts.set(entry.key, draft);
+    effectErrors.delete(entry.key);
+    sendCommand(tr("commandEffects", { layer: effectTitle(entry) }),
+      [["payload", "scene_layer_effects_set"], ["scene", entry.scene], ["layer", entry.layer.id],
+       ["continues", "false"], ["gesture", "0"], ["effects", encoded]]);
+  }
+  function applyEffects(key) {
+    const entry = effectEntry(key);
+    if (!entry || gate("edit")) return;
+    const draft = effectDrafts.get(key);
+    const text = draft !== undefined ? draft : SCENE_EFFECTS.format(entry.layer.effects);
+    const parsed = SCENE_EFFECTS.parse(text);
+    if (!parsed) {
+      effectErrors.set(key, tr("effectsInvalid"));
+      render();
+      return;
+    }
+    setLayerEffects(entry, parsed);
+  }
+  function clearEffects(key) {
+    const entry = effectEntry(key);
+    if (!entry || gate("edit")) return;
+    setLayerEffects(entry, [], "");
   }
 
   // ---- Commands. The server authorizes every command again. ----

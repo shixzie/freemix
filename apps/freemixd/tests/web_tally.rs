@@ -1354,6 +1354,33 @@ fn operator_page_is_served_with_the_tally_security_model() {
     ] {
         assert!(page.contains(source), "{source}");
     }
+    // Scene layer effects (SW-007): the operator page lists every project
+    // scene layer from snapshot `scene_layout_state` records (and follows
+    // edits), decodes the layout's effects, and replaces a layer's list with
+    // the exact `scene_layer_effects_set` record under `edit_project`.
+    for source in [
+        "id=\"effects-panel\"",
+        "id=\"effect-layers\"",
+        "id=\"why-effects\"",
+        "case \"scene_layout_state\":",
+        "name === \"scene_layout_changed\"",
+        "SCENE_EFFECTS.decodeLayers(required(record, \"layers\"))",
+        "function renderEffects(live)",
+        "function setLayerEffects(entry, effects, draft)",
+        "[\"payload\", \"scene_layer_effects_set\"]",
+        "[\"continues\", \"false\"], [\"gesture\", \"0\"], [\"effects\", encoded]",
+        "const PERMISSION = { preview: \"select_preview\", transition: \"transition\", audio: \"control_audio\",",
+        "edit: \"edit_project\"",
+        "layerEffects: \"Layer effects\"",
+        "layerEffects: \"Efectos de capa\"",
+        "effectsInvalid: \"Use known effect tokens such as blur:4, saturation:-50, or levels:0,255 with parameters in range\"",
+        "effectsInvalid: \"Use fichas de efectos conocidas como blur:4, saturation:-50 o levels:0,255 con parámetros en rango\"",
+        "applyEffectsHover: \"Replace this layer's effects with these tokens (one undo step)\"",
+        "clearEffectsHover: \"Quita todos los efectos de esta capa (un solo paso de deshacer)\"",
+        "ui.effectNote.hidden = !live;",
+    ] {
+        assert!(page.contains(source), "{source}");
+    }
     // Live source sync (AU-004, Protocol 2.101 on the Web), read only:
     // each source's drift, correction, ratio, buffer, and recovery counts
     // from the lossy feed, with hover help in English and Spanish.
@@ -1629,11 +1656,27 @@ fn operator_page_commands_drive_the_show_within_the_session_role() {
     page.close(None).unwrap();
     drop(page);
 
-    // An Operator page drives the show.
+    // An Operator page drives the show, and cannot edit scene layers: only
+    // `edit_project` roles (Graphics or Admin) may send `scene_layer_effects_set`.
     let (mut page, _, permissions, snapshot) = web_session(daemon.web, Role::Operator);
     for permission in ["select_preview", "transition", "control_audio"] {
         assert!(permissions.iter().any(|granted| granted == permission));
     }
+    assert!(!permissions.iter().any(|granted| granted == "edit_project"));
+    assert_eq!(
+        page_command(
+            &mut page,
+            "op-effects-denied",
+            None,
+            &format!(
+                "payload=scene_layer_effects_set\tscene={}\tlayer=1\tcontinues=false\tgesture=0\teffects=AQYI",
+                ID_BASE + 100
+            ),
+        )
+        .unwrap_err()
+        .0,
+        "permission_denied"
+    );
     assert!(strip(&snapshot.input_audio_strips, 1), "the mute survived");
     let (_, event) = page_command(
         &mut page,
@@ -1738,6 +1781,70 @@ fn operator_page_commands_drive_the_show_within_the_session_role() {
         page_command(&mut page, id, None, &payload)
             .unwrap_or_else(|refusal| panic!("{id} refused: {refusal:?}"));
     }
+}
+
+/// SW-007 Web effect surface: a Graphics session edits one scene layer's
+/// ordered effect list through the exact `scene_layer_effects_set` record
+/// the operator page sends, sees the changed layout event, and can clear it;
+/// roles without `edit_project` are refused before any change.
+#[test]
+fn web_graphics_session_edits_scene_layer_effects_without_other_roles() {
+    use fm_protocol::{SceneLayerOperation, WireLayerEffect};
+
+    let directory = TestDirectory::new("web-effects");
+    let project = directory.0.join("show.freemix");
+    create_project(&project);
+    let daemon = Daemon::start(&project);
+    let scene = ID_BASE + 100;
+    let command = |effects: &str| {
+        format!(
+            "payload=scene_layer_effects_set\tscene={scene}\tlayer=1\tcontinues=false\tgesture=0\teffects={effects}"
+        )
+    };
+    let blur = vec![WireLayerEffect {
+        name: "blur".into(),
+        parameters: vec![4],
+    }];
+
+    for role in [Role::Viewer, Role::Operator] {
+        let (mut page, _, _, _) = web_session(daemon.web, role);
+        assert_eq!(
+            page_command(&mut page, "effects-denied", None, &command("AQYI"))
+                .unwrap_err()
+                .0,
+            "permission_denied",
+            "{role:?}"
+        );
+        page.close(None).unwrap();
+        drop(page);
+    }
+
+    let (mut page, _, permissions, _) = web_session(daemon.web, Role::Graphics);
+    assert!(permissions.iter().any(|granted| granted == "edit_project"));
+    let (_, event) = page_command(&mut page, "effects-set", None, &command("AQYI"))
+        .unwrap_or_else(|refusal| panic!("effects refused: {refusal:?}"));
+    let EventPayload::SceneLayoutChanged { edit, layout } = event else {
+        panic!("expected a scene layout change, got {event:?}");
+    };
+    assert_eq!(
+        edit.scene,
+        fm_protocol::WireSceneId::new(NonZeroU128::new(scene).unwrap())
+    );
+    assert_eq!(edit.layer.get().get(), 1);
+    assert_eq!(
+        edit.operation,
+        SceneLayerOperation::SetEffects(blur.clone())
+    );
+    assert_eq!(layout.layers[0].effects, blur);
+    let (_, event) = page_command(&mut page, "effects-clear", None, &command("AA"))
+        .unwrap_or_else(|refusal| panic!("clear refused: {refusal:?}"));
+    let EventPayload::SceneLayoutChanged { edit, layout } = event else {
+        panic!("expected a scene layout change");
+    };
+    assert_eq!(edit.operation, SceneLayerOperation::SetEffects(Vec::new()));
+    assert!(layout.layers[0].effects.is_empty());
+    page.close(None).unwrap();
+    drop(page);
 }
 
 /// Waits on `socket` for the realization of `revision`, skipping the
@@ -5070,6 +5177,314 @@ fn operator_page_reads_strip_meters_like_the_rust_codec() {
     }
     let directory = TestDirectory::new("strip-meters");
     let path = directory.0.join("strip_meters.js");
+    fs::write(&path, script).unwrap();
+    let output = ProcessCommand::new("node").arg(&path).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ok\n");
+}
+
+/// The operator page's scene layer effect and layout codec block (SW-007),
+/// which uses nothing else on the page.
+fn page_scene_effects_codec(page: &str) -> &str {
+    let begin = "  // ---- Scene layer effects (SW-007) begin ----\n";
+    let start = page.find(begin).expect("scene effects block begin");
+    let end = page[start..]
+        .find("  // ---- Scene layer effects (SW-007) end ----")
+        .expect("scene effects block end");
+    &page[start..start + end]
+}
+
+fn scene_effects_json(effects: &[fm_protocol::WireLayerEffect]) -> String {
+    let entries = effects
+        .iter()
+        .map(|effect| {
+            let parameters = effect
+                .parameters
+                .iter()
+                .map(i32::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "{{\"name\":{:?},\"parameters\":[{parameters}]}}",
+                effect.name
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("[{entries}]")
+}
+
+fn scene_effects_tokens(effects: &[fm_protocol::WireLayerEffect]) -> String {
+    effects
+        .iter()
+        .map(|effect| {
+            if effect.parameters.is_empty() {
+                effect.name.clone()
+            } else {
+                format!(
+                    "{}:{}",
+                    effect.name,
+                    effect
+                        .parameters
+                        .iter()
+                        .map(i32::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// SW-007 Web effect surface: the operator page's JavaScript scene layer
+/// effect codec and layout decoder are the Rust codec. Under Node.js
+/// (skipped when it is not on the `PATH`), every reference effect list
+/// encodes to the exact base64url `effects` field a Rust `scene_layer_effects_set`
+/// command renders, formats and parses back to the same list, refuses the
+/// invalid tokens the Rust effect bounds refuse, and decodes a Rust-encoded
+/// scene layout with crop, mask, chroma, luma, and fill keys (refinements
+/// and a garbage matte included) into each layer's id, name, enabled flag,
+/// and effects.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn operator_page_scene_effects_codec_matches_the_wire_encoding() {
+    use core::num::NonZeroU32;
+    use std::fmt::Write as _;
+
+    use fm_protocol::{
+        SceneLayoutStateMessage, WireChromaKey, WireFillKey, WireKeyDespill, WireKeyRefinement,
+        WireLayerCrop, WireLayerEffect, WireLayerKey, WireLayerMask, WireLumaKey, WireSceneLayerId,
+        WireSceneLayerOutline, WireSceneLayerSource, WireSceneLayout,
+    };
+
+    let page = include_str!("../../../crates/services/fm-daemon-web/src/operator.html");
+    let codec = page_scene_effects_codec(page);
+    for outside in [
+        "tr(", "show.", "link.", "ui.", "document", "send(", "render(",
+    ] {
+        assert!(
+            !codec.contains(outside),
+            "the scene effects block uses {outside}"
+        );
+    }
+
+    let effect = |name: &str, parameters: &[i32]| WireLayerEffect {
+        name: name.to_owned(),
+        parameters: parameters.to_vec(),
+    };
+    let vectors = vec![
+        Vec::new(),
+        vec![effect("blur", &[4])],
+        vec![
+            effect("levels", &[0, 255]),
+            effect("brightness_contrast", &[-100, 100]),
+            effect("saturation", &[-50]),
+            effect("sharpen", &[1_000]),
+            effect("flip", &[1, 0]),
+            effect("deinterlace", &[2]),
+        ],
+        vec![effect("blur", &[1]); 8],
+    ];
+
+    let mut script = String::new();
+    writeln!(script, "{codec}").unwrap();
+    script.push_str(
+        "const failures = [];\nconst check = (what, ok) => { if (!ok) failures.push(what); };\n",
+    );
+    for (index, effects) in vectors.iter().enumerate() {
+        let edit = fm_protocol::SceneLayerEdit {
+            scene: fm_protocol::WireSceneId::new(NonZeroU128::new(1).unwrap()),
+            layer: fm_protocol::WireSceneLayerId::new(NonZeroU32::new(1).unwrap()),
+            operation: fm_protocol::SceneLayerOperation::SetEffects(effects.clone()),
+            continues: false,
+            gesture: 0,
+        };
+        let line = fm_protocol::encode_line(&WireMessage::Command(CommandMessage {
+            protocol: CURRENT_PROTOCOL_VERSION,
+            id: "encode-effects".into(),
+            idempotency_key: "encode-effects".into(),
+            expected_revision: None,
+            deadline_ms: None,
+            payload: CommandPayload::SceneLayer(edit),
+        }))
+        .unwrap();
+        let encoded = field_value(&line, "effects");
+        let json = scene_effects_json(effects);
+        let tokens = scene_effects_tokens(effects);
+        writeln!(
+            script,
+            "{{ const expected = {json}; check({:?}, SCENE_EFFECTS.encode(expected) === {encoded:?}); check({:?}, SCENE_EFFECTS.format(expected) === {tokens:?}); check({:?}, JSON.stringify(SCENE_EFFECTS.parse({tokens:?})) === JSON.stringify(expected)); }}",
+            format!("encode vector {index}"),
+            format!("format vector {index}"),
+            format!("parse vector {index}"),
+        )
+        .unwrap();
+    }
+    script.push_str(
+        "for (const bad of [\"blur:17\", \"blur:-1\", \"levels:255,0\", \"levels:0\", \
+         \"saturation:101\", \"sharpen:1001\", \"flip:2,0\", \"deinterlace:3\", \
+         \"unknown:1\", \"blur:x\", \"blur:4,\", \"levels:0,255,1\", \" :1\"]) {\n\
+         check(\"refuses \" + bad, SCENE_EFFECTS.parse(bad) === null);\n}\n\
+         check(\"nine refused\", SCENE_EFFECTS.parse(\
+         \"blur:1 blur:1 blur:1 blur:1 blur:1 blur:1 blur:1 blur:1 blur:1\") === null);\n",
+    );
+
+    let matte = fm_types::GarbageMatte::new(
+        &[
+            fm_types::MattePoint::new(100, 100),
+            fm_types::MattePoint::new(900, 100),
+            fm_types::MattePoint::new(900, 900),
+            fm_types::MattePoint::new(100, 900),
+        ],
+        true,
+    )
+    .unwrap()
+    .with_feather(4)
+    .unwrap();
+    let refinement = WireKeyRefinement {
+        clip_black: 5,
+        clip_white: 250,
+        choke: -2,
+        edge_softness: 3,
+        despill: WireKeyDespill::Green { strength: 80 },
+        light_wrap: 5,
+        light_wrap_width: 4,
+        garbage_matte: Some(matte),
+    };
+    let layer = |id, name: &str, enabled: bool, key, effects| WireSceneLayerOutline {
+        id: WireSceneLayerId::new(NonZeroU32::new(id).unwrap()),
+        name: name.to_owned(),
+        source: WireSceneLayerSource::Input(fm_protocol::WireInputId::new(
+            NonZeroU128::new(1).unwrap(),
+        )),
+        x: -40,
+        y: 20,
+        width: 640,
+        height: 360,
+        quarter_turns: 1,
+        tilt_millidegrees: -12_500,
+        anchor_x: 5_000,
+        anchor_y: 5_000,
+        opacity: 200,
+        enabled,
+        z_order: -3,
+        crop: None,
+        mask: None,
+        key,
+        effects,
+    };
+    let layers = vec![
+        layer(1, "Keyed source", true, None, vectors[2].clone()),
+        WireSceneLayerOutline {
+            crop: Some(WireLayerCrop {
+                x: 10,
+                y: 20,
+                width: 300,
+                height: 200,
+            }),
+            mask: Some(WireLayerMask {
+                x: 5,
+                y: 6,
+                width: 100,
+                height: 80,
+                invert: true,
+            }),
+            key: Some(WireLayerKey::Chroma(WireChromaKey {
+                red: 10,
+                green: 200,
+                blue: 30,
+                similarity: 20,
+                smoothness: 4,
+                spill: 30,
+                refinement,
+            })),
+            ..layer(2, "Chroma matte", true, None, vectors[1].clone())
+        },
+        WireSceneLayerOutline {
+            key: Some(WireLayerKey::Fill(WireFillKey {
+                key_input: fm_protocol::WireInputId::new(NonZeroU128::new(42).unwrap()),
+                alpha_channel: true,
+                low: 10,
+                high: 200,
+                softness: 5,
+                invert: false,
+                refinement: WireKeyRefinement::default(),
+            })),
+            ..layer(3, "Fill and key", false, None, vectors[0].clone())
+        },
+        layer(
+            4,
+            "Luma band",
+            true,
+            Some(WireLayerKey::Luma(WireLumaKey {
+                low: 0,
+                high: 220,
+                softness: 6,
+                invert: true,
+                refinement: WireKeyRefinement::default(),
+            })),
+            vec![effect("saturation", &[-100])],
+        ),
+    ];
+    let state = SceneLayoutStateMessage {
+        revision: 3,
+        scene: fm_protocol::WireSceneId::new(NonZeroU128::new(77).unwrap()),
+        name: "Studio scene".into(),
+        layout: Box::new(WireSceneLayout {
+            width: 1_280,
+            height: 720,
+            layers: layers.clone(),
+        }),
+    };
+    let line = fm_protocol::encode_line(&WireMessage::SceneLayoutState(state)).unwrap();
+    let encoded_layers = field_value(&line, "layers");
+    writeln!(
+        script,
+        "const layers = SCENE_EFFECTS.decodeLayers({encoded_layers:?});\n\
+         check(\"layer count\", layers.length === {});",
+        layers.len()
+    )
+    .unwrap();
+    for (index, layer) in layers.iter().enumerate() {
+        let expected_effects = scene_effects_json(&layer.effects);
+        let expected_id = layer.id.to_string();
+        writeln!(
+            script,
+            "check({:?}, layers[{index}].id === {expected_id:?});\n\
+             check({:?}, layers[{index}].name === {:?});\n\
+             check({:?}, layers[{index}].enabled === {});\n\
+             check({:?}, JSON.stringify(layers[{index}].effects) === {expected_effects:?});",
+            format!("layer {} id", index + 1),
+            format!("layer {} name", index + 1),
+            layer.name,
+            format!("layer {} enabled", index + 1),
+            layer.enabled,
+            format!("layer {} effects", index + 1),
+        )
+        .unwrap();
+    }
+    script.push_str(
+        "if (failures.length) { console.error(failures.join(\"\\n\")); process.exit(1); }\n\
+         console.log(\"ok\");\n",
+    );
+
+    if ProcessCommand::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("node unavailable: the page's scene effects check skipped");
+        return;
+    }
+    let directory = TestDirectory::new("scene-effects");
+    let path = directory.0.join("scene_effects.js");
     fs::write(&path, script).unwrap();
     let output = ProcessCommand::new("node").arg(&path).output().unwrap();
     assert!(

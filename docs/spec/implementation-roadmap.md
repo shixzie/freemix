@@ -1931,10 +1931,16 @@ predicts each pixel from its same-field vertical neighbours and falls back to
 the inter-field blend when any channel differs from that prediction by less
 than 32, so still areas stay smooth and moving detail keeps one field's
 vertical resolution without combing; the CPU reference and the native shader
-implement the same integer arithmetic. Remaining gap: no Web effect surface. The
-scope session is still unsurfaced: no scope renderer, monitoring-point frame
-tap, overlay, telemetry, or scope persistence exists. Item 8 therefore remains
-incomplete, and `SW-007`/`SW-010` remain planned.
+implement the same integer arithmetic. The Web effect surface is the operator
+page: it lists every project scene layer from the snapshot's
+`scene_layout_state` records and follows `scene_layout_changed` events, decodes
+each layer's ordered effects, and replaces a layer's list with
+`scene_layer_effects_set` under `edit_project` (or clears it); its
+JavaScript token parser, effects encoder, and layout decoder match the wire
+codec under Node.js and its strings are in English and Spanish. The scope session
+is still unsurfaced: no scope renderer, monitoring-point frame tap, overlay,
+telemetry, or scope persistence exists. Item 8 therefore remains incomplete,
+and `SW-007`/`SW-010` remain planned.
 
 Current implementation boundary for item 7: `fm-compositor` now carries a
 bounded reference multiview layout. A validated definition selects program,
