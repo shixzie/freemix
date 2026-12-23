@@ -1,0 +1,10 @@
+namespace freemix_studio_main
+
+/// Arguments with spaces are quoted as in `input`. No message repeats the
+/// line, which may hold title text.
+priv fn parse_shortcut_line(line: str) -> OutputCommand {
+    let .Some(words) = input_words(line) else { return .Usage("Check the shortcut command and quoted arguments.") }
+    if words == ["shortcuts"] { words = ["shortcut", "list"] }
+    let action = freemix.routing.parse(words) catch { e => return .Usage(e.message) }
+    .Routing(action)
+}

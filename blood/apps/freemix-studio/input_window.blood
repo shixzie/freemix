@@ -101,7 +101,8 @@ priv fn build_input_page(root: Ref, picks: Ref) -> InputPage needs { OutputKit }
     let kind = picker<str>(root, "Source type", "Type of the new source. / Tipo de fuente.", 16.0, 441.0, 176.0)
     fill_picker(mut kind, [("bars", "Color bars"), ("solid", "Solid color"), ("media", "Movie or audio"), ("image", "Still image"),
         ("device", "Capture device"), ("system-audio", "System audio"), ("network", "Network stream"), ("replay", "Replay deck"),
-        ("sequence", "Image sequence"), ("slideshow", "Slideshow: folder"), ("slides", "Slideshow: images")].to_vec())
+        ("sequence", "Image sequence"), ("slideshow", "Slideshow: folder"), ("slides", "Slideshow: images"),
+        ("program-feed", "Program feed"), ("preview-feed", "Preview feed")].to_vec())
     let source = input_field(root, "Source value", "File, folder, device key, stream address, color or tone. / Archivo, carpeta, dispositivo, dirección, color o tono.",
         198.0, 443.0, 461.0)
     let new_name = input_field(root, "New input name", "Required to add. Optional for a duplicate. / Obligatorio al añadir.", 20.0, 474.0, 208.0)

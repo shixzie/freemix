@@ -1,0 +1,108 @@
+namespace freemix.studio_admin
+
+// The title draft's picture over the shared control session (GX-006). Nothing
+// here or in a refusal repeats what the operator typed.
+
+priv fn wish_input(wish: Option<TitlePreviewWish>) -> u64 {
+    match wish { .Some(w) => w.input.value, .None => 0 }
+}
+
+/// The draft to draw, or None while the title page is hidden. Safe to call on
+/// every pass. The largest picture is 640 by 360.
+pub fn OutputSession.show_title_preview(mut s: OutputSession, wish: Option<TitlePreviewWish>) {
+    let next = wish.clone()
+    let input = wish_input(wish)
+    if s.preview_refusal().is_some() || !(s.model.inputs.any { row => row.input.value == input }) { next = .None }
+    if wish_input(next) != wish_input(s.editors.preview.wish) { s.editors.preview_need = 0 }
+    s.editors.preview.want(next)
+}
+
+/// Why this session may not preview titles, or None. The daemon may still
+/// refuse a title with fields this role may not see.
+pub fn OutputSession.preview_refusal(s: OutputSession) -> Option<str> {
+    if editor_gate(s, .EditProject).is_none() { .None } else { editor_gate(s, .Transition) }
+}
+
+/// Changes whenever any value below may have. Copy the picture only then.
+pub fn OutputSession.title_preview_version(s: OutputSession) -> u64 { s.editors.preview.version() }
+
+/// The last picture of this title, perhaps of an earlier draft.
+pub fn OutputSession.title_preview(s: OutputSession) -> Option<freemix.protocol.TitlePreviewPicture> { s.editors.preview.picture() }
+
+/// Whether the picture shows the latest draft over the title as it is now.
+pub fn OutputSession.title_preview_current(s: OutputSession) -> bool {
+    if !s.editors.preview.current() { return false }
+    match s.editors.preview.picture { .Some(picture) => picture.live_revision >= s.editors.preview_need, .None => false }
+}
+
+/// Why the latest draft has no picture, or empty.
+pub fn OutputSession.title_preview_problem(s: OutputSession) -> str {
+    if preview_overtaken(s) && !s.title_preview_current() { return "The title changed. Check the draft." }
+    s.editors.preview.problem()
+}
+
+// The draft starts from a title that changed since. The daemon would refuse.
+priv fn preview_overtaken(s: OutputSession) -> bool {
+    match s.editors.preview.wish { .Some(w) => w.base_revision < s.editors.preview_need, .None => false }
+}
+
+priv fn ask_preview(mut s: OutputSession, now_ms: u64) -> Option<(str, freemix.protocol.ClientMessage)> {
+    if preview_overtaken(s) { return .None }
+    let .Some(request) = s.editors.preview.next(now_ms) else { return .None }
+    .Some((request.request_id.clone(), .TitlePreviewRequest(request)))
+}
+
+priv fn refuse_title_preview(mut s: OutputSession, id: str, code: str, retryable: bool, now_ms: u64) -> bool {
+    let reason = match code {
+        "permission_denied" => "This role may not preview this title.",
+        "not_found" => "The title or one of its fields no longer exists.",
+        "revision_conflict" => "The title changed. Check the draft.",
+        "resource_exhausted" => if retryable { "The daemon is busy." } else { "The title is too large to preview." },
+        "unavailable" => if retryable { "The title preview is not ready yet." } else { "This daemon cannot draw previews." },
+        _ => "The title could not be drawn.",
+    }
+    s.editors.preview.refuse(id, reason, retryable, now_ms)
+}
+
+// The daemon checks a picture against the live title before sending it, and
+// sends it in order with these changes. So one that comes later is right.
+priv fn commit_preview(mut s: OutputSession, impacts: [TitleImpact]) {
+    let input = wish_input(s.editors.preview.wish)
+    if input == 0 { return }
+    let need = s.editors.preview_need
+    let told = false
+    let unsure = false
+    for impact in impacts {
+        match impact {
+            .Fields { change } => {
+                if change.input.value != input { continue }
+                told = true
+                need = std.num.max(need, change.field_revision)
+            }
+            .Inputs { change } => {
+                let gone = match change {
+                    .Removed { inputs } => inputs.any({ id => id.value == input }),
+                    .Updated { row, replaced } => replaced && row.row.input.value == input,
+                    _ => false,
+                }
+                if gone {
+                    // Another title now, or none. The page asks again if it exists.
+                    s.editors.preview.want(.None)
+                    s.editors.preview_need = 0
+                    return
+                }
+            }
+            .History | .Titles => { unsure = true }
+        }
+    }
+    if need != s.editors.preview_need {
+        s.editors.preview_need = need
+        s.editors.preview.version += 1
+    }
+    if unsure && !told {
+        // Keep the picture, but draw it again.
+        s.editors.preview.shown = .None
+        s.editors.preview.due = true
+        s.editors.preview.version += 1
+    }
+}

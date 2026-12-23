@@ -1,0 +1,73 @@
+namespace freemix.studio_admin
+
+// Cue lists over the shared control session (RC-017).
+
+// A GO that had to wait longer than this must not surprise anyone.
+priv const CUE_LATE_MS: u64 = 1_000
+
+/// Whether the Cue page is on screen. Only then are cue lists asked for.
+pub fn OutputSession.show_cues(mut s: OutputSession, shown: bool) {
+    if shown { s.editors.cues.open() } else { s.editors.cues.close() }
+}
+
+/// The list to follow. 0 changes nothing: the first list is followed by
+/// itself. Safe to call on every pass.
+pub fn OutputSession.open_cue(mut s: OutputSession, list: u64) { s.editors.cues.select(list) }
+
+priv fn ask_cues(mut s: OutputSession, now_ms: u64) -> Option<(str, freemix.protocol.ClientMessage)> {
+    let rate = s.model.show_rate
+    let .Some(request) = s.editors.cues.next(now_ms, 0, rate) else { return .None }
+    .Some((request.request_id.clone(), .CueDeskRequest(request)))
+}
+
+// Stopping what waits is right whatever changed since the page was drawn.
+priv fn cue_is_stop(operation: freemix.protocol.CueDeskCommand) -> bool { operation is .Stop { .. } }
+
+/// A command fits as long as its list did not change since the operator's
+/// revision. The daemon still checks the revision it is sent with, so a list
+/// that moves on meanwhile never fires twice.
+priv fn cue_current(s: OutputSession, operation: freemix.protocol.CueDeskCommand, revision: u64) -> bool {
+    if cue_is_stop(operation) { return true }
+    if revision == 0 || revision > s.model.revision { return false }
+    let list = operation.list()
+    let cues = s.editors.cues
+    if list == cues.list && cues.detail is .Some(d) && d.dirty { return false }
+    if revision == s.model.revision { return true }
+    for row in cues.rows {
+        if row.status.list != list { continue }
+        return row.need <= revision && (list != cues.list || cues.detail_need <= revision)
+    }
+    false
+}
+
+priv fn cue_command(s: OutputSession, operation: freemix.protocol.CueDeskCommand) -> Result<freemix.protocol.CommandPayload, str> {
+    // The steps may need more. Only the daemon knows them for certain.
+    if editor_gate(s, .Transition) is .Some(why) { return .Err(why) }
+    if (try operation.validate()).is_err() { return .Err("the cue command is invalid") }
+    .Ok(.Cue { operation: operation.clone() })
+}
+
+// Whether a waiting action must not run any more.
+priv fn cue_too_late(action: OutputAction, queued_at: u64, now_ms: u64) -> bool {
+    action is .Cue { operation, .. } && !cue_is_stop(operation) && now_ms.saturating_sub(queued_at) > CUE_LATE_MS
+}
+
+priv fn cue_label(operation: freemix.protocol.CueDeskCommand) -> str {
+    let what = match operation {
+        .Go { .. } => "GO", .Arm { .. } => "Arm GO", .Standby { .. } => "Standby", .Back { .. } => "Back", .Skip { .. } => "Skip",
+        .Stop { .. } => "Stop", .Reset { .. } => "Reset", .Confirm { .. } => "Confirm timers",
+    }
+    "${what}, cue list ${operation.list()}"
+}
+
+// ---- Durable batches -----------------------------------------------------
+
+// What an event other than CueChanged does to cue lists.
+priv fn note_cue(mut out: Vec<CueImpact>, kind: str, payload: str) {
+    if cue_impact(kind, payload) is .Some(impact) {
+        out.push(impact)
+        return
+    }
+    // Steps may run scripts.
+    if kind == "script_set" || kind == "script_changed" || kind == "script_removed" { out.push(.Lists) }
+}

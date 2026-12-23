@@ -144,6 +144,8 @@ priv fn source_summary(source: freemix.protocol.WireInputSource) -> str {
         .SystemAudio { .. } => "system audio / audio del sistema",
         .Network { .. } => "network stream / flujo de red",
         .Replay => "Replay deck / repetición",
+        .ProgramFeed => "Program, previous frame / Programa, fotograma anterior",
+        .PreviewFeed => "Preview, previous frame / Previo, fotograma anterior",
     }
 }
 

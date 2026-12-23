@@ -1,0 +1,296 @@
+namespace freemix.studio_admin
+
+priv fn es_history(depth: u16) -> freemix.protocol.EditHistoryStatus {
+    freemix.protocol.EditHistoryStatus { undo_depth: depth, next_undo: if depth == 0 { .None } else { .Some(depth.to_u64()) }, redo_depth: 0, next_redo: .None }
+}
+
+priv fn es_input(id: u64) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: id }, name: "Input ${id}", movie: false,
+        lifecycle: freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+}
+
+priv fn es_shortcut(id: u64) -> freemix.protocol.ShortcutEntry {
+    freemix.protocol.ShortcutEntry { id, name: "Key ${id}", run: .Actions { steps: [.Cut] } }
+}
+
+// Live at revision 5 with inputs 1 and 2 and shortcut 3.
+priv fn es_start(role: freemix.protocol.Role) -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = OutputSession.new("run1")
+    s.scrub = false
+    s.step(target()?, 1)
+    inject(hello(role, 5))?
+    inject(es_snapshot(5))?
+    s.step(target()?, 2)
+    while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    s
+}
+
+priv fn es_snapshot(revision: u64) -> freemix.protocol.ServerMessage {
+    let .Snapshot(data) = picture(revision, freemix.protocol.LiveLanEntry {}) else { return picture(revision, freemix.protocol.LiveLanEntry {}) }
+    data.inputs = [es_input(1), es_input(2)]
+    data.shortcuts = [es_shortcut(3)]
+    data.shortcut_count = 1
+    data.overlays = freemix.protocol.OverlayStatus.empty_channels()
+    data.edit_history = es_history(1)
+    .Snapshot(data)
+}
+
+priv fn es_event(kind: str, payload: str) -> (str, str) { (kind.clone(), payload.clone()) }
+
+priv fn es_public(payload: freemix.protocol.EventPayload) -> (str, str) { (payload.kind(), std.json.encode(payload)) }
+
+priv fn es_batch(revision: u64, rows: Vec<(str, str)>) -> freemix.protocol.ServerMessage {
+    let events: Vec<freemix.protocol.DurableEvent> = []
+    for i in 0..rows.len() {
+        events.push(freemix.protocol.DurableEvent { sequence: i.to_u16(), event_type: rows[i].0.clone(), payload: rows[i].1.clone() })
+    }
+    .DurableEventBatch(freemix.protocol.DurableEventBatch { cursor: freemix.protocol.ResumeCursor { server: identity(), revision }, events })
+}
+
+priv fn es_client() -> Option<freemix.protocol.ClientMessage> needs { freemix.client.ClientTransport } fails { freemix.protocol.WireError } {
+    let .Some(line) = freemix.client.ClientTransport.outbound_take() else { return .None }
+    .Some(freemix.protocol.decode_client_line(line)?)
+}
+
+priv fn es_edit(x: i32, gesture: u64) -> freemix.protocol.SceneEdit {
+    freemix.protocol.SceneEdit { scene: dy_id(2), operation: .Layer { layer: freemix.protocol.WireSceneLayerId { value: 1 },
+        change: .Geometry { geometry: dy_geometry(x) }, continues: false, gesture } }
+}
+
+priv fn es_moved(x: i32) -> freemix.protocol.EventPayload fails { freemix.protocol.WireError } {
+    let edit = es_edit(x, 0)
+    .SceneLayoutChanged { change: freemix.protocol.SceneLayoutChange { scene: dy_id(2), layer: edit.layer(), edit: .Some(edit),
+        layout: .Some(dy_layout(2, 2, x)?) }, history: es_history(2) }
+}
+
+priv fn es_title(input: u64, revision: u64, text: str) -> freemix.protocol.TitleState {
+    freemix.protocol.TitleState { input: freemix.protocol.WireInputId { value: input }, name: "Lower", field_revision: revision, offset: 0, total: 1,
+        fields: [freemix.protocol.TitleFieldState { field: freemix.protocol.WireTitleFieldId { value: 1 }, name: "Name", exposed: true, revision,
+            value: .Text { text: text.clone() } }] }
+}
+
+priv fn es_fields(text: str) -> freemix.protocol.TitleCommand {
+    .Fields { input: freemix.protocol.WireInputId { value: 1 }, base_revision: 1, require: .OffAir,
+        fields: [freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: 1 }, value: .Text { text: text.clone() } }] }
+}
+
+// Opens scene 2 and the scene list.
+priv fn es_open_scene(mut s: OutputSession, now: u64) needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    s.show_scenes(true)
+    s.open_scene(2)
+    for i in 0..3u64 {
+        s.step(target()?, now + i * 100)
+        let .Some(.SceneLayoutRequest(request)) = es_client()? else { break }
+        let reply: freemix.protocol.SceneReply = match request.query {
+            .Layout { .. } => .Layout { layout: dy_layout(2, 2)? },
+            .Index { .. } => dy_page(0, 3, dy_rows(1, 3)),
+        }
+        inject(.SceneLayout(freemix.protocol.SceneLayoutMessage { request_id: request.request_id.clone(), server: identity(),
+            revision: s.model.revision, reply }))?
+    }
+}
+
+test "editor session: pages are read one per turn, only while shown and permitted" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        s.open_scene(2)
+        s.open_title(1)
+        s.step(target()?, 100)
+        assert es_client()? is .None
+        s.show_scenes(true)
+        s.show_titles(true)
+        s.step(target()?, 200)
+        let .Some(first) = es_client()? else { return assert false }
+        assert es_client()? is .None
+        s.step(target()?, 210)
+        assert es_client()? is .None
+        s.step(target()?, 250)
+        let .Some(second) = es_client()? else { return assert false }
+        assert (first is .TitleDeskRequest(_)) != (second is .TitleDeskRequest(_)) && es_client()? is .None
+        for message in [first, second] {
+            if message is .TitleDeskRequest(request) {
+                inject(.TitleDesk(freemix.protocol.TitleDeskMessage { request_id: request.request_id.clone(), server: identity(), revision: 5,
+                    reply: .Title { state: es_title(1, 1, "Ada") } }))?
+            }
+            if message is .SceneLayoutRequest(request) {
+                inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(request.request_id.clone()), current_revision: .None,
+                    error: freemix.protocol.StructuredError.new("resource_exhausted", "limited", true) }))?
+            }
+        }
+        s.show_titles(false)
+        s.step(target()?, 300)
+        assert s.editors.titles.selected() is .Some(view) && view.state == .Some(es_title(1, 1, "Ada"))
+        assert s.editors.scenes.problem().contains("limiting") && s.view().online && !s.view().busy
+    }
+    for role in [freemix.protocol.Role.Viewer, .Audio, .Operator] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = es_start(role)?
+            s.show_scenes(true)
+            s.show_titles(true)
+            s.step(target()?, 100)
+            s.step(target()?, 200)
+            let asked = es_client()?
+            assert if role == .Operator { asked is .Some(.TitleDeskRequest(_)) } else { asked is .None }
+            assert s.editor_refusal(.Scenes).is_some() && s.editor_refusal(.Titles).is_some() == (role != .Operator)
+        }
+    }
+}
+
+test "editor session: a layer drag stays quiet, waits its turn and is answered by token" {
+    provide { freemix.client.ClientTransport.Memory } {
+        // Firing a key needs more than Graphics has.
+        let s = es_start(.Admin)?
+        es_open_scene(mut s, 100)?
+        assert s.editors.scenes.total() == .Some(3) && s.editors.scenes.layout() is .Some(view) && view.layout.is_some()
+        let note = s.view().note
+        assert s.act(.Scene { edit: es_edit(10, 9), revision: 5, token: 1 }, 1_000)
+        let cmd = last_command()?
+        assert cmd.expected_revision == .Some(5) && cmd.payload == .Scene { edit: es_edit(10, 9) }
+        assert !s.view().busy && s.view().note == note
+        // A key pressed during the drag goes next, although the show moves on.
+        assert s.act(.Shortcut { operation: .Invoke { shortcut: 3, selected: .None }, revision: 5 }, 1_001)
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .None })?
+        inject(es_batch(6, [es_public(es_moved(10)?)]))?
+        s.step(target()?, 1_010)
+        assert s.take_receipts() == [EditorReceipt { desk: .Scenes, token: 1, outcome: .Accepted { revision: 6 } }] && s.take_receipts().is_empty()
+        let fire = last_command()?
+        assert fire.expected_revision == .Some(6) && fire.payload is .Shortcut { .. }
+        // Accepted, but its event is late: the next step of the drag waits.
+        answer(.Accepted { id: fire.id, revision: 7, scheduled_frame: .None })?
+        s.step(target()?, 1_020)
+        assert s.act(.Scene { edit: es_edit(20, 9), revision: 6, token: 2 }, 1_021) && es_client()? is .None
+        inject(es_batch(7, [es_public(.ShortcutChanged { change: .Fired { shortcut: 3, frame: 9 }, total: 1, history: es_history(2) })]))?
+        s.step(target()?, 1_030)
+        // The scene is as it was at 6, so the edit still fits at 7.
+        let next = last_command()?
+        assert next.expected_revision == .Some(7) && s.view().shortcut_revision == 5 && s.view().online
+        answer(.Rejected { id: next.id, code: "revision_conflict", message: "stale", fields: [], current_revision: 8, retryable: true, reason: .None })?
+        s.step(target()?, 1_040)
+        assert s.take_receipts() == [EditorReceipt { desk: .Scenes, token: 2, outcome: .Stale }] && !s.resync
+        // Another operator moves the layer. An edit made before that is stale.
+        inject(es_batch(8, [es_public(es_moved(70)?)]))?
+        s.step(target()?, 1_050)
+        assert !s.act(.Scene { edit: es_edit(30, 0), revision: 7, token: 3 }, 1_051) && es_client()? is .None
+        assert s.take_receipts() == [EditorReceipt { desk: .Scenes, token: 3, outcome: .Stale }]
+        assert s.editors.scenes.layout() is .Some(view) && view.revision == 8 && view.layout == .Some(dy_layout(2, 2, 70)?)
+        assert !s.resync && s.view().undo_refusal.is_none()
+    }
+}
+
+test "editor session: titles use their own guard and their text stays private" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Graphics)?
+        assert s.act(.Title { operation: es_fields("secret"), token: 4 }, 3)
+        let cmd = last_command()?
+        assert cmd.expected_revision.is_none() && cmd.payload == .Title { operation: es_fields("secret") } && s.view().busy
+        answer(.Rejected { id: cmd.id, code: "conflict", message: "field holds secret",
+            fields: [freemix.protocol.FieldIssue.new("base_revision", "title_revision_conflict", "secret")],
+            current_revision: 5, retryable: false, reason: .None })?
+        s.step(target()?, 4)
+        assert !s.view().note.contains("secret") && s.settled()
+        let got = s.take_receipts()
+        assert got.len() == 1 && got[0].token == 4 && got[0].outcome is .Refused { issue, reason } && issue == "title_revision_conflict" && !reason.contains("secret")
+        // Graphics may edit but not take.
+        let take = freemix.protocol.TitleCommand.Take { input: freemix.protocol.WireInputId { value: 1 }, channel: 1, base_revision: 1, fields: [] }
+        assert !s.act(.Title { operation: take, token: 5 }, 5) && es_client()? is .None
+        assert s.take_receipts()[0].outcome is .Refused { issue: "", .. }
+        s.model.edit_locks_inputs = [freemix.types.InputId { value: 1 }]
+        assert !s.act(.Title { operation: es_fields("x"), token: 6 }, 6) && s.view().note.contains("locked")
+        s.model.edit_locks_inputs = []
+        let _ = s.take_receipts()
+        assert s.act(.Title { operation: es_fields("x"), token: 7 }, 7)
+        let _ = last_command()?
+        s.step(target()?, 5_007)
+        assert !s.view().online && s.take_receipts() == [EditorReceipt { desk: .Titles, token: 7, outcome: .Unconfirmed }]
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Operator)?
+        let take = freemix.protocol.TitleCommand.Take { input: freemix.protocol.WireInputId { value: 1 }, channel: 1, base_revision: 1, fields: [] }
+        assert s.act(.Title { operation: take, token: 1 }, 3) && !s.act(.Scene { edit: es_edit(1, 0), revision: 5, token: 1 }, 4)
+        let got = s.take_receipts()
+        assert got.len() == 1 && got[0].desk == .Scenes && got[0].outcome is .Refused { .. }
+    }
+}
+
+test "editor session: live, audio, script and audit events do not reconnect" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        let one = freemix.protocol.WireInputId { value: 1 }
+        let mixer: freemix.protocol.MixerChange = .Stale
+        let quiet: Vec<Vec<(str, str)>> = [
+            [es_public(.OverlayChanged { channel: freemix.protocol.WireOverlayChannelId { number: 2 }, source: .Some(one), active: true }), es_event("title_taken", "{}")],
+            [es_public(.InputAudioChanged { input: one, gain_millidb: -3_000, muted: true, soloed: false })],
+            [es_public(.MixerChanged { change: mixer, history: es_history(1) }), es_event("strip_changed", "{}")],
+            [es_public(.ScriptRunChanged { script: 1, frame: 4, run: .Idle }), es_event("script_fault", "{}"), es_event("cue_budget_exhausted", "{}")],
+            [es_event("script_stopped", "{}")], [es_event("script_budget_exhausted", "{}")], [es_event("input_frozen_changed", "{}")],
+            // An edit that names no history of its own, beside one that does.
+            [es_event("grade_changed", "{}"), es_public(.ShortcutChanged { change: .Set { row: es_shortcut(4) }, total: 2, history: es_history(3) })],
+        ]
+        for i in 0..quiet.len() {
+            inject(es_batch(6 + i, quiet[i].clone()))?
+            s.step(target()?, 10 + i)
+            assert s.settled() && s.view().revision == 6 + i
+        }
+        let view = s.view()
+        assert view.overlays.len() == 8 && view.overlays[1].source == .Some(one) && view.overlays[1].active
+        assert view.shortcuts == [es_shortcut(3), es_shortcut(4)] && view.shortcut_count == 2 && view.shortcut_revision == 13
+        assert s.model.edit_history == es_history(3)
+        s.step(target()?, 9_000)
+        assert s.view().online && s.editors.scenes.revision() == 13 && s.editors.titles.revision() == 13
+    }
+    for kind in ["grade_changed", "undo", "lock_changed", "something_new", "script_changed"] {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = es_start(.Admin)?
+            let row = if kind == "script_changed" { es_public(.ScriptChanged { script: 1, script_name: "A", source: "" }) } else { es_event(kind, "{}") }
+            inject(es_batch(6, [row]))?
+            s.step(target()?, 3)
+            assert s.resync && s.view().revision == 6
+        }
+    }
+}
+
+test "editor session: a bad batch reaches no desk" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Graphics)?
+        es_open_scene(mut s, 100)?
+        let version = s.editors.scenes.version()
+        let gone: freemix.protocol.EventPayload = .ShortcutChanged { change: .Removed { shortcut: 99 }, total: 0, history: es_history(1) }
+        inject(es_batch(6, [es_public(es_moved(10)?), es_public(gone)]))?
+        s.step(target()?, 500)
+        assert s.resync && s.model.revision == 5 && s.editors.scenes.version() == version && s.editors.scenes.revision() == 5
+        // The snapshot that follows starts the open scene again.
+        s.step(target()?, 2_000)
+        inject(hello(.Graphics, 6))?
+        inject(es_snapshot(6))?
+        while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+        s.step(target()?, 2_001)
+        assert s.view().online && s.editors.scenes.revision() == 6 && s.view().shortcut_revision == 6
+        assert es_client()? is .Some(.SceneLayoutRequest(request)) && request.query == .Layout { scene: dy_id(2) }
+    }
+}
+
+test "editor session: shortcut edits need the newest show, and history answers its page" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        inject(es_batch(6, [es_public(.InputAudioChanged { input: freemix.protocol.WireInputId { value: 1 }, gain_millidb: 0, muted: false, soloed: false })]))?
+        s.step(target()?, 3)
+        let rename: freemix.protocol.ShortcutCommand = .Update { shortcut: 3, patch: freemix.protocol.ShortcutPatch { name: .Some("New") } }
+        assert !s.act(.Shortcut { operation: rename.clone(), revision: 5 }, 4) && s.act(.Shortcut { operation: rename, revision: 6 }, 4)
+        let cmd = last_command()?
+        assert cmd.expected_revision == .Some(6)
+        let row = es_shortcut(3)
+        row.name = "New"
+        answer(.Accepted { id: cmd.id, revision: 7, scheduled_frame: .None })?
+        inject(es_batch(7, [es_public(.ShortcutChanged { change: .Set { row }, total: 1, history: es_history(2) })]))?
+        s.step(target()?, 5)
+        assert s.settled() && s.view().shortcut_revision == 7 && s.view().shortcuts[0].name == "New"
+        // The key was changed since it was last shown.
+        assert !s.act(.Shortcut { operation: .Invoke { shortcut: 3, selected: .None }, revision: 6 }, 6)
+        assert s.act_history(false, .Scenes, 8, 7) && last_command()?.payload == .Undo { expected_edit: 2 }
+        assert !s.act_history(true, .Scenes, 9, 8)
+        let got = s.take_receipts()
+        assert got.len() == 1 && got[0].token == 9 && got[0].outcome is .Refused { .. }
+    }
+}

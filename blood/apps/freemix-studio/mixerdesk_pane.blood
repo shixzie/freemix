@@ -1,0 +1,346 @@
+namespace freemix_studio_main
+
+// The mixer page of the Outputs window. The host owns the session: it calls
+// `mixer_desk_frame` once per pass and performs what that returns.
+
+priv const MD_SLIDER_X: f64 = 306.0
+priv const MD_SLIDER_W: f64 = 164.0
+// The knob's centre stops half a knob before each end.
+priv const MD_TRAVEL: f64 = 144.0
+
+priv struct MixerLine {
+    top: f64
+    button: Ref
+    name: TextLine
+    level: TextLine
+    slider: Ref
+    gain: TextLine
+    mute: Ref
+    solo: Option<Ref>
+    spoken: str = ""
+    ink: u64 = 0
+}
+
+priv struct MixerSheet { controls: Vec<(bool, Ref)>, captions: Vec<Option<Ref>> }
+
+priv struct MixerDeskPane {
+    root: Ref
+    summary: TextLine
+    bank: Picker<MixerBank>
+    pages: TextLine
+    solo: TextLine
+    solo_warns: bool = false
+    // The page's rows, then Master.
+    lines: Vec<MixerLine>
+    detail: TextLine
+    section: Picker<MixerSection>
+    sheets: Vec<MixerSheet>
+    buttons: Vec<(i64, Ref)>
+    hint: TextLine
+    seen: MixerSeen = MixerSeen {}
+    // Which settings the controls hold, and how they read right after.
+    held: Option<(MixerTarget, MixerSection)> = .None
+    painted: Vec<str> = []
+}
+
+priv fn mixer_desk_button(root: Ref, picks: Ref, title: str, spoken: str, tag: i64, x: f64, top: f64, w: f64) -> Ref needs { OutputKit } {
+    let view = push_button(root, picks, title, tag, spot(x, top, w, 28.0))
+    OutputKit.speak(view, words(spoken))
+    OutputKit.tip(view, words(spoken))
+    view
+}
+
+priv fn mixer_desk_line(root: Ref, picks: Ref, at: u64) -> MixerLine needs { OutputKit } {
+    let master = at == MD_ROWS
+    let top = 148.0 + at.to_f64() * 28.0 + (if master { 6.0 } else { 0.0 })
+    let n = at.to_i64()
+    let slider = OutputKit.slider(OutputKit.slider_class(), 0.0, 0.0, FADER_TOP.to_f64(), picks, select_name("addObject:"))
+    OutputKit.set_tag(slider, MD_FADER + n)
+    OutputKit.frame(slider, spot(MD_SLIDER_X, top - 2.0, MD_SLIDER_W, 22.0))
+    // Focus keys and VoiceOver use the native action. The window tracks the pointer.
+    OutputKit.continuous(slider, true)
+    OutputKit.tip(slider, words("Acts at once. Drag, or use the arrow keys. / Actúa al instante. Arrastra o usa las flechas."))
+    let button = push_button(root, picks, "", MD_ROW + n, spot(15.0, top - 4.0, 50.0, 26.0))
+    let name = text_line(root, 68.0, top, 140.0, master)
+    let level = text_line(root, 210.0, top, 94.0)
+    OutputKit.add(root, slider)
+    let gain = text_line(root, 474.0, top, 66.0)
+    let mute = check_box(root, picks, "Mute", spot(540.0, top - 2.0, 62.0, 22.0))
+    OutputKit.set_tag(mute, MD_MUTE + n)
+    let solo: Option<Ref> = .None
+    if !master {
+        let box = check_box(root, picks, "Solo", spot(604.0, top - 2.0, 60.0, 22.0))
+        OutputKit.set_tag(box, MD_SOLO + n)
+        solo = .Some(box)
+    }
+    // The slider carries the level's name and value.
+    OutputKit.spoken(gain.view, false)
+    OutputKit.spoken(level.view, false)
+    MixerLine { top, button, name, level, slider, gain, mute, solo }
+}
+
+priv fn mixer_desk_sheet(root: Ref, picks: Ref, target: MixerTarget, section: MixerSection) -> MixerSheet needs { OutputKit } {
+    let slots = mixer_slots(target, section)
+    let controls: Vec<(bool, Ref)> = []
+    let captions: Vec<Option<Ref>> = []
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        let x = 20.0 + (i % 4).to_f64() * 161.0
+        let top = 434.0 + (i / 4).to_f64() * 48.0
+        let w: f64 = if slot.text { 309.0 } else { 148.0 }
+        if section == .Sends {
+            // Four sends on the left, three on the right.
+            x = 20.0 + (i / 12).to_f64() * 325.0 + (if i % 3 == 0 { 0.0 } else if i % 3 == 1 { 84.0 } else { 156.0 })
+            top = 418.0 + (i / 3 % 4).to_f64() * 38.0
+            w = if i % 3 == 0 { 82.0 } else if i % 3 == 1 { 70.0 } else { 130.0 }
+        }
+        if slot.check {
+            let view = check_box(root, picks, slot.name, spot(x - 2.0, top + 18.0, w, 22.0))
+            OutputKit.tip(view, words(slot.help))
+            controls.push((true, view))
+            captions.push(.None)
+        } else {
+            let line = text_line(root, x, top, w)
+            put(mut line, slot.name)
+            // The control itself carries this name.
+            OutputKit.spoken(line.view, false)
+            controls.push((false, input_field(root, slot.name, slot.help, x, top + 18.0, w)))
+            captions.push(.Some(line.view))
+        }
+    }
+    for i in 0..controls.len() { mixer_desk_hide(controls[i].1, captions[i], true) }
+    MixerSheet { controls: move controls, captions: move captions }
+}
+
+priv fn mixer_desk_hide(view: Ref, caption: Option<Ref>, hide: bool) needs { OutputKit } {
+    OutputKit.hide(view, hide)
+    if caption is .Some(line) { OutputKit.hide(line, hide) }
+}
+
+/// Builds the page inside `root`, which must fill the window's content view.
+priv fn build_mixer_desk_pane(root: Ref, picks: Ref) -> MixerDeskPane needs { OutputKit } {
+    let buttons: Vec<(i64, Ref)> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let bank = picker<MixerBank>(root, "Show channels / Mostrar canales", "Inputs, project buses or aux masters. / Entradas, buses o auxiliares.", 16.0, 88.0, 150.0)
+    fill_picker(mut bank, [(MixerBank.Inputs, "Inputs"), (MixerBank.Buses, "Buses"), (MixerBank.Auxes, "Aux masters")].to_vec())
+    let pages = text_line(root, 176.0, 93.0, 290.0)
+    buttons.push((MD_BACK, mixer_desk_button(root, picks, "Previous", "Previous channels. / Canales anteriores.", MD_BACK, 474.0, 87.0, 98.0)))
+    buttons.push((MD_NEXT, mixer_desk_button(root, picks, "Next", "Next channels. / Canales siguientes.", MD_NEXT, 570.0, 87.0, 94.0)))
+    let solo = text_line(root, 20.0, 121.0, 520.0, true)
+    buttons.push((MD_CLEAR, mixer_desk_button(root, picks, "Clear Solo", "Turn off every input's solo, on all pages. / Quitar todos los solos.",
+        MD_CLEAR, 544.0, 115.0, 120.0)))
+    let lines: Vec<MixerLine> = []
+    for i in 0..=MD_ROWS { lines.push(mixer_desk_line(root, picks, i)) }
+    let detail = text_line(root, 20.0, 354.0, 640.0, true)
+    let section = picker<MixerSection>(root, "Channel settings / Ajustes del canal", "Settings to edit below. / Ajustes que se editan abajo.", 16.0, 376.0, 190.0)
+    fill_picker(mut section, MIXER_SECTIONS.to_vec().map { row => (row, mixer_section_title(row)) })
+    buttons.push((MD_SET, mixer_desk_button(root, picks, "Set", "Apply the settings below. / Aplicar los ajustes de abajo.", MD_SET, 206.0, 375.0, 100.0)))
+    buttons.push((MD_RELOAD, mixer_desk_button(root, picks, "Reload", "Drop what you typed. / Descartar lo escrito.", MD_RELOAD, 304.0, 375.0, 90.0)))
+    buttons.push((MD_KEEP, mixer_desk_button(root, picks, "Keep mine", "Keep your settings over another operator's. / Conservar los tuyos.",
+        MD_KEEP, 392.0, 375.0, 110.0)))
+    let sheets: Vec<MixerSheet> = []
+    for row in MIXER_SECTIONS { sheets.push(mixer_desk_sheet(root, picks, .Strip(1), row)) }
+    sheets.push(mixer_desk_sheet(root, picks, .Aux(1), .Level))
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    MixerDeskPane { root, summary, bank, pages, solo, lines: move lines, detail, section, sheets: move sheets, buttons: move buttons, hint }
+}
+
+// Buses and Master use the first field of a strip's Level sheet.
+priv fn mixer_desk_sheet_at(target: MixerTarget, section: MixerSection) -> u64 {
+    if target is .Aux(_) { return 3 }
+    match section { .Level => 0, .Sends => 1, .Processing => 2 }
+}
+
+priv fn mixer_desk_read(p: MixerDeskPane, target: MixerTarget, section: MixerSection, count: u64) -> Vec<str> needs { OutputKit } {
+    let out: Vec<str> = []
+    let sheet = p.sheets[mixer_desk_sheet_at(target, section)]
+    for i in 0..count {
+        let control = sheet.controls[i]
+        out.push(if control.0 { designer_flag(OutputKit.state(control.1) == 1) } else { exact_text(control.1) })
+    }
+    out
+}
+
+// Takes what was typed since the last pass, for the channel it was typed for,
+// then follows the menus.
+priv fn mixer_desk_collect(mut p: MixerDeskPane, mut s: MixerDeskState) needs { OutputKit } {
+    if p.held is .Some(held) {
+        let read = mixer_desk_read(p, held.0, held.1, p.painted.len())
+        if read != p.painted {
+            let shown = mixer_desk_values(s, held.0, held.1)
+            if shown.len() == read.len() { mixer_desk_typed(mut s, held.0, held.1, designer_retyped(shown, p.painted, read)) }
+            p.painted = move read
+        }
+    }
+    if selected(p.section) is .Some(section) && s.chosen is .Strip(_) { s.section = section }
+    if selected(p.bank) is .Some(bank) && bank != s.bank {
+        s.bank = bank
+        s.page = 0
+    }
+}
+
+priv fn paint_mixer_lines(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData, open: bool) needs { OutputKit } {
+    let rows = mixer_desk_rows(s)
+    for i in 0..p.lines.len() {
+        let target: Option<MixerTarget> = if i == MD_ROWS { .Some(.Master) } else { rows.get_cloned(i) }
+        let fader: Option<(str, i32, bool)> = if target is .Some(t) { mixer_desk_fader(s, t) } else { .None }
+        let gone = fader.is_none()
+        for view in [p.lines[i].button, p.lines[i].slider, p.lines[i].mute] { OutputKit.hide(view, gone) }
+        if p.lines[i].solo is .Some(box) { OutputKit.hide(box, gone || s.bank != .Inputs) }
+        let .Some(t) = target else {
+            tool_line(mut p.lines[i].name, "")
+            put(mut p.lines[i].level, "")
+            put(mut p.lines[i].gain, "")
+            continue
+        }
+        let .Some(f) = fader else {
+            tool_line(mut p.lines[i].name, "")
+            put(mut p.lines[i].level, "")
+            put(mut p.lines[i].gain, "")
+            continue
+        }
+        let gain = mixer_desk_shown(s, t, .Gain)
+        let muted = mixer_desk_shown(s, t, .Mute) == 1
+        let solo = mixer_desk_shown(s, t, .Solo) == 1
+        let position = fader_position(gain)
+        if OutputKit.integer(p.lines[i].slider) != position { OutputKit.set_integer(p.lines[i].slider, position) }
+        OutputKit.enable(p.lines[i].slider, open)
+        // A click has already switched the box: put back what is true.
+        OutputKit.set_state(p.lines[i].mute, if muted { 1 } else { 0 })
+        OutputKit.enable(p.lines[i].mute, open)
+        if p.lines[i].solo is .Some(box) {
+            OutputKit.set_state(box, if solo { 1 } else { 0 })
+            OutputKit.enable(box, open && t is .Strip(_))
+        }
+        put(mut p.lines[i].gain, gain_text(gain))
+        let unsaved = mixer_desk_unsaved(s, t)
+        tool_line(mut p.lines[i].name, "${if unsaved { "• " } else { "" }}${f.0}")
+        let peak: Option<u32> = if s.fresh && data.meters is .Some(m) { mixer_peak(m, t) } else { .None }
+        put(mut p.lines[i].level, if t is .Bus(_) || t is .Aux(_) { "" } else { mixer_bar(peak) })
+        let level = peak ?? 0
+        // Red at full scale, orange from about -9 dB.
+        let ink: u64 = if peak.is_none() { 1 } else if level >= 1_000_000 { 4 } else if level >= 355_000 { 3 } else { 2 }
+        if p.lines[i].ink != ink {
+            p.lines[i].ink = ink
+            let c = OutputKit.color_class()
+            OutputKit.ink(p.lines[i].level.view, match ink { 1 => OutputKit.plain_color(c), 2 => OutputKit.green(c), 3 => OutputKit.orange(c), _ => OutputKit.red(c) })
+        }
+        let chosen = t == s.chosen
+        let title = "${if chosen { "▸ " } else { "" }}${if t is .Master { "M" } else if t is .Aux(aux) { mixer_letter(aux - 1) } else { "${s.page * MD_ROWS + i + 1}" }}"
+        let state = "${gain_text(gain)}${if muted { ", muted / silenciado" } else { "" }}${if solo { ", solo" } else { "" }}"
+        let key = "${title} ${f.0} ${state} ${unsaved}"
+        if p.lines[i].spoken == key { continue }
+        p.lines[i].spoken = key
+        OutputKit.title(p.lines[i].button, words(title))
+        OutputKit.speak(p.lines[i].button, words("Settings of / Ajustes de ${f.0}, ${state}${if chosen { ", selected / elegido" } else { "" }}${if unsaved { ", unsaved / sin guardar" } else { "" }}"))
+        OutputKit.speak(p.lines[i].slider, words("Fader ${f.0}, ${gain_text(gain)}"))
+        OutputKit.speak(p.lines[i].mute, words("Mute / Silenciar ${f.0}"))
+        if p.lines[i].solo is .Some(box) { OutputKit.speak(box, words("Solo ${f.0}")) }
+    }
+}
+
+priv fn paint_mixer_settings(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData, open: bool) needs { OutputKit } {
+    let values = mixer_desk_values(s, s.chosen, s.section)
+    let at = mixer_desk_sheet_at(s.chosen, s.section)
+    if p.held != .Some((s.chosen, s.section)) {
+        for k in 0..p.sheets.len() {
+            let sheet = p.sheets[k]
+            for i in 0..sheet.controls.len() { mixer_desk_hide(sheet.controls[i].1, sheet.captions[i], k != at || i >= values.len()) }
+        }
+    }
+    let sheet = p.sheets[at]
+    let naming = mixer_desk_blocked(s, data, true).is_empty()
+    for i in 0..values.len() {
+        let control = sheet.controls[i]
+        if control.0 { OutputKit.set_state(control.1, if values[i] == "on" { 1 } else { 0 }) } else { put_field(control.1, values[i]) }
+        OutputKit.enable(control.1, if mixer_slot_renames(s.chosen, s.section, i) { naming } else { open })
+    }
+    // Nothing is held while the desk is missing, so the page is laid out again.
+    p.held = if values.is_empty() { .None } else { .Some((s.chosen, s.section)) }
+    p.painted = mixer_desk_read(p, s.chosen, s.section, values.len())
+}
+
+priv fn paint_mixer_desk(mut p: MixerDeskPane, s: MixerDeskState, data: MixerDeskData) needs { OutputKit } {
+    let open = mixer_desk_blocked(s, data).is_empty()
+    tool_line(mut p.summary, mixer_desk_header(s, data))
+    let count = mixer_desk_listed(s).len()
+    put(mut p.pages, if count == 0 { if s.desk.is_none() { "" } else { "None" } }
+        else { "${s.page * MD_ROWS + 1} to ${std.num.min(count, (s.page + 1) * MD_ROWS)} of ${count}" })
+    let (text, warns) = mixer_desk_solo_text(s, data)
+    tool_line(mut p.solo, text)
+    if warns != p.solo_warns {
+        p.solo_warns = warns
+        let c = OutputKit.color_class()
+        OutputKit.ink(p.solo.view, if warns { OutputKit.red(c) } else { OutputKit.plain_color(c) })
+    }
+    paint_mixer_lines(mut p, s, data, open)
+    tool_line(mut p.detail, mixer_desk_detail(s))
+    pick_value(p.section, s.section)
+    OutputKit.enable(p.section.view, s.chosen is .Strip(_))
+    paint_mixer_settings(mut p, s, data, open)
+    let draft = mixer_desk_draft(s, s.chosen, s.section)
+    let sending = mixer_desk_sending(s, s.chosen, s.section)
+    for row in p.buttons {
+        OutputKit.enable(row.1, match row.0 {
+            MD_BACK => s.page > 0,
+            MD_NEXT => s.page < mixer_desk_last_page(s),
+            MD_CLEAR => open && mixer_desk_soloed(s) > 0,
+            MD_RELOAD => draft.is_some() && !sending,
+            MD_KEEP => draft is .Some(i) && s.drafts[i].conflict && !sending,
+            _ => mixer_desk_plan(s, data).is_ok(),
+        })
+    }
+    tool_line(mut p.hint, mixer_desk_hint(s, data))
+    p.seen = MixerSeen { chosen: s.chosen, rows: mixer_desk_rows(s) }
+}
+
+/// One pass of the page: takes what was typed, follows the server, repaints
+/// and returns the next command. `now` is in nanoseconds.
+priv fn mixer_desk_frame(mut p: MixerDeskPane, mut s: MixerDeskState, data: MixerDeskData, now: u64) -> Option<MixerSubmit> needs { OutputKit } {
+    mixer_desk_collect(mut p, mut s)
+    mixer_desk_sync(mut s, data, now / 1_000_000)
+    let next = mixer_desk_next(mut s, data)
+    paint_mixer_desk(mut p, s, data)
+    next
+}
+
+/// Handles the tag of a pressed control or menu item from MD_FIRST to MD_LAST.
+/// What it asks for comes out of the next `mixer_desk_frame`.
+priv fn mixer_desk_pressed(mut p: MixerDeskPane, mut s: MixerDeskState, data: MixerDeskData, tag: i64, now: u64) needs { OutputKit } {
+    mixer_desk_collect(mut p, mut s)
+    let value: i64 = 0
+    let at = tag - MD_FADER
+    if at >= 0 && at < p.lines.len().to_i64() { value = OutputKit.integer(p.lines[at.to_u64()].slider) }
+    mixer_desk_press(mut s, data, tag, value, p.seen, now / 1_000_000)
+}
+
+/// Offers a window event to the faders before AppKit sees it. True: it was
+/// used and must not be sent on. Call only while this page is showing.
+priv fn mixer_desk_event(p: MixerDeskPane, mut s: MixerDeskState, data: MixerDeskData, win: Ref, app: Ref, event: Ref) -> bool needs { OutputKit } {
+    let kind = OutputKit.kind(event)
+    // Left button down, up and dragged.
+    if kind != 1 && kind != 2 && kind != 6 { return false }
+    let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
+    if kind != 1 {
+        if s.drag.is_none() { return false }
+        if ours { mixer_desk_drag(mut s, OutputKit.point(event).x, MD_TRAVEL) }
+        if kind == 2 { mixer_desk_let_go(mut s) }
+        return true
+    }
+    if !ours { return false }
+    let at = OutputKit.point(event)
+    if at.x < MD_SLIDER_X || at.x > MD_SLIDER_X + MD_SLIDER_W { return false }
+    for i in 0..p.lines.len() {
+        let bottom = OUT_H - p.lines[i].top - 20.0
+        if at.y < bottom || at.y > bottom + 22.0 { continue }
+        let target: Option<MixerTarget> = if i == MD_ROWS { .Some(.Master) } else { p.seen.rows.get_cloned(i) }
+        let .Some(t) = target else { return false }
+        if !OutputKit.enabled(p.lines[i].slider) { return false }
+        // From here the slider must not get the press: its own tracking blocks.
+        let _ = mixer_desk_grab(mut s, data, t, at.x)
+        OutputKit.show(win, .None)
+        OutputKit.activate(app, true)
+        return true
+    }
+    false
+}

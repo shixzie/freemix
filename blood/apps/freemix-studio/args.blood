@@ -19,7 +19,15 @@ pub enum StudioCliCommand {
 }
 
 @derive(Copy, Eq, Show)
-pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs }
+pub enum OutputPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues }
+
+// Each also has a `-snapshot` form with a PNG path.
+priv const OUTPUT_PAGE_FLAGS: [str; 11] = ["--outputs", "--routing", "--mixes", "--stingers", "--playlist", "--inputs",
+    "--shortcuts", "--designer", "--titles", "--mixer", "--cues"]
+
+priv fn output_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => flag == arg } }
+
+priv fn output_snapshot_flag(arg: str) -> bool { OUTPUT_PAGE_FLAGS.any { flag => "${flag}-snapshot" == arg } }
 
 priv fn output_page(arg: str) -> OutputPage {
     match arg {
@@ -28,6 +36,11 @@ priv fn output_page(arg: str) -> OutputPage {
         "--stingers" | "--stingers-snapshot" => .Stingers,
         "--playlist" | "--playlist-snapshot" => .Playlist,
         "--inputs" | "--inputs-snapshot" => .Inputs,
+        "--shortcuts" | "--shortcuts-snapshot" => .Shortcuts,
+        "--designer" | "--designer-snapshot" => .Designer,
+        "--titles" | "--titles-snapshot" => .Titles,
+        "--mixer" | "--mixer-snapshot" => .Mixer,
+        "--cues" | "--cues-snapshot" => .Cues,
         _ => .Controls,
     }
 }
@@ -321,8 +334,15 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             }
             admin_control = .Some(args[at + 1].clone())
             at += 2
-        } else if arg == "--control" || arg == "--outputs-snapshot" || arg == "--routing-snapshot" ||
-            arg == "--mixes-snapshot" || arg == "--stingers-snapshot" || arg == "--playlist-snapshot" || arg == "--inputs-snapshot" || arg == "--multiview-snapshot" ||
+        } else if output_snapshot_flag(arg) {
+            if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
+                fail StudioUsageError { message: "missing value for ${arg}" }
+            }
+            if outputs_snapshot.is_some() { fail StudioUsageError { message: "choose one Outputs snapshot" } }
+            page = output_page(arg)
+            outputs_snapshot = .Some(args[at + 1].clone())
+            at += 2
+        } else if arg == "--control" || arg == "--multiview-snapshot" ||
             arg == "--replay-snapshot" || arg == "--project" || arg == "--daemon" {
             if at + 1 >= args.len() || args[at + 1].starts_with("--") || args[at + 1].trim().is_empty() {
                 fail StudioUsageError { message: "missing value for ${arg}" }
@@ -330,19 +350,14 @@ pub fn parse_args(args: Vec<str>) -> StudioCliCommand fails { StudioUsageError }
             let value = args[at + 1].clone()
             match arg {
                 "--control" => control = .Some(value),
-                "--outputs-snapshot" | "--routing-snapshot" | "--mixes-snapshot" | "--stingers-snapshot" | "--playlist-snapshot" | "--inputs-snapshot" => {
-                    if outputs_snapshot.is_some() { fail StudioUsageError { message: "choose one Outputs snapshot" } }
-                    page = output_page(arg)
-                    outputs_snapshot = .Some(value)
-                },
                 "--multiview-snapshot" => multiview_snapshot = .Some(value),
                 "--replay-snapshot" => replay_snapshot = .Some(value),
                 "--project" => project = .Some(value),
                 _ => daemon = .Some(value),
             }
             at += 2
-        } else if arg == "--outputs" || arg == "--routing" || arg == "--mixes" || arg == "--stingers" || arg == "--playlist" || arg == "--inputs" {
-            if outputs { fail StudioUsageError { message: "choose one Outputs page: --outputs, --routing, --mixes, --stingers, --playlist or --inputs" } }
+        } else if output_flag(arg) {
+            if outputs { fail StudioUsageError { message: "choose one Outputs page: ${std.text.join(OUTPUT_PAGE_FLAGS.to_vec(), ", ")}" } }
             page = output_page(arg)
             outputs = true
             at += 1
@@ -483,6 +498,14 @@ pub fn help_text() -> str {
     out.push("  --stingers         Inspect, configure and fire eight Stinger slots on selected mixes\n")
     out.push("  --playlist         Edit the running order, schedule a start and control playout\n")
     out.push("  --inputs           Add, import, group, rename, reorder, pause, close and remove inputs\n")
+    out.push("  --shortcuts        Edit and fire the show's keys and OSC names\n")
+    out.push("  --designer         Move, crop, key and mask the layers of a scene\n")
+    out.push("  --titles           Edit title fields, preview the draft and take titles\n")
+    out.push("  --mixer            Ride faders, mutes and solos and set channel processing\n")
+    out.push("  --cues             Run saved cue lists\n")
+    out.push("  --shortcuts-snapshot <png> | --designer-snapshot <png> | --titles-snapshot <png>\n")
+    out.push("  --mixer-snapshot <png> | --cues-snapshot <png>\n")
+    out.push("                     Titles screenshots include the title text\n")
     out.push("  --playlist-snapshot <png> | --inputs-snapshot <png>\n")
     out.push("  --mixes-snapshot <png> | --stingers-snapshot <png>\n")
     out.push("                     Save the chosen live page offscreen without sending commands\n")

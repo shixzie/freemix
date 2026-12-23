@@ -10,6 +10,7 @@ priv const ANSWER_MS: u64 = 5_000
 priv const IMPORT_ANSWER_MS: u64 = 1_800_000
 priv const SILENCE_MS: u64 = 16_000
 priv const RESYNC_GAP_MS: u64 = 1_000
+priv const METERS_MS: u64 = 1_000
 
 @derive(Copy, Eq, Show)
 pub enum OutputTone { Quiet, Good, Warn, Bad }
@@ -34,6 +35,16 @@ pub enum OutputAction {
     Bank { operation: freemix.protocol.BankCommand, revision: u64 }
     Inputs { operation: freemix.protocol.InputCommand, revision: u64 }
     Playlist { operation: freemix.protocol.PlaylistOperation, revision: u64 }
+    /// One layer edit made at `revision`. Its receipt repeats `token`.
+    Scene { edit: freemix.protocol.SceneEdit, revision: u64, token: u64 }
+    /// Guarded by the title's own field revision, not by the show's.
+    Title { operation: freemix.protocol.TitleCommand, token: u64 }
+    /// `revision` 0 is for a live fader, mute or solo: an absolute value that
+    /// replaces whatever is there. Any other setting needs its revision.
+    Mixer { operation: freemix.protocol.MixerCommand, revision: u64, token: u64 }
+    /// `revision` is the one of the list the operator saw. Stop ignores it.
+    Cue { operation: freemix.protocol.CueDeskCommand, revision: u64, token: u64 }
+    Shortcut { operation: freemix.protocol.ShortcutCommand, revision: u64 }
     Undo
     Redo
 }
@@ -49,6 +60,12 @@ priv struct Sent {
     bar: bool = false
     quiet: bool = false
     copying: bool = false
+    // The model shows nothing of it before the daemon's own event.
+    plain: bool = false
+    title: bool = false
+    // Its event will come without the edit history.
+    unlogged: bool = false
+    tag: Option<EditorTag> = .None
 }
 
 pub struct OutputSession {
@@ -83,8 +100,14 @@ pub struct OutputSession {
     // since which nothing but such positions changed the show.
     own_next: u64 = 0
     own_from: u64 = 0
-    // One action pressed while a T-bar position was in flight.
+    // One action pressed while a T-bar position or a drag was in flight.
     queued: Option<OutputAction> = .None
+    queued_tag: Option<EditorTag> = .None
+    queued_at: u64 = 0
+    meters: Option<freemix.protocol.AudioMetersMessage> = .None
+    meters_at: u64 = 0
+    /// Scenes, titles, mixer, cues and their receipts. See editor_session.
+    pub editors: EditorSession
     wall: WallFeed = WallFeed {}
     screens: ScreenFeed = ScreenFeed {}
 }
@@ -92,7 +115,7 @@ pub struct OutputSession {
 /// `nonce` must be unique per process: the daemon answers a repeated
 /// idempotency key with the earlier receipt and does not run the command.
 pub fn OutputSession.new(nonce: str) -> OutputSession {
-    OutputSession { model: freemix.ui.StudioModel.new(), nonce: nonce.clone() }
+    OutputSession { model: freemix.ui.StudioModel.new(), nonce: nonce.clone(), editors: new_editors(nonce) }
 }
 
 @derive(Eq, Show)
@@ -152,6 +175,12 @@ pub struct OutputView {
     /// The revision of this session's last accepted command, or zero.
     pub accepted_revision: u64 = 0
     pub locked_inputs: Vec<u64> = []
+    /// Empty although `shortcut_count` is not when the show had no room for them.
+    pub shortcuts: Vec<freemix.protocol.ShortcutEntry> = []
+    pub shortcut_count: u16 = 0
+    /// The last revision that may have changed a shortcut. Firing one does not.
+    pub shortcut_revision: u64 = 0
+    pub overlays: Vec<freemix.protocol.OverlayStatus> = []
     pub program: u64 = 0
     pub preview: u64 = 0
     pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = []
@@ -162,7 +191,7 @@ pub struct OutputView {
     pub edit_refusal: Option<str> = .None
     pub undo_refusal: Option<str> = .None
     pub redo_refusal: Option<str> = .None
-    /// A command awaits its answer. Continuous T-bar positions do not count.
+    /// A command awaits its answer. T-bar positions and drags do not count.
     pub busy: bool = false
     pub bar: BarView = BarView {}
     pub note: str = ""
@@ -172,6 +201,25 @@ pub struct OutputView {
 /// No command awaits an answer and the model includes every accepted one.
 pub fn OutputSession.settled(s: OutputSession) -> bool {
     s.phase == .Live && s.sent is .None && !s.resync && s.model.revision >= s.accepted
+}
+
+/// The daemon and show of the current connection. None until its snapshot is
+/// installed, and again from the moment the connection is lost or renewed.
+pub fn OutputSession.server_identity(s: OutputSession) -> Option<freemix.protocol.ServerIdentity> {
+    if s.phase == .Live { s.server.clone() } else { .None }
+}
+
+/// The newest levels of the current connection. None when no sample came for
+/// a second: a meter must fall, not freeze.
+pub fn OutputSession.audio_meters(s: OutputSession) -> Option<freemix.protocol.AudioMetersMessage> {
+    if s.phase == .Live { s.meters.clone() } else { .None }
+}
+
+priv fn take_meters(mut s: OutputSession, sample: freemix.protocol.AudioMetersMessage, now_ms: u64) {
+    if s.phase != .Live || s.server != .Some(sample.server.clone()) { return }
+    if s.meters is .Some(last) && sample.sequence <= last.sequence { return }
+    s.meters = .Some(sample.clone())
+    s.meters_at = now_ms
 }
 
 /// The show this session is synchronized with, or None before the first snapshot.
@@ -241,6 +289,8 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         input_categories: m.input_categories.clone(), import_refusals: m.import_refusals.clone(),
         catalogue_revision: s.catalogue_revision, accepted_revision: s.accepted,
         locked_inputs: m.edit_locks_inputs.map { id => id.value }, program: m.program.value, preview: m.preview.value,
+        shortcuts: m.project_shortcuts.clone(), shortcut_count: m.project_shortcut_count,
+        shortcut_revision: s.editors.shortcut_revision, overlays: m.overlay_panel.channels.map { row => row.desired.clone() },
         multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,
         recorders, streams, run_refusal: run, edit_refusal: edit,
         undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },
@@ -267,12 +317,17 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
     if s.sent is .Some(sent) {
         let text = "${sent.label} UNCONFIRMED: ${reason}. Check the state before repeating it."
         say(mut s, .Bad, text)
+        file_receipt(mut s, sent.tag, .Unconfirmed)
     }
     if s.queued.take() is .Some(action) {
         let text = "${label_of(action)}: not sent, ${reason}"
         say(mut s, .Bad, text)
+        let tag = s.queued_tag
+        file_receipt(mut s, tag, .Refused { issue: "", reason: text })
     }
     s.sent = .None
+    s.meters = .None
+    disconnect_editors(mut s)
     s.bar.lose()
     s.own_next = 0
     s.own_from = s.model.revision
@@ -293,6 +348,7 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
 
 priv fn greet(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
     s.phase = .Greeting
+    s.meters = .None
     s.initial_revision = .None
     s.pending_sheet = .None
     reset_screens(mut s.screens)
@@ -338,6 +394,7 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         }
         break
     }
+    if s.meters.is_some() && now_ms.saturating_sub(s.meters_at) >= METERS_MS { s.meters = .None }
     if s.sent is .Some(sent) {
         let limit = if sent.copying { IMPORT_ANSWER_MS } else { ANSWER_MS }
         if now_ms.saturating_sub(sent.at) >= limit {
@@ -356,16 +413,31 @@ pub fn OutputSession.step(mut s: OutputSession, target: AdminTarget, now_ms: u64
         greet(mut s, target, now_ms)
         return
     }
-    if s.queued.is_some() && s.settled() {
-        if s.queued.take() is .Some(action) { let _ = s.act(action, now_ms) }
+    if s.queued.is_some() {
+        if s.settled() {
+            let tag = s.queued_tag
+            if s.queued.take() is .Some(action) {
+                if cue_too_late(action, s.queued_at, now_ms) {
+                    let text = "${label_of(action)}: not sent, it had to wait too long"
+                    say(mut s, .Warn, text)
+                    file_receipt(mut s, tag, .Refused { issue: "", reason: text })
+                } else { let _ = act_tagged(mut s, action, tag, now_ms) }
+            }
+        } else if s.phase == .Live && s.sent.is_none() && now_ms >= s.queued_at.saturating_add(RESYNC_GAP_MS) {
+            // The revision it waits for never came.
+            s.resync = true
+        }
     }
     drive_bar(mut s, now_ms)
     ask_picture(mut s, now_ms)
+    ask_editors(mut s, now_ms)
 }
 
 pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTransport } {
     freemix.client.ClientTransport.close()
     reset_screens(mut s.screens)
+    s.meters = .None
+    disconnect_editors(mut s)
     s.phase = .Idle
 }
 
@@ -429,9 +501,27 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
                 if s.screens.asked is .Some(req) && error.request_id == .Some(req.id.clone()) {
                     return screen_error(mut s.screens, "The daemon refused display inventory")
                 }
+                if error.request_id is .Some(id) {
+                    let why = match error.error.code {
+                        "permission_denied" => "This role is not permitted.", "resource_exhausted" => "The daemon is limiting requests.",
+                        _ => "The daemon cannot read this now.",
+                    }
+                    if refuse_title_preview(mut s, id, error.error.code, error.error.retryable, now_ms) { return }
+                    if refuse_editor(mut s, id, why, error.error.retryable, now_ms) { return }
+                    if s.sent is .Some(sent) && sent.id == id && sent.plain {
+                        return receipt(mut s, .Rejected { id: id.clone(), code: error.error.code.clone(), message: "the daemon could not process it",
+                            fields: [], current_revision: s.model.revision, retryable: error.error.retryable, reason: .None })
+                    }
+                }
                 refused_request(mut s, error, now_ms)
             }
             .DisplayInventory(reply) => receive_screens(mut s, reply),
+            .SceneLayout(reply) => { let _ = s.editors.scenes.receive(reply, now_ms) }
+            .TitleDesk(reply) => { let _ = s.editors.titles.receive(reply, now_ms) }
+            .MixerDesk(reply) => { if !s.editors.patch.receive(reply, now_ms) { let _ = s.editors.mixer.receive(reply, now_ms) } }
+            .CueDesk(reply) => { let _ = s.editors.cues.receive(reply, now_ms) }
+            .TitlePreviewPart(part) => { let _ = s.editors.preview.receive(part, now_ms) }
+            .AudioMeters(sample) => take_meters(mut s, sample, now_ms),
             .MultiviewResponse(answer) => pointed(mut s, answer),
             .MultiviewFrame(part) => take_part(mut s, part, now_ms),
             .LiveLanStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .LiveLanStatus(status), now_ms).model,
@@ -481,6 +571,7 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
     if !same || m.revision != old.revision || catalogue_differs(old, m) { s.catalogue_revision = m.revision }
     if !same || m.revision != old.revision { s.own_from = m.revision }
     s.model = move m
+    connect_editors(mut s, old, same)
     s.phase = .Live
     s.resync = false
     s.synced_at = now_ms
@@ -501,17 +592,6 @@ priv fn catalogue_differs(a: freemix.ui.StudioModel, b: freemix.ui.StudioModel) 
     false
 }
 
-// Changes only an operation in progress. Undo history is not affected.
-priv fn is_live_event(kind: str) -> bool {
-    match kind {
-        "switcher_event" | "overlay_changed" | "input_audio_changed" | "strip_changed"
-            | "bus_changed" | "master_changed" | "media_changed" | "media_state_changed" | "media_list_item_changed"
-            | "replay_changed" | "clock_changed" | "cue_fired" | "cue_state_changed" | "title_taken" | "title_off_air"
-            | "title_playback_changed" | "outcome" => true,
-        _ => false,
-    }
-}
-
 priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, now_ms: u64) {
     if s.phase != .Live { return }
     let revision = batch.cursor.revision
@@ -523,50 +603,55 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
     // Stage the inspected view. Even a structurally valid update can name an
     // input missing from this session's roster. No prefix may reach the desk.
     let next = s.model.clone()
+    let work = EditorBatch {}
     let catalogue = batch.events.any { e => e.event_type == "input_lifecycle_changed" }
     for event in batch.events {
-        if is_live_event(event.event_type) { continue }
-        if catalogue && (event.event_type == "undo" || event.event_type == "redo") { continue }
-        if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
-            if event.event_type != payload.kind() { s.resync = true; return }
-            let live = payload is .RecordingChanged { .. } | .StreamChanged { .. } | .SecondaryMixLive { .. } |
-                .DesiredSwitcher { .. } | .PlaylistChanged { .. }
-            let has_history = payload is .InputLifecycleChanged { .. }
-            if live || has_history || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. }
-                || payload is .LogicalOutputChanged { .. } || payload is .DisplayOutputChanged { .. }
-                || payload is .SecondaryMixChanged { .. } || payload is .StingerSlotsChanged { .. } {
-                // All members of the batch share one transition in revision.
-                next.revision = s.model.revision
-                let applied = freemix.ui.apply_server_message(next, .Event(freemix.protocol.EventMessage {
-                    cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
-                    edit_history: if payload is .InputLifecycleChanged { history, .. } { history } else { next.edit_history },
-                    payload,
-                }), now_ms)
-                if !applied.handled { s.resync = true; return }
-                next = move applied.model
-                if event.event_type == "playlist_changed" || event.event_type == "desired_switcher" {
-                    // Like the initial view, this desk reflects the desired
-                    // routing. Main occupancy comes from the live sample.
-                    next.realized_program = next.program
-                    next.realized_preview = next.preview
-                    // A sheet replacement can clear redo without adding an
-                    // undo record. Refresh if there is history to invalidate.
-                    if event.event_type == "playlist_changed" && next.edit_history.redo_depth > 0 && next.playlist_status.state == .Stopped { s.resync = true }
-                }
-            }
-            if live || has_history { continue }
-        } else if event.event_type == "playlist_changed" {
-            s.resync = true
-            return
+        note_cue(mut work.cues, event.event_type, event.payload)
+        note_mixer_kind(mut work.mixer, event.event_type)
+        // Engine records for the audit log are not public payloads.
+        if audit_effect(event.event_type) is .Some(effect) {
+            note_audit(mut work, effect)
+            continue
         }
-        s.resync = true
+        let .Ok(payload) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else {
+            if event.event_type == "playlist_changed" { s.resync = true; return }
+            // A replay record may be either form, and changes nothing shown.
+            if event.event_type != "replay_changed" { note_audit(mut work, .Reload) }
+            continue
+        }
+        if event.event_type != payload.kind() { s.resync = true; return }
+        note_payload(mut work, payload)
+        note_mixer(mut work.mixer, payload)
+        if !reducer_follows(payload) { continue }
+        // All members of the batch share one transition in revision.
+        next.revision = s.model.revision
+        let applied = freemix.ui.apply_server_message(next, .Event(freemix.protocol.EventMessage {
+            cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
+            edit_history: payload.history() ?? next.edit_history, payload,
+        }), now_ms)
+        if !applied.handled { s.resync = true; return }
+        next = move applied.model
+        if event.event_type == "playlist_changed" || event.event_type == "desired_switcher" {
+            // Like the initial view, this desk reflects the desired
+            // routing. Main occupancy comes from the live sample.
+            next.realized_program = next.program
+            next.realized_preview = next.preview
+            // A sheet replacement can clear redo without adding an
+            // undo record. Refresh if there is history to invalidate.
+            if event.event_type == "playlist_changed" && next.edit_history.redo_depth > 0 && next.playlist_status.state == .Stopped {
+                work.edited = true
+            }
+        }
     }
+    if work.history is .Some(history) { next.edit_history = history }
+    if work.reload || (work.edited && work.history.is_none()) { s.resync = true }
     let (tracker, _) = freemix.ui.CommandTracker.reconcile_revision(next.tracker, revision)
     next.tracker = move tracker
     next.revision = revision
     if catalogue { s.catalogue_revision = revision }
     if revision != s.own_next { s.own_from = revision }
     s.model = move next
+    commit_editors(mut s, work, batch.cursor.server, revision, now_ms)
 }
 
 priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
@@ -580,13 +665,15 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
             s.accepted = revision
             s.model = freemix.ui.update(s.model, .CommandResult(.Accepted { id: local, revision, scheduled_frame })).model
             if sent.bar { s.bar.accepted() }
+            if sent.unlogged { s.resync = true }
+            file_receipt(mut s, sent.tag, .Accepted { revision })
             if !sent.quiet { say(mut s, .Good, "${label}: accepted at revision ${revision}") }
         }
         .Rejected { code, message, fields, current_revision, retryable, reason, .. } => {
             s.model = freemix.ui.update(s.model, .CommandResult(.Rejected {
                 id: local, code: code.clone(), message: message.clone(), fields: fields.clone(), current_revision, retryable, reason,
             })).model
-            if sent.quiet {
+            if sent.quiet && sent.bar {
                 s.own_next = 0
                 s.own_from = s.model.revision
             }
@@ -598,9 +685,13 @@ priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
                 s.bar.lose()
             }
             // The reducer showed the requested state. Restore the daemon's.
-            s.resync = true
-            let why = if code == "revision_conflict" { "the show changed; check it and try again" } else { message.clone() }
-            say(mut s, .Warn, "${label}: refused, ${why}")
+            if !sent.plain { s.resync = true }
+            let issue = if fields.is_empty() || fields[0].code.is_empty() { code.clone() } else { fields[0].code.clone() }
+            let why = if code == "revision_conflict" { "the show changed; check it and try again" }
+                else if sent.title { title_refusal_text(issue) } else { message.clone() }
+            // A drag that is overtaken is retried by its page.
+            if !sent.quiet || code != "revision_conflict" { say(mut s, .Warn, "${label}: refused, ${why}") }
+            file_receipt(mut s, sent.tag, if code == "revision_conflict" { .Stale } else { .Refused { issue, reason: why } })
         }
     }
 }
@@ -621,6 +712,13 @@ priv fn label_of(action: OutputAction) -> str {
             .Pause => "Pause playlist", .Resume => "Resume playlist", .Jump { entry } => "Take entry ${entry}",
             .Next => "Next entry", .Previous => "Previous entry",
         },
+        .Scene { edit, .. } => edit.token().replace("_", " "),
+        .Title { operation, .. } => match operation { .Fields { .. } => "Save title", .Take { .. } => "Take title", .OffAir { .. } => "Title off air" },
+        .Mixer { operation, .. } => operation.token().replace("_", " "),
+        .Cue { operation, .. } => cue_label(operation),
+        .Shortcut { operation, .. } => "${match operation {
+            .Create { .. } => "Add", .Update { .. } => "Save", .Remove { .. } => "Remove", .Invoke { .. } => "Fire",
+        }} shortcut ${operation.shortcut()}",
         .Undo => "Undo",
         .Redo => "Redo",
     }
@@ -629,18 +727,45 @@ priv fn label_of(action: OutputAction) -> str {
 /// Validates `action` through the Studio reducer and sends it. Returns whether
 /// it was sent; the note says why not.
 pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    act_tagged(mut s, action, editor_tag(action), now_ms)
+}
+
+// A tagged action that is not sent has its receipt at once.
+priv fn act_tagged(mut s: OutputSession, action: OutputAction, tag: Option<EditorTag>, now_ms: u64) -> bool
+    needs { freemix.client.ClientTransport } {
+    if send_action(mut s, action, tag, now_ms) { return true }
+    let reason = s.note.clone()
+    file_receipt(mut s, tag, .Refused { issue: "", reason })
+    false
+}
+
+priv fn send_action(mut s: OutputSession, action: OutputAction, tag: Option<EditorTag>, now_ms: u64) -> bool
+    needs { freemix.client.ClientTransport } {
     let label = label_of(action)
+    // An accepted command's revision follows in a moment. Commands that carry
+    // their own guard wait for it, so a drag is not broken off.
+    let carried = action is .Scene { .. } || action is .Title { .. } || (action is .Cue { operation, .. } && !cue_is_stop(operation)) ||
+        (action is .Mixer { revision, .. } && revision != 0) || action is .Shortcut { operation: .Invoke { .. }, .. }
+    let early = carried && s.sent.is_none() && s.phase == .Live && s.model.revision < s.accepted
+    if s.queued.is_none() && (early || (s.sent is .Some(sent) && sent.quiet)) {
+        // Runs before the next T-bar position.
+        s.queued = .Some(action.clone())
+        s.queued_tag = tag
+        s.queued_at = now_ms
+        return true
+    }
     if s.sent is .Some(sent) {
-        if sent.quiet && s.queued.is_none() {
-            // Runs before the next T-bar position.
-            s.queued = .Some(action.clone())
-            return true
-        }
         let text = "${label}: not sent, still waiting for ${sent.label}"
         say(mut s, .Warn, text)
         return false
     }
-    if s.model.connection == .Ready && s.phase != .Live || s.model.revision < s.accepted {
+    // Stop and live mixer moves depend on no revision, so they need not wait.
+    let free = match action {
+        .Mixer { operation, revision, .. } => mixer_is_live(operation, revision),
+        .Cue { operation, .. } => cue_is_stop(operation),
+        _ => false,
+    }
+    if s.model.connection == .Ready && s.phase != .Live || (!free && s.model.revision < s.accepted) {
         say(mut s, .Warn, "${label}: not sent, the show is refreshing; try again")
         return false
     }
@@ -652,14 +777,37 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
     let base_revision: Option<u64> = match action {
         .Display { revision, .. } | .Route { revision, .. } | .Bank { revision, .. } |
-        .Playlist { revision, .. } | .Inputs { revision, .. } => .Some(revision),
+        .Playlist { revision, .. } | .Inputs { revision, .. } | .Shortcut { revision, .. } => .Some(revision),
         _ => .None,
     }
     if base_revision is .Some(revision) {
         // Our own T-bar positions do not change what a mix command relies on.
-        let known = revision == s.model.revision || (action is .Bank { .. } && revision >= s.own_from && revision < s.model.revision)
-        if !known || s.resync || s.phase != .Live {
+        // A shortcut still does what its key showed until one is edited.
+        let fire = action is .Shortcut { operation: .Invoke { .. }, .. }
+        let since = if fire { s.editors.shortcut_revision } else { s.own_from }
+        let known = revision == s.model.revision || ((fire || action is .Bank { .. }) && revision >= since && revision < s.model.revision)
+        if !known || (s.resync && !fire) || s.phase != .Live {
             say(mut s, .Warn, "${label}: the show changed. Reload the settings and try again.")
+            return false
+        }
+    }
+    let editing: Option<freemix.protocol.CommandPayload> = .None
+    if is_editor_action(action) {
+        if s.phase != .Live {
+            say(mut s, .Warn, "${label}: not sent, the show is refreshing; try again")
+            return false
+        }
+        match editor_command(s, action) {
+            .Ok(payload) => { editing = .Some(payload) }
+            .Err(why) => {
+                say(mut s, .Warn, "${label}: not sent, ${why}")
+                return false
+            }
+        }
+        if editor_outdated(s, action) {
+            // Nobody retries a GO for the operator, so it must be said.
+            if action is .Cue { .. } { say(mut s, .Warn, "${label}: not sent, the cue list changed. Check it and try again.") }
+            file_receipt(mut s, tag, .Stale)
             return false
         }
     }
@@ -670,6 +818,10 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     }
     let guarded = false
     let msg: freemix.ui.StudioMsg = match action {
+        .Shortcut { operation, .. } => {
+            guarded = true
+            .Shortcut(operation.clone())
+        }
         .Record { slot, on } => if on { .RecordStart(slot) } else { .RecordStop(slot) },
         .Stream { target, on } => if on { .StreamStart(target) } else { .StreamStop(target) },
         .LiveLan { settings, base } => {
@@ -702,9 +854,15 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
             guarded = true
             .Playlist(operation.clone())
         }
+        // Built below from `editing`.
+        .Scene { .. } | .Title { .. } | .Mixer { .. } | .Cue { .. } => .Tick { now_ms },
         .Grid { .. } | .Point { .. } => return false,
     }
-    let step = freemix.ui.update(s.model, msg)
+    let step = if editing is .Some(payload) {
+        // The reducer has no message for these. Titles guard their own fields.
+        guarded = editor_guarded(action)
+        editor_step(s, payload) ?? freemix.ui.UiStep { model: s.model.clone(), commands: [], notices: ["too many commands are waiting"], refused: true }
+    } else { freemix.ui.update(s.model, msg) }
     if step.refused || step.commands.len() != 1 {
         let why = if step.notices.len() > 0 { step.notices[0].clone() } else { "it is unavailable" }
         say(mut s, .Warn, "${label}: not sent, ${why}")
@@ -716,6 +874,7 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     command.idempotency_key = id.clone()
     // Each edit replaces a complete configuration at one observed revision.
     if guarded { command.expected_revision = .Some(s.model.revision) }
+    else if editing.is_some() { command.expected_revision = .None }
     let line = freemix.protocol.encode_client_line(.Command(command)) catch {
         _ => {
             say(mut s, .Warn, "${label}: not sent, the command is invalid")
@@ -723,9 +882,12 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         }
     }
     s.model = step.model.clone()
-    s.sent = .Some(Sent { id, label: label.clone(), at: now_ms, copying })
-    say(mut s, .Quiet, if copying { "Importing media. Stay connected until the daemon confirms the edit." }
-        else { "${label}: sending" })
+    let quiet = editor_quiet(action)
+    s.sent = .Some(Sent { id, label: label.clone(), at: now_ms, copying, quiet, tag, title: action is .Title { .. },
+        unlogged: mixer_hides_history(s, action), plain: editing.is_some() || action is .Shortcut { .. } })
+    // A note for each step of a drag would hide others and flood VoiceOver.
+    if !quiet { say(mut s, .Quiet, if copying { "Importing media. Stay connected until the daemon confirms the edit." }
+        else { "${label}: sending" }) }
     if !deliver(mut s, line) {
         offline(mut s, "the control connection was lost", now_ms)
         return false

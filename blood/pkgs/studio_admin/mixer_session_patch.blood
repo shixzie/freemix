@@ -1,0 +1,183 @@
+namespace freemix.studio_admin
+
+// One strip's channel map (AU-003), read when it may have changed. Separate
+// from the desk: a role that edits but does not mix may read only this. No I/O.
+
+priv const PT_PACE_MS: u64 = 100
+
+@derive(Eq, Show)
+pub struct PatchView {
+    pub state: freemix.protocol.ChannelPatchState
+    /// Guard a patch command made from this map with this revision.
+    pub revision: u64
+    /// False while a possible change is being read. Do not edit from it then.
+    pub current: bool
+}
+
+@derive(Eq)
+priv struct PtFlight { id: str, at: u64, base: u64 }
+
+pub struct PatchSync {
+    nonce: str
+    serial: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    version: u64 = 0
+    input: u64 = 0
+    state: Option<freemix.protocol.ChannelPatchState> = .None
+    // Read at `read`. `need` is the last revision that may have changed it,
+    // and `since` the last one at which it was seen to differ.
+    read: u64 = 0
+    need: u64 = 0
+    since: u64 = 0
+    flight: Option<PtFlight> = .None
+    asked_at: Option<u64> = .None
+    retry: MxRetry = MxRetry {}
+}
+
+/// Changes whenever `view` or `problem` may have, except for its revision.
+pub fn PatchSync.version(s: PatchSync) -> u64 { s.version }
+
+/// The strip being followed, or 0.
+pub fn PatchSync.input(s: PatchSync) -> u64 { s.input }
+
+/// None until the map is read.
+pub fn PatchSync.view(s: PatchSync) -> Option<PatchView> {
+    let .Some(state) = s.state else { return .None }
+    let current = s.is_current()
+    .Some(PatchView { state: state.clone(), revision: if current { std.num.max(s.read, s.revision) } else { s.read }, current })
+}
+
+/// Why the map cannot be read right now, or empty. Requests continue.
+pub fn PatchSync.problem(s: PatchSync) -> str { s.retry.problem.clone() }
+
+priv fn PatchSync.is_current(s: PatchSync) -> bool { s.state.is_some() && s.read >= s.need }
+
+priv fn pt_forget(mut s: PatchSync) {
+    s.state = .None
+    s.flight = .None
+    s.asked_at = .None
+    s.retry = MxRetry {}
+    s.version += 1
+}
+
+priv fn PatchSync.watch(mut s: PatchSync, input: u64) {
+    if input == s.input { return }
+    s.input = input
+    pt_forget(mut s)
+}
+
+/// The session calls this and the five below. A page must not.
+pub fn PatchSync.connect(mut s: PatchSync, server: freemix.protocol.ServerIdentity, revision: u64) {
+    if s.server == .Some(server.clone()) && revision == s.revision {
+        s.flight = .None
+        s.retry = MxRetry {}
+        return
+    }
+    s.server = .Some(server.clone())
+    s.revision = revision
+    s.need = revision
+    pt_forget(mut s)
+}
+
+pub fn PatchSync.disconnect(mut s: PatchSync) {
+    if s.server.is_none() { return }
+    s.server = .None
+    pt_forget(mut s)
+}
+
+// `heard` are strips that changed in an unknown way.
+pub fn PatchSync.commit(mut s: PatchSync, server: freemix.protocol.ServerIdentity, revision: u64,
+    changes: [freemix.protocol.MixerChange], heard: [u64], lost: bool) {
+    if s.server != .Some(server.clone()) || revision <= s.revision { return }
+    let doubt = lost || revision - s.revision > 1
+    for input in heard { if input == s.input { doubt = true } }
+    s.revision = revision
+    for change in changes {
+        match change {
+            .Strip { state: row } => {
+                if row.input.value != s.input { continue }
+                // A fader move leaves the map alone, and the row proves it.
+                let known = match s.state { .Some(state) => state.is_current(row.patch), .None => false }
+                if !known { doubt = true }
+            }
+            .Stale => { doubt = true }
+            _ => {}
+        }
+    }
+    if !doubt { return }
+    if s.is_current() { s.version += 1 }
+    s.need = revision
+}
+
+pub fn PatchSync.next(mut s: PatchSync, now_ms: u64) -> Option<freemix.protocol.MixerDeskRequest> {
+    if s.server.is_none() || s.input == 0 { return .None }
+    if s.flight is .Some(f) {
+        if now_ms.saturating_sub(f.at) < MX_ANSWER_MS { return .None }
+        s.flight = .None
+        pt_fail(mut s, "The daemon did not answer the channel map request in time.", now_ms)
+    }
+    if s.is_current() || now_ms < s.retry.at { return .None }
+    if s.asked_at is .Some(at) && now_ms.saturating_sub(at) < PT_PACE_MS { return .None }
+    s.asked_at = .Some(now_ms)
+    s.serial += 1
+    let id = "${s.nonce}-patch${s.serial}"
+    s.flight = .Some(PtFlight { id: id.clone(), at: now_ms, base: s.revision })
+    .Some(freemix.protocol.MixerDeskRequest { request_id: id, query: .Patch { input: freemix.protocol.WireInputId { value: s.input } } })
+}
+
+pub fn PatchSync.refuse(mut s: PatchSync, id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    if s.flight is .Some(f) && f.id == id {
+        s.flight = .None
+        pt_fail(mut s, reason, now_ms, !retryable)
+        return true
+    }
+    false
+}
+
+// Whether the answer was to this reader's request, usable or not.
+pub fn PatchSync.receive(mut s: PatchSync, message: freemix.protocol.MixerDeskMessage, now_ms: u64) -> bool {
+    let .Some(f) = s.flight.clone() else { return false }
+    if f.id != message.request_id || s.server != .Some(message.server.clone()) { return false }
+    s.flight = .None
+    if message.revision >= f.base && (try message.validate()).is_ok() &&
+        message.reply is .Patch { state } && state.input.value == s.input {
+        if s.state != .Some(state.clone()) { s.since = message.revision }
+        s.state = .Some(state.clone())
+        s.read = message.revision
+        s.retry = MxRetry {}
+        s.version += 1
+        return true
+    }
+    pt_fail(mut s, "The daemon sent a channel map Studio cannot use.", now_ms)
+    true
+}
+
+priv fn pt_fail(mut s: PatchSync, reason: str, now_ms: u64, slow: bool = false) {
+    let wait = std.num.min(MX_RETRY_MS << std.num.min(s.retry.failures, 4).to_u32(), MX_RETRY_MAX_MS)
+    s.retry.failures = s.retry.failures.saturating_add(1)
+    s.retry.at = now_ms.saturating_add(if slow { MX_REFUSED_MS } else { wait })
+    if s.retry.problem != reason { s.version += 1 }
+    s.retry.problem = reason.clone()
+}
+
+// ---- In the session ------------------------------------------------------
+
+/// The input whose channel map is on screen, or 0. Safe to call on every pass.
+pub fn OutputSession.show_patch(mut s: OutputSession, input: u64) {
+    let known = s.model.inputs.any { row => row.input.value == input }
+    s.editors.patch.watch(if known { input } else { 0 })
+}
+
+/// Why this session may not read channel maps, or None. Changing one follows
+/// the project's edit permission and padlocks.
+pub fn OutputSession.patch_refusal(s: OutputSession) -> Option<str> {
+    if editor_gate(s, .ControlAudio).is_none() { .None } else { editor_gate(s, .EditProject) }
+}
+
+// The map on screen decides, not every fader of the desk.
+priv fn patch_current(s: OutputSession, input: u64, revision: u64) -> Option<bool> {
+    let p = s.editors.patch
+    if p.input != input || p.state.is_none() { return .None }
+    .Some(p.is_current() && revision >= p.since)
+}

@@ -1,0 +1,434 @@
+namespace freemix_studio_main
+
+// The Shortcuts, Layers, Titles, Mixer and Cues pages of the Outputs window,
+// without AppKit: which page a control belongs to, what each page reads from
+// the session, and how its commands and their answers travel. A page waits
+// for the answer to each command, so no command and no answer may be lost
+// while the connection holds. When it breaks, `epoch` moves on and the pages
+// drop what was out.
+
+/// Every page of the window, in menu order.
+@derive(Copy, Eq, Show)
+priv enum WindowPage { Controls, Routing, Mixes, Stingers, Playlist, Inputs, Shortcuts, Designer, Titles, Mixer, Cues }
+
+priv const WINDOW_PAGES: [WindowPage; 11] = [.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs, .Shortcuts, .Designer, .Titles, .Mixer, .Cues]
+// The first one that `native_window` builds.
+priv const NATIVE_FIRST: u64 = 6
+// Shows or hides the draft's picture on the Titles page, after its own tags.
+priv const NP_PREVIEW: i64 = 790
+// Two pixels for each point of the picture.
+priv const NP_WIDTH: u16 = 480
+priv const NP_HEIGHT: u16 = 270
+
+priv fn page_titles() -> Vec<str> {
+    ["Recorders & Streams", "Routing & Displays", "Secondary Mixes", "Stingers", "Playlist", "Inputs",
+        "Shortcuts", "Layer Designer", "Titles", "Audio Mixer", "Cues"].to_vec()
+}
+
+priv fn page_at(index: u64) -> WindowPage { if index < WINDOW_PAGES.len() { WINDOW_PAGES[index] } else { .Controls } }
+
+priv fn page_index(page: WindowPage) -> u64 {
+    for i in 0..WINDOW_PAGES.len() { if WINDOW_PAGES[i] == page { return i } }
+    0
+}
+
+/// The page that a command-line page opens.
+priv fn window_page(page: OutputPage) -> WindowPage {
+    match page {
+        .Controls => .Controls, .Routing => .Routing, .Mixes => .Mixes, .Stingers => .Stingers, .Playlist => .Playlist, .Inputs => .Inputs,
+        .Shortcuts => .Shortcuts, .Designer => .Designer, .Titles => .Titles, .Mixer => .Mixer, .Cues => .Cues,
+    }
+}
+
+priv fn native_page(page: WindowPage) -> bool { page_index(page) >= NATIVE_FIRST }
+
+/// The page whose control or menu item has this tag, if it is one of these.
+priv fn native_tag_page(tag: i64) -> Option<WindowPage> {
+    if tag >= KM_FIRST && tag <= KM_LAST { return .Some(.Shortcuts) }
+    if (tag >= DS_FIRST && tag <= DS_LAST) || (tag >= MT_FIRST && tag <= MT_LAST) { return .Some(.Designer) }
+    if (tag >= TK_FIRST && tag <= TK_LAST) || tag == NP_PREVIEW { return .Some(.Titles) }
+    if tag >= MD_FIRST && tag <= MD_LAST { return .Some(.Mixer) }
+    if tag >= CB_FIRST && tag <= CB_LAST { return .Some(.Cues) }
+    .None
+}
+
+/// The panel a page stands for in a shortcut's scope.
+priv fn native_scope(page: WindowPage) -> Option<str> {
+    match page {
+        .Controls | .Routing => .Some("outputs"),
+        .Mixes => .Some("transitions"),
+        .Stingers => .Some("stingers"),
+        .Playlist => .Some("playlist"),
+        .Inputs => .Some("inputs"),
+        .Designer => .Some("designer"),
+        .Titles => .Some("titles"),
+        .Mixer => .Some("mixer"),
+        .Cues => .Some("cues"),
+        .Shortcuts => .None,
+    }
+}
+
+/// The menu key of a page and its modifiers. The new pages use Control with
+/// Command, which no saved shortcut can use.
+priv fn page_key(index: u64) -> (str, u64) {
+    let keys = ["o", "d", "k", "g", "p", "i", "1", "2", "3", "4", "5"]
+    (keys[index].clone(), if index < NATIVE_FIRST { 0x100000 } else { 0x140000 })
+}
+
+// ---- What the pages read -------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv enum NativeDesk { Scenes, Titles, Mixer, Cues }
+
+/// A session receipt, once for each command with a token.
+@derive(Eq)
+priv struct NativeReceipt { desk: NativeDesk, token: u64, outcome: freemix.studio_admin.EditorOutcome }
+
+/// A cue answer that described the engine when the host's clock read `at_ms`.
+@derive(Eq)
+priv struct NativeCueShot { message: freemix.protocol.CueDeskMessage, at_ms: u64 }
+
+/// A picture is large, so a frame has it only when `version` is new.
+@derive(Eq)
+priv struct NativePicture { version: u64, picture: Option<freemix.protocol.TitlePreviewPicture> }
+
+/// What the session holds for these pages, taken together with the view of the
+/// same frame. Intentionally not Show: titles can be private.
+@derive(Eq)
+priv struct NativeFeed {
+    // Counts broken connections.
+    epoch: u64 = 0
+    scenes: Vec<freemix.protocol.SceneSummary> = []
+    scene_total: Option<u32> = .None
+    layout: Option<freemix.protocol.SceneLayoutView> = .None
+    titles: Vec<freemix.protocol.TitleSummary> = []
+    title_total: Option<u32> = .None
+    title: Option<freemix.protocol.TitleDeskView> = .None
+    mixer: Option<freemix.protocol.MixerDeskView> = .None
+    mixer_failing: bool = false
+    meters: Option<freemix.protocol.AudioMetersMessage> = .None
+    picture: Option<NativePicture> = .None
+    // The draft that the last picture shows, when it is the newest one asked
+    // for over the title as it is now.
+    pictured: Option<freemix.studio_admin.TitlePreviewWish> = .None
+    picture_problem: str = ""
+    cue_index: Option<NativeCueShot> = .None
+    cue_list: Option<NativeCueShot> = .None
+    // Without the edit or audio permission, whatever the padlock says.
+    edit_denied: Option<str> = .None
+    audio_denied: Option<str> = .None
+    // Why the page on screen cannot be read, or what it leaves out.
+    problem: str = ""
+    answers: Vec<NativeReceipt> = []
+}
+
+/// What the session should read. A hidden page is read until its last command
+/// is answered.
+@derive(Copy, Eq, Show)
+priv struct NativeWant {
+    page: WindowPage = .Controls
+    scenes: bool = false
+    scene: u64 = 0
+    titles: bool = false
+    title: u64 = 0
+    mixer: bool = false
+    cues: bool = false
+    list: u64 = 0
+}
+
+priv enum NativeOp { Act(freemix.studio_admin.OutputAction), History { redo: bool, token: u64 } }
+
+/// A command for the connection it was made on.
+priv struct NativeJob { epoch: u64, op: NativeOp }
+
+priv struct NativeState {
+    designer: DesignerState
+    titles: TitleDeskState = TitleDeskState {}
+    mixer: MixerDeskState = MixerDeskState {}
+    cues: CueBoardState = CueBoardState {}
+    feed: NativeFeed = NativeFeed {}
+    // Commands the worker has not taken yet, oldest first.
+    out: Vec<NativeOp> = []
+    asked: NativeWant = NativeWant {}
+    index_seen: Option<NativeCueShot> = .None
+    list_seen: Option<NativeCueShot> = .None
+    // The draft's picture: whether it is on, the draft to draw, the one the
+    // worker was told, and why what is typed now cannot be drawn.
+    preview: bool = false
+    wish: Option<freemix.studio_admin.TitlePreviewWish> = .None
+    wished: Option<freemix.studio_admin.TitlePreviewWish> = .None
+    unwished: str = ""
+    picture: Option<NativePicture> = .None
+}
+
+priv fn native_designer_data(view: freemix.studio_admin.OutputView, feed: NativeFeed) -> DesignerData {
+    DesignerData { view: view.clone(), scenes: feed.scenes.clone(), total: feed.scene_total, layout: feed.layout.clone() }
+}
+
+priv fn native_title_data(view: freemix.studio_admin.OutputView, feed: NativeFeed) -> TitleDeskData {
+    TitleDeskData { view: view.clone(), overlays: view.overlays.clone(), titles: feed.titles.clone(), total: feed.title_total, desk: feed.title.clone() }
+}
+
+// The session does not tell how a solo is heard, so the page warns before each.
+priv fn native_mixer_data(view: freemix.studio_admin.OutputView, feed: NativeFeed) -> MixerDeskData {
+    MixerDeskData { view: view.clone(), desk: feed.mixer.clone(), failing: feed.mixer_failing, meters: feed.meters.clone(), audio_refusal: feed.audio_denied.clone() }
+}
+
+/// `chosen` is the input open on the Inputs page, or 0.
+priv fn native_keys(view: freemix.studio_admin.OutputView, feed: NativeFeed, chosen: u64) -> KeymapSource {
+    KeymapSource {
+        online: view.online, busy: view.busy, revision: view.revision, changed_at: view.shortcut_revision, accepted_revision: view.accepted_revision,
+        rows: view.shortcuts.clone(), count: view.shortcut_count, inputs: view.inputs.clone(), selected: if chosen == 0 { .None } else { .Some(chosen) },
+        fire_refusal: if view.can_take_mix { .None } else { .Some("this session lacks the transition permission") },
+        edit_refusal: view.edit_refusal.clone(), fire_edit_refusal: feed.edit_denied.clone(), fire_audio_refusal: feed.audio_denied.clone(),
+    }
+}
+
+/// The line under the show's name.
+priv fn native_status(view: freemix.studio_admin.OutputView, problem: str) -> str {
+    if !view.online { return first_reason(view) }
+    if !problem.is_empty() { return problem.clone() }
+    let live = if view.can_take_mix { "Live control" } else { "View only" }
+    let edit = if view.edit_refusal.is_none() { "Settings unlocked" } else { "Settings locked" }
+    "Role ${view.role}   ·   ${live}   ·   ${edit}   ·   Revision ${view.revision}"
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// The session reads scenes and titles by itself, so queries end here.
+priv fn native_designer_op(op: DesignerOperation) -> Option<NativeOp> {
+    match op {
+        .Query { .. } => .None,
+        .Submit { token, edit, expected_revision } => .Some(.Act(.Scene { edit: edit.clone(), revision: expected_revision, token })),
+        .Undo { token, .. } => .Some(.History { redo: false, token }),
+        .Redo { token, .. } => .Some(.History { redo: true, token }),
+    }
+}
+
+priv fn native_title_op(op: TitleDeskOperation) -> Option<NativeOp> {
+    match op {
+        .Query { .. } => .None,
+        .Submit { token, command } => .Some(.Act(.Title { operation: command.clone(), token })),
+    }
+}
+
+priv fn native_cue_op(op: CueBoardOperation) -> Option<NativeOp> {
+    match op {
+        .Query { .. } => .None,
+        .Submit { token, command, revision } => .Some(.Act(link_cue_action(command, revision, token))),
+    }
+}
+
+/// Live faders name no revision, which the session takes as 0.
+priv fn native_mixer_op(op: MixerSubmit) -> NativeOp { .Act(link_mixer_action(op.command, op.expected_revision ?? 0, op.token)) }
+
+priv fn native_queue(mut n: NativeState, op: Option<NativeOp>) { if op is .Some(ready) { n.out.push(ready.clone()) } }
+
+/// Undo or Redo on the designer page, in order with its edits.
+priv fn native_history(mut n: NativeState, view: freemix.studio_admin.OutputView, redo: bool) {
+    let data = native_designer_data(view, n.feed)
+    if designer_history(mut n.designer, data, redo) is .Some(op) { native_queue(mut n, native_designer_op(op)) }
+}
+
+// ---- Answers -------------------------------------------------------------
+
+priv fn native_answer(mut n: NativeState, r: NativeReceipt) {
+    let token = r.token
+    match r.outcome {
+        .Accepted { revision } => {
+            let _ = match r.desk {
+                .Scenes => designer_answer(mut n.designer, .Accepted { token, revision }),
+                .Titles => title_desk_answer(mut n.titles, .Accepted { token, revision }),
+                .Mixer => mixer_desk_answer(mut n.mixer, .Accepted { token, revision }),
+                .Cues => cue_board_answer(mut n.cues, .Accepted { token, revision }),
+            }
+        }
+        .Stale => match r.desk {
+            .Scenes => { let _ = designer_answer(mut n.designer, .Stale { token }) }
+            .Titles => { let _ = title_desk_answer(mut n.titles, .Refused { token, issue: "title_revision_conflict" }) }
+            .Mixer => { let _ = mixer_desk_answer(mut n.mixer, .Stale { token }) }
+            .Cues => if cue_board_answer(mut n.cues, .Refused { token, issue: "revision_conflict" }) {
+                cue_board_say(mut n.cues, "The show changed first, so nothing was done. Look again. / El proyecto cambió antes. No se hizo nada.")
+            },
+        },
+        .Refused { issue, reason } => {
+            let _ = match r.desk {
+                .Scenes => designer_answer(mut n.designer, .Refused { token, reason: reason.clone() }),
+                .Titles => title_desk_answer(mut n.titles, .Refused { token, issue: issue.clone() }),
+                .Mixer => mixer_desk_answer(mut n.mixer, .Refused { token, issue: issue.clone() }),
+                .Cues => cue_board_answer(mut n.cues, .Refused { token, issue: issue.clone() }),
+            }
+        }
+        // The new epoch says so, together with everything else that was out.
+        .Unconfirmed => {}
+    }
+}
+
+/// Takes a frame from the worker. Call for every one, also when a newer one
+/// is waiting: only this one has its answers.
+priv fn native_take(mut n: NativeState, view: freemix.studio_admin.OutputView, feed: NativeFeed) {
+    for r in feed.answers { native_answer(mut n, r) }
+    if feed.epoch != n.feed.epoch {
+        // The connection may be back already, so the pages would not notice.
+        if !n.designer.stale { designer_disconnect(mut n.designer) }
+        if n.titles.online { title_desk_disconnect(mut n.titles) }
+        if n.mixer.online { mixer_desk_disconnect(mut n.mixer) }
+        if n.cues.online { cue_board_disconnect(mut n.cues) }
+    }
+    // A command that waited out a broken connection must never run later.
+    if feed.epoch != n.feed.epoch || !view.online { n.out.clear() }
+    n.feed = feed.clone()
+    n.feed.answers.clear()
+    if feed.picture.is_some() { n.picture = n.feed.picture.take() }
+}
+
+// ---- The draft's picture -------------------------------------------------
+
+/// Follows the open title and what is typed over it. Call once per pass.
+priv fn native_wish(mut n: NativeState, page: WindowPage, online: bool) {
+    let input = n.titles.title
+    if page != .Titles || !n.preview || !online || input == 0 {
+        n.wish = .None
+        n.unwished = ""
+        return
+    }
+    if n.wish is .Some(old) && old.input.value != input { n.wish = .None }
+    if !n.titles.loaded { return }
+    match title_desk_changes(n.titles) {
+        .Ok((base_revision, fields)) => {
+            n.wish = .Some(freemix.studio_admin.TitlePreviewWish { input: input_wire(input), base_revision, fields, width: NP_WIDTH, height: NP_HEIGHT })
+            n.unwished = ""
+        }
+        // The last draft that made sense stays, marked as old.
+        .Err(why) => { n.unwished = why.clone() }
+    }
+}
+
+/// The version of the picture to show, if it is of the open title.
+priv fn native_shown(n: NativeState) -> Option<u64> {
+    if !n.preview || n.wish.is_none() { return .None }
+    if n.picture is .Some(held) && held.picture is .Some(p) && p.input.value == n.titles.title { .Some(held.version) } else { .None }
+}
+
+/// The line under the picture, and whether the picture is what was typed.
+priv fn native_preview_text(n: NativeState) -> (str, bool) {
+    if !n.unwished.is_empty() { return (n.unwished.clone(), false) }
+    if n.wish.is_none() { return ("Loading the title. / Cargando.", false) }
+    if native_shown(n).is_some() && n.feed.pictured == n.wish {
+        let missing = if n.picture is .Some(held) && held.picture is .Some(p) { !p.warnings.is_empty() } else { false }
+        return (if missing { "Draft. A font or picture is missing. / Falta algo." } else { "Draft, not on air. / Borrador." }, true)
+    }
+    if !n.feed.picture_problem.is_empty() { return (n.feed.picture_problem.clone(), false) }
+    (if native_shown(n).is_some() { "OLDER DRAFT. Drawing. / Borrador anterior." } else { "Drawing. / Dibujando." }, false)
+}
+
+// ---- Cues ----------------------------------------------------------------
+
+/// The message as if the daemon had answered now: its timers have run on.
+priv fn native_cue_message(shot: NativeCueShot, now_ms: u64, rate: freemix.types.FrameRate) -> freemix.protocol.CueDeskMessage {
+    let out = shot.message.clone()
+    if rate.den != 0 {
+        let ran = std.num.min(now_ms.saturating_sub(shot.at_ms), 86_400_000).saturating_mul(rate.num) / (1_000 * rate.den)
+        out.frame = out.frame.saturating_add(ran)
+    }
+    out
+}
+
+/// Hands the session's cue lists to the page, again whenever it dropped them.
+priv fn native_cues(mut n: NativeState, view: freemix.studio_admin.OutputView, now_ms: u64) {
+    cue_board_sync(mut n.cues, view, now_ms)
+    if !n.cues.online { return }
+    if n.feed.cue_index is .Some(shot) && (n.cues.lists.is_none() || n.index_seen != .Some(shot.clone())) {
+        let message = native_cue_message(shot, now_ms, view.show_rate)
+        n.index_seen = .Some(shot.clone())
+        let _ = cue_board_receive(mut n.cues, message)
+    }
+    if n.feed.cue_list is .Some(shot) && (n.cues.open.is_none() || n.list_seen != .Some(shot.clone())) {
+        let message = native_cue_message(shot, now_ms, view.show_rate)
+        n.list_seen = .Some(shot.clone())
+        let _ = cue_board_receive(mut n.cues, message)
+    }
+}
+
+// ---- Each pass -----------------------------------------------------------
+
+priv fn native_mixing(s: MixerDeskState) -> bool { s.flight.is_some() || !s.live.is_empty() || !s.steps.is_empty() }
+
+/// Lets the pages that are not on screen finish what was asked of them.
+priv fn native_hidden(mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, now: u64) {
+    let now_ms = now / 1_000_000
+    if page != .Designer {
+        let data = native_designer_data(view, n.feed)
+        designer_sync(mut n.designer, data, now)
+        if !designer_settled(n.designer) && designer_next(mut n.designer, data, now_ms) is .Some(op) { native_queue(mut n, native_designer_op(op)) }
+    }
+    if page != .Titles {
+        let data = native_title_data(view, n.feed)
+        title_desk_sync(mut n.titles, data)
+    }
+    if page != .Mixer {
+        let data = native_mixer_data(view, n.feed)
+        mixer_desk_sync(mut n.mixer, data, now_ms)
+        if mixer_desk_next(mut n.mixer, data) is .Some(op) { n.out.push(native_mixer_op(op)) }
+    }
+    if page != .Cues { native_cues(mut n, view, now_ms) }
+}
+
+priv fn native_want(n: NativeState, page: WindowPage) -> NativeWant {
+    NativeWant {
+        page
+        scenes: page == .Designer || !designer_settled(n.designer), scene: n.designer.scene
+        titles: page == .Titles || n.titles.flight.is_some(), title: n.titles.title
+        mixer: page == .Mixer || native_mixing(n.mixer)
+        cues: page == .Cues || n.cues.flight.is_some(), list: n.cues.list
+    }
+}
+
+// ---- The worker's side ---------------------------------------------------
+
+/// The worker's part. It owns the session.
+priv struct NativeLink {
+    want: NativeWant = NativeWant {}
+    epoch: u64 = 0
+    up: bool = false
+    waiting: Vec<(NativeJob, u64)> = []
+    // Kept until a frame with them was taken.
+    answers: Vec<NativeReceipt> = []
+    wish: Option<freemix.studio_admin.TitlePreviewWish> = .None
+    // The version of the picture the window has.
+    pictured: u64 = 0
+}
+
+/// The window took this frame.
+priv fn native_delivered(mut l: NativeLink, feed: NativeFeed) {
+    l.answers.clear()
+    if feed.picture is .Some(p) { l.pictured = p.version }
+}
+
+// A command waits this long for another one's answer or a refreshing show.
+priv const NATIVE_WAIT_MS: u64 = 500
+
+/// Follows the connection. A session that only refreshes its snapshot keeps
+/// `link` empty and is still up.
+priv fn native_follow(mut l: NativeLink, live: bool, link: str) {
+    if live {
+        l.up = true
+        return
+    }
+    if !l.up || link.is_empty() { return }
+    l.up = false
+    l.epoch += 1
+    l.waiting.clear()
+}
+
+/// The next command to run now, if any. `busy` is another command waiting for
+/// its answer; a session with only a drag in flight takes one more.
+priv fn native_due(mut l: NativeLink, live: bool, settled: bool, busy: bool, now_ms: u64) -> Option<NativeOp> {
+    while l.waiting.len() > 0 && l.waiting[0].0.epoch != l.epoch { let _ = l.waiting.try_remove(0) }
+    if l.waiting.is_empty() { return .None }
+    let patient = now_ms.saturating_sub(l.waiting[0].1) < NATIVE_WAIT_MS
+    if !settled && (busy || !live) && patient { return .None }
+    let .Some(next) = l.waiting.try_remove(0) else { return .None }
+    let (job, _) = next
+    .Some(job.op)
+}

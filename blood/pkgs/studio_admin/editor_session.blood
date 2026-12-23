@@ -1,0 +1,446 @@
+namespace freemix.studio_admin
+
+// Scenes, titles, the mixer and cue lists over the shared control session. The
+// syncs see every durable revision, but ask only while their page is shown.
+// Each command with a token is answered once through `take_receipts`.
+
+priv const EDITOR_GAP_MS: u64 = 50
+priv const MAX_RECEIPTS: u64 = 256
+
+@derive(Copy, Eq, Show)
+pub enum EditorDesk { Scenes, Titles, Mixer, Cue }
+
+@derive(Eq, Show)
+pub enum EditorOutcome {
+    Accepted { revision: u64 }
+    /// Nothing was changed, only because the show moved past the revision the
+    /// edit was made at. Check it against the newer show and send it again.
+    Stale
+    /// `reason` can be shown. `issue` is the daemon's code, or empty when the
+    /// command was not sent.
+    Refused { issue: str, reason: str }
+    /// The connection was lost first. It may or may not have been done.
+    Unconfirmed
+}
+
+@derive(Eq, Show)
+pub struct EditorReceipt { pub desk: EditorDesk, pub token: u64, pub outcome: EditorOutcome }
+
+// Tokens count from 1 on each desk; 0 wants no receipt.
+@derive(Copy, Eq)
+priv struct EditorTag { desk: EditorDesk, token: u64 }
+
+/// Read the syncs freely. Change them only through the session.
+pub struct EditorSession {
+    pub scenes: DesignerSync
+    pub titles: TitleSync
+    pub mixer: MixerSync
+    pub cues: CueSync
+    pub patch: PatchSync
+    pub preview: TitlePreviewSync
+    // The newest field revision heard of for the previewed title.
+    preview_need: u64 = 0
+    scenes_shown: bool = false
+    titles_shown: bool = false
+    // The desk that asked last.
+    turn: u64 = 0
+    next_at: u64 = 0
+    receipts: Vec<EditorReceipt> = []
+    shortcut_revision: u64 = 0
+    // The last revision that may have changed a mixer control.
+    mixer_revision: u64 = 0
+}
+
+priv fn new_editors(nonce: str) -> EditorSession {
+    let nobody = freemix.protocol.ServerIdentity { engine_id: "", project_id: "", state_epoch: 0, log_id: "" }
+    EditorSession {
+        scenes: DesignerSync { nonce: nonce.clone() }, titles: TitleSync { nonce: nonce.clone() }, cues: CueSync { nonce: nonce.clone() },
+        patch: PatchSync { nonce: nonce.clone() }, preview: TitlePreviewSync { nonce: nonce.clone() },
+        mixer: MixerSync { nonce: nonce.clone(), desk: freemix.protocol.MixerDeskView.new(nobody, 0) },
+    }
+}
+
+// ---- For the pages -------------------------------------------------------
+
+/// Whether the layer page is on screen. Only then are scenes asked for.
+pub fn OutputSession.show_scenes(mut s: OutputSession, shown: bool) { s.editors.scenes_shown = shown }
+
+/// The scene to edit, or 0. Safe to call on every pass.
+pub fn OutputSession.open_scene(mut s: OutputSession, scene: u64) { s.editors.scenes.open(scene) }
+
+/// Whether the title page is on screen. Only then are titles asked for.
+pub fn OutputSession.show_titles(mut s: OutputSession, shown: bool) { s.editors.titles_shown = shown }
+
+/// The title input to edit, or 0. Safe to call on every pass.
+pub fn OutputSession.open_title(mut s: OutputSession, input: u64) { s.editors.titles.select(input) }
+
+/// For a Retry button: asks at once instead of after the delay.
+pub fn OutputSession.reload_editor(mut s: OutputSession, desk: EditorDesk) {
+    match desk {
+        .Scenes => s.editors.scenes.retry(), .Titles => s.editors.titles.refresh(),
+        .Mixer => {
+            s.editors.mixer.retry_now()
+            s.editors.patch.retry.at = 0
+        }
+        .Cue => s.editors.cues.retry_now(),
+    }
+}
+
+/// Why this session may not read a desk, or None.
+pub fn OutputSession.editor_refusal(s: OutputSession, desk: EditorDesk) -> Option<str> {
+    match desk {
+        .Scenes => editor_gate(s, .EditProject),
+        .Titles => if editor_gate(s, .EditProject).is_some() { editor_gate(s, .Transition) } else { .None },
+        .Mixer => editor_gate(s, .ControlAudio),
+        // Every role may read cue lists.
+        .Cue => if s.phase == .Live { .None } else { .Some("the show is not connected") },
+    }
+}
+
+/// Undo or Redo for a page that waits for its receipt.
+pub fn OutputSession.act_history(mut s: OutputSession, redo: bool, desk: EditorDesk, token: u64, now_ms: u64) -> bool
+    needs { freemix.client.ClientTransport } {
+    act_tagged(mut s, if redo { .Redo } else { .Undo }, .Some(EditorTag { desk, token }), now_ms)
+}
+
+/// Every answer since the last call, oldest first.
+pub fn OutputSession.take_receipts(mut s: OutputSession) -> Vec<EditorReceipt> {
+    let out = s.editors.receipts.clone()
+    s.editors.receipts.clear()
+    out
+}
+
+priv fn editor_gate(s: OutputSession, permission: freemix.ui.ControlPermission) -> Option<str> {
+    let gate = freemix.ui.ControlGate.new(s.model.connection, s.model.has_view, s.model.permissions)
+    match gate.control_refusal(permission) { .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)), .None => .None }
+}
+
+// ---- Receipts ------------------------------------------------------------
+
+priv fn editor_tag(action: OutputAction) -> Option<EditorTag> {
+    match action {
+        .Scene { token, .. } => .Some(EditorTag { desk: .Scenes, token }),
+        .Title { token, .. } => .Some(EditorTag { desk: .Titles, token }),
+        .Mixer { token, .. } => .Some(EditorTag { desk: .Mixer, token }),
+        .Cue { token, .. } => .Some(EditorTag { desk: .Cue, token }),
+        _ => .None,
+    }
+}
+
+priv fn file_receipt(mut s: OutputSession, tag: Option<EditorTag>, outcome: EditorOutcome) {
+    let .Some(t) = tag else { return }
+    if t.token == 0 { return }
+    // The first answer counts.
+    if s.editors.receipts.any({ r => r.desk == t.desk && r.token == t.token }) { return }
+    if s.editors.receipts.len() >= MAX_RECEIPTS { let _ = s.editors.receipts.try_remove(0) }
+    s.editors.receipts.push(EditorReceipt { desk: t.desk, token: t.token, outcome: outcome.clone() })
+}
+
+// The daemon's message about a title can describe its private content.
+priv fn title_refusal_text(issue: str) -> str {
+    match issue {
+        "title_revision_conflict" => "another operator changed this title first",
+        "title_on_program" => "the title is on Program",
+        "content_too_large" => "the title would hold too much text",
+        "forbidden" | "permission_denied" => "this role is not permitted",
+        "resource_exhausted" => "the daemon is limiting requests",
+        _ => "the title cannot do this now",
+    }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+priv fn scene_gesture(edit: freemix.protocol.SceneEdit) -> bool {
+    edit.operation is .Layer { gesture, .. } && gesture != 0
+}
+
+/// An edit fits as long as its scene did not change since the operator's
+/// revision. The daemon still checks the revision it is sent with.
+priv fn scene_current(s: OutputSession, scene: u64, revision: u64) -> bool {
+    if revision == s.model.revision { return true }
+    if revision > s.model.revision { return false }
+    match s.editors.scenes.layout() {
+        .Some(view) => view.scene.value == scene && view.layout.is_some() && view.revision <= revision,
+        .None => false,
+    }
+}
+
+// Checks what the reducer has no message for. The note explains a refusal.
+priv fn editor_command(s: OutputSession, action: OutputAction) -> Result<freemix.protocol.CommandPayload, str> {
+    let locked = s.model.edit_locks_project
+    match action {
+        .Scene { edit, .. } => {
+            if editor_gate(s, .EditProject) is .Some(why) { return .Err(why) }
+            if locked { return .Err(freemix.ui.PROJECT_LOCKED_REASON.clone()) }
+            if (try edit.validate()).is_err() { return .Err("the layer settings are invalid") }
+            .Ok(.Scene { edit: edit.clone() })
+        }
+        .Title { operation, .. } => {
+            if operation.edits_project() {
+                if editor_gate(s, .EditProject) is .Some(why) { return .Err(why) }
+                if locked { return .Err(freemix.ui.PROJECT_LOCKED_REASON.clone()) }
+                let input = operation.input().value
+                if s.model.edit_locks_inputs.any({ id => id.value == input }) { return .Err("this title is locked against edits") }
+            }
+            if operation.transitions() && editor_gate(s, .Transition) is .Some(why) { return .Err(why) }
+            if (try operation.validate()).is_err() { return .Err("the title values are invalid") }
+            .Ok(.Title { operation: operation.clone() })
+        }
+        .Mixer { operation, .. } => mixer_command(s, operation),
+        .Cue { operation, .. } => cue_command(s, operation),
+        _ => .Err("it is unavailable"),
+    }
+}
+
+priv fn is_editor_action(action: OutputAction) -> bool {
+    action is .Scene { .. } | .Title { .. } | .Mixer { .. } | .Cue { .. }
+}
+
+// Whether the show moved past what the operator saw, in a way that matters.
+priv fn editor_outdated(s: OutputSession, action: OutputAction) -> bool {
+    match action {
+        .Scene { edit, revision, .. } => !scene_current(s, edit.scene.value, revision),
+        .Mixer { operation, revision, .. } => !mixer_current(s, operation, revision),
+        .Cue { operation, revision, .. } => !cue_current(s, operation, revision),
+        _ => false,
+    }
+}
+
+// Whether the daemon must refuse the command after any newer revision.
+priv fn editor_guarded(action: OutputAction) -> bool {
+    match action {
+        .Scene { .. } => true,
+        .Mixer { operation, revision, .. } => !mixer_is_live(operation, revision),
+        .Cue { operation, .. } => !cue_is_stop(operation),
+        _ => false,
+    }
+}
+
+// Steps of a drag, which must not hold up or talk over anything else.
+priv fn editor_quiet(action: OutputAction) -> bool {
+    match action {
+        .Scene { edit, .. } => scene_gesture(edit),
+        .Mixer { operation, revision, .. } => mixer_is_drag(operation, revision),
+        _ => false,
+    }
+}
+
+// Registers the command as the reducer does for its own.
+priv fn editor_step(s: OutputSession, payload: freemix.protocol.CommandPayload) -> Option<freemix.ui.UiStep> {
+    let .Ok((tracker, command)) = freemix.ui.CommandTracker.queue(s.model.tracker, payload, .None) else { return .None }
+    let (sent, message) = freemix.ui.CommandTracker.send_next(tracker)
+    let model = s.model.clone()
+    model.tracker = sent
+    .Some(freemix.ui.UiStep { model, commands: [message ?? command], notices: [], refused: false })
+}
+
+// ---- Pages ---------------------------------------------------------------
+
+// The next request of one desk, with its id.
+priv fn ask_desk(mut s: OutputSession, desk: EditorDesk, now_ms: u64) -> Option<(str, freemix.protocol.ClientMessage)> {
+    match desk {
+        .Scenes => {
+            if !s.editors.scenes_shown { return .None }
+            let .Some(request) = s.editors.scenes.next(now_ms) else { return .None }
+            .Some((request.request_id.clone(), .SceneLayoutRequest(request)))
+        }
+        .Titles => {
+            if !s.editors.titles_shown { return .None }
+            let .Some(request) = s.editors.titles.next(now_ms) else { return .None }
+            .Some((request.request_id.clone(), .TitleDeskRequest(request)))
+        }
+        .Mixer => {
+            let .Some(request) = s.editors.mixer.next(now_ms) else { return .None }
+            .Some((request.request_id.clone(), .MixerDeskRequest(request)))
+        }
+        .Cue => ask_cues(mut s, now_ms),
+    }
+}
+
+// A channel map has other readers than the mixer desk, so its own turn.
+priv fn ask_patch(mut s: OutputSession, now_ms: u64) -> Option<(str, freemix.protocol.ClientMessage)> {
+    let .Some(request) = s.editors.patch.next(now_ms) else { return .None }
+    .Some((request.request_id.clone(), .MixerDeskRequest(request)))
+}
+
+// At most one request per turn, and no page can hold up another.
+priv fn ask_editors(mut s: OutputSession, now_ms: u64) needs { freemix.client.ClientTransport } {
+    if s.phase != .Live || s.resync || now_ms < s.editors.next_at { return }
+    let desks: [EditorDesk; 4] = [.Scenes, .Titles, .Mixer, .Cue]
+    for _ in 0..6 {
+        s.editors.turn = (s.editors.turn + 1) % 6
+        let turn = s.editors.turn
+        let refusal = if turn == 5 { s.preview_refusal() } else if turn == 4 { s.patch_refusal() } else { s.editor_refusal(desks[turn]) }
+        if refusal.is_some() { continue }
+        let asked = if turn == 5 { ask_preview(mut s, now_ms) } else if turn == 4 { ask_patch(mut s, now_ms) }
+            else { ask_desk(mut s, desks[turn], now_ms) }
+        let .Some((id, message)) = asked else { continue }
+        s.editors.next_at = now_ms.saturating_add(EDITOR_GAP_MS)
+        let line = freemix.protocol.encode_client_line(message) catch {
+            _ => {
+                let _ = refuse_editor(mut s, id, "the request is invalid", false, now_ms)
+                return
+            }
+        }
+        if !deliver(mut s, line) { offline(mut s, "the control connection was lost", now_ms) }
+        return
+    }
+}
+
+priv fn refuse_editor(mut s: OutputSession, id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    s.editors.scenes.refuse(id, reason, retryable, now_ms) || s.editors.titles.refuse(id, reason, retryable, now_ms) ||
+        s.editors.mixer.refuse(id, reason, retryable, now_ms) || s.editors.cues.refuse(id, reason, retryable, now_ms) ||
+        s.editors.patch.refuse(id, reason, retryable, now_ms) || s.editors.preview.refuse(id, reason, retryable, now_ms)
+}
+
+// ---- Durable batches -----------------------------------------------------
+
+/// What an event without a public payload means here.
+@derive(Copy, Eq)
+priv enum AuditEffect {
+    /// Changes an operation in progress. Undo history is not affected.
+    Live
+    /// An edit nothing here shows, but Undo history changed.
+    Edit
+    Scenes
+    Titles
+    History
+    /// Something shown changed and the event does not say how.
+    Reload
+}
+
+priv fn audit_effect(kind: str) -> Option<AuditEffect> {
+    match kind {
+        "switcher_event" | "strip_changed" | "bus_changed" | "master_changed" | "media_changed" | "media_state_changed"
+            | "media_list_item_changed" | "clock_changed" | "cue_fired" | "cue_state_changed" | "cue_budget_exhausted"
+            | "title_taken" | "title_off_air" | "title_playback_changed" | "input_frozen_changed" | "shortcut_fired"
+            | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "outcome" => .Some(.Live),
+        "grade_changed" | "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed" => .Some(.Edit),
+        "scene_layer_changed" | "scene_flatten_changed" => .Some(.Scenes),
+        // The last one of a title in a batch has a public payload, and an
+        // added title comes with its input, which has the edit history.
+        "title_fields_updated" | "title_added" => .Some(.Titles),
+        "undo" | "redo" => .Some(.History),
+        "lock_changed" | "show_renamed" | "project_replaced" | "catalogue_changed" => .Some(.Reload),
+        _ => .None,
+    }
+}
+
+// Collects one batch. Nothing of it reaches a desk before all of it is valid.
+priv struct EditorBatch {
+    // The state of Undo after the revision, when an event carries it.
+    history: Option<freemix.protocol.EditHistoryStatus> = .None
+    edited: bool = false
+    // The batch does not say everything: a new snapshot is needed.
+    reload: bool = false
+    raw_title: bool = false
+    shortcuts: bool = false
+    scenes: Vec<DesignerImpact> = []
+    titles: Vec<TitleImpact> = []
+    mixer: MixerBatch = MixerBatch {}
+    cues: Vec<CueImpact> = []
+}
+
+priv fn note_audit(mut b: EditorBatch, effect: AuditEffect) {
+    match effect {
+        .Live => {}
+        .Edit => { b.edited = true }
+        .Scenes => {
+            b.edited = true
+            b.scenes.push(.Scenes)
+        }
+        .Titles => { b.raw_title = true }
+        .History => {
+            b.edited = true
+            b.scenes.push(.History)
+            b.titles.push(.History)
+        }
+        .Reload => {
+            b.reload = true
+            b.scenes.push(.Scenes)
+            b.titles.push(.Titles)
+            b.mixer.reread = true
+            b.cues.push(.Lists)
+        }
+    }
+}
+
+priv fn note_payload(mut b: EditorBatch, payload: freemix.protocol.EventPayload) {
+    if payload.history() is .Some(history) { b.history = .Some(history) }
+    match payload {
+        .InputLifecycleChanged { change, .. } => {
+            if change is .Added { .. } | .Removed { .. } | .Updated { replaced: true, .. } { b.scenes.push(.Inputs) }
+            b.titles.push(.Inputs { change: change.clone() })
+        }
+        .SceneLayoutChanged { change, .. } => b.scenes.push(.Layout { change: change.clone() }),
+        .TitleChanged { change, .. } => b.titles.push(.Fields { change: change.clone() }),
+        .ShortcutChanged { change, .. } => { if !(change is .Fired { .. }) { b.shortcuts = true } }
+        .LiveLanChanged { .. } | .MultiviewChanged { .. } | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. }
+            | .SecondaryMixChanged { .. } | .StingerSlotsChanged { .. } | .ScriptChanged { .. } | .ScriptRemoved { .. }
+            | .ReelChanged { .. } | .ReelRemoved { .. } => { b.edited = true }
+        .CueChanged { status: .Some(row), frame } => b.cues.push(.Status { status: row.clone(), frame })
+        // The lists themselves were edited, and the event has no history.
+        .CueChanged { status: .None, .. } => {
+            b.edited = true
+            b.cues.push(.Lists)
+        }
+        .ReplayChanged { operation, .. } => { if operation == "replay_configure" { b.edited = true } }
+        // Batches carry these as InputLifecycleChanged, with everything they change.
+        .InputRenamed { .. } | .InputAdded { .. } | .InputRemoved { .. } | .InputOrderChanged { .. } | .OutputRenamed { .. } =>
+            note_audit(mut b, .Reload),
+        _ => {}
+    }
+}
+
+/// Events the Studio reducer follows in place.
+priv fn reducer_follows(payload: freemix.protocol.EventPayload) -> bool {
+    match payload {
+        .InputLifecycleChanged { .. } | .SceneLayoutChanged { .. } | .TitleChanged { .. } | .MixerChanged { .. } | .CueChanged { .. }
+            | .ShortcutChanged { .. } | .DesiredSwitcher { .. } | .OverlayChanged { .. } | .InputAudioChanged { .. }
+            | .RecordingChanged { .. } | .StreamChanged { .. } | .LiveLanChanged { .. } | .MultiviewChanged { .. }
+            | .SecondaryMixChanged { .. } | .SecondaryMixLive { .. } | .StingerSlotsChanged { .. } | .PlaylistChanged { .. }
+            | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. } => true,
+        _ => false,
+    }
+}
+
+// Call after the model took the whole batch.
+priv fn commit_editors(mut s: OutputSession, b: EditorBatch, server: freemix.protocol.ServerIdentity, revision: u64, now_ms: u64) {
+    let titles = b.titles.clone()
+    if b.raw_title && !titles.any({ t => t is .Fields { .. } }) { titles.push(.Titles) }
+    let _ = s.editors.scenes.commit(server, revision, b.scenes)
+    commit_preview(mut s, titles)
+    let _ = s.editors.titles.commit(server, revision, titles)
+    commit_mixer(mut s, b.mixer, server, revision)
+    let _ = s.editors.cues.commit(server, revision, b.cues, now_ms)
+    if b.shortcuts { s.editors.shortcut_revision = revision }
+}
+
+// Call after the model took a snapshot.
+priv fn connect_editors(mut s: OutputSession, old: freemix.ui.StudioModel, same: bool) {
+    let m = s.model
+    // Actions are private, so after a gap a shortcut may differ unseen.
+    if !same || m.revision != old.revision || m.project_shortcuts != old.project_shortcuts ||
+        m.project_shortcut_count != old.project_shortcut_count { s.editors.shortcut_revision = m.revision }
+    if !same || m.revision != old.revision { s.editors.mixer_revision = m.revision }
+    let .Some(server) = s.server.clone() else { return }
+    let revision = m.revision
+    // After a gap the title may have changed unseen: draw it again.
+    if !same || revision != old.revision { s.editors.preview.shown = .None }
+    s.editors.preview.connect(server)
+    s.editors.scenes.connect(server, revision)
+    s.editors.titles.connect(server, revision)
+    s.editors.mixer.connect(server, revision)
+    s.editors.cues.connect(server, revision)
+    s.editors.patch.connect(server, revision)
+}
+
+priv fn disconnect_editors(mut s: OutputSession) {
+    s.editors.scenes.disconnect()
+    s.editors.titles.disconnect()
+    s.editors.mixer.disconnect()
+    s.editors.cues.disconnect()
+    s.editors.patch.disconnect()
+    s.editors.preview.disconnect()
+    s.editors.preview_need = 0
+}

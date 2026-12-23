@@ -14,6 +14,9 @@ priv fn routing_help() -> str {
     out.push("  ${freemix.routing.INPUT_USAGE}\n")
     out.push("  ${freemix.routing.INPUT_GROUP_USAGE}\n")
     out.push("    ${freemix.routing.SOURCE_USAGE}\n")
+    out.push("    ${freemix.routing.IMAGE_SOURCE_USAGE}\n")
+    out.push("  ${freemix.routing.SHORTCUT_USAGE}\n")
+    out.push("    ${freemix.routing.SHORTCUT_ACTION_USAGE}\n")
     out.push("    Put double quotes around any argument with spaces, including a complete import item.\n")
     out
 }

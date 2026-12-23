@@ -1,0 +1,113 @@
+namespace freemix_studio_main
+
+// Everything the native pages use of the control session. Runs on the worker.
+
+priv fn link_mixer_action(command: freemix.protocol.MixerCommand, revision: u64, token: u64) -> freemix.studio_admin.OutputAction {
+    .Mixer { operation: command.clone(), revision, token }
+}
+
+priv fn link_cue_action(command: freemix.protocol.CueDeskCommand, revision: u64, token: u64) -> freemix.studio_admin.OutputAction {
+    .Cue { operation: command, revision, token }
+}
+
+priv fn link_desk(desk: freemix.studio_admin.EditorDesk) -> NativeDesk {
+    match desk { .Scenes => .Scenes, .Titles => .Titles, .Mixer => .Mixer, .Cue => .Cues }
+}
+
+/// Safe to call on every pass.
+priv fn link_show(mut s: freemix.studio_admin.OutputSession, want: NativeWant) {
+    s.open_scene(want.scene)
+    s.show_scenes(want.scenes)
+    s.open_title(want.title)
+    s.show_titles(want.titles)
+    s.show_mixer(want.mixer)
+    if want.list != 0 { s.open_cue(want.list) }
+    s.show_cues(want.cues)
+}
+
+// None while the picture is hidden.
+priv fn link_preview(l: NativeLink, mut feed: NativeFeed, s: freemix.studio_admin.OutputSession) {
+    let version = s.title_preview_version()
+    if version != l.pictured { feed.picture = .Some(NativePicture { version, picture: s.title_preview() }) }
+    if l.wish.is_none() { return }
+    if s.preview_refusal() is .Some(why) {
+        feed.picture_problem = "No preview: ${why}"
+        return
+    }
+    if s.title_preview_current() { feed.pictured = l.wish.clone() }
+    feed.picture_problem = s.title_preview_problem()
+}
+
+priv fn link_collect(mut l: NativeLink, mut s: freemix.studio_admin.OutputSession) {
+    for r in s.take_receipts() { l.answers.push(NativeReceipt { desk: link_desk(r.desk), token: r.token, outcome: r.outcome.clone() }) }
+}
+
+/// Call after each `step`: follows the connection and runs what is due.
+/// Returns whether a command ran.
+priv fn link_run(mut l: NativeLink, mut s: freemix.studio_admin.OutputSession, now_ms: u64) -> bool needs { freemix.client.ClientTransport } {
+    let live = s.project().is_some()
+    native_follow(mut l, live, if live || !l.up { "" } else { s.view().link })
+    link_show(mut s, l.want)
+    s.show_title_preview(l.wish)
+    let ran = false
+    if !l.waiting.is_empty() && native_due(mut l, live, s.settled(), s.view().busy, now_ms) is .Some(op) {
+        // A command that cannot be sent has its receipt at once.
+        let _ = match op {
+            .Act(action) => s.act(action, now_ms),
+            .History { redo, token } => s.act_history(redo, .Scenes, token, now_ms),
+        }
+        ran = true
+    }
+    link_collect(mut l, mut s)
+    ran
+}
+
+priv fn link_problem(s: freemix.studio_admin.OutputSession, page: WindowPage) -> str {
+    let desk: freemix.studio_admin.EditorDesk = match page { .Designer => .Scenes, .Titles => .Titles, .Mixer => .Mixer, .Cues => .Cue, _ => return "" }
+    if s.editor_refusal(desk) is .Some(why) { return "This page cannot be read: ${why}. / No se puede leer esta página." }
+    let problem = match desk {
+        .Scenes => s.editors.scenes.problem(), .Titles => s.editors.titles.problem(),
+        .Mixer => s.editors.mixer.problem(), .Cue => s.editors.cues.problem(),
+    }
+    if !problem.is_empty() { return "Trying again: ${problem} / Reintentando." }
+    let left = match desk { .Scenes => s.editors.scenes.omitted(), .Titles => s.editors.titles.omitted(), _ => 0 }
+    if left > 0 { "${left} more are not listed here. / Hay ${left} más que no se muestran." } else { "" }
+}
+
+priv fn link_cue(server: freemix.protocol.ServerIdentity, revision: u64, frame: u64, at_ms: u64, reply: freemix.protocol.CueDeskReply) -> NativeCueShot {
+    NativeCueShot { message: freemix.protocol.CueDeskMessage { request_id: "native", server: server.clone(), revision, frame, reply: reply.clone() }, at_ms }
+}
+
+/// What the pages show, consistent with a view taken at the same time.
+priv fn link_feed(l: NativeLink, s: freemix.studio_admin.OutputSession) -> NativeFeed {
+    let feed = NativeFeed { epoch: l.epoch, answers: l.answers.clone(), edit_denied: s.editor_refusal(.Scenes),
+        audio_denied: s.editor_refusal(.Mixer), problem: link_problem(s, l.want.page) }
+    link_preview(l, mut feed, s)
+    let .Some(server) = s.server_identity() else { return feed }
+    if l.want.scenes {
+        feed.scenes = s.editors.scenes.scenes()
+        feed.scene_total = s.editors.scenes.total()
+        feed.layout = s.editors.scenes.layout()
+    }
+    if l.want.titles {
+        feed.titles = s.editors.titles.titles()
+        // Without those that are not listed, or the page would ask for them.
+        if s.editors.titles.total().is_some() { feed.title_total = .Some(feed.titles.len().to_u32()) }
+        feed.title = s.editors.titles.selected()
+    }
+    if l.want.mixer {
+        if s.editors.mixer.desk() is .Some(desk) { feed.mixer = .Some(desk.to_owned()) }
+        feed.mixer_failing = !s.editors.mixer.problem().is_empty()
+        feed.meters = s.audio_meters()
+    }
+    if l.want.cues {
+        if s.editors.cues.lists() is .Some(rows) {
+            let lists = rows.map { row => row.status.clone() }
+            feed.cue_index = .Some(link_cue(server, s.editors.cues.revision(), 0, 0, .Index { lists }))
+        }
+        if s.editors.cues.detail() is .Some(d) {
+            feed.cue_list = .Some(link_cue(server, d.revision, d.frame, d.at_ms, .List { status: d.status.clone(), cues: d.cues.clone() }))
+        }
+    }
+    feed
+}

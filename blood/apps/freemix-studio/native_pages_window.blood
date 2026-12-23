@@ -1,0 +1,218 @@
+namespace freemix_studio_main
+
+// The AppKit side of the native pages. Main thread only.
+
+priv struct NativePanes {
+    keymap: KeymapPage
+    designer: DesignerPane
+    titles: TitleDeskPane
+    mixer: MixerDeskPane
+    cues: CueBoardPane
+    preview: NativePreview
+    // The page of the last pass.
+    page: WindowPage = .Controls
+}
+
+// The draft's picture on the Titles page. While it is on, it covers where the
+// title list says what is on air; the line of the open title still says it.
+priv struct NativePreview { cover: Ref, picture: Ref, text: TextLine, button: Ref, on: bool = false, drawn: Option<u64> = .None, good: bool = false }
+
+/// Call after the Titles page is built, so that it lies above its list.
+priv fn build_native_preview(root: Ref, picks: Ref) -> NativePreview needs { OutputKit } {
+    let cover = text_line(root, 412.0, 116.0, 252.0)
+    OutputKit.frame(cover.view, spot(412.0, 116.0, 252.0, 154.0))
+    OutputKit.background(cover.view, OutputKit.window_color(OutputKit.color_class()))
+    OutputKit.fill(cover.view, true)
+    OutputKit.spoken(cover.view, false)
+    let picture = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.picture_class()), spot(418.0, 117.0, 240.0, 135.0)))
+    // Fits the view and keeps the shape.
+    OutputKit.scale(picture, 3)
+    OutputKit.speak(picture, words("Picture of the title draft / Imagen del borrador"))
+    OutputKit.add(root, picture)
+    let text = text_line(root, 418.0, 253.0, 242.0)
+    let button = title_desk_button(root, picks, "Show preview", "Show or hide a picture of this title with its unsaved text. / Ver el título con el texto sin guardar.",
+        NP_PREVIEW, 342.0, 87.0, 130.0)
+    for view in [cover.view, picture, text.view] { OutputKit.hide(view, true) }
+    NativePreview { cover: cover.view, picture, text, button }
+}
+
+priv fn paint_native_preview(mut p: NativePreview, n: NativeState) needs { OutputKit } {
+    if p.on != n.preview {
+        p.on = n.preview
+        for view in [p.cover, p.text.view] { OutputKit.hide(view, !p.on) }
+        OutputKit.title(p.button, words(if p.on { "Hide preview" } else { "Show preview" }))
+    }
+    let shown = native_shown(n)
+    if p.drawn != shown {
+        p.drawn = shown
+        OutputKit.set_image(p.picture, .None)
+        if shown.is_some() && n.picture is .Some(held) && held.picture is .Some(made) {
+            let data = OutputKit.data(OutputKit.data_class(), made.png, made.png.len())
+            if OutputKit.decode(OutputKit.alloc(OutputKit.image_class()), data) is .Some(image) {
+                OutputKit.set_image(p.picture, .Some(image))
+                OutputKit.release(image)
+            }
+        }
+        OutputKit.hide(p.picture, shown.is_none())
+    }
+    if !p.on { return }
+    let (text, good) = native_preview_text(n)
+    tool_line(mut p.text, text)
+    if p.good != good {
+        p.good = good
+        let c = OutputKit.color_class()
+        OutputKit.ink(p.text.view, if good { OutputKit.green(c) } else { OutputKit.plain_color(c) })
+    }
+}
+
+/// Fills the empty pages that `build_board` made.
+priv fn build_native_panes(b: Board) -> NativePanes needs { OutputKit, freemix.desktop.AppKit } fails { OutputsError } {
+    let designer = match (try build_designer_pane(b.win, b.natives[1], b.picks)) {
+        .Ok(pane) => pane,
+        .Err(_) => fail OutputsError.WindowUnavailable,
+    }
+    let titles = build_title_desk_pane(b.natives[2], b.picks)
+    NativePanes {
+        keymap: build_keymap_page(b.natives[0], b.picks, []), designer: move designer, titles: move titles,
+        preview: build_native_preview(b.natives[2], b.picks),
+        mixer: build_mixer_desk_pane(b.natives[3], b.picks), cues: build_cue_board_pane(b.natives[4], b.picks),
+    }
+}
+
+priv fn new_native_state() -> NativeState needs { std.sys.Random } fails { OutputsError } {
+    // Seven bytes, so that counting on from it cannot overflow.
+    let bytes = std.sys.Random.bytes(7) catch { _ => fail OutputsError.WindowUnavailable }
+    let token = 0u64
+    for b in bytes { token = token * 256 + b.to_u64() }
+    let designer = new_designer_state(token + 1) catch { _ => fail OutputsError.WindowUnavailable }
+    NativeState { designer: move designer }
+}
+
+/// The menus of these pages: the name and rows of each, in page order.
+priv fn native_menus() -> Vec<(str, Vec<MenuRow>)> {
+    let titles = title_desk_menu()
+    titles.push(menu_row("Show or Hide Draft Preview", NP_PREVIEW, "p", 0x140000))
+    [("Shortcuts", keymap_menu()), ("Layers", designer_menu()), ("Titles", titles), ("Mixer", mixer_desk_menu()), ("Cues", cue_board_menu())].to_vec()
+}
+
+/// Offers an event to the page on screen before AppKit and before shortcuts.
+/// True: it was used.
+priv fn native_event(mut p: NativePanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, win: Ref, app: Ref, event: Ref) -> bool
+    needs { OutputKit, freemix.desktop.AppKit } {
+    if page == .Designer { return designer_event(mut p.designer, mut n.designer, win, app, event) }
+    if page != .Mixer { return false }
+    let kind = OutputKit.kind(event)
+    if kind != 1 && kind != 2 && kind != 6 { return false }
+    mixer_desk_event(p.mixer, mut n.mixer, native_mixer_data(view, n.feed), win, app, event)
+}
+
+/// Offers a key or an extra mouse button to the saved shortcuts, on every
+/// page. Send the event on only for `Pass`.
+priv fn native_key(mut p: NativePanes, n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, chosen: u64, win: Ref, event: Ref, now: u64)
+    -> KeyAnswer needs { OutputKit, KeyKit } {
+    if event_reading(OutputKit.kind(event)) == .Nothing { return .Pass }
+    // Another window, sheet or panel keeps its own keys.
+    let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
+    if !ours || !KeyKit.is_key(win) { return .Pass }
+    let .Some(press) = event_press(event) else { return .Pass }
+    let source = native_keys(view, n.feed, chosen)
+    source.focus = focus_for(window_responder(win))
+    keymap_key(mut p.keymap, source, press, native_scope(page), now)
+}
+
+priv fn native_shortcut(request: KeymapRequest) -> freemix.studio_admin.OutputAction {
+    .Shortcut { operation: request.command.clone(), revision: request.revision }
+}
+
+/// Handles one tag that `take_input` left to these pages.
+priv fn native_press(mut p: NativePanes, mut n: NativeState, view: freemix.studio_admin.OutputView, chosen: u64, win: Ref, tag: i64, now: u64)
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit, KeyKit } {
+    if tag == TAG_UNDO || tag == TAG_REDO {
+        native_history(mut n, view, tag == TAG_REDO)
+        return .None
+    }
+    if tag == KM_LEAVE {
+        let _ = leave_text_field(win)
+        return .None
+    }
+    let .Some(page) = native_tag_page(tag) else { return .None }
+    match page {
+        .Shortcuts => {
+            if keymap_button(mut p.keymap, native_keys(view, n.feed, chosen), tag, now) is .Some(request) { return .Some(native_shortcut(request)) }
+        }
+        .Designer => designer_button(mut p.designer, mut n.designer, native_designer_data(view, n.feed), tag, now),
+        .Titles => {
+            if tag == NP_PREVIEW { n.preview = !n.preview }
+            else if title_desk_pressed(mut p.titles, mut n.titles, native_title_data(view, n.feed), tag) is .Some(op) { native_queue(mut n, native_title_op(op)) }
+        }
+        .Mixer => mixer_desk_pressed(mut p.mixer, mut n.mixer, native_mixer_data(view, n.feed), tag, now),
+        .Cues => {
+            if cue_board_pressed(mut p.cues, mut n.cues, view, tag, now) is .Some(op) { native_queue(mut n, native_cue_op(op)) }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Whether a pointer drag of these pages is still held.
+priv fn native_held(p: NativePanes, n: NativeState) -> bool { p.designer.held || n.mixer.drag.is_some() }
+
+/// Ends a drag whose release was lost.
+priv fn native_let_go(mut p: NativePanes, mut n: NativeState) {
+    if p.designer.held { designer_release(mut p.designer, mut n.designer) }
+    mixer_desk_let_go(mut n.mixer)
+}
+
+/// One pass: leaves the old page, lets hidden pages finish and paints the one
+/// on screen. Commands are added to `n.out`.
+priv fn native_pass(mut p: NativePanes, mut n: NativeState, page: WindowPage, view: freemix.studio_admin.OutputView, chosen: u64, now: u64)
+    needs { OutputKit, freemix.desktop.AppKit } {
+    if p.page != page {
+        if p.page == .Designer {
+            designer_release(mut p.designer, mut n.designer)
+            p.designer.focus = false
+        }
+        if p.page == .Mixer { mixer_desk_let_go(mut n.mixer) }
+        if p.page == .Shortcuts { leave_keymap(mut p.keymap) }
+        // A second press must be made on the picture of the first.
+        if p.page == .Cues { cue_board_calm(mut n.cues) }
+        p.page = page
+    }
+    native_hidden(mut n, page, view, now)
+    if page != .Titles { native_wish(mut n, page, view.online) }
+    // A saved shortcut is matched to the revision right after it, so the form
+    // follows until then.
+    if page == .Shortcuts || p.keymap.form.sent.is_some() { paint_keymap(mut p.keymap, native_keys(view, n.feed, chosen), now) }
+    match page {
+        .Designer => {
+            if designer_frame(mut p.designer, mut n.designer, native_designer_data(view, n.feed), now) is .Some(op) { native_queue(mut n, native_designer_op(op)) }
+        }
+        .Titles => {
+            if title_desk_frame(mut p.titles, mut n.titles, native_title_data(view, n.feed), now) is .Some(op) { native_queue(mut n, native_title_op(op)) }
+            native_wish(mut n, page, view.online)
+            paint_native_preview(mut p.preview, n)
+        }
+        .Mixer => {
+            if mixer_desk_frame(mut p.mixer, mut n.mixer, native_mixer_data(view, n.feed), now) is .Some(op) { n.out.push(native_mixer_op(op)) }
+        }
+        .Cues => {
+            native_cues(mut n, view, now / 1_000_000)
+            if cue_board_frame(mut p.cues, mut n.cues, view, now) is .Some(op) { native_queue(mut n, native_cue_op(op)) }
+        }
+        _ => {}
+    }
+}
+
+/// Hands commands to the worker in order. What does not fit stays for the
+/// next pass: its page is waiting for the answer.
+priv fn native_flush(mut n: NativeState, page: WindowPage, jobs: std.sync.Channel<BoardJob>) {
+    let sent = 0u64
+    for op in n.out {
+        if jobs.try_send(.Native(NativeJob { epoch: n.feed.epoch, op: op.clone() })) is .Err(_) { break }
+        sent += 1
+    }
+    for _ in 0..sent { let _ = n.out.try_remove(0) }
+    let want = native_want(n, page)
+    if want != n.asked && jobs.try_send(.Want(want)) is .Ok(_) { n.asked = want }
+    if n.wish != n.wished && jobs.try_send(.Preview(n.wish.clone())) is .Ok(_) { n.wished = n.wish.clone() }
+}

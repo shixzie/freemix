@@ -1,0 +1,123 @@
+namespace freemix.studio_admin
+
+// In memory only: no socket, clock, storage or tasks.
+
+priv fn vs_request(mut s: OutputSession, now: u64) -> Option<freemix.protocol.TitlePreviewRequest>
+    needs { freemix.client.ClientTransport } fails { AdminError, freemix.protocol.WireError } {
+    s.step(target()?, now)
+    let .Some(.TitlePreviewRequest(request)) = es_client()? else { return .None }
+    .Some(request.clone())
+}
+
+priv fn vs_draw(request: freemix.protocol.TitlePreviewRequest, revision: u64) needs { freemix.client.ClientTransport }
+    fails { freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    for part in tv_parts(request)? {
+        let mine = part.clone()
+        mine.server = identity()
+        mine.live_revision = revision
+        inject(.TitlePreviewPart(mine))?
+    }
+}
+
+priv fn vs_changed(input: u64, revision: u64) -> (str, str) {
+    es_public(.TitleChanged { change: freemix.protocol.TitleChange { input: freemix.protocol.WireInputId { value: input },
+        field_revision: revision, state: .None }, history: es_history(1) })
+}
+
+priv fn vs_meters(sequence: u64, epoch: u64 = 0) -> freemix.protocol.ServerMessage {
+    let server = identity()
+    server.state_epoch += epoch
+    .AudioMeters(freemix.protocol.AudioMetersMessage { server, sequence, frame: sequence, start_sample: 0, end_sample: 0,
+        master: [], inputs: [], monitor: .None })
+}
+
+test "editor session: a title draft is drawn while shown and marked when the title changes" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Graphics)?
+        assert vs_request(mut s, 50)? is .None
+        s.show_title_preview(tv_wish(9, "A"))
+        assert vs_request(mut s, 100)? is .None
+        s.show_title_preview(tv_wish(2, "A"))
+        let .Some(first) = vs_request(mut s, 200)? else { return assert false }
+        vs_draw(first, 0)?
+        s.step(target()?, 210)
+        assert s.title_preview_current() && s.title_preview().is_some() && s.title_preview_problem().is_empty()
+        // Another title changes, then this one, which outdates the draft too.
+        inject(es_batch(6, [vs_changed(1, 4)]))?
+        s.step(target()?, 220)
+        assert s.title_preview_current()
+        let version = s.title_preview_version()
+        inject(es_batch(7, [vs_changed(2, 3)]))?
+        assert vs_request(mut s, 900)? is .None
+        assert !s.title_preview_current() && s.title_preview().is_some() && s.title_preview_version() != version
+        assert s.title_preview_problem().contains("changed") && s.settled()
+        // The page starts again from the title as it is now.
+        let .Some(wish) = tv_wish(2, "typed") else { return assert false }
+        wish.base_revision = 3
+        s.show_title_preview(.Some(wish.clone()))
+        assert s.title_preview_problem().is_empty()
+        let .Some(next) = vs_request(mut s, 1_000)? else { return assert false }
+        assert next.base_revision == 3
+        vs_draw(next, 3)?
+        s.step(target()?, 1_010)
+        assert s.title_preview_current()
+        wish.base_revision = 4
+        s.show_title_preview(.Some(wish))
+        let .Some(last) = vs_request(mut s, 2_000)? else { return assert false }
+        inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(last.request_id.clone()), current_revision: .None,
+            error: freemix.protocol.StructuredError.new("permission_denied", "typed", false) }))?
+        assert vs_request(mut s, 4_000)? is .None
+        assert s.title_preview_problem().contains("may not") && !s.title_preview_problem().contains("typed") && s.view().online
+        assert s.title_preview().is_some()
+        // The input gets another source, so the old picture goes and a new one is asked for.
+        inject(es_batch(8, [es_public(.InputLifecycleChanged {
+            change: .Updated { row: freemix.protocol.InputUpdate { row: es_input(2) }, replaced: true }, history: es_history(1) })]))?
+        s.step(target()?, 4_100)
+        assert s.title_preview() is .None && !s.resync
+        s.show_title_preview(tv_wish(2, "A"))
+        assert vs_request(mut s, 4_500)? is .Some(fresh) && fresh.base_revision == 0
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Audio)?
+        s.show_title_preview(tv_wish(2, "A"))
+        assert s.preview_refusal().is_some() && vs_request(mut s, 100)? is .None
+    }
+}
+
+test "editor session: a lost connection drops the picture, its late parts, the meters and the identity" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        assert s.server_identity() == .Some(identity()) && s.audio_meters() is .None
+        s.show_title_preview(tv_wish(2, "A"))
+        let .Some(first) = vs_request(mut s, 100)? else { return assert false }
+        vs_draw(first, 0)?
+        inject(vs_meters(5))?
+        inject(vs_meters(4))?
+        inject(vs_meters(9, 1))?
+        s.step(target()?, 110)
+        assert s.title_preview_current() && s.audio_meters() is .Some(m) && m.sequence == 5
+        // No more samples: silence is not the last level.
+        s.step(target()?, 1_200)
+        assert s.audio_meters() is .None
+        inject(vs_meters(1))?
+        s.step(target()?, 1_210)
+        assert s.audio_meters() is .Some(m) && m.sequence == 1
+        s.show_title_preview(tv_wish(2, "B"))
+        let .Some(second) = vs_request(mut s, 1_300)? else { return assert false }
+        s.step(target()?, 30_000)
+        assert s.server_identity() is .None && s.audio_meters() is .None && s.title_preview() is .None && !s.title_preview_current()
+        s.step(target()?, 40_000)
+        inject(hello(.Admin, 6))?
+        assert s.server_identity() is .None
+        inject(es_snapshot(6))?
+        while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+        vs_draw(second, 0)?
+        // The draft is still shown, so it is asked for again by itself.
+        let .Some(third) = vs_request(mut s, 40_001)? else { return assert false }
+        assert third.request_id != second.request_id
+        assert s.server_identity() == .Some(identity()) && s.title_preview() is .None
+        vs_draw(third, 0)?
+        s.step(target()?, 41_010)
+        assert s.title_preview_current()
+    }
+}

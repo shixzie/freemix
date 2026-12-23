@@ -1,0 +1,216 @@
+namespace freemix.studio_admin
+
+// In memory only: no socket, clock, storage or tasks.
+
+priv fn ms_event(id: u64, gain: i32) -> (str, str) {
+    es_public(.MixerChanged { change: .Strip { state: mt_strip(id, gain) }, history: es_history(1) })
+}
+
+priv fn ms_gain(gain: i32) -> freemix.protocol.MixerCommand {
+    .Strip { input: freemix.protocol.WireInputId { value: 1 }, change: .Gain { gain_millidb: gain } }
+}
+
+priv fn ms_pan(pan: i32) -> freemix.protocol.MixerCommand {
+    .Strip { input: freemix.protocol.WireInputId { value: 1 }, change: .Pan { pan_bp: pan } }
+}
+
+// Opens the mixer and answers both of its pages. Returns whether it is whole.
+priv fn ms_open(mut s: OutputSession, now: u64) -> bool needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    s.show_mixer(true)
+    for i in 0..3u64 {
+        s.step(target()?, now + i * 200)
+        let .Some(.MixerDeskRequest(request)) = es_client()? else { break }
+        let reply = match request.query { .Buses { .. } => mt_buses(), _ => mt_page(0, 2, [1, 2]) }
+        let message = mt_answer(request, s.model.revision, reply)
+        message.server = identity()
+        inject(.MixerDesk(message))?
+    }
+    s.editors.mixer.ready()
+}
+
+test "editor session: mixer pages are read while shown, then follow each batch" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Audio)?
+        s.step(target()?, 50)
+        assert es_client()? is .None && s.editor_refusal(.Mixer).is_none()
+        assert ms_open(mut s, 100)?
+        inject(es_batch(6, [ms_event(1, -3_000), es_event("strip_changed", "{}")]))?
+        s.step(target()?, 1_000)
+        assert s.editors.mixer.ready() && s.editors.mixer.revision() == 6 && mt_gains(s.editors.mixer) == [-3_000, 0]
+        assert s.settled() && es_client()? is .None
+        // A record that does not say what it changed costs a new read.
+        inject(es_batch(7, [es_event("bus_changed", "{}")]))?
+        s.step(target()?, 1_200)
+        assert !s.editors.mixer.ready() && es_client()? is .Some(.MixerDeskRequest(_)) && s.settled()
+        s.show_mixer(false)
+        s.step(target()?, 9_000)
+        assert es_client()? is .None && s.editors.mixer.revision() == 7
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Graphics)?
+        assert !ms_open(mut s, 100)? && s.editor_refusal(.Mixer).is_some()
+        assert !s.act(.Mixer { operation: ms_gain(-100), revision: 0, token: 1 }, 900)
+        assert s.take_receipts()[0].outcome is .Refused { issue: "", .. }
+    }
+}
+
+test "editor session: live mixer moves are unguarded and quiet, settings are neither" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Audio)?
+        assert ms_open(mut s, 100)?
+        let note = s.view().note
+        assert s.act(.Mixer { operation: ms_gain(-500), revision: 0, token: 1 }, 1_000)
+        let cmd = last_command()?
+        assert cmd.expected_revision.is_none() && cmd.payload == .Mixer { operation: ms_gain(-500) }
+        assert !s.view().busy && s.view().note == note
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .None })?
+        s.step(target()?, 1_010)
+        // The next move does not wait for the event of the last one.
+        assert s.act(.Mixer { operation: ms_gain(-600), revision: 0, token: 2 }, 1_011)
+        let next = last_command()?
+        inject(es_batch(6, [ms_event(1, -500)]))?
+        answer(.Accepted { id: next.id, revision: 7, scheduled_frame: .None })?
+        inject(es_batch(7, [ms_event(1, -600)]))?
+        s.step(target()?, 1_020)
+        let done = s.take_receipts()
+        assert done.len() == 2 && done[1] == EditorReceipt { desk: .Mixer, token: 2, outcome: .Accepted { revision: 7 } }
+        assert mt_gains(s.editors.mixer) == [-600, 0]
+        // Another part of the show moves on: a setting made at 7 still fits.
+        inject(es_batch(8, [es_event("title_taken", "{}")]))?
+        s.step(target()?, 1_030)
+        assert s.act(.Mixer { operation: ms_pan(100), revision: 7, token: 3 }, 1_031) && s.view().busy
+        let pan = last_command()?
+        assert pan.expected_revision == .Some(8)
+        answer(.Rejected { id: pan.id, code: "revision_conflict", message: "stale", fields: [], current_revision: 9, retryable: true, reason: .None })?
+        inject(es_batch(9, [ms_event(2, -900)]))?
+        s.step(target()?, 1_040)
+        assert s.take_receipts() == [EditorReceipt { desk: .Mixer, token: 3, outcome: .Stale }] && !s.resync
+        // The mixer itself changed: this one is not even sent.
+        assert !s.act(.Mixer { operation: ms_pan(100), revision: 8, token: 4 }, 1_041) && es_client()? is .None
+        assert s.take_receipts() == [EditorReceipt { desk: .Mixer, token: 4, outcome: .Stale }]
+        // A setting cannot pass as a live move, and a name edits the project.
+        assert !s.act(.Mixer { operation: ms_pan(100), revision: 0, token: 5 }, 1_042)
+        assert !s.act(.Mixer { operation: .Aux { aux: 1, change: .Name { name: "Band" } }, revision: 9, token: 6 }, 1_043)
+        let bad = s.take_receipts()
+        assert bad.len() == 2 && bad[0].outcome == .Stale && bad[1].outcome is .Refused { .. } && es_client()? is .None
+    }
+}
+
+test "editor session: a reconnect reads the mixer again and leaves its command unconfirmed" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        assert ms_open(mut s, 100)?
+        assert s.act(.Mixer { operation: ms_gain(-500), revision: 0, token: 1 }, 1_000)
+        let _ = last_command()?
+        s.step(target()?, 6_000)
+        assert !s.view().online && !s.editors.mixer.ready()
+        assert s.take_receipts() == [EditorReceipt { desk: .Mixer, token: 1, outcome: .Unconfirmed }]
+        s.step(target()?, 12_000)
+        inject(hello(.Admin, 6))?
+        inject(es_snapshot(6))?
+        while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+        s.step(target()?, 12_001)
+        assert s.view().online && s.editors.mixer.revision() == 6 && s.editors.mixer.is_open()
+        assert es_client()? is .Some(.MixerDeskRequest(request)) && request.query == .Strips { offset: 0 }
+    }
+}
+
+priv fn ps_map(left: u8) -> freemix.protocol.ChannelPatchMap fails { freemix.protocol.WireError } {
+    freemix.protocol.ChannelPatchMap.pair(8, left, left + 1)?
+}
+
+priv fn ps_event(left: u8, gain: i32) -> (str, str) fails { freemix.protocol.WireError } {
+    let row = mt_strip(1, gain)
+    row.patch = .Some(ps_map(left)?.summary()?)
+    es_public(.MixerChanged { change: .Strip { state: row }, history: es_history(2) })
+}
+
+priv fn ps_reset() -> freemix.protocol.MixerCommand {
+    .Patch { command: freemix.protocol.ChannelPatchCommand { input: freemix.protocol.WireInputId { value: 1 }, change: .Reset } }
+}
+
+// Expects one request for the map of input 1 and answers it.
+priv fn ps_serve(mut s: OutputSession, now: u64, left: u8) -> bool needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    s.step(target()?, now)
+    let .Some(.MixerDeskRequest(request)) = es_client()? else { return false }
+    let input = freemix.protocol.WireInputId { value: 1 }
+    let wanted: freemix.protocol.MixerQuery = .Patch { input }
+    if request.query != wanted { return false }
+    let message = mt_answer(request, s.model.revision, .Patch { state: freemix.protocol.ChannelPatchState { input, map: .Some(ps_map(left)?) } })
+    message.server = identity()
+    inject(.MixerDesk(message))?
+    s.step(target()?, now + 1)
+    s.editors.patch.view() is .Some(view) && view.current && view.state.map == .Some(ps_map(left)?)
+}
+
+test "editor session: a channel map is read once and again only when its strip row differs" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        s.show_patch(9)
+        s.step(target()?, 50)
+        assert es_client()? is .None && s.editors.patch.input() == 0
+        s.show_patch(1)
+        assert ps_serve(mut s, 100, 0)?
+        // Faders of this strip and of others leave it alone.
+        inject(es_batch(6, [ps_event(0, -300)?, ms_event(2, -900)]))?
+        s.step(target()?, 400)
+        assert es_client()? is .None && s.editors.patch.view() is .Some(view) && view.current && view.revision == 6
+        // So a patch made before them still fits.
+        assert s.act(.Mixer { operation: ps_reset(), revision: 5, token: 1 }, 401)
+        let cmd = last_command()?
+        assert cmd.expected_revision == .Some(6) && cmd.payload == .Mixer { operation: ps_reset() } && s.view().busy
+        answer(.Rejected { id: cmd.id, code: "revision_conflict", message: "stale", fields: [], current_revision: 7, retryable: true, reason: .None })?
+        inject(es_batch(7, [ps_event(2, -300)?]))?
+        s.step(target()?, 402)
+        assert s.take_receipts() == [EditorReceipt { desk: .Mixer, token: 1, outcome: .Stale }]
+        assert s.editors.patch.view() is .Some(old) && !old.current && old.state.map == .Some(ps_map(0)?)
+        let _ = es_client()?
+        assert !s.act(.Mixer { operation: ps_reset(), revision: 7, token: 2 }, 403) && s.take_receipts()[0].outcome == .Stale
+        s.show_patch(0)
+        s.step(target()?, 900)
+        assert es_client()? is .None && s.editors.patch.view() is .None
+        s.show_patch(1)
+        assert ps_serve(mut s, 1_000, 2)?
+        assert !s.act(.Mixer { operation: ps_reset(), revision: 6, token: 3 }, 1_002) && s.act(.Mixer { operation: ps_reset(), revision: 7, token: 4 }, 1_003)
+        assert !s.resync
+    }
+}
+
+test "editor session: an editor without audio may patch, and a refused or wrong map is asked again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Graphics)?
+        assert s.patch_refusal().is_none() && s.editor_refusal(.Mixer).is_some()
+        s.show_mixer(true)
+        s.show_patch(1)
+        s.step(target()?, 100)
+        let .Some(.MixerDeskRequest(first)) = es_client()? else { return assert false }
+        assert first.query is .Patch { .. }
+        inject(.Error(freemix.protocol.ErrorMessage { request_id: .Some(first.request_id.clone()), current_revision: .None,
+            error: freemix.protocol.StructuredError.new("unavailable", "no mixer service", true) }))?
+        s.step(target()?, 101)
+        assert !s.editors.patch.problem().is_empty() && s.view().online && es_client()? is .None
+        assert ps_serve(mut s, 700, 0)? && s.editors.patch.problem().is_empty()
+        // This role hears only that the strip changed.
+        let heard = es_public(.InputAudioChanged { input: freemix.protocol.WireInputId { value: 1 }, gain_millidb: 0, muted: false, soloed: false })
+        inject(es_batch(6, [heard.clone()]))?
+        assert ps_serve(mut s, 900, 0)?
+        assert s.act(.Mixer { operation: ps_reset(), revision: 5, token: 1 }, 901)
+        let cmd = last_command()?
+        answer(.Accepted { id: cmd.id, revision: 7, scheduled_frame: .None })?
+        inject(es_batch(7, [heard]))?
+        s.step(target()?, 902)
+        // Undo of its own patch needs the history from a snapshot.
+        assert s.resync && s.take_receipts() == [EditorReceipt { desk: .Mixer, token: 1, outcome: .Accepted { revision: 7 } }]
+        s.resync = false
+        s.model.edit_locks_inputs = [freemix.types.InputId { value: 1 }]
+        assert !s.act(.Mixer { operation: ps_reset(), revision: 7, token: 2 }, 903) && s.view().note.contains("locked")
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Viewer)?
+        s.show_patch(1)
+        s.step(target()?, 100)
+        assert es_client()? is .None && s.patch_refusal().is_some()
+    }
+}

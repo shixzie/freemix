@@ -1,0 +1,671 @@
+namespace freemix_studio_main
+
+// The mixer page without AppKit. Faders, mutes and solos act at once: each is
+// an absolute value, and only the newest one waits. Typed settings are drafts
+// that go out in steps, each naming the revision and values it replaces. One
+// command is out at a time.
+
+priv const MD_FIRST: i64 = 901
+priv const MD_BACK: i64 = 901
+priv const MD_NEXT: i64 = 902
+priv const MD_CLEAR: i64 = 903
+priv const MD_SET: i64 = 904
+priv const MD_RELOAD: i64 = 905
+priv const MD_KEEP: i64 = 906
+// The chosen row, for the menu.
+priv const MD_MUTE_CHOSEN: i64 = 907
+priv const MD_SOLO_CHOSEN: i64 = 908
+priv const MD_LOUDER: i64 = 909
+priv const MD_SOFTER: i64 = 910
+// Four blocks of ten. The last row of each is Master.
+priv const MD_ROW: i64 = 911
+priv const MD_FADER: i64 = 921
+priv const MD_MUTE: i64 = 931
+priv const MD_SOLO: i64 = 941
+priv const MD_ROWS: u64 = 6
+priv const MD_LAST: i64 = 999
+
+priv const MIXER_TRIES: u64 = 5
+priv const MIXER_SILENT_MS: u64 = 1_000
+
+/// How a solo is heard. The mixer records do not say, so the host must.
+@derive(Copy, Eq, Show)
+priv enum MixerSoloHeard {
+    Unknown
+    /// Every other strip goes silent on Program.
+    InPlace
+    /// In the headphones only (PFL or AFL).
+    Headphones
+}
+
+/// One consistent picture of the session: `desk` has observed every revision
+/// up to `view.revision`. `MixerSync` reads it and keeps it current.
+priv struct MixerDeskData {
+    view: freemix.studio_admin.OutputView = freemix.studio_admin.OutputView {}
+    /// `None` while it is being read.
+    desk: Option<freemix.protocol.MixerDeskView> = .None
+    /// Reading it failed and is being tried again.
+    failing: bool = false
+    meters: Option<freemix.protocol.AudioMetersMessage> = .None
+    solo: MixerSoloHeard = .Unknown
+    /// Why this session may not mix. `None` only with the audio permission.
+    /// Renaming an aux follows `view.edit_refusal` instead, padlock included.
+    audio_refusal: Option<str> = .Some("the audio permission is not known yet")
+}
+
+/// A command to send. It is answered once through `mixer_desk_answer`, unless
+/// the session goes offline. Live controls name no revision. Typed settings do.
+@derive(Eq, Show)
+priv struct MixerSubmit {
+    token: u64
+    command: freemix.protocol.MixerCommand
+    expected_revision: Option<u64>
+}
+
+@derive(Eq, Show)
+priv enum MixerDeskAnswer {
+    Accepted { token: u64, revision: u64 }
+    /// Refused only because the show moved past `expected_revision`.
+    Stale { token: u64 }
+    /// `issue` is the daemon's issue code. Its message is never shown.
+    Refused { token: u64, issue: str }
+}
+
+@derive(Copy, Eq, Show)
+priv enum MixerBank { Inputs, Buses, Auxes }
+
+@derive(Copy, Eq, Show)
+priv enum MixerControl { Gain, Mute, Solo, ClearSolo }
+
+// A live value on its way, and the one shown until the server has it.
+@derive(Copy, Eq)
+priv struct MixerLive { target: MixerTarget, control: MixerControl, value: i32 }
+
+priv struct MixerHold { live: MixerLive, landed: Option<u64> = .None }
+
+priv struct MixerDraft { target: MixerTarget, section: MixerSection, base: Vec<str>, mine: Vec<str>, conflict: bool = false }
+
+priv struct MixerFlight { token: u64, live: Option<MixerLive> = .None, step: Option<MixerStep> = .None }
+
+// A press takes hold without moving the fader, wherever it lands.
+@derive(Copy)
+priv struct MixerDrag { target: MixerTarget, from_x: f64, from: i64 }
+
+/// What was on screen when a control was pressed.
+priv struct MixerSeen { chosen: MixerTarget = .Master, rows: Vec<MixerTarget> = [] }
+
+priv struct MixerDeskState {
+    online: bool = false
+    // The newest complete desk. It stays on screen, but is not controlled
+    // from, while the next one is read.
+    desk: Option<freemix.protocol.MixerDeskView> = .None
+    loaded: bool = false
+    bank: MixerBank = .Inputs
+    page: u64 = 0
+    chosen: MixerTarget = .Master
+    section: MixerSection = .Level
+    drafts: Vec<MixerDraft> = []
+    live: Vec<MixerLive> = []
+    holds: Vec<MixerHold> = []
+    steps: Vec<MixerStep> = []
+    tries: u64 = 0
+    stale_at: u64 = 0
+    flight: Option<MixerFlight> = .None
+    landed: u64 = 0
+    tokens: u64 = 0
+    drag: Option<MixerDrag> = .None
+    // The strip whose solo needs a second press, until when.
+    confirm: Option<(u64, u64)> = .None
+    heard: Option<(u64, u64)> = .None
+    fresh: bool = false
+    note: str = ""
+    warn: bool = false
+}
+
+priv fn mixer_desk_say(mut s: MixerDeskState, text: str, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+/// Why this session may not mix, or may not rename an aux, or "".
+priv fn mixer_desk_denied(data: MixerDeskData, rename: bool) -> str {
+    if rename { return if data.view.edit_refusal is .Some(why) { "Aux names are read-only: ${why}. / No se puede cambiar el nombre." } else { "" } }
+    if data.audio_refusal is .Some(why) { "Listen only: ${why}. Ask for the audio, operator or admin role. / Solo lectura." } else { "" }
+}
+
+/// Why nothing can be mixed, or no aux renamed, now. "" when it can.
+priv fn mixer_desk_blocked(s: MixerDeskState, data: MixerDeskData, rename: bool = false) -> str {
+    if !data.view.online { return "Waiting for the daemon. / Esperando al servidor." }
+    let why = mixer_desk_denied(data, rename)
+    if !why.is_empty() { return why }
+    if !s.loaded && data.failing { return "The mixer cannot be read. Trying again. / No se puede leer el mezclador. Reintentando." }
+    if !s.loaded { return "Loading the mixer. / Cargando el mezclador." }
+    ""
+}
+
+/// Why no setting of the chosen channel can be set, or "". An aux may still
+/// be renamed by someone who may not mix.
+priv fn mixer_desk_closed(s: MixerDeskState, data: MixerDeskData) -> str {
+    if s.chosen is .Aux(_) && mixer_desk_blocked(s, data, true).is_empty() { return "" }
+    mixer_desk_blocked(s, data)
+}
+
+priv fn mixer_desk_listed(s: MixerDeskState) -> Vec<MixerTarget> {
+    let out: Vec<MixerTarget> = []
+    let .Some(desk) = s.desk else { return out }
+    match s.bank {
+        .Inputs => for row in desk.strips { out.push(.Strip(row.input.value)) },
+        .Buses => for row in desk.buses { out.push(.Bus(row.bus.value)) },
+        .Auxes => for row in desk.auxiliary { out.push(.Aux(row.aux.to_u64())) },
+    }
+    out
+}
+
+priv fn mixer_desk_last_page(s: MixerDeskState) -> u64 {
+    let count = mixer_desk_listed(s).len()
+    if count == 0 { 0 } else { (count - 1) / MD_ROWS }
+}
+
+priv fn mixer_desk_rows(s: MixerDeskState) -> Vec<MixerTarget> {
+    let all = mixer_desk_listed(s)
+    let first = std.num.min(s.page, mixer_desk_last_page(s)) * MD_ROWS
+    let out: Vec<MixerTarget> = []
+    for i in first..std.num.min(all.len(), first + MD_ROWS) { out.push(all[i]) }
+    out
+}
+
+priv fn mixer_desk_fader(s: MixerDeskState, target: MixerTarget) -> Option<(str, i32, bool)> {
+    if s.desk is .Some(desk) { mixer_fader(desk, target) } else { .None }
+}
+
+/// The value a live control shows: the operator's until the server has it.
+priv fn mixer_desk_shown(s: MixerDeskState, target: MixerTarget, control: MixerControl) -> i32 {
+    for h in s.holds { if h.live.target == target && h.live.control == control { return h.live.value } }
+    let .Some(f) = mixer_desk_fader(s, target) else { return 0 }
+    match control {
+        .Gain => f.1,
+        .Mute => if f.2 { 1 } else { 0 },
+        _ => if target is .Strip(id) && s.desk is .Some(desk) && mixer_strip_row(desk, id) is .Some(row) && row.soloed { 1 } else { 0 },
+    }
+}
+
+/// Strips with their own solo on the whole desk, on every page.
+priv fn mixer_desk_soloed(s: MixerDeskState) -> u64 {
+    let count: u64 = 0
+    if s.desk is .Some(desk) { for row in desk.strips { if mixer_desk_shown(s, .Strip(row.input.value), .Solo) == 1 { count += 1 } } }
+    count
+}
+
+// ---- Server to screen ----------------------------------------------------
+
+priv fn mixer_desk_sending(s: MixerDeskState, target: MixerTarget, section: MixerSection) -> bool {
+    if s.flight is .Some(f) && f.step is .Some(step) && step.target == target && step.section == section { return true }
+    s.steps.any { step => step.target == target && step.section == section }
+}
+
+// Untouched settings follow the server. One both sides changed is a conflict.
+priv fn mixer_desk_rebase(mut s: MixerDeskState) {
+    let .Some(desk) = s.desk else { return }
+    let kept: Vec<MixerDraft> = []
+    let lost = false
+    for d in s.drafts {
+        // Half of a save must not look like another operator's change.
+        if mixer_desk_sending(s, d.target, d.section) {
+            kept.push(d.clone())
+            continue
+        }
+        let .Some(saved) = mixer_values(desk, d.target, d.section) else {
+            lost = true
+            continue
+        }
+        let slots = mixer_slots(d.target, d.section)
+        let next = d.clone()
+        let open = false
+        for i in 0..saved.len() {
+            if mixer_plain(slots[i], d.mine[i]) == saved[i] {
+                // Keep the spelling while it is being typed.
+                if saved[i] != d.base[i] { next.mine[i] = saved[i].clone() }
+                continue
+            }
+            let (value, clash) = merge_field(d.base[i], d.mine[i], saved[i])
+            next.mine[i] = value
+            if clash { next.conflict = true }
+            if next.mine[i] != saved[i] { open = true }
+        }
+        let moved = saved != d.base
+        next.base = saved.clone()
+        if open || (!moved && next.mine != saved) { kept.push(move next) }
+    }
+    s.drafts = move kept
+    if lost { mixer_desk_say(mut s, "A channel with unsaved settings was removed. / Se quitó un canal sin guardar.") }
+}
+
+priv fn mixer_desk_disconnect(mut s: MixerDeskState) {
+    if s.flight.is_some() || !s.live.is_empty() || !s.steps.is_empty() {
+        mixer_desk_say(mut s, "Connection lost. Check the last change. / Conexión perdida. Comprueba el último cambio.")
+    }
+    s.online = false
+    s.loaded = false
+    s.live = []
+    s.holds = []
+    s.steps = []
+    s.flight = .None
+    s.landed = 0
+    s.drag = .None
+    s.confirm = .None
+    s.fresh = false
+}
+
+/// Takes the newest data. Call once per frame, before anything else.
+priv fn mixer_desk_sync(mut s: MixerDeskState, data: MixerDeskData, now_ms: u64) {
+    if !data.view.online {
+        if s.online { mixer_desk_disconnect(mut s) }
+        return
+    }
+    s.online = true
+    let ready = false
+    if data.desk is .Some(next) && next.is_complete() {
+        ready = true
+        let fresh = true
+        if s.desk is .Some(old) {
+            fresh = old.server != next.server || next.revision > old.revision || !s.loaded
+            if old.server != next.server {
+                mixer_desk_disconnect(mut s)
+                s.online = true
+                if old.server.project_id != next.server.project_id {
+                    // Another show may use the same IDs for other inputs.
+                    if !s.drafts.is_empty() { mixer_desk_say(mut s, "Another show was opened. Unsaved mixer settings were dropped. / Se abrió otro proyecto.") }
+                    s.drafts = []
+                    s.chosen = .Master
+                }
+            }
+        }
+        s.loaded = true
+        if fresh {
+            s.desk = .Some(next.clone())
+            mixer_desk_rebase(mut s)
+        }
+    }
+    s.loaded = ready
+    if ready {
+        let desk = s.desk.clone()
+        if desk is .Some(d) {
+            s.live = s.live.filter { v => v.control == .ClearSolo || mixer_fader(d, v.target).is_some() }
+            s.holds = s.holds.filter { h => mixer_fader(d, h.live.target).is_some() && !(h.landed is .Some(at) && at <= data.view.revision) }
+            if mixer_fader(d, s.chosen).is_none() { s.chosen = .Master }
+            if s.drag is .Some(drag) && mixer_fader(d, drag.target).is_none() { s.drag = .None }
+        }
+    }
+    if !(s.chosen is .Strip(_)) { s.section = .Level }
+    if data.audio_refusal.is_some() { s.drag = .None }
+    s.page = std.num.min(s.page, mixer_desk_last_page(s))
+    if s.confirm is .Some(c) && now_ms >= c.1 { s.confirm = .None }
+    if data.meters is .Some(m) && !(s.heard is .Some(last) && last.0 == m.sequence) { s.heard = .Some((m.sequence, now_ms)) }
+    s.fresh = data.meters.is_some() && s.heard is .Some(last) && now_ms.saturating_sub(last.1) < MIXER_SILENT_MS
+}
+
+// ---- Drafts --------------------------------------------------------------
+
+priv fn mixer_desk_draft(s: MixerDeskState, target: MixerTarget, section: MixerSection) -> Option<u64> {
+    for i in 0..s.drafts.len() { if s.drafts[i].target == target && s.drafts[i].section == section { return .Some(i) } }
+    .None
+}
+
+/// The settings a section shows: typed ones over the saved ones.
+priv fn mixer_desk_values(s: MixerDeskState, target: MixerTarget, section: MixerSection) -> Vec<str> {
+    if mixer_desk_draft(s, target, section) is .Some(i) { return s.drafts[i].mine.clone() }
+    if s.desk is .Some(desk) { mixer_values(desk, target, section) ?? [] } else { [] }
+}
+
+/// Records what the settings of `target` now read. Other drafts stay.
+priv fn mixer_desk_typed(mut s: MixerDeskState, target: MixerTarget, section: MixerSection, values: Vec<str>) {
+    let .Some(desk) = s.desk else { return }
+    let .Some(saved) = mixer_values(desk, target, section) else { return }
+    if values.len() != saved.len() { return }
+    if mixer_desk_draft(s, target, section) is .Some(i) {
+        s.drafts[i].mine = values.clone()
+        if values == saved && !mixer_desk_sending(s, target, section) { let _ = s.drafts.try_remove(i) }
+        return
+    }
+    if values != saved { s.drafts.push(MixerDraft { target, section, base: saved, mine: values.clone() }) }
+}
+
+/// The steps behind Set, or why it is off.
+priv fn mixer_desk_plan(s: MixerDeskState, data: MixerDeskData) -> Result<Vec<MixerStep>, str> {
+    let why = mixer_desk_closed(s, data)
+    if !why.is_empty() { return .Err(why) }
+    if !s.steps.is_empty() || (s.flight is .Some(f) && f.step.is_some()) || data.view.revision < s.landed {
+        return .Err("Waiting for the last change. / Esperando el último cambio.")
+    }
+    let nothing = "Change a setting first. / Cambia un ajuste primero."
+    let .Some(i) = mixer_desk_draft(s, s.chosen, s.section) else { return .Err(nothing) }
+    let d = s.drafts[i]
+    if d.conflict { return .Err("Another operator changed these settings. Reload theirs or keep yours. / Otro operador los cambió. Recarga o conserva.") }
+    let steps = mixer_steps(d.target, d.section, d.base, d.mine)?
+    // All of it or nothing: a save must not stop halfway for a permission.
+    for step in steps {
+        let denied = mixer_desk_denied(data, step.command.edits_project())
+        if !denied.is_empty() { return .Err(denied) }
+    }
+    if steps.is_empty() { .Err("These settings are already saved. / Ya están guardados.") } else { .Ok(steps) }
+}
+
+// ---- Live controls -------------------------------------------------------
+
+// Replaces a waiting value of the same control, so a fader never lags behind.
+priv fn mixer_desk_live(mut s: MixerDeskState, target: MixerTarget, control: MixerControl, value: i32) {
+    if mixer_desk_shown(s, target, control) == value { return }
+    let live = MixerLive { target, control, value }
+    s.live = s.live.filter { v => v.target != target || v.control != control }
+    s.live.push(live)
+    s.holds = s.holds.filter { h => h.live.target != target || h.live.control != control }
+    s.holds.push(MixerHold { live })
+}
+
+priv fn mixer_desk_slide(mut s: MixerDeskState, target: MixerTarget, position: i64) {
+    // A saved gain between two positions stays until the fader really moves.
+    if fader_position(mixer_desk_shown(s, target, .Gain)) == std.num.max(0i64, std.num.min(position, FADER_TOP)) { return }
+    mixer_desk_live(mut s, target, .Gain, fader_gain(position))
+}
+
+priv fn mixer_desk_grab(mut s: MixerDeskState, data: MixerDeskData, target: MixerTarget, x: f64) -> bool {
+    if !mixer_desk_blocked(s, data).is_empty() || mixer_desk_fader(s, target).is_none() { return false }
+    s.drag = .Some(MixerDrag { target, from_x: x, from: fader_position(mixer_desk_shown(s, target, .Gain)) })
+    s.chosen = target
+    mixer_desk_say(mut s, "")
+    true
+}
+
+/// `travel` is how many points take a fader from end to end.
+priv fn mixer_desk_drag(mut s: MixerDeskState, x: f64, travel: f64) {
+    let .Some(drag) = s.drag else { return }
+    // Bounded first, so a far pointer cannot overflow the conversion.
+    let share = std.num.max(-1.0, std.num.min((x - drag.from_x) / travel, 1.0))
+    mixer_desk_slide(mut s, drag.target, drag.from + (share * FADER_TOP.to_f64()).round().to_i64())
+}
+
+/// Ends a drag and leaves the fader where it is.
+priv fn mixer_desk_let_go(mut s: MixerDeskState) { s.drag = .None }
+
+priv fn mixer_desk_solo(mut s: MixerDeskState, data: MixerDeskData, target: MixerTarget, now_ms: u64) {
+    let .Strip(id) = target else {
+        mixer_desk_say(mut s, "Only inputs have a solo. / Solo las entradas tienen solo.")
+        return
+    }
+    let on = mixer_desk_shown(s, target, .Solo) == 0
+    let agreed = s.confirm is .Some(c) && c.0 == id && now_ms < c.1
+    s.confirm = .None
+    // The first solo is the one that silences the others.
+    if on && data.solo != .Headphones && mixer_desk_soloed(s) == 0 && !agreed {
+        s.confirm = .Some((id, now_ms.saturating_add(CONFIRM_NS / 1_000_000)))
+        return
+    }
+    mixer_desk_live(mut s, target, .Solo, if on { 1 } else { 0 })
+}
+
+/// Handles a pressed control. `value` is the slider's position for a fader
+/// tag. Rows act on what the operator saw, never on what took its place.
+priv fn mixer_desk_press(mut s: MixerDeskState, data: MixerDeskData, tag: i64, value: i64, seen: MixerSeen, now_ms: u64) {
+    if tag != MD_SOLO_CHOSEN && (tag < MD_SOLO || tag >= MD_SOLO + 10) { s.confirm = .None }
+    mixer_desk_say(mut s, "")
+    if tag == MD_BACK { s.page = s.page.saturating_sub(1); return }
+    if tag == MD_NEXT { s.page = std.num.min(s.page + 1, mixer_desk_last_page(s)); return }
+    let target = seen.chosen
+    let block = tag
+    if tag >= MD_ROW && tag < MD_SOLO + 10 {
+        let at = ((tag - MD_ROW) % 10).to_u64()
+        block = tag - at.to_i64()
+        if at < seen.rows.len() { target = seen.rows[at] } else if at == MD_ROWS { target = .Master } else { return }
+    }
+    if mixer_desk_fader(s, target).is_none() {
+        mixer_desk_say(mut s, "This channel was removed. / Este canal ya no existe.")
+        return
+    }
+    if block == MD_ROW {
+        s.chosen = target
+        return
+    }
+    if tag == MD_RELOAD || tag == MD_KEEP {
+        if mixer_desk_draft(s, target, s.section) is .Some(i) && !mixer_desk_sending(s, target, s.section) {
+            // Keeping only settles the conflict. Set still sends it.
+            if tag == MD_KEEP { s.drafts[i].conflict = false } else { let _ = s.drafts.try_remove(i) }
+        }
+        return
+    }
+    if tag == MD_SET {
+        if target != s.chosen { return }
+        match mixer_desk_plan(s, data) {
+            .Ok(steps) => {
+                s.steps = steps
+                s.tries = 0
+                s.stale_at = 0
+            }
+            .Err(reason) => mixer_desk_say(mut s, reason),
+        }
+        return
+    }
+    let why = mixer_desk_blocked(s, data)
+    if !why.is_empty() {
+        mixer_desk_say(mut s, why)
+        return
+    }
+    if tag == MD_CLEAR {
+        s.live = s.live.filter { v => v.control != .Solo && v.control != .ClearSolo }
+        s.holds = s.holds.filter { h => h.live.control != .Solo }
+        s.live.push(MixerLive { target: .Master, control: .ClearSolo, value: 0 })
+        return
+    }
+    if block == MD_FADER { mixer_desk_slide(mut s, target, value) }
+    else if block == MD_MUTE || tag == MD_MUTE_CHOSEN { mixer_desk_live(mut s, target, .Mute, 1 - mixer_desk_shown(s, target, .Mute)) }
+    else if block == MD_SOLO || tag == MD_SOLO_CHOSEN { mixer_desk_solo(mut s, data, target, now_ms) }
+    else if tag == MD_LOUDER || tag == MD_SOFTER {
+        let gain = mixer_desk_shown(s, target, .Gain)
+        // A saved gain above the fader's top may only come down.
+        if tag == MD_SOFTER { mixer_desk_live(mut s, target, .Gain, std.num.max(gain - 1_000, -96_000)) }
+        else if gain < 12_000 { mixer_desk_live(mut s, target, .Gain, std.num.min(gain + 1_000, 12_000)) }
+    }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+priv fn mixer_desk_token(mut s: MixerDeskState) -> u64 {
+    s.tokens += 1
+    s.tokens
+}
+
+/// The next command, if one is due. Send it: it is out from this moment until
+/// it is answered.
+priv fn mixer_desk_next(mut s: MixerDeskState, data: MixerDeskData) -> Option<MixerSubmit> {
+    if !data.view.online { return .None }
+    if s.live.is_empty() && s.steps.is_empty() { return .None }
+    // A permission or padlock that changed since the press drops what waits.
+    let mixing = mixer_desk_denied(data, false)
+    if !mixing.is_empty() && !s.live.is_empty() {
+        s.live = []
+        s.holds = []
+        mixer_desk_say(mut s, mixing)
+    }
+    let refused = ""
+    for step in s.steps { if refused.is_empty() { refused = mixer_desk_denied(data, step.command.edits_project()) } }
+    if !refused.is_empty() { mixer_desk_fail(mut s, refused) }
+    if !s.loaded || s.flight.is_some() || data.view.busy { return .None }
+    if s.live.try_remove(0) is .Some(live) {
+        let command: freemix.protocol.MixerCommand = match live.control {
+            .Gain => mixer_gain_command(live.target, live.value),
+            .Mute => mixer_mute_command(live.target, live.value == 1),
+            .Solo => if live.target is .Strip(id) { .Strip { input: input_wire(id), change: .Solo { soloed: live.value == 1 } } } else { .ClearSolo },
+            .ClearSolo => .ClearSolo,
+        }
+        let token = mixer_desk_token(mut s)
+        s.flight = .Some(MixerFlight { token, live: .Some(live) })
+        return .Some(MixerSubmit { token, command, expected_revision: .None })
+    }
+    // A guarded step needs the newest desk, and a new revision after a miss.
+    let .Some(desk) = s.desk else { return .None }
+    let revision = data.view.revision
+    if desk.revision != revision || revision < s.landed || s.stale_at == revision { return .None }
+    let .Some(step) = s.steps.try_remove(0) else { return .None }
+    let now = mixer_values(desk, step.target, step.section) ?? []
+    for i in 0..step.slots.len() {
+        if now.get_cloned(step.slots[i]) != .Some(step.before[i].clone()) {
+            mixer_desk_fail(mut s, "Another operator changed these settings first. The rest was not saved. / Otro operador los cambió antes.")
+            return .None
+        }
+    }
+    let token = mixer_desk_token(mut s)
+    let command = step.command.clone()
+    s.flight = .Some(MixerFlight { token, step: .Some(step) })
+    .Some(MixerSubmit { token, command, expected_revision: .Some(revision) })
+}
+
+// Gives up on the rest of a save. The draft stays.
+priv fn mixer_desk_fail(mut s: MixerDeskState, reason: str) {
+    s.steps = []
+    mixer_desk_rebase(mut s)
+    mixer_desk_say(mut s, reason)
+}
+
+/// Reports what became of a command. Unknown tokens are ignored.
+priv fn mixer_desk_answer(mut s: MixerDeskState, answer: MixerDeskAnswer) -> bool {
+    let token = match answer { .Accepted { token, .. } => token, .Stale { token } => token, .Refused { token, .. } => token }
+    let ours = if s.flight is .Some(f) { f.token == token } else { false }
+    if !ours { return false }
+    let .Some(flight) = s.flight.take() else { return false }
+    if flight.live is .Some(live) {
+        let newer = s.live.any { v => v.target == live.target && v.control == live.control }
+        if answer is .Accepted { revision, .. } {
+            for h in mut s.holds { if !newer && h.live == live { h.landed = .Some(revision) } }
+            return true
+        }
+        // Back to what the server has, unless a newer value is on its way.
+        if !newer { s.holds = s.holds.filter { h => h.live.target != live.target || h.live.control != live.control } }
+        mixer_desk_say(mut s, mixer_desk_reason(if answer is .Refused { issue, .. } { issue } else { "" }))
+        return true
+    }
+    let .Some(step) = flight.step else { return true }
+    match answer {
+        .Accepted { revision, .. } => {
+            s.landed = std.num.max(s.landed, revision)
+            s.tries = 0
+            s.stale_at = 0
+            // Typing on since then is a change to our own value.
+            if mixer_desk_draft(s, step.target, step.section) is .Some(i) {
+                let slots = mixer_slots(step.target, step.section)
+                for k in 0..step.slots.len() {
+                    let at = step.slots[k]
+                    s.drafts[i].base[at] = step.after[k].clone()
+                    // A saved "-6,5" is not an unsaved "-6.5".
+                    if mixer_plain(slots[at], s.drafts[i].mine[at]) == step.after[k] { s.drafts[i].mine[at] = step.after[k].clone() }
+                }
+            }
+            if s.steps.is_empty() {
+                mixer_desk_say(mut s, "Set. / Aplicado.", false)
+                // The desk can be newer than its receipt.
+                if s.desk is .Some(desk) && desk.revision >= revision { mixer_desk_rebase(mut s) }
+            }
+        }
+        .Stale { .. } => {
+            // Something else in the show changed. Look again at the next revision.
+            s.tries += 1
+            if s.tries >= MIXER_TRIES { mixer_desk_fail(mut s, "The show keeps changing. Set again. / El proyecto no deja de cambiar.") }
+            else {
+                s.stale_at = if s.desk is .Some(desk) { desk.revision } else { 0 }
+                let rest = [move step].to_vec()
+                for next in s.steps { rest.push(next.clone()) }
+                s.steps = move rest
+            }
+        }
+        .Refused { issue, .. } => mixer_desk_fail(mut s, mixer_desk_reason(issue)),
+    }
+    true
+}
+
+// ---- Words ---------------------------------------------------------------
+
+/// Fixed words for a refusal. An unknown code is not repeated.
+priv fn mixer_desk_reason(issue: str) -> str {
+    match issue {
+        "unknown_input" => "This input was removed. / Esta entrada ya no existe.",
+        "unknown_bus" => "This bus was removed. / Este bus ya no existe.",
+        "saved_dsp_returns" => "This would bring back the saved processing. Use Bypass instead. / Volvería el proceso guardado. Usa Bypass.",
+        "saved_dsp_unsupported" => "The saved processing has a value that cannot be changed live. / Un valor guardado no admite cambios en directo.",
+        "invalid_name" => "The daemon does not accept this name. / El servidor no acepta este nombre.",
+        "invalid_mixer_command" => "The daemon does not accept this value. / El servidor no acepta este valor.",
+        "mixer_too_large" => "The show has too many channels for this page. / Demasiados canales.",
+        "permission_denied" => "Your role does not allow this change. / Tu rol no permite este cambio.",
+        "project_locked" => "The show is locked. / El proyecto está bloqueado.",
+        _ => "The daemon refused this change. / El servidor rechazó el cambio.",
+    }
+}
+
+// No shortcuts yet: these change what the audience hears.
+priv fn mixer_desk_menu() -> Vec<MenuRow> {
+    [menu_row("Mute or Unmute Channel", MD_MUTE_CHOSEN), menu_row("Solo Channel", MD_SOLO_CHOSEN), menu_row("Clear Solo", MD_CLEAR),
+        menu_row("Channel Louder by 1 dB", MD_LOUDER), menu_row("Channel Softer by 1 dB", MD_SOFTER), menu_row("Apply Channel Settings", MD_SET),
+        menu_row("Reload Channel Settings", MD_RELOAD), menu_row("Previous Channels", MD_BACK), menu_row("Next Channels", MD_NEXT)].to_vec()
+}
+
+priv fn mixer_desk_header(s: MixerDeskState, data: MixerDeskData) -> str {
+    if !data.view.online { return "Mixer   ·   Waiting for the daemon" }
+    let .Some(desk) = s.desk else { return "Mixer   ·   Loading" }
+    let muted: u64 = 0
+    for row in desk.strips { if mixer_desk_shown(s, .Strip(row.input.value), .Mute) == 1 { muted += 1 } }
+    let quiet: u64 = 0
+    for row in desk.auxiliary { if mixer_desk_shown(s, .Aux(row.aux.to_u64()), .Mute) == 1 { quiet += 1 } }
+    let auxes = if quiet > 0 { "   ·   ${quiet} aux muted" } else { "" }
+    let master = if mixer_desk_shown(s, .Master, .Mute) == 1 { "   ·   MASTER IS MUTED" } else { "" }
+    "Mixer   ·   ${desk.strips.len()} inputs, ${muted} muted   ·   ${desk.buses.len()} buses${auxes}${master}"
+}
+
+/// The solo line, and whether it warns about Program.
+priv fn mixer_desk_solo_text(s: MixerDeskState, data: MixerDeskData) -> (str, bool) {
+    let live = data.solo != .Headphones
+    if s.confirm.is_some() {
+        return (if data.solo == .InPlace { "SOLO SILENCES ALL OTHER INPUTS ON PROGRAM. Press Solo again to do it. / Silencia lo demás en Programa." }
+            else { "SOLO MAY SILENCE ALL OTHER INPUTS ON PROGRAM. Press Solo again to do it. / Puede silenciar Programa." }, true)
+    }
+    let count = mixer_desk_soloed(s)
+    if count == 0 {
+        return (match data.solo { .InPlace => "Solo is in place: it changes Program. / El solo cambia Programa.",
+            .Headphones => "Solo is heard in the headphones only. / El solo suena solo en auriculares.",
+            .Unknown => "Solo may change Program. / El solo puede cambiar Programa." }, false)
+    }
+    if !live { return ("${count} soloed, in the headphones only. / ${count} en solo, solo en auriculares.", false) }
+    (if data.solo == .InPlace { "SOLO IN PLACE: ON PROGRAM ONLY ${count} soloed. / En Programa solo suena lo marcado (${count})." }
+        else { "SOLO: ${count} on. Program may be missing other inputs. / Puede faltar audio en Programa." }, true)
+}
+
+priv fn mixer_desk_unsaved(s: MixerDeskState, target: MixerTarget) -> bool { s.drafts.any { d => d.target == target } }
+
+priv fn mixer_desk_detail(s: MixerDeskState) -> str {
+    let .Some(f) = mixer_desk_fader(s, s.chosen) else { return "No channel chosen" }
+    let out = "${f.0}   ·   ${gain_text(mixer_desk_shown(s, s.chosen, .Gain))}"
+    if s.chosen is .Strip(id) && s.desk is .Some(desk) && mixer_strip_row(desk, id) is .Some(row) {
+        if row.follow_video { out.push("   ·   follows video") }
+        if !row.master_send { out.push("   ·   not sent to Master") }
+        if row.dsp.bypass { out.push("   ·   processing bypassed") }
+        if row.group is .Some(g) { out.push("   ·   group ${g} also applies") }
+    }
+    if mixer_desk_unsaved(s, s.chosen) { out.push("   ·   unsaved settings") }
+    out
+}
+
+priv fn mixer_desk_hint(s: MixerDeskState, data: MixerDeskData) -> str {
+    let why = mixer_desk_closed(s, data)
+    if !why.is_empty() { return why }
+    if !s.note.is_empty() && s.warn { return s.note.clone() }
+    if mixer_desk_draft(s, s.chosen, s.section).is_some() {
+        if mixer_desk_plan(s, data) is .Err(reason) { return reason }
+        return if s.section == .Processing { "Set applies these. It restarts the strip's filters, which can be audible. / Aplicar puede oírse." }
+            else { "Set applies these settings. Reload drops them. / Aplicar los envía; Recargar los descarta." }
+    }
+    if !s.note.is_empty() { return s.note.clone() }
+    if s.chosen is .Aux(_) {
+        // One of the two may still be off.
+        let mixing = mixer_desk_denied(data, false)
+        if !mixing.is_empty() { return "You can rename this aux, but not mix it. / Puedes cambiar el nombre, pero no mezclar." }
+        let naming = mixer_desk_denied(data, true)
+        if !naming.is_empty() { return naming }
+    }
+    "Faders, Mute and Solo act at once. Settings below wait for Set. / Los ajustes de abajo esperan a Aplicar."
+}

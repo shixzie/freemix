@@ -1,0 +1,315 @@
+namespace freemix_studio_main
+
+// Mixer values without AppKit: the fader's travel, and the settings of one
+// strip, bus, aux or Master as a row of texts with checked commands between them.
+
+@derive(Copy, Eq, Show)
+priv enum MixerTarget {
+    Master
+    Strip(u64)
+    Bus(u64)
+    /// Aux A to G as 1 through 7.
+    Aux(u64)
+}
+
+@derive(Copy, Eq, Show)
+priv enum MixerSection { Level, Sends, Processing }
+
+priv const MIXER_SECTIONS: [MixerSection; 3] = [.Level, .Sends, .Processing]
+
+// A checkbox, a text, or a number with `places` decimals. The limits are in
+// its smallest unit.
+priv struct MixerSlot { name: str, help: str, check: bool, places: u64, low: i64, high: i64, text: bool = false }
+
+priv fn mixer_check(name: str, help: str) -> MixerSlot {
+    MixerSlot { name: name.clone(), help: help.clone(), check: true, places: 0, low: 0, high: 0 }
+}
+
+priv fn mixer_number(name: str, help: str, places: u64, low: i64, high: i64) -> MixerSlot {
+    MixerSlot { name: name.clone(), help: help.clone(), check: false, places, low, high }
+}
+
+// ---- Fader travel --------------------------------------------------------
+
+priv const FADER_TOP: i64 = 1_000
+// Finest around 0 dB. Whole millidecibels per step, so that a position reads
+// back as itself.
+priv const FADER_AT: [i64; 5] = [0, 160, 360, 760, 1_000]
+priv const FADER_DB: [i64; 5] = [-96_000, -48_000, -20_000, 0, 12_000]
+
+priv fn fader_gain(position: i64) -> i32 {
+    let p = std.num.max(0i64, std.num.min(position, FADER_TOP))
+    for i in 0..4 {
+        if p <= FADER_AT[i + 1] {
+            return (FADER_DB[i] + (p - FADER_AT[i]) * ((FADER_DB[i + 1] - FADER_DB[i]) / (FADER_AT[i + 1] - FADER_AT[i]))).to_i32()
+        }
+    }
+    FADER_DB[4].to_i32()
+}
+
+/// The nearest position. A saved gain above the fader's top shows at the top.
+priv fn fader_position(gain: i32) -> i64 {
+    let g = std.num.max(FADER_DB[0], std.num.min(gain.to_i64(), FADER_DB[4]))
+    for i in 0..4 {
+        if g <= FADER_DB[i + 1] {
+            let step = (FADER_DB[i + 1] - FADER_DB[i]) / (FADER_AT[i + 1] - FADER_AT[i])
+            return FADER_AT[i] + (g - FADER_DB[i] + step / 2) / step
+        }
+    }
+    FADER_TOP
+}
+
+/// To a tenth of a decibel.
+priv fn gain_text(gain: i32) -> str {
+    let size = std.num.max(gain, -gain).to_i64()
+    let tenths = (size + 50) / 100
+    "${designer_decimal(if gain < 0 { -tenths } else { tenths }, 1)} dB"
+}
+
+// ---- Slots ---------------------------------------------------------------
+
+priv fn mixer_letter(aux: u64) -> str { "ABCDEFG"[aux..aux + 1].clone() }
+
+// The Level slot of an aux that holds its name.
+priv const MIXER_AUX_NAME: u64 = 1
+
+priv fn mixer_slot_renames(target: MixerTarget, section: MixerSection, at: u64) -> bool {
+    target is .Aux(_) && section == .Level && at == MIXER_AUX_NAME
+}
+
+priv fn mixer_slots(target: MixerTarget, section: MixerSection) -> Vec<MixerSlot> {
+    let gain = mixer_number("Gain dB", "-96 to 12. / De -96 a 12.", 3, -96_000, 12_000)
+    if target is .Aux(_) && section == .Level {
+        return [gain, MixerSlot { name: "Aux name", help: "1 to 32 bytes on one line; an accented letter takes two. / De 1 a 32 bytes; una tilde ocupa dos.",
+            check: false, places: 0, low: 0, high: 0, text: true }].to_vec()
+    }
+    if !(target is .Strip(_)) { return if section == .Level { [gain].to_vec() } else { [] } }
+    match section {
+        .Level => [gain, mixer_number("Pan %", "-100 is left, 100 is right. / -100 izquierda, 100 derecha.", 2, -10_000, 10_000),
+            mixer_number("Balance %", "-100 is left, 100 is right. / -100 izquierda, 100 derecha.", 2, -10_000, 10_000),
+            mixer_number("Delay samples", "0 to 48000. 48 samples are 1 ms. Changing it is briefly audible. / 48 muestras son 1 ms.", 0, 0, 48_000),
+            mixer_check("Follow video", "Heard only while the input is on Program. / Suena solo cuando está en Programa."),
+            mixer_check("To Master", "Send this strip to Master. / Enviar al Máster.")].to_vec(),
+        .Sends => {
+            let out: Vec<MixerSlot> = []
+            for i in 0..freemix.protocol.MIXER_AUX_SENDS.to_u64() {
+                let name = mixer_letter(i)
+                out.push(mixer_check("Send ${name}", "Send this strip to aux ${name}. / Enviar al auxiliar ${name}."))
+                out.push(mixer_check("Pre ${name}", "Send ${name} ignores the fader. / El envío ${name} no sigue el fader."))
+                out.push(mixer_number("Level ${name} dB", "-96 to 24. / De -96 a 24.", 3, -96_000, 24_000))
+            }
+            out
+        }
+        .Processing => [mixer_check("Bypass", "Skip all processing of this strip. / Omitir todo el proceso."),
+            mixer_check("Invert polarity", "Flip the signal. / Invertir la polaridad."),
+            mixer_number("Delay ms", "0 to 500. / De 0 a 500.", 3, 0, 500_000),
+            mixer_check("High pass", "Remove rumble below the frequency. / Quitar graves."), mixer_number("High pass Hz", "20 to 2000. / De 20 a 2000.", 0, 20, 2_000),
+            mixer_check("Equalizer", "Use the saved equalizer. / Usar el ecualizador guardado."),
+            mixer_check("Gate", "Close below the threshold. / Puerta de ruido."), mixer_number("Gate dB", "-80 to 0. / De -80 a 0.", 3, -80_000, 0),
+            mixer_check("Compressor", "Use the saved compressor. / Usar el compresor guardado."),
+            mixer_check("Limiter", "Hold peaks at the ceiling. / Limitar los picos."), mixer_number("Ceiling dB", "-60 to 0. / De -60 a 0.", 3, -60_000, 0)].to_vec(),
+    }
+}
+
+priv fn mixer_section_title(section: MixerSection) -> str {
+    match section { .Level => "Level and pan", .Sends => "Aux sends", .Processing => "Processing" }
+}
+
+// ---- Rows ----------------------------------------------------------------
+
+priv fn mixer_strip_row(desk: freemix.protocol.MixerDeskView, id: u64) -> Option<freemix.protocol.MixerStripState> {
+    for row in desk.strips { if row.input.value == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn mixer_bus_row(desk: freemix.protocol.MixerDeskView, id: u64) -> Option<freemix.protocol.MixerBusState> {
+    for row in desk.buses { if row.bus.value == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn mixer_aux_row(desk: freemix.protocol.MixerDeskView, id: u64) -> Option<freemix.protocol.MixerAuxState> {
+    for row in desk.auxiliary { if row.aux.to_u64() == id { return .Some(row.clone()) } }
+    .None
+}
+
+/// Name, gain and mute of a target. `None` when it is gone.
+priv fn mixer_fader(desk: freemix.protocol.MixerDeskView, target: MixerTarget) -> Option<(str, i32, bool)> {
+    match target {
+        .Master => if desk.master is .Some(m) { .Some(("Master", m.gain_millidb, m.muted)) } else { .None },
+        .Bus(id) => if mixer_bus_row(desk, id) is .Some(b) { .Some((b.name.clone(), b.gain_millidb, b.muted)) } else { .None },
+        .Aux(id) => if mixer_aux_row(desk, id) is .Some(a) { .Some(("Aux ${mixer_letter(id - 1)}: ${a.name}", a.gain_millidb, a.muted)) } else { .None },
+        .Strip(id) => if mixer_strip_row(desk, id) is .Some(s) { .Some((if s.label.is_empty() { s.name.clone() } else { "${s.label} (${s.name})" },
+            s.gain_millidb, s.muted)) } else { .None },
+    }
+}
+
+/// What a section shows as the server holds it. `None` when the target is gone.
+priv fn mixer_values(desk: freemix.protocol.MixerDeskView, target: MixerTarget, section: MixerSection) -> Option<Vec<str>> {
+    let .Some(fader) = mixer_fader(desk, target) else { return .None }
+    let gain = designer_decimal(fader.1.to_i64(), 3)
+    if target is .Aux(aux) && section == .Level {
+        let .Some(row) = mixer_aux_row(desk, aux) else { return .None }
+        return .Some([gain, row.name.clone()].to_vec())
+    }
+    let .Strip(id) = target else { return .Some(if section == .Level { [gain].to_vec() } else { [] }) }
+    let .Some(s) = mixer_strip_row(desk, id) else { return .None }
+    let d = s.dsp
+    .Some(match section {
+        .Level => [gain, designer_decimal(s.pan_bp.to_i64(), 2), designer_decimal(s.balance_bp.to_i64(), 2), "${s.delay_samples}",
+            designer_flag(s.follow_video), designer_flag(s.master_send)].to_vec(),
+        .Sends => {
+            let out: Vec<str> = []
+            for send in s.sends {
+                out.push(designer_flag(send.enabled))
+                out.push(designer_flag(send.pre_fader))
+                out.push(designer_decimal(send.level_millidb.to_i64(), 3))
+            }
+            out
+        }
+        .Processing => [designer_flag(d.bypass), designer_flag(d.invert_polarity), designer_decimal(d.delay_us.to_i64(), 3),
+            designer_flag(d.high_pass_enabled), "${d.high_pass_hz}", designer_flag(d.eq_enabled), designer_flag(d.gate_enabled),
+            designer_decimal(d.gate_threshold_millidb.to_i64(), 3), designer_flag(d.compressor_enabled), designer_flag(d.limiter_enabled),
+            designer_decimal(d.limiter_ceiling_millidb.to_i64(), 3)].to_vec(),
+    })
+}
+
+/// One spelling for each value: "+3,0" and "3" are the same.
+priv fn mixer_plain(slot: MixerSlot, text: str) -> str {
+    if slot.check || slot.text { return text.clone() }
+    match designer_parse(text, slot.places) { .Some(n) => designer_decimal(n, slot.places), .None => text.clone() }
+}
+
+// ---- Commands ------------------------------------------------------------
+
+/// One guarded command: the slots it writes, what they held, what they get.
+@derive(Eq)
+priv struct MixerStep {
+    target: MixerTarget
+    section: MixerSection
+    slots: Vec<u64>
+    before: Vec<str>
+    after: Vec<str>
+    command: freemix.protocol.MixerCommand
+}
+
+priv fn mixer_gain_command(target: MixerTarget, gain_millidb: i32) -> freemix.protocol.MixerCommand {
+    match target {
+        .Master => .Master { change: .Gain { gain_millidb } },
+        .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id }, change: .Gain { gain_millidb } },
+        .Aux(id) => .Aux { aux: id.to_u8(), change: .Gain { gain_millidb } },
+        .Strip(id) => .Strip { input: input_wire(id), change: .Gain { gain_millidb } },
+    }
+}
+
+priv fn mixer_mute_command(target: MixerTarget, muted: bool) -> freemix.protocol.MixerCommand {
+    match target {
+        .Master => .Master { change: .Mute { muted } },
+        .Bus(id) => .Bus { bus: freemix.protocol.WireBusId { value: id }, change: .Mute { muted } },
+        .Aux(id) => .Aux { aux: id.to_u8(), change: .Mute { muted } },
+        .Strip(id) => .Strip { input: input_wire(id), change: .Mute { muted } },
+    }
+}
+
+priv fn mixer_parsed(slot: MixerSlot, text: str) -> Result<i64, str> {
+    if slot.check { return .Ok(if text == "on" { 1 } else { 0 }) }
+    // The command itself checks a text.
+    if slot.text { return .Ok(0) }
+    match designer_parse(text, slot.places) {
+        .Some(n) if n >= slot.low && n <= slot.high => .Ok(n),
+        _ => {
+            let (low, high) = (designer_decimal(slot.low, slot.places), designer_decimal(slot.high, slot.places))
+            .Err("${slot.name} must be from ${low} to ${high}. / Debe estar entre ${low} y ${high}.")
+        }
+    }
+}
+
+// The change behind one slot, given every number of its section.
+priv fn mixer_strip_change(section: MixerSection, at: u64, n: [i64]) -> freemix.protocol.MixerStripChange {
+    let on = n[at] != 0
+    let v = n[at]
+    match section {
+        .Level => match at {
+            0 => .Gain { gain_millidb: v.to_i32() }, 1 => .Pan { pan_bp: v.to_i32() }, 2 => .Balance { balance_bp: v.to_i32() },
+            3 => .Delay { delay_samples: v.to_u32() }, 4 => .FollowVideo { follow_video: on }, _ => .MasterSend { enabled: on },
+        },
+        .Sends => {
+            let change: freemix.protocol.MixerSendChange = match at % 3 {
+                0 => .Enabled { enabled: on }, 1 => .PreFader { pre_fader: on }, _ => .Level { level_millidb: v.to_i32() },
+            }
+            .AuxSend { aux: (at / 3 + 1).to_u8(), change }
+        }
+        .Processing => {
+            let change: freemix.protocol.MixerDspChange = match at {
+                0 => .Bypass { bypass: on }, 1 => .InvertPolarity { inverted: on }, 2 => .Delay { delay_us: v.to_u32() },
+                3 => .HighPass { enabled: on, frequency_hz: n[4].to_u32() }, 5 => .Eq { enabled: on },
+                6 => .Gate { enabled: on, threshold_millidb: n[7].to_i32() }, 8 => .Compressor { enabled: on },
+                _ => .Limiter { enabled: n[9] != 0, ceiling_millidb: n[10].to_i32() },
+            }
+            .Dsp { change }
+        }
+    }
+}
+
+/// The commands that take a section from `saved` to `values`. Empty when they
+/// mean the same. Only changed numbers are checked: a project may hold a
+/// strip gain above the fader's top.
+priv fn mixer_steps(target: MixerTarget, section: MixerSection, saved: [str], values: [str]) -> Result<Vec<MixerStep>, str> {
+    let slots = mixer_slots(target, section)
+    if values.len() != slots.len() || saved.len() != slots.len() { return .Err("Reload these settings. / Recarga estos ajustes.") }
+    let numbers: Vec<i64> = []
+    let changed: Vec<bool> = []
+    for i in 0..slots.len() {
+        let same = mixer_plain(slots[i], values[i]) == saved[i]
+        changed.push(!same)
+        numbers.push(if same { if slots[i].check { if saved[i] == "on" { 1 } else { 0 } } else { designer_parse(saved[i], slots[i].places) ?? 0 } }
+            else { mixer_parsed(slots[i], values[i])? })
+    }
+    let out: Vec<MixerStep> = []
+    let at: u64 = 0
+    while at < slots.len() {
+        // A stage and its main value travel together.
+        let paired = section == .Processing && (at == 3 || at == 6 || at == 9)
+        let written: Vec<u64> = if paired { [at, at + 1] } else { [at] }
+        if (written.any { k => changed[k] }) {
+            let command: freemix.protocol.MixerCommand = match target {
+                .Strip(id) => .Strip { input: input_wire(id), change: mixer_strip_change(section, at, numbers) },
+                .Aux(id) if mixer_slot_renames(target, section, at) => .Aux { aux: id.to_u8(), change: .Name { name: values[at].clone() } },
+                _ => mixer_gain_command(target, numbers[0].to_i32()),
+            }
+            if (try command.validate()).is_err() && slots[at].text { return .Err("${slots[at].name}: ${slots[at].help}") }
+            if (try command.validate()).is_err() { return .Err("Check these settings. / Revisa estos ajustes.") }
+            out.push(MixerStep { target, section, before: written.map { k => saved[k].clone() },
+                after: written.map { k => mixer_plain(slots[k], values[k]) }, slots: written.clone(), command })
+        }
+        at += written.len()
+    }
+    .Ok(out)
+}
+
+// ---- Levels --------------------------------------------------------------
+
+/// The loudest channel's peak of a target. Buses and auxes have no meters on the wire.
+priv fn mixer_peak(meters: freemix.protocol.AudioMetersMessage, target: MixerTarget) -> Option<u32> {
+    let channels: Vec<freemix.protocol.AudioMeterChannel> = match target {
+        .Master => meters.master.clone(),
+        .Bus(_) | .Aux(_) => [],
+        .Strip(id) => {
+            let found: Vec<freemix.protocol.AudioMeterChannel> = []
+            for row in meters.inputs { if row.input.value == id { found = row.channels.clone() } }
+            found
+        }
+    }
+    if channels.is_empty() { return .None }
+    let top: u32 = 0
+    for c in channels { top = std.num.max(top, c.peak_millionths) }
+    .Some(top)
+}
+
+priv fn mixer_bar(peak: Option<u32>) -> str {
+    let .Some(p) = peak else { return "no level" }
+    if p >= 1_000_000 { return "■■■■■■■■ CLIP" }
+    let lit = (freemix.ui.meter_fraction(freemix.ui.meter_db(p)) * 10.0).round().to_i64()
+    let out = ""
+    for i in 0..10i64 { out.push(if i < lit { "■" } else { "□" }) }
+    out
+}

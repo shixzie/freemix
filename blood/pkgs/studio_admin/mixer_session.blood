@@ -1,0 +1,95 @@
+namespace freemix.studio_admin
+
+// The mixer over the shared control session.
+
+/// Whether the mixer page is on screen. Only then is the desk read and kept.
+pub fn OutputSession.show_mixer(mut s: OutputSession, shown: bool) {
+    if shown { s.editors.mixer.open() } else { s.editors.mixer.close() }
+}
+
+// Revision 0 marks a live control. It sets one absolute value, so there is
+// nothing older to protect and a busy show must not hold it up.
+priv fn mixer_is_live(operation: freemix.protocol.MixerCommand, revision: u64) -> bool {
+    revision == 0 && match operation {
+        .Strip { change: .Gain { .. }, .. } | .Strip { change: .Mute { .. }, .. } | .Strip { change: .Solo { .. }, .. }
+            | .Bus { .. } | .Master { .. } | .Aux { change: .Gain { .. }, .. } | .Aux { change: .Mute { .. }, .. } | .ClearSolo => true,
+        _ => false,
+    }
+}
+
+// Steps of a fader drag.
+priv fn mixer_is_drag(operation: freemix.protocol.MixerCommand, revision: u64) -> bool {
+    revision == 0 && match operation {
+        .Strip { change: .Gain { .. }, .. } | .Bus { change: .Gain { .. }, .. } | .Master { change: .Gain { .. } }
+            | .Aux { change: .Gain { .. }, .. } => true,
+        _ => false,
+    }
+}
+
+// A guarded setting fits as long as nothing in the mixer changed since.
+priv fn mixer_current(s: OutputSession, operation: freemix.protocol.MixerCommand, revision: u64) -> bool {
+    if mixer_is_live(operation, revision) { return true }
+    if operation is .Patch { command } && patch_current(s, command.input.value, revision) is .Some(fits) {
+        return fits && revision <= s.model.revision
+    }
+    revision != 0 && revision <= s.model.revision && revision >= s.editors.mixer_revision
+}
+
+priv fn mixer_command(s: OutputSession, operation: freemix.protocol.MixerCommand) -> Result<freemix.protocol.CommandPayload, str> {
+    if operation.edits_project() {
+        if editor_gate(s, .EditProject) is .Some(why) { return .Err(why) }
+        if s.model.edit_locks_project { return .Err(freemix.ui.PROJECT_LOCKED_REASON.clone()) }
+        if operation is .Patch { command } && (s.model.edit_locks_inputs.any { id => id.value == command.input.value }) {
+            return .Err("this input is locked against edits")
+        }
+    } else if editor_gate(s, .ControlAudio) is .Some(why) { return .Err(why) }
+    if (try operation.validate()).is_err() { return .Err("the mixer value is invalid") }
+    .Ok(.Mixer { operation: operation.clone() })
+}
+
+// A role that does not mix is told of its own patch without the edit history,
+// so Undo needs a new snapshot.
+priv fn mixer_hides_history(s: OutputSession, action: OutputAction) -> bool {
+    action is .Mixer { operation: .Patch { .. }, .. } && editor_gate(s, .ControlAudio).is_some()
+}
+
+// ---- Durable batches -----------------------------------------------------
+
+// What a batch does to the desk.
+priv struct MixerBatch {
+    changes: Vec<freemix.protocol.MixerChange> = []
+    // A control changed and this event does not say how. Harmless when another
+    // event of the batch does: only the last change of a control has a row.
+    raw: bool = false
+    // Strips heard to change, from a record without their other controls.
+    heard: Vec<u64> = []
+    reread: bool = false
+}
+
+priv fn note_mixer_kind(mut b: MixerBatch, kind: str) {
+    match kind {
+        "strip_changed" | "bus_changed" | "master_changed" => { b.raw = true }
+        "undo" | "redo" => { b.reread = true }
+        _ => {}
+    }
+}
+
+priv fn note_mixer(mut b: MixerBatch, payload: freemix.protocol.EventPayload) {
+    match payload {
+        .MixerChanged { change, .. } => b.changes.push(change.clone()),
+        .InputAudioChanged { input, .. } => b.heard.push(input.value)
+        // Other updates only pause or close an input.
+        .InputLifecycleChanged { change, .. } => {
+            if !(change is .Categories { .. } | .Updated { replaced: false, .. }) { b.reread = true }
+        }
+        _ => {}
+    }
+}
+
+priv fn commit_mixer(mut s: OutputSession, b: MixerBatch, server: freemix.protocol.ServerIdentity, revision: u64) {
+    let silent = b.raw && b.changes.is_empty()
+    let reread = b.reread || silent || (!b.heard.is_empty() && b.changes.is_empty())
+    if reread || !b.changes.is_empty() { s.editors.mixer_revision = revision }
+    let _ = s.editors.mixer.commit(server, revision, b.changes, reread)
+    s.editors.patch.commit(server, revision, b.changes, b.heard, b.reread || (silent && b.heard.is_empty()))
+}

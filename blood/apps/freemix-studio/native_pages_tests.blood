@@ -1,0 +1,310 @@
+namespace freemix_studio_main
+
+priv fn npt_state() -> NativeState fails { freemix.desktop.CanvasError } { NativeState { designer: new_designer_state(1_000)? } }
+
+priv fn npt_scenes(data: DesignerData) -> NativeFeed {
+    NativeFeed { scenes: data.scenes.clone(), scene_total: data.total, layout: data.layout.clone() }
+}
+
+priv fn npt_titles(data: TitleDeskData) -> NativeFeed {
+    NativeFeed { titles: data.titles.clone(), title_total: data.total, title: data.desk.clone() }
+}
+
+priv fn npt_said(desk: NativeDesk, token: u64, outcome: freemix.studio_admin.EditorOutcome) -> Vec<NativeReceipt> {
+    [NativeReceipt { desk, token, outcome: outcome.clone() }].to_vec()
+}
+
+priv fn npt_scene_token(n: NativeState) -> u64 {
+    if n.out.len() == 1 && n.out[0] is .Act(.Scene { token, .. }) { token } else { 0 }
+}
+
+test "native pages: every page has its own tags, menu keys and shortcut scope" {
+    assert page_titles().len() == WINDOW_PAGES.len() && page_at(99) == .Controls
+    for i in 0..WINDOW_PAGES.len() { assert page_index(page_at(i)) == i && native_page(page_at(i)) == (i >= 6) }
+    // The page tags end before the T-bar's.
+    for i in 0..WINDOW_PAGES.len() { assert !bar_tag(TAG_PAGE + i.to_i64()) && native_tag_page(TAG_PAGE + i.to_i64()).is_none() }
+    let menus = native_menus()
+    let used: Vec<(str, u64)> = []
+    for i in 0..WINDOW_PAGES.len() { used.push(page_key(i)) }
+    for row in input_menu() { if !row.key.is_empty() { used.push((row.key.clone(), row.flags)) } }
+    for row in bar_menu() { used.push((row.key.clone(), row.flags)) }
+    for i in 0..menus.len() {
+        for row in menus[i].1 {
+            assert native_tag_page(row.tag) == .Some(page_at(NATIVE_FIRST + i))
+            if row.key.is_empty() { continue }
+            assert !used.contains((row.key.clone(), row.flags))
+            used.push((row.key.clone(), row.flags))
+        }
+    }
+    for tag in [TAG_APPLY, TAG_UNDO, TAG_REDO, TAG_QUIT, IN_FIRST, IN_LAST, PL_START, 0] { assert native_tag_page(tag).is_none() }
+    assert native_tag_page(MT_FIRST) == .Some(.Designer) && native_tag_page(CB_LAST) == .Some(.Cues)
+    // The pages from before keep the scopes that saved shortcuts name.
+    for page in [OutputPage.Controls, .Routing, .Mixes, .Stingers, .Playlist, .Inputs] { assert native_scope(window_page(page)) == keymap_scope(page) }
+    assert native_scope(.Mixer) == .Some("mixer") && native_scope(.Shortcuts).is_none()
+}
+
+test "native pages: a layer edit leaves once and its answer ends the wait on any page" {
+    let data = dz_data([dz_layer(1)], 9)?
+    let n = npt_state()?
+    native_take(mut n, data.view, npt_scenes(data))
+    native_hidden(mut n, .Controls, data.view, 1_000_000)
+    assert n.designer.loaded && !native_want(n, .Controls).scenes && n.out.is_empty()
+    assert n.designer.canvas.select([1])
+    designer_press(mut n.designer, data, DS_SHOW, 2_000_000)
+    // The operator goes to another page before the edit is out.
+    assert native_want(n, .Titles).scenes && native_want(n, .Titles).scene == 7
+    native_hidden(mut n, .Titles, data.view, 3_000_000)
+    let token = npt_scene_token(n)
+    assert token != 0
+    native_hidden(mut n, .Titles, data.view, 4_000_000)
+    assert n.out.len() == 1
+    n.out.clear()
+    // The show moved on: the same edit goes again at the next revision.
+    let feed = npt_scenes(data)
+    feed.answers = npt_said(.Scenes, token, .Stale)
+    native_take(mut n, data.view, feed)
+    native_hidden(mut n, .Titles, data.view, 5_000_000)
+    assert n.out.is_empty()
+    let next = dz_data([dz_layer(1)], 10)?
+    native_take(mut n, next.view, npt_scenes(next))
+    native_hidden(mut n, .Titles, next.view, 6_000_000)
+    assert npt_scene_token(n) == token
+    n.out.clear()
+    let done = npt_scenes(next)
+    done.answers = npt_said(.Scenes, token, .Accepted { revision: 10 })
+    native_take(mut n, next.view, done)
+    assert designer_settled(n.designer) && !native_want(n, .Titles).scenes && n.feed.answers.is_empty()
+}
+
+test "native pages: a connection that broke unseen ends every wait and drops what was not sent" {
+    let data = dz_data([dz_layer(1)], 9)?
+    let n = npt_state()?
+    native_take(mut n, data.view, npt_scenes(data))
+    native_hidden(mut n, .Controls, data.view, 1_000_000)
+    assert n.designer.canvas.select([1])
+    designer_press(mut n.designer, data, DS_SHOW, 2_000_000)
+    native_hidden(mut n, .Controls, data.view, 3_000_000)
+    let token = npt_scene_token(n)
+    assert token != 0
+    // An open menu held the window while the session was gone and back.
+    let feed = npt_scenes(data)
+    feed.epoch = 1
+    feed.answers = npt_said(.Scenes, token, .Unconfirmed)
+    native_take(mut n, data.view, feed)
+    assert n.out.is_empty() && designer_settled(n.designer) && n.designer.stale && n.designer.note.contains("Connection lost")
+    native_hidden(mut n, .Controls, data.view, 4_000_000)
+    assert n.designer.loaded && !n.designer.stale
+    // A late answer to the old command changes nothing.
+    feed.answers = npt_said(.Scenes, token, .Accepted { revision: 50 })
+    native_take(mut n, data.view, feed)
+    assert n.designer.landed == 0
+    n.out.push(.History { redo: false, token: 99 })
+    let gone = data.view.clone()
+    gone.online = false
+    native_take(mut n, gone, NativeFeed { epoch: 2 })
+    assert n.out.is_empty()
+}
+
+test "native pages: title text survives a lost connection, and a refusal is not repeated" {
+    let data = tt_data()
+    let n = npt_state()?
+    native_take(mut n, data.view, npt_titles(data))
+    native_hidden(mut n, .Controls, data.view, 1)
+    assert n.titles.loaded && n.titles.title == 2
+    title_desk_typed(mut n.titles, 2, 1, "Private guest")
+    native_queue(mut n, native_title_op(title_desk_press(mut n.titles, data, TK_SAVE) ?? .Query { query: .Index { offset: 0 } }))
+    assert n.out.len() == 1 && native_want(n, .Controls).titles
+    let feed = npt_titles(data)
+    feed.answers = npt_said(.Titles, 1, .Refused { issue: "title_revision_conflict", reason: "Private guest" })
+    native_take(mut n, data.view, feed)
+    assert n.titles.flight.is_none() && n.titles.note == title_desk_reason("title_revision_conflict") && n.titles.drafts.len() == 1
+    n.out.clear()
+    native_queue(mut n, native_title_op(title_desk_press(mut n.titles, data, TK_SAVE) ?? .Query { query: .Index { offset: 0 } }))
+    assert n.titles.flight.is_some()
+    let back = npt_titles(data)
+    back.epoch = 1
+    native_take(mut n, data.view, back)
+    assert n.titles.flight.is_none() && n.out.is_empty() && n.titles.note.contains("Connection lost")
+    native_hidden(mut n, .Controls, data.view, 2)
+    assert n.titles.loaded && title_desk_unsaved(n.titles, 2)
+}
+
+test "native pages: a fader keeps going after its page is left and names no revision" {
+    let data = mixt_data(2)
+    let n = npt_state()?
+    let feed = NativeFeed { mixer: data.desk.clone() }
+    native_take(mut n, data.view, feed)
+    native_hidden(mut n, .Controls, data.view, 1_000_000)
+    assert n.mixer.loaded
+    mixer_desk_live(mut n.mixer, .Master, .Mute, 1)
+    assert native_want(n, .Cues).mixer
+    native_hidden(mut n, .Cues, data.view, 2_000_000)
+    assert n.out.len() == 1 && n.out[0] is .Act(.Mixer { revision, token, .. }) && revision == 0 && token == 1
+    feed.answers = npt_said(.Mixer, 1, .Accepted { revision: 10 })
+    native_take(mut n, data.view, feed)
+    assert !native_want(n, .Cues).mixer
+    // Without the audio permission nothing waits for a change that cannot come.
+    mixer_desk_live(mut n.mixer, .Master, .Mute, 0)
+    feed.answers = []
+    feed.audio_denied = .Some("no audio")
+    native_take(mut n, data.view, feed)
+    n.out.clear()
+    native_hidden(mut n, .Cues, data.view, 3_000_000)
+    assert n.out.is_empty() && !native_mixing(n.mixer) && native_keys(data.view, feed, 0).fire_audio_refusal == .Some("no audio")
+}
+
+test "native pages: cue timers run on, and a list opened again is shown again" {
+    let view = cbt_view()
+    let n = npt_state()?
+    let status = cbt_status(1)
+    status.armed = .Some(freemix.protocol.CueDeskTimer { cue: 2, step: 0, due: .Frame { frame: 400 } })
+    let feed = NativeFeed {
+        cue_index: .Some(NativeCueShot { message: cbt_message("42", 9, .Index { lists: [status.clone(), cbt_status(2)] }), at_ms: 0 }),
+        cue_list: .Some(NativeCueShot { message: cbt_message("42", 9, .List { status, cues: cbt_cues(3) }), at_ms: 1_000 }),
+    }
+    native_take(mut n, view, feed)
+    native_cues(mut n, view, 3_000)
+    // Two seconds at 30 frames passed since the daemon spoke of frame 100.
+    assert n.cues.open is .Some(open) && open.frame == 160 && open.at_ms == 3_000 && n.cues.list == 1
+    native_cues(mut n, view, 3_100)
+    assert n.cues.open is .Some(open) && open.at_ms == 3_000
+    cue_board_choose_list(mut n.cues, 2)
+    native_cues(mut n, view, 3_200)
+    assert n.cues.open.is_none() && native_want(n, .Cues).list == 2
+    cue_board_choose_list(mut n.cues, 1)
+    native_cues(mut n, view, 4_000)
+    assert n.cues.open is .Some(open) && open.frame == 190
+    let press = cue_board_press(mut n.cues, view, CB_SKIP, cue_board_seen(n.cues))
+    assert press is .Some(op) && native_cue_op(op) is .Some(.Act(.Cue { revision, token, .. })) && revision == 9 && token == 1
+    feed.answers = npt_said(.Cues, 1, .Stale)
+    native_take(mut n, view, feed)
+    assert n.cues.flight.is_none() && n.cues.note.contains("nothing was done")
+    // A GO that never left must not run after the connection is back.
+    native_cues(mut n, view, 5_000)
+    let .Some(op) = cue_board_press(mut n.cues, view, CB_GO, cue_board_seen(n.cues)) else { assert false; return }
+    native_queue(mut n, native_cue_op(op))
+    assert n.out.len() == 1
+    feed.answers = []
+    feed.epoch = 1
+    native_take(mut n, view, feed)
+    assert n.out.is_empty() && n.cues.flight.is_none() && n.cues.open.is_none()
+    native_cues(mut n, view, 6_000)
+    assert n.cues.open.is_some() && n.cues.note.contains("Connection lost")
+}
+
+test "native pages: the draft's picture is trusted only for what is typed now" {
+    let data = tt_data()
+    let n = npt_state()?
+    native_take(mut n, data.view, npt_titles(data))
+    title_desk_sync(mut n.titles, data)
+    native_wish(mut n, .Titles, true)
+    assert n.wish.is_none() && native_shown(n).is_none()
+    n.preview = true
+    native_wish(mut n, .Titles, true)
+    assert n.wish is .Some(plain) && plain.input.value == 2 && plain.base_revision == 5 && plain.fields.is_empty() && plain.width <= 640 && plain.height <= 360
+    title_desk_typed(mut n.titles, 2, 2, "8")
+    native_wish(mut n, .Titles, true)
+    assert n.wish is .Some(typed) && typed.fields.len() == 1
+    let feed = npt_titles(data)
+    feed.pictured = n.wish.clone()
+    feed.picture = .Some(NativePicture { version: 3, picture: .Some(freemix.protocol.TitlePreviewPicture {
+        input: input_wire(2), live_revision: 5, width: 480, height: 270, png: [1], warnings: [], warnings_truncated: false }) })
+    native_take(mut n, data.view, feed)
+    assert native_shown(n) == .Some(3) && native_preview_text(n).1
+    // A frame without a picture keeps the one there is, but not its trust.
+    feed.picture = .None
+    feed.picture_problem = "The daemon is busy."
+    title_desk_typed(mut n.titles, 2, 2, "9")
+    native_wish(mut n, .Titles, true)
+    native_take(mut n, data.view, feed)
+    assert native_shown(n) == .Some(3) && native_preview_text(n) == ("The daemon is busy.", false)
+    // Text that means nothing sends nothing new and says why.
+    let last = n.wish.clone()
+    title_desk_typed(mut n.titles, 2, 2, "nine")
+    native_wish(mut n, .Titles, true)
+    assert n.wish == last && !n.unwished.is_empty() && !native_preview_text(n).1
+    // Another title never shows this picture.
+    title_desk_choose(mut n.titles, 4)
+    native_wish(mut n, .Titles, true)
+    assert n.wish.is_none() && native_shown(n).is_none()
+    title_desk_choose(mut n.titles, 2)
+    title_desk_sync(mut n.titles, data)
+    native_wish(mut n, .Mixer, true)
+    assert n.wish.is_none()
+    let l = NativeLink { answers: npt_said(.Titles, 1, .Stale) }
+    feed.picture = .Some(NativePicture { version: 9, picture: .None })
+    native_delivered(mut l, feed)
+    assert l.pictured == 9 && l.answers.is_empty()
+}
+
+test "native pages: every page opens from the command line, on screen or as a snapshot" {
+    for i in 0..WINDOW_PAGES.len() {
+        let flag = OUTPUT_PAGE_FLAGS[i]
+        let open = t_options(["--project", "a.freemix", flag.clone()].to_vec())?
+        assert open.outputs && window_page(open.page) == page_at(i) && help_text().contains("  ${flag} ")
+        let shot = t_options(["--control", "127.0.0.1:9100", "${flag}-snapshot", "page.png"].to_vec())?
+        assert !shot.outputs && shot.page == open.page && shot.outputs_snapshot == .Some("page.png") && help_text().contains("${flag}-snapshot <png>")
+        assert t_parse_fails(["--control", "127.0.0.1:9100", "${flag}-snapshot"].to_vec())
+    }
+    assert t_parse_fails(["--project", "a.freemix", "--titles", "--cues"].to_vec())
+    assert t_parse_fails(["--project", "a.freemix", "--titles-snapshot", "a", "--mixer-snapshot", "b"].to_vec())
+    assert t_parse_fails(["--mixer"].to_vec())
+}
+
+test "native pages: a full queue keeps commands in order for the next pass" {
+    let n = npt_state()?
+    let jobs = std.sync.Channel.new<BoardJob>(2)
+    for i in 1..=3 { n.out.push(.History { redo: false, token: i }) }
+    native_flush(mut n, .Cues, jobs)
+    assert n.out.len() == 1 && n.asked.page == .Controls
+    for i in 1..=2 { assert jobs.try_recv() is .Ok(.Native(job)) && job.op is .History { token, .. } && token == i }
+    native_flush(mut n, .Cues, jobs)
+    assert n.out.is_empty() && n.asked.page == .Cues && n.asked.cues && !n.asked.mixer
+    assert jobs.try_recv() is .Ok(.Native(job)) && job.op is .History { token: 3, .. }
+    assert jobs.try_recv() is .Ok(.Want(want)) && want.cues
+    native_flush(mut n, .Cues, jobs)
+    assert jobs.try_recv().is_err()
+    std.sync.Channel.release(move jobs)
+}
+
+test "native pages: the worker runs commands in turn and never one from an older connection" {
+    let l = NativeLink {}
+    native_follow(mut l, false, "unreachable")
+    assert l.epoch == 0 && !l.up
+    native_follow(mut l, true, "")
+    l.waiting.push((NativeJob { epoch: 0, op: .History { redo: false, token: 1 } }, 1_000))
+    // Refreshing the snapshot is not a broken connection, and holds the command.
+    native_follow(mut l, false, "")
+    assert l.up && l.epoch == 0 && native_due(mut l, false, false, false, 1_100).is_none()
+    assert native_due(mut l, true, false, true, 1_200).is_none() && l.waiting.len() == 1
+    // Only a drag is out, so the session takes one more.
+    assert native_due(mut l, true, false, false, 1_300) is .Some(.History { token: 1, .. })
+    l.waiting.push((NativeJob { epoch: 0, op: .History { redo: false, token: 2 } }, 2_000))
+    assert native_due(mut l, true, false, true, 2_499).is_none()
+    // The session then refuses it with a reason, which is an answer too.
+    assert native_due(mut l, true, false, true, 2_500) is .Some(.History { token: 2, .. })
+    l.waiting.push((NativeJob { epoch: 0, op: .History { redo: false, token: 3 } }, 3_000))
+    native_follow(mut l, false, "the daemon closed the control session")
+    assert !l.up && l.epoch == 1 && l.waiting.is_empty()
+    native_follow(mut l, false, "still gone")
+    assert l.epoch == 1
+    native_follow(mut l, true, "")
+    // Taken from the window's queue only now.
+    l.waiting.push((NativeJob { epoch: 0, op: .History { redo: false, token: 4 } }, 4_000))
+    assert native_due(mut l, true, true, false, 4_000).is_none() && l.waiting.is_empty()
+}
+
+test "native pages: a session without a connection answers a command at once and shows nothing" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = freemix.studio_admin.OutputSession.new("test")
+        let l = NativeLink { want: NativeWant { page: .Designer, scenes: true, scene: 7, titles: true, title: 2, mixer: true, cues: true, list: 1 } }
+        let go = CueBoardOperation.Submit { token: 5, command: .Go { list: 1, cue: .Some(2), selected: .None }, revision: 9 }
+        let .Some(op) = native_cue_op(go) else { assert false; return }
+        l.waiting.push((NativeJob { epoch: 0, op }, 0))
+        assert !link_run(mut l, mut s, 100) && link_run(mut l, mut s, 600)
+        assert l.answers.len() == 1 && l.answers[0].desk == .Cues && l.answers[0].token == 5 && l.answers[0].outcome is .Refused { .. }
+        let feed = link_feed(l, s)
+        assert feed.answers == l.answers && feed.scenes.is_empty() && feed.cue_index.is_none() && feed.mixer.is_none()
+        assert feed.edit_denied.is_some() && feed.audio_denied.is_some() && feed.problem.contains("cannot be read")
+    }
+}

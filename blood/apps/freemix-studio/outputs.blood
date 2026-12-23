@@ -36,6 +36,7 @@ priv fn on_word(word: str) -> Option<bool> {
 pub fn parse_output_line(line: str) -> Option<OutputCommand> {
     let words = std.text.split_whitespace(line.trim())
     if words.is_empty() { return .None }
+    if words[0] == "shortcut" || words[0] == "shortcuts" { return .Some(parse_shortcut_line(line)) }
     let count = words.len()
     match words[0] {
         "route" | "display" | "mix" | "stinger" | "playlist" | "input" => .Some(parse_routing_line(line, words)),
@@ -259,7 +260,10 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
             let text = freemix.routing.catalogue_text(view.catalogue, view.input_categories)
             return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${text}", stderr: "" }
         }
-        .Routing(.Shortcuts) | .Routing(.Shortcut(_)) => return failed(2, "expected an output operation"),
+        .Routing(.Shortcuts) => return StudioRunResult {
+            exit_code: 0, stdout: "Revision ${view.revision}\n${freemix.routing.shortcuts_text(view.shortcuts, view.shortcut_count)}", stderr: "",
+        },
+        .Routing(.Shortcut(operation)) => .Shortcut { operation: operation.clone(), revision: view.revision },
         .Routing(.Inputs(operation)) => .Inputs { operation: operation.clone(), revision: view.revision },
         .Routing(.PlaylistStatus) => {
             let text = freemix.routing.playlist_text(view.playlist, view.mix_frame)

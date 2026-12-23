@@ -1,0 +1,484 @@
+namespace freemix_studio_main
+
+priv fn mixt_server(project: str) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: project.clone(), state_epoch: 1, log_id: "log" }
+}
+
+priv fn mixt_strip(id: u64) -> freemix.protocol.MixerStripState {
+    freemix.protocol.MixerStripState {
+        input: input_wire(id), name: "Cam ${id}", label: "", group: .None, gain_millidb: 0, muted: false, soloed: false, follow_video: true,
+        pan_bp: 0, balance_bp: 0, delay_samples: 0, master_send: true,
+        sends: Vec.filled(7, freemix.protocol.MixerSendState { enabled: false, level_millidb: 0, pre_fader: false }),
+        dsp: freemix.protocol.MixerDspState { bypass: false, delay_us: 0, invert_polarity: false, high_pass_enabled: false, high_pass_hz: 80,
+            eq_enabled: false, gate_enabled: false, gate_threshold_millidb: -50_000, compressor_enabled: false, limiter_enabled: false,
+            limiter_ceiling_millidb: -1_000 },
+    }
+}
+
+priv fn mixt_aux(aux: u8) -> freemix.protocol.MixerAuxState {
+    freemix.protocol.MixerAuxState { aux, name: "Bus ${mixer_letter(aux.to_u64() - 1)}", gain_millidb: 0, muted: false }
+}
+
+/// The session on the aux page with aux C chosen.
+priv fn mixt_aux_open(data: MixerDeskData) -> MixerDeskState {
+    let s = mixt_open(data)
+    s.bank = .Auxes
+    mixt_press(mut s, data, MD_ROW + 2)
+    assert s.chosen == .Aux(3)
+    s
+}
+
+priv fn mixt_data(count: u64) -> MixerDeskData {
+    let view = input_check_view()
+    let desk = freemix.protocol.MixerDeskView.new(mixt_server("42"), view.revision)
+    let strips: Vec<freemix.protocol.MixerStripState> = []
+    for i in 1..=count { strips.push(mixt_strip(i)) }
+    let buses: Vec<freemix.protocol.MixerBusState> = [freemix.protocol.MixerBusState { bus: freemix.protocol.WireBusId { value: 1 }, name: "Main", gain_millidb: 0, muted: false }]
+    let master = freemix.protocol.MixerMasterState { gain_millidb: 0, muted: false }
+    let replies: Vec<freemix.protocol.MixerReply> = [.Strips { offset: 0, total: count.to_u32(), soloed: 0, strips }, .Buses { offset: 0, total: 1, buses }]
+    let auxiliary: Vec<freemix.protocol.MixerAuxState> = []
+    for i in 1..=7 { auxiliary.push(mixt_aux(i.to_u8())) }
+    for reply in replies {
+        let msg = freemix.protocol.MixerDeskMessage { request_id: "q", server: mixt_server("42"), revision: view.revision, master, auxiliary: auxiliary.clone(), reply: reply.clone() }
+        assert (try desk.install(msg)) == .Ok(true)
+    }
+    MixerDeskData { view, desk: .Some(desk), solo: .InPlace, audio_refusal: .None }
+}
+
+/// The host sees one more revision with these changes.
+priv fn mixt_step(mut data: MixerDeskData, changes: Vec<freemix.protocol.MixerChange>) {
+    data.view.revision += 1
+    let .Some(desk) = data.desk else { assert false; return }
+    let next = desk.clone()
+    assert (try next.observe(mixt_server("42"), data.view.revision, changes)) == .Ok(true)
+    data.desk = .Some(next)
+}
+
+priv fn mixt_open(data: MixerDeskData) -> MixerDeskState {
+    let s = MixerDeskState {}
+    mixer_desk_sync(mut s, data, 1)
+    assert s.loaded
+    s
+}
+
+priv fn mixt_press(mut s: MixerDeskState, data: MixerDeskData, tag: i64, value: i64 = 0, now: u64 = 10) {
+    mixer_desk_press(mut s, data, tag, value, MixerSeen { chosen: s.chosen, rows: mixer_desk_rows(s) }, now)
+}
+
+priv fn mixt_type(mut s: MixerDeskState, section: MixerSection, at: u64, text: str) {
+    s.section = section
+    let values = mixer_desk_values(s, s.chosen, section)
+    values[at] = text.clone()
+    mixer_desk_typed(mut s, s.chosen, section, values)
+}
+
+priv fn mixt_why(s: MixerDeskState, data: MixerDeskData) -> str { match mixer_desk_plan(s, data) { .Ok(_) => "", .Err(why) => why } }
+
+test "studio mixer desk: every fader position reads back as itself, and 0 dB is exact" {
+    for p in 0..=FADER_TOP { assert fader_position(fader_gain(p)) == p }
+    assert fader_gain(0) == -96_000 && fader_gain(760) == 0 && fader_gain(FADER_TOP) == 12_000 && fader_gain(5_000) == 12_000
+    assert fader_position(24_000) == FADER_TOP && gain_text(-6_540) == "-6.5 dB" && gain_text(-40) == "0 dB" && gain_text(12_000) == "12 dB"
+    assert mixer_bar(.None) == "no level" && mixer_bar(.Some(0)) == "□□□□□□□□□□" && mixer_bar(.Some(1_000_000)).contains("CLIP")
+}
+
+test "studio mixer desk: every setting becomes exactly its own command" {
+    let data = mixt_data(2)
+    let .Some(desk) = data.desk else { return assert false }
+    let target: MixerTarget = .Strip(2)
+    let goals: Vec<(MixerSection, Vec<str>, u64)> = [
+        (.Level, ["-6,5", "-100", "12.34", "480", "off", "off"], 6),
+        (.Sends, ["on", "off", "24", "off", "on", "0", "off", "off", "0", "off", "off", "0", "off", "off", "0", "off", "off", "0", "on", "on", "-96"], 6),
+        (.Processing, ["on", "on", "1.5", "on", "120", "on", "on", "-40", "on", "off", "-3"], 8)]
+    for goal in goals {
+        let saved = mixer_values(desk, target, goal.0) ?? []
+        assert saved.len() == mixer_slots(target, goal.0).len() && mixer_steps(target, goal.0, saved, saved) == .Ok([])
+        let .Ok(steps) = mixer_steps(target, goal.0, saved, goal.1) else { return assert false }
+        assert steps.len() == goal.2
+        for step in steps { assert step.command is .Strip { input, .. } && input.value == 2 && (try step.command.validate()).is_ok() }
+    }
+    let dsp = mixer_values(desk, target, .Processing) ?? []
+    dsp[4] = "200"
+    let .Ok(steps) = mixer_steps(target, .Processing, mixer_values(desk, target, .Processing) ?? [], dsp) else { return assert false }
+    // The frequency keeps its switch.
+    assert steps.len() == 1 && steps[0].command == .Strip { input: input_wire(2), change: .Dsp { change: .HighPass { enabled: false, frequency_hz: 200 } } }
+    let sends = mixer_values(desk, target, .Sends) ?? []
+    sends[20] = "-3"
+    assert mixer_steps(target, .Sends, mixer_values(desk, target, .Sends) ?? [], sends) is .Ok(last) && last.len() == 1 &&
+        last[0].command == .Strip { input: input_wire(2), change: .AuxSend { aux: 7, change: .Level { level_millidb: -3_000 } } }
+    for bad in ["12.001", "-97", "", "loud", "1e3", "0.0001"] {
+        let level = mixer_values(desk, target, .Level) ?? []
+        level[0] = bad.clone()
+        assert mixer_steps(target, .Level, mixer_values(desk, target, .Level) ?? [], level) is .Err(why) && why.contains("Gain dB")
+    }
+}
+
+test "studio mixer desk: a moving fader sends only its newest value and never jumps back" {
+    let data = mixt_data(3)
+    let s = mixt_open(data)
+    assert mixer_desk_grab(mut s, data, .Strip(1), 100.0) && s.live.is_empty()
+    mixer_desk_drag(mut s, 100.0 - 14.4, 144.0)
+    let .Some(MixerSubmit { token, command, expected_revision }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert command == mixer_gain_command(.Strip(1), fader_gain(660)) && expected_revision.is_none()
+    for x in 0..40 { mixer_desk_drag(mut s, 80.0 - x.to_f64(), 144.0) }
+    assert s.live.len() == 1 && mixer_desk_next(mut s, data).is_none()
+    let shown = mixer_desk_shown(s, .Strip(1), .Gain)
+    let state = mixt_strip(1)
+    state.gain_millidb = fader_gain(660)
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    assert mixer_desk_answer(mut s, .Accepted { token, revision: data.view.revision })
+    mixer_desk_sync(mut s, data, 22)
+    assert mixer_desk_shown(s, .Strip(1), .Gain) == shown
+    let .Some(MixerSubmit { token: last, .. }) = mixer_desk_next(mut s, data) else { return assert false }
+    // The receipt may come before the new desk.
+    assert mixer_desk_answer(mut s, .Accepted { token: last, revision: data.view.revision + 1 })
+    mixer_desk_sync(mut s, data, 24)
+    assert mixer_desk_shown(s, .Strip(1), .Gain) == shown && s.holds.len() == 1
+    state.gain_millidb = shown
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 25)
+    assert s.holds.is_empty() && mixer_desk_shown(s, .Strip(1), .Gain) == shown && mixer_desk_next(mut s, data).is_none()
+    // A refused value goes back and says why, without repeating the code.
+    mixer_desk_let_go(mut s)
+    mixt_press(mut s, data, MD_MUTE)
+    let .Some(MixerSubmit { token: mute, command: .Strip { change: .Mute { muted: true }, .. }, .. }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert mixer_desk_answer(mut s, .Refused { token: mute, issue: "/private/x" }) && !mixer_desk_answer(mut s, .Stale { token: mute })
+    assert mixer_desk_shown(s, .Strip(1), .Mute) == 0 && s.warn && !s.note.contains("private")
+}
+
+test "studio mixer desk: the first solo in place needs a second press, and Clear Solo reaches every page" {
+    let data = mixt_data(20)
+    let s = mixt_open(data)
+    mixt_press(mut s, data, MD_SOLO + 1, 0, 100)
+    assert s.live.is_empty() && mixer_desk_solo_text(s, data).1 && mixer_desk_solo_text(s, data).0.contains("PROGRAM")
+    // Another strip, or too late, starts over.
+    mixt_press(mut s, data, MD_SOLO + 2, 0, 101)
+    assert s.live.is_empty()
+    mixt_press(mut s, data, MD_SOLO + 2, 0, 101 + CONFIRM_NS / 1_000_000)
+    assert s.live.is_empty()
+    mixt_press(mut s, data, MD_SOLO + 2, 0, 102 + CONFIRM_NS / 1_000_000)
+    assert s.live.len() == 1 && mixer_desk_soloed(s) == 1 && mixer_desk_solo_text(s, data).1
+    // A second solo only brings one more strip back.
+    mixt_press(mut s, data, MD_SOLO + 3, 0, 103)
+    assert s.live.len() == 2
+    let soloed = mixt_strip(20)
+    soloed.soloed = true
+    mixt_step(mut data, [.Strip { state: soloed }])
+    mixer_desk_sync(mut s, data, 104)
+    assert mixer_desk_soloed(s) == 3
+    mixt_press(mut s, data, MD_CLEAR)
+    assert s.live.len() == 1 && mixer_desk_next(mut s, data) is .Some(MixerSubmit { command: .ClearSolo, .. })
+    // Unknown is treated as in place. Headphones need no second press.
+    let quiet = mixt_data(2)
+    quiet.solo = .Unknown
+    let other = mixt_open(quiet)
+    mixt_press(mut other, quiet, MD_SOLO)
+    assert other.live.is_empty() && other.confirm.is_some()
+    quiet.solo = .Headphones
+    let third = mixt_open(quiet)
+    mixt_press(mut third, quiet, MD_SOLO)
+    assert third.live.len() == 1 && !mixer_desk_solo_text(third, quiet).1
+}
+
+test "studio mixer desk: typed settings go out in guarded steps and retry after an unrelated change" {
+    let data = mixt_data(3)
+    let s = mixt_open(data)
+    s.chosen = .Strip(2)
+    mixt_type(mut s, .Level, 1, "25")
+    mixt_type(mut s, .Level, 3, "480")
+    mixt_press(mut s, data, MD_SET)
+    let .Some(MixerSubmit { token, command, expected_revision }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert command == .Strip { input: input_wire(2), change: .Pan { pan_bp: 2_500 } } && expected_revision == .Some(data.view.revision)
+    assert mixer_desk_answer(mut s, .Stale { token }) && mixer_desk_next(mut s, data).is_none()
+    mixt_step(mut data, [.Strip { state: mixt_strip(3) }])
+    mixer_desk_sync(mut s, data, 22)
+    let .Some(MixerSubmit { token: again, expected_revision: newer, .. }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert newer == .Some(data.view.revision)
+    // Typing on while it is out is not a conflict with oneself.
+    mixt_type(mut s, .Level, 1, "30")
+    let state = mixt_strip(2)
+    state.pan_bp = 2_500
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 24)
+    assert mixer_desk_answer(mut s, .Accepted { token: again, revision: data.view.revision })
+    let .Some(MixerSubmit { token: delay, command: .Strip { change: .Delay { delay_samples: 480 }, .. }, .. }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert mixer_desk_answer(mut s, .Accepted { token: delay, revision: data.view.revision + 1 }) && mixt_why(s, data).contains("Waiting")
+    state.delay_samples = 480
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 26)
+    assert s.drafts.len() == 1 && !s.drafts[0].conflict && mixt_why(s, data).is_empty()
+    let .Ok(rest) = mixer_desk_plan(s, data) else { return assert false }
+    assert rest.len() == 1 && rest[0].command == .Strip { input: input_wire(2), change: .Pan { pan_bp: 3_000 } }
+}
+
+test "studio mixer desk: remote edits keep unrelated drafts and stop on the same setting" {
+    let data = mixt_data(3)
+    let s = mixt_open(data)
+    s.chosen = .Strip(2)
+    mixt_type(mut s, .Level, 1, "25")
+    let state = mixt_strip(2)
+    state.gain_millidb = -3_000
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 20)
+    assert mixer_desk_values(s, .Strip(2), .Level)[0] == "-3" && mixer_desk_values(s, .Strip(2), .Level)[1] == "25" && !s.drafts[0].conflict
+    state.pan_bp = -500
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 21)
+    assert s.drafts[0].conflict && mixt_why(s, data).contains("Another operator")
+    let kept = mixt_open(data)
+    kept.chosen = .Strip(2)
+    kept.drafts = s.drafts.clone()
+    mixt_press(mut kept, data, MD_KEEP)
+    assert kept.live.is_empty() && kept.steps.is_empty() && mixt_why(kept, data).is_empty()
+    mixt_press(mut s, data, MD_RELOAD)
+    assert s.drafts.is_empty() && mixer_desk_values(s, .Strip(2), .Level)[1] == "-5"
+    // The same value from someone else leaves nothing to save.
+    mixt_type(mut s, .Level, 1, "+10,0")
+    state.pan_bp = 1_000
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 22)
+    assert s.drafts.is_empty()
+    // A change that slips in between Set and sending stops the save.
+    mixt_type(mut s, .Level, 1, "40")
+    mixt_press(mut s, data, MD_SET)
+    state.pan_bp = 0
+    mixt_step(mut data, [.Strip { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 23)
+    assert mixer_desk_next(mut s, data).is_none() && s.steps.is_empty() && s.drafts[0].conflict && s.note.contains("first")
+}
+
+test "studio mixer desk: nothing is sent without permission, a complete desk or a connection" {
+    let data = mixt_data(2)
+    assert MixerDeskData {}.audio_refusal.is_some()
+    let s = mixt_open(data)
+    mixt_press(mut s, data, MD_MUTE + 6)
+    assert mixer_desk_shown(s, .Master, .Mute) == 1
+    data.audio_refusal = .Some("this session lacks the control_audio permission")
+    assert mixer_desk_next(mut s, data).is_none() && s.live.is_empty() && mixer_desk_shown(s, .Master, .Mute) == 0
+    mixt_press(mut s, data, MD_MUTE)
+    assert s.live.is_empty() && mixer_desk_hint(s, data).contains("audio, operator or admin")
+    assert !mixer_desk_grab(mut s, data, .Master, 0.0)
+    data.audio_refusal = .None
+    let full = data.desk.clone()
+    data.desk = .None
+    mixer_desk_sync(mut s, data, 21)
+    // The old desk stays on screen while the new one is read.
+    assert !s.loaded && mixer_desk_rows(s).len() == 2 && mixer_desk_blocked(s, data).contains("Loading")
+    mixt_press(mut s, data, MD_MUTE)
+    assert s.live.is_empty()
+    data.failing = true
+    assert mixer_desk_blocked(s, data).contains("cannot be read")
+    // Pages that are still coming in are not a desk either.
+    data.desk = .Some(freemix.protocol.MixerDeskView.new(mixt_server("42"), data.view.revision))
+    mixer_desk_sync(mut s, data, 22)
+    assert !s.loaded
+    data.failing = false
+    data.desk = full
+    mixer_desk_sync(mut s, data, 1_023)
+    mixt_press(mut s, data, MD_MUTE)
+    data.view.busy = true
+    assert mixer_desk_next(mut s, data).is_none()
+    data.view.busy = false
+    assert mixer_desk_next(mut s, data).is_some()
+    data.view.online = false
+    mixer_desk_sync(mut s, data, 1_026)
+    assert s.flight.is_none() && s.holds.is_empty() && s.note.contains("Connection lost")
+}
+
+test "studio mixer desk: pages, removed channels and buses keep each press on its own channel" {
+    let data = mixt_data(20)
+    let s = mixt_open(data)
+    for _ in 0..9 { mixt_press(mut s, data, MD_NEXT) }
+    assert s.page == 3 && mixer_desk_rows(s) == [MixerTarget.Strip(19), .Strip(20)].to_vec()
+    mixt_press(mut s, data, MD_ROW + 1)
+    assert s.chosen == .Strip(20)
+    mixt_press(mut s, data, MD_ROW + 3)
+    assert s.chosen == .Strip(20)
+    mixt_type(mut s, .Level, 1, "5")
+    // Two inputs are left when a press for the old list arrives.
+    let small = mixt_data(2)
+    small.view.revision += 1
+    let .Some(desk) = small.desk else { return assert false }
+    desk.revision = small.view.revision
+    small.desk = .Some(desk)
+    mixer_desk_sync(mut s, small, 20)
+    assert s.page == 0 && s.chosen == .Master && s.drafts.is_empty() && s.note.contains("removed")
+    mixer_desk_press(mut s, small, MD_MUTE, 0, MixerSeen { chosen: .Strip(20), rows: [.Strip(19), .Strip(20)] }, 21)
+    assert s.live.is_empty() && s.note.contains("removed")
+    s.bank = .Buses
+    mixt_press(mut s, small, MD_FADER, 500)
+    assert mixer_desk_next(mut s, small) is .Some(MixerSubmit { command: .Bus { bus, change: .Gain { gain_millidb: -13_000 } }, .. }) && bus.value == 1
+    mixt_press(mut s, small, MD_SOLO)
+    assert s.live.is_empty() && s.note.contains("Only inputs") && mixer_slots(.Bus(1), .Sends).is_empty() && mixer_slots(.Master, .Level).len() == 1
+}
+
+test "studio mixer desk: a gain above the fader stays until it is really moved" {
+    let data = mixt_data(1)
+    let loud = mixt_strip(1)
+    loud.gain_millidb = 18_000
+    mixt_step(mut data, [.Strip { state: loud }])
+    let s = mixt_open(data)
+    s.chosen = .Strip(1)
+    mixt_press(mut s, data, MD_FADER, FADER_TOP)
+    mixt_press(mut s, data, MD_LOUDER)
+    assert s.live.is_empty()
+    mixt_type(mut s, .Level, 1, "5")
+    let .Ok(steps) = mixer_desk_plan(s, data) else { return assert false }
+    assert steps.len() == 1
+    mixt_press(mut s, data, MD_FADER, 760)
+    assert s.live.len() == 1 && s.live[0].value == 0
+}
+
+test "studio mixer desk: old meters go dark, and words and tags are fixed" {
+    let data = mixt_data(2)
+    let channel = freemix.protocol.AudioMeterChannel { peak_millionths: 500_000, rms_millionths: 1 }
+    let quiet = freemix.protocol.AudioMeterChannel { peak_millionths: 2, rms_millionths: 1 }
+    let meters = freemix.protocol.AudioMetersMessage { server: mixt_server("42"), sequence: 4, frame: 1, start_sample: 0, end_sample: 9, master: [quiet, channel],
+        inputs: [freemix.protocol.InputAudioMeters { input: input_wire(2), channels: [quiet] }], monitor: .None }
+    assert mixer_peak(meters, .Master) == .Some(500_000) && mixer_peak(meters, .Strip(2)) == .Some(2)
+    assert mixer_peak(meters, .Strip(1)).is_none() && mixer_peak(meters, .Bus(1)).is_none()
+    data.meters = .Some(meters)
+    let s = mixt_open(data)
+    assert s.fresh
+    mixer_desk_sync(mut s, data, 1 + MIXER_SILENT_MS)
+    assert !s.fresh
+    for issue in ["unknown_input", "unknown_bus", "saved_dsp_returns", "saved_dsp_unsupported", "invalid_mixer_command", "mixer_too_large", "invalid_name", "permission_denied", "project_locked"] {
+        assert mixer_desk_reason(issue).contains(" / ") && mixer_desk_reason(issue) != mixer_desk_reason("")
+    }
+    let tags: Vec<i64> = []
+    for row in mixer_desk_menu() {
+        assert row.tag >= MD_FIRST && row.tag <= MD_LAST && row.key.is_empty() && !tags.contains(row.tag)
+        tags.push(row.tag)
+    }
+    // Another show drops what was typed for this one.
+    s.chosen = .Strip(2)
+    mixt_type(mut s, .Sends, 0, "on")
+    let other = data.desk.clone()
+    let .Some(desk) = other else { return assert false }
+    desk.server = mixt_server("43")
+    data.desk = .Some(desk)
+    mixer_desk_sync(mut s, data, 2)
+    assert s.loaded && s.drafts.is_empty() && s.chosen == .Master && s.note.contains("Another show")
+}
+
+test "studio mixer desk: all seven aux masters have their own fader and mute" {
+    let data = mixt_data(9)
+    let s = mixt_open(data)
+    s.bank = .Auxes
+    let seen: Vec<MixerTarget> = mixer_desk_rows(s)
+    mixt_press(mut s, data, MD_NEXT)
+    for t in mixer_desk_rows(s) { seen.push(t) }
+    assert seen.len() == 7
+    for i in 0..7 {
+        assert seen[i] == .Aux(i + 1)
+        let aux = (i + 1).to_u8()
+        assert mixer_gain_command(seen[i], -500) == .Aux { aux, change: .Gain { gain_millidb: -500 } }
+        assert mixer_mute_command(seen[i], true) == .Aux { aux, change: .Mute { muted: true } }
+    }
+    // Aux G is alone on the second page.
+    mixt_press(mut s, data, MD_MUTE + 1)
+    assert s.live.is_empty()
+    mixt_press(mut s, data, MD_MUTE)
+    let .Some(MixerSubmit { token, command, expected_revision }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert command == .Aux { aux: 7, change: .Mute { muted: true } } && expected_revision.is_none()
+    assert mixer_desk_header(s, data).contains("1 aux muted") && mixer_desk_shown(s, .Bus(7), .Mute) == 0
+    let state = mixt_aux(7)
+    state.muted = true
+    mixt_step(mut data, [.Aux { state }])
+    assert mixer_desk_answer(mut s, .Accepted { token, revision: data.view.revision })
+    mixer_desk_sync(mut s, data, 20)
+    assert s.holds.is_empty() && mixer_desk_shown(s, .Aux(7), .Mute) == 1
+    mixt_press(mut s, data, MD_FADER, 500)
+    assert mixer_desk_next(mut s, data) is .Some(MixerSubmit { command: .Aux { aux: 7, change: .Gain { gain_millidb: -13_000 } }, .. })
+    mixt_press(mut s, data, MD_SOLO)
+    assert s.live.is_empty() && s.note.contains("Only inputs")
+}
+
+test "studio mixer desk: an aux name is checked and goes out guarded" {
+    let data = mixt_data(1)
+    let s = mixt_aux_open(data)
+    assert mixer_desk_values(s, .Aux(3), .Level) == ["0", "Bus C"].to_vec()
+    for bad in ["", "   ", "two\nlines", "ñññññññññññññññññ", "123456789012345678901234567890123"] {
+        mixt_type(mut s, .Level, 1, bad)
+        assert mixt_why(s, data).contains("1 to 32 bytes")
+    }
+    // Digits are a name like any other, not a number to respell.
+    mixt_type(mut s, .Level, 1, "+7,0")
+    mixt_type(mut s, .Level, 0, "-6,5")
+    mixt_press(mut s, data, MD_SET)
+    let .Some(MixerSubmit { token, command, .. }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert command == .Aux { aux: 3, change: .Gain { gain_millidb: -6_500 } }
+    let state = mixt_aux(3)
+    state.gain_millidb = -6_500
+    mixt_step(mut data, [.Aux { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 20)
+    assert mixer_desk_answer(mut s, .Accepted { token, revision: data.view.revision })
+    let .Some(MixerSubmit { token: rename, command: next, expected_revision }) = mixer_desk_next(mut s, data) else { return assert false }
+    assert next == .Aux { aux: 3, change: .Name { name: "+7,0" } } && expected_revision == .Some(data.view.revision)
+    state.name = "+7,0"
+    mixt_step(mut data, [.Aux { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 21)
+    assert mixer_desk_answer(mut s, .Accepted { token: rename, revision: data.view.revision })
+    assert s.drafts.is_empty() && mixer_desk_detail(s).contains("Aux C: +7,0")
+}
+
+test "studio mixer desk: renaming an aux needs only the edit permission, and mixing only audio" {
+    let data = mixt_data(1)
+    data.view.edit_refusal = .Some("the project is locked")
+    let s = mixt_aux_open(data)
+    assert mixer_desk_hint(s, data).contains("read-only: the project is locked")
+    mixt_type(mut s, .Level, 1, "Stage")
+    mixt_press(mut s, data, MD_SET)
+    assert s.steps.is_empty() && s.note.contains("project is locked")
+    // One forbidden change holds back the whole save.
+    mixt_type(mut s, .Level, 0, "-3")
+    assert mixt_why(s, data).contains("project is locked")
+    mixt_press(mut s, data, MD_MUTE + 2)
+    assert mixer_desk_next(mut s, data) is .Some(MixerSubmit { command: .Aux { aux: 3, change: .Mute { muted: true } }, .. })
+    // An editor without audio.
+    let other = mixt_data(1)
+    other.audio_refusal = .Some("this session lacks the control_audio permission")
+    let e = mixt_aux_open(other)
+    assert mixer_desk_hint(e, other).contains("rename this aux, but not mix")
+    mixt_press(mut e, other, MD_MUTE + 2)
+    assert e.live.is_empty() && e.note.contains("Listen only") && !mixer_desk_grab(mut e, other, .Aux(3), 0.0)
+    mixt_type(mut e, .Level, 1, "Stage")
+    mixt_press(mut e, other, MD_SET)
+    assert mixer_desk_next(mut e, other) is .Some(MixerSubmit { command: .Aux { aux: 3, change: .Name { name } }, .. }) && name == "Stage"
+    // The padlock closes between Set and sending. The typed name stays.
+    let late = mixt_data(1)
+    let l = mixt_aux_open(late)
+    mixt_type(mut l, .Level, 1, "Stage")
+    mixt_press(mut l, late, MD_SET)
+    late.view.edit_refusal = .Some("the project is locked")
+    assert mixer_desk_next(mut l, late).is_none() && l.steps.is_empty() && l.drafts.len() == 1 && l.note.contains("read-only")
+}
+
+test "studio mixer desk: two operators naming one aux is a conflict, but naming and mixing is not" {
+    let data = mixt_data(1)
+    let s = mixt_aux_open(data)
+    mixt_type(mut s, .Level, 1, "Stage")
+    let state = mixt_aux(3)
+    state.gain_millidb = -9_000
+    state.muted = true
+    mixt_step(mut data, [.Aux { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 20)
+    assert !s.drafts[0].conflict && mixer_desk_values(s, .Aux(3), .Level) == ["-9", "Stage"].to_vec()
+    state.name = "Foldback"
+    mixt_step(mut data, [.Aux { state: state.clone() }])
+    mixer_desk_sync(mut s, data, 21)
+    assert s.drafts[0].conflict && mixt_why(s, data).contains("Another operator")
+    let kept = mixt_open(data)
+    kept.chosen = .Aux(3)
+    kept.drafts = s.drafts.clone()
+    mixt_press(mut kept, data, MD_KEEP)
+    let .Ok(steps) = mixer_desk_plan(kept, data) else { return assert false }
+    assert steps.len() == 1 && steps[0].before == ["Foldback"].to_vec() && steps[0].command == .Aux { aux: 3, change: .Name { name: "Stage" } }
+    mixt_press(mut s, data, MD_RELOAD)
+    assert s.drafts.is_empty() && mixer_desk_values(s, .Aux(3), .Level)[1] == "Foldback"
+    // A name that changes between Set and sending is not overwritten.
+    mixt_press(mut kept, data, MD_SET)
+    state.name = "Lobby"
+    mixt_step(mut data, [.Aux { state }])
+    mixer_desk_sync(mut kept, data, 22)
+    assert mixer_desk_next(mut kept, data).is_none() && kept.drafts[0].conflict && kept.note.contains("first")
+}

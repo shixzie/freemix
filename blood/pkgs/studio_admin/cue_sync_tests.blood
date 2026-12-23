@@ -1,0 +1,454 @@
+namespace freemix.studio_admin
+
+// Pure: no transport, clock, storage or tasks.
+
+priv fn ct_server(epoch: u64 = 1, project: str = "42") -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: project.clone(), state_epoch: epoch, log_id: "log" }
+}
+
+priv fn ct_status(list: u64, standby: u64 = 1, count: u32 = 3) -> freemix.protocol.CueDeskStatus {
+    freemix.protocol.CueDeskStatus { list, name: "List ${list}", cues: count, unavailable: .None, standby: .Some(standby), live: .None,
+        played: [], waiting: .None, armed: .None, targets: .None, armed_targets: .None, fault: .None, confirm: .None }
+}
+
+priv fn ct_cues(count: u64, name: str = "Cue") -> Vec<freemix.protocol.CueDeskCue> {
+    let out: Vec<freemix.protocol.CueDeskCue> = []
+    for i in 1..=count {
+        out.push(freemix.protocol.CueDeskCue { id: i, name: "${name} ${i}", auto_follow: false, enabled: true, steps: [.Take],
+            needs: freemix.protocol.CueDeskNeeds {} })
+    }
+    out
+}
+
+priv fn ct_index(ids: [u64]) -> freemix.protocol.CueDeskReply {
+    let lists: Vec<freemix.protocol.CueDeskStatus> = []
+    for id in ids { lists.push(ct_status(id)) }
+    .Index { lists }
+}
+
+priv fn ct_list(status: freemix.protocol.CueDeskStatus) -> freemix.protocol.CueDeskReply {
+    .List { cues: ct_cues(status.cues.to_u64()), status: status.clone() }
+}
+
+priv fn ct_answer(request: freemix.protocol.CueDeskRequest, revision: u64, reply: freemix.protocol.CueDeskReply,
+    frame: u64 = 100) -> freemix.protocol.CueDeskMessage {
+    freemix.protocol.CueDeskMessage { request_id: request.request_id.clone(), server: ct_server(), revision, frame, reply: reply.clone() }
+}
+
+priv fn ct_next(mut s: CueSync, now: u64) -> Option<freemix.protocol.CueDeskRequest> { s.next(now, 0, freemix.types.FPS_30) }
+
+// Asks, checks what was asked, and answers it.
+priv fn ct_serve(mut s: CueSync, now: u64, query: freemix.protocol.CueDeskQuery, revision: u64,
+    reply: freemix.protocol.CueDeskReply, frame: u64 = 100) -> Option<CueReceipt> {
+    let .Some(request) = ct_next(mut s, now) else { return .None }
+    if request.query != query || (try request.validate()).is_err() { return .None }
+    .Some(s.receive(ct_answer(request, revision, reply, frame), now))
+}
+
+// Open at revision 5 with nothing read.
+priv fn ct_open() -> CueSync fails { freemix.protocol.WireError } {
+    let s = CueSync.new("run1")?
+    s.connect(ct_server(), 5)
+    s.open()
+    s
+}
+
+// Lists 1 and 2, with list 1 selected and read at 1_000.
+priv fn ct_ready() -> CueSync fails { freemix.protocol.WireError } {
+    let s = ct_open()?
+    if ct_serve(mut s, 900, .Index, 5, ct_index([1, 2])) != .Some(.Applied) ||
+        ct_serve(mut s, 1_000, .List { list: 1 }, 5, ct_list(ct_status(1))) != .Some(.Applied) || !s.ready() || s.reading() {
+        fail freemix.protocol.WireError.InvalidField { field: "test", value: "not ready" }
+    }
+    s
+}
+
+priv fn ct_standby(s: CueSync) -> u64 { match s.detail() { .Some(d) => d.status.standby ?? 0, .None => 0 } }
+
+// A list whose cue `cue` is armed for frame `due`.
+priv fn ct_armed(list: u64, due: u64) -> freemix.protocol.CueDeskStatus {
+    let status = ct_status(list)
+    status.armed = .Some(freemix.protocol.CueDeskTimer { cue: 1, step: 0, due: .Frame { frame: due } })
+    status
+}
+
+test "cue sync: the first index selects the first list, whose cues are read next" {
+    assert (try CueSync.new("bad nonce")).is_err()
+    let s = CueSync.new("run1")?
+    s.open()
+    assert ct_next(mut s, 0).is_none() && s.commit(ct_server(), 1, [], 0) == .Foreign && !s.reading()
+    s.connect(ct_server(), 5)
+    let .Some(first) = ct_next(mut s, 0) else { return assert false }
+    assert first.query == .Index && ct_next(mut s, 1).is_none() && s.lists().is_none() && s.reading()
+    let good = ct_answer(first, 5, ct_index([4, 2]))
+    for other in [freemix.protocol.CueDeskMessage { request_id: "run1-cue9", ..good.clone() },
+        freemix.protocol.CueDeskMessage { server: ct_server(2), ..good.clone() }] {
+        assert s.receive(other, 1) == .Ignored && ct_next(mut s, 1).is_none() && s.lists().is_none()
+    }
+    assert s.receive(good, 1) == .Applied && s.receive(good, 1) == .Ignored
+    assert s.selected() == 4 && s.lost().is_none() && s.detail().is_none() && s.lists() is .Some(rows) && rows.len() == 2 && rows[0].current
+    assert ct_next(mut s, 49).is_none()
+    assert ct_serve(mut s, 50, .List { list: 4 }, 5, ct_list(ct_status(4)), 120) == .Some(.Applied)
+    assert s.detail() is .Some(d) && d.current && d.cues.len() == 3 && d.revision == 5 && d.frame == 120 && d.at_ms == 50
+    assert !s.reading() && ct_next(mut s, 1_000_000).is_none()
+    // A show without any list.
+    let t = ct_open()?
+    assert ct_serve(mut t, 0, .Index, 5, ct_index([])) == .Some(.Applied) && t.selected() == 0 && t.lists() == .Some([])
+    assert !t.reading() && ct_next(mut t, 1_000_000).is_none()
+}
+
+test "cue sync: unrelated revisions cost nothing and keep the picture right" {
+    let s = ct_ready()?
+    let version = s.version()
+    for revision in 6..=40u64 { assert s.commit(ct_server(), revision, [], 1_000) == .Applied }
+    assert s.version() == version && s.ready() && ct_next(mut s, 60_000).is_none()
+    assert s.detail() is .Some(d) && d.revision == 40
+}
+
+test "cue sync: a status in the batch lands without asking, also next to its raw event" {
+    let s = ct_ready()?
+    let next = ct_status(1, 2)
+    next.live = .Some(1)
+    assert s.commit(ct_server(), 6, [.Moved { list: 1 }, .Status { status: ct_status(1, 3), frame: 130 }, .Status { status: next, frame: 131 }], 2_000) == .Applied
+    assert s.ready() && ct_standby(s) == 2 && ct_next(mut s, 9_000).is_none()
+    assert s.detail() is .Some(d) && d.revision == 6 && d.frame == 131 && d.at_ms == 2_000
+    assert s.commit(ct_server(), 7, [.Status { status: ct_status(2, 3), frame: 140 }], 2_100) == .Applied && s.ready()
+    assert s.lists() is .Some(rows) && rows[1].status.standby == .Some(3) && rows[1].current && ct_next(mut s, 9_000).is_none()
+    // Other cues than the ones on screen: the list is read again.
+    assert s.commit(ct_server(), 8, [.Status { status: ct_status(1, 4, 4), frame: 150 }], 2_200) == .Applied && !s.ready() && ct_standby(s) == 2
+    assert ct_serve(mut s, 9_000, .List { list: 1 }, 8, ct_list(ct_status(1, 4, 4))) == .Some(.Applied) && ct_standby(s) == 4
+    // Cues may fire cues of a list that just became unavailable.
+    let broken = ct_status(2)
+    broken.unavailable = .Some("missing_input")
+    let _ = s.commit(ct_server(), 9, [.Status { status: broken, frame: 160 }], 9_100)
+    assert !s.ready() && ct_next(mut s, 9_300) is .Some(request) && request.query == .List { list: 1 }
+    // One that contradicts itself may be about any list.
+    let t = ct_ready()?
+    let bad = ct_status(1)
+    bad.played = [3, 2]
+    assert t.commit(ct_server(), 6, [.Status { status: bad, frame: 130 }], 1_000) == .Applied && !t.ready() && t.revision() == 6
+}
+
+test "cue sync: a moved list keeps its picture and costs one read" {
+    let s = ct_ready()?
+    let _ = s.commit(ct_server(), 6, [.Moved { list: 1 }], 1_000)
+    assert !s.ready() && s.reading() && s.detail() is .Some(d) && !d.current && d.revision == 5 && d.cues.len() == 3
+    // Paced after the read at 1_000.
+    assert ct_next(mut s, 1_199).is_none()
+    assert ct_serve(mut s, 1_200, .List { list: 1 }, 6, ct_list(ct_status(1, 2))) == .Some(.Applied)
+    // The index row came with it.
+    assert ct_standby(s) == 2 && s.lists() is .Some(rows) && rows[0].current && rows[0].status.standby == .Some(2) && !s.reading()
+    // Another list only needs the index.
+    let _ = s.commit(ct_server(), 7, [.Moved { list: 2 }], 1_300)
+    assert s.ready() && ct_serve(mut s, 1_300, .Index, 7, ct_index([1, 2])) == .Some(.Applied) && !s.reading()
+    // Lists that nobody announced, and edits, need both.
+    for impact in [CueImpact.Moved { list: 9 }, .Lists] {
+        let t = ct_ready()?
+        let _ = t.commit(ct_server(), 6, [impact.clone()], 2_000)
+        assert t.reading() && ct_next(mut t, 2_000).is_some()
+    }
+}
+
+test "cue sync: revisions while a read is in flight" {
+    let s = ct_ready()?
+    let _ = s.commit(ct_server(), 6, [.Moved { list: 1 }], 2_000)
+    let .Some(slow) = ct_next(mut s, 2_000) else { return assert false }
+    let _ = s.commit(ct_server(), 7, [], 2_010)
+    let _ = s.commit(ct_server(), 8, [.Moved { list: 1 }], 2_020)
+    // Newer than the screen but already overtaken: shown, and read again.
+    assert s.receive(ct_answer(slow, 7, ct_list(ct_status(1, 2))), 2_030) == .Outdated && ct_standby(s) == 2 && !s.ready()
+    assert ct_next(mut s, 2_199).is_none()
+    let .Some(again) = ct_next(mut s, 2_200) else { return assert false }
+    // An unrelated revision does not spoil the answer from before it.
+    let _ = s.commit(ct_server(), 9, [], 2_210)
+    assert s.receive(ct_answer(again, 8, ct_list(ct_status(1, 3))), 2_220) == .Applied && s.detail() is .Some(d) && d.revision == 9
+    // A status that lands first beats the older answer.
+    let _ = s.commit(ct_server(), 10, [.Moved { list: 1 }], 3_000)
+    let .Some(old) = ct_next(mut s, 3_000) else { return assert false }
+    let t = ct_ready()?
+    assert s.receive(ct_answer(old, 10, ct_list(ct_status(1, 1))), 3_010) == .Applied
+    let _ = t.commit(ct_server(), 6, [.Lists], 3_000)
+    let .Some(first) = ct_next(mut t, 3_000) else { return assert false }
+    let _ = t.commit(ct_server(), 7, [.Status { status: ct_status(1, 3), frame: 140 }], 3_005)
+    assert t.receive(ct_answer(first, 6, if first.query == .Index { ct_index([1, 2]) } else { ct_list(ct_status(1, 2)) }), 3_010) != .Rejected
+    assert t.lists() is .Some(rows) && rows[0].status.standby == .Some(3)
+}
+
+test "cue sync: an answer ahead of the stream absorbs the revisions before it" {
+    let s = ct_ready()?
+    let _ = s.commit(ct_server(), 6, [.Moved { list: 1 }], 2_000)
+    assert ct_serve(mut s, 2_000, .List { list: 1 }, 8, ct_list(ct_status(1, 3))) == .Some(.Applied) && s.revision() == 6
+    let _ = s.commit(ct_server(), 7, [.Status { status: ct_status(1, 2), frame: 110 }], 2_010)
+    let _ = s.commit(ct_server(), 8, [.Lists], 2_020)
+    assert s.ready() && ct_standby(s) == 3 && s.detail() is .Some(d) && d.revision == 8
+    let _ = s.commit(ct_server(), 9, [.Moved { list: 1 }], 2_030)
+    assert !s.ready()
+
+    // An index ahead does not touch the cues on screen before their turn.
+    let t = ct_ready()?
+    let _ = t.commit(ct_server(), 6, [.Moved { list: 2 }], 2_000)
+    assert ct_serve(mut t, 2_000, .Index, 8, .Index { lists: [ct_status(1, 3), ct_status(2)] }) == .Some(.Applied)
+    assert t.ready() && ct_standby(t) == 1 && t.detail() is .Some(before) && before.revision == 6
+    let _ = t.commit(ct_server(), 7, [.Status { status: ct_status(1, 2), frame: 110 }], 2_010)
+    assert ct_standby(t) == 2 && t.lists() is .Some(rows) && rows[0].status.standby == .Some(3)
+    let _ = t.commit(ct_server(), 8, [.Status { status: ct_status(1, 3), frame: 111 }], 2_020)
+    assert ct_standby(t) == 3 && t.ready() && !t.reading()
+}
+
+test "cue sync: selecting, removed lists and lists the daemon does not know" {
+    let s = ct_ready()?
+    s.select(0)
+    s.select(1)
+    assert s.ready()
+    let _ = s.commit(ct_server(), 6, [.Moved { list: 1 }], 2_000)
+    let .Some(old) = ct_next(mut s, 2_000) else { return assert false }
+    s.select(2)
+    assert s.selected() == 2 && s.detail().is_none() && ct_next(mut s, 2_010).is_none()
+    // Useless for the page, but its index row is taken.
+    assert s.receive(ct_answer(old, 6, ct_list(ct_status(1, 2))), 2_020) == .Overtaken && s.detail().is_none()
+    assert s.lists() is .Some(rows) && rows[0].current && rows[0].status.standby == .Some(2)
+    assert ct_serve(mut s, 2_050, .List { list: 2 }, 6, ct_list(ct_status(2))) == .Some(.Applied) && !s.reading()
+    // Removed: only a current index moves the selection.
+    let _ = s.commit(ct_server(), 7, [.Lists], 3_000)
+    assert ct_serve(mut s, 3_000, .Index, 7, ct_index([1])) == .Some(.Applied)
+    assert s.selected() == 1 && s.lost() == .Some(2) && s.detail().is_none()
+    s.select(1)
+    assert s.lost().is_none() && ct_serve(mut s, 3_050, .List { list: 1 }, 7, ct_list(ct_status(1))) == .Some(.Applied)
+    // Unknown to the daemon although no event said so.
+    s.select(9)
+    assert ct_serve(mut s, 4_000, .List { list: 9 }, 7, .UnknownList { list: 9 }) == .Some(.Applied) && s.problem().contains("no longer")
+    assert ct_serve(mut s, 4_050, .Index, 7, ct_index([1])) == .Some(.Applied) && s.lost() == .Some(9) && s.selected() == 1 && s.problem().is_empty()
+    // A daemon that contradicts itself is asked less and less often.
+    let asked = 0u64
+    for now in 5_000..=65_000u64 {
+        if now % 10 != 0 { continue }
+        let .Some(request) = ct_next(mut s, now) else { continue }
+        asked += 1
+        let _ = s.receive(ct_answer(request, 7, if request.query == .Index { ct_index([1]) } else { .UnknownList { list: 1 } }), now)
+    }
+    assert asked > 4 && asked < 40
+}
+
+test "cue sync: timeouts, refusals and wrong answers back off and keep the picture" {
+    let s = ct_ready()?
+    let _ = s.commit(ct_server(), 6, [.Moved { list: 1 }], 2_000)
+    let .Some(lost) = ct_next(mut s, 2_000) else { return assert false }
+    assert ct_next(mut s, 6_999).is_none() && ct_next(mut s, 7_000).is_none() && s.problem().contains("in time")
+    assert s.receive(ct_answer(lost, 6, ct_list(ct_status(1))), 7_001) == .Ignored && !s.refuse(lost.request_id, "Old", true, 7_001)
+    let now = 7_500u64
+    for wait in [1_000u64, 2_000, 4_000, 8_000, 8_000] {
+        let .Some(request) = ct_next(mut s, now) else { return assert false }
+        assert s.refuse(request.request_id, "Busy", true, now) && s.problem() == "Busy" && s.detail().is_some()
+        // Neither moves nor the other kind of read shorten the delay.
+        let _ = s.commit(ct_server(), s.revision() + 1, [.Moved { list: 1 }], now)
+        assert ct_next(mut s, now + wait - 1).is_none()
+        now += wait
+    }
+    let .Some(request) = ct_next(mut s, now) else { return assert false }
+    assert s.refuse(request.request_id, "Not allowed", false, now) && ct_next(mut s, now + 29_999).is_none()
+    s.retry_now()
+    assert ct_serve(mut s, now + 200, .List { list: 1 }, s.revision(), ct_list(ct_status(1))) == .Some(.Applied) && s.problem().is_empty()
+
+    let uncounted: freemix.protocol.CueDeskReply = .List { status: ct_status(1), cues: ct_cues(2) }
+    for reply in [uncounted, ct_index([1]), ct_list(ct_status(2)), .UnknownList { list: 2 }] {
+        let t = ct_ready()?
+        let _ = t.commit(ct_server(), 6, [.Moved { list: 1 }], 2_000)
+        assert ct_serve(mut t, 2_000, .List { list: 1 }, 6, reply) == .Some(.Rejected)
+        assert t.problem().contains("cannot use") && t.detail().is_some() && !t.ready() && ct_next(mut t, 2_499).is_none()
+        // From before a revision the daemon had already sent.
+        assert ct_serve(mut t, 2_500, .List { list: 1 }, 5, ct_list(ct_status(1))) == .Some(.Rejected) && ct_next(mut t, 3_499).is_none()
+        assert ct_serve(mut t, 3_500, .List { list: 1 }, 6, ct_list(ct_status(1))) == .Some(.Applied) && t.problem().is_empty()
+    }
+}
+
+test "cue sync: a timer that ran out unseen is asked about, less and less often" {
+    let s = ct_ready()?
+    let _ = s.commit(ct_server(), 6, [.Status { status: ct_armed(1, 130), frame: 100 }], 2_000)
+    // Due after one second at 30 frames per second.
+    assert ct_next(mut s, 3_000).is_none() && ct_next(mut s, 3_100).is_none() && ct_next(mut s, 3_349).is_none()
+    let times: Vec<u64> = []
+    for now in 3_350..=30_000u64 {
+        let .Some(request) = ct_next(mut s, now) else { continue }
+        times.push(now)
+        assert request.query == .List { list: 1 } && s.ready()
+        assert s.receive(ct_answer(request, 6, ct_list(ct_armed(1, 130)), 131), now) == .Applied
+    }
+    assert times.len() >= 6 && times.len() <= 12 && times[0] == 3_350 && times[times.len() - 1] - times[times.len() - 2] >= 4_000
+    // The answer shows what happened. That ends the asking.
+    let .Some(request) = ct_next(mut s, 40_000) else { return assert false }
+    assert s.receive(ct_answer(request, 6, ct_list(ct_status(1, 2)), 900), 40_000) == .Applied && ct_standby(s) == 2
+    assert ct_next(mut s, 90_000).is_none()
+    // Another list's timer asks for the index. Held timers never run out.
+    let _ = s.commit(ct_server(), 7, [.Status { status: ct_armed(2, 910), frame: 905 }], 90_000)
+    assert ct_next(mut s, 91_000).is_none() && ct_next(mut s, 91_250) is .Some(index) && index.query == .Index
+    let t = ct_ready()?
+    let held = ct_armed(1, 0)
+    held.armed = .Some(freemix.protocol.CueDeskTimer { cue: 1, step: 0, due: .Held { frames_left: 5 } })
+    held.confirm = .Some(freemix.protocol.CueDeskNeeds {})
+    let _ = t.commit(ct_server(), 6, [.Status { status: held, frame: 100 }], 2_000)
+    assert t.ready() && ct_next(mut t, 50_000).is_none() && ct_next(mut t, 60_000).is_none()
+}
+
+test "cue sync: an index that shows an untold change has the cues read again once" {
+    let s = ct_ready()?
+    let _ = s.commit(ct_server(), 6, [.Moved { list: 2 }], 2_000)
+    let broken = ct_status(2)
+    broken.unavailable = .Some("missing_input")
+    assert ct_serve(mut s, 2_000, .Index, 6, .Index { lists: [ct_status(1), broken] }) == .Some(.Applied) && !s.ready()
+    assert ct_serve(mut s, 2_100, .List { list: 1 }, 6, ct_list(ct_status(1))) == .Some(.Applied) && s.ready() && !s.reading()
+}
+
+test "cue sync: closing, gaps, reconnects and other servers" {
+    let s = ct_ready()?
+    assert s.commit(ct_server(), 5, [.Lists], 0) == .Repeated && s.commit(ct_server(2), 6, [.Lists], 0) == .Foreign && s.ready()
+    s.connect(ct_server(), 5)
+    assert s.ready() && ct_next(mut s, 2_000).is_none()
+    // Missed revisions keep the picture, marked as not current.
+    assert s.commit(ct_server(), 8, [], 2_000) == .Gap && !s.ready() && s.detail().is_some()
+    let .Some(old) = ct_next(mut s, 2_000) else { return assert false }
+    s.connect(ct_server(), 9)
+    assert s.detail().is_some() && !s.ready() && s.receive(ct_answer(old, 9, ct_list(ct_status(1))), 2_001) == .Ignored
+    s.disconnect()
+    assert s.detail().is_none() && s.lists().is_none() && ct_next(mut s, 9_000).is_none() && s.selected() == 1 && s.is_open()
+    // The same revision after an outage is still read again.
+    s.connect(ct_server(), 9)
+    assert ct_serve(mut s, 9_000, .List { list: 1 }, 9, ct_list(ct_status(1))) == .Some(.Applied)
+    let .Some(again) = ct_next(mut s, 9_050) else { return assert false }
+    assert again.query == .Index
+    s.close()
+    let version = s.version()
+    s.close()
+    assert s.version() == version && s.detail().is_none() && s.receive(ct_answer(again, 9, ct_index([1])), 9_060) == .Ignored
+    assert s.commit(ct_server(), 10, [.Lists], 9_100) == .Applied && ct_next(mut s, 60_000).is_none()
+    s.open()
+    assert s.selected() == 1 && ct_next(mut s, 60_000).is_some()
+    // A restarted daemon has the same show; another show has other lists.
+    s.connect(ct_server(2), 1)
+    assert s.selected() == 1 && s.revision() == 1 && s.lists().is_none()
+    s.connect(ct_server(2, "43"), 1)
+    assert s.selected() == 0 && ct_next(mut s, 70_000) is .Some(request) && request.query == .Index
+}
+
+test "cue sync: raw durable events map to impacts" {
+    let moved = std.json.encode(CsRecord.CueStateChanged { list: 3 })
+    assert cue_impact("cue_state_changed", moved) == .Some(.Moved { list: 3 })
+    assert cue_impact("cue_state_changed", "{}") == .Some(.Lists) && cue_impact("undo", "{}") == .Some(.Lists)
+    assert cue_impact("cue_fired", "{}").is_none() && cue_impact("mixer_changed", "{}").is_none()
+    assert cue_impact("input_lifecycle_changed", "junk") == .Some(.Lists)
+}
+
+// The daemon's lists at one revision.
+priv struct CtShow { lists: Vec<(freemix.protocol.CueDeskStatus, str)> }
+
+priv struct CtBatch { revision: u64, impacts: Vec<CueImpact> }
+
+priv fn ct_find(show: CtShow, list: u64) -> Option<u64> {
+    for i in 0..show.lists.len() { if show.lists[i].0.list == list { return .Some(i) } }
+    .None
+}
+
+priv fn ct_reply(show: CtShow, query: freemix.protocol.CueDeskQuery) -> freemix.protocol.CueDeskReply {
+    match query {
+        .Index => .Index { lists: show.lists.map { row => row.0.clone() } },
+        .List { list } => match ct_find(show, list) {
+            .Some(i) => .List { status: show.lists[i].0.clone(), cues: ct_cues(show.lists[i].0.cues.to_u64(), show.lists[i].1) },
+            .None => .UnknownList { list },
+        },
+    }
+}
+
+// A daemon model with an ordered but delayed stream, and answers that come
+// before or after it, twice, or never.
+test "cue sync: any order of moves, delays and losses ends at the daemon's lists" (seed: u64, mut t: std.Tape) {
+    for _ in 0..4 {
+        // history[k] is the show at revision k + 5.
+        let history: Vec<CtShow> = [CtShow { lists: [(ct_status(1), "A"), (ct_status(2), "A"), (ct_status(3), "A")] }]
+        let stream: Vec<CtBatch> = []
+        let waiting: Vec<freemix.protocol.CueDeskMessage> = []
+        let s = ct_open()?
+        let now = 0u64
+        let sent: Vec<u64> = []
+        for step in 0..200u64 {
+            let calm = step >= 130
+            now += if calm { 9_000 } else { t.uint_span(0, 300) }
+            if !calm && t.pick(3) == 0 {
+                let show = CtShow { lists: history[history.len() - 1].lists.clone() }
+                let batch = CtBatch { revision: history.len() + 5, impacts: [] }
+                let kind = t.pick(8)
+                if kind == 1 && show.lists.len() > 1 {
+                    let _ = show.lists.try_remove(t.pick(show.lists.len()))
+                    batch.impacts.push(.Lists)
+                } else if kind == 2 && show.lists.len() < 5 {
+                    show.lists.push((ct_status(10 + step), "A"))
+                    batch.impacts.push(.Lists)
+                } else if kind == 3 {
+                    // An edit renames the cues and changes their number.
+                    let i = t.pick(show.lists.len())
+                    show.lists[i] = (ct_status(show.lists[i].0.list, 1, 1 + t.pick(4).to_u32()), "E${step}")
+                    batch.impacts.push(.Lists)
+                } else if kind > 3 {
+                    let i = t.pick(show.lists.len())
+                    let status = show.lists[i].0.clone()
+                    status.standby = .Some(1 + t.pick(status.cues.to_u64()))
+                    show.lists[i] = (status.clone(), show.lists[i].1.clone())
+                    if t.bool() { batch.impacts.push(.Moved { list: status.list }) }
+                    if batch.impacts.is_empty() || t.bool() { batch.impacts.push(.Status { status, frame: 100 }) }
+                }
+                history.push(move show)
+                stream.push(move batch)
+            }
+            if !stream.is_empty() && (calm || t.bool()) {
+                let .Some(batch) = stream.try_remove(0) else { return assert false }
+                assert s.commit(ct_server(), batch.revision, batch.impacts, now) == .Applied
+            }
+            if !waiting.is_empty() && (calm || t.bool()) {
+                let i = t.pick(waiting.len())
+                let message = waiting[i].clone()
+                if calm || t.pick(4) != 0 { let _ = waiting.try_remove(i) }
+                assert s.receive(message, now) != .Rejected
+            }
+            if !calm {
+                match t.pick(40) {
+                    0 => {
+                        s.close()
+                        s.open()
+                    }
+                    1 => {
+                        s.disconnect()
+                        s.connect(ct_server(), s.revision())
+                    }
+                    2 | 3 => {
+                        let lists = history[history.len() - 1].lists.clone()
+                        s.select(lists[t.pick(lists.len())].0.list)
+                    }
+                    _ => {}
+                }
+            }
+            // Whatever is called current is the daemon's at that revision.
+            if s.detail() is .Some(d) && d.current {
+                assert d.revision >= s.revision()
+                let truth = history[d.revision - 5]
+                let .Some(i) = ct_find(truth, d.status.list) else { return assert false }
+                assert d.status.list == s.selected() && d.status == truth.lists[i].0
+                assert d.cues == ct_cues(d.status.cues.to_u64(), truth.lists[i].1)
+            }
+            for row in s.rows {
+                if row.read < row.need { continue }
+                let truth = history[row.read - 5]
+                assert ct_find(truth, row.status.list) is .Some(i) && truth.lists[i].0 == row.status
+            }
+            if ct_next(mut s, now) is .Some(request) {
+                if !sent.is_empty() { assert now - sent[sent.len() - 1] >= 50 }
+                sent.push(now)
+                if calm || t.pick(8) != 0 {
+                    waiting.push(ct_answer(request, history.len() + 4, ct_reply(history[history.len() - 1], request.query)))
+                }
+            }
+        }
+        let last = history[history.len() - 1]
+        assert s.revision() == history.len() + 4 && s.ready() && !s.reading() && s.problem().is_empty()
+        let .Some(rows) = s.lists() else { return assert false }
+        assert rows.len() == last.lists.len() && ct_next(mut s, now + 1_000_000).is_none()
+        for i in 0..last.lists.len() { assert rows[i].status == last.lists[i].0 && rows[i].current }
+    }
+}

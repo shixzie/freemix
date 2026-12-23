@@ -1,0 +1,630 @@
+namespace freemix.studio_admin
+
+// What the Cue page knows of the daemon's cue lists (RC-017): the status of
+// every list, and the cues of one selected list. It does no I/O and reads no
+// clock. The host feeds it every durable revision and every answer, and sends
+// the request `next` returns. It never sends a cue command.
+//
+// Unlike a desk of faders, the last picture stays while a newer one is read:
+// cues run all the time and the page must not blink. `current` says whether
+// the picture includes every change seen so far.
+
+priv const CS_ANSWER_MS: u64 = 5_000
+priv const CS_RETRY_MS: u64 = 500
+priv const CS_RETRY_MAX_MS: u64 = 8_000
+priv const CS_REFUSED_MS: u64 = 30_000
+// Between any two requests, and between two of the same kind.
+priv const CS_GAP_MS: u64 = 50
+priv const CS_PACE_MS: u64 = 200
+// A timer that ran out changes the status, which makes a durable event. When
+// none comes, the status is asked for, less and less often.
+priv const CS_LATE_MS: u64 = 250
+priv const CS_LATE_MAX_MS: u64 = 4_000
+
+/// What one durable event may have done to cue lists. Events that cannot
+/// touch one, such as takes and mixer moves, have none.
+@derive(Eq, Show)
+pub enum CueImpact {
+    /// The status of one list after the revision, as described at `frame`.
+    Status { status: freemix.protocol.CueDeskStatus, frame: u64 }
+    /// This list ran, stopped or moved, and the event does not say how. Costs
+    /// nothing when the same batch has its `Status`.
+    Moved { list: u64 }
+    /// Lists were added, removed or edited, something their steps use was
+    /// added or removed, an undo or redo, another show, or an unknown event.
+    Lists
+}
+
+@derive(Copy, Eq, Show)
+pub enum CueCommit {
+    Applied
+    /// At or below the current revision. Nothing was done.
+    Repeated
+    /// Revisions were missed. Everything is read again, and the host should
+    /// also ask for a new snapshot.
+    Gap
+    /// Offline, or of another server. Nothing was done.
+    Foreign
+}
+
+@derive(Copy, Eq, Show)
+pub enum CueReceipt {
+    Applied
+    /// Newer than what was shown, but a later change is already known. It is
+    /// shown as not current and read again.
+    Outdated
+    /// Not the answer to the request in flight. Nothing was done.
+    Ignored
+    /// A genuine answer that another choice or a newer change made useless.
+    Overtaken
+    /// An answer that cannot be right. It is asked again after a delay.
+    Rejected
+}
+
+@derive(Eq, Show)
+pub struct CueSyncRow {
+    pub status: freemix.protocol.CueDeskStatus
+    /// Count its timers down from `frame`, which was the engine frame when
+    /// the host's clock read `at_ms`.
+    pub frame: u64
+    pub at_ms: u64
+    pub current: bool
+}
+
+@derive(Eq, Show)
+pub struct CueSyncDetail {
+    pub status: freemix.protocol.CueDeskStatus
+    /// In list order.
+    pub cues: Vec<freemix.protocol.CueDeskCue>
+    /// The last revision this picture is known to be right for. A command
+    /// made from it must be guarded with this revision.
+    pub revision: u64
+    pub frame: u64
+    pub at_ms: u64
+    pub current: bool
+}
+
+@derive(Eq)
+priv struct CsFlight { id: str, query: freemix.protocol.CueDeskQuery, at: u64, base: u64 }
+
+@derive(Eq)
+priv struct CsRetry { failures: u64 = 0, at: u64 = 0, problem: str = "" }
+
+// `read` is the last revision the status is known to be right for, and `need`
+// the last one that changed it. It is current unless `read` is below `need`.
+@derive(Eq)
+priv struct CsRow {
+    status: freemix.protocol.CueDeskStatus
+    read: u64
+    need: u64
+    frame: u64
+    at: u64
+}
+
+@derive(Eq)
+priv struct CsDetail {
+    status: freemix.protocol.CueDeskStatus
+    cues: Vec<freemix.protocol.CueDeskCue>
+    read: u64
+    frame: u64
+    at: u64
+    // The index showed a change that no revision told of.
+    dirty: bool = false
+}
+
+pub struct CueSync {
+    nonce: str
+    serial: u64 = 0
+    online: bool = false
+    wanted: bool = false
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    revision: u64 = 0
+    version: u64 = 0
+    flight: Option<CsFlight> = .None
+    asked_list: bool = false
+    sent_at: Option<u64> = .None
+
+    rows: Vec<CsRow> = []
+    // Which lists there are. None until the first index.
+    index_read: Option<u64> = .None
+    index_need: u64 = 0
+    index_at: Option<u64> = .None
+    index_retry: CsRetry = CsRetry {}
+
+    list: u64 = 0
+    lost: Option<u64> = .None
+    detail: Option<CsDetail> = .None
+    detail_need: u64 = 0
+    list_at: Option<u64> = .None
+    list_retry: CsRetry = CsRetry {}
+
+    // When to ask about a timer that ran out unseen.
+    late_at: Option<u64> = .None
+    late_tries: u64 = 0
+}
+
+/// `nonce` must be unique per process and fit a request id.
+pub fn CueSync.new(nonce: str) -> CueSync fails { freemix.protocol.WireError } {
+    freemix.protocol.validate_request_id("${nonce}-cue${std.u64.MAX}")?
+    CueSync { nonce: nonce.clone() }
+}
+
+// The engine's own record of a moved list, as the audit log carries it.
+@derive(std.Json)
+priv enum CsRecord { CueStateChanged { list: u64 } }
+
+/// What one durable event does to cue lists, from its type and payload. None
+/// also for a type it does not know: a host that reloads for one adds `Lists`.
+pub fn cue_impact(event_type: str, payload: str) -> Option<CueImpact> {
+    match event_type {
+        "cue_state_changed" => match (try std.json.decode<CsRecord>(payload)) {
+            .Ok(.CueStateChanged { list }) if list != 0 => .Some(.Moved { list }),
+            _ => .Some(.Lists),
+        },
+        "cue_list_set" | "undo" | "redo" | "project_replaced" | "catalogue_changed" => .Some(.Lists),
+        "input_lifecycle_changed" => match (try std.json.decode<freemix.protocol.EventPayload>(payload)) {
+            .Ok(.InputLifecycleChanged { change, .. }) => match change {
+                .Added { .. } | .Removed { .. } | .Updated { replaced: true, .. } => .Some(.Lists),
+                _ => .None,
+            },
+            _ => .Some(.Lists),
+        },
+        _ => .None,
+    }
+}
+
+// ---- What the page shows -------------------------------------------------
+
+/// Changes whenever any value below may have changed, except the revisions.
+pub fn CueSync.version(s: CueSync) -> u64 { s.version }
+
+/// The last durable revision seen.
+pub fn CueSync.revision(s: CueSync) -> u64 { s.revision }
+
+/// Every list, in the daemon's order. None until the first index.
+pub fn CueSync.lists(s: CueSync) -> Option<Vec<CueSyncRow>> {
+    if s.index_read.is_none() && s.rows.is_empty() { return .None }
+    .Some(s.rows.map { r => CueSyncRow { status: r.status.clone(), frame: r.frame, at_ms: r.at, current: r.read >= r.need } })
+}
+
+/// The selected list, or 0 before the first index and in a show without any.
+pub fn CueSync.selected(s: CueSync) -> u64 { s.list }
+
+/// The cues of the selected list. None until they are read.
+pub fn CueSync.detail(s: CueSync) -> Option<CueSyncDetail> {
+    let .Some(d) = s.detail else { return .None }
+    .Some(CueSyncDetail { status: d.status.clone(), cues: d.cues.clone(), revision: d.read, frame: d.frame, at_ms: d.at, current: s.ready() })
+}
+
+/// The selected list is on screen with every change seen so far.
+pub fn CueSync.ready(s: CueSync) -> bool {
+    match s.detail { .Some(d) => !d.dirty && d.read >= s.detail_need, .None => false }
+}
+
+/// A selected list that the show no longer has. Another one was selected in
+/// its place. Stays until the next `select`.
+pub fn CueSync.lost(s: CueSync) -> Option<u64> { s.lost }
+
+pub fn CueSync.is_open(s: CueSync) -> bool { s.wanted }
+
+/// The page is open and something of it is being read.
+pub fn CueSync.reading(s: CueSync) -> bool { s.online && s.wanted && (cs_index_due(s) || cs_list_due(s)) }
+
+/// Why cue lists cannot be read right now, or empty. Requests continue.
+pub fn CueSync.problem(s: CueSync) -> str {
+    if !s.list_retry.problem.is_empty() { s.list_retry.problem.clone() } else { s.index_retry.problem.clone() }
+}
+
+// ---- Connection ----------------------------------------------------------
+
+/// Call with every installed snapshot. One of the same server at the known
+/// revision only drops the request in flight. After missed revisions the
+/// picture stays, not current, until it is read again. Another server starts
+/// everything over, and another show also forgets the selected list.
+pub fn CueSync.connect(mut s: CueSync, server: freemix.protocol.ServerIdentity, revision: u64) {
+    let same = s.server == .Some(server.clone()) && revision >= s.revision
+    let current = same && s.online && revision == s.revision
+    let project = match s.server { .Some(old) => old.project_id == server.project_id, .None => true }
+    cs_drop_requests(mut s)
+    s.version += 1
+    if current { return }
+    if !same {
+        cs_forget(mut s)
+        s.index_need = 0
+        s.detail_need = 0
+    }
+    // A list id means nothing in another show.
+    if !project {
+        s.list = 0
+        s.lost = .None
+    }
+    s.server = .Some(server.clone())
+    s.revision = revision
+    s.online = true
+    cs_lose_all(mut s, revision)
+}
+
+/// Call when the connection is lost. No later answer can be mistaken for one
+/// of the next connection. The page stays open on the same list.
+pub fn CueSync.disconnect(mut s: CueSync) {
+    if !s.online { return }
+    s.online = false
+    cs_drop_requests(mut s)
+    cs_forget(mut s)
+    s.version += 1
+}
+
+/// Starts reading. Safe to call on every pass.
+pub fn CueSync.open(mut s: CueSync) {
+    if s.wanted { return }
+    s.wanted = true
+    s.version += 1
+}
+
+/// Stops asking and frees everything but the selection. Safe to call on every
+/// pass. Keep calling `commit` while closed.
+pub fn CueSync.close(mut s: CueSync) {
+    if !s.wanted { return }
+    s.wanted = false
+    cs_drop_requests(mut s)
+    cs_forget(mut s)
+    s.version += 1
+}
+
+/// Follows another list. 0 does nothing: the first list is selected by
+/// itself. Safe to call on every pass.
+pub fn CueSync.select(mut s: CueSync, list: u64) {
+    if list == 0 { return }
+    if s.lost.is_some() {
+        s.lost = .None
+        s.version += 1
+    }
+    if list == s.list { return }
+    cs_pick(mut s, list)
+    s.version += 1
+}
+
+/// Ends any delay after a failure, for a Retry button.
+pub fn CueSync.retry_now(mut s: CueSync) {
+    s.index_retry.at = 0
+    s.list_retry.at = 0
+}
+
+priv fn cs_drop_requests(mut s: CueSync) {
+    s.flight = .None
+    s.index_retry = CsRetry {}
+    s.list_retry = CsRetry {}
+    s.late_at = .None
+    s.late_tries = 0
+}
+
+priv fn cs_forget(mut s: CueSync) {
+    s.rows = []
+    s.index_read = .None
+    s.detail = .None
+}
+
+priv fn cs_pick(mut s: CueSync, list: u64) {
+    s.list = list
+    s.detail = .None
+    s.detail_need = match cs_row_at(s.rows, list) { .Some(i) => s.rows[i].need, .None => s.index_need }
+    s.list_at = .None
+    s.list_retry = CsRetry {}
+    // The operator waits for the cues more than for the index.
+    s.asked_list = false
+}
+
+// ---- Durable revisions ---------------------------------------------------
+
+/// Call once for every durable batch, also while closed, with the impacts of
+/// all its events in order, or none. Do it together with advancing the
+/// session's own revision.
+pub fn CueSync.commit(mut s: CueSync, server: freemix.protocol.ServerIdentity, revision: u64,
+    impacts: [CueImpact], now_ms: u64) -> CueCommit {
+    if !s.online || s.server != .Some(server.clone()) { return .Foreign }
+    if revision <= s.revision { return .Repeated }
+    let gap = revision - s.revision > 1
+    s.revision = revision
+    let all = gap
+    let told: Vec<u64> = []
+    for impact in impacts {
+        match impact {
+            .Status { status, .. } => {
+                // An unreadable status may be about any list.
+                if (try status.validate()).is_err() { all = true } else { told.push(status.list) }
+            }
+            .Moved { .. } => {}
+            .Lists => { all = true }
+        }
+    }
+    if all { cs_lose_all(mut s, revision) }
+    for impact in impacts {
+        if impact is .Moved { list } && !told.contains(list) { cs_lose(mut s, list, revision) }
+    }
+    // Only the last status of a list is the one after this revision.
+    let landed: Vec<u64> = []
+    for k in 0..impacts.len() {
+        let .Status { status, frame } = impacts[impacts.len() - 1 - k] else { continue }
+        if landed.contains(status.list) || (try status.validate()).is_err() { continue }
+        landed.push(status.list)
+        cs_tell(mut s, status, revision, frame, now_ms)
+    }
+    // What this revision did not change is right for it too.
+    if s.index_read is .Some(read) && read >= s.index_need { s.index_read = .Some(std.num.max(read, revision)) }
+    for i in 0..s.rows.len() { if s.rows[i].read >= s.rows[i].need { s.rows[i].read = std.num.max(s.rows[i].read, revision) } }
+    if s.ready() && s.detail.clone() is .Some(d) {
+        d.read = std.num.max(d.read, revision)
+        s.detail = .Some(move d)
+    }
+    if gap { .Gap } else { .Applied }
+}
+
+priv fn cs_row_at(rows: [CsRow], list: u64) -> Option<u64> {
+    for i in 0..rows.len() { if rows[i].status.list == list { return .Some(i) } }
+    .None
+}
+
+// An answer can be ahead of the stream. Then it already has these changes.
+priv fn cs_lose_all(mut s: CueSync, revision: u64) {
+    s.index_need = std.num.max(s.index_need, revision)
+    for i in 0..s.rows.len() { s.rows[i].need = std.num.max(s.rows[i].need, revision) }
+    cs_lose_detail(mut s, revision)
+    s.version += 1
+}
+
+priv fn cs_lose(mut s: CueSync, list: u64, revision: u64) {
+    if cs_row_at(s.rows, list) is .Some(i) { s.rows[i].need = std.num.max(s.rows[i].need, revision) }
+    else { s.index_need = std.num.max(s.index_need, revision) }
+    if list == s.list { cs_lose_detail(mut s, revision) }
+    s.version += 1
+}
+
+priv fn cs_lose_detail(mut s: CueSync, revision: u64) { s.detail_need = std.num.max(s.detail_need, revision) }
+
+// Takes the status a durable event carries.
+priv fn cs_tell(mut s: CueSync, status: freemix.protocol.CueDeskStatus, revision: u64, frame: u64, now_ms: u64) {
+    let .Some(i) = cs_row_at(s.rows, status.list) else {
+        cs_lose(mut s, status.list, revision)
+        return
+    }
+    if s.rows[i].read < revision {
+        // Cues of other lists may fire cues of this one.
+        if s.rows[i].status.unavailable != status.unavailable && status.list != s.list { cs_lose_detail(mut s, revision) }
+        s.rows[i] = CsRow { status: status.clone(), read: revision, need: revision, frame, at: now_ms }
+        s.version += 1
+    }
+    if status.list != s.list { return }
+    let whole = s.ready()
+    cs_lose_detail(mut s, revision)
+    let .Some(d) = s.detail.clone() else { return }
+    if d.read >= revision || !whole || !cs_fits(d, status) { return }
+    d.status = status.clone()
+    d.read = revision
+    d.frame = frame
+    d.at = now_ms
+    s.detail = .Some(move d)
+}
+
+// Whether the cues read earlier still belong to this status. Running a list
+// changes none of them, unless it becomes available or unavailable.
+priv fn cs_fits(d: CsDetail, status: freemix.protocol.CueDeskStatus) -> bool {
+    if d.status.unavailable != status.unavailable || d.status.cues != status.cues || d.status.name != status.name { return false }
+    for id in [status.standby, status.live] {
+        if id is .Some(cue) && !(d.cues.any { row => row.id == cue }) { return false }
+    }
+    true
+}
+
+// ---- Requests ------------------------------------------------------------
+
+priv fn cs_list_due(s: CueSync) -> bool { s.list != 0 && !s.ready() }
+
+// The cues of the selected list come with its status.
+priv fn cs_index_due(s: CueSync) -> bool {
+    let .Some(read) = s.index_read else { return true }
+    read < s.index_need || (s.rows.any { r => r.read < r.need && (r.status.list != s.list || s.ready()) })
+}
+
+// Whether a timer ran out by now without a word from the daemon.
+priv fn cs_late(status: freemix.protocol.CueDeskStatus, frame: u64, at: u64, now_ms: u64, show_frame: u64,
+    rate: freemix.types.FrameRate) -> bool {
+    let ran: u64 = if rate.den == 0 { 0 } else {
+        std.num.min(now_ms.saturating_sub(at), 86_400_000).saturating_mul(rate.num) / rate.den.saturating_mul(1_000)
+    }
+    let now = std.num.max(show_frame, frame.saturating_add(ran))
+    for timer in [status.waiting, status.armed] {
+        if timer is .Some(t) && t.due is .Frame { frame: due } && due < now { return true }
+    }
+    false
+}
+
+priv fn cs_rested(last: Option<u64>, wait: u64, now_ms: u64) -> bool {
+    match last { .Some(at) => now_ms.saturating_sub(at) >= wait, .None => true }
+}
+
+priv fn cs_list_of(query: freemix.protocol.CueDeskQuery) -> Option<u64> {
+    match query { .List { list } => .Some(list), .Index => .None }
+}
+
+/// The next request, at most one at a time. It counts as sent from here on.
+/// Call on every pass while connected, whether or not anything changed.
+/// `show_frame` is the last engine frame the host knows, or 0.
+pub fn CueSync.next(mut s: CueSync, now_ms: u64, show_frame: u64, rate: freemix.types.FrameRate)
+    -> Option<freemix.protocol.CueDeskRequest> {
+    if !s.online || !s.wanted { return .None }
+    if s.flight.clone() is .Some(f) {
+        if now_ms.saturating_sub(f.at) < CS_ANSWER_MS { return .None }
+        s.flight = .None
+        cs_fail(mut s, cs_list_of(f.query), "The daemon did not answer the cue request in time.", now_ms)
+    }
+    let late_list = s.ready() && s.detail is .Some(d) && cs_late(d.status, d.frame, d.at, now_ms, show_frame, rate)
+    let late_index = false
+    for r in s.rows {
+        if r.status.list != s.list && cs_late(r.status, r.frame, r.at, now_ms, show_frame, rate) { late_index = true }
+    }
+    let ask_late = false
+    if !late_list && !late_index {
+        s.late_at = .None
+        s.late_tries = 0
+    } else if s.late_at is .Some(at) { ask_late = now_ms >= at } else { s.late_at = .Some(now_ms.saturating_add(CS_LATE_MS)) }
+
+    if !cs_rested(s.sent_at, CS_GAP_MS, now_ms) { return .None }
+    let list_due = cs_list_due(s)
+    let index_due = cs_index_due(s)
+    let list = (list_due || (ask_late && late_list)) && now_ms >= s.list_retry.at && cs_rested(s.list_at, CS_PACE_MS, now_ms)
+    let index = (index_due || (ask_late && late_index)) && now_ms >= s.index_retry.at && cs_rested(s.index_at, CS_PACE_MS, now_ms)
+    if !list && !index { return .None }
+    // Take turns, so that neither can hold up the other.
+    s.asked_list = list && !(index && s.asked_list)
+    let only_late = if s.asked_list { !list_due } else { !index_due }
+    if only_late {
+        s.late_at = .Some(now_ms.saturating_add(std.num.min(CS_LATE_MS << std.num.min(s.late_tries, 4).to_u32(), CS_LATE_MAX_MS)))
+        s.late_tries = s.late_tries.saturating_add(1)
+    }
+    let query: freemix.protocol.CueDeskQuery = if s.asked_list { .List { list: s.list } } else { .Index }
+    if s.asked_list { s.list_at = .Some(now_ms) } else { s.index_at = .Some(now_ms) }
+    s.sent_at = .Some(now_ms)
+    s.serial += 1
+    let id = "${s.nonce}-cue${s.serial}"
+    s.flight = .Some(CsFlight { id: id.clone(), query, at: now_ms, base: s.revision })
+    .Some(freemix.protocol.CueDeskRequest { request_id: id, query })
+}
+
+// A failure about a list no longer selected matters to nobody.
+priv fn cs_fail(mut s: CueSync, about: Option<u64>, reason: str, now_ms: u64, slow: bool = false) {
+    if about is .Some(list) && list != s.list { return }
+    let r = if about.is_some() { s.list_retry.clone() } else { s.index_retry.clone() }
+    let wait = std.num.min(CS_RETRY_MS << std.num.min(r.failures, 4).to_u32(), CS_RETRY_MAX_MS)
+    r.failures = r.failures.saturating_add(1)
+    r.at = now_ms.saturating_add(if slow { CS_REFUSED_MS } else { wait })
+    if r.problem != reason { s.version += 1 }
+    r.problem = reason.clone()
+    if about.is_some() { s.list_retry = move r } else { s.index_retry = move r }
+}
+
+/// The daemon answered a request with an error. `reason` is shown to the
+/// operator. False when it is not about the request in flight.
+pub fn CueSync.refuse(mut s: CueSync, request_id: str, reason: str, retryable: bool, now_ms: u64) -> bool {
+    let .Some(f) = s.flight.clone() else { return false }
+    if f.id != request_id { return false }
+    s.flight = .None
+    cs_fail(mut s, cs_list_of(f.query), reason, now_ms, !retryable)
+    true
+}
+
+// ---- Answers -------------------------------------------------------------
+
+/// Takes an answer. Everything but the one to the request in flight, from the
+/// connected server, is ignored.
+pub fn CueSync.receive(mut s: CueSync, message: freemix.protocol.CueDeskMessage, now_ms: u64) -> CueReceipt {
+    let .Some(f) = s.flight.clone() else { return .Ignored }
+    if f.id != message.request_id || s.server != .Some(message.server.clone()) { return .Ignored }
+    s.flight = .None
+    let about = cs_list_of(f.query)
+    // The daemon cannot answer from before a revision it had already sent.
+    if message.revision < f.base || (try message.validate()).is_err() { return cs_reject(mut s, about, now_ms) }
+    let asked = about ?? 0
+    match message.reply {
+        .Index { lists } if asked == 0 => cs_take_index(mut s, lists, message.revision, message.frame, now_ms),
+        .List { status, cues } if status.list == asked => cs_take_list(mut s, status, cues, message.revision, message.frame, now_ms),
+        .UnknownList { list } if list == asked => cs_take_unknown(mut s, list, message.revision, now_ms),
+        _ => cs_reject(mut s, about, now_ms),
+    }
+}
+
+priv fn cs_reject(mut s: CueSync, about: Option<u64>, now_ms: u64) -> CueReceipt {
+    cs_fail(mut s, about, "The daemon sent cue lists Studio cannot use.", now_ms)
+    .Rejected
+}
+
+// Changes after the answer are in `need`; up to the stream there are no others.
+priv fn cs_read(s: CueSync, revision: u64, need: u64) -> u64 {
+    if revision >= need { std.num.max(revision, s.revision) } else { revision }
+}
+
+// The row after an answer, or the old one when that is newer.
+priv fn cs_answered(s: CueSync, status: freemix.protocol.CueDeskStatus, revision: u64, frame: u64, now_ms: u64) -> CsRow {
+    let need = s.index_need
+    if cs_row_at(s.rows, status.list) is .Some(i) {
+        need = s.rows[i].need
+        if revision < need && revision < s.rows[i].read { return s.rows[i].clone() }
+    }
+    CsRow { status: status.clone(), read: cs_read(s, revision, need), need, frame, at: now_ms }
+}
+
+// Whether the other lists tell that the cues on screen are out of date.
+priv fn cs_unsettles(s: CueSync, status: freemix.protocol.CueDeskStatus) -> bool {
+    if status.list == s.list { return false }
+    match cs_row_at(s.rows, status.list) { .Some(i) => s.rows[i].status.unavailable != status.unavailable, .None => false }
+}
+
+priv fn cs_take_index(mut s: CueSync, lists: [freemix.protocol.CueDeskStatus], revision: u64, frame: u64, now_ms: u64) -> CueReceipt {
+    if revision < s.index_need && s.index_read is .Some(read) && revision < read { return .Overtaken }
+    let rows: Vec<CsRow> = []
+    let dirty = false
+    for status in lists {
+        if cs_unsettles(s, status) { dirty = true }
+        rows.push(cs_answered(s, status, revision, frame, now_ms))
+    }
+    s.rows = move rows
+    s.index_read = .Some(cs_read(s, revision, s.index_need))
+    s.index_retry = CsRetry {}
+    s.version += 1
+    let settled = revision >= s.index_need
+    if s.detail.clone() is .Some(d) {
+        // The selected list's status is in the index too. One ahead of the
+        // stream may not fit the cues: the revisions before it will tell.
+        if s.ready() && revision >= s.detail_need && revision <= s.revision && cs_row_at(s.rows, s.list) is .Some(i) {
+            let row = s.rows[i].clone()
+            if !cs_fits(d, row.status) { dirty = true } else {
+                d.status = row.status.clone()
+                d.frame = row.frame
+                d.at = row.at
+            }
+        }
+        d.dirty = d.dirty || dirty
+        s.detail = .Some(move d)
+    }
+    // A list made a moment ago is missing only from an older index.
+    if settled && cs_row_at(s.rows, s.list).is_none() {
+        if s.list != 0 { s.lost = .Some(s.list) }
+        let first: u64 = if s.rows.is_empty() { 0 } else { s.rows[0].status.list }
+        cs_pick(mut s, first)
+    }
+    if settled && !(s.rows.any { r => r.read < r.need }) { .Applied } else { .Outdated }
+}
+
+priv fn cs_take_list(mut s: CueSync, status: freemix.protocol.CueDeskStatus, cues: Vec<freemix.protocol.CueDeskCue>,
+    revision: u64, frame: u64, now_ms: u64) -> CueReceipt {
+    let unsettles = cs_unsettles(s, status)
+    if cs_row_at(s.rows, status.list) is .Some(i) {
+        let row = cs_answered(s, status, revision, frame, now_ms)
+        if s.rows[i] != row { s.version += 1 }
+        s.rows[i] = move row
+    }
+    if status.list != s.list {
+        if unsettles && s.detail.clone() is .Some(d) {
+            d.dirty = true
+            s.detail = .Some(move d)
+        }
+        return .Overtaken
+    }
+    if revision < s.detail_need && s.detail is .Some(d) && revision < d.read { return .Overtaken }
+    let read = cs_read(s, revision, s.detail_need)
+    s.detail = .Some(CsDetail { status: status.clone(), cues: cues.clone(), read, frame, at: now_ms })
+    s.list_retry = CsRetry {}
+    s.version += 1
+    if s.ready() { .Applied } else { .Outdated }
+}
+
+// The index decides what to select instead. If it still has the list, the two
+// disagree, and the delay keeps them from being asked in turns forever.
+priv fn cs_take_unknown(mut s: CueSync, list: u64, revision: u64, now_ms: u64) -> CueReceipt {
+    if list == s.list && revision < s.detail_need { return .Overtaken }
+    s.index_read = .None
+    if list != s.list { return .Overtaken }
+    s.detail = .None
+    s.version += 1
+    cs_fail(mut s, .Some(list), "The show no longer has this cue list.", now_ms)
+    .Applied
+}

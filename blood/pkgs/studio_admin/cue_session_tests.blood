@@ -1,0 +1,117 @@
+namespace freemix.studio_admin
+
+// In memory only: no socket, clock, storage or tasks.
+
+priv fn qs_go(list: u64) -> freemix.protocol.CueDeskCommand { .Go { list, cue: .None, selected: .None } }
+
+priv fn qs_told(status: Option<freemix.protocol.CueDeskStatus>) -> (str, str) { es_public(.CueChanged { status: status.clone(), frame: 120 }) }
+
+// Opens the page on list 2 of 1 and 2 and answers until all of it is read.
+priv fn qs_open(mut s: OutputSession, now: u64) -> bool needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    s.show_cues(true)
+    s.open_cue(2)
+    for i in 0..4u64 {
+        s.step(target()?, now + i * 250)
+        let .Some(.CueDeskRequest(request)) = es_client()? else { break }
+        let reply = match request.query { .Index => ct_index([1, 2]), .List { list } => ct_list(ct_status(list)) }
+        let message = ct_answer(request, s.model.revision, reply)
+        message.server = identity()
+        inject(.CueDesk(message))?
+    }
+    s.editors.cues.ready() && !s.editors.cues.reading()
+}
+
+test "editor session: cue lists are read while shown and follow their events" {
+    provide { freemix.client.ClientTransport.Memory } {
+        // Any role may look.
+        let s = es_start(.Viewer)?
+        s.open_cue(2)
+        s.step(target()?, 50)
+        assert es_client()? is .None
+        assert qs_open(mut s, 100)? && s.editors.cues.selected() == 2
+        inject(es_batch(6, [qs_told(.Some(ct_status(2, 2))), es_event("cue_fired", "{}")]))?
+        s.step(target()?, 2_000)
+        assert s.editors.cues.ready() && ct_standby(s.editors.cues) == 2 && es_client()? is .None && s.settled()
+        // Edited lists change Undo, which only a snapshot tells. The page stays.
+        inject(es_batch(7, [qs_told(.None)]))?
+        s.step(target()?, 2_300)
+        assert !s.editors.cues.ready() && ct_standby(s.editors.cues) == 2 && s.resync && !s.settled()
+        assert !s.act(.Cue { operation: qs_go(2), revision: 7, token: 1 }, 2_301)
+        assert s.take_receipts()[0].outcome is .Refused { issue: "", .. }
+    }
+}
+
+test "editor session: a GO is guarded by its own list, never late and never twice" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Operator)?
+        assert qs_open(mut s, 100)?
+        // Another list ran. What the operator saw of list 2 still holds.
+        inject(es_batch(6, [qs_told(.Some(ct_status(1, 3)))]))?
+        s.step(target()?, 2_000)
+        assert s.act(.Cue { operation: qs_go(2), revision: 5, token: 1 }, 2_001) && s.view().busy
+        let go = last_command()?
+        assert go.expected_revision == .Some(6) && go.payload == .Cue { operation: qs_go(2) }
+        assert !s.act(.Cue { operation: qs_go(2), revision: 6, token: 2 }, 2_002)
+        answer(.Accepted { id: go.id, revision: 7, scheduled_frame: .None })?
+        s.step(target()?, 2_010)
+        let got = s.take_receipts()
+        assert got.len() == 2 && got[0].token == 2 && got[0].outcome is .Refused { .. }
+        assert got[1] == EditorReceipt { desk: .Cue, token: 1, outcome: .Accepted { revision: 7 } }
+        // Pressed before the first GO is on screen: it waits, then is stale.
+        assert s.act(.Cue { operation: qs_go(2), revision: 6, token: 3 }, 2_011) && es_client()? is .None
+        inject(es_batch(7, [qs_told(.Some(ct_status(2, 2)))]))?
+        s.step(target()?, 2_020)
+        assert es_client()? is .None && s.view().note.contains("changed")
+        assert s.take_receipts() == [EditorReceipt { desk: .Cue, token: 3, outcome: .Stale }]
+        // Stop needs no revision.
+        assert s.act(.Cue { operation: .Stop { list: 2 }, revision: 5, token: 4 }, 2_021)
+        let stop = last_command()?
+        assert stop.expected_revision.is_none()
+        answer(.Rejected { id: stop.id, code: "conflict", message: "nothing runs",
+            fields: [freemix.protocol.FieldIssue.new("list", "nothing_held", "nothing runs")], current_revision: 7, retryable: false, reason: .None })?
+        s.step(target()?, 2_030)
+        assert s.take_receipts()[0].outcome is .Refused { issue: "nothing_held", .. } && s.settled()
+        // Nor does it wait for the event of an accepted GO.
+        assert s.act(.Cue { operation: qs_go(2), revision: 7, token: 5 }, 2_031)
+        let again = last_command()?
+        answer(.Accepted { id: again.id, revision: 8, scheduled_frame: .None })?
+        s.step(target()?, 2_040)
+        assert !s.settled() && s.act(.Cue { operation: .Stop { list: 2 }, revision: 7, token: 6 }, 2_041)
+        assert last_command()?.payload == .Cue { operation: .Stop { list: 2 } }
+    }
+    provide { freemix.client.ClientTransport.Memory } {
+        // Its turn comes only after more than a second.
+        let s = es_start(.Admin)?
+        assert qs_open(mut s, 100)?
+        assert s.act(.Mixer { operation: ms_gain(-500), revision: 0, token: 1 }, 2_000)
+        let drag = last_command()?
+        assert s.act(.Cue { operation: qs_go(2), revision: 5, token: 1 }, 2_001) && s.view().busy
+        answer(.Accepted { id: drag.id, revision: 6, scheduled_frame: .None })?
+        inject(es_batch(6, [ms_event(1, -500)]))?
+        s.step(target()?, 3_500)
+        assert es_client()? is .None
+        let got = s.take_receipts()
+        assert got.len() == 2 && got[0].desk == .Mixer && got[1].desk == .Cue && got[1].outcome is .Refused { issue: "", .. }
+    }
+}
+
+test "editor session: a reconnect keeps the open cue list and reads it again" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Operator)?
+        assert qs_open(mut s, 100)?
+        assert s.act(.Cue { operation: qs_go(2), revision: 5, token: 1 }, 2_000)
+        let _ = last_command()?
+        s.step(target()?, 7_000)
+        assert !s.view().online && s.take_receipts() == [EditorReceipt { desk: .Cue, token: 1, outcome: .Unconfirmed }]
+        s.step(target()?, 13_000)
+        inject(hello(.Operator, 6))?
+        inject(es_snapshot(6))?
+        while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+        s.step(target()?, 13_001)
+        assert s.editors.cues.selected() == 2 && !s.editors.cues.ready() && es_client()? is .Some(.CueDeskRequest(_))
+        // What was on screen before the gap is no basis for a GO.
+        assert !s.act(.Cue { operation: qs_go(2), revision: 5, token: 2 }, 13_002) && es_client()? is .None
+        assert s.take_receipts() == [EditorReceipt { desk: .Cue, token: 2, outcome: .Stale }]
+    }
+}

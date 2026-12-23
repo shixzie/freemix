@@ -33,7 +33,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                     }
                     outcome.exit_code
                 } else if opts.project is .Some(project) {
-                    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, freemix.desktop.AppKit } {
+                    provide { std.os.Libc, std.sys.ProcSys, std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } {
                         provide { freemix.process.Processes.Posix } { run_supervised(opts, project) }
                     }
                 } else {
@@ -60,7 +60,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
                         }
                         admin = .Some(freemix.studio_admin.AdminTarget.open(address, secret) catch { error => return refuse(error.message) })
                     }
-                    provide { std.tasks.PoolTasks, OutputKit, freemix.desktop.AppKit } { run_modes(opts, control, admin, deck) }
+                    provide { std.tasks.PoolTasks, OutputKit, KeyKit, freemix.desktop.AppKit } { run_modes(opts, control, admin, deck) }
                 }
             },
         },
@@ -80,7 +80,7 @@ priv fn control_key() -> Option<str> needs { std.sys.Env } {
 }
 
 priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
-    needs { std.sys.Host, OutputKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
+    needs { std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks, freemix.process.Processes } {
     let plan = plan_launch(project, opts.daemon, opts.grants) catch { error => return refuse(error.message) }
     let control = plan.target() catch { error => return refuse(error.message) }
     let deck = plan.deck() catch { error => return refuse(error.message) }
@@ -110,7 +110,7 @@ priv fn run_supervised(opts: StudioCliOptions, project: str) -> u8
 }
 
 priv fn run_modes(opts: StudioCliOptions, control: Option<freemix.studio_admin.AdminTarget>,
-    admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8 needs { std.sys.Host, OutputKit, freemix.desktop.AppKit, std.tasks.Tasks } {
+    admin: Option<freemix.studio_admin.AdminTarget>, deck: Option<DeckTarget>) -> u8 needs { std.sys.Host, OutputKit, KeyKit, freemix.desktop.AppKit, std.tasks.Tasks } {
     if opts.outputs || opts.outputs_snapshot is .Some(_) {
         let .Some(target) = control else { return refuse("--outputs requires --control") }
         return match (try run_outputs_window(target, opts.outputs_snapshot, opts.page)) {
