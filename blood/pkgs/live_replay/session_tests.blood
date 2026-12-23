@@ -49,6 +49,29 @@ priv fn consume_queue(mut w: Worker)
     while ReplayFeed.next() is .Some(item) { take_item(mut w, item, 0) }
 }
 
+test "peer receipts: replay configuration observes the same principal and payload guards as project edits" {
+    // This session has no storage worker. Only the authority handles edits.
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, ReplayDesk.Off } {
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), session_project()?)?
+        let session = ReplaySession.attach(mut core, session_config("/unused"))?
+        let caller = session_caller(.Graphics)
+        let settings = freemix.control.public_replay_settings(core.show().replay_settings)
+        settings.auto_return = .Some(10)
+        let cmd = session_command("change", .Replay { operation: .Configure { settings: settings.clone() } })
+        assert session.execute(mut core, caller, cmd, 1) is .Answer(.Accepted { id: "change", revision: 1, .. })
+        cmd.id = "again"
+        cmd.expected_revision = .Some(0)
+        assert session.execute(mut core, caller, cmd, 2) is .Answer(.Accepted { id: "again", revision: 1, .. })
+        settings.auto_return = .Some(20)
+        cmd.payload = .Replay { operation: .Configure { settings } }
+        assert session.execute(mut core, caller, cmd, 3) is .Answer(.Rejected { id: "again", reason: .Some(.Conflict), .. })
+        cmd.expected_revision = .Some(1)
+        let other = freemix.ingress.CallerContext { principal_id: 84, ..caller }
+        assert session.execute(mut core, other, cmd, 4) is .Answer(.Accepted { id: "again", revision: 2, .. })
+        assert core.revision() == 2 && session.waiting() == 0
+    }
+}
+
 test "recorded commands finish once across disconnect, unrelated cuts and a real project checkpoint" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable,
         freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {

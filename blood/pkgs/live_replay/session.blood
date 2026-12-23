@@ -132,13 +132,15 @@ pub fn ReplaySession.execute(mut s: ReplaySession, mut core: freemix.control.Con
     -> freemix.server.ReplaySubmission needs { ReplayDesk, freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
     if s.server != core.server { return .Unavailable }
     if cmd.payload is .Replay { operation: .Configure { .. } | .Return { .. } } {
-        let result = freemix.control.control_submit_at(mut core, caller, cmd, now_ms) catch {
+        let scoped = freemix.control.peer_command(caller, cmd)
+        let before = core.revision()
+        let result = freemix.control.control_submit_at(mut core, caller, scoped, now_ms) catch {
             _ => return busy(core, cmd.id, "cannot save the replay change")
         }
-        if result is .Accepted { .. } {
+        if core.revision() != before {
             let _ = s.reconcile(freemix.engine.authority_show_view(core.engine), now_ms)
         }
-        return .Answer(result)
+        return .Answer(freemix.control.peer_reply(cmd.id, scoped.id, result, core.revision()))
     }
     if !(cmd.payload is .Replay { .. } | .Reel { .. }) { return .Unavailable }
     if s.pending.len() >= REPLAY_MAX_REPLIES / 2 { return busy(core, cmd.id, "replay is busy") }
