@@ -57,6 +57,8 @@ priv struct Mix {
     minus: Option<freemix.types.InputId>
     samples: Vec<f32>
     processors: Vec<Processor>
+    previous: Vec<BankSound> = []
+    last_frame: Option<u64> = .None
 }
 
 priv struct Destination {
@@ -105,7 +107,7 @@ pub struct LiveAudio {
     destinations: Vec<Destination>
     layout: OutputLayout
     project: ProjectGraph
-    /// FollowVideo outputs first, then one lane per secondary mix.
+    /// FollowVideo outputs, then one bank per distinct mix-minus variant.
     lanes: Vec<Lane>
     output_lanes: u64
     bank: Bank
@@ -298,7 +300,7 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
     }
     let (destinations, lanes) = output_plan(p, project, mixes, n)?
     let output_lanes = lanes.len()
-    sync_lanes(mut lanes, output_lanes, show, n)
+    sync_lanes(mut lanes, output_lanes, show, mixes, n)
     let gains = [1.0f32; 8]
     for i in 0..7 {
         gains[i+1] = if p.aux_buses.buses[i].muted { 0.0 } else { linear(p.aux_buses.buses[i].gain) }
@@ -306,7 +308,7 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
     let loudness = try { freemix.audio.LoudnessMeter.new(RATE, .Stereo, 2)? } catch { _ => fail RenderError.Loudness }
     LiveAudio {
         rate, remainder: 0, position: 0, length: 0, channels, mixes, destinations, lanes, output_lanes,
-        layout: layout(p), project, bank: make_bank(), fade: Ramp {}, program: zeros(n), order,
+        layout: layout(p), project, bank: make_bank(show), fade: Ramp {}, program: zeros(n), order,
         routes: graph.routes(), gains, meters: [freemix.audio.MeterState.new(); 8], loudness,
         solo: p.audio_solo_mode, afv: p.automix.enabled && p.automix.master_afv,
         monitor_gain: if p.audio_monitor_output.muted { 0.0 } else { linear(p.audio_monitor_output.gain) },
@@ -412,6 +414,14 @@ pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.e
         next.remainder = a.remainder
         next.position = a.position
         next.bank.bars = a.bank.bars.clone()
+        for group in mut next.mixes {
+            for before in a.mixes {
+                if before.minus != group.minus { continue }
+                group.previous = before.previous.clone()
+                group.last_frame = before.last_frame
+                break
+            }
+        }
     }
     move next
 }

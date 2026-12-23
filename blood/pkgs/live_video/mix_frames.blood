@@ -1,0 +1,113 @@
+namespace freemix.live_video
+
+// A mix reads the complete upstream Program from one bank tick ago. A
+// consumer may draw the same frame at several sizes or skip it altogether.
+// Neither reading, nor the iteration order of the banks, changes the delay.
+priv struct HeldMix {
+    number: u8
+    picture: Result<freemix.types.RawVideo, VideoError>
+    tally: Vec<freemix.switcher.MixSource>
+}
+
+priv struct MixPictures {
+    tick: Option<u64> = .None
+    previous: Vec<HeldMix> = []
+    current: Vec<HeldMix> = []
+}
+
+priv fn prior_frame(bank: MixPictures, frame: u64) -> [HeldMix] from { bank } {
+    if bank.tick == .Some(frame) { return bank.previous.view_of() }
+    if frame > 0 && bank.tick == .Some(frame - 1) { return bank.current.view_of() }
+    bank.current[0..0]
+}
+
+priv fn previous_picture(bank: MixPictures, c: Canvas, number: u8) -> freemix.types.RawVideo fails { VideoError } {
+    for held in prior_frame(bank, c.frame) {
+        if held.number != number { continue }
+        match held.picture {
+            .Ok(picture) => return scaled(c, picture)?,
+            .Err(error) => fail error.clone(),
+        }
+    }
+    // No preceding frame on startup, a skipped tick or a newly created bank.
+    solid(c, 0, 0, 0, 255)
+}
+
+priv fn remember_mix(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState,
+) -> (freemix.types.RawVideo, Vec<freemix.switcher.MixSource>) needs { Raster } fails { VideoError } {
+    let d = project.settings.video.dims
+    let c = begin(mut cache, show, project, d.width, d.height)?
+    let base = switched(mut cache, c, show, project, sources, mix, 0)?
+    let frame = keyed(mut cache, c, show, project, sources, mix, .None, move base, 0)?
+    // The final consumer applies the project grade exactly once.
+    fade(mut frame, mix.fade_to_black.position)?
+    stamp(c, mut frame)
+    let tally: Vec<freemix.switcher.MixSource> = []
+    mark_program(show, mix, mut tally)
+    complete_tally(cache.mixes, c, show, mut tally)
+    (move frame, move tally)
+}
+
+priv fn keep_mixes(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame],
+) needs { Raster } {
+    if show.switcher.mixes.len() < 2 {
+        if cache.mixes.tick.is_some() { cache.mixes = MixPictures {} }
+        return
+    }
+    let tick = show.current_frame
+    if cache.mixes.tick == .Some(tick) { return }
+    cache.mixes.previous.clear()
+    if tick != 0 && cache.mixes.tick == .Some(tick - 1) {
+        std.mem.swap(mut cache.mixes.previous, mut cache.mixes.current)
+    }
+    cache.mixes.current.clear()
+    cache.mixes.tick = .Some(tick)
+    let paths = freemix.switcher.mix_paths(show.switcher)
+    let d = project.settings.video.dims
+    // Retain at most 128 MiB per generation (all sixteen 1080p pictures).
+    // Give active upstream banks priority over speculative reads for cuts.
+    let bytes = d.width.saturating_mul(d.height).saturating_mul(4)
+    let left = 134_217_728u64
+    for needed in [true, false] {
+        for mix in show.switcher.mixes {
+            if cache.mixes.current.len() >= freemix.switcher.MIX_BANK_CAPACITY { break }
+            let used = false
+            for other in show.switcher.mixes {
+                if paths.connected(other.number, mix.number) { used = true; break }
+            }
+            if used != needed { continue }
+            let held = if bytes > left || paths.connected(mix.number, mix.number) {
+                HeldMix { number: mix.number, picture: .Err(.GraphLimit), tally: [] }
+            } else {
+                match (try remember_mix(mut cache, show, project, sources, mix)) {
+                    .Ok((frame, tally)) => {
+                        left -= bytes
+                        HeldMix { number: mix.number, picture: .Ok(move frame), tally: move tally }
+                    }
+                    .Err(error) => HeldMix { number: mix.number, picture: .Err(move error), tally: [] }
+                }
+            }
+            cache.mixes.current.push(move held)
+        }
+    }
+}
+
+/// Call exactly once after acquiring the inputs of each show frame. Errors
+/// belong to the individual feed and surface only when its picture is read.
+pub fn advance_mixes(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame],
+) {
+    provide { Raster.Cpu } { keep_mixes(mut cache, show, project, sources) }
+}
+
+pub fn advance_mixes_local(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame],
+) needs { freemix.metal.MetalCompositor } {
+    provide { Raster.Cpu, Raster.Accelerated } { keep_mixes(mut cache, show, project, sources) }
+}

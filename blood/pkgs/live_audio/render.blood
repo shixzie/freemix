@@ -177,8 +177,9 @@ pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, source
     }
     for i in 0..n { a.monitor[i] = 0.0 }
     for i in 0..BANK { a.bank.state[i] = 0 }
-    sync_lanes(mut a.lanes, a.output_lanes, show, a.block.len())
-    for lane in mut a.lanes { route_lane(mut lane, mut a.bank, show) }
+    a.bank.paths = freemix.switcher.mix_paths(show.switcher)
+    sync_lanes(mut a.lanes, a.output_lanes, show, a.mixes, a.block.len())
+    for lane in mut a.lanes { route_lane(mut lane, mut a.bank, show, a.mixes, n) }
     let main = freemix.switcher.mix_index(show.switcher, 1)
     if a.afv && main is .Some(row) { resolve_mix(mut a.bank, show, row) }
     for k in 0..a.channels.len() {
@@ -198,6 +199,11 @@ pub fn LiveAudio.render(mut a: LiveAudio, show: freemix.engine.ShowState, source
         finish_mix(mut mix, a.order, a.routes, gains, mut a.block[0..n], mut a.scratch[0..n])?
     }
     a.fade = program_fade(show)
+    for lane in mut a.lanes {
+        let ramp = lane.fade
+        apply_ramp(mut lane.samples[0..n], ramp)
+    }
+    save_banks(mut a.mixes, a.lanes, a.output_lanes, show, a.fade, n, a.block.len())
     if !is_unity(a.fade) {
         for i in 0..n { a.program[i] = a.mixes[0].samples[i] }
         apply_ramp(mut a.program[0..n], a.fade)

@@ -40,6 +40,9 @@ pub struct Cache {
     priv grades: freemix.render.CompiledGradeCache
     priv bars: Option<freemix.types.RawVideo>
     priv remaining: u64
+    // Shared across consumers, even when their resolution-specific rasters
+    // are swapped out. Only the frame clock advances this history.
+    priv mixes: MixPictures = MixPictures {}
 }
 
 pub fn Cache.new() -> Cache {

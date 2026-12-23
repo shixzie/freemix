@@ -99,7 +99,7 @@ test "output: secondary keys respect channel order, fades, routed inclusion, cle
     let wall = out(show, p, 4)?
     assert rgb(wall, 16, 16) == (0u8, 0u8, 0u8) && rgb(wall, 48, 16) == rgb(full, 4, 4)
     let feeds: Vec<freemix.switcher.MixSource> = []
-    mark_feeds(show, .Mix(2), mut feeds)
+    mark_program(show, show.switcher.mixes[1], mut feeds)
     assert feeds.contains(.Input(bg)) && feeds.contains(.Input(red)) && feeds.contains(.Input(green))
     show.switcher.mixes[1].fade_to_black.position = 65535
     assert rgb(out(show, p, 1)?, 4, 4) == (0u8, 0u8, 0u8)

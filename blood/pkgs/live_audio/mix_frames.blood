@@ -1,0 +1,74 @@
+namespace freemix.live_audio
+
+priv struct BankSound {
+    number: u8
+    samples: Vec<f32>
+    length: u64
+}
+
+// Each bank sees exactly one previous picture's worth of stereo. At a
+// fractional rate neighbouring blocks can differ by one sample frame. Map
+// their endpoints to the current interval without carrying a rounding error.
+@budget(max_heap_allocs: 0)
+priv fn add_delayed(src: [f32], gain: Ramp, mut dst: [f32]) {
+    if src.len() == dst.len() { accumulate_ramp(src, gain, mut dst); return }
+    let frames = dst.len() / 2
+    let last = src.len() / 2 - 1
+    let den = std.num.max(1u64, frames - 1)
+    for i in 0..frames {
+        let at = i * last
+        let lo = at / den
+        let hi = std.num.min(lo + 1, last)
+        let f = (at % den).to_f32() / den.to_f32()
+        let g = if i + 1 == frames { gain.to } else { gain.from + (gain.to - gain.from) * (i+1).to_f32() / frames.to_f32() }
+        for ch in 0..2 {
+            let start = src[lo * 2 + ch]
+            dst[2*i + ch] += (start + (src[hi * 2 + ch] - start) * f) * g
+        }
+    }
+}
+
+priv fn tap_previous(mut lane: Lane, groups: [Mix], number: u8, gain: Ramp, n: u64, frame: u64) {
+    if frame == 0 { return }
+    for group in groups {
+        if group.minus != lane.minus || group.last_frame != .Some(frame - 1) { continue }
+        for held in group.previous {
+            if held.number == number {
+                add_delayed(held.samples[0..held.length], gain, mut lane.samples[0..n])
+                return
+            }
+        }
+    }
+}
+
+// Called once, after every lane has read the previous block. A downstream
+// read of Main includes the actual master sum and DSP for its minus variant.
+// Output-specific fades and gain overrides never feed back into a bank.
+priv fn save_banks(mut groups: Vec<Mix>, lanes: [Lane], outputs: u64, show: freemix.engine.ShowState,
+    fade: Ramp, n: u64, capacity: u64) {
+    let cursor = outputs
+    for group in mut groups {
+        if show.switcher.mixes.len() < 2 {
+            group.previous.clear()
+            group.last_frame = .None
+            continue
+        }
+        for i in 0..show.switcher.mixes.len() {
+            let number = show.switcher.mixes[i].number
+            if i == group.previous.len() {
+                group.previous.push(BankSound { number, samples: zeros(capacity), length: n })
+            }
+            group.previous[i].number = number
+            group.previous[i].length = n
+            if number == 1 {
+                for k in 0..n { group.previous[i].samples[k] = group.samples[k] }
+                apply_ramp(mut group.previous[i].samples[0..n], fade)
+            } else {
+                for k in 0..n { group.previous[i].samples[k] = lanes[cursor].samples[k] }
+                cursor += 1
+            }
+        }
+        group.previous.truncate(show.switcher.mixes.len())
+        group.last_frame = .Some(show.current_frame)
+    }
+}

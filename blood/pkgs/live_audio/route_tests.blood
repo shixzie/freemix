@@ -228,20 +228,87 @@ test "routes: nested mixes multiply crossfades and fades, and survive a malforme
     show.switcher.mixes[1].t_bar = .Some(outer)
     let a = LiveAudio.new(routed([(.Mix { number: freemix.model.MixBankIndex(3) }, .FollowVideo)]), show)?
     let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
-    // Half of (0.75 + 0.125), plus half of input 2.
-    assert all_near(left(a, 1), [0.6875f32; 4])
+    // On the first tick only the live side of the outer T-bar is audible.
+    assert all_near(left(a, 1), [0.25f32; 4])
     assert a.mix_peaks(2) is .Some(inner) && near(inner.left, 0.875)
     show.switcher.mixes[2].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
-    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
+    show.current_frame += 1
+    let _ = a.render(show, [constant(2, 0.5)])?
+    // Half of last frame's (0.75 + 0.125), plus half of the new input 2.
+    assert all_near(left(a, 1), [0.6875f32; 4])
+    show.current_frame += 1
+    let _ = a.render(show, [constant(2, 0.5)])?
     assert all_near(left(a, 1), [0.25f32; 4])
     show.switcher.mixes[1].t_bar = .None
     show.switcher.mixes[2].t_bar = .None
     show.switcher.mixes[2].program = .Mix(3)
+    show.current_frame += 1
     let _ = a.render(show, [constant(1, 1.0)])?
     assert all_near(left(a, 1), [0.0f32; 4])
     show.switcher.mixes.truncate(1)
     let _ = a.render(show, [constant(1, 1.0)])?
     assert all_near(left(a, 1), [0.0f32; 4]) && a.mix_peaks(3) is .None
+}
+
+test "routes: bank delay retains the actual prior transition through reorder, mix minus, route edits and skipped frames" {
+    let show = left_show()
+    show.switcher.mixes.push(secondary(16, .Mix(5)))
+    show.switcher.mixes.push(secondary(5, .Mix(2)))
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    show.switcher.mixes[3].transition = .Some(freemix.switcher.TransitionRun.for_mix(.Fade, .Input(iid(1)), .Input(iid(2)), 2))
+    let p = routed([(.Mix { number: 5 }, .FollowVideo), (.Mix { number: 5 }, .FollowVideo),
+        (.Mix { number: 16 }, .FollowVideo), (.Program, .Master)])
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(2), input: iid(1) },
+        freemix.model.OutputMixMinus { output: oid(4), input: iid(2) }]
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
+    assert all_near(left(a, 1), [0.0f32; 4]) && all_near(left(a, 3), [0.0f32; 4])
+    show.switcher.mixes[3].transition = .None
+    show.switcher.mixes.swap(3, 1)
+    show.current_frame += 1
+    p.logical_outputs[3].source = .Mix { number: 5 }
+    p.logical_outputs[3].audio = .FollowVideo
+    a.reconcile_outputs(p)?
+    let _ = a.render(show, [constant(1, 0.125)])?
+    assert all_near(left(a, 1), [0.9375, 0.875, 0.8125, 0.75])
+    assert all_near(left(a, 2), [0.0625, 0.125, 0.1875, 0.25])
+    assert all_near(left(a, 3), [0.0f32; 4])
+    assert all_near(left(a, 4), [0.875, 0.75, 0.625, 0.5])
+    show.current_frame += 1
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(1, 0.75)])?
+    assert all_near(left(a, 1), [0.125f32; 4])
+    assert all_near(left(a, 2), [0.0f32; 4])
+    assert all_near(left(a, 3), [0.9375, 0.875, 0.8125, 0.75])
+    show.current_frame += 2
+    let _ = a.render(show, [])?
+    assert all_near(left(a, 1), [0.0f32; 4]) && all_near(left(a, 3), [0.0f32; 4])
+}
+
+test "routes: delayed Main carries actual master sends and minus variants on the fractional clock" {
+    let show = left_show()
+    show.frame_rate = freemix.types.FPS_2997
+    show.switcher.mixes.push(secondary(7, .Mix(1)))
+    let p = routed([(.Mix { number: 7 }, .FollowVideo), (.Mix { number: 7 }, .FollowVideo)])
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(2), input: iid(1) }]
+    let a = LiveAudio.new(p, show)?
+    for frame in 0..11 {
+        show.current_frame = frame
+        let n = a.next_frames()
+        let ramp = zeros(2*n)
+        for i in 0..n { ramp[2*i] = i.to_f32() / (n-1).to_f32() * 0.25 }
+        let level = frame.to_f32() / 16.0
+        let _ = a.render(show, [SourceBlock { input: iid(1), samples: move ramp },
+            SourceBlock { input: iid(2), samples: Vec.filled(2*n, level) }])?
+        let full = left(a, 1)
+        let minus = left(a, 2)
+        assert full.len() == n && minus.len() == n
+        for i in [0u64, n / 2, n - 1] {
+            let prev = if frame == 0 { 0.0f32 } else { (frame - 1).to_f32() / 16.0 }
+            let delta = if frame == 0 { 0.0f32 } else { i.to_f32() / (n-1).to_f32() * 0.25 }
+            assert near(full[i], prev + delta) && near(minus[i], prev)
+        }
+    }
 }
 
 test "routes: Stinger audio policy and cut point choose the followed sources" {

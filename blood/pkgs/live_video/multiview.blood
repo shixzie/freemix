@@ -127,30 +127,27 @@ pub fn multiview_source_at(
     }
 }
 
-// Every input and mix feeding `source`, following mixes shown by mixes.
-priv fn mark_feeds(show: freemix.engine.ShowState, source: freemix.switcher.MixSource, mut out: Vec<freemix.switcher.MixSource>) {
-    for seen in out { if seen == source { return } }
-    out.push(source)
-    if source is .Mix(number) && show.switcher.mix(number) is .Some(mix) { mark_program(show, mix, mut out) }
+priv fn mark_feed(source: freemix.switcher.MixSource, mut out: Vec<freemix.switcher.MixSource>) {
+    if !out.contains(source) { out.push(source) }
 }
 
 // Both sides are on air while a transition or T-bar runs.
 priv fn mark_program(show: freemix.engine.ShowState, mix: freemix.switcher.MixState, mut out: Vec<freemix.switcher.MixSource>) {
-    mark_feeds(show, mix.program, mut out)
+    mark_feed(mix.program, mut out)
     if mix.t_bar is .Some(bar) {
-        mark_feeds(show, bar.from, mut out)
-        mark_feeds(show, bar.to, mut out)
+        mark_feed(bar.from, mut out)
+        mark_feed(bar.to, mut out)
     } else if mix.transition is .Some(run) {
-        mark_feeds(show, run.from, mut out)
-        mark_feeds(show, run.to, mut out)
+        mark_feed(run.from, mut out)
+        mark_feed(run.to, mut out)
     }
     if mix.number == 1 {
         for ch in show.switcher.overlays {
-            if ch.source is .Some(id) && ch.shows(id) && ch.opacity > 0 { mark_feeds(show, .Input(id), mut out) }
+            if ch.source is .Some(id) && ch.shows(id) && ch.opacity > 0 { mark_feed(.Input(id), mut out) }
         }
     } else {
         for key in mix.keys {
-            if key is .Some(k) && k.opacity > 0 { mark_feeds(show, k.source, mut out) }
+            if key is .Some(k) && k.opacity > 0 { mark_feed(k.source, mut out) }
         }
     }
 }
@@ -180,8 +177,25 @@ priv fn mark_scenes(c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<fr
             if !layer.enabled { continue }
             let .Ok(.Some(visible)) = (try posed_layer(c, scene, layer, at)) else { continue }
             match visible.source {
-                .Input { id: input } => mark_feeds(show, .Input(input), mut feeds),
+                .Input { id: input } => mark_feed(.Input(input), mut feeds),
                 .Scene { id: child } => if !scenes.contains(child) { scenes.push(child) },
+            }
+        }
+    }
+}
+
+// Freeze the upstream tally with its picture. Never re-evaluate a scene
+// inside an old mix against the new show's layers or animation time.
+priv fn complete_tally(
+    bank: MixPictures, c: Canvas, show: freemix.engine.ShowState, mut feeds: Vec<freemix.switcher.MixSource>,
+) {
+    mark_scenes(c, show, mut feeds)
+    let direct = feeds.len()
+    for i in 0..direct {
+        let .Mix(number) = feeds[i] else { continue }
+        for held in prior_frame(bank, c.frame) {
+            if held.number == number {
+                for source in held.tally { mark_feed(source, mut feeds) }
             }
         }
     }
@@ -234,15 +248,16 @@ priv fn input_level(show: freemix.engine.ShowState, audio: Option<MultiviewAudio
 }
 
 priv fn overlay_state(
-    c: Canvas, show: freemix.engine.ShowState, plan: freemix.compositor.MultiviewPlan, main: freemix.switcher.MixState,
+    bank: MixPictures, c: Canvas, show: freemix.engine.ShowState, plan: freemix.compositor.MultiviewPlan, main: freemix.switcher.MixState,
     clock: Option<str>, audio: Option<MultiviewAudio>,
 ) -> freemix.compositor.MultiviewOverlayState {
-    let on_air: Vec<freemix.switcher.MixSource> = [freemix.switcher.MixSource.Mix(1)].to_vec()
+    let on_air: Vec<freemix.switcher.MixSource> = []
     mark_program(show, main, mut on_air)
     let ready: Vec<freemix.switcher.MixSource> = []
-    if main.preview is .Some(source) { mark_feeds(show, source, mut ready) }
-    mark_scenes(c, show, mut on_air)
-    mark_scenes(c, show, mut ready)
+    if main.preview is .Some(source) { mark_feed(source, mut ready) }
+    complete_tally(bank, c, show, mut on_air)
+    complete_tally(bank, c, show, mut ready)
+    mark_feed(.Mix(1), mut on_air)
     let state = freemix.compositor.MultiviewOverlayState.new()
     for cell in plan.cells {
         let source = cell.source
@@ -339,7 +354,7 @@ priv fn multiview_on(
         }
     }
     cache.diagnostics = diagnostics
-    freemix.compositor.draw_multiview_overlays(plan, overlay_state(c, show, plan, main, clock, audio), mut out.data)
+    freemix.compositor.draw_multiview_overlays(plan, overlay_state(cache.mixes, c, show, plan, main, clock, audio), mut out.data)
     out.keyframe = true
     MultiviewPicture { frame: move out, failures: move failures }
 }

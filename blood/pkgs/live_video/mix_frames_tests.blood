@@ -1,0 +1,83 @@
+namespace freemix.live_video
+
+priv fn chain_mix(n: u8, program: freemix.switcher.MixSource) -> freemix.switcher.MixState {
+    freemix.switcher.MixState.new(n, .OutputOnly { program })
+}
+
+test "mix frames: sparse chains delay each edge by one frame regardless of reads, order or size" {
+    let (show, p) = out_rig([(.Mix { number: 16 }, .All), (.Mix { number: 7 }, .Clean),
+        (grid([.Mix { number: 7 }, .Output { slot: 1 }]), .All)])
+    let red = freemix.switcher.input(2)
+    let green = freemix.switcher.input(3)
+    let black = (0u8, 0u8, 0u8)
+    let cache = Cache.new()
+    let small = Cache.new()
+    show.switcher.mixes.push(chain_mix(16, .Mix(7)))
+    show.switcher.mixes.push(chain_mix(7, .Mix(2)))
+    show.switcher.mixes.push(chain_mix(2, .Input(red)))
+    show.current_frame = 0
+    advance_mixes(mut cache, show, p, [])
+    let first = render(mut cache, show, p, [], .Mix(2), W, H)?
+    let second = render(mut cache, show, p, [], .Input(green), W, H)?
+    assert first.data != second.data
+    assert rgb(render(mut cache, show, p, [], .Mix(7), W, H)?, 4, 4) == black
+    show.switcher.mixes[3].program = .Input(green)
+    advance_mixes(mut cache, show, p, [])
+    show.current_frame += 1
+    show.switcher.mixes.swap(1, 3)
+    advance_mixes(mut cache, show, p, [])
+    for _ in 0..3 {
+        assert render_output(mut cache, show, p, [], oid(2), W, H)?.data == first.data
+        assert rgb(render(mut cache, show, p, [], .Mix(16), W, H)?, 4, 4) == black
+        cache.swap_rasters(mut small)
+        assert rgb(render(mut cache, show, p, [], .Mix(7), 8, 4)?, 1, 1) == rgb(first, 4, 4)
+        cache.swap_rasters(mut small)
+    }
+    show.current_frame += 1
+    advance_mixes(mut cache, show, p, [])
+    let nested = render_output(mut cache, show, p, [], oid(1), W, H)?
+    assert nested.data == first.data && nested.pts_ns == show.frame_rate.pts_ns(2)
+    let wall = render_output(mut cache, show, p, [], oid(3), W, H)?
+    assert rgb(wall, 16, 16) == rgb(second, 4, 4) && rgb(wall, 48, 16) == rgb(first, 4, 4)
+    show.current_frame += 2
+    advance_mixes(mut cache, show, p, [])
+    assert rgb(render(mut cache, show, p, [], .Mix(7), W, H)?, 4, 4) == black
+}
+
+test "mix frames: delayed keys retain actual pixels, upstream fade and tally, isolating bad feeds" {
+    let (show, p) = out_rig([(.Mix { number: 3 }, .All), (.Mix { number: 3 }, .Clean)])
+    let black = freemix.switcher.input(1)
+    let red = freemix.switcher.input(2)
+    let green = freemix.switcher.input(3)
+    show.switcher.mixes.push(chain_mix(2, .Input(red)))
+    show.switcher.mixes.push(chain_mix(3, .Input(black)))
+    show.switcher.mixes.push(chain_mix(9, .Input(freemix.switcher.input(333))))
+    show.switcher.mixes.push(chain_mix(10, .Mix(9)))
+    let layer = freemix.switcher.MixOverlay { source: .Mix(2), opacity: 255 }
+    let cache = Cache.new()
+    let expected = render(mut cache, show, p, [], .Mix(2), W, H)?
+    advance_mixes(mut cache, show, p, [])
+    show.switcher.mixes[2].keys[4] = .Some(layer)
+    show.switcher.mixes[1].keys[4] = .Some(freemix.switcher.MixOverlay { source: .Input(green), opacity: 255 })
+    show.switcher.mixes[1].fade_to_black.position = 32_768
+    show.current_frame += 1
+    advance_mixes(mut cache, show, p, [])
+    assert render_output(mut cache, show, p, [], oid(1), W, H)?.data == expected.data
+    assert rgb(render_output(mut cache, show, p, [], oid(2), W, H)?, 4, 4) == (0u8, 0u8, 0u8)
+    assert (try render(mut cache, show, p, [], .Mix(10), W, H)) is .Err(.MissingInput(333))
+    let dim = render(mut cache, show, p, [], .Mix(2), W, H)?
+    show.current_frame += 1
+    show.switcher.mixes[1].keys[4] = .None
+    show.switcher.mixes[1].fade_to_black.position = 0
+    advance_mixes(mut cache, show, p, [])
+    assert render_output(mut cache, show, p, [], oid(1), W, H)?.data == dim.data
+    for held in cache.mixes.current {
+        if held.number == 3 { assert held.tally.contains(.Input(green)) }
+    }
+    show.current_frame += 1
+    advance_mixes(mut cache, show, p, [])
+    assert render_output(mut cache, show, p, [], oid(1), W, H)?.data == expected.data
+    for held in cache.mixes.current {
+        if held.number == 3 { assert !held.tally.contains(.Input(green)) }
+    }
+}

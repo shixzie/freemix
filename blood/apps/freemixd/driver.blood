@@ -87,6 +87,7 @@ pub layer MediaDriver.Generated: MediaDriver {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
         advance_media(mut live, show, project, [])
+        freemix.live_video.advance_mixes(mut live.video, show, project, live.frames)
         []
     }
 
@@ -342,6 +343,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
         let delivered = source_tick(mut live, show, project, now_ms)
+        PictureRenderer.advance_mixes(mut live.video, show, project, live.frames)
         if !project.multiviews.is_empty() {
             let seconds = std.sys.Clock.wall().ns / 1_000_000_000
             if seconds >= 0 { live.clock = .Some(freemix.live_video.multiview_clock(seconds.to_u64())) }

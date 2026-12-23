@@ -17,8 +17,6 @@ priv fn is_silent(r: Ramp) -> bool { r.from == 0.0 && r.to == 0.0 }
 
 priv fn is_unity(r: Ramp) -> bool { r.from == 1.0 && r.to == 1.0 }
 
-priv fn Ramp.times(r: Ramp, by: Ramp) -> Ramp { Ramp { from: r.from * by.from, to: r.to * by.to } }
-
 priv fn Ramp.plus(r: Ramp, by: Ramp) -> Ramp { Ramp { from: r.from + by.from, to: r.to + by.to } }
 
 priv const NOTHING: Ramp = Ramp { from: 0.0, to: 0.0 }
@@ -36,6 +34,7 @@ priv struct Lane {
     feed: Feed
     minus: Option<freemix.types.InputId>
     skip_fade: bool = false
+    fade: Ramp = Ramp {}
     gains: Vec<Ramp>
     samples: Vec<f32>
 }
@@ -53,14 +52,18 @@ priv struct BarMark {
 priv struct Bank {
     /// Strip gains of each mix, before that mix's own Fade to Black.
     rows: Vec<Ramp>
-    /// 0 not resolved this frame, 1 being resolved, 2 ready.
+    /// Direct strips are live; a bank edge taps last frame's composed sound.
+    taps: Vec<Ramp>
+    paths: freemix.switcher.MixPaths
+    /// 0 not resolved this frame, 2 ready.
     state: Vec<u8>
     /// T-bars as last rendered. A lever move ramps from the position heard.
     bars: Vec<BarMark>
 }
 
-priv fn make_bank() -> Bank {
-    Bank { rows: Vec.filled(STRIPS * BANK, NOTHING), state: Vec.filled(BANK, 0u8), bars: Vec.with_capacity(BANK) }
+priv fn make_bank(show: freemix.engine.ShowState) -> Bank {
+    Bank { rows: Vec.filled(STRIPS * BANK, NOTHING), taps: Vec.filled(BANK * BANK, NOTHING),
+        paths: freemix.switcher.mix_paths(show.switcher), state: Vec.filled(BANK, 0u8), bars: Vec.with_capacity(BANK) }
 }
 
 // Positions are already curve-adjusted. The switcher's own advance gives the
@@ -90,15 +93,9 @@ priv fn add_source(mut bank: Bank, show: freemix.engine.ShowState, row: u64, sou
             }
         }
         .Mix(number) => {
-            let .Some(child) = freemix.switcher.mix_index(show.switcher, number) else { return }
-            resolve_mix(mut bank, show, child)
-            // The switcher refuses cycles. A malformed one adds nothing.
-            if bank.state[child] != 2 { return }
-            let by = gain.times(fade_ramp(show.switcher.mixes[child].fade_to_black))
-            for k in 0..show.inputs.len() {
-                let part = bank.rows[child * STRIPS + k].times(by)
-                bank.rows[row * STRIPS + k] = bank.rows[row * STRIPS + k].plus(part)
-            }
+            if number == 0 || number.to_u64() > BANK || !freemix.switcher.mix_configured(show.switcher, number) { return }
+            let at = row * BANK + (number - 1).to_u64()
+            bank.taps[at] = bank.taps[at].plus(gain)
         }
     }
 }
@@ -124,14 +121,14 @@ priv fn add_stinger(mut bank: Bank, show: freemix.engine.ShowState, row: u64, sl
     if base { add_source(mut bank, show, row, if num < point { from } else { to }, Ramp {}) }
 }
 
-/// Fills one mix's row, resolving the mixes it shows first. Every mix is
-/// resolved at most once a frame, however many others show it. Nested mixes
-/// are read in the same frame, as the picture does.
+/// Compile strip gains and delayed taps independently of the bank order.
 priv fn resolve_mix(mut bank: Bank, show: freemix.engine.ShowState, row: u64) {
     if row >= BANK || bank.state[row] != 0 { return }
-    bank.state[row] = 1
+    bank.state[row] = 2
     for k in 0..STRIPS { bank.rows[row * STRIPS + k] = NOTHING }
+    for k in 0..BANK { bank.taps[row * BANK + k] = NOTHING }
     let mix = show.switcher.mixes[row]
+    if bank.paths.connected(mix.number, mix.number) { return }
     if mix.t_bar is .Some(bar) {
         let num = bar.mix_numerator()
         let den = bar.mix_denominator()
@@ -161,10 +158,10 @@ priv fn resolve_mix(mut bank: Bank, show: freemix.engine.ShowState, row: u64) {
     } else {
         add_source(mut bank, show, row, mix.program, Ramp {})
     }
-    bank.state[row] = 2
 }
 
-priv fn route_source(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState, source: freemix.switcher.MixSource) {
+priv fn route_source(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState, source: freemix.switcher.MixSource,
+    groups: [Mix], n: u64) {
     match source {
         .Input(id) => {
             if strip_index(show, id) is .Some(k) { lane.gains[k] = Ramp {} }
@@ -173,24 +170,33 @@ priv fn route_source(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowSt
             let .Some(row) = freemix.switcher.mix_index(show.switcher, number) else { return }
             resolve_mix(mut bank, show, row)
             if row >= BANK || bank.state[row] != 2 { return }
-            let fade = if lane.skip_fade { Ramp {} } else { fade_ramp(show.switcher.mixes[row].fade_to_black) }
-            for k in 0..show.inputs.len() { lane.gains[k] = bank.rows[row * STRIPS + k].times(fade) }
+            if !lane.skip_fade { lane.fade = fade_ramp(show.switcher.mixes[row].fade_to_black) }
+            for k in 0..show.inputs.len() { lane.gains[k] = bank.rows[row * STRIPS + k] }
+            for k in 0..BANK {
+                let gain = bank.taps[row * BANK + k]
+                if !is_silent(gain) { tap_previous(mut lane, groups, (k + 1).to_u8(), gain, n, show.current_frame) }
+            }
         }
     }
 }
 
 // A mix carries its own fade and those of the mixes inside it. The output
 // fade is applied after summing, and never touches the metering lanes.
-priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState) {
+priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState, groups: [Mix], n: u64) {
+    lane.fade = Ramp {}
     for k in 0..STRIPS { lane.gains[k] = NOTHING }
     for i in 0..lane.samples.len() { lane.samples[i] = 0.0 }
     match lane.feed {
         .Silent => {}
-        .Input(id) => route_source(mut lane, mut bank, show, .Input(id))
-        .Mix(number) => route_source(mut lane, mut bank, show, .Mix(number))
+        .Input(id) => route_source(mut lane, mut bank, show, .Input(id), groups, n)
+        .Mix(number) => route_source(mut lane, mut bank, show, .Mix(number), groups, n)
         .Preview => {
             for mix in show.switcher.mixes {
-                if mix.number == 1 && mix.preview is .Some(source) { route_source(mut lane, mut bank, show, source) }
+                if mix.number != 1 { continue }
+                let .Some(source) = mix.preview else { continue }
+                if source is .Mix(number) {
+                    tap_previous(mut lane, groups, number, Ramp {}, n, show.current_frame)
+                } else { route_source(mut lane, mut bank, show, source, groups, n) }
             }
         }
     }
@@ -199,15 +205,20 @@ priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowStat
     }
 }
 
-/// One metering lane per secondary mix, after the output lanes. Mixes come
-/// and go with commands; only a longer bank than ever before allocates.
-priv fn sync_lanes(mut lanes: Vec<Lane>, outputs: u64, show: freemix.engine.ShowState, n: u64) {
+/// Keep every active subtraction independent through nested reads. The
+/// first group also supplies the public meters, before any output fade.
+priv fn sync_lanes(mut lanes: Vec<Lane>, outputs: u64, show: freemix.engine.ShowState, groups: [Mix], n: u64) {
     let used = outputs
-    for mix in show.switcher.mixes {
-        if mix.number == 1 { continue }
-        if used == lanes.len() { lanes.push(make_lane(.Mix(mix.number), .None, n)) }
-        else { lanes[used].feed = .Mix(mix.number) }
-        used += 1
+    for group in groups {
+        for mix in show.switcher.mixes {
+            if mix.number == 1 { continue }
+            if used == lanes.len() { lanes.push(make_lane(.Mix(mix.number), group.minus, n)) }
+            else {
+                lanes[used].feed = .Mix(mix.number)
+                lanes[used].minus = group.minus
+            }
+            used += 1
+        }
     }
     lanes.truncate(used)
 }
