@@ -184,8 +184,9 @@ pub struct Playlist {
     pub observed_frame: u64 = 0
 }
 
-/// Leave room for a whole run past the last schedulable frame.
-pub const MAX_PLAYLIST_FRAME: u64 = std.u64.MAX / 4
+/// A restored frame becomes the source of every video PTS. Leave headroom
+/// below i64 nanoseconds even for a one-frame-per-second show.
+pub const MAX_PLAYLIST_FRAME: u64 = 8_000_000_000
 
 impl std.Default for Playlist {
     fn default() -> Self {

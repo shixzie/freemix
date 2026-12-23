@@ -26,8 +26,8 @@ test "playlist: armed starts and late boundaries preserve frames, skip disabled 
     let on = tick_frame(early, EngineRuntime.new(), 10, 333).show
     assert on.playlist.state == .Playing { entry: 50, take: 1, cycle: 0, started_frame: 10 }
     assert on.current_program() == .Some(r_input(4))
-    let late = tick_frame(on, EngineRuntime.new(), 12000000019, 350).show
-    assert late.playlist.state == .Playing { entry: 42, take: 2000000002, cycle: 1000000001, started_frame: 12000000015 }
+    let late = tick_frame(on, EngineRuntime.new(), 6000000019, 350).show
+    assert late.playlist.state == .Playing { entry: 42, take: 1000000002, cycle: 500000001, started_frame: 6000000015 }
     assert late.current_program() == .Some(r_input(3))
     late.playlist.validate()?
     let one = transport(playlist_fixture(.One), .Start, 0)

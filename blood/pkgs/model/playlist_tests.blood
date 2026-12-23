@@ -1,5 +1,18 @@
 namespace freemix.model
 
+test "playlist positions require a representable show clock and a movie for media end" {
+    let p = sample_project()?
+    p.playlist.entries = [PlaylistEntry { input: iid(2), follow_media: true }]
+    assert validate_project(p).errors.is_empty()
+    p.playlist.entries[0].input = iid(1)
+    assert report_has_field_kind(validate_project(p), "playlist.entries.follow_media", .FormatMismatch)
+    p.playlist.observed_frame = MAX_PLAYLIST_FRAME + 1
+    assert (try p.playlist.validate()).is_err()
+    p.settings.frame_rate = freemix.types.FrameRate { num: std.u64.MAX, den: std.u64.MAX }
+    p.settings.video.rate = p.settings.frame_rate
+    assert report_has_field_kind(validate_project(p), "settings.frame_rate", .OutOfRange)
+}
+
 test "playlist positions reject dangling, unissued and overdue airings at restore" {
     let p = Playlist { entries: [PlaylistEntry { id: 7, duration_frames: 5 }, PlaylistEntry { id: 8, enabled: false }],
         next_take: 4, observed_frame: 20 }

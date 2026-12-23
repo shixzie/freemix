@@ -34,7 +34,7 @@ priv fn validate_project_name_report(project: Project, mut errors: Vec<Validatio
 priv fn validate_settings_report(project: Project, mut errors: Vec<ValidationError>) {
     let settings = project.settings
     let frame_rate = settings.frame_rate
-    if frame_rate.num == 0 || frame_rate.den == 0 {
+    if frame_rate.num == 0 || frame_rate.den == 0 || frame_rate.den > 100_000 {
         errors.push(ValidationError { entity: Option.None, field: "settings.frame_rate", kind: ValidationErrorKind.OutOfRange })
     } else {
         let fps = frame_rate.fps()
@@ -582,7 +582,11 @@ priv fn validate_lifecycle_report(project: Project, mut errors: Vec<ValidationEr
 priv fn validate_content_report(project: Project, mut errors: Vec<ValidationError>) {
     try { project.playlist.validate()? } catch { e => errors.push(map_model_error(Option.None, e, "playlist.entries")) }
     for entry in project.playlist.entries {
-        if !has_input(project, entry.input) {
+        if project.input_position(entry.input) is .Some(i) {
+            if entry.follow_media && !(project.inputs[i].kind is .Media { .. }) {
+                errors.push(ValidationError { entity: .Some(EntityRef.input(entry.input)), field: "playlist.entries.follow_media", kind: .FormatMismatch })
+            }
+        } else {
             errors.push(ValidationError { entity: Option.Some(EntityRef.input(entry.input)), field: "playlist.entries.input", kind: ValidationErrorKind.MissingReference { target: EntityRef.input(entry.input) } })
         }
     }
