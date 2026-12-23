@@ -34,7 +34,9 @@ priv fn disagreements(show: freemix.engine.ShowState, project: freemix.model.Pro
     let cache = Cache.new()
     let wrong: u64 = 0
     for bus in [Bus.Program, Bus.Preview, Bus.Scene(freemix.types.SceneId { value: 1 })] {
-        if render(mut cache, show, project, sources, bus, w, h)? != render_fast(mut cache, show, project, sources, bus, w, h)? { wrong += 1 }
+        let expected = render(mut cache, show, project, sources, bus, w, h)?
+        if expected != render_fast(mut cache, show, project, sources, bus, w, h)? { wrong += 1 }
+        if expected != render_local(mut cache, show, project, sources, bus, w, h)? { wrong += 1 }
     }
     wrong
 }

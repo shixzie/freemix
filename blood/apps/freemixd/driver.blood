@@ -8,6 +8,7 @@ pub struct MediaStatus {
     pub destinations: Vec<DestinationStatus>
     pub title_diagnostics: u64
     pub audio_error: Option<str>
+    pub gpu_composites: u64
 }
 
 priv fn describe_media(live: MediaState) -> MediaStatus {
@@ -17,6 +18,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         destinations: live.destinations.map { slot => slot.status.clone() },
         title_diagnostics: live.video.title_diagnostics().len(),
         audio_error: live.meters.error.clone(),
+        gpu_composites: live.gpu_composites,
     }
 }
 
@@ -272,7 +274,9 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
     move delivered
 }
 
-pub layer MediaDriver.Connected: MediaDriver needs { freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock } {
+pub layer MediaDriver.Connected: MediaDriver needs {
+    freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
+} {
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep> {
         let delivered = source_tick(mut live, show, project)

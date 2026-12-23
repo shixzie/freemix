@@ -44,6 +44,7 @@ pub struct MediaState {
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []
     destinations: Vec<Destination> = []
+    gpu_composites: u64 = 0
 }
 
 priv fn new_media() -> MediaState {

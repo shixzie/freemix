@@ -1,5 +1,7 @@
 Package {
     name: "freemix.live_video"
+    // The native agreement tests open the system GPU through freemix.metal.
+    ffi: Ffi {}
     deps: [
         Dep { name: "freemix.types" }
         Dep { name: "freemix.engine" }

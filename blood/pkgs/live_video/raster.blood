@@ -24,8 +24,20 @@ pub layer Raster.Cpu: Raster {
     }
 }
 
-/// The GPU first, then the task pool.
-pub layer Raster.Fast: Raster needs { freemix.metal.MetalCompositor, std.tasks.Tasks } {
+/// Share rows across the host's task pool.
+pub layer Raster.Parallel: Raster needs { std.tasks.Tasks } {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        freemix.compositor.compose_parallel(plan, frames)?
+    }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError } {
+        freemix.compositor.execute_transition(plan, from, to)?
+    }
+}
+
+/// Try Metal first; the enclosing layer owns the fallback policy.
+pub layer Raster.Accelerated: Raster needs { freemix.metal.MetalCompositor, Raster } {
     fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
         fails { freemix.compositor.CompositorError } {
         let drawn = try freemix.metal.MetalCompositor.compose_plan(plan, frames)
@@ -36,7 +48,7 @@ pub layer Raster.Fast: Raster needs { freemix.metal.MetalCompositor, std.tasks.T
             format.dims = freemix.types.VideoDimensions { width: plan.width, height: plan.height }
             return freemix.types.RawVideo { data, format, pts_ns: 0, duration_ns: format.rate.frame_ns() }
         }
-        freemix.compositor.compose_parallel(plan, frames)?
+        Raster.compose(plan, frames)?
     }
     fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
         fails { freemix.compositor.TransitionError } {
@@ -52,7 +64,7 @@ pub layer Raster.Fast: Raster needs { freemix.metal.MetalCompositor, std.tasks.T
                 return freemix.types.RawVideo { data, format: from.format, pts_ns: from.pts_ns, duration_ns: from.duration_ns, keyframe: from.keyframe }
             }
         }
-        freemix.compositor.execute_transition(plan, from, to)?
+        Raster.transition(plan, from, to)?
     }
 }
 
@@ -65,5 +77,14 @@ pub fn render_fast(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
-    provide { Raster.Fast } { render_on(mut cache, show, project, sources, bus, width, height)? }
+    provide { Raster.Parallel, Raster.Accelerated } { render_on(mut cache, show, project, sources, bus, width, height)? }
+}
+
+/// The calling thread owns the display and socket loop. Do not give a worker
+/// access to its thread-affine services, even when Metal is unavailable.
+pub fn render_local(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor } fails { VideoError } {
+    provide { Raster.Cpu, Raster.Accelerated } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }
