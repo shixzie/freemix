@@ -1,0 +1,93 @@
+namespace freemix.persistence
+
+test "journal progress: replace one private marker and ignore it after an append or same-head checkpoint" {
+    provide { std.sys.MemFs } {
+        let root = "/timed.freemix"
+        let a = t_project(4, "A")
+        let b = t_project(4, "B")
+        let _ = append_project(root, 0, "retry", "go", "edit", 0, a, b)?
+        let doc = JournalProgress { sequence: 1, revision: 1, frame: 30, project_sha256: project_digest(b)? }
+        let raw = std.sys.Fs.read_text(journal_path(root))?
+        write_journal_progress(root, doc)?
+        doc.frame = 60
+        write_journal_progress(root, doc)?
+        let at = recover_bundle(root)?
+        assert at.progress == .Some(doc.clone()) && at.project == b
+        assert at.realized_project().playlist.observed_frame == 60
+        assert std.sys.Fs.read_text(journal_path(root))? == raw
+        assert std.sys.Fs.list(journal_directory(root))?.len() == 2
+        assert std.sys.Fs.stat(journal_progress_path(root))?.len < MAX_JOURNAL_PROGRESS_BYTES
+        let _ = checkpoint_and_compact(root, at.realized_project(), 1)?
+        let next = recover_bundle(root)?
+        assert next.progress.is_none() && next.project.playlist.observed_frame == 60
+        doc.project_sha256 = project_digest(next.project)?
+        doc.frame = 70
+        write_journal_progress(root, doc)?
+        let _ = append_irreversible(root, 1, "action", "job", "export", 0)?
+        let stale = recover_bundle(root)?
+        assert stale.head_sequence == 2 && stale.last_revision == 1 && stale.progress.is_none()
+        assert stale.realized_project() == next.project && replay_receipt(stale, "retry").is_some()
+        let _ = abandon_to_checkpoint(root)?
+        assert !std.sys.Fs.exists(journal_progress_path(root))?
+        assert recover_bundle(root)?.realized_project() == next.project
+    }
+}
+
+test "journal progress: refuse corrupt, oversized, linked and excessive idle positions before repair" {
+    provide { std.sys.MemFs } {
+        let root = "/idle.freemix"
+        let a = t_project(3, "A")
+        save_project_bundle(root, a)?
+        let rate = a.settings.frame_rate
+        let limit = 86_400u64 * rate.num / rate.den
+        let doc = JournalProgress { sequence: 0, revision: 0, frame: limit, project_sha256: project_digest(a)? }
+        let path = journal_progress_path(root)
+        write_journal_progress(root, doc)?
+        assert recover_bundle(root)?.progress == .Some(doc.clone())
+        doc.frame += 1
+        write_journal_progress(root, doc)?
+        assert (try recover_bundle(root)).is_err()
+        doc.frame = 23
+        write_journal_progress(root, doc)?
+        let value = std.sys.Fs.read_text(path)?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(value.replace("\"frame\":23", "\"frame\":24")))?
+        assert (try recover_bundle(root)).is_err()
+        let _ = abandon_to_checkpoint(root)?
+        assert recover_bundle(root)?.progress.is_none()
+        let oversized: [u8; 4097] = [65; 4097]
+        std.sys.Fs.write_atomic(path, oversized)?
+        assert (try recover_bundle(root)) is .Err(.TooLarge { .. })
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write_atomic("/other", b"preserve")?
+        std.sys.Fs.symlink("/other", path)?
+        assert (try write_journal_progress(root, doc)).is_err()
+        assert (try recover_bundle(root)).is_err()
+        assert std.sys.Fs.read_text("/other")? == "preserve"
+    }
+}
+
+test "journal progress: interrupted replacement keeps one checked position without changing commands" {
+    let old = 0u64
+    let new = 0u64
+    for step in 1..30 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let root = "/clock.freemix"
+            let a = t_project(8, "Stable")
+            let _ = append_project(root, 0, "retry", "go", "edit", 0, a, a)?
+            let mark = JournalProgress { sequence: 1, revision: 1, project_sha256: project_digest(a)?, frame: 30 }
+            write_journal_progress(root, mark)?
+            mark.frame = 60
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: step, space: 0, ordered_volatile: true })
+            let written = try write_journal_progress(root, mark)
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, ordered_volatile: true })
+            std.sim.Disk.crash(step)
+            let actual = recover_bundle(root)?
+            assert actual.project == a && actual.last_revision == 1 && actual.head_sequence == 1
+            assert replay_receipt(actual, "retry").is_some()
+            let frame = actual.realized_project().playlist.observed_frame
+            if frame == 30 { assert written.is_err(); old += 1 }
+            else { assert frame == 60; new += 1 }
+        }
+    }
+    assert old > 0 && new > 0
+}

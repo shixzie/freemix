@@ -154,6 +154,7 @@ pub struct CompactionReport {
 @derive(Eq, Show)
 pub struct RecoveredState {
     pub project: freemix.model.Project
+    pub progress: Option<JournalProgress> = .None
     pub last_revision: u64
     pub receipts: Vec<PersistedReceipt>
     /// Bytes of a final unterminated or checksum-invalid line ignored as a
@@ -990,6 +991,7 @@ pub fn recover_bundle(root: str, heal: bool = true) -> RecoveredState needs { st
             irreversible.push(record.clone())
         }
     }
+    let progress = read_progress(root, project, scan.head_sequence, scan.head_revision)?
     // Never modify an unreadable project as a side effect of a failed open.
     if heal && (scan.truncated_tail_bytes > 0 || scan.skipped_uncommitted_records > 0) {
         let bytes = encode_journal_bytes(scan.checkpoint_sequence, scan.checkpoint_revision,
@@ -998,6 +1000,7 @@ pub fn recover_bundle(root: str, heal: bool = true) -> RecoveredState needs { st
     }
     RecoveredState {
         project,
+        progress,
         last_revision: scan.head_revision,
         receipts: scan.receipts.clone(),
         truncated_tail_bytes: scan.truncated_tail_bytes,

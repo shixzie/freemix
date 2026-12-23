@@ -130,13 +130,19 @@ pub fn abandon_to_checkpoint(root: str) -> AbandonReport needs { std.sys.Fs } fa
     let raw = journal_image(root)?
     let sequence = manifest.applied_sequence
     let plan = abandon_plan(raw.view_of(), sequence, manifest.applied_revision)?
-    if raw.len() == 0 && sequence == 0 { return move plan.report }
+    if raw.len() == 0 && sequence == 0 {
+        discard_progress(root)?
+        return move plan.report
+    }
     let replacement = encode_journal_bytes(sequence, plan.report.revision, plan.anchor.receipts, [])?
     if replacement.view_of() != raw.view_of() {
         let dir = journal_directory(root)
         ensure_dir(dir)?
         if raw.len() > 0 { plan.report.archive = .Some(archive_journal(dir, raw.view_of())?) }
+        // Never allow a marker from the abandoned branch to become current
+        // again if the operator later reaches the same sequence.
+        discard_progress(root)?
         publish_private(journal_path(root), replacement)?
-    }
+    } else { discard_progress(root)? }
     move plan.report
 }

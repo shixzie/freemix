@@ -1,0 +1,130 @@
+namespace freemix.persistence
+
+/// The only values that may move without an accepted command are the show
+/// clock and the decoder position of the movie driving the current take.
+/// Bind them to the complete canonical project as well as both watermarks:
+/// an idle checkpoint can change the project without advancing either one.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct JournalProgress {
+    pub sequence: u64
+    pub revision: u64
+    pub project_sha256: str
+    pub frame: u64
+    pub movie: Option<freemix.model.PlaylistMovie> = .None
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ProgressDocument {
+    progress: JournalProgress
+    checksum: str
+}
+
+pub fn journal_progress_path(root: str) -> str {
+    join_path(journal_directory(root), "journal_progress")
+}
+
+pub fn project_digest(project: freemix.model.Project) -> str fails { PersistenceError } {
+    sha256_text(encode_project_document(project)?)
+}
+
+priv fn invalid_progress() -> PersistenceError {
+    .JournalCorrupt { line: 0, detail: "invalid journal progress; recover to the last checkpoint to discard it" }
+}
+
+/// Check the parent and leaf separately. A dangling symlink is not an
+/// absent file, and no recovery operation may redirect to another bundle.
+priv fn progress_exists(root: str) -> bool needs { std.sys.Fs } fails { PersistenceError } {
+    let dir = journal_directory(root)
+    let st = std.sys.Fs.lstat(dir) catch {
+        e => { if e.kind == .NotFound { return false }; fail fs_io_error(dir, e) }
+    }
+    if st.kind != .Dir { fail invalid_progress() }
+    let path = journal_progress_path(root)
+    let leaf = std.sys.Fs.lstat(path) catch {
+        e => { if e.kind == .NotFound { return false }; fail fs_io_error(path, e) }
+    }
+    if leaf.kind != .File { fail invalid_progress() }
+    true
+}
+
+pub fn write_journal_progress(root: str, progress: JournalProgress) needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    if progress.revision > progress.sequence || progress.project_sha256.len() != 64 ||
+        progress.frame > freemix.model.MAX_PLAYLIST_FRAME { fail invalid_progress() }
+    let _ = progress_exists(root)?
+    ensure_dir(journal_directory(root))?
+    let checksum = sha256_text(std.json.encode(progress))
+    let bytes = std.bytes.of_str(std.json.encode(ProgressDocument { progress: progress.clone(), checksum }))
+    if bytes.len() > MAX_JOURNAL_PROGRESS_BYTES { fail invalid_progress() }
+    publish_private(journal_progress_path(root), bytes)?
+}
+
+priv fn discard_progress(root: str) needs { std.sys.Fs } fails { PersistenceError } {
+    if !progress_exists(root)? { return }
+    let path = journal_progress_path(root)
+    std.sys.Fs.remove(path) catch { e => fail fs_io_detail(path, e) }
+    let dir = journal_directory(root)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch { e => fail fs_io_detail(dir, e) }
+}
+
+/// This projection cannot issue takes or change the running order. In
+/// particular, a timestamp on or beyond the next boundary is invalid.
+pub fn verify_progress(base: freemix.model.Project, progress: JournalProgress) fails { PersistenceError } {
+    let p = base.playlist
+    let rate = base.settings.frame_rate
+    if rate.den == 0 || rate.num == 0 || rate.num > std.u64.MAX / 86_400 { fail invalid_progress() }
+    let max_gap = 86_400u64 * rate.num / rate.den
+    if progress.frame < p.observed_frame || progress.frame - p.observed_frame > max_gap ||
+        progress.frame > freemix.model.MAX_PLAYLIST_FRAME { fail invalid_progress() }
+    if p.due_frame() is .Some(at) && progress.frame >= at { fail invalid_progress() }
+    if progress.movie is .Some(m) && !m.matches(p) { fail invalid_progress() }
+    if p.movie is .Some(previous) {
+        let .Some(next) = progress.movie else { fail invalid_progress() }
+        if previous.source_rate != next.source_rate || previous.speed_num != next.speed_num ||
+            previous.speed_den != next.speed_den || previous.denominator != next.denominator ||
+            (previous.end_pending && !next.end_pending) || (previous.held && previous != next) ||
+            (next.units < previous.units && !next.end_pending) { fail invalid_progress() }
+        // A take is committed before acquisition. At most one block may
+        // therefore be delivered on its start frame. Compare time in source
+        // frames; never multiply untrusted fixed-point counters together.
+        let ticks = progress.frame - p.observed_frame + 1
+        let max_frames = ticks.to_f64() * next.source_rate.fps() / rate.fps() *
+            next.speed_num.to_f64() / next.speed_den.to_f64()
+        let advanced = next.units.saturating_sub(previous.units).to_f64() / next.denominator.to_f64()
+        if advanced > max_frames + 0.000_01 { fail invalid_progress() }
+    }
+}
+
+priv fn read_progress(root: str, project: freemix.model.Project, sequence: u64, revision: u64)
+    -> Option<JournalProgress> needs { std.sys.Fs } fails { PersistenceError } {
+    if !progress_exists(root)? { return .None }
+    let path = journal_progress_path(root)
+    let st = std.sys.Fs.lstat(path) catch { e => fail fs_io_error(path, e) }
+    if st.len > MAX_JOURNAL_PROGRESS_BYTES {
+        fail PersistenceError.TooLarge { what: "journal progress", bytes: st.len, maximum: MAX_JOURNAL_PROGRESS_BYTES }
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, MAX_JOURNAL_PROGRESS_BYTES) catch { e => fail fs_io_error(path, e) }
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail invalid_progress() }
+    let doc = std.json.decode<ProgressDocument>(text) catch { _ => fail invalid_progress() }
+    let mark = doc.progress
+    if doc.checksum != sha256_text(std.json.encode(mark)) { fail invalid_progress() }
+    if mark.sequence != sequence || mark.revision != revision || mark.project_sha256 != project_digest(project)? {
+        // A worker may have finished an older write after the next append.
+        return .None
+    }
+    verify_progress(project, mark)?
+    .Some(mark)
+}
+
+/// Keep `project` as the exact base for the next journal splice. Only the
+/// runtime and its next projected result inherit uncheckpointed progress.
+pub fn RecoveredState.realized_project(recovered: RecoveredState) -> freemix.model.Project {
+    let project = recovered.project.clone()
+    if recovered.progress is .Some(mark) {
+        project.playlist.observed_frame = mark.frame
+        project.playlist.movie = mark.movie
+    }
+    move project
+}
