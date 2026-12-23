@@ -620,7 +620,7 @@ pub fn png_encode_rgba8(frame: FrameBuffer) -> Vec<u8> fails { VideoError } {
     }
 }
 
-/// Decodes PNG/JPEG/WebP/GIF/BMP/QOI (via `image.decode`) or SVG placeholder
+/// Decodes PNG/JPEG/WebP/GIF/BMP/QOI (via `image.decode`) or SVG
 /// into a tightly packed straight-alpha RGBA8 frame.
 pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fails { VideoError } {
     if encoded.len() == 0 { fail VideoError.Decode { detail: "empty input" } }
@@ -631,7 +631,7 @@ pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fa
         fail VideoError.UnsupportedFormat { detail: "unrecognised still signature" }
     }
     if format == .Svg {
-        return decode_svg_placeholder(encoded, limits, .None, freemix.types.OutputScaling.Fit)?
+        return decode_svg(encoded, limits, .None, freemix.types.OutputScaling.Fit)?
     }
     let decoded = try { image.decode(encoded, image.Caps.default())? } catch {
         _ => fail VideoError.Decode { detail: "image decode failed" }
@@ -657,29 +657,18 @@ pub fn decode_still(encoded: [u8], limits: StillDecodeLimits) -> DecodedStill fa
     }
 }
 
-/// Decodes and places a raster still into `output` with `scaling`; SVG uses
-/// the deterministic placeholder renderer directly in the placement viewport.
+/// Decodes and places a raster still into `output` with `scaling`; SVG is
+/// rasterised directly in the placement viewport, never resampled.
 pub fn decode_still_for_output(
     encoded: [u8],
     limits: StillDecodeLimits,
     output: freemix.types.VideoDimensions,
     scaling: freemix.types.OutputScaling,
 ) -> DecodedStill fails { VideoError } {
-    let still = decode_still(encoded, limits)?
-    if still.format == .Svg {
-        let source_dims = still.source_dimensions
-        let source_frame = render_svg_placeholder(encoded, source_dims.width.to_u32(), source_dims.height.to_u32(), SvgRenderPolicy.default())?
-        let placed = fit_frame(source_frame, output.width.to_u32(), output.height.to_u32(), scaling)?
-        return DecodedStill {
-            frame: placed,
-            format: .Svg,
-            source_dimensions: source_dims,
-            orientation_applied: false,
-            source_has_alpha: true,
-            animated: false,
-            color_profile: .None,
-        }
+    if encoded.len() <= limits.max_encoded_bytes && sniff_still_format(encoded) == .Some(.Svg) {
+        return decode_svg(encoded, limits, .Some(output), scaling)?
     }
+    let still = decode_still(encoded, limits)?
     let placed = fit_frame(still.frame, output.width.to_u32(), output.height.to_u32(), scaling)?
     DecodedStill {
         frame: placed,
@@ -689,253 +678,5 @@ pub fn decode_still_for_output(
         source_has_alpha: still.source_has_alpha,
         animated: still.animated,
         color_profile: still.color_profile,
-    }
-}
-
-// ---------------------------------------------------------------------------
-// SVG policy and deterministic placeholder renderer
-// ---------------------------------------------------------------------------
-
-/// Policy mirroring `fm-codec-image/svg.rs`: string hrefs are refused, text is
-/// not drawn, and embedded data-URL rasters are limited by decode bounds.
-/// Because this package has no `resvg` dependency, `render_svg_placeholder`
-/// produces a deterministic bounded placeholder raster instead of rasterising
-/// vector primitives.
-@derive(Copy, Eq, Show)
-pub struct SvgRenderPolicy {
-    pub max_width: u32,
-    pub max_height: u32,
-    pub allow_embedded_raster: bool,
-    pub allow_string_href: bool,
-    pub allow_text: bool,
-}
-
-pub fn SvgRenderPolicy.default() -> SvgRenderPolicy {
-    SvgRenderPolicy {
-        max_width: 16_384,
-        max_height: 16_384,
-        allow_embedded_raster: true,
-        allow_string_href: false,
-        allow_text: false,
-    }
-}
-
-fn find_ascii_sub_in_str(s: str, needle: str, from: u64) -> Option<u64> {
-    if needle.len() == 0 || s.len() < needle.len() { return .None }
-    let i = from
-    while i + needle.len() <= s.len() {
-        let matched = true
-        let j: u64 = 0
-        while j < needle.len() {
-            if ascii_lower(std.text.byte(s, i + j)) != ascii_lower(std.text.byte(needle, j)) { matched = false }
-            j += 1
-        }
-        if matched { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-fn find_ascii_sub_bytes(haystack: [u8], needle: str, from: u64) -> Option<u64> {
-    if needle.len() == 0 || haystack.len() < needle.len() { return .None }
-    let i = from
-    while i + needle.len() <= haystack.len() {
-        let matched = true
-        let j: u64 = 0
-        while j < needle.len() {
-            if ascii_lower(haystack[i + j]) != ascii_lower(std.text.byte(needle, j)) { matched = false }
-            j += 1
-        }
-        if matched { return .Some(i) }
-        i += 1
-    }
-    .None
-}
-
-fn parse_svg_attr_number(s: str, attr: str) -> Option<u32> {
-    let .Some(at) = find_ascii_sub_in_str(s, attr, 0) else { return .None }
-    let i = at + attr.len()
-    while i < s.len() && std.text.byte(s, i) != '=' { i += 1 }
-    if i >= s.len() { return .None }
-    i += 1
-    while i < s.len() && (std.text.byte(s, i) == ' ' || std.text.byte(s, i) == '"' || std.text.byte(s, i) == '\'') { i += 1 }
-    let value: u64 = 0
-    let has_digit = false
-    while i < s.len() && is_digit_byte(std.text.byte(s, i)) {
-        value = value * 10 + (std.text.byte(s, i) - '0').to_u64()
-        has_digit = true
-        i += 1
-    }
-    if !has_digit { return .None }
-    if i < s.len() && std.text.byte(s, i) == '%' { return .None }
-    .Some(clamp_u64(value, 1, 0xffff_ffff).to_u32())
-}
-
-fn parse_svg_viewbox_size(text: str) -> Option<(u32, u32)> {
-    let .Some(vb_at) = find_ascii_sub_in_str(text, "viewbox", 0) else { return .None }
-    let i = vb_at
-    while i < text.len() && std.text.byte(text, i) != '=' { i += 1 }
-    if i >= text.len() { return .None }
-    i += 1
-    while i < text.len() && (std.text.byte(text, i) == ' ' || std.text.byte(text, i) == '"' || std.text.byte(text, i) == '\'') { i += 1 }
-    let numbers: Vec<u64> = Vec.with_capacity<u64>(4)
-    while i < text.len() && numbers.len() < 4 {
-        let c = std.text.byte(text, i)
-        if is_digit_byte(c) || (c == '-' && i + 1 < text.len() && is_digit_byte(std.text.byte(text, i + 1))) {
-            let neg = c == '-'
-            if neg { i += 1 }
-            let v: u64 = 0
-            while i < text.len() && is_digit_byte(std.text.byte(text, i)) {
-                v = v * 10 + (std.text.byte(text, i) - '0').to_u64()
-                i += 1
-            }
-            if i < text.len() && std.text.byte(text, i) == '.' {
-                i += 1
-                while i < text.len() && is_digit_byte(std.text.byte(text, i)) { i += 1 }
-            }
-            numbers.push(if neg { 0 } else { v })
-        } else if c == '"' || c == '\'' || c == '>' {
-            break
-        } else {
-            i += 1
-        }
-    }
-    if numbers.len() < 4 { return .None }
-    .Some((clamp_u64(numbers[2], 1, 0xffff_ffff).to_u32(), clamp_u64(numbers[3], 1, 0xffff_ffff).to_u32()))
-}
-
-/// Extracts intrinsic pixel dimensions from an SVG `width`/`height` pair, or
-/// from `viewBox`, defaulting to 300x150 when neither is present.
-pub fn svg_intrinsic_size(encoded: [u8]) -> (u32, u32) fails { VideoError } {
-    if encoded.len() == 0 { fail VideoError.Decode { detail: "empty SVG" } }
-    let text = try { std.text.from_utf8_slice(encoded)? } catch {
-        _ => fail VideoError.Decode { detail: "SVG is not UTF-8 text" }
-    }
-    let w = parse_svg_attr_number(text, "width")
-    let h = parse_svg_attr_number(text, "height")
-    if w is .Some(wv) && h is .Some(hv) { return (wv, hv) }
-    let vb = parse_svg_viewbox_size(text)
-    let vw: u32 = if vb is .Some(pair) { let (a, b) = pair; a } else { 300 }
-    let vh: u32 = if vb is .Some(pair) { let (a, b) = pair; b } else { 150 }
-    let resolved_w: u32 = if w is .Some(wv) { wv } else { vw }
-    let resolved_h: u32 = if h is .Some(hv) { hv } else { vh }
-    (resolved_w, resolved_h)
-}
-
-fn svg_check_policy(encoded: [u8], policy: SvgRenderPolicy) -> () fails { VideoError } {
-    let from: u64 = 0
-    while find_ascii_sub_bytes(encoded, "href=", from) is .Some(at) {
-        let i = at + 5
-        while i < encoded.len() && (encoded[i] == ' ' || encoded[i] == '"' || encoded[i] == '\'') { i += 1 }
-        let is_data = i + 4 < encoded.len() && ascii_lower(encoded[i]) == 'd' && ascii_lower(encoded[i + 1]) == 'a' && ascii_lower(encoded[i + 2]) == 't' && ascii_lower(encoded[i + 3]) == 'a'
-        if !is_data && !policy.allow_string_href {
-            fail VideoError.SvgUnsupported { detail: "string href refused" }
-        }
-        if is_data && !policy.allow_embedded_raster {
-            fail VideoError.SvgUnsupported { detail: "embedded raster refused" }
-        }
-        from = at + 5
-    }
-}
-
-/// Deterministic bounded placeholder raster for an SVG (no vector rasteriser
-/// is linked). Draws a 2-pixel border, diagonals, and a deterministic tint
-/// derived from the SVG bytes so distinct documents render distinctly.
-pub fn render_svg_placeholder(encoded: [u8], width: u32, height: u32, policy: SvgRenderPolicy) -> FrameBuffer fails { VideoError } {
-    if width == 0 { fail VideoError.ZeroWidth }
-    if height == 0 { fail VideoError.ZeroHeight }
-    if width > policy.max_width || height > policy.max_height {
-        fail VideoError.Limits { detail: "SVG target exceeds policy limits" }
-    }
-    svg_check_policy(encoded, policy)?
-    let frame = FrameBuffer.packed(width, height)?
-    let checksum: u64 = 17
-    let limit = min_u64(encoded.len(), 4096)
-    let c: u64 = 0
-    while c < limit {
-        checksum = (checksum * 131 + encoded[c].to_u64()) % 1_000_003
-        c += 1
-    }
-    let tint = Rgba8 {
-        r: (checksum % 200 + 30).to_u8(),
-        g: ((checksum / 7) % 200 + 30).to_u8(),
-        b: ((checksum / 13) % 200 + 30).to_u8(),
-        a: 255,
-    }
-    let w = width.to_u64()
-    let h = height.to_u64()
-    let tolerance = (w + h) / 2 + 1
-    let y: u64 = 0
-    while y < h {
-        let x: u64 = 0
-        while x < w {
-            let at = y * frame.stride + x * 4
-            let border = x < 2 || y < 2 || x + 2 >= w || y + 2 >= h
-            let d1 = x.to_i64() * h.to_i64() - y.to_i64() * w.to_i64()
-            let d2 = x.to_i64() * h.to_i64() - (h - 1 - y).to_i64() * w.to_i64()
-            let on_diag = d1.abs() <= tolerance.to_i64() || d2.abs() <= tolerance.to_i64()
-            if border || on_diag {
-                frame.pixels[at] = tint.r
-                frame.pixels[at + 1] = tint.g
-                frame.pixels[at + 2] = tint.b
-                frame.pixels[at + 3] = tint.a
-            }
-            x += 1
-        }
-        y += 1
-    }
-    frame
-}
-
-/// Renders an SVG to a deterministic placeholder still, optionally placed
-/// into an `output` raster with `scaling` (mirrors `decode_svg`'s signature
-/// and policy shape without a vector rasteriser).
-pub fn decode_svg_placeholder(
-    encoded: [u8],
-    limits: StillDecodeLimits,
-    output: Option<freemix.types.VideoDimensions>,
-    scaling: freemix.types.OutputScaling,
-) -> DecodedStill fails { VideoError } {
-    if encoded.len() > limits.max_encoded_bytes {
-        fail VideoError.Limits { detail: "encoded bytes exceed limit" }
-    }
-    let (iw, ih) = svg_intrinsic_size(encoded)?
-    if iw > limits.max_width || ih > limits.max_height {
-        fail VideoError.Limits { detail: "SVG intrinsic size exceeds limit" }
-    }
-    let policy = SvgRenderPolicy {
-        max_width: limits.max_width,
-        max_height: limits.max_height,
-        ..SvgRenderPolicy.default()
-    }
-    let base = render_svg_placeholder(encoded, iw, ih, policy)?
-    if output is .Some(dims) {
-        if dims.width == 0 || dims.height == 0 || dims.width > 0xffff_ffff || dims.height > 0xffff_ffff {
-            fail VideoError.InvalidDimensions { width: dims.width, height: dims.height }
-        }
-        let tw = dims.width.to_u32()
-        let th = dims.height.to_u32()
-        if tw > limits.max_width || th > limits.max_height {
-            fail VideoError.Limits { detail: "SVG target exceeds limit" }
-        }
-        let placed = fit_frame(base, tw, th, scaling)?
-        return DecodedStill {
-            frame: placed,
-            format: .Svg,
-            source_dimensions: freemix.types.VideoDimensions { width: iw.to_u64(), height: ih.to_u64() },
-            orientation_applied: false,
-            source_has_alpha: true,
-            animated: false,
-            color_profile: .None,
-        }
-    }
-    DecodedStill {
-        frame: base,
-        format: .Svg,
-        source_dimensions: freemix.types.VideoDimensions { width: iw.to_u64(), height: ih.to_u64() },
-        orientation_applied: false,
-        source_has_alpha: true,
-        animated: false,
-        color_profile: .None,
     }
 }

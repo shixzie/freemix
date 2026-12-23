@@ -1,0 +1,381 @@
+namespace freemix.video
+
+// Scan conversion: 16 sub-scanlines per pixel row, exact 1/256 pixel horizontal
+// coverage, premultiplied source-over. All costs are charged to `work`.
+
+priv const SVG_SUB: u64 = 16
+priv const SVG_MAX_EDGES: u64 = 1_000_000
+priv const SVG_NO_EDGE: u64 = 0xffff_ffff_ffff
+priv const SVG_MAX_LAYER_PIXELS: u64 = 72_000_000
+
+@derive(Copy)
+priv struct SvgEdge {
+    /// Covered sub-scanlines `k0..k1`, already clipped to the canvas.
+    k0: u64,
+    k1: u64,
+    x: f64,
+    dx: f64,
+    down: bool,
+    next: u64,
+}
+
+@derive(Copy)
+priv struct SvgCrossing {
+    x: u64,
+    down: bool,
+}
+
+@derive(Copy)
+priv struct SvgPoint {
+    x: f64,
+    y: f64,
+}
+
+@derive(Copy, Eq)
+priv enum SvgCap { Butt, Round, Square }
+
+@derive(Copy, Eq)
+priv enum SvgJoin { Miter, Round, Bevel }
+
+@derive(Copy)
+priv struct SvgStroke {
+    width: f64,
+    cap: SvgCap,
+    join: SvgJoin,
+    miter: f64,
+}
+
+/// Premultiplied canvas; opacity groups stack further layers after the base.
+priv struct SvgCanvas {
+    width: u64,
+    height: u64,
+    pixels: Vec<u8>,
+    layers: u64,
+    clip_x0: u64,
+    clip_y0: u64,
+    clip_x1: u64,
+    clip_y1: u64,
+    edges: Vec<SvgEdge>,
+    min_x: f64,
+    max_x: f64,
+    work: u64,
+}
+
+priv fn svg_charge(mut c: SvgCanvas, units: u64) fails { VideoError } {
+    if units > c.work { fail VideoError.Limits { detail: "SVG render work" } }
+    c.work -= units
+}
+
+priv fn svg_layer_push(mut c: SvgCanvas) fails { VideoError } {
+    let size = c.width * c.height
+    if (c.layers + 1) * size > SVG_MAX_LAYER_PIXELS { fail VideoError.Limits { detail: "SVG opacity layers" } }
+    svg_charge(mut c, size)?
+    c.layers += 1
+    std.Vec.resize_u8(mut c.pixels, c.layers * size * 4, 0)
+}
+
+priv fn svg_div255(v: u64) -> u64 { (v + 127) / 255 }
+
+priv fn svg_layer_pop(mut c: SvgCanvas, opacity: f64) fails { VideoError } {
+    let size = c.width * c.height
+    svg_charge(mut c, size)?
+    let top = (c.layers - 1) * size * 4
+    let below = top - size * 4
+    let scale = svg_unit_byte(opacity).to_u64()
+    let i: u64 = 0
+    while i < size * 4 {
+        let a = svg_div255(c.pixels[top + i + 3].to_u64() * scale)
+        if a > 0 {
+            for k in 0..4 {
+                let src = min_u64(svg_div255(c.pixels[top + i + k].to_u64() * scale), a)
+                c.pixels[below + i + k] = (src + svg_div255(c.pixels[below + i + k].to_u64() * (255 - a))).to_u8()
+            }
+        }
+        i += 4
+    }
+    c.pixels.truncate(top)
+    c.layers -= 1
+}
+
+priv fn svg_map(t: SvgTf, x: f64, y: f64) -> SvgPoint {
+    SvgPoint { x: t.a * x + t.c * y + t.e, y: t.b * x + t.d * y + t.f }
+}
+
+priv fn svg_edge(mut c: SvgCanvas, p: SvgPoint, q: SvgPoint) fails { VideoError } {
+    for v in [p.x, p.y, q.x, q.y] {
+        if !(std.f64.max(v, -v) <= SVG_MAX_NUMBER) { fail VideoError.Limits { detail: "SVG device coordinate" } }
+    }
+    svg_charge(mut c, 4)?
+    let down = p.y < q.y
+    let hi = if down { p } else { q }
+    let lo = if down { q } else { p }
+    let sub = SVG_SUB.to_f64()
+    let top = (c.clip_y0 * SVG_SUB).to_f64()
+    let bottom = (c.clip_y1 * SVG_SUB).to_f64()
+    let k0 = std.f64.min(std.f64.max(std.f64.ceil(hi.y * sub - 0.5), top), bottom).to_u64()
+    let k1 = std.f64.min(std.f64.max(std.f64.ceil(lo.y * sub - 0.5), top), bottom).to_u64()
+    if k0 >= k1 { return }
+    if c.edges.len() >= SVG_MAX_EDGES { fail VideoError.Limits { detail: "SVG edge count" } }
+    let slope = (lo.x - hi.x) / (lo.y - hi.y)
+    c.min_x = std.f64.min(c.min_x, std.f64.min(p.x, q.x))
+    c.max_x = std.f64.max(c.max_x, std.f64.max(p.x, q.x))
+    c.edges.push(SvgEdge { k0, k1, x: hi.x + ((k0.to_f64() + 0.5) / sub - hi.y) * slope, dx: slope / sub, down, next: SVG_NO_EDGE })
+}
+
+/// Paints and clears the pending edges.
+priv fn svg_paint(mut c: SvgCanvas, color: Rgba8, opacity: f64, evenodd: bool) fails { VideoError } {
+    let lo = c.clip_x0.to_f64()
+    let hi = c.clip_x1.to_f64()
+    let x0 = std.f64.min(std.f64.max(std.f64.floor(c.min_x), lo), hi).to_u64()
+    let x1 = std.f64.min(std.f64.max(std.f64.ceil(c.max_x), lo), hi).to_u64()
+    c.min_x = std.f64.INFINITY
+    c.max_x = std.f64.NEG_INFINITY
+    let alpha = color.a.to_f64() / 255.0 * opacity
+    if c.edges.len() == 0 || x0 >= x1 || alpha <= 0.0 {
+        c.edges.clear()
+        return
+    }
+    let first = c.edges[0].k0
+    let last = c.edges[0].k1
+    for e in c.edges {
+        first = min_u64(first, e.k0)
+        last = max_u64(last, e.k1)
+    }
+    let row0 = first / SVG_SUB
+    let rows = (last + SVG_SUB - 1) / SVG_SUB - row0
+    svg_charge(mut c, rows * (x1 - x0 + 1))?
+    // Edges bucketed by first row, as index-linked lists.
+    let heads: Vec<u64> = Vec.filled(rows, SVG_NO_EDGE)
+    for i in 0..c.edges.len() {
+        let row = c.edges[i].k0 / SVG_SUB - row0
+        c.edges[i].next = heads[row]
+        heads[row] = i
+    }
+    let width = x1 - x0
+    let left = x0.to_f64()
+    let limit = (width * 256).to_f64()
+    let delta: Vec<i64> = Vec.filled(width + 2, 0i64)
+    let active: Vec<u64> = []
+    let cross: Vec<SvgCrossing> = []
+    let base = (c.layers - 1) * c.width * c.height
+    for r in 0..rows {
+        let link = heads[r]
+        while link != SVG_NO_EDGE {
+            active.push(link)
+            link = c.edges[link].next
+        }
+        for step in 0..SVG_SUB {
+            let k = (row0 + r) * SVG_SUB + step
+            svg_charge(mut c, active.len() + 1)?
+            cross.clear()
+            let kept: u64 = 0
+            for i in 0..active.len() {
+                let id = active[i]
+                let e = c.edges[id]
+                if k >= e.k1 { continue }
+                active[kept] = id
+                kept += 1
+                if k < e.k0 { continue }
+                let at = (e.x + (k - e.k0).to_f64() * e.dx - left) * 256.0 + 0.5
+                let x = std.f64.min(std.f64.max(at, 0.0), limit).to_u64()
+                let j = cross.len()
+                cross.push(SvgCrossing { x, down: e.down })
+                let slot = j
+                while slot > 0 && cross[slot - 1].x > x {
+                    let moved = cross[slot - 1]
+                    cross[slot] = moved
+                    slot -= 1
+                }
+                cross[slot] = SvgCrossing { x, down: e.down }
+                svg_charge(mut c, j - slot)?
+            }
+            active.truncate(kept)
+            let winding: i64 = 0
+            for i in 0..cross.len() {
+                let was = if evenodd { winding % 2 != 0 } else { winding != 0 }
+                if was { svg_span(mut delta, cross[i - 1].x, cross[i].x) }
+                winding += if cross[i].down { 1 } else { -1 }
+            }
+        }
+        let run: i64 = 0
+        let row_at = base + (row0 + r) * c.width + x0
+        for i in 0..width {
+            run += delta[i]
+            delta[i] = 0
+            if run <= 0 { continue }
+            let a = (alpha * run.to_f64() / 4096.0 * 255.0 + 0.5).to_u64()
+            if a == 0 { continue }
+            let at = (row_at + i) * 4
+            let keep = 255 - a
+            c.pixels[at] = (svg_div255(color.r.to_u64() * a) + svg_div255(c.pixels[at].to_u64() * keep)).to_u8()
+            c.pixels[at + 1] = (svg_div255(color.g.to_u64() * a) + svg_div255(c.pixels[at + 1].to_u64() * keep)).to_u8()
+            c.pixels[at + 2] = (svg_div255(color.b.to_u64() * a) + svg_div255(c.pixels[at + 2].to_u64() * keep)).to_u8()
+            c.pixels[at + 3] = (a + svg_div255(c.pixels[at + 3].to_u64() * keep)).to_u8()
+        }
+        delta[width] = 0
+        delta[width + 1] = 0
+    }
+    c.edges.clear()
+}
+
+/// Adds coverage `a..b` (1/256 pixels) to a difference buffer.
+priv fn svg_span(mut delta: Vec<i64>, a: u64, b: u64) {
+    if a >= b { return }
+    let ia = a / 256
+    let ib = b / 256
+    let fa = (a % 256).to_i64()
+    let fb = (b % 256).to_i64()
+    delta[ia] = delta[ia] + 256 - fa
+    delta[ia + 1] = delta[ia + 1] + fa
+    delta[ib] = delta[ib] + fb - 256
+    delta[ib + 1] = delta[ib + 1] - fb
+}
+
+priv fn svg_fill_edges(mut c: SvgCanvas, s: SvgShape, t: SvgTf) fails { VideoError } {
+    for sub in s.subs {
+        let i = sub.start
+        while i < sub.end {
+            let j = if i + 1 == sub.end { sub.start } else { i + 1 }
+            svg_edge(mut c, svg_map(t, s.pts[i].x, s.pts[i].y), svg_map(t, s.pts[j].x, s.pts[j].y))?
+            i += 1
+        }
+    }
+}
+
+/// Adds a convex polygon with normalised winding, so nonzero filling yields
+/// the union of all stroke pieces.
+priv fn svg_piece(mut c: SvgCanvas, poly: [SvgPoint], t: SvgTf) fails { VideoError } {
+    let n = poly.len()
+    let area: f64 = 0.0
+    for i in 1..n - 1 {
+        area += (poly[i].x - poly[0].x) * (poly[i + 1].y - poly[0].y) - (poly[i].y - poly[0].y) * (poly[i + 1].x - poly[0].x)
+    }
+    for i in 0..n {
+        let p = svg_map(t, poly[i].x, poly[i].y)
+        let q = svg_map(t, poly[(i + 1) % n].x, poly[(i + 1) % n].y)
+        if area >= 0.0 { svg_edge(mut c, p, q)? } else { svg_edge(mut c, q, p)? }
+    }
+}
+
+/// Round fan about `p` from offset `(nx, ny)` through `angle` radians.
+priv fn svg_fan(mut c: SvgCanvas, p: SvgPoint, nx: f64, ny: f64, angle: f64, tolerance: f64, t: SvgTf) fails { VideoError } {
+    let radius = std.f64.hypot(nx, ny)
+    let step = 2.0 * std.f64.acos(1.0 - std.f64.min(tolerance / radius, 0.29))
+    let size = std.f64.max(angle, -angle)
+    let n = svg_steps(if step > 0.0 { size / step } else { std.f64.INFINITY })?
+    let prev = SvgPoint { x: p.x + nx, y: p.y + ny }
+    for i in 0..n {
+        let turn = angle * (i + 1).to_f64() / n.to_f64()
+        let s = std.f64.sin(turn)
+        let k = std.f64.cos(turn)
+        let next = SvgPoint { x: p.x + nx * k - ny * s, y: p.y + nx * s + ny * k }
+        svg_piece(mut c, [p, prev, next], t)?
+        prev = next
+    }
+}
+
+/// End cap at `p`; `(nx, ny)` is the left offset and `(ex, ey)` points outward.
+priv fn svg_cap(mut c: SvgCanvas, p: SvgPoint, ex: f64, ey: f64, cap: SvgCap, tolerance: f64, t: SvgTf) fails { VideoError } {
+    if cap == .Round { svg_fan(mut c, p, ey, -ex, std.f64.PI, tolerance, t)? }
+    if cap == .Square {
+        svg_piece(mut c, [
+            SvgPoint { x: p.x + ey, y: p.y - ex },
+            SvgPoint { x: p.x + ey + ex, y: p.y - ex + ey },
+            SvgPoint { x: p.x - ey + ex, y: p.y + ex + ey },
+            SvgPoint { x: p.x - ey, y: p.y + ex },
+        ], t)?
+    }
+}
+
+priv fn svg_stroke_edges(mut c: SvgCanvas, s: SvgShape, stroke: SvgStroke, t: SvgTf) fails { VideoError } {
+    let half = stroke.width / 2.0
+    for sub in s.subs {
+        if sub.end - sub.start < 2 && !sub.closed { continue }
+        let pts: Vec<SvgVertex> = []
+        for i in sub.start..sub.end {
+            let v = s.pts[i]
+            let n = pts.len()
+            if n > 0 && pts[n - 1].x == v.x && pts[n - 1].y == v.y {
+                if !v.smooth { pts[n - 1].smooth = false }
+            } else {
+                pts.push(v)
+            }
+        }
+        let n = pts.len()
+        if sub.closed && n > 1 && pts[0].x == pts[n - 1].x && pts[0].y == pts[n - 1].y {
+            pts.truncate(n - 1)
+            n -= 1
+        }
+        if n == 1 {
+            let p = SvgPoint { x: pts[0].x, y: pts[0].y }
+            svg_cap(mut c, p, half, 0.0, stroke.cap, s.tolerance, t)?
+            svg_cap(mut c, p, -half, 0.0, stroke.cap, s.tolerance, t)?
+            continue
+        }
+        let segments = if sub.closed { n } else { n - 1 }
+        // Direction scaled to the half width; the left normal is (-dy, dx).
+        let dirs: Vec<SvgPoint> = []
+        for i in 0..segments {
+            let p = pts[i]
+            let q = pts[(i + 1) % n]
+            let len = std.f64.hypot(q.x - p.x, q.y - p.y)
+            let dx = (q.x - p.x) / len * half
+            let dy = (q.y - p.y) / len * half
+            dirs.push(SvgPoint { x: dx, y: dy })
+            svg_piece(mut c, [
+                SvgPoint { x: p.x - dy, y: p.y + dx },
+                SvgPoint { x: q.x - dy, y: q.y + dx },
+                SvgPoint { x: q.x + dy, y: q.y - dx },
+                SvgPoint { x: p.x + dy, y: p.y - dx },
+            ], t)?
+        }
+        for i in 0..segments {
+            if i == 0 && !sub.closed { continue }
+            let a = dirs[(i + segments - 1) % segments]
+            let b = dirs[i]
+            let v = pts[i]
+            let p = SvgPoint { x: v.x, y: v.y }
+            let cross = (a.x * b.y - a.y * b.x) / (half * half)
+            let dot = (a.x * b.x + a.y * b.y) / (half * half)
+            if cross == 0.0 && dot > 0.0 { continue }
+            // Outer side of the turn.
+            let side: f64 = if cross > 0.0 { -1.0 } else { 1.0 }
+            let ax = -a.y * side
+            let ay = a.x * side
+            let bx = -b.y * side
+            let by = b.x * side
+            if v.smooth || stroke.join == .Round {
+                svg_fan(mut c, p, ax, ay, std.f64.atan2(cross, dot), s.tolerance, t)?
+                continue
+            }
+            let from = SvgPoint { x: p.x + ax, y: p.y + ay }
+            let to = SvgPoint { x: p.x + bx, y: p.y + by }
+            if stroke.join == .Miter && 1.0 + dot > 1.0e-12 && 2.0 / (1.0 + dot) <= stroke.miter * stroke.miter {
+                let tip = SvgPoint { x: p.x + (ax + bx) / (1.0 + dot), y: p.y + (ay + by) / (1.0 + dot) }
+                svg_piece(mut c, [p, from, tip, to], t)?
+            } else {
+                svg_piece(mut c, [p, from, to], t)?
+            }
+        }
+        if !sub.closed {
+            let a = dirs[0]
+            let b = dirs[segments - 1]
+            svg_cap(mut c, SvgPoint { x: pts[0].x, y: pts[0].y }, -a.x, -a.y, stroke.cap, s.tolerance, t)?
+            svg_cap(mut c, SvgPoint { x: pts[n - 1].x, y: pts[n - 1].y }, b.x, b.y, stroke.cap, s.tolerance, t)?
+        }
+    }
+}
+
+/// Converts the finished premultiplied base layer to straight alpha in place.
+priv fn svg_demultiply(mut pixels: Vec<u8>) {
+    let i: u64 = 0
+    while i < pixels.len() {
+        let a = pixels[i + 3].to_u64()
+        if a > 0 && a < 255 {
+            for k in 0..3 {
+                pixels[i + k] = min_u64((pixels[i + k].to_u64() * 255 + a / 2) / a, 255).to_u8()
+            }
+        }
+        i += 4
+    }
+}

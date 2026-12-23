@@ -1,0 +1,244 @@
+namespace freemix.video
+
+priv fn svg_draw_test(body: str, w: u32, h: u32) -> FrameBuffer fails { VideoError } {
+    let doc = "<svg xmlns='http://www.w3.org/2000/svg' width='${w}' height='${h}'>${body}</svg>"
+    render_svg(std.bytes.of_str(doc), w, h, SvgRenderPolicy.default())?
+}
+
+priv fn px(f: FrameBuffer, x: u32, y: u32) -> Rgba8 { f.pixel(x, y) ?? Rgba8.new(1, 2, 3, 4) }
+
+priv fn alpha_sum(f: FrameBuffer) -> u64 {
+    let sum: u64 = 0
+    let i: u64 = 3
+    while i < f.pixels.len() {
+        sum += f.pixels[i].to_u64()
+        i += 4
+    }
+    sum
+}
+
+/// "ok", "unsupported", "limits", "decode" or "other".
+priv fn svg_outcome(doc: str) -> str {
+    try { render_svg(std.bytes.of_str(doc), 8, 8, SvgRenderPolicy.default())?; "ok" } catch {
+        VideoError.SvgUnsupported { .. } => "unsupported"
+        VideoError.Limits { .. } => "limits"
+        VideoError.Decode { .. } => "decode"
+        _ => "other"
+    }
+}
+
+priv fn svg_body_outcome(body: str) -> str { svg_outcome("<svg width='8' height='8'>${body}</svg>") }
+
+test "svg rect paints exact pixels on transparency" {
+    let f = svg_draw_test("<rect x='1' y='1' width='2' height='2' fill='#ff8000'/>", 4, 4)?
+    for y in 0..4 {
+        for x in 0..4 {
+            let inside = x >= 1 && x < 3 && y >= 1 && y < 3
+            let want = if inside { Rgba8.new(255, 128, 0, 255) } else { Rgba8.transparent() }
+            assert px(f, x.to_u32(), y.to_u32()) == want
+        }
+    }
+}
+
+test "svg edge coverage and opacity are fractional" {
+    let f = svg_draw_test("<rect x='0.5' width='1.25' height='1' fill='red'/>", 3, 1)?
+    assert px(f, 0, 0) == Rgba8.new(255, 0, 0, 128)
+    assert px(f, 1, 0) == Rgba8.new(255, 0, 0, 191)
+    assert px(f, 2, 0) == Rgba8.transparent()
+    let g = svg_draw_test("<rect width='1' height='1' fill='lime' fill-opacity='.5' opacity='50%'/>", 1, 1)?
+    assert px(g, 0, 0) == Rgba8.new(0, 255, 0, 64)
+    let over = svg_draw_test("<rect width='1' height='1' fill='white'/><rect width='1' height='1' fill='rgba(0,0,0,.5)'/>", 1, 1)?
+    assert px(over, 0, 0) == Rgba8.new(127, 127, 127, 255)
+}
+
+test "svg group opacity composites children as one layer" {
+    let f = svg_draw_test("<g opacity='.5'><rect width='2' height='1' fill='red'/><rect width='1' height='1' fill='blue'/></g>", 3, 1)?
+    assert px(f, 0, 0) == Rgba8.new(0, 0, 255, 128)
+    assert px(f, 1, 0) == Rgba8.new(255, 0, 0, 128)
+    assert px(f, 2, 0) == Rgba8.transparent()
+    let s = svg_draw_test("<rect x='1' y='1' width='4' height='4' fill='red' stroke='blue' stroke-width='2' opacity='.5'/>", 6, 6)?
+    assert px(s, 1, 1) == Rgba8.new(0, 0, 255, 128)
+    assert px(s, 3, 3) == Rgba8.new(255, 0, 0, 128)
+}
+
+test "svg viewBox scales and aligns" {
+    let doc = b"<svg width='8' height='4' viewBox='10 10 2 2'><rect x='10' y='10' width='2' height='2' fill='blue'/></svg>"
+    let policy = SvgRenderPolicy.default()
+    let f = render_svg(doc, 8, 4, policy)?
+    assert px(f, 1, 0).a == 0 && px(f, 2, 0) == Rgba8.new(0, 0, 255, 255)
+    assert px(f, 5, 3).a == 255 && px(f, 6, 3).a == 0
+    let big = render_svg(doc, 16, 8, policy)?
+    assert px(big, 3, 7).a == 0 && px(big, 4, 7).a == 255 && px(big, 11, 0).a == 255 && px(big, 12, 0).a == 0
+    let left = b"<svg width='8' height='4' viewBox='0 0 2 2' preserveAspectRatio='xMinYMin'><rect width='100%' height='100%'/></svg>"
+    let l = render_svg(left, 8, 4, policy)?
+    assert px(l, 0, 0).a == 255 && px(l, 3, 3).a == 255 && px(l, 4, 0).a == 0
+    let stretched = b"<svg width='8' height='4' viewBox='0 0 2 2' preserveAspectRatio='none'><rect width='1' height='1'/></svg>"
+    let n = render_svg(stretched, 8, 4, policy)?
+    assert px(n, 3, 1).a == 255 && px(n, 4, 1).a == 0 && px(n, 3, 2).a == 0
+    let slice = b"<svg width='8' height='4' viewBox='0 0 2 2' preserveAspectRatio='xMidYMid slice'><rect width='2' height='1'/></svg>"
+    let c = render_svg(slice, 8, 4, policy)?
+    assert px(c, 0, 1).a == 255 && px(c, 7, 1).a == 255 && px(c, 0, 2).a == 0
+}
+
+test "svg curves cover the analytic area" {
+    // pi * 20^2 * 255 = 320442; the flattening tolerance allows ~0.2 percent.
+    let bodies = [
+        "<circle cx='25' cy='25' r='20'/>",
+        "<ellipse cx='25' cy='25' rx='20' ry='20'/>",
+        "<rect x='5' y='5' width='40' height='40' rx='20'/>",
+        "<path d='M5 25a20 20 0 0140 0A20 20 0 1 1 5 25z'/>",
+        "<path d='M45 25C45 36.0457 36.0457 45 25 45S5 36.0457 5 25 13.9543 5 25 5 45 13.9543 45 25'/>",
+        "<circle r='10' transform='translate(25 25) rotate(30) scale(2)'/>",
+    ]
+    for body in bodies {
+        let f = svg_draw_test(body, 50, 50)?
+        let sum = alpha_sum(f)
+        assert sum > 319_800 && sum < 321_000
+        assert px(f, 25, 25).a == 255 && px(f, 6, 6).a == 0
+    }
+    // Quadratic segment: area 2/3 * 40 * 20 = 533.3 pixels.
+    let q = alpha_sum(svg_draw_test("<path d='M5 5Q25 45 45 5'/>", 50, 50)?)
+    assert q > 135_300 && q < 136_600
+}
+
+test "svg fill rules differ on nested contours" {
+    let d = "M0 0H6V6H0ZM2 2H4V4H2Z"
+    let nonzero = svg_draw_test("<path d='${d}'/>", 6, 6)?
+    let evenodd = svg_draw_test("<path fill-rule='evenodd' d='${d}'/>", 6, 6)?
+    assert px(nonzero, 3, 3).a == 255 && px(evenodd, 3, 3).a == 0 && px(evenodd, 1, 1).a == 255
+    let hole = svg_draw_test("<path d='m0 0h6v6h-6zm2 2v2h2v-2z'/>", 6, 6)?
+    assert px(hole, 3, 3).a == 0 && px(hole, 5, 5).a == 255
+}
+
+test "svg stroke caps and joins" {
+    let line = "<path fill='none' stroke='red' stroke-width='2' d='M3 2H7'"
+    let butt = svg_draw_test("${line}/>", 10, 4)?
+    assert px(butt, 2, 1).a == 0 && px(butt, 3, 1) == Rgba8.new(255, 0, 0, 255) && px(butt, 6, 2).a == 255 && px(butt, 7, 1).a == 0
+    assert px(butt, 4, 0).a == 0 && px(butt, 4, 3).a == 0
+    let square = svg_draw_test("${line} stroke-linecap='square'/>", 10, 4)?
+    assert px(square, 2, 1).a == 255 && px(square, 7, 2).a == 255 && px(square, 1, 1).a == 0 && px(square, 8, 1).a == 0
+    let round = svg_draw_test("${line} stroke-linecap='round'/>", 10, 4)?
+    assert px(round, 2, 1).a > 190 && px(round, 2, 1).a < 210 && px(round, 7, 2).a > 190
+    let corner = "<polyline fill='none' stroke='#000' stroke-width='4' points='2,10 10,10 10,2'"
+    let miter = svg_draw_test("${corner}/>", 14, 14)?
+    let bevel = svg_draw_test("${corner} stroke-linejoin='bevel'/>", 14, 14)?
+    let rounded = svg_draw_test("${corner} stroke-linejoin='round'/>", 14, 14)?
+    assert px(miter, 11, 11).a == 255 && px(bevel, 11, 11).a == 0
+    assert px(rounded, 11, 11).a > 0 && px(rounded, 11, 11).a < 255
+    assert px(bevel, 10, 10).a == 255 && px(miter, 5, 5).a == 0
+    let dot = svg_draw_test("<path stroke='#000' stroke-width='4' stroke-linecap='round' d='M4 4h0'/>", 8, 8)?
+    assert px(dot, 4, 4).a == 255 && px(dot, 2, 2).a < 128 && px(dot, 1, 4).a == 0
+    let ring = svg_draw_test("<rect x='2' y='2' width='4' height='4' fill='none' stroke='#000' stroke-width='2'/>", 8, 8)?
+    assert alpha_sum(ring) == 32 * 255
+}
+
+test "svg inheritance css display and descriptive content" {
+    let f = svg_draw_test("<title>t</title><defs><linearGradient id='a'><stop offset='0'/></linearGradient></defs><g fill='red' style='fill: blue; color:#0f0'><rect width='1' height='1'/><rect x='1' width='1' height='1' fill='currentColor'/><rect x='2' width='1' height='1' display='none'/><rect x='3' width='1' height='1' visibility='hidden'/></g>", 4, 1)?
+    assert px(f, 0, 0) == Rgba8.new(0, 0, 255, 255) && px(f, 1, 0) == Rgba8.new(0, 255, 0, 255)
+    assert px(f, 2, 0).a == 0 && px(f, 3, 0).a == 0
+    let none = svg_draw_test("<g display='none'><rect width='1' height='1' display='inline'/></g>", 1, 1)?
+    assert px(none, 0, 0).a == 0
+}
+
+test "svg geometry far outside the canvas clips" {
+    let f = svg_draw_test("<rect x='-1000000' y='-1000000' width='1000001' height='1000001' fill='rgb(10%, 20%, 30%)'/>", 2, 2)?
+    assert px(f, 0, 0) == Rgba8.new(26, 51, 77, 255) && px(f, 1, 1).a == 0 && px(f, 1, 0).a == 0
+    let off = svg_draw_test("<circle cx='-50' cy='-50' r='20'/><rect x='90' width='5' height='5'/>", 2, 2)?
+    assert alpha_sum(off) == 0
+}
+
+test "svg unsupported and unsafe features are refused" {
+    for body in [
+        "<text>hi</text>", "<use href='#a'/>", "<image href='http://example.com/x.png'/>", "<image href='data:image/png;base64,xx'/>",
+        "<script>1</script>", "<style>*{fill:red}</style>", "<defs><style/></defs>", "<foreignObject/>", "<svg/>", "<switch/>",
+        "<rect fill='url(#g)'/>", "<rect style='fill:url(http://e.com/a)'/>", "<g clip-path='url(#c)'/>", "<g filter='url(#f)'/>",
+        "<g mask='url(#m)'/>", "<path stroke-dasharray='1 2'/>", "<rect onclick='x()'/>", "<rect><animate/></rect>",
+        "<rect width='1em'/>", "<rect fill='hsl(1,2%,3%)'/>", "<rect style='width:4px'/>", "<defs><use href='other.svg#a'/></defs>",
+    ] {
+        assert svg_body_outcome(body) == "unsupported"
+    }
+    assert svg_outcome("<!DOCTYPE svg [<!ENTITY a 'b'>]><svg/>") == "unsupported"
+    assert svg_outcome("<?xml-stylesheet href='a.css'?><svg/>") == "unsupported"
+    assert svg_outcome("<!DOCTYPE svg PUBLIC 'a' 'b'><!-- c --><svg/>") == "ok"
+    assert svg_body_outcome("<rect fill='&x;'/>") == "unsupported"
+}
+
+test "svg malformed input fails cleanly" {
+    for doc in ["", "<", "<svg", "<svg>", "<svg></g>", "<svg/><svg/>", "<svg/>x", "<g/>", "<svg a='1' a='2'/>", "<svg width=8/>", "<svg width='0'/>", "<svg viewBox='0 0 1'/>", "<svg viewBox='0 0 0 1'/>", "<svg width='8/>", "<svg><!-- </svg>"] {
+        assert svg_outcome(doc) == "decode"
+    }
+    for body in [
+        "<path d='L1 1'/>", "<path d='M1'/>", "<path d='M1 1 X'/>", "<path d='M0 0A1 1 0 2 0 1 1'/>", "<path d='M0 0Z1 1'/>",
+        "<polygon points='1 2 3'/>", "<rect width='-1'/>", "<rect fill='#12'/>", "<rect fill='#ggg'/>", "<rect fill='rgb(1,2)'/>",
+        "<g transform='rotate('/>", "<g transform='scale()'/>", "<g opacity='x'/>", "<g style='fill'/>", "<rect x='1.2.3' width='&#xZ;'/>",
+    ] {
+        let got = svg_body_outcome(body)
+        assert got == "decode" || got == "unsupported"
+    }
+    let bad_utf8: Vec<u8> = b"<svg>".to_vec()
+    bad_utf8.push(0xff)
+    let refused = try { render_svg(bad_utf8, 2, 2, SvgRenderPolicy.default())?; false } catch { VideoError.Decode { .. } => true, _ => false }
+    assert refused
+}
+
+test "svg truncation at every byte never traps" {
+    let doc = b"<svg viewBox='0 0 8 8'><g transform='rotate(9)' opacity='.5'><path d='M1 1c1 2 3 4 5 1a2 1 9 0 1 1 2z' stroke='red'/></g></svg>"
+    for n in 0..doc.len() {
+        let ok = try { render_svg(doc[0..n], 8, 8, SvgRenderPolicy.default())?; true } catch { _ => false }
+        assert !ok
+    }
+    assert render_svg(doc, 8, 8, SvgRenderPolicy.default())?.width == 8
+}
+
+priv fn svg_limited(doc: str, policy: SvgRenderPolicy) -> bool {
+    try { render_svg(std.bytes.of_str(doc), 8, 8, policy)?; false } catch { VideoError.Limits { .. } => true, _ => false }
+}
+
+test "svg resource caps refuse" {
+    let p = SvgRenderPolicy.default()
+    let doc = "<svg width='8' height='8'><rect width='8' height='8'/><rect/></svg>"
+    assert !svg_limited(doc, p)
+    assert svg_limited(doc, SvgRenderPolicy { max_width: 7, ..p }) && svg_limited(doc, SvgRenderPolicy { max_pixels: 63, ..p })
+    assert svg_limited(doc, SvgRenderPolicy { max_elements: 2, ..p }) && svg_limited(doc, SvgRenderPolicy { max_encoded_bytes: 20, ..p })
+    assert svg_limited(doc, SvgRenderPolicy { max_work: 100, ..p })
+    assert svg_body_outcome("<rect width='1e10'/>") == "limits"
+    assert svg_body_outcome("<g transform='scale(1e9)'><g transform='scale(1e9)'/></g>") == "limits"
+    assert svg_body_outcome("<circle r='1' transform='scale(1e9) scale(100)'/>") == "limits"
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("<svg>")
+    for _ in 0..300 { deep.push_str("<g>") }
+    assert svg_outcome(deep.to_str()?) == "limits"
+    let huge = try { render_svg(b"<svg/>", 16_000, 16_000, p)?; false } catch { VideoError.Limits { .. } => true, _ => false }
+    assert huge
+}
+
+test "svg intrinsic size and still decode integration" {
+    assert svg_intrinsic_size(b"<svg viewBox='0 0 64 32'/>")? == (64u32, 32u32)
+    assert svg_intrinsic_size(b"<svg width='128' viewBox='0 0 64 32'/>")? == (128u32, 64u32)
+    assert svg_intrinsic_size(b"<svg stroke-width='9' width='1in' height='10.2'/>")? == (96u32, 11u32)
+    assert svg_intrinsic_size(b"<svg/>")? == (300u32, 150u32)
+    let doc = b"<svg width='4' height='2'><rect width='2' height='2' fill='red'/></svg>"
+    let limits = StillDecodeLimits.default()
+    let still = decode_still(doc, limits)?
+    assert still.format == .Svg && still.source_has_alpha && still.frame.width == 4 && still.frame.height == 2
+    assert px(still.frame, 1, 1) == Rgba8.new(255, 0, 0, 255) && px(still.frame, 2, 1).a == 0
+    let out = decode_still_for_output(doc, limits, freemix.types.VideoDimensions { width: 8, height: 8 }, .Fit)?
+    assert out.source_dimensions.width == 4 && out.frame.height == 8
+    assert px(out.frame, 0, 1).a == 0 && px(out.frame, 0, 2) == Rgba8.new(255, 0, 0, 255)
+    assert px(out.frame, 3, 5).a == 255 && px(out.frame, 4, 5).a == 0 && px(out.frame, 0, 6).a == 0
+    let fill = decode_still_for_output(doc, limits, freemix.types.VideoDimensions { width: 4, height: 4 }, .Fill)?
+    assert px(fill.frame, 1, 0).a == 255 && px(fill.frame, 1, 3).a == 255 && px(fill.frame, 2, 0).a == 0
+    let narrow = StillDecodeLimits { max_width: 3, ..limits }
+    let refused = try { decode_still(doc, narrow)?; false } catch { VideoError.Limits { .. } => true, _ => false }
+    assert refused
+}
+
+test "svg default work budget bounds hostile documents" {
+    // Many overlapping full-frame shapes must hit the budget, not run on.
+    let doc = std.bytes.Bytes.new()
+    doc.push_str("<svg width='4096' height='4096'>")
+    for _ in 0..500 { doc.push_str("<rect width='4096' height='4096'/>") }
+    doc.push_str("</svg>")
+    let refused = try { render_svg(doc.view_of(), 4096, 4096, SvgRenderPolicy.default())?; false } catch { VideoError.Limits { .. } => true, _ => false }
+    assert refused
+}

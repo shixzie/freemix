@@ -1,0 +1,452 @@
+namespace freemix.video
+
+// Strict, bounded XML subset reader plus SVG number, length and transform
+// syntax. No entity expansion beyond the five predefined names and character
+// references, no DTD subset, and nothing here can reach outside the document.
+
+priv const SVG_MAX_NESTING: u64 = 256
+priv const SVG_MAX_ATTRS: u64 = 256
+priv const SVG_MAX_NUMBER: f64 = 1_000_000_000.0
+
+priv struct SvgAttr {
+    name: str,
+    value: Vec<u8>,
+}
+
+/// One start tag (`open`) or end tag; `<a/>` is reported as both.
+priv struct SvgTag {
+    open: bool,
+    name: str,
+    attrs: Vec<SvgAttr>,
+}
+
+priv struct SvgReader {
+    at: u64,
+    stack: Vec<str>,
+    elements: u64,
+    max_elements: u64,
+    pending_close: bool,
+    root_seen: bool,
+}
+
+priv fn svg_reader(max_elements: u64) -> SvgReader {
+    SvgReader { at: 0, stack: [], elements: 0, max_elements, pending_close: false, root_seen: false }
+}
+
+priv fn svg_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn svg_skip_ws(v: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end && svg_ws(v[i]) { i += 1 }
+    i
+}
+
+/// Skips whitespace and at most one comma.
+priv fn svg_skip_sep(v: [u8], from: u64, end: u64) -> u64 {
+    let i = svg_skip_ws(v, from, end)
+    if i < end && v[i] == ',' { return svg_skip_ws(v, i + 1, end) }
+    i
+}
+
+priv fn svg_trim(v: [u8]) -> Vec<u8> {
+    let a = svg_skip_ws(v, 0, v.len())
+    let b = v.len()
+    while b > a && svg_ws(v[b - 1]) { b -= 1 }
+    v[a..b].to_vec()
+}
+
+/// ASCII case-insensitive prefix test at `from`.
+priv fn svg_at(v: [u8], from: u64, word: str) -> bool {
+    if from > v.len() || v.len() - from < word.len() { return false }
+    let i: u64 = 0
+    while i < word.len() {
+        if ascii_lower(v[from + i]) != ascii_lower(std.text.byte(word, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn svg_has_prefix(v: [u8], word: str) -> bool { svg_at(v, 0, word) }
+
+priv fn svg_is(v: [u8], word: str) -> bool { v.len() == word.len() && svg_at(v, 0, word) }
+
+priv fn svg_contains(v: [u8], word: str) -> bool {
+    let i: u64 = 0
+    while i + word.len() <= v.len() {
+        if svg_at(v, i, word) { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn svg_find(v: [u8], from: u64, word: str) -> u64 fails { VideoError } {
+    let i = from
+    while i + word.len() <= v.len() {
+        if svg_at(v, i, word) { return i }
+        i += 1
+    }
+    fail VideoError.Decode { detail: "unterminated SVG markup" }
+}
+
+priv fn svg_name_end(v: [u8], from: u64) -> u64 fails { VideoError } {
+    let i = from
+    while i < v.len() {
+        let c = v[i]
+        let l = ascii_lower(c)
+        let first = (l >= 'a' && l <= 'z') || c == '_' || c >= 128
+        if !first && (i == from || !(is_digit_byte(c) || c == '-' || c == '.' || c == ':')) { break }
+        i += 1
+    }
+    if i == from { fail VideoError.Decode { detail: "malformed XML name" } }
+    i
+}
+
+priv fn svg_text(v: [u8]) -> str fails { VideoError } {
+    try { std.text.from_utf8_slice(v)? } catch {
+        _ => fail VideoError.Decode { detail: "SVG is not UTF-8 text" }
+    }
+}
+
+priv fn svg_push_scalar(mut out: Vec<u8>, cp: u32) {
+    if cp < 0x80 {
+        out.push(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push((0xc0u32 | (cp >> 6)).to_u8())
+        out.push((0x80u32 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        out.push((0xe0u32 | (cp >> 12)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80u32 | (cp & 0x3f)).to_u8())
+    } else {
+        out.push((0xf0u32 | (cp >> 18)).to_u8())
+        out.push((0x80u32 | ((cp >> 12) & 0x3f)).to_u8())
+        out.push((0x80u32 | ((cp >> 6) & 0x3f)).to_u8())
+        out.push((0x80u32 | (cp & 0x3f)).to_u8())
+    }
+}
+
+/// Copies an attribute value, resolving predefined and character references.
+priv fn svg_attr_value(v: [u8], from: u64, end: u64) -> Vec<u8> fails { VideoError } {
+    let out: Vec<u8> = []
+    let i = from
+    while i < end {
+        if v[i] == '<' { fail VideoError.Decode { detail: "'<' in SVG attribute" } }
+        if v[i] != '&' {
+            out.push(v[i])
+            i += 1
+            continue
+        }
+        let stop = i + 1
+        while stop < end && stop < i + 12 && v[stop] != ';' { stop += 1 }
+        if stop >= end || v[stop] != ';' { fail VideoError.Decode { detail: "malformed XML reference" } }
+        let body = v[i + 1..stop]
+        if svg_is(body, "lt") { out.push('<') }
+        else if svg_is(body, "gt") { out.push('>') }
+        else if svg_is(body, "amp") { out.push('&') }
+        else if svg_is(body, "quot") { out.push('"') }
+        else if svg_is(body, "apos") { out.push('\'') }
+        else if body.len() > 1 && body[0] == '#' {
+            let hex = body[1] == 'x'
+            let k: u64 = if hex { 2 } else { 1 }
+            if k == body.len() { fail VideoError.Decode { detail: "malformed XML reference" } }
+            let cp: u32 = 0
+            while k < body.len() {
+                if !hex && !is_digit_byte(body[k]) { fail VideoError.Decode { detail: "malformed XML reference" } }
+                cp = cp * (if hex { 16u32 } else { 10u32 }) + svg_hex(body[k])?.to_u32()
+                if cp > 0x10ffff { fail VideoError.Decode { detail: "malformed XML reference" } }
+                k += 1
+            }
+            if cp == 0 || (cp >= 0xd800 && cp < 0xe000) { fail VideoError.Decode { detail: "malformed XML reference" } }
+            svg_push_scalar(mut out, cp)
+        } else {
+            fail VideoError.SvgUnsupported { detail: "custom XML entity refused" }
+        }
+        i = stop + 1
+    }
+    out
+}
+
+/// Returns the next tag, or `.None` once the document closed cleanly.
+priv fn svg_next_tag(v: [u8], mut r: SvgReader) -> Option<SvgTag> fails { VideoError } {
+    let n = v.len()
+    if r.pending_close {
+        r.pending_close = false
+        return .Some(svg_close_tag(mut r)?)
+    }
+    if r.at == 0 && n >= 3 && v[0] == 0xef && v[1] == 0xbb && v[2] == 0xbf { r.at = 3 }
+    while r.at < n {
+        if v[r.at] != '<' {
+            if r.stack.len() == 0 && !svg_ws(v[r.at]) {
+                fail VideoError.Decode { detail: "text outside the SVG root" }
+            }
+            r.at += 1
+            continue
+        }
+        if svg_at(v, r.at, "<!--") {
+            r.at = svg_find(v, r.at + 4, "-->")? + 3
+            continue
+        }
+        if svg_at(v, r.at, "<![CDATA[") {
+            if r.stack.len() == 0 { fail VideoError.Decode { detail: "text outside the SVG root" } }
+            r.at = svg_find(v, r.at + 9, "]]>")? + 3
+            continue
+        }
+        if svg_at(v, r.at, "<?") {
+            if svg_at(v, r.at, "<?xml-stylesheet") {
+                fail VideoError.SvgUnsupported { detail: "external stylesheet refused" }
+            }
+            r.at = svg_find(v, r.at + 2, "?>")? + 2
+            continue
+        }
+        if svg_at(v, r.at, "<!") {
+            // A DOCTYPE without an internal subset is inert: it is never fetched.
+            if r.root_seen || !svg_at(v, r.at, "<!DOCTYPE") {
+                fail VideoError.Decode { detail: "unexpected XML declaration" }
+            }
+            let end = svg_find(v, r.at, ">")?
+            if svg_contains(v[r.at..end], "[") {
+                fail VideoError.SvgUnsupported { detail: "DOCTYPE internal subset refused" }
+            }
+            r.at = end + 1
+            continue
+        }
+        if svg_at(v, r.at, "</") {
+            let end = svg_name_end(v, r.at + 2)?
+            let name = svg_text(v[r.at + 2..end])?
+            if r.stack.len() == 0 || r.stack[r.stack.len() - 1] != name {
+                fail VideoError.Decode { detail: "mismatched SVG close tag" }
+            }
+            let at = svg_skip_ws(v, end, n)
+            if at >= n || v[at] != '>' { fail VideoError.Decode { detail: "malformed SVG close tag" } }
+            r.at = at + 1
+            return .Some(svg_close_tag(mut r)?)
+        }
+        return .Some(svg_open_tag(v, mut r)?)
+    }
+    if r.stack.len() > 0 || !r.root_seen { fail VideoError.Decode { detail: "truncated SVG document" } }
+    .None
+}
+
+priv fn svg_close_tag(mut r: SvgReader) -> SvgTag fails { VideoError } {
+    let name = try { r.stack.pop()? } catch { _ => fail VideoError.Decode { detail: "unbalanced SVG" } }
+    SvgTag { open: false, name, attrs: [] }
+}
+
+priv fn svg_open_tag(v: [u8], mut r: SvgReader) -> SvgTag fails { VideoError } {
+    let n = v.len()
+    if r.root_seen && r.stack.len() == 0 { fail VideoError.Decode { detail: "multiple SVG roots" } }
+    if r.stack.len() >= SVG_MAX_NESTING { fail VideoError.Limits { detail: "SVG nesting" } }
+    r.elements += 1
+    if r.elements > r.max_elements { fail VideoError.Limits { detail: "SVG element count" } }
+    r.root_seen = true
+    let at = svg_name_end(v, r.at + 1)?
+    let name = svg_text(v[r.at + 1..at])?
+    let attrs: Vec<SvgAttr> = []
+    while true {
+        let from = at
+        at = svg_skip_ws(v, at, n)
+        if at >= n { fail VideoError.Decode { detail: "truncated SVG tag" } }
+        if v[at] == '>' {
+            at += 1
+            break
+        }
+        if svg_at(v, at, "/>") {
+            at += 2
+            r.pending_close = true
+            break
+        }
+        if at == from { fail VideoError.Decode { detail: "malformed SVG tag" } }
+        let end = svg_name_end(v, at)?
+        let key = svg_text(v[at..end])?
+        at = svg_skip_ws(v, end, n)
+        if at >= n || v[at] != '=' { fail VideoError.Decode { detail: "SVG attribute without value" } }
+        at = svg_skip_ws(v, at + 1, n)
+        if at >= n || (v[at] != '"' && v[at] != '\'') { fail VideoError.Decode { detail: "unquoted SVG attribute" } }
+        let quote = v[at]
+        let start = at + 1
+        at = start
+        while at < n && v[at] != quote { at += 1 }
+        if at >= n { fail VideoError.Decode { detail: "unterminated SVG attribute" } }
+        for a in attrs {
+            if a.name == key { fail VideoError.Decode { detail: "duplicate SVG attribute" } }
+        }
+        if attrs.len() >= SVG_MAX_ATTRS { fail VideoError.Limits { detail: "SVG attribute count" } }
+        attrs.push(SvgAttr { name: key, value: svg_attr_value(v, start, at)? })
+        at += 1
+    }
+    r.at = at
+    r.stack.push(name.clone())
+    SvgTag { open: true, name, attrs }
+}
+
+priv fn svg_attr(attrs: [SvgAttr], name: str) -> Option<Vec<u8>> {
+    for a in attrs {
+        if a.name == name { return .Some(svg_trim(a.value)) }
+    }
+    .None
+}
+
+/// Parses one finite number at `at` (no leading whitespace) and advances it.
+priv fn svg_number(v: [u8], mut at: u64, end: u64) -> f64 fails { VideoError } {
+    let i = at
+    let negative = false
+    if i < end && (v[i] == '-' || v[i] == '+') {
+        negative = v[i] == '-'
+        i += 1
+    }
+    let value: f64 = 0.0
+    let digits: u64 = 0
+    let places: f64 = 0.0
+    while i < end && is_digit_byte(v[i]) {
+        value = value * 10.0 + (v[i] - '0').to_f64()
+        digits += 1
+        i += 1
+    }
+    if i < end && v[i] == '.' {
+        i += 1
+        while i < end && is_digit_byte(v[i]) {
+            // Digits past f64 precision cannot change the raster.
+            if places < 17.0 {
+                value = value * 10.0 + (v[i] - '0').to_f64()
+                places += 1.0
+            }
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { fail VideoError.Decode { detail: "malformed SVG number" } }
+    let exponent: f64 = 0.0
+    if i < end && ascii_lower(v[i]) == 'e' {
+        let j = i + 1
+        let down = j < end && v[j] == '-'
+        if j < end && (v[j] == '-' || v[j] == '+') { j += 1 }
+        if j < end && is_digit_byte(v[j]) {
+            while j < end && is_digit_byte(v[j]) {
+                exponent = std.f64.min(exponent * 10.0 + (v[j] - '0').to_f64(), 400.0)
+                j += 1
+            }
+            if down { exponent = -exponent }
+            i = j
+        }
+    }
+    let shift = exponent - places
+    if value != 0.0 && shift < 0.0 { value = value / std.f64.pow(10.0, -shift) }
+    if value != 0.0 && shift > 0.0 { value = value * std.f64.pow(10.0, shift) }
+    if !(value <= SVG_MAX_NUMBER) { fail VideoError.Limits { detail: "SVG number magnitude" } }
+    at = i
+    if negative { -value } else { value }
+}
+
+priv fn svg_number_only(v: [u8]) -> f64 fails { VideoError } {
+    let at: u64 = 0
+    let value = svg_number(v, mut at, v.len())?
+    if at != v.len() { fail VideoError.Decode { detail: "malformed SVG number" } }
+    value
+}
+
+/// Absolute CSS units, plus percentages of `reference`.
+priv fn svg_length(v: [u8], reference: f64) -> f64 fails { VideoError } {
+    let at: u64 = 0
+    let value = svg_number(v, mut at, v.len())?
+    let unit = v[at..v.len()]
+    if unit.len() == 0 || svg_is(unit, "px") { return value }
+    if svg_is(unit, "%") { return value * reference / 100.0 }
+    if svg_is(unit, "pt") { return value * 4.0 / 3.0 }
+    if svg_is(unit, "pc") { return value * 16.0 }
+    if svg_is(unit, "in") { return value * 96.0 }
+    if svg_is(unit, "cm") { return value * 96.0 / 2.54 }
+    if svg_is(unit, "mm") { return value * 96.0 / 25.4 }
+    fail VideoError.SvgUnsupported { detail: "SVG length unit" }
+}
+
+/// Number in 0..=1 or percentage, clamped as CSS requires.
+priv fn svg_opacity(v: [u8]) -> f64 fails { VideoError } {
+    let at: u64 = 0
+    let value = svg_number(v, mut at, v.len())?
+    if at + 1 == v.len() && v[at] == '%' { value = value / 100.0 }
+    else if at != v.len() { fail VideoError.Decode { detail: "malformed SVG opacity" } }
+    std.f64.min(std.f64.max(value, 0.0), 1.0)
+}
+
+@derive(Copy)
+priv struct SvgTf {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+priv fn svg_tf(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> SvgTf { SvgTf { a, b, c, d, e, f } }
+
+/// `outer * inner`: applies `inner` first.
+priv fn svg_tf_mul(o: SvgTf, i: SvgTf) -> SvgTf fails { VideoError } {
+    let t = svg_tf(
+        o.a * i.a + o.c * i.b,
+        o.b * i.a + o.d * i.b,
+        o.a * i.c + o.c * i.d,
+        o.b * i.c + o.d * i.d,
+        o.a * i.e + o.c * i.f + o.e,
+        o.b * i.e + o.d * i.f + o.f,
+    )
+    for x in [t.a, t.b, t.c, t.d, t.e, t.f] {
+        if !(std.f64.max(x, -x) <= 1.0e12) { fail VideoError.Limits { detail: "SVG transform magnitude" } }
+    }
+    t
+}
+
+/// Largest stretch the transform applies to any direction.
+priv fn svg_tf_scale(t: SvgTf) -> f64 {
+    let p = std.f64.hypot(t.a + t.d, t.b - t.c)
+    let q = std.f64.hypot(t.a - t.d, t.b + t.c)
+    std.f64.max((p + q) / 2.0, 1.0e-9)
+}
+
+priv fn svg_transform(v: [u8]) -> SvgTf fails { VideoError } {
+    let out = svg_tf(1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    if svg_is(v, "none") { return out }
+    let n = v.len()
+    let at = svg_skip_ws(v, 0, n)
+    while at < n {
+        let name_at = at
+        while at < n && v[at] != '(' { at += 1 }
+        if at >= n { fail VideoError.Decode { detail: "malformed SVG transform" } }
+        let name = svg_trim(v[name_at..at])
+        at += 1
+        let close = svg_find(v, at, ")")?
+        let args: Vec<f64> = []
+        at = svg_skip_ws(v, at, close)
+        while at < close {
+            if args.len() == 6 { fail VideoError.Decode { detail: "malformed SVG transform" } }
+            args.push(svg_number(v, mut at, close)?)
+            at = svg_skip_sep(v, at, close)
+        }
+        let count = args.len()
+        let radians: f64 = if count > 0 { args[0] * std.f64.PI / 180.0 } else { 0.0 }
+        let step = if svg_is(name, "matrix") && count == 6 {
+            svg_tf(args[0], args[1], args[2], args[3], args[4], args[5])
+        } else if svg_is(name, "translate") && (count == 1 || count == 2) {
+            svg_tf(1.0, 0.0, 0.0, 1.0, args[0], if count == 2 { args[1] } else { 0.0 })
+        } else if svg_is(name, "scale") && (count == 1 || count == 2) {
+            svg_tf(args[0], 0.0, 0.0, args[count - 1], 0.0, 0.0)
+        } else if svg_is(name, "rotate") && (count == 1 || count == 3) {
+            let s = std.f64.sin(radians)
+            let c = std.f64.cos(radians)
+            let cx: f64 = if count == 3 { args[1] } else { 0.0 }
+            let cy: f64 = if count == 3 { args[2] } else { 0.0 }
+            svg_tf(c, s, -s, c, cx - c * cx + s * cy, cy - s * cx - c * cy)
+        } else if svg_is(name, "skewX") && count == 1 {
+            svg_tf(1.0, 0.0, std.f64.tan(radians), 1.0, 0.0, 0.0)
+        } else if svg_is(name, "skewY") && count == 1 {
+            svg_tf(1.0, std.f64.tan(radians), 0.0, 1.0, 0.0, 0.0)
+        } else {
+            fail VideoError.Decode { detail: "malformed SVG transform" }
+        }
+        out = svg_tf_mul(out, step)?
+        at = svg_skip_sep(v, close + 1, n)
+    }
+    out
+}

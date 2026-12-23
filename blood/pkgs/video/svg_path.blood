@@ -1,0 +1,295 @@
+namespace freemix.video
+
+// Shapes and path data flattened to polylines in user space. Flattening error
+// is bounded to SVG_TOLERANCE device pixels through `scale`.
+
+priv const SVG_TOLERANCE: f64 = 0.01
+priv const SVG_MAX_VERTICES: u64 = 1_000_000
+
+@derive(Copy)
+priv struct SvgVertex {
+    x: f64,
+    y: f64,
+    /// Interior of a flattened curve: always joined round.
+    smooth: bool,
+}
+
+@derive(Copy)
+priv struct SvgSub {
+    start: u64,
+    end: u64,
+    closed: bool,
+}
+
+priv struct SvgShape {
+    pts: Vec<SvgVertex>,
+    subs: Vec<SvgSub>,
+    tolerance: f64,
+}
+
+priv fn svg_shape(scale: f64) -> SvgShape {
+    SvgShape { pts: [], subs: [], tolerance: SVG_TOLERANCE / scale }
+}
+
+priv fn svg_move(mut s: SvgShape, x: f64, y: f64) fails { VideoError } {
+    let at = s.pts.len()
+    s.subs.push(SvgSub { start: at, end: at, closed: false })
+    svg_line(mut s, x, y, false)?
+}
+
+priv fn svg_line(mut s: SvgShape, x: f64, y: f64, smooth: bool) fails { VideoError } {
+    if s.pts.len() >= SVG_MAX_VERTICES { fail VideoError.Limits { detail: "SVG path vertices" } }
+    s.pts.push(SvgVertex { x, y, smooth })
+    let last = s.subs.len() - 1
+    s.subs[last].end = s.pts.len()
+}
+
+priv fn svg_close(mut s: SvgShape) {
+    let last = s.subs.len() - 1
+    s.subs[last].closed = true
+}
+
+/// Segment count, refusing (never silently coarsening) absurd curves.
+priv fn svg_steps(wanted: f64) -> u64 fails { VideoError } {
+    if !(wanted <= SVG_MAX_VERTICES.to_f64()) { fail VideoError.Limits { detail: "SVG curve subdivision" } }
+    max_u64(std.f64.ceil(wanted).to_u64(), 1)
+}
+
+priv fn svg_cubic(mut s: SvgShape, x0: f64, y0: f64, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) fails { VideoError } {
+    let bend = std.f64.max(
+        std.f64.hypot(x0 - 2.0 * x1 + x2, y0 - 2.0 * y1 + y2),
+        std.f64.hypot(x1 - 2.0 * x2 + x3, y1 - 2.0 * y2 + y3),
+    )
+    let n = svg_steps(std.f64.sqrt(0.75 * bend / s.tolerance))?
+    let i: u64 = 1
+    while i < n {
+        let t = i.to_f64() / n.to_f64()
+        let u = 1.0 - t
+        let a = u * u * u
+        let b = 3.0 * u * u * t
+        let c = 3.0 * u * t * t
+        let d = t * t * t
+        svg_line(mut s, a * x0 + b * x1 + c * x2 + d * x3, a * y0 + b * y1 + c * y2 + d * y3, true)?
+        i += 1
+    }
+    svg_line(mut s, x3, y3, false)?
+}
+
+/// Interior points of an elliptical arc; the caller adds the end point.
+priv fn svg_arc_points(mut s: SvgShape, cx: f64, cy: f64, rx: f64, ry: f64, phi: f64, from: f64, sweep: f64) fails { VideoError } {
+    let ratio = std.f64.min(s.tolerance / std.f64.max(rx, ry), 0.29)
+    let step = 2.0 * std.f64.acos(1.0 - ratio)
+    let size = std.f64.max(sweep, -sweep)
+    let n = svg_steps(if step > 0.0 { size / step } else { std.f64.INFINITY })?
+    let cp = std.f64.cos(phi)
+    let sp = std.f64.sin(phi)
+    let i: u64 = 1
+    while i < n {
+        let t = from + sweep * i.to_f64() / n.to_f64()
+        let x = rx * std.f64.cos(t)
+        let y = ry * std.f64.sin(t)
+        svg_line(mut s, cx + cp * x - sp * y, cy + sp * x + cp * y, true)?
+        i += 1
+    }
+}
+
+priv fn svg_ellipse(mut s: SvgShape, cx: f64, cy: f64, rx: f64, ry: f64) fails { VideoError } {
+    svg_move(mut s, cx + rx, cy)?
+    svg_arc_points(mut s, cx, cy, rx, ry, 0.0, 0.0, std.f64.TAU)?
+    svg_close(mut s)
+}
+
+priv fn svg_rect(mut s: SvgShape, x: f64, y: f64, w: f64, h: f64, rx: f64, ry: f64) fails { VideoError } {
+    let r = x + w
+    let b = y + h
+    if rx <= 0.0 || ry <= 0.0 {
+        svg_move(mut s, x, y)?
+        svg_line(mut s, r, y, false)?
+        svg_line(mut s, r, b, false)?
+        svg_line(mut s, x, b, false)?
+    } else {
+        let q = std.f64.HALF_PI
+        svg_move(mut s, x + rx, y)?
+        svg_line(mut s, r - rx, y, false)?
+        svg_arc_points(mut s, r - rx, y + ry, rx, ry, 0.0, -q, q)?
+        svg_line(mut s, r, y + ry, false)?
+        svg_line(mut s, r, b - ry, false)?
+        svg_arc_points(mut s, r - rx, b - ry, rx, ry, 0.0, 0.0, q)?
+        svg_line(mut s, r - rx, b, false)?
+        svg_line(mut s, x + rx, b, false)?
+        svg_arc_points(mut s, x + rx, b - ry, rx, ry, 0.0, q, q)?
+        svg_line(mut s, x, b - ry, false)?
+        svg_line(mut s, x, y + ry, false)?
+        svg_arc_points(mut s, x + rx, y + ry, rx, ry, 0.0, 2.0 * q, q)?
+    }
+    svg_close(mut s)
+}
+
+/// SVG endpoint-parameterised arc (SVG 1.1 appendix F.6).
+priv fn svg_arc_to(mut s: SvgShape, x0: f64, y0: f64, rx_in: f64, ry_in: f64, degrees: f64, large: bool, sweep: bool, x1: f64, y1: f64) fails { VideoError } {
+    if x0 == x1 && y0 == y1 { return }
+    let rx = std.f64.max(rx_in, -rx_in)
+    let ry = std.f64.max(ry_in, -ry_in)
+    if rx < 1.0e-9 || ry < 1.0e-9 { return svg_line(mut s, x1, y1, false)? }
+    let phi = degrees * std.f64.PI / 180.0
+    let cp = std.f64.cos(phi)
+    let sp = std.f64.sin(phi)
+    let hx = (x0 - x1) / 2.0
+    let hy = (y0 - y1) / 2.0
+    // Half chord on the unit circle.
+    let ux = (cp * hx + sp * hy) / rx
+    let uy = (cp * hy - sp * hx) / ry
+    let lambda = ux * ux + uy * uy
+    if lambda > 1.0 {
+        let grow = std.f64.sqrt(lambda)
+        rx = rx * grow
+        ry = ry * grow
+        ux = ux / grow
+        uy = uy / grow
+        lambda = 1.0
+    }
+    if lambda < 1.0e-24 { return svg_line(mut s, x1, y1, false)? }
+    let k = std.f64.sqrt((1.0 - lambda) / lambda)
+    if large == sweep { k = -k }
+    let cx = k * uy
+    let cy = -k * ux
+    let from = std.f64.atan2(uy - cy, ux - cx)
+    let delta = std.f64.atan2(-uy - cy, -ux - cx) - from
+    if sweep && delta < 0.0 { delta += std.f64.TAU }
+    if !sweep && delta > 0.0 { delta -= std.f64.TAU }
+    let ox = (x0 + x1) / 2.0 + cp * rx * cx - sp * ry * cy
+    let oy = (y0 + y1) / 2.0 + sp * rx * cx + cp * ry * cy
+    svg_arc_points(mut s, ox, oy, rx, ry, phi, from, delta)?
+    svg_line(mut s, x1, y1, false)?
+}
+
+priv fn svg_points(mut s: SvgShape, v: [u8], closed: bool) fails { VideoError } {
+    let n = v.len()
+    let at = svg_skip_ws(v, 0, n)
+    let first = true
+    while at < n {
+        let x = svg_number(v, mut at, n)?
+        at = svg_skip_sep(v, at, n)
+        let y = svg_number(v, mut at, n)?
+        at = svg_skip_sep(v, at, n)
+        if first { svg_move(mut s, x, y)? } else { svg_line(mut s, x, y, false)? }
+        first = false
+    }
+    if closed && !first { svg_close(mut s) }
+}
+
+priv fn svg_arg(v: [u8], mut at: u64) -> f64 fails { VideoError } {
+    let n = v.len()
+    let value = svg_number(v, mut at, n)?
+    at = svg_skip_sep(v, at, n)
+    value
+}
+
+priv fn svg_flag(v: [u8], mut at: u64) -> bool fails { VideoError } {
+    if at >= v.len() || (v[at] != '0' && v[at] != '1') { fail VideoError.Decode { detail: "malformed SVG arc flag" } }
+    let value = v[at] == '1'
+    at = svg_skip_sep(v, at + 1, v.len())
+    value
+}
+
+priv fn svg_path_data(mut s: SvgShape, v: [u8]) fails { VideoError } {
+    let n = v.len()
+    let at = svg_skip_ws(v, 0, n)
+    let cmd: u8 = 0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let start_x: f64 = 0.0
+    let start_y: f64 = 0.0
+    // Last control point, valid when `curve` is 'c' or 'q'.
+    let px: f64 = 0.0
+    let py: f64 = 0.0
+    let curve: u8 = 0
+    let open = false
+    if svg_is(v, "none") { return }
+    while at < n {
+        let l = ascii_lower(v[at])
+        if l >= 'a' && l <= 'z' {
+            cmd = v[at]
+            at = svg_skip_ws(v, at + 1, n)
+        } else if cmd == 0 || cmd == 'z' || cmd == 'Z' {
+            fail VideoError.Decode { detail: "malformed SVG path data" }
+        }
+        let op = ascii_lower(cmd)
+        if s.subs.len() == 0 && op != 'm' { fail VideoError.Decode { detail: "SVG path must start with M" } }
+        let ox: f64 = if cmd >= 'a' { x } else { 0.0 }
+        let oy: f64 = if cmd >= 'a' { y } else { 0.0 }
+        if op == 'z' {
+            svg_close(mut s)
+            x = start_x
+            y = start_y
+            open = false
+            curve = 0
+            at = svg_skip_ws(v, at, n)
+            continue
+        }
+        if op == 'm' {
+            x = ox + svg_arg(v, mut at)?
+            y = oy + svg_arg(v, mut at)?
+            start_x = x
+            start_y = y
+            svg_move(mut s, x, y)?
+            open = true
+            curve = 0
+            // Further pairs are implicit line commands.
+            cmd = if cmd == 'm' { 'l' } else { 'L' }
+            continue
+        }
+        if !open {
+            svg_move(mut s, x, y)?
+            open = true
+        }
+        if op == 'l' || op == 'h' || op == 'v' {
+            if op != 'v' { x = ox + svg_arg(v, mut at)? }
+            if op != 'h' { y = oy + svg_arg(v, mut at)? }
+            svg_line(mut s, x, y, false)?
+            curve = 0
+        } else if op == 'c' || op == 's' {
+            let x1 = if curve == 'c' { 2.0 * x - px } else { x }
+            let y1 = if curve == 'c' { 2.0 * y - py } else { y }
+            if op == 'c' {
+                x1 = ox + svg_arg(v, mut at)?
+                y1 = oy + svg_arg(v, mut at)?
+            }
+            px = ox + svg_arg(v, mut at)?
+            py = oy + svg_arg(v, mut at)?
+            let ex = ox + svg_arg(v, mut at)?
+            let ey = oy + svg_arg(v, mut at)?
+            svg_cubic(mut s, x, y, x1, y1, px, py, ex, ey)?
+            x = ex
+            y = ey
+            curve = 'c'
+        } else if op == 'q' || op == 't' {
+            px = if curve == 'q' { 2.0 * x - px } else { x }
+            py = if curve == 'q' { 2.0 * y - py } else { y }
+            if op == 'q' {
+                px = ox + svg_arg(v, mut at)?
+                py = oy + svg_arg(v, mut at)?
+            }
+            let ex = ox + svg_arg(v, mut at)?
+            let ey = oy + svg_arg(v, mut at)?
+            svg_cubic(mut s, x, y, x + (px - x) * 2.0 / 3.0, y + (py - y) * 2.0 / 3.0, ex + (px - ex) * 2.0 / 3.0, ey + (py - ey) * 2.0 / 3.0, ex, ey)?
+            x = ex
+            y = ey
+            curve = 'q'
+        } else if op == 'a' {
+            let rx = svg_arg(v, mut at)?
+            let ry = svg_arg(v, mut at)?
+            let degrees = svg_arg(v, mut at)?
+            let large = svg_flag(v, mut at)?
+            let sweep = svg_flag(v, mut at)?
+            let ex = ox + svg_arg(v, mut at)?
+            let ey = oy + svg_arg(v, mut at)?
+            svg_arc_to(mut s, x, y, rx, ry, degrees, large, sweep, ex, ey)?
+            x = ex
+            y = ey
+            curve = 0
+        } else {
+            fail VideoError.Decode { detail: "unknown SVG path command" }
+        }
+    }
+}
