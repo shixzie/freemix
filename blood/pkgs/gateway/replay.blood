@@ -1,0 +1,238 @@
+namespace freemix.gateway
+
+// The replay page. Commands go to the same ReplayHost as control sessions,
+// which records each outcome before the disk worker's answer is forgotten.
+
+priv fn small_number(form: str, key: str) -> u32 fails { freemix.api.ApiError } {
+    let n = number(form, key)?
+    if n > 4_294_967_295 { fail bad_form() }
+    n.to_u32()
+}
+
+priv fn input_field(form: str, key: str) -> freemix.protocol.WireInputId fails { freemix.api.ApiError } {
+    freemix.api.require_input_id(number(form, key)?)?
+}
+
+priv fn deck_command(form: str) -> freemix.protocol.ReplayOperation fails { freemix.api.ApiError } {
+    let operation: freemix.protocol.ReplayOperation = match field(form, "op") {
+        "replay-in" => .MarkIn,
+        "replay-out" => .MarkOut,
+        "replay-save" => {
+            let name = std.text.trim(field(form, "name"))
+            .CaptureMarks { name: if name.is_empty() { .None } else { .Some(name) } }
+        }
+        "replay-last-5" => .CaptureLast { seconds: 5 },
+        "replay-last-10" => .CaptureLast { seconds: 10 },
+        "replay-last-20" => .CaptureLast { seconds: 20 },
+        "replay-event-name" => .RenameEvent { event: small_number(form, "event")?, name: field(form, "name") },
+        "replay-event-delete" => .DeleteEvent { event: small_number(form, "event")? },
+        "replay-cue" => {
+            let angle: Option<freemix.protocol.WireInputId> = if field(form, "angle").is_empty() { .None } else {
+                .Some(input_field(form, "angle")?)
+            }
+            .Cue { input: input_field(form, "input")?, event: small_number(form, "event")?, angle }
+        }
+        "replay-angle" => .Angle { input: input_field(form, "input")?, angle: input_field(form, "angle")? },
+        "replay-play" => {
+            let percent = number(form, "speed")?
+            if percent > 100 { fail bad_form() }
+            let .Some(speed) = freemix.protocol.ReplaySpeed.from_percent(percent.to_u8()) else { fail bad_form() }
+            .Play { input: input_field(form, "input")?, speed }
+        }
+        "replay-pause" => .Pause { input: input_field(form, "input")? },
+        "replay-back-10" => .Step { input: input_field(form, "input")?, frames: -10 },
+        "replay-back-1" => .Step { input: input_field(form, "input")?, frames: -1 },
+        "replay-forward-1" => .Step { input: input_field(form, "input")?, frames: 1 },
+        "replay-forward-10" => .Step { input: input_field(form, "input")?, frames: 10 },
+        "replay-live" => .Live { input: input_field(form, "input")?, live: true },
+        "replay-leave-live" => .Live { input: input_field(form, "input")?, live: false },
+        "replay-next" => .PlaylistNext { input: input_field(form, "input")? },
+        "replay-previous" => .PlaylistPrev { input: input_field(form, "input")? },
+        "replay-return" => .Return { input: input_field(form, "input")?, to: input_field(form, "to")? },
+        _ => fail bad_form(),
+    }
+    if !operation.is_valid() { fail bad_form() }
+    operation
+}
+
+priv fn deck_anchor(form: str) -> str {
+    let input = std.num.parse_u64(field(form, "input")) ?? 0
+    if input != 0 { return "deck-${input}" }
+    let event = std.num.parse_u64(field(form, "event")) ?? 0
+    if field(form, "op") == "replay-event-name" { "event-${event}" } else { "capture" }
+}
+
+/// Browser sessions use cookies. A numeric token identity may coincide with
+/// an unrelated live socket for this principal. Reserve session zero for
+/// replies that can only be observed through a browser status refresh.
+priv fn submit_deck(caller: freemix.ingress.CallerContext, operation: freemix.protocol.ReplayOperation, id: str, revision: u64)
+    needs { freemix.server.ReplayHost, std.sys.Clock } fails { freemix.api.ApiError } {
+    let returning = operation is .Return { .. }
+    let allowed = if returning { caller.role.allows_transition() } else { caller.role.allows_replay() }
+    if !allowed { fail freemix.api.ApiError.Forbidden { detail: "not authorized for this replay action" } }
+    let cmd = freemix.protocol.CommandMessage {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, id: id.clone(), idempotency_key: id.clone(), deadline_ms: .None,
+        // Only a return changes Program. Switching elsewhere must not refuse
+        // a mark or a capture, whose events have IDs that are never reused.
+        expected_revision: if returning { .Some(revision) } else { .None },
+        payload: .Replay { operation: operation.clone() },
+    }
+    let browser = freemix.ingress.CallerContext { session_id: 0, ..caller }
+    match freemix.server.ReplayHost.execute(browser, cmd, std.sys.Clock.now() / 1_000_000) {
+        .Pending | .Answer(.Accepted { .. }) => (),
+        .Answer(.Rejected { code, message, current_revision, retryable, .. }) => fail freemix.api.ApiError.CommandRejected {
+            code: code.clone(), message: message.clone(), current_revision, retryable,
+        },
+        .Unavailable => fail freemix.api.ApiError.Unavailable { detail: "replay is not enabled" },
+    }
+}
+
+priv fn frame_seconds(state: freemix.api.ApiStatusView, frames: u64) -> u64 {
+    if state.frame_rate_num == 0 { 0 } else { frames.saturating_mul(state.frame_rate_den) / state.frame_rate_num }
+}
+
+priv fn mark(es: bool, state: freemix.api.ApiStatusView, label: str, at: Option<u64>, live: Option<u64>) -> str {
+    let .Some(frame) = at else { return "<span class='badge'>${label}: —</span>" }
+    let ago = frame_seconds(state, (live ?? frame).saturating_sub(frame))
+    "<span class='hot'>${label}: ${tr(es, "${ago} s ago", "hace ${ago} s")}</span>"
+}
+
+priv fn event_name(desk: freemix.protocol.ReplayStatusMessage, id: u32) -> str {
+    for e in desk.events { if e.id == id { return esc(e.name) } }
+    "#${id}"
+}
+
+priv fn angle_options(state: freemix.api.ApiStatusView, angles: [freemix.protocol.WireInputId], chosen: Option<freemix.protocol.WireInputId>) -> str {
+    let out: str = ""
+    for id in angles {
+        let selected = if chosen == .Some(id) { " selected" } else { "" }
+        out.push("<option value='${id.value}'${selected}>${source(state, id.value)}</option>")
+    }
+    out
+}
+
+priv fn capture(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protocol.ReplayStatusMessage, start: str, control: bool) -> str {
+    let out = "<section id='capture'><h2>${tr(es, "Capture", "Captura")}</h2><div class='row'>"
+    out.push(mark(es, state, tr(es, "In", "Entrada"), desk.mark_in, desk.live_frame))
+    out.push(mark(es, state, tr(es, "Out", "Salida"), desk.mark_out, desk.live_frame))
+    if desk.storage is .Some(disk) {
+        let class = if disk.level == .Ok { "badge" } else { "hot" }
+        let level = match disk.level {
+            .Ok => tr(es, "Storage OK", "Espacio suficiente"),
+            .Warning => tr(es, "Storage low", "Poco espacio"),
+            .Critical => tr(es, "Storage almost full", "Casi sin espacio"),
+            .Full => tr(es, "Storage full", "Sin espacio"),
+        }
+        out.push("<span class='${class}'>${level}</span>")
+    }
+    out.push("</div>")
+    if desk.recorded.is_empty() {
+        out.push("<p>${tr(es, "No input is being recorded for replay.", "No se está grabando ninguna entrada para repetición.")}</p>")
+    } else if control {
+        out.push("${start}${button("replay-in", tr(es, "Mark in", "Marcar entrada"), "i")}${button("replay-out", tr(es, "Mark out", "Marcar salida"), "o")}</form>")
+        out.push("${start}${button("replay-last-5", tr(es, "Save last 5 s", "Guardar últimos 5 s"))}${button("replay-last-10", tr(es, "Save last 10 s", "Guardar últimos 10 s"))}${button("replay-last-20", tr(es, "Save last 20 s", "Guardar últimos 20 s"))}</form>")
+        if desk.mark_in is .Some(_) && desk.mark_out is .Some(_) {
+            out.push("${start}<label>${tr(es, "Name (optional)", "Nombre (opcional)")} <input name='name' maxlength='64' autocomplete='off'></label>${button("replay-save", tr(es, "Save marked event", "Guardar evento marcado"))}</form>")
+        }
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn deck(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protocol.ReplayStatusMessage,
+    player: freemix.protocol.ReplayPlayerStatus, start: str, role: freemix.protocol.Role) -> str {
+    let id = player.input.value
+    let (class, tally) = tally_look(es, state, id)
+    let mode = if player.live { tr(es, "Live", "En vivo") } else if player.playing { tr(es, "Playing", "Reproduciendo") }
+        else if player.event is .Some(_) { tr(es, "Paused", "En pausa") } else { tr(es, "No event cued", "Sin evento preparado") }
+    let out = "<section class='${class}' id='deck-${id}'><b>${tally}</b><h3>${source(state, id)}</h3><p>${mode} · ${player.speed.percent()}%"
+    if player.event is .Some(e) { out.push(" · ${event_name(desk, e)}") }
+    if player.angle is .Some(a) { out.push(" · ${source(state, a.value)}") }
+    out.push("</p>")
+    let begin = "${start}${hidden("input", "${id}")}"
+    if role.allows_replay() {
+        if player.event is .Some(_) {
+            out.push("${begin}<label>${tr(es, "Speed", "Velocidad")} <select name='speed'>")
+            for percent in [100u64, 75, 50, 25] {
+                let selected = if player.speed.percent().to_u64() == percent { " selected" } else { "" }
+                out.push("<option value='${percent}'${selected}>${percent}%</option>")
+            }
+            out.push("</select></label>${button("replay-play", tr(es, "Play", "Reproducir"))}</form>")
+        }
+        if player.event is .Some(_) && !player.live {
+            out.push("${begin}${button("replay-pause", tr(es, "Pause", "Pausar"))}")
+            out.push(button("replay-back-10", tr(es, "Back 10 frames", "Atrás 10 cuadros")))
+            out.push(button("replay-back-1", tr(es, "Back 1", "Atrás 1")))
+            out.push(button("replay-forward-1", tr(es, "Forward 1", "Adelante 1")))
+            out.push("${button("replay-forward-10", tr(es, "Forward 10 frames", "Adelante 10 cuadros"))}</form>")
+        }
+        for e in desk.events {
+            if player.event == .Some(e.id) && !player.live && e.angles.len() > 1 {
+                out.push("${begin}<label>${tr(es, "Angle", "Ángulo")} <select name='angle'>${angle_options(state, e.angles.view_of(), player.angle)}</select></label>${button("replay-angle", tr(es, "Change angle", "Cambiar ángulo"))}</form>")
+            }
+        }
+        out.push(begin)
+        if player.live {
+            out.push(button("replay-leave-live", tr(es, "Leave live", "Salir de en vivo")))
+        } else { out.push(button("replay-live", tr(es, "Show live", "Mostrar en vivo"))) }
+        if !player.playlist.is_empty() {
+            out.push(button("replay-previous", tr(es, "Previous in list", "Anterior de la lista")))
+            out.push(button("replay-next", tr(es, "Next in list", "Siguiente de la lista")))
+        }
+        out.push("</form>")
+    }
+    if role.allows_transition() {
+        out.push("${begin}${button("preview", tr(es, "Send to preview", "Enviar a vista previa"))}</form>")
+        if state.realized_program == id {
+            out.push("${begin}<label>${tr(es, "Return to", "Volver a")} <select name='to'>")
+            for item in state.inputs {
+                if item.id != id && !item.closed { out.push("<option value='${item.id}'>${source(state, item.id)}</option>") }
+            }
+            out.push("</select></label>${button("replay-return", tr(es, "Return", "Volver"))}</form>")
+        }
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn events(es: bool, state: freemix.api.ApiStatusView, desk: freemix.protocol.ReplayStatusMessage, start: str, control: bool) -> str {
+    let out = "<h2>${tr(es, "Events", "Eventos")} · ${desk.events.len()}</h2><div class='grid'>"
+    for i in 0..desk.events.len() {
+        // Newest first: that is the one an operator wants on air.
+        let e = desk.events[desk.events.len() - 1 - i]
+        let length = frame_seconds(state, e.out_frame.saturating_sub(e.in_frame))
+        out.push("<section id='event-${e.id}'><h3>#${e.id} · ${esc(e.name)}</h3><p>${length} s · ${e.angles.len()} ${tr(es, "angles", "ángulos")}</p>")
+        if !e.complete { out.push("<p>${tr(es, "Still recording", "Aún grabando")}</p>") }
+        if control {
+            let begin = "${start}${hidden("event", "${e.id}")}"
+            if !desk.players.is_empty() {
+                out.push("${begin}<label>${tr(es, "Deck", "Reproductor")} <select name='input'>")
+                for p in desk.players { out.push("<option value='${p.input.value}'>${source(state, p.input.value)}</option>") }
+                out.push("</select></label><label>${tr(es, "Angle", "Ángulo")} <select name='angle'><option value=''>${tr(es, "Default", "Predeterminado")}</option>${angle_options(state, e.angles.view_of(), .None)}</select></label>${button("replay-cue", tr(es, "Cue", "Preparar"))}</form>")
+            }
+            out.push("<details><summary>${tr(es, "Edit", "Editar")}</summary>${begin}<label>${tr(es, "Name", "Nombre")} <input name='name' maxlength='64' value='${esc(e.name)}' required></label>${button("replay-event-name", tr(es, "Save", "Guardar"))}</form>")
+            out.push("${begin}${button("replay-event-delete", tr(es, "Delete event", "Eliminar evento"))}</form></details>")
+        }
+        out.push("</section>")
+    }
+    out.push("</div>")
+    out
+}
+
+/// Never shows the status's storage root, whatever a host puts there.
+priv fn replay_page(ctx: Context, state: freemix.api.ApiStatusView, role: freemix.protocol.Role) -> http.Response
+    needs { freemix.server.ReplayHost } {
+    let es = ctx.es
+    let .Some(.ReplayStatus(desk)) = freemix.server.ReplayHost.status("web-replay", false) else {
+        return shell(ctx, "<section><h2>${tr(es, "Replay is not enabled on this server.", "La repetición no está activada en este servidor.")}</h2></section>")
+    }
+    let start = form_start(ctx, state.revision)
+    let control = role.allows_replay()
+    let out = monitors(es, state)
+    out.push(capture(es, state, desk, start, control))
+    out.push("<div class='monitors'>")
+    for player in desk.players { out.push(deck(es, state, desk, player, start, role)) }
+    out.push("</div>")
+    out.push(events(es, state, desk, start, control))
+    shell(ctx, out)
+}

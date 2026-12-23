@@ -16,15 +16,46 @@ priv fn slot(form: str) -> u8 fails { freemix.api.ApiError } {
     n.to_u8()
 }
 
+priv fn duration(form: str, state: freemix.api.ApiStatusView) -> u32 fails { freemix.api.ApiError } {
+    let ms = number(form, "ms")?
+    if ms > 10000 { fail bad_form() }
+    let rate = freemix.types.FrameRate { num: state.frame_rate_num, den: state.frame_rate_den }
+    freemix.api.api_ms_to_frames(ms.to_u32(), rate)?
+}
+
+/// Where the page returns to after an action, so that a phone keeps its place.
+/// Built only from fixed names and parsed numbers.
+priv fn anchor(form: str) -> str {
+    let op = field(form, "op")
+    let input = std.num.parse_u64(field(form, "input")) ?? 0
+    let event = std.num.parse_u64(field(form, "event")) ?? 0
+    match op {
+        "cut" | "fade" | "black" | "restore" => "switcher",
+        "show" | "hide" => "overlays",
+        "record" | "stop-record" | "stream" | "stop-stream" => "outputs",
+        "replay-event-name" => "event-${event}",
+        _ => if input == 0 { "main" } else if field(form, "page") == "/replay" { "deck-${input}" } else { "input-${input}" },
+    }
+}
+
 priv fn command(form: str, state: freemix.api.ApiStatusView) -> freemix.protocol.CommandPayload fails { freemix.api.ApiError } {
     let op = field(form, "op")
+    if op.starts_with("media-") {
+        let operation = freemix.api.require_media_operation(op[6..].clone(), .None)?
+        return .Media { input: freemix.api.require_input_id(number(form, "input")?)?, operation }
+    }
     match op {
         "cut" => .Cut,
-        "fade" => {
-            let ms = number(form, "ms")?
-            if ms > 10000 { fail bad_form() }
-            let rate = freemix.types.FrameRate { num: state.frame_rate_num, den: state.frame_rate_den }
-            .Fade { duration_frames: freemix.api.api_ms_to_frames(ms.to_u32(), rate)? }
+        "fade" => .Fade { duration_frames: duration(form, state)? },
+        "black" | "restore" => .SetFadeToBlack { active: op == "black", duration_frames: duration(form, state)? },
+        // The page's revision guards these against another edit in between.
+        "undo" => {
+            let .Some(expected_edit) = state.next_undo else { fail bad_form() }
+            .Undo { expected_edit }
+        }
+        "redo" => {
+            let .Some(expected_edit) = state.next_redo else { fail bad_form() }
+            .Redo { expected_edit }
         }
         "preview" => .SelectPreview { input: freemix.api.require_input_id(number(form, "input")?)? },
         "rename" => {

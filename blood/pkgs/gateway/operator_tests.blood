@@ -1,0 +1,286 @@
+namespace freemix.gateway
+
+priv fn page_text(server: http.TestServer, path: str, jar: str) -> str needs { http.Exchange } {
+    let res = server.call(get(path, jar))
+    if res.status != 200 { return "status ${res.status}" }
+    res.body_text() ?? ""
+}
+
+priv fn act(server: http.TestServer, jar: str, csrf: str, body: str) -> http.TestRes needs { http.Exchange } {
+    server.call(post("/action", jar, "csrf=${csrf}&${body}"))
+}
+
+priv fn wire(value: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value } }
+
+priv service DeskProbe {
+    fn sent() -> Vec<freemix.protocol.CommandMessage>
+}
+
+/// Records what reaches the worker. The private paths are hostile on purpose.
+priv layer DeskFixture: freemix.server.ReplayHost, DeskProbe {
+    let log: std.sync.Mutex<Vec<freemix.protocol.CommandMessage>> = std.sync.Mutex.new([])
+
+    fn execute(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64) -> freemix.server.ReplaySubmission {
+        if caller.session_id != 0 { return .Unavailable }
+        log.with { mut l => l.push(cmd.clone()) }
+        if cmd.payload is .Replay { operation: .DeleteEvent { .. } } {
+            return .Answer(.Rejected {
+                id: cmd.id.clone(), code: "conflict", message: "/private/store is busy", fields: [],
+                current_revision: 0, retryable: false, reason: .Some(.Conflict),
+            })
+        }
+        .Pending
+    }
+
+    fn completed(now_ms: u64) -> Vec<freemix.server.ReplayReply> { [] }
+
+    fn status(request_id: str, reels: bool) -> Option<freemix.protocol.ServerMessage> {
+        let settings = freemix.protocol.ReplaySettings.default()
+        settings.sources = [wire(1), wire(2)]
+        settings.storage_root = .Some("/private/store")
+        .Some(.ReplayStatus(freemix.protocol.ReplayStatusMessage {
+            server: freemix.control.ControlConfig.default_server(), sequence: 1, request_id: .Some(request_id.clone()),
+            feed: .Recorded, settings, root: "/private/store", live_frame: .Some(900), mark_in: .Some(600), mark_out: .Some(750),
+            recorded: [freemix.protocol.ReplaySourceStatus { input: wire(1), segments: 3, bytes: 9, first_frame: .Some(1), last_frame: .Some(900) }],
+            events: [freemix.protocol.ReplayEventStatus {
+                id: 7, name: "<b>Goal's</b>", in_frame: 300, out_frame: 450, angles: [wire(1), wire(2)], complete: false,
+            }],
+            lists: [],
+            players: [freemix.protocol.ReplayPlayerStatus {
+                input: wire(4), event: .Some(7), angle: .Some(wire(2)), speed: .Half, rate_milli: 0, shuttling: false, playing: false,
+                frame: .Some(300), playlist: [], playlist_index: .None, linked: .None, live: false,
+            }],
+            storage: .Some(freemix.protocol.ReplayStorageStatus {
+                free_bytes: 1, bytes_per_second: 1, remaining_seconds: .Some(1), level: .Critical, smart: .None,
+            }),
+        }))
+    }
+
+    fn sent() -> Vec<freemix.protocol.CommandMessage> { log.with { l => l.clone() } }
+}
+
+priv fn crew() -> Vec<freemix.api.TokenBinding> {
+    let all = bindings()
+    all.push(freemix.api.TokenBinding { token: "replayer", caller: freemix.ingress.CallerContext { role: .Replay, principal_id: 21, session_id: 22 } })
+    all.push(freemix.api.TokenBinding { token: "mixer", caller: freemix.ingress.CallerContext { role: .Audio, principal_id: 23, session_id: 24 } })
+    all
+}
+
+test "browser operator: replay page drives decks and events with escaped names and no private path" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "replayer"), COOKIE)
+                let html = page_text(server, "/replay", jar)
+                assert std.text.contains(html, "&lt;b&gt;Goal&#39;s&lt;/b&gt;")
+                assert !std.text.contains(html, "<b>Goal")
+                assert !std.text.contains(html, "/private") && !std.text.contains(html, "replayer")
+                assert std.text.contains(html, "In: 10 s ago") && std.text.contains(html, "Storage almost full")
+                assert std.text.contains(html, "value='50' selected")
+                // A replay operator runs decks, not Program.
+                assert std.text.contains(html, "value='replay-cue'") && !std.text.contains(html, "Send to preview")
+                assert std.text.contains(page_text(server, "/replay?lang=es", jar), "Guardar últimos 10 s")
+                let csrf = csrf_value(server.call(get("/replay", jar)))
+                // The stale revision does not matter to a deck.
+                for body in ["replay-in", "replay-out", "replay-save&name=+Try+", "replay-last-10", "replay-cue&event=7&input=4&angle=2",
+                    "replay-cue&event=7&input=4&angle=", "replay-play&input=4&speed=75", "replay-back-10&input=4", "replay-pause&input=4"] {
+                    let res = act(server, jar, csrf, "revision=99&page=%2Freplay&op=${body}")
+                    assert res.status == 303
+                    assert std.text.starts_with(res.header("Location") ?? "", "/replay?lang=en&live=0&done=1#")
+                }
+                let sent = DeskProbe.sent()
+                assert sent.len() == 9
+                assert sent[2].payload == .Replay { operation: .CaptureMarks { name: .Some("Try") } }
+                assert sent[4].payload == .Replay { operation: .Cue { input: wire(4), event: 7, angle: .Some(wire(2)) } }
+                assert sent[5].payload == .Replay { operation: .Cue { input: wire(4), event: 7, angle: .None } }
+                assert sent[6].payload == .Replay { operation: .Play { input: wire(4), speed: .ThreeQuarters } }
+                assert sent[7].payload == .Replay { operation: .Step { input: wire(4), frames: -10 } }
+                assert sent[0].expected_revision is .None && sent[0].id != sent[1].id
+                assert std.text.contains(page_text(server, "/replay?done=1", jar), "role='status'>Command sent")
+                // A worker refusal keeps its status and hides its text.
+                let refused = act(server, jar, csrf, "revision=0&page=%2Freplay&op=replay-event-delete&event=7")
+                assert refused.status == 409
+                assert !std.text.contains(refused.body_text()?, "/private")
+                assert std.text.contains(refused.body_text()?, "href='/replay?")
+            }
+        }
+    }
+}
+
+test "browser operator: replay actions check forms, CSRF and role before the worker" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, DeskFixture } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                assert server.get("/replay").status == 200
+                assert !std.text.contains(server.get("/replay").body_text()?, "Goal")
+                for token in ["read-only", "editor", "mixer"] {
+                    let jar = extract(authenticate(server, token), COOKIE)
+                    let html = page_text(server, "/replay", jar)
+                    assert std.text.contains(html, "Goal") && !std.text.contains(html, "value='replay-")
+                    let csrf = csrf_value(server.call(get("/replay", jar)))
+                    assert act(server, jar, csrf, "revision=0&op=replay-in").status == 403
+                }
+                let replayer = extract(authenticate(server, "replayer"), COOKIE)
+                let csrf = csrf_value(server.call(get("/replay", replayer)))
+                assert act(server, replayer, csrf, "revision=0&op=replay-return&input=4&to=1").status == 403
+                assert act(server, replayer, csrf, "revision=0&op=cut").status == 403
+                assert act(server, replayer, "x", "revision=0&op=replay-in").status == 403
+                assert server.call(post("/action", replayer, "csrf=${csrf}&revision=0&op=replay-in", "https://evil.test")).status == 403
+                for bad in ["replay-play&input=4&speed=300", "replay-play&input=4&speed=60", "replay-cue&input=4&event=4294967296",
+                    "replay-cue&input=0&event=7", "replay-event-name&event=7&name=+", "replay-configure", "replay-"] {
+                    assert act(server, replayer, csrf, "revision=0&op=${bad}").status == 400
+                }
+                assert DeskProbe.sent().is_empty()
+                let operator = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let key = csrf_value(server.call(get("/replay", operator)))
+                assert std.text.contains(page_text(server, "/replay", operator), "Send to preview")
+                assert act(server, operator, key, "revision=0&op=replay-return&input=4&to=1").status == 303
+                // A return changes Program, so it carries the page's revision.
+                assert DeskProbe.sent()[0].expected_revision == .Some(0)
+            }
+        }
+    }
+}
+
+test "browser operator: hosts without replay say so and the plain browser has no replay page" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App,
+        freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+        provide { PairedBrowser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                assert std.text.contains(page_text(server, "/replay", jar), "Replay is not enabled")
+                let csrf = csrf_value(server.call(get("/replay", jar)))
+                assert act(server, jar, csrf, "revision=0&op=replay-in").status == 503
+            }
+        }
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                assert server.get("/replay").status == 404
+                let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let home = server.call(get("/operator", jar))
+                assert !std.text.contains(home.body_text()?, "/replay")
+                assert act(server, jar, csrf_value(home), "revision=0&op=replay-in").status == 400
+            }
+        }
+    }
+}
+
+test "browser operator: fade to black, clip transport and undo follow control policy" {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[1].source = .Media { asset_uri: "asset://private/opening.mp4" }
+    let playback = freemix.playback.MediaPlayback.new(freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 120,
+        complete: true, audio_tracks: [], selected_audio: .None,
+    })?
+    show.media = [freemix.engine.ShowMedia { input: freemix.types.InputId { value: 2 }, playback, provider_clock: true }]
+    let config = freemix.control.ControlConfig.demo().with_initial_show(show)
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live,
+        freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, freemix.ingress.Authority.ControlLive(config),
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let jar = extract(authenticate(server, "secret%2Bkey"), COOKIE)
+                let html = page_text(server, "/operator", jar)
+                let csrf = csrf_value(server.call(get("/operator", jar)))
+                assert std.text.contains(html, "value='black' accesskey='b'") && !std.text.contains(html, "value='restore'")
+                assert std.text.split(html, "value='media-play'").len() == 2
+                assert !std.text.contains(html, "asset:")
+                let played = act(server, jar, csrf, "revision=0&page=%2Foperator&op=media-play&input=2")
+                assert played.status == 303
+                assert std.text.ends_with(played.header("Location") ?? "", "#input-2")
+                for bad in ["media-seek&input=2", "media-eject&input=2", "media-play", "black&ms=10001", "undo"] {
+                    assert act(server, jar, csrf, "revision=1&op=${bad}").status == 400
+                }
+                assert act(server, jar, csrf, "revision=1&op=black&ms=500").status == 303
+                assert freemix.ingress.Authority.snapshot()?.desired_fade_to_black.target_active
+                assert std.text.contains(page_text(server, "/operator", jar), "Return from black")
+                assert act(server, jar, csrf, "revision=2&op=restore&ms=500").status == 303
+                assert !freemix.ingress.Authority.snapshot()?.desired_fade_to_black.target_active
+
+                let editor = extract(authenticate(server, "editor"), COOKIE)
+                let key = csrf_value(server.call(get("/inputs", editor)))
+                assert act(server, editor, key, "revision=3&op=black&ms=500").status == 403
+                assert act(server, editor, key, "revision=3&op=media-play&input=2").status == 403
+                assert act(server, editor, key, "revision=3&op=rename&input=1&name=Wide").status == 303
+                assert std.text.contains(page_text(server, "/inputs", editor), "value='undo'")
+                assert !std.text.contains(page_text(server, "/inputs", jar), "value='undo'")
+                assert act(server, jar, csrf, "revision=4&op=undo").status == 403
+                assert act(server, editor, key, "revision=3&op=undo").status == 409
+                assert act(server, editor, key, "revision=4&op=undo").status == 303
+                assert freemix.ingress.Authority.snapshot()?.inputs[0].name == "Camera 1"
+                assert std.text.contains(page_text(server, "/inputs", editor), "value='redo'")
+            }
+        }
+    }
+}
+
+test "browser operator: tally follows one camera on Program, in overlays and through sign-in" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        provide { Browser } {
+            provide { http.Exchange.FromApp } {
+                let server = http.TestServer.new()?
+                let first = server.get("/tally?input=3")
+                let login = server.call(post("/login", extract(first, CHALLENGE), "token=secret%2Bkey&csrf=${csrf_value(first)}&page=%2Ftally&live=1&follow=3"))
+                assert std.text.contains(first.body_text()?, "name='follow' value='3'")
+                assert login.header("Location") == .Some("/tally?lang=en&live=1&input=3")
+                let jar = extract(login, COOKIE)
+                let idle = page_text(server, "/tally?input=3", jar)
+                assert std.text.contains(idle, "light idle") && !std.text.contains(idle, "Camera 1")
+                assert std.text.contains(idle, "content='3;url=/tally?lang=en&amp;live=1&amp;input=3'")
+                let csrf = csrf_value(server.call(get("/tally", jar)))
+                assert act(server, jar, csrf, "revision=0&op=show&slot=1&input=3").status == 303
+                assert std.text.contains(page_text(server, "/tally?input=3&lang=es", jar), "light program' role='status'><b>Al aire")
+                assert std.text.contains(page_text(server, "/tally?input=99", jar), "no longer in the show")
+                // The notice of an action does not survive an automatic update.
+                let done = page_text(server, "/operator?live=1&done=1", jar)
+                assert std.text.contains(done, "Done.") && std.text.contains(done, "content='3;url=/operator?lang=en&amp;live=1'")
+            }
+        }
+    }
+}
+
+priv layer MeterFixture(body: str): http.App needs { http.App, freemix.api.TokenAuthenticator } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if (std.bytes.to_str(req.path()) ?? "") == "/api/audio/meters" {
+            if freemix.api.TokenAuthenticator.authenticate(req.bearer() ?? "") is .None { return http.Response.status(401) }
+            return http.Response.text(200, body.clone()).with_content_type("application/json")
+        }
+        http.App.handle(mut req)
+    }
+    ..
+}
+
+test "browser operator: audio levels are read-only and drop provider errors" {
+    let report = "{\"frame\":4,\"peak_dbfs\":-12.4,\"momentary_lufs\":-23.0,\"inputs\":[{\"input\":2,\"peak_dbfs\":-120.0,\"rms_dbfs\":-120.0,\"muted\":true}],\"error\":\"/private/device\"}"
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(crew()), freemix.api.ControlApiLive, freemix.api.ControlApi.App } {
+        for (body, shown) in [(report, true), ("broken", false)] {
+            provide { MeterFixture(body) } {
+                provide { Browser } {
+                    provide { http.Exchange.FromApp } {
+                        let server = http.TestServer.new()?
+                        let jar = extract(authenticate(server, "mixer"), COOKIE)
+                        let html = page_text(server, "/operator", jar)
+                        assert std.text.contains(html, "Audio levels") == shown
+                        assert std.text.contains(html, "Program: -12 dBFS") == shown
+                        assert std.text.contains(html, "Camera 2: Silent <span class='badge'>Muted") == shown
+                        assert !std.text.contains(html, "/private") && !std.text.contains(html, "value='cut'")
+                        assert server.call(get("/api/audio/meters", jar)).status == 401
+                        assert std.text.contains(page_text(server, "/whoami", jar), "Role: Audio")
+                    }
+                }
+            }
+        }
+    }
+}

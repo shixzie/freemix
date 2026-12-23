@@ -4,15 +4,22 @@ priv fn field(form: str, name: str) -> str {
     freemix.api.form_field(form, name) ?? ""
 }
 
-priv fn page(path: str) -> bool {
-    path == "/operator" || path == "/tally" || path == "/status" || path == "/inputs" || path == "/whoami"
+/// `deck` is true where the replay page is mounted.
+priv fn page(path: str, deck: bool) -> bool {
+    (deck && path == "/replay") || path == "/operator" || path == "/tally" || path == "/status" || path == "/inputs" || path == "/whoami"
 }
 
-priv fn destination(form: str, es: bool) -> str {
+priv fn origin_page(form: str, deck: bool) -> str {
     let path = field(form, "page")
-    let safe = if page(path) { path.clone() } else { "/operator" }
-    let live = field(form, "live") == "1"
-    url(safe, es, live)
+    if page(path, deck) { path.clone() } else { "/operator" }
+}
+
+priv fn destination(form: str, es: bool, deck: bool) -> str {
+    let path = origin_page(form, deck)
+    let target = url(path, es, field(form, "live") == "1")
+    // A tally light keeps following its camera through a sign-in.
+    let follow = std.num.parse_u64(field(form, "follow")) ?? 0
+    if path == "/tally" && follow != 0 { "${target}&input=${follow}" } else { target }
 }
 
 priv fn redirect(target: str) -> http.Response {
@@ -39,10 +46,11 @@ priv fn monitor(path: str, token: str) -> http.Response needs { http.App } {
     res
 }
 
-/// Pairing links name the page of a role; these two share existing pages.
-priv fn page_for(path: str) -> str {
+/// Pairing links name the page of a role; some share existing pages.
+priv fn page_for(path: str, deck: bool) -> str {
     match path {
-        "/" | "/replay" => "/operator",
+        "/" => "/operator",
+        "/replay" if !deck => "/operator",
         "/titles" => "/inputs",
         _ => path.clone(),
     }
@@ -61,9 +69,9 @@ priv fn sign_out(move res: http.Response, paired: bool) -> http.Response {
     if paired { set_cookie(move out, DEVICE, "", 0) } else { out }
 }
 
-priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>) -> http.Response
+priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>, deck: bool) -> http.Response
     needs { http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi, freemix.ingress.Authority, std.sys.Random, std.sys.Clock,
-        freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
+        freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost } {
     let paired = freemix.web_access.WebAccess.enabled()
     let query = std.bytes.to_str(req.query()) ?? ""
     let es = field(query, "lang") == "es"
@@ -76,7 +84,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>)
         if req.body_bytes().len() > 4096 { return problem(413, es) }
         if req.header("Content-Type") != .Some("application/x-www-form-urlencoded") { return problem(415, es) }
         form = std.bytes.to_str(req.body_bytes()) ?? ""
-        if path == "/login" { return login(req, form, host, es, store) }
+        if path == "/login" { return login(req, form, host, es, store, deck) }
     } else if req.method() != .Get && req.method() != .Head {
         return http.Response.wrong_method("GET, HEAD")
     }
@@ -87,9 +95,10 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>)
         find_session(sessions, key, host)
     }
     let image = path == "/monitor/program" || path == "/monitor/preview"
-    let wanted = page_for(field(query, "page"))
-    let current = if path != "/pair" { page_for(path) } else if page(wanted) { wanted } else { "/operator" }
+    let wanted = page_for(field(query, "page"), deck)
+    let current = if path != "/pair" { page_for(path, deck) } else if page(wanted, deck) { wanted } else { "/operator" }
     let live = field(query, "live") == "1" || (current == "/tally" && field(query, "live") != "0")
+    let focus = if current == "/tally" { std.num.parse_u64(field(query, "input")) ?? 0 } else { 0 }
     let resumed = false
     if found is .None && paired && !posting && !image && path != "/pair" {
         found = resume(req, host, store)
@@ -100,7 +109,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>)
     let .Some(session) = found else {
         if posting || image { return problem(401, es) }
         let .Some(challenge) = nonce() else { return problem(503, es) }
-        return set_cookie(signin(es, challenge, current, live, paired), CHALLENGE, challenge, 600)
+        return set_cookie(signin(es, challenge, current, live, paired, focus), CHALLENGE, challenge, 600)
     }
     if posting {
         if !equal_secret(session.csrf, field(form, "csrf")) { return problem(403, es) }
@@ -114,7 +123,7 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>)
         return sign_out(problem(401, es), paired)
     }
     if image { return monitor(path, session.token) }
-    let ctx = Context { path: current, es, live, csrf: session.csrf.clone(), paired }
+    let ctx = Context { path: current, es, live, csrf: session.csrf.clone(), paired, deck, focus, done: field(query, "done") == "1" }
     let res = answer(ctx, session, caller, form, posting)
     if resumed {
         let fresh = set_cookie(move res, COOKIE, session.key, TTL)
@@ -124,8 +133,9 @@ priv fn serve(req: http.Request, path: str, store: std.sync.Mutex<Vec<Session>>)
 }
 
 priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerContext, form: str, posting: bool) -> http.Response
-    needs { freemix.api.ControlApi, freemix.ingress.Authority, std.sys.Random } {
+    needs { http.App, freemix.api.ControlApi, freemix.ingress.Authority, std.sys.Random, std.sys.Clock, freemix.server.ReplayHost } {
     let es = ctx.es
+    let back = if posting { origin_page(form, ctx.deck) } else { "/" }
     let auth = Option<str>.Some("Bearer ${session.token}")
     try {
         let who = freemix.api.ControlApi.whoami(auth)?
@@ -134,18 +144,24 @@ priv fn answer(ctx: Context, session: Session, caller: freemix.ingress.CallerCon
         if posting {
             let .Some(id) = nonce() else { return problem(503, es) }
             let rev = try { std.num.parse_u64(field(form, "revision"))? } catch { _ => return problem(400, es) }
+            if ctx.deck && field(form, "op").starts_with("replay-") {
+                submit_deck(caller, deck_command(form)?, "web-${id}", rev)?
+                return redirect("${destination(form, es, true)}&done=1#${deck_anchor(form)}")
+            }
             let payload = command(form, state)?
             let _ = freemix.api.submit_api_command(caller, payload, "web-${id}", .Some(rev))?
-            return redirect(destination(form, es))
+            return redirect("${destination(form, es, ctx.deck)}&done=1#${anchor(form)}")
         }
-        dashboard(ctx, state, who)
+        if ctx.path == "/replay" { return replay_page(ctx, state, caller.role) }
+        let levels: Option<AudioLevels> = if ctx.path == "/operator" || ctx.path == "/status" { audio_levels(session.token) } else { .None }
+        dashboard(ctx, state, who, levels)
     } catch {
-        error => problem(http.status_of(error), es)
+        error => problem(http.status_of(error), es, back)
     }
 }
 
 priv fn browser_path(path: str) -> bool {
-    page(path) || path == "/" || path == "/login" || path == "/logout" || path == "/action"
+    page(path, false) || path == "/" || path == "/login" || path == "/logout" || path == "/action"
         || path == "/monitor/program" || path == "/monitor/preview"
 }
 
@@ -173,8 +189,8 @@ pub layer Browser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if browser_path(path) {
-            provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared } {
-                return protect(serve(req, path, store), false)
+            provide { freemix.web_access.WebAccess.Off, freemix.web_access.ClientAddress.Shared, freemix.server.ReplayHost.Unavailable } {
+                return protect(serve(req, path, store, false), false)
             }
         }
         http.App.handle(mut req)
@@ -182,12 +198,13 @@ pub layer Browser: http.App needs {
 }
 
 /// `Browser` with device pairing: codes on the sign-in page, `#pair=` links,
-/// and devices that stay signed in. Mount it instead of `Browser`, with
+/// and devices that stay signed in. It also serves the replay page, which
+/// needs the daemon's ReplayHost. Mount it instead of `Browser`, with
 /// `freemix.web_access.DeviceTokens` as the TokenAuthenticator.
 pub layer PairedBrowser: http.App needs {
     http.App, freemix.api.TokenAuthenticator, freemix.api.ControlApi,
     freemix.ingress.Authority, std.sys.Clock, std.sys.Random,
-    freemix.web_access.WebAccess, freemix.web_access.ClientAddress
+    freemix.web_access.WebAccess, freemix.web_access.ClientAddress, freemix.server.ReplayHost
 } {
     let store: std.sync.Mutex<Vec<Session>> = std.sync.Mutex.new([])
 
@@ -202,7 +219,7 @@ pub layer PairedBrowser: http.App needs {
     fn handle(mut req: http.Request) -> http.Response {
         let path = std.bytes.to_str(req.path()) ?? ""
         if browser_path(path) || path == "/pair" || path == "/titles" || path == "/replay" {
-            return protect(serve(req, path, store), freemix.web_access.WebAccess.enabled())
+            return protect(serve(req, path, store, true), freemix.web_access.WebAccess.enabled())
         }
         http.App.handle(mut req)
     }

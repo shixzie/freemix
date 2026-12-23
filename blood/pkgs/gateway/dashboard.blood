@@ -5,8 +5,40 @@ priv fn form_start(ctx: Context, revision: u64) -> str {
     "<form method='post' action='${esc(url("/action", ctx.es, false))}'>${hidden("csrf", ctx.csrf)}${hidden("page", ctx.path)}${hidden("live", auto)}${hidden("revision", "${revision}")}"
 }
 
-priv fn button(op: str, label: str) -> str {
-    "<button name='op' value='${op}'>${label}</button>"
+/// `key` is a browser access key, unique on its page.
+priv fn button(op: str, label: str, key: str = "") -> str {
+    let shortcut = if key.is_empty() { "" } else { " accesskey='${key}'" }
+    "<button name='op' value='${op}'${shortcut}>${label}</button>"
+}
+
+/// Everything a viewer of Program can see: the Program input, inputs in
+/// overlays, and the incoming input while a transition runs.
+priv fn on_air(state: freemix.api.ApiStatusView, id: u64) -> bool {
+    if state.realized_program == id { return true }
+    if state.transition_duration_frames > 0 && state.realized_preview == id { return true }
+    for layer in state.overlays {
+        if layer.active && layer.source == .Some(id) { return true }
+    }
+    false
+}
+
+priv fn tally_look(es: bool, state: freemix.api.ApiStatusView, id: u64) -> (str, str) {
+    if on_air(state, id) { return ("program", tr(es, "On air", "Al aire")) }
+    if state.realized_preview == id { return ("preview", tr(es, "Preview", "Vista previa")) }
+    ("idle", tr(es, "Standby", "En espera"))
+}
+
+/// One camera's tally, large enough to read from behind the camera.
+priv fn tally_light(ctx: Context, state: freemix.api.ApiStatusView) -> str {
+    let es = ctx.es
+    let all = "<p><a href='${esc(url("/tally", es, ctx.live))}'>${tr(es, "Show all inputs", "Mostrar todas las entradas")}</a></p>"
+    for item in state.inputs {
+        if item.id == ctx.focus {
+            let (class, label) = tally_look(es, state, item.id)
+            return "<section class='light ${class}' role='status'><b>${label}</b><h2>#${item.id} · ${esc(item.name)}</h2></section>${all}"
+        }
+    }
+    "<section role='alert'><h2>${tr(es, "This input is no longer in the show.", "Esta entrada ya no está en la producción.")}</h2></section>${all}"
 }
 
 priv fn source(state: freemix.api.ApiStatusView, id: u64) -> str {
@@ -33,14 +65,21 @@ priv fn monitors(es: bool, state: freemix.api.ApiStatusView) -> str {
     out
 }
 
-priv fn switcher(es: bool, start: str) -> str {
-    let cut = button("cut", tr(es, "Cut", "Corte"))
-    let fade = button("fade", tr(es, "Fade", "Fundido"))
-    "<section class='row'>${start}${cut}</form>${start}<label>${tr(es, "Duration", "Duración")} (ms) <input name='ms' type='number' min='1' max='10000' required value='500'></label>${fade}</form></section>"
+priv fn switcher(es: bool, start: str, black: bool) -> str {
+    let cut = button("cut", tr(es, "Cut", "Corte"), "c")
+    let fade = button("fade", tr(es, "Fade", "Fundido"), "f")
+    let ftb = if black {
+        button("restore", tr(es, "Return from black", "Volver de negro"), "b")
+    } else { button("black", tr(es, "Fade to black", "Fundir a negro"), "b") }
+    let time = "<label>${tr(es, "Duration", "Duración")} (ms) <input name='ms' type='number' inputmode='numeric' min='1' max='10000' required value='1000'></label>"
+    let keys = tr(es,
+        "Use your browser’s access-key shortcut with C for cut, F for fade, B for black, and 1 to 9 to preview the first nine inputs.",
+        "Usa el atajo de teclas de acceso de tu navegador con C para corte, F para fundido, B para negro y del 1 al 9 para la vista previa de las nueve primeras entradas.")
+    "<section class='row' id='switcher' aria-label='${tr(es, "Switcher", "Mezclador")}'>${start}${cut}</form>${start}<label>${tr(es, "Duration", "Duración")} (ms) <input name='ms' type='number' inputmode='numeric' min='1' max='10000' required value='500'></label>${fade}</form>${start}${time}${ftb}</form><details><summary>${tr(es, "Keyboard", "Teclado")}</summary><p>${keys}</p></details></section>"
 }
 
 priv fn outputs(es: bool, start: str) -> str {
-    let out = "<p>${tr(es, "Configure and arm outputs before starting.", "Configura y arma las salidas antes de iniciar.")}</p><div class='monitors'><section><h2>${tr(es, "Recording", "Grabación")}</h2>${start}"
+    let out = "<p>${tr(es, "Configure and arm outputs before starting.", "Configura y arma las salidas antes de iniciar.")}</p><div class='monitors' id='outputs'><section><h2>${tr(es, "Recording", "Grabación")}</h2>${start}"
     out.push("<label>${tr(es, "Recorder", "Grabador")} <select name='slot'><option>1</option><option>2</option></select></label>")
     out.push(button("record", tr(es, "Record", "Grabar")))
     out.push(button("stop-record", tr(es, "Stop recording", "Detener grabación")))
@@ -53,7 +92,7 @@ priv fn outputs(es: bool, start: str) -> str {
 }
 
 priv fn overlays(es: bool, state: freemix.api.ApiStatusView, start: str, edit: bool) -> str {
-    let out = "<section><h2>${tr(es, "Overlays", "Superposiciones")}</h2><div class='row'>"
+    let out = "<section id='overlays'><h2>${tr(es, "Overlays", "Superposiciones")}</h2><div class='row'>"
     for layer in state.overlays {
         let selected = match layer.source {
             .Some(id) => source(state, id),
@@ -83,13 +122,11 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
     let position: u64 = 0
     for item in state.inputs {
         position += 1
-        let pgm = state.realized_program == item.id
         let pvw = state.realized_preview == item.id
-        let class = if pgm { "program" } else if pvw { "preview" } else { "idle" }
-        let label = if pgm { tr(es, "On air", "Al aire") } else if pvw { tr(es, "Preview", "Vista previa") } else { tr(es, "Standby", "En espera") }
+        let (class, label) = tally_look(es, state, item.id)
         let name = esc(item.name)
-        out.push("<section class='${class}'><b>${label}</b><h3>#${item.id} · ${name}</h3>")
-        if pgm && pvw { out.push("<p>${tr(es, "Also in preview", "También en vista previa")}</p>") }
+        out.push("<section class='${class}' id='input-${item.id}'><b>${label}</b><h3>#${item.id} · ${name}</h3>")
+        if pvw && class == "program" { out.push("<p>${tr(es, "Also in preview", "También en vista previa")}</p>") }
         for layer in state.overlays {
             if layer.active && layer.source == .Some(item.id) {
                 out.push("<p class='hot'>${tr(es, "Overlay", "Superposición")} ${layer.channel}</p>")
@@ -101,7 +138,19 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         if item.offline is .Some(_) { out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>") }
         let begin = "${start}${hidden("input", "${item.id}")}"
         if operate {
-            out.push("${begin}<button name='op' value='preview'>${tr(es, "Preview", "Vista previa")} #${item.id}</button></form>")
+            let key = if position <= 9 { "${position}" } else { "" }
+            out.push("${begin}${button("preview", "${tr(es, "Preview", "Vista previa")} #${item.id}", key)}</form>")
+            if item.movie {
+                out.push("<details><summary>${tr(es, "Clip controls", "Controles del clip")}</summary>${begin}")
+                out.push(button("media-play", tr(es, "Play", "Reproducir")))
+                out.push(button("media-pause", tr(es, "Pause", "Pausar")))
+                out.push(button("media-restart", tr(es, "Restart", "Reiniciar")))
+                out.push(button("media-stop", tr(es, "Stop", "Detener")))
+                out.push("</form></details>")
+            }
+        }
+        if ctx.path == "/tally" {
+            out.push("<a href='${esc("${url("/tally", es, true)}&input=${item.id}")}'>${tr(es, "Follow", "Seguir")} #${item.id}</a>")
         }
         if ctx.path == "/inputs" {
             out.push("<p>${esc(item.category)} · ${esc(item.color_label)}</p>")
@@ -125,8 +174,9 @@ priv fn flag(es: bool, name: str, active: bool) -> str {
     "<span class='${class}'>${name}: ${value}</span>"
 }
 
-priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.api.ApiWhoAmI) -> http.Response {
+priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.api.ApiWhoAmI, levels: Option<AudioLevels>) -> http.Response {
     let es = ctx.es
+    if ctx.focus != 0 { return shell(ctx, tally_light(ctx, state)) }
     let operator = ctx.path == "/operator"
     let can_mix = who.role == "operator" || who.role == "admin"
     let can_edit = who.role == "admin" || who.role == "graphics"
@@ -137,10 +187,17 @@ priv fn dashboard(ctx: Context, state: freemix.api.ApiStatusView, who: freemix.a
     out.push(flag(es, tr(es, "Black", "Negro"), state.fade_to_black_active))
     out.push("</div>")
     if operator || ctx.path == "/status" { out.push(monitors(es, state)) }
-    if operator && can_mix { out.push(switcher(es, start)) }
+    if operator && can_mix { out.push(switcher(es, start, state.fade_to_black_active)) }
+    if levels is .Some(sound) { out.push(sound_levels(es, state, sound)) }
     if ctx.path == "/status" {
         out.push("<section><h2>${tr(es, "Show details", "Detalles de producción")}</h2><p>${state.frame_rate_num}/${state.frame_rate_den} fps · ${state.inputs.len()} ${title("/inputs", es)}</p><p>${tr(es, "Undo", "Deshacer")}: ${state.undo_depth} · ${tr(es, "Redo", "Rehacer")}: ${state.redo_depth}</p></section>")
     } else {
+        if ctx.path == "/inputs" && can_edit && (state.next_undo is .Some(_) || state.next_redo is .Some(_)) {
+            out.push("<section class='row'>${start}")
+            if state.next_undo is .Some(_) { out.push(button("undo", tr(es, "Undo last edit", "Deshacer último cambio"))) }
+            if state.next_redo is .Some(_) { out.push(button("redo", tr(es, "Redo", "Rehacer"))) }
+            out.push("</form></section>")
+        }
         let controls = operator || ctx.path == "/inputs"
         out.push(inputs(ctx, state, start, controls && can_mix, controls && can_edit))
     }

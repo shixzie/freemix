@@ -111,7 +111,7 @@ priv fn visible_ascii(token: str) -> bool {
 }
 
 /// Signs in with an access token or, when pairing is mounted, a pairing code.
-priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync.Mutex<Vec<Session>>) -> http.Response
+priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync.Mutex<Vec<Session>>, deck: bool) -> http.Response
     needs { std.sys.Random, std.sys.Clock, freemix.api.TokenAuthenticator, freemix.web_access.WebAccess, freemix.web_access.ClientAddress } {
     if !equal_secret(cookie(req, CHALLENGE), field(form, "csrf")) { return problem(403, es) }
     let token = field(form, "token")
@@ -132,7 +132,7 @@ priv fn login(req: http.Request, form: str, host: str, es: bool, store: std.sync
     if !visible_ascii(token) || freemix.api.TokenAuthenticator.authenticate(token) is .None { return problem(401, es) }
     let previous = cookie(req, COOKIE)
     let res = match start_session(token, host, previous, store) {
-        .Some(session) => set_cookie(redirect(destination(form, es)), COOKIE, session.key, TTL),
+        .Some(session) => set_cookie(redirect(destination(form, es, deck)), COOKIE, session.key, TTL),
         .None => problem(503, es),
     }
     res = set_cookie(move res, CHALLENGE, "", 0)

@@ -1,0 +1,54 @@
+namespace freemix.gateway
+
+// The daemon's meter report, reduced to what operators need. The control
+// protocol has no command for one input's mute or gain, so these only read.
+@derive(std.Json)
+priv struct AudioLevels {
+    peak_dbfs: f64
+    momentary_lufs: Option<f64> = .None
+    inputs: Vec<InputLevel> = []
+}
+
+@derive(std.Json)
+priv struct InputLevel {
+    input: u64
+    peak_dbfs: f64
+    muted: bool = false
+}
+
+/// Nothing where no meters are mounted. The token stays on the server.
+priv fn audio_levels(token: str) -> Option<AudioLevels> needs { http.App } {
+    let res = http.call(.Get, "/api/audio/meters", "Authorization: Bearer ${token}\r\n")
+    if res.status != 200 { return .None }
+    let text = std.bytes.to_str(res.body.as_bytes()) ?? ""
+    match (try std.json.decode<AudioLevels>(text)) {
+        .Ok(levels) => .Some(levels),
+        .Err(_) => .None,
+    }
+}
+
+priv fn whole_db(level: f64) -> i64 {
+    if !(level > -60.0) { return -60 }
+    if level > 20.0 { return 20 }
+    level.to_i64()
+}
+
+priv fn level_row(es: bool, label: str, level: f64, muted: bool) -> str {
+    let db = whole_db(level)
+    let shown = if db <= -60 { tr(es, "Silent", "Silencio") } else { "${db} dBFS" }
+    let bar = if db > 0 { 0 } else { db }
+    let mute = if muted { " <span class='badge'>${tr(es, "Muted", "Silenciada")}</span>" } else { "" }
+    "<p>${label}: ${shown}${mute}<meter min='-60' max='0' low='-18' high='-6' optimum='-30' value='${bar}' aria-label='${label}'>${shown}</meter></p>"
+}
+
+priv fn sound_levels(es: bool, state: freemix.api.ApiStatusView, sound: AudioLevels) -> str {
+    let out = "<section><h2>${tr(es, "Audio levels", "Niveles de audio")}</h2>"
+    out.push(level_row(es, tr(es, "Program", "Programa"), sound.peak_dbfs, false))
+    if sound.momentary_lufs is .Some(loudness) {
+        out.push("<p>${tr(es, "Loudness", "Sonoridad")}: ${whole_db(loudness)} LUFS</p>")
+    }
+    out.push("<details><summary>${title("/inputs", es)}</summary>")
+    for row in sound.inputs { out.push(level_row(es, source(state, row.input), row.peak_dbfs, row.muted)) }
+    out.push("</details></section>")
+    out
+}
