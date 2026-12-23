@@ -721,6 +721,7 @@ pub fn prepare_handshake(
     let session_id = core.sessions[index].id
     let principal_id = core.sessions[index].principal_id
     core.sessions[index].client_type = Option.Some(request.client_type)
+    if request.client_type == .Web { core.sessions[index].web = true }
     if core.status.readiness != .Ready {
         let reason = core.status.readiness.as_str()
         let error = freemix.protocol.StructuredError.new(
@@ -754,6 +755,7 @@ pub fn prepare_handshake(
         principal_id,
         session_id,
         role: desired,
+        web: core.sessions[index].web,
     }
     HandshakePrep.CallAuthority { caller, request: clamped_request }
 }
@@ -896,6 +898,7 @@ pub fn complete_handshake(
                 principal_id,
                 session_id,
                 role: effective,
+                web: core.sessions[index].web,
             })
             core.sessions[index].protocol = Option.Some(freemix.protocol.CURRENT_PROTOCOL_VERSION)
             core.sessions[index].server = Option.Some(response.server.clone())
@@ -1037,6 +1040,7 @@ pub fn admit_client_command(
                     principal_id,
                     session_id,
                     role,
+                    web: core.sessions[index].web,
                 },
             }
         }

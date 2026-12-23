@@ -19,6 +19,10 @@ test "websocket session: browsers get no pictures, script sources, script edits 
             edit.payload = .SetScript { script: 1, spec: freemix.protocol.ScriptSpec { name: "a", source: "cut" }, position: .None }
             let line = freemix.protocol.encode_client_line(.Command(edit))?
             assert dispatch_managed_line(mut core, id, line, 1).authority_invoked == !web
+            let remove = test_command("remove")
+            remove.payload = .RemoveScript { script: 1 }
+            let line = freemix.protocol.encode_client_line(.Command(remove))?
+            assert dispatch_managed_line(mut core, id, line, 1).authority_invoked == !web
             let _ = take_outbound(mut core, id)
 
             let batch = freemix.protocol.DurableEventBatch {
@@ -34,6 +38,18 @@ test "websocket session: browsers get no pictures, script sources, script edits 
             let sent = take_outbound(mut core, id).lines[0].clone()
             assert sent.contains("intro") && sent.contains("secret verbs") == !web
         }
+    }
+}
+
+test "websocket session: the authority sees a browser even when it claims to be a desktop client" {
+    for transport in [true, false] {
+        let core = ready_core(test_config())?
+        let grant = Option<RoleGrant>.Some(RoleGrant.new(71, .Operator))
+        let entry = if transport { admit_web_session(mut core, grant, 0)? } else { admit_session(mut core, grant, 0)? }
+        let req = test_handshake_request(.Operator)
+        if !transport { req.client_type = .Web }
+        let .CallAuthority { caller, .. } = prepare_handshake(mut core, 0, req, 1) else { assert false; return }
+        assert caller.session_id == entry.session_id && caller.web && core.sessions[0].web
     }
 }
 

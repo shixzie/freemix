@@ -14,6 +14,9 @@ pub struct CallerContext {
     pub principal_id: u64,
     pub session_id: u64,
     pub role: freemix.protocol.Role,
+    /// Set by the accepting transport. Command payloads cannot opt out of
+    /// browser restrictions by presenting a desktop client type.
+    pub web: bool = false,
 }
 
 @derive(Eq, Show, std.Json)

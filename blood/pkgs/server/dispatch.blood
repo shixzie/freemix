@@ -281,7 +281,7 @@ pub fn dispatch_managed_line(
                     dispatch_report(core, session_id, SubmitOutcome.Refused { code }, false)
                 }
                 .Allowed { caller } => {
-                    if core.sessions[index].web && command.payload is .SetScript { .. } {
+                    if caller.web && command.payload is .SetScript { .. } | .RemoveScript { .. } {
                         let result = rejected_command_result(command.id, "permission_denied",
                             "browser sessions cannot edit scripts", core.sessions[index].current_revision,
                             false, .Some(.PermissionDenied))
