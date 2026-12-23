@@ -319,6 +319,9 @@ priv fn output_tick(
             if (try screen_route(p, window.source)) is .Ok(route) {
                 if !routes.contains(route) { routes.push(route) }
                 windows.push((window, route))
+            } else {
+                // Launch overrides can refer to a destination that was later removed.
+                freemix.presenter.Presenter.blank(window.output, window.source)
             }
         }
     }
@@ -369,26 +372,34 @@ priv fn output_tick(
             }
         }
     }
-    if live.presenting {
-        let statuses: Vec<ScreenStatus> = []
-        for row in freemix.presenter.Presenter.status().outputs {
-            let status = report_display(row)
-            if (try screen_route(p, row.source)) is .Ok(route) && route is .Wall(wall) {
-                for entry in live.walls {
-                    if entry.wall != wall || entry.remote { continue }
-                    status.missing_cells = entry.missing_cells
-                    if status.state == "active" && !entry.available { status.state = "waiting_for_multiview" }
-                }
-            }
-            if (try screen_route(p, row.source)) is .Ok(route) && unavailable.contains(route) && status.state == "active" {
-                status.state = "waiting_for_source"
-            }
-            statuses.push(move status)
-        }
-        live.displays = move statuses
-    }
+    if live.presenting { refresh_screens(mut live, p, unavailable) }
     if !routes.is_empty() { live.gpu_composites = PictureRenderer.gpu_composites() }
     if !live.destinations.is_empty() { let _ = try freemix.live_sink.Sinks.pump(2000) }
+}
+
+priv fn refresh_screens(mut live: MediaState, p: freemix.model.Project, unavailable: Vec<PictureRoute>)
+    needs { freemix.presenter.Presenter, DisplayProbe } {
+    live.displays.clear()
+    live.signals.clear()
+    for row in freemix.presenter.Presenter.status().outputs {
+        let status = report_display(row)
+        status.overridden = live.display_override
+        live.signals.push(display_signal(row, live.display_override))
+        if status.state == "active" {
+            match (try screen_route(p, row.source)) {
+                .Ok(.Wall(wall)) => {
+                    for entry in live.walls {
+                        if entry.wall != wall || entry.remote { continue }
+                        status.missing_cells = entry.missing_cells
+                        if !entry.available { status.state = "waiting_for_multiview" }
+                    }
+                },
+                .Ok(route) => if unavailable.contains(route) { status.state = "waiting_for_source" },
+                .Err(_) => status.state = "waiting_for_source",
+            }
+        }
+        live.displays.push(move status)
+    }
 }
 
 priv fn service_outputs(mut live: MediaState, draining: bool) -> bool

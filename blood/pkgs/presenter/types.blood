@@ -107,7 +107,7 @@ priv fn output_config(item: freemix.daemon_arguments.DisplayOutputConfig) -> fre
 priv fn check_outputs(outputs: Vec<freemix.io.DisplayOutputConfig>) -> freemix.io.DisplayOutputSet fails { PresenterError } {
     for c in outputs {
         let selector_ok = match c.display {
-            .Index { index } => index <= 63,
+            .Index { index } => index <= freemix.io.MAX_DISPLAY_INDEX,
             .Id { id } => valid_selector_part(id.value),
             .Name { name } => valid_selector_part(name),
             .IdOrName { id, name } => valid_selector_part(id.value) && valid_selector_part(name),

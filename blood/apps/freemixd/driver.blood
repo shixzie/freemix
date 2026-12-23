@@ -10,6 +10,7 @@ pub struct MediaStatus {
     pub audio_error: Option<str>
     pub gpu_composites: u64
     pub displays: Vec<ScreenStatus>
+    pub display_output_status: Vec<freemix.protocol.DisplaySignalStatus> = []
     pub live_lan: freemix.protocol.LiveLanStatus
     pub hls_targets: Vec<u64>
     pub hls_bytes: u64
@@ -29,6 +30,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
         audio_error: live.meters.error.clone(),
         gpu_composites: live.gpu_composites,
         displays: live.displays.clone(),
+        display_output_status: live.signals.clone(),
         live_lan: live.delivery.status.clone(),
         hls_targets: live.delivery.targets.clone(),
         hls_bytes: live.delivery.hls_bytes,
@@ -41,6 +43,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
 /// this correction. An accepted Start only expresses operator intent.
 priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, status: MediaStatus) {
     if !status.native { return }
+    snapshot.display_output_status = status.display_output_status.clone()
     for stream in mut snapshot.streams {
         stream.realized = .Unavailable
         stream.detail = .Some("missing stream grant")
@@ -65,6 +68,7 @@ pub enum MediaStep {
 /// The frame callback alone may consume media. Socket wakes can service the
 /// bounded queues without advancing playback or the mixer's sample clock.
 pub service MediaDriver default MediaDriver.Generated {
+    fn display_change(mut live: MediaState, project: freemix.model.Project)
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64)
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
         now_ms: u64) -> Vec<MediaStep>
@@ -72,6 +76,9 @@ pub service MediaDriver default MediaDriver.Generated {
 }
 
 pub layer MediaDriver.Generated: MediaDriver {
+    fn display_change(mut live: MediaState, project: freemix.model.Project) {
+        waiting_screens(mut live, project.display_outputs)
+    }
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {
         live.delivery.status.state = if config.enabled { .Unavailable } else { .Off }
     }
@@ -300,6 +307,9 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     freemix.live_replay.ReplayDesk,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
+    fn display_change(mut live: MediaState, project: freemix.model.Project) {
+        reconcile_displays(mut live, project)
+    }
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64) {
         reconcile_viewers(mut live, config, project, now_ms)
         // A command receipt can precede the next video tick. Never advertise
@@ -323,6 +333,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             }
         }
         monitor_storage(mut live, now_ms)
+        reconcile_displays(mut live, project)
         output_tick(mut live, show, project, now_ms)
         update_publications(mut live, now_ms)
         move delivered

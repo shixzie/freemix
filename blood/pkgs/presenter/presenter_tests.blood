@@ -159,7 +159,7 @@ test "sparse display changes and swaps retain unrelated windows and reject inval
         Presenter.present(1, .Program, frame)?
         let _ = FakeDesk.log()
         let original = Presenter.status()
-        for bad in [program_on(1), program_on(64), freemix.io.DisplayOutputConfig.program_on(.Name { name: "" })] {
+        for bad in [program_on(1), program_on(256), freemix.io.DisplayOutputConfig.program_on(.Name { name: "" })] {
             slots.entries[0] = .Some(bad.clone())
             assert error_of(try Presenter.replace_slots(slots)) == .Some(.InvalidOutputs)
             assert Presenter.status() == original && FakeDesk.log().is_empty()

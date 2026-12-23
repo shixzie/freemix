@@ -65,6 +65,11 @@ priv fn output_samples(server: freemix.protocol.ServerIdentity, media: MediaStat
             server: server.clone(), sequence, samples: move recorders,
         }))
     }
+    if !media.display_output_status.is_empty() {
+        out.push(.DisplayOutputStatus(freemix.protocol.DisplayStatusMessage {
+            server: server.clone(), sequence, slots: media.display_output_status.clone(),
+        }))
+    }
     out
 }
 

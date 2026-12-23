@@ -26,6 +26,7 @@ pub service DaemonMaintenance {
     fn monitor(bus: freemix.live_video.Bus) -> MonitorFrame fails { freemix.live_video.VideoError }
     fn meters() -> AudioStatus
     fn media_status() -> MediaStatus
+    fn display_settings() -> freemix.protocol.DisplaySettings
     fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage>
     fn service_media(draining: bool) -> bool
 }
@@ -61,6 +62,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         // HTTP socket poll, even between two widely spaced video frames.
         if result is .Accepted { .. } && cmd.payload is .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } {
             state.with { core => refresh_access(media, core) }
+        }
+        if result is .Accepted { .. } && cmd.payload is .SetDisplayOutput { .. } | .ClearDisplayOutput { .. } | .Undo { .. } | .Redo { .. } {
+            state.with { core => media.with { mut live => MediaDriver.display_change(mut live, core.project_template) } }
         }
         result
     }
@@ -138,6 +142,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn meters() -> AudioStatus {
         media.with { live => live.meters.clone() }
+    }
+
+    fn display_settings() -> freemix.protocol.DisplaySettings {
+        state.with { core =>
+            freemix.protocol.DisplaySettings {
+                revision: core.revision(),
+                saved: freemix.control.editor_display_bindings(core.project_template.display_outputs),
+                overridden: media.with { live => live.display_override },
+            }
+        }
     }
 
     fn media_status() -> MediaStatus {

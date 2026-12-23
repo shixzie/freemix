@@ -276,7 +276,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
             return 1u8
         }
     }
-    initial.presenting = displays
+    track_displays(mut initial, options, core.project_template, displays)
     initial.replay = move session
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
         if recording is .Some(c) {
@@ -326,6 +326,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
         freemix.web_access.ClientAddress.Shared,
         freemix.session_io.BearerRoles,
         ScreenCatalog(!options.sim_mode, displays),
+        ConfiguredCatalog,
         freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
         freemix.session_io.SessionIo.Live(socket_config(options.sessions)),
     } {

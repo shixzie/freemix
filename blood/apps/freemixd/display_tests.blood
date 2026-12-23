@@ -96,6 +96,112 @@ test "display: saved secondary slot needs a grant and presents clean and individ
     }
 }
 
+test "display: live edits from empty, undo and hot-plug keep physical identifiers out of public status" {
+    provide { NativeTestHost, std.sys.Stdio.Capture, freemix.persistence.ProjectPersistence.Disk,
+        freemix.auth.AuthGate.Memory } {
+        let tmp = std.test.TempDir.with_prefix("fmoutputs")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = std.test.TempDir.path(tmp)
+        let path = "${dir}/inventory"
+        let root = "${dir}/show.freemix"
+        std.sys.Fs.write_atomic(path, b"id=private-screen\tname=StageLeft\tmode=96x54@60\thdr=hdr\n")?
+        let options = opt_serve(["serve", root.clone(), "--native-media", "--port", "8111",
+            "--diagnostic-display-inventory", path.clone()])?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 96, height: 54 }
+        let cfg = control_config_for(options, p)
+        let core = freemix.control.ControlCore.from_project(cfg, p)?
+        let _ = freemix.control.save_control_project(mut core)?
+        let editor = freemix.ingress.CallerContext { principal_id: 8, session_id: 6, role: .Graphics }
+        let config = freemix.protocol.DisplayOutputConfig {
+            display: .IdOrName { id: "private-screen", name: "StageLeft" }, source: .Preview,
+            mode: .Exact(freemix.protocol.DisplayMode { width: 1920, height: 1080, refresh_millihertz: 60_000 }),
+            scaling: .Fit, hdr: .Auto,
+        }
+        let set = bun_command("screen", "screen", .SetDisplayOutput { slot: .Secondary, config: config.clone() })
+        let clear = bun_command("off", "off", .ClearDisplayOutput { slot: .Secondary })
+        provide { DiagnosticStage(path), freemix.presenter.Presenter.Live, freemix.process.Processes.Posix,
+            freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}),
+            freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}) } {
+            let live = prepare_media(mut core, options)?
+            let started = start_displays(options, p)?
+            assert started && freemix.presenter.Presenter.routes().is_empty()
+            track_displays(mut live, options, p, started)
+            provide { MediaDriver.Connected, DaemonControlLayer(core, move live), ScreenCatalog(true, true), ConfiguredCatalog } {
+                let before = freemix.server.DisplayCatalog.inventory(0)
+                assert before.presenter && before.settings is .Some(s) && s.saved.is_empty() && s.revision == 0
+                assert freemix.ingress.Authority.submit(bun_operator(), set)? is .Rejected { .. }
+                assert freemix.ingress.Authority.submit(editor, set)? is .Accepted { revision: 1, .. }
+                let _ = freemix.presenter.Presenter.poll(1)
+                let _ = DaemonMaintenance.tick(1, 33)
+                let catalog = freemix.server.DisplayCatalog.inventory(33)
+                let .Some(saved) = catalog.settings else { assert false; return }
+                saved.validate()?
+                assert saved.revision == 1 && !saved.overridden && saved.saved[0].config == config
+                assert saved.applied[0].state is .Active(a) && a.id == "private-screen" && a.name == "StageLeft"
+                let snapshot = freemix.ingress.Authority.snapshot()?
+                assert snapshot.display_outputs[0].slot == .Secondary
+                assert snapshot.display_output_status[0].signal is .Active { mode_fallback: true, live: true, hdr: .SdrPresenterLimited, .. }
+                let media = DaemonMaintenance.media_status()
+                assert media.displays[0].sample is .Some(s) && s.center_rgb == 0xc82828
+                let reports = output_samples(core.server, media, 33)
+                assert reports.len() == 1 && reports[0] is .DisplayOutputStatus(m) && m.slots == snapshot.display_output_status
+                for text in [std.json.encode(media), freemix.protocol.encode_server_line(reports[0])?,
+                    freemix.protocol.encode_server_line(.Snapshot(snapshot))?] {
+                    assert !text.contains("private-screen") && !text.contains("StageLeft")
+                }
+                assert freemix.ingress.Authority.submit(editor, clear)? is .Accepted { revision: 2, .. }
+                assert freemix.presenter.Presenter.routes().is_empty()
+                assert freemix.ingress.Authority.snapshot()?.display_output_status.is_empty()
+                assert DaemonMaintenance.media_status().displays.is_empty()
+                let undo = bun_command("restore", "restore", .Undo { expected_edit: 2 })
+                assert freemix.ingress.Authority.submit(editor, undo)? is .Accepted { revision: 3, .. }
+                std.sys.Fs.write_atomic(path, b"")?
+                let _ = freemix.presenter.Presenter.poll(101)
+                let _ = DaemonMaintenance.tick(2, 101)
+                assert freemix.ingress.Authority.snapshot()?.display_output_status[0].signal == .Waiting(.DisplayAbsent)
+                std.sys.Fs.write_atomic(path, b"id=new-screen\tname=StageLeft\tmode=96x54@60\n")?
+                let _ = freemix.presenter.Presenter.poll(601)
+                let _ = DaemonMaintenance.tick(3, 601)
+                let active = freemix.server.DisplayCatalog.inventory(601)
+                assert active.settings is .Some(s) && s.revision == 3 && s.applied[0].state is .Active(a) && a.id == "new-screen"
+                assert freemix.ingress.Authority.snapshot()?.display_output_status[0].signal is .Active { live: true, .. }
+                assert DaemonMaintenance.checkpoint()? == 3
+            }
+            freemix.presenter.Presenter.shutdown()
+        }
+        let saved = freemix.control.recover_control_core(cfg, root)?
+        assert freemix.control.editor_display_bindings(saved.project_template.display_outputs)[0].config == config
+    }
+}
+
+test "display: launch overrides stay applied through edits and ungranted slots wait for a presenter" {
+    provide { std.sys.MemFs, std.sys.SystemStdio, DiagnosticStage("screens"), freemix.presenter.Presenter.Live } {
+        std.sys.Fs.write_atomic("screens", b"id=desk\tmode=64x32\n")?
+        let p = default_demo_project()?
+        let row = freemix.model.DisplayOutputEntry {
+            slot: 2, config: freemix.model.DisplayOutputConfig { display: .Id { id: "desk" }, source: .Preview },
+        }
+        let live = new_media()
+        let off = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111"])?
+        track_displays(mut live, off, p, start_displays(off, p)?)
+        p.display_outputs = [row.clone()]
+        reconcile_displays(mut live, p)
+        assert live.signals.len() == 1 && live.signals[0].signal == .Waiting(.NoPresenter)
+        assert !freemix.presenter.Presenter.status().enabled
+        let on = opt_serve(["serve", "a.freemix", "--native-media", "--port", "8111",
+            "--diagnostic-display-inventory", "screens", "--display-output", "display=id:desk,source=program"])?
+        track_displays(mut live, on, p, start_displays(on, p)?)
+        let _ = freemix.presenter.Presenter.poll(1)
+        p.display_outputs.clear()
+        reconcile_displays(mut live, p)
+        let applied = freemix.presenter.Presenter.status()
+        assert live.display_override && applied.outputs.len() == 1 && applied.outputs[0].output == 0
+        assert display_signal(applied.outputs[0], live.display_override).overridden && applied.outputs[0].source == .Program
+        freemix.presenter.Presenter.shutdown()
+    }
+}
+
 test "display: malformed, oversized and ambiguous diagnostic fields are refused" {
     for line in ["id=a", "name=Blank\tmode=1x1", "id=x\tmode=4x4\tid=y",
         "id=a\tmode=8x8\ty=2147483648", "id=b\tmode=16384x16384",

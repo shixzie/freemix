@@ -13,6 +13,7 @@ pub struct ScreenStatus {
     pub rejected: u64 = 0
     pub sample: Option<DisplaySample> = .None
     pub missing_cells: u64 = 0
+    pub overridden: bool = false
 }
 
 priv fn from_saved_display(d: freemix.model.DisplayOutputConfig) -> freemix.io.DisplayOutputConfig
@@ -69,8 +70,21 @@ priv fn screen_route(p: freemix.model.Project, source: freemix.io.DisplayOutputS
     }
 }
 
+priv fn display_slots(p: freemix.model.Project) -> freemix.presenter.DisplaySlots fails { MediaError } {
+    let slots = freemix.presenter.DisplaySlots {}
+    for row in p.display_outputs {
+        let i = row.slot - 1
+        if slots.entries[i].is_some() { fail MediaError { message: "duplicate display slot" } }
+        let c = from_saved_display(row.config)?
+        let _ = screen_route(p, c.source)?
+        slots.entries[i] = .Some(move c)
+    }
+    move slots
+}
+
 /// Saved slots alone never open a window. A command-line output list wins
-/// for this run without modifying the saved display selectors.
+/// for this run without modifying the saved display selectors. An explicit
+/// presenter grant stays available even if the project starts with no slots.
 priv fn start_displays(options: DaemonRuntimeOptions, p: freemix.model.Project) -> bool
     needs { freemix.presenter.Presenter, std.sys.Stdio } fails { MediaError } {
     let .Some(c) = options.native else { return false }
@@ -78,40 +92,115 @@ priv fn start_displays(options: DaemonRuntimeOptions, p: freemix.model.Project) 
     let outputs = freemix.presenter.requested_outputs(c) catch {
         _ => fail MediaError { message: "invalid or duplicate display request" }
     }
-    let secondary_only = false
-    if outputs.is_empty() {
-        for number in 1..=2 {
-            for row in p.display_outputs {
-                if row.slot == number {
-                    if number == 2 && outputs.is_empty() { secondary_only = true }
-                    outputs.push(from_saved_display(row.config)?)
-                }
-            }
-        }
-    }
-    if outputs.is_empty() { return false }
     for display in outputs { let _ = screen_route(p, display.source)? }
-    if (try freemix.presenter.Presenter.start(outputs)) is .Err(error) {
+    let slots = if outputs.is_empty() { display_slots(p)? } else { freemix.presenter.DisplaySlots {} }
+    let opened = if outputs.is_empty() { try freemix.presenter.Presenter.enable() }
+        else { try freemix.presenter.Presenter.start(outputs) }
+    if opened is .Err(error) {
         if c.presenter_fallback {
             std.sys.Stdio.eprintln("freemixd: display presenter unavailable; outputs waiting")
             return false
         }
         fail MediaError { message: "display presenter: ${std.text.show(error)}" }
     }
-    if secondary_only {
-        // start takes a dense vector. Move the lone secondary to slot two
-        // before the first poll, so slot one never owns a window.
-        let moved = try {
-            freemix.presenter.Presenter.revoke(0)?
-            freemix.presenter.Presenter.configure(1, outputs[0])?
-            true
-        } catch { _ => false }
-        if !moved {
-            freemix.presenter.Presenter.shutdown()
-            fail MediaError { message: "could not configure secondary display" }
-        }
+    if outputs.is_empty() && (try freemix.presenter.Presenter.replace_slots(slots)).is_err() {
+        freemix.presenter.Presenter.shutdown()
+        fail MediaError { message: "could not configure saved display outputs" }
     }
     true
+}
+
+priv fn wire_slot(output: u64) -> freemix.protocol.DisplayOutputSlot {
+    if output == 0 { .Primary } else { .Secondary }
+}
+
+priv fn wire_source(source: freemix.io.DisplayOutputSource) -> freemix.protocol.DisplayOutputSource {
+    match source {
+        .Program => .Program,
+        .Preview => .Preview,
+        .Output { id } => .Output(freemix.protocol.WireOutputId { value: id }),
+        .Multiview { slot } => .Multiview(slot.to_u8()),
+        .Confidence { slot } => .Confidence(slot.to_u8()),
+    }
+}
+
+priv fn wire_wait(reason: freemix.io.WaitReason) -> freemix.protocol.WaitReason {
+    match reason {
+        .DisplayAbsent => .DisplayAbsent,
+        .DisplayInUse => .DisplayInUse,
+        .AmbiguousName => .AmbiguousName,
+        .EnumerationFailed => .EnumerationFailed,
+        .NoPresenter => .NoPresenter,
+    }
+}
+
+priv fn wire_hdr(state: freemix.io.HdrState) -> freemix.protocol.HdrState {
+    match state {
+        .Sdr => .Sdr,
+        .SdrDisplayNotCapable => .SdrDisplayNotCapable,
+        .SdrCapabilityUnknown => .SdrCapabilityUnknown,
+        .SdrPresenterLimited => .SdrPresenterLimited,
+        .Hdr => .Hdr,
+    }
+}
+
+priv fn display_signal(row: freemix.presenter.OutputStatus, overridden: bool) -> freemix.protocol.DisplaySignalStatus {
+    freemix.protocol.DisplaySignalStatus {
+        slot: wire_slot(row.output), source: wire_source(row.source), overridden,
+        signal: match row.state {
+            .Waiting(reason) => .Waiting(wire_wait(reason)),
+            .Active(a) => .Active {
+                mode: wire_display_mode(a.mode), mode_fallback: a.mode_fallback, hdr: wire_hdr(a.hdr), live: row.health == .Live,
+            },
+        },
+    }
+}
+
+priv fn waiting_screens(mut live: MediaState, entries: [freemix.model.DisplayOutputEntry]) {
+    live.displays.clear()
+    live.signals.clear()
+    for binding in freemix.control.editor_display_bindings(entries) {
+        live.signals.push(freemix.protocol.DisplaySignalStatus {
+            slot: binding.slot, source: binding.config.source, signal: .Waiting(.NoPresenter),
+        })
+        live.displays.push(ScreenStatus {
+            slot: binding.slot.number(), source: binding.config.source.token(), state: "no-presenter",
+        })
+    }
+}
+
+priv fn track_displays(mut live: MediaState, options: DaemonRuntimeOptions, p: freemix.model.Project, enabled: bool) {
+    live.presenting = enabled
+    live.display_override = enabled && options.native is .Some(c) && !c.display_outputs.is_empty()
+    live.saved_displays = p.display_outputs.clone()
+    if !enabled { waiting_screens(mut live, p.display_outputs) }
+}
+
+/// Called after a durable edit and before any subsequent picture. A broken
+/// presenter never rolls back a saved edit and must not keep airing a stale
+/// assignment. Only startup may enable the presenter.
+priv fn reconcile_displays(mut live: MediaState, p: freemix.model.Project)
+    needs { freemix.presenter.Presenter, DisplayProbe, std.sys.Stdio } {
+    if live.saved_displays == p.display_outputs { return }
+    live.saved_displays = p.display_outputs.clone()
+    if live.display_override { return }
+    if live.presenting {
+        let applied = try {
+            freemix.presenter.Presenter.replace_slots(display_slots(p)?)?
+            true
+        } catch { _ => false }
+        if applied {
+            // The command receipt may precede the next video frame. Report
+            // blank or waiting immediately for the changed source, while
+            // retaining the other slot's measured signal and counters.
+            refresh_screens(mut live, p, [])
+            return
+        }
+        freemix.presenter.Presenter.shutdown()
+        live.presenting = false
+        std.sys.Stdio.eprintln("freemixd: could not update display assignments; outputs waiting")
+    }
+    waiting_screens(mut live, p.display_outputs)
 }
 
 priv fn report_display(row: freemix.presenter.OutputStatus) -> ScreenStatus needs { DisplayProbe } {
@@ -159,6 +248,8 @@ priv fn display_inventory(enabled: bool, presenting: bool) -> freemix.protocol.D
     for screen in found {
         if inventory.displays.len() >= freemix.protocol.MAX_INVENTORY_DISPLAYS ||
             screen.modes.len() > freemix.protocol.MAX_INVENTORY_DISPLAY_MODES || !screen.current_mode.is_valid() ||
+            !freemix.protocol.display_text_valid(screen.id.value) || !freemix.protocol.display_text_valid(screen.name) ||
+            (screen.modes.any { m => !m.is_valid() }) ||
             screen.x < -2_147_483_648 || screen.y < -2_147_483_648 ||
             screen.x > 2_147_483_647 || screen.y > 2_147_483_647 {
             inventory.error = .Some("display inventory exceeds protocol bounds")
@@ -176,6 +267,36 @@ priv fn display_inventory(enabled: bool, presenting: bool) -> freemix.protocol.D
         })
     }
     inventory
+}
+
+/// Enumeration may be cached. The project revision, settings and bindings
+/// are read for each authorized request and never go into the public sample.
+priv layer ConfiguredCatalog: freemix.server.DisplayCatalog
+    needs { freemix.server.DisplayCatalog, freemix.presenter.Presenter, DaemonMaintenance } {
+    fn inventory(now_ms: u64) -> freemix.protocol.DisplayInventory {
+        let inventory = freemix.server.DisplayCatalog.inventory(now_ms)
+        let settings = DaemonMaintenance.display_settings()
+        let actual = freemix.presenter.Presenter.status()
+        inventory.presenter = actual.enabled
+        if actual.enabled {
+            for row in actual.outputs {
+                let state: freemix.protocol.WireDisplayOutputState = match row.state {
+                    .Waiting(reason) => .Waiting(wire_wait(reason)),
+                    .Active(a) => .Active(freemix.protocol.WireActiveDisplay {
+                        id: a.id.value.clone(), name: a.name.clone(), mode: wire_display_mode(a.mode),
+                        mode_fallback: a.mode_fallback, hdr: wire_hdr(a.hdr),
+                    }),
+                }
+                settings.applied.push(freemix.protocol.DisplayOutputStatus { slot: wire_slot(row.output), state })
+            }
+        } else {
+            for entry in settings.saved {
+                settings.applied.push(freemix.protocol.DisplayOutputStatus { slot: entry.slot, state: .Waiting(.NoPresenter) })
+            }
+        }
+        inventory.settings = .Some(move settings)
+        move inventory
+    }
 }
 
 /// A request burst should never trigger repeated platform enumeration.
