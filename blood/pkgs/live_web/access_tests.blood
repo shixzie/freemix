@@ -1,0 +1,82 @@
+namespace freemix.live_web
+
+priv fn v4(last: u8) -> std.sys.IpAddr { .V4(std.sys.Ipv4Addr.from_octets([10, 0, 0, last])) }
+
+priv fn on(pin: str, max: u64) -> Option<LiveLanAccess> {
+    .Some(LiveLanAccess { pin: if pin == "" { .None } else { .Some(WebSecret.new(pin)) }, max_viewers: max })
+}
+
+priv fn root(dir: str) -> Root { Root { directory: dir.clone(), id: .None } }
+
+test "wrong pins lock one address out, longer each time" {
+    let v = viewers_new()
+    assert viewers_join(mut v, v4(1), "", .None, "t", 0) == .Err(.Off)
+    assert viewers_set_access(mut v, on("4321", 2))
+    for _ in 0..5 { assert viewers_join(mut v, v4(1), "1111", .None, "t", 10) == .Err(.Unauthorized) }
+    assert viewers_join(mut v, v4(1), "4321", .None, "t", 11) == .Err(.RateLimited { seconds: 60 })
+    assert viewers_join(mut v, v4(2), "4321", .None, "a", 11) == .Ok("a")
+    assert viewers_join(mut v, v4(1), "4321", .None, "b", 60_010) == .Ok("b")
+    for _ in 0..5 { let _ = viewers_join(mut v, v4(1), "43210", .None, "t", 60_011) }
+    assert viewers_join(mut v, v4(1), "4321", .None, "t", 60_011) == .Err(.RateLimited { seconds: 120 })
+    assert lockout_ms(40) == 3_600_000
+    // Four wrong PINs a minute never lock out.
+    for i in 0..12 { assert viewers_join(mut v, v4(3), "1", .None, "t", 100_000 + i * 15_000) == .Err(.Unauthorized) }
+}
+
+test "a full failure table refuses addresses it cannot count" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("4321", 2))
+    for i in 0..1024 {
+        let ip = std.sys.IpAddr.V4(std.sys.Ipv4Addr.from_bits(1000 + i.to_u32()))
+        assert viewers_join(mut v, ip, "0000", .None, "t", 5) == .Err(.Unauthorized)
+    }
+    assert viewers_join(mut v, v4(9), "4321", .None, "t", 6) == .Err(.RateLimited { seconds: 60 })
+    assert viewers_join(mut v, v4(9), "4321", .None, "t", 70_000) == .Ok("t")
+}
+
+test "seats, restarts and revocation" {
+    let v = viewers_new()
+    let _ = viewers_set_access(mut v, on("", 1))
+    assert viewers_join(mut v, v4(1), "", .None, "a", 0) == .Ok("a")
+    assert viewers_admit(mut v, .Some("a"), 1) == .Err(.Off)
+    assert viewers_count(v, 1) == 0
+    viewers_publish(mut v, root("/one"))
+    assert viewers_admit(mut v, .Some("a"), 2) == .Ok(root("/one"))
+    assert viewers_admit(mut v, .None, 2) == .Err(.Unauthorized)
+    assert viewers_join(mut v, v4(2), "", .None, "b", 3) == .Err(.Full)
+    assert viewers_join(mut v, v4(1), "", .Some("a"), "c", 3) == .Ok("a")
+    // The seat frees ten seconds after the last media.
+    assert viewers_join(mut v, v4(2), "", .None, "b", 10_003) == .Ok("b")
+    assert viewers_admit(mut v, .Some("b"), 10_004) == .Ok(root("/one"))
+    assert viewers_admit(mut v, .Some("a"), 10_005) == .Err(.Full)
+    viewers_publish(mut v, root("/one"))
+    assert viewers_admit(mut v, .Some("b"), 10_006).is_ok()
+    viewers_publish(mut v, root("/two"))
+    assert viewers_admit(mut v, .Some("b"), 10_007) == .Err(.Unauthorized)
+    assert !viewers_set_access(mut v, on("", 5))
+    assert viewers_admit(mut v, .Some("a"), 10_008) == .Err(.Unauthorized)
+    assert viewers_join(mut v, v4(1), "", .None, "d", 10_009) == .Ok("d")
+    assert viewers_set_access(mut v, on("1234", 5))
+    assert viewers_admit(mut v, .Some("d"), 10_010) == .Err(.Unauthorized)
+    for i in 0..200 { assert viewers_join(mut v, v4(1), "1234", .None, "s${i}", 10_011).is_ok() }
+    assert v.sessions.len() == 128
+}
+
+test "throttle groups remote IPv6 by network and local peers alone" {
+    let far = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("2001:db8:1:2:3:4:5:6")?)
+    let net = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("2001:db8:1:2::")?)
+    let mapped = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("::ffff:10.0.0.7")?)
+    let link = std.sys.IpAddr.V6(std.sys.Ipv6Addr.parse("fe80::9")?)
+    assert throttle_key(far, .None) == net
+    assert throttle_key(far, .Some(net)) == far
+    assert throttle_key(mapped, .None) == v4(7)
+    assert throttle_key(link, .None) == link
+}
+
+test "access limits and redaction" {
+    for pin in ["123", "1234567890123", "12a4"] { assert !valid_access(on(pin, 1) ?? LiveLanAccess { max_viewers: 1 }) }
+    assert !valid_access(LiveLanAccess { max_viewers: 0 })
+    assert !valid_access(LiveLanAccess { max_viewers: 33 })
+    let shown = "${LiveLanAccess { pin: .Some(WebSecret.new("987654")), max_viewers: 1 }}"
+    assert !std.text.contains(shown, "987654")
+}

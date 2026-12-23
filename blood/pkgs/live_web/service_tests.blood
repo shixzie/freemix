@@ -1,0 +1,221 @@
+namespace freemix.live_web
+
+priv const TOKEN: str = "0123456789abcdef0123456789abcdef"
+priv const PLAYLIST: str = "#EXTM3U\n#EXTINF:1,\nseg-000000.ts\n"
+
+priv fn both() -> LiveWebConfig {
+    LiveWebConfig {
+        hls: .Some(HlsListen { address: std.sys.SocketAddr.localhost(0), token: WebSecret.new(TOKEN) }),
+        live_lan: .Some(std.sys.SocketAddr.localhost(0)),
+    }
+}
+
+priv fn dial(at: Option<std.sys.SocketAddr>, text: str) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(at ?? std.sys.SocketAddr.localhost(1), .None)?
+    let _ = try std.sys.Net.send(fd, text)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    std.os.into_raw(move fd)
+}
+
+/// Polls until the server ends the response.
+priv fn answer(raw: i32, now: u64) -> std.bytes.Bytes needs { std.sys.Net, LiveWeb } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..200_000 {
+        let _ = LiveWeb.poll_once(now)
+        if receive(raw, mut got, 1_048_576) is .None { break }
+    }
+    close_raw(raw)
+    got
+}
+
+priv fn ask(at: Option<std.sys.SocketAddr>, text: str, now: u64) -> str
+    needs { std.sys.Net, LiveWeb } fails { std.sys.IoError } {
+    let got = answer(dial(at, text)?, now)
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn get(path: str, extra: str) -> str { "GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\n${extra}\r\n" }
+
+priv fn join(pin: str, extra: str) -> str {
+    "POST /v1/live/session HTTP/1.1\r\nHost: 127.0.0.1\r\n${extra}Content-Length: ${pin.len() + 4}\r\n\r\npin=${pin}"
+}
+
+priv fn code(response: str) -> str { if response.len() < 12 { "none" } else { response[9..12].clone() } }
+
+/// The `Cookie` header that carries the session just opened.
+priv fn cookie(response: str) -> str {
+    let at = std.text.find(response, "${COOKIE}=") ?? 0
+    "Cookie: ${response[at..at + COOKIE.len() + 33]}\r\n"
+}
+
+priv fn route(t: str, d: str) -> HlsRoute { HlsRoute { target: t.clone(), directory: d.clone() } }
+
+test "token-guarded HLS serves only published names in approved directories" {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.MemFs, std.sys.Random.Live } {
+        std.sys.Fs.make_dir_all("/out/a/0")?
+        std.sys.write_text("/out/a/index.m3u8", PLAYLIST)?
+        std.sys.write_text("/out/a/0/index.m3u8", "rung")?
+        std.sys.write_text("/out/a/notes.txt", "private")?
+        std.sys.write_text("/out/secret.ts", "private")?
+        std.sys.Fs.symlink("/out/secret.ts", "/out/a/seg-000009.ts")?
+        std.sys.Fs.symlink("/out/a", "/out/link")?
+        provide { LiveWeb.Live(both()) } {
+            let at = LiveWeb.open()?.hls
+            defer LiveWeb.close()
+            assert (try LiveWeb.open()) == .Err(.AlreadyOpen)
+            assert LiveWeb.set_hls([route("a", "/out/a"), route("a", "/out"), route("b", "/none"), route("c", "/out/link"), route("d/", "/out"), route("e", "out")])
+                == ["a", "b", "c", "d/", "e"]
+            let auth = "Authorization: Bearer ${TOKEN}\r\n"
+            let ok = ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?
+            assert code(ok) == "200"
+            assert std.text.ends_with(ok, "\r\n\r\n${PLAYLIST}")
+            assert std.text.contains(ok, "Content-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${PLAYLIST.len()}\r\n")
+            assert std.text.ends_with(ask(at, get("/v1/hls/a/0/index.m3u8", auth), 0)?, "rung")
+            let only_head = ask(at, "HEAD /v1/hls/a/index.m3u8 HTTP/1.1\r\nHost: localhost\r\n${auth}\r\n", 0)?
+            assert code(only_head) == "200" && std.text.ends_with(only_head, "\r\n\r\n")
+            assert code(ask(at, get("/v1/hls/a/index.m3u8", ""), 0)?) == "401"
+            assert code(ask(at, get("/v1/hls/a/index.m3u8", "Authorization: Bearer ${TOKEN}0\r\n"), 0)?) == "401"
+            assert code(ask(at, "PUT /v1/hls/a/index.m3u8 HTTP/1.1\r\nHost: localhost\r\n${auth}\r\n", 0)?) == "405"
+            for p in ["/v1/hls/a/notes.txt", "/v1/hls/a/seg-000009.ts", "/v1/hls/a/seg-000001.ts", "/v1/hls/a/../secret.ts", "/v1/hls/a/", "/v1/hls//index.m3u8", "/v1/hls/b/index.m3u8", "/v1/hls/a/1/index.m3u8", "/", "/live/index.m3u8"] {
+                assert code(ask(at, get(p, auth), 0)?) == "404"
+            }
+            assert LiveWeb.status(0).hls_bytes == PLAYLIST.len() + 4
+            // Another directory under the same name is not the approved one.
+            std.sys.Fs.rename("/out/a", "/out/old")?
+            std.sys.Fs.symlink("/out/old", "/out/a")?
+            assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "404"
+            assert LiveWeb.set_hls([route("a", "/out/old")]).len() == 0
+            assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "200"
+            assert LiveWeb.set_hls([]).len() == 0
+            assert code(ask(at, get("/v1/hls/a/index.m3u8", auth), 0)?) == "404"
+        }
+    }
+}
+
+test "LiveLAN page, PIN session, media, limits and revocation" {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.MemFs, std.sys.Random.Live, LiveWeb.Live(both()) } {
+        std.sys.Fs.make_dir_all("/cast/1")?
+        std.sys.write_text("/cast/1/index.m3u8", PLAYLIST)?
+        let at = LiveWeb.open()?.live_lan
+        defer LiveWeb.close()
+        assert LiveWeb.status(0).phase == .Off
+        assert LiveWeb.status(0).url == ""
+        assert std.text.contains(ask(at, join("", ""), 0)?, "\r\n\r\noff")
+        LiveWeb.set_access(on("4321", 1))?
+        assert LiveWeb.status(0).phase == .Starting
+        let page = ask(at, get("/?x=1", ""), 0)?
+        assert code(page) == "200"
+        assert std.text.contains(page, "data-pin=\"1\"")
+        assert std.text.contains(page, "script-src 'sha256-")
+        assert !std.text.contains(page, "4321")
+        assert code(ask(at, "GET / HTTP/1.1\r\nHost: evil.com\r\n\r\n", 0)?) == "421"
+        assert code(ask(at, join("4321", "Origin: http://evil.com\r\n"), 0)?) == "403"
+        assert code(ask(at, join("9999", ""), 0)?) == "401"
+        let joined = ask(at, join("4321", "Origin: http://127.0.0.1\r\n"), 0)?
+        assert code(joined) == "204"
+        assert std.text.contains(joined, "; Path=/; HttpOnly; SameSite=Strict\r\n")
+        let session = cookie(joined)
+        assert code(ask(at, get("/live/index.m3u8", session), 0)?) == "503"
+        LiveWeb.set_media(.Some("/cast/1"))?
+        assert std.text.ends_with(ask(at, get("/live/index.m3u8", session), 0)?, PLAYLIST)
+        assert code(ask(at, get("/live/index.m3u8", ""), 0)?) == "401"
+        assert code(ask(at, get("/live/../index.m3u8", session), 0)?) == "404"
+        assert LiveWeb.poll_once(1000) == 0
+        let live = LiveWeb.status(1000)
+        assert live.phase == .Live && live.viewers == 1
+        assert live.live_lan_bytes == PLAYLIST.len() && live.egress_kbps == PLAYLIST.len() * 8 / 1000
+        assert live.url == "http://${(at ?? std.sys.SocketAddr.localhost(1)).text()}/"
+        assert std.text.ends_with(ask(at, join("4321", ""), 1000)?, "full")
+        assert code(ask(at, join("4321", session), 1000)?) == "204"
+        LiveWeb.set_access(on("5555", 1))?
+        assert code(ask(at, get("/live/index.m3u8", session), 1000)?) == "401"
+        for _ in 0..5 { assert code(ask(at, join("0000", ""), 1000)?) == "401" }
+        let locked = ask(at, join("5555", ""), 1000)?
+        assert code(locked) == "429"
+        assert std.text.contains(locked, "Retry-After: 60\r\n")
+        assert (try LiveWeb.set_media(.Some("/missing"))) is .Err(.InvalidMedia)
+        assert LiveWeb.status(1000).phase == .Starting
+        assert (try LiveWeb.set_access(on("12", 1))) is .Err(.InvalidAccess)
+        assert LiveWeb.status(1000).phase == .Off
+    }
+}
+
+test "large segments arrive whole from disk while a stalled reader and revoked transfers are dropped" {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, LiveWeb.Live(both()) } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let dir = std.path.join_in(std.path.host_flavor(), base, "live-web-${std.text.to_hex(std.sys.Random.bytes(8)?)}")
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let media: Vec<u8> = []
+        for i in 0..5_000_000 { media.push(((i * 31 + i / 997) % 251).to_u8()) }
+        std.sys.Fs.write("${dir}/seg-000000.ts", media.clone())?
+        let at = LiveWeb.open()?.live_lan
+        defer LiveWeb.close()
+        LiveWeb.set_access(on("", 4))?
+        LiveWeb.set_media(.Some(dir.clone()))?
+        let session = cookie(ask(at, join("", ""), 0)?)
+        let stalled = dial(at, get("/live/seg-000000.ts", session))?
+        for _ in 0..50 { let _ = LiveWeb.poll_once(0) }
+        let raw = dial(at, get("/live/seg-000000.ts", session))?
+        // A file removed while it is sent still arrives whole.
+        for _ in 0..50 { let _ = LiveWeb.poll_once(0) }
+        std.sys.Fs.remove("${dir}/seg-000000.ts")?
+        let got = answer(raw, 1)
+        let body = (head_end(got.view_of()) ?? 0) + 4
+        assert got.len() - body == media.len()
+        assert std.bytes.eq(got.view_range(body, got.len()), media.view_of())
+        assert LiveWeb.poll_once(2) >= 1
+        for _ in 0..3 { let _ = LiveWeb.poll_once(5_002) }
+        assert LiveWeb.poll_once(6_100) == 0
+        close_raw(stalled)
+        std.sys.Fs.write("${dir}/seg-000001.ts", media.clone())?
+        let cut = dial(at, get("/live/seg-000001.ts", session))?
+        for _ in 0..50 { let _ = LiveWeb.poll_once(6_200) }
+        LiveWeb.set_access(.None)?
+        assert LiveWeb.poll_once(6_200) == 0
+        close_raw(cut)
+    }
+}
+
+test "idle, slow and excess connections are bounded" {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.MemFs, std.sys.Random.Live, LiveWeb.Live(both()) } {
+        let at = LiveWeb.open()?.live_lan
+        defer LiveWeb.close()
+        let open: Vec<i32> = []
+        for i in 0..20 { open.push(dial(at, if i % 2 == 0 { "GET /" } else { "" })?) }
+        for _ in 0..100 { let _ = LiveWeb.poll_once(0) }
+        assert LiveWeb.status(0).connections == MAX_PEER_CONNECTIONS
+        for _ in 0..3 { let _ = LiveWeb.poll_once(5_000) }
+        let got = std.bytes.Bytes.new()
+        let _ = receive(open[0], mut got, 4096)
+        assert code(std.text.from_utf8_lossy(got.view_of())) == "408"
+        for _ in 0..3 { let _ = LiveWeb.poll_once(6_001) }
+        assert LiveWeb.poll_once(6_001) == 0
+        for raw in open { close_raw(raw) }
+        LiveWeb.close()
+        assert LiveWeb.poll_once(7_000) == 0
+        assert LiveWeb.open()?.hls is .Some(_)
+    }
+}
+
+test "HLS stays on loopback with a strong token, and no listeners is valid" {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.MemFs, std.sys.Random.Live } {
+        let any = std.sys.SocketAddr.unspecified(0)
+        let local = std.sys.SocketAddr.localhost(0)
+        for l in [
+            HlsListen { address: any, token: WebSecret.new(TOKEN) },
+            HlsListen { address: local, token: WebSecret.new("short") },
+            HlsListen { address: local, token: WebSecret.new("0123456789abcdef 0123456789abcdef") },
+        ] {
+            provide { LiveWeb.Live(LiveWebConfig { hls: .Some(HlsListen { address: l.address, token: l.token.clone() }) }) } {
+                assert (try LiveWeb.open()).is_err()
+            }
+        }
+        provide { LiveWeb.Live(LiveWebConfig {}) } {
+            assert LiveWeb.open()? == (LiveWebAddresses {})
+            LiveWeb.set_access(on("", 1))?
+            assert LiveWeb.poll_once(0) == 0
+            assert LiveWeb.status(0).phase == .Unavailable
+        }
+    }
+}

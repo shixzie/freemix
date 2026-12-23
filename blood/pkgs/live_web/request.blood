@@ -1,0 +1,183 @@
+namespace freemix.live_web
+
+priv const MAX_HEAD_BYTES: u64 = 8192
+priv const MAX_BODY_BYTES: u64 = 64
+priv const MAX_HEADERS: u64 = 64
+priv const COOKIE: str = "fmlive"
+
+@derive(Eq, Show)
+priv struct Request {
+    method: str
+    path: str
+    host: str
+    origin: Option<str>
+    bearer: Option<str>
+    session: Option<str>
+    body: str
+}
+
+@derive(Eq, Show)
+priv enum Parsed {
+    Incomplete
+    Refused { status: u64 }
+    Ready { request: Request }
+}
+
+priv fn name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+priv fn all_name_bytes(s: str) -> bool {
+    for i in 0..s.len() { if !name_byte(std.text.byte(s, i)) { return false } }
+    s.len() > 0
+}
+
+/// The session token in a `Cookie` header. Cookies are shared by every port of a host, so others may be there.
+priv fn session_cookie(header: str) -> Option<str> {
+    let at: u64 = 0
+    while at < header.len() {
+        let end = std.text.find_from(header, ";", at) ?? header.len()
+        let pair = std.text.trim(header[at..end])
+        if pair.len() == COOKIE.len() + 33 && std.text.starts_with(pair, "${COOKIE}=") {
+            let token = pair[COOKIE.len() + 1..pair.len()].clone()
+            if all_name_bytes(token) { return .Some(token) }
+        }
+        at = end + 1
+    }
+    .None
+}
+
+/// Whether `Host` is a name that public DNS cannot hold: an address, `localhost`, a single label,
+/// or a private suffix. A public site that rebinds its own name to this address is refused.
+priv fn allowed_host(value: str) -> bool {
+    if value.len() == 0 || value.len() > 255 { return false }
+    if std.text.starts_with(value, "[") {
+        let close = std.text.find(value, "]") ?? 0
+        if close == 0 || (try std.sys.Ipv6Addr.parse(value[1..close])).is_err() { return false }
+        return close + 1 == value.len() || valid_port(value[close + 1..value.len()])
+    }
+    let colon = std.text.find(value, ":") ?? value.len()
+    if colon < value.len() && !valid_port(value[colon..value.len()]) { return false }
+    let name = std.text.lower(value[0..colon])
+    if std.text.ends_with(name, ".") { name = name[0..name.len() - 1].clone() }
+    if name.len() == 0 || std.text.starts_with(name, ".") { return false }
+    for i in 0..name.len() {
+        let b = std.text.byte(name, i)
+        if !name_byte(b) && b != '.' { return false }
+    }
+    if (try std.sys.Ipv4Addr.parse(name)).is_ok() || !std.text.contains(name, ".") { return true }
+    for suffix in [".local", ".lan", ".home.arpa", ".internal", ".localhost"] {
+        if std.text.ends_with(name, suffix) { return true }
+    }
+    false
+}
+
+/// `:` and 1 to 5 digits.
+priv fn valid_port(s: str) -> bool {
+    s.len() >= 2 && s.len() <= 6 && std.text.starts_with(s, ":") && digits(s[1..s.len()])
+}
+
+priv fn head_end(rx: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 4 <= rx.len() {
+        if rx[i] == 13 && rx[i + 1] == 10 && rx[i + 2] == 13 && rx[i + 3] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn refused(status: u64) -> Parsed { Parsed.Refused { status } }
+
+priv fn parse_request(rx: std.bytes.Bytes) -> Parsed {
+    let .Some(end) = head_end(rx.view_of()) else {
+        return if rx.len() >= MAX_HEAD_BYTES { refused(431) } else { .Incomplete }
+    }
+    if end + 4 > MAX_HEAD_BYTES { return refused(431) }
+    let .Ok(head) = (try rx.to_str_ascii()) else { return refused(400) }
+    let line_end = std.text.find(head, "\r\n") ?? end
+    let first = head[0..line_end].clone()
+    let a = std.text.find(first, " ") ?? 0
+    let b = std.text.find_from(first, " ", a + 1) ?? 0
+    if a == 0 || b <= a + 1 { return refused(400) }
+    let version = first[b + 1..first.len()].clone()
+    if version != "HTTP/1.1" && version != "HTTP/1.0" { return refused(400) }
+    let r = Request {
+        method: first[0..a].clone(), path: first[a + 1..b].clone(), host: "",
+        origin: .None, bearer: .None, session: .None, body: "",
+    }
+    if !all_name_bytes(r.method) { return refused(400) }
+    let hosts: u64 = 0
+    let headers: u64 = 0
+    let length: Option<u64> = .None
+    let at = line_end + 2
+    while at < end {
+        headers += 1
+        if headers > MAX_HEADERS { return refused(431) }
+        let stop = std.text.find_from(head, "\r\n", at) ?? end
+        let line = head[at..stop].clone()
+        at = stop + 2
+        for i in 0..line.len() {
+            let c = std.text.byte(line, i)
+            if (c < 32 && c != 9) || c == 127 { return refused(400) }
+        }
+        let colon = std.text.find(line, ":") ?? 0
+        // Also refuses folded lines and a space before the colon.
+        if colon == 0 || !all_name_bytes(line[0..colon]) { return refused(400) }
+        let value = std.text.trim(line[colon + 1..line.len()])
+        match std.text.lower(line[0..colon]) {
+            "host" => {
+                hosts += 1
+                r.host = value
+            }
+            "content-length" => {
+                if length is .Some(_) || value.len() == 0 || value.len() > 9 || !digits(value) { return refused(400) }
+                length = .Some(std.num.parse_u64(value) ?? 0)
+            }
+            "transfer-encoding" => return refused(411),
+            "origin" => r.origin = .Some(value),
+            "cookie" => if r.session is .None { r.session = session_cookie(value) },
+            "authorization" => {
+                if r.bearer is .Some(_) { return refused(400) }
+                if value.len() > 7 && std.text.lower(value[0..7]) == "bearer " {
+                    r.bearer = .Some(std.text.trim(value[7..value.len()]))
+                }
+            }
+            _ => (),
+        }
+    }
+    if hosts > 1 { return refused(400) }
+    if !allowed_host(r.host) { return refused(421) }
+    let want = length ?? 0
+    if want > MAX_BODY_BYTES { return refused(413) }
+    if rx.len() < end + 4 + want { return .Incomplete }
+    r.body = head[end + 4..end + 4 + want].clone()
+    Parsed.Ready { request: r }
+}
+
+/// The PIN of a `pin=<digits>` body, empty when none was typed.
+priv fn form_pin(body: str) -> Option<str> {
+    let text = std.text.trim_end(body)
+    if !std.text.starts_with(text, "pin=") { return .None }
+    let pin = text[4..text.len()].clone()
+    if digits(pin) { .Some(pin) } else { .None }
+}
+
+/// The content type of a file the encoders publish: `index.m3u8`, `seg-<6..10 digits>.ts` or
+/// `segment-<5..10 digits>.ts`. Every other name is refused.
+priv fn media_type(leaf: str) -> Option<str> {
+    if leaf == "index.m3u8" { return .Some("application/vnd.apple.mpegurl") }
+    if !std.text.ends_with(leaf, ".ts") { return .None }
+    let (from, least): (u64, u64) = if std.text.starts_with(leaf, "seg-") { (4, 6) } else if std.text.starts_with(leaf, "segment-") { (8, 5) } else { return .None }
+    let to = leaf.len() - 3
+    if to < from + least || to > from + 10 || !digits(leaf[from..to]) { return .None }
+    .Some("video/mp2t")
+}
+
+/// `leaf`, or `<rung>/leaf` with a rung of 0 to 7 (one rendition of a bitrate ladder).
+priv fn split_rung(relative: str) -> (Option<str>, str) {
+    if relative.len() > 2 && std.text.byte(relative, 1) == '/' {
+        let r = std.text.byte(relative, 0)
+        if r >= '0' && r <= '7' { return (.Some(relative[0..1].clone()), relative[2..relative.len()].clone()) }
+    }
+    (.None, relative.clone())
+}

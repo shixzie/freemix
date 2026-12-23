@@ -1,0 +1,87 @@
+namespace freemix.live_web
+
+/// Largest playlist or segment served.
+pub const WEB_MAX_FILE_BYTES: u64 = 67_108_864
+/// A session that fetched media this recently is a viewer.
+pub const WEB_VIEWER_WINDOW_MS: u64 = 10_000
+pub const WEB_MAX_ROUTES: u64 = 16
+
+/// A listener token or viewer PIN. `Show` never prints it.
+@derive(Eq)
+pub struct WebSecret { text: str }
+
+pub fn WebSecret.new(text: str) -> WebSecret { WebSecret { text: text.clone() } }
+
+impl std.Show for WebSecret {
+    fn show(_x: Self, mut out: str) { out.push("WebSecret([redacted])") }
+}
+
+/// The token-guarded HLS listener (`--hls-listen` with `FREEMIXD_HLS_TOKEN`).
+@derive(Eq)
+pub struct HlsListen {
+    /// Loopback only, as there is no TLS. Port 0 asks for a free one.
+    pub address: std.sys.SocketAddr
+    /// 32 to 256 visible ASCII bytes.
+    pub token: WebSecret
+}
+
+/// A missing listener is not opened. With neither, every operation does nothing.
+@derive(Eq)
+pub struct LiveWebConfig {
+    pub hls: Option<HlsListen> = .None
+    /// `--live-lan-listen`: any address, the local network included.
+    pub live_lan: Option<std.sys.SocketAddr> = .None
+}
+
+/// The addresses really bound.
+@derive(Copy, Eq)
+pub struct LiveWebAddresses {
+    pub hls: Option<std.sys.SocketAddr> = .None
+    pub live_lan: Option<std.sys.SocketAddr> = .None
+}
+
+/// Serves `directory` at `/v1/hls/<target>/`. `target` is 1 to 64 of `A-Za-z0-9_-`.
+@derive(Eq, Show)
+pub struct HlsRoute {
+    pub target: str
+    pub directory: str
+}
+
+/// Who may watch LiveLAN.
+@derive(Eq, Show)
+pub struct LiveLanAccess {
+    /// 4 to 12 digits.
+    pub pin: Option<WebSecret> = .None
+    /// 1 to 32.
+    pub max_viewers: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum LiveWebError {
+    /// The HLS address is not loopback or its token has the wrong form.
+    InvalidHls
+    BindHls
+    BindLiveLan
+    AlreadyOpen
+    /// The PIN or viewer limit has the wrong form. LiveLAN is now off.
+    InvalidAccess
+    /// The path is not absolute or not a directory. Nothing is published now.
+    InvalidMedia
+}
+
+/// The host adds `failed` from its encoder.
+@derive(Copy, Eq, Show)
+pub enum LiveLanPhase { Off, Unavailable, Starting, Live }
+
+@derive(Eq, Show)
+pub struct LiveWebStatus {
+    pub phase: LiveLanPhase
+    /// What viewers open, or empty when LiveLAN is off or no address is known.
+    pub url: str
+    pub viewers: u64
+    /// LiveLAN media sent, averaged over about the last second.
+    pub egress_kbps: u64
+    pub live_lan_bytes: u64
+    pub hls_bytes: u64
+    pub connections: u64
+}

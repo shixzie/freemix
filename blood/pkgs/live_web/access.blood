@@ -1,0 +1,245 @@
+namespace freemix.live_web
+
+priv const SESSION_IDLE_MS: u64 = 60_000
+priv const MAX_SESSIONS: u64 = 128
+priv const PIN_FAILURES: u64 = 5
+priv const FAILURE_WINDOW_MS: u64 = 60_000
+priv const BASE_LOCKOUT_MS: u64 = 60_000
+/// Also how long lockouts are remembered, so the next one is longer.
+priv const MAX_LOCKOUT_MS: u64 = 3_600_000
+priv const MAX_FAILURE_ADDRESSES: u64 = 1024
+
+@derive(Copy, Eq, Show)
+priv enum Refusal {
+    Off
+    Unauthorized
+    RateLimited { seconds: u64 }
+    Full
+}
+
+/// An approved directory, pinned to the one that was there when it was approved.
+@derive(Eq)
+priv struct Root {
+    directory: str
+    id: Option<std.sys.FileId>
+}
+
+priv struct Session {
+    token: str
+    seen: u64
+    watching: bool
+    /// The stream whose media it was served.
+    stream: Option<u64>
+}
+
+@derive(Copy)
+priv struct Failures {
+    address: std.sys.IpAddr
+    count: u64
+    since: u64
+    lockouts: u64
+    locked_until: u64
+    last: u64
+}
+
+priv struct Viewers {
+    access: Option<LiveLanAccess>
+    media: Option<Root>
+    published: Option<Root>
+    stream: u64
+    sessions: Vec<Session>
+    failures: Vec<Failures>
+}
+
+priv fn viewers_new() -> Viewers {
+    Viewers { access: .None, media: .None, published: .None, stream: 0, sessions: [], failures: [] }
+}
+
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+priv fn valid_access(a: LiveLanAccess) -> bool {
+    if a.max_viewers == 0 || a.max_viewers > 32 { return false }
+    match a.pin {
+        .Some(pin) => pin.text.len() >= 4 && pin.text.len() <= 12 && digits(pin.text),
+        .None => true,
+    }
+}
+
+/// Whether every session ended: LiveLAN went on or off, or the PIN changed.
+priv fn viewers_set_access(mut v: Viewers, access: Option<LiveLanAccess>) -> bool {
+    let keep = match access {
+        .Some(new) => match v.access { .Some(old) => old.pin == new.pin, .None => false },
+        .None => v.access is .None,
+    }
+    if !keep {
+        v.sessions.clear()
+        v.failures.clear()
+    }
+    if access is .None { v.media = .None }
+    v.access = access.clone()
+    !keep
+}
+
+priv fn viewers_publish(mut v: Viewers, root: Root) {
+    let same = match v.published { .Some(old) => old == root, .None => false }
+    if !same {
+        v.stream += 1
+        v.published = .Some(root.clone())
+    }
+    v.media = .Some(root.clone())
+}
+
+priv fn Session.counts(s: Session, now: u64) -> bool {
+    s.watching && now.saturating_sub(s.seen) < WEB_VIEWER_WINDOW_MS
+}
+
+priv fn viewers_count(v: Viewers, now: u64) -> u64 {
+    let n: u64 = 0
+    for s in v.sessions { if s.counts(now) { n += 1 } }
+    n
+}
+
+priv fn viewers_prune(mut v: Viewers, now: u64) {
+    let i: u64 = 0
+    while i < v.sessions.len() {
+        if now.saturating_sub(v.sessions[i].seen) >= SESSION_IDLE_MS {
+            let _ = v.sessions.try_remove(i)
+        } else { i += 1 }
+    }
+}
+
+priv fn viewers_find(v: Viewers, token: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..v.sessions.len() {
+        if std.crypto.ct_eq(token, v.sessions[i].token) { found = .Some(i) }
+    }
+    found
+}
+
+/// Wrong PINs count against an IPv4 address, or an IPv6 /64, since one remote host can use any
+/// address in its /64. A peer on the listener's own link counts alone: the whole LAN shares that /64.
+priv fn throttle_key(peer: std.sys.IpAddr, local: Option<std.sys.IpAddr>) -> std.sys.IpAddr {
+    let .V6(ip) = peer else { return peer }
+    let o = ip.octets()
+    let mapped = o[10] == 255 && o[11] == 255
+    for i in 0..10 { if o[i] != 0 { mapped = false } }
+    if mapped { return .V4(std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]])) }
+    if o[0] == 254 && o[1] >= 128 && o[1] < 192 { return peer }
+    if local is .Some(.V6(here)) {
+        let l = here.octets()
+        let on_link = true
+        for i in 0..8 { if l[i] != o[i] { on_link = false } }
+        if on_link { return peer }
+    }
+    for i in 8..16 { o[i] = 0 }
+    .V6(std.sys.Ipv6Addr.from_octets(o))
+}
+
+priv fn Failures.remembered(f: Failures, now: u64) -> bool {
+    let quiet = if f.locked_until > f.last { f.locked_until } else { f.last }
+    (f.count > 0 && now.saturating_sub(f.since) < FAILURE_WINDOW_MS)
+        || now < quiet
+        || (f.lockouts > 0 && now.saturating_sub(quiet) < MAX_LOCKOUT_MS)
+}
+
+priv fn lockout_ms(earlier: u64) -> u64 {
+    if earlier >= 6 { MAX_LOCKOUT_MS } else { BASE_LOCKOUT_MS << earlier }
+}
+
+priv fn viewers_failed(mut v: Viewers, at: Option<u64>, address: std.sys.IpAddr, now: u64) {
+    let i = match at {
+        .Some(i) => i,
+        .None => {
+            v.failures.push(Failures { address, count: 0, since: now, lockouts: 0, locked_until: 0, last: now })
+            v.failures.len() - 1
+        }
+    }
+    let f = v.failures[i]
+    if f.count == 0 || now.saturating_sub(f.since) >= FAILURE_WINDOW_MS {
+        f.count = 0
+        f.since = now
+    }
+    f.count += 1
+    f.last = now
+    if f.count >= PIN_FAILURES {
+        f.locked_until = now + lockout_ms(f.lockouts)
+        f.lockouts += 1
+        f.count = 0
+    }
+    v.failures[i] = f
+}
+
+/// Checks `pin` and opens a session named `fresh`, or keeps the caller's live one, so a page that
+/// joins again is not refused by the seat it already holds.
+priv fn viewers_join(
+    mut v: Viewers, address: std.sys.IpAddr, pin: str, current: Option<str>, fresh: str, now: u64,
+) -> Result<str, Refusal> {
+    viewers_prune(mut v, now)
+    let .Some(access) = v.access.clone() else { return .Err(.Off) }
+    if access.pin is .Some(expected) {
+        let i: u64 = 0
+        while i < v.failures.len() {
+            if v.failures[i].remembered(now) { i += 1 } else { let _ = v.failures.try_remove(i) }
+        }
+        let at: Option<u64> = .None
+        for j in 0..v.failures.len() { if v.failures[j].address == address { at = .Some(j) } }
+        if at is .Some(j) {
+            let left = v.failures[j].locked_until.saturating_sub(now)
+            if left > 0 { return .Err(.RateLimited { seconds: (left + 999) / 1000 }) }
+        } else if v.failures.len() >= MAX_FAILURE_ADDRESSES {
+            // Guesses that cannot be counted are not allowed.
+            return .Err(.RateLimited { seconds: FAILURE_WINDOW_MS / 1000 })
+        }
+        if !std.crypto.ct_eq(pin, expected.text) {
+            viewers_failed(mut v, at, address, now)
+            return .Err(.Unauthorized)
+        }
+    }
+    if current is .Some(token) {
+        if viewers_find(v, token) is .Some(i) {
+            v.sessions[i].seen = now
+            return .Ok(token.clone())
+        }
+    }
+    if viewers_count(v, now) >= access.max_viewers { return .Err(.Full) }
+    if v.sessions.len() >= MAX_SESSIONS {
+        // At most 32 sessions are watching, so one that is not always exists.
+        let oldest: Option<u64> = .None
+        for i in 0..v.sessions.len() {
+            if v.sessions[i].counts(now) { continue }
+            let older = match oldest { .Some(j) => v.sessions[i].seen < v.sessions[j].seen, .None => true }
+            if older { oldest = .Some(i) }
+        }
+        let .Some(i) = oldest else { return .Err(.Full) }
+        let _ = v.sessions.try_remove(i)
+    }
+    v.sessions.push(Session { token: fresh.clone(), seen: now, watching: false, stream: .None })
+    .Ok(fresh.clone())
+}
+
+/// Admits one media request and returns where to serve it from.
+priv fn viewers_admit(mut v: Viewers, token: Option<str>, now: u64) -> Result<Root, Refusal> {
+    viewers_prune(mut v, now)
+    let .Some(access) = v.access.clone() else { return .Err(.Off) }
+    let .Some(named) = token else { return .Err(.Unauthorized) }
+    let .Some(i) = viewers_find(v, named) else { return .Err(.Unauthorized) }
+    // The encoder started again: the page must join again and load the new stream from its start.
+    if v.media is .Some(_) && v.sessions[i].stream is .Some(old) {
+        if old != v.stream {
+            let _ = v.sessions.try_remove(i)
+            return .Err(.Unauthorized)
+        }
+    }
+    if !v.sessions[i].counts(now) && viewers_count(v, now) >= access.max_viewers { return .Err(.Full) }
+    v.sessions[i].seen = now
+    let .Some(root) = v.media.clone() else { return .Err(.Off) }
+    v.sessions[i].watching = true
+    v.sessions[i].stream = .Some(v.stream)
+    .Ok(root)
+}

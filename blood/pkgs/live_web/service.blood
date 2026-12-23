@@ -1,0 +1,410 @@
+namespace freemix.live_web
+
+priv const MAX_LAN_CONNECTIONS: u64 = 64
+priv const MAX_HLS_CONNECTIONS: u64 = 32
+/// Connections one viewer address may hold, so one peer cannot fill the listener.
+priv const MAX_PEER_CONNECTIONS: u64 = 16
+priv const ACCEPTS_PER_POLL: u64 = 8
+/// Body bytes all connections together may send in one poll.
+priv const POLL_BYTES: u64 = 1_048_576
+priv const URL_REFRESH_MS: u64 = 5_000
+
+/// Serves local HLS outputs (`/v1/hls/<target>/index.m3u8`, bearer token, loopback) and LiveLAN
+/// (`/`, `/v1/live/session`, `/live/index.m3u8`, session cookie) from approved directories.
+/// Never blocks on a socket. `now_ms` is monotonic and shared by every call.
+pub service LiveWeb {
+    /// Binds the configured listeners. Nothing is served until routes, access and media are set.
+    fn open() -> LiveWebAddresses fails { LiveWebError }
+    /// Replaces every HLS route, ending transfers of routes that went away or moved. Returns the
+    /// targets left out: a bad or repeated name, a missing directory, or more than `WEB_MAX_ROUTES`.
+    fn set_hls(routes: Vec<HlsRoute>) -> Vec<str>
+    /// `.None` turns LiveLAN off. That, and a change of PIN, ends every session and transfer.
+    fn set_access(access: Option<LiveLanAccess>) fails { LiveWebError }
+    /// The encoder's directory, once it has written `index.m3u8`. Another directory than the last
+    /// makes each viewer join again and start the new stream from its beginning.
+    fn set_media(directory: Option<str>) fails { LiveWebError }
+    /// Ends every viewer session, as for a change of source.
+    fn end_sessions()
+    /// Advances every connection once and returns how many remain.
+    fn poll_once(now_ms: u64) -> u64
+    fn status(now_ms: u64) -> LiveWebStatus
+    /// Closes everything. `open` may be called again.
+    fn close()
+}
+
+priv struct Route { target: str, root: Root }
+
+priv struct Web {
+    hls: Option<(i32, std.sys.SocketAddr)>
+    lan: Option<(i32, std.sys.SocketAddr)>
+    routes: Vec<Route>
+    viewers: Viewers
+    conns: Vec<Conn>
+    turn: u64
+    hls_bytes: u64
+    lan_bytes: u64
+    kbps: u64
+    sampled: u64
+    sampled_bytes: u64
+    url: str
+    url_at: Option<u64>
+}
+
+priv fn empty_web() -> Web {
+    Web {
+        hls: .None, lan: .None, routes: [], viewers: viewers_new(), conns: [], turn: 0,
+        hls_bytes: 0, lan_bytes: 0, kbps: 0, sampled: 0, sampled_bytes: 0, url: "", url_at: .None,
+    }
+}
+
+pub layer LiveWeb.Live(config: LiveWebConfig): LiveWeb needs {
+    std.sys.Net, std.sys.Fs, std.sys.Random, std.os.Libc,
+} {
+    let state: std.sync.Mutex<Web> = std.sync.Mutex.new(empty_web())
+
+    fn open() -> LiveWebAddresses fails { LiveWebError } {
+        state.with_try { mut w => open_web(mut w, config)? }
+    }
+    fn set_hls(routes: Vec<HlsRoute>) -> Vec<str> {
+        state.with { mut w => replace_routes(mut w, routes) }
+    }
+    fn set_access(access: Option<LiveLanAccess>) fails { LiveWebError } {
+        state.with_try { mut w =>
+            let valid = match access { .Some(a) => valid_access(a), .None => true }
+            if viewers_set_access(mut w.viewers, if valid { access.clone() } else { .None }) { drop_lan(mut w) }
+            if !valid { fail LiveWebError.InvalidAccess }
+        }
+    }
+    fn set_media(directory: Option<str>) fails { LiveWebError } {
+        state.with_try { mut w =>
+            w.viewers.media = .None
+            if directory is .Some(d) {
+                let .Some(root) = approve(d) else { fail LiveWebError.InvalidMedia }
+                viewers_publish(mut w.viewers, root)
+            }
+        }
+    }
+    fn end_sessions() {
+        state.with { mut w =>
+            w.viewers.sessions.clear()
+            drop_lan(mut w)
+        }
+    }
+    fn poll_once(now_ms: u64) -> u64 { state.with { mut w => poll_web(mut w, config, now_ms) } }
+    fn status(now_ms: u64) -> LiveWebStatus { state.with { mut w => web_status(mut w, now_ms) } }
+    fn close() { state.with { mut w => close_web(mut w) } }
+}
+
+priv fn listen(address: std.sys.SocketAddr) -> Option<(i32, std.sys.SocketAddr)> needs { std.sys.Net } {
+    let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 }
+    let fd: std.os.Fd = match (try std.sys.Net.listen(address, options)) {
+        .Ok(fd) => fd,
+        .Err(_) => return .None,
+    }
+    let port: Option<u16> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        Option.Some(std.sys.Net.local_port(fd)?)
+    } catch { _ => Option.None }
+    match port {
+        .Some(p) => .Some((std.os.into_raw(move fd), address.with_port(p))),
+        .None => {
+            std.sys.Net.close_quiet(move fd)
+            .None
+        }
+    }
+}
+
+priv fn valid_hls(l: HlsListen) -> bool {
+    let loopback = match l.address.ip() {
+        .V4(ip) => ip.octets()[0] == 127,
+        .V6(ip) => ip == std.sys.Ipv6Addr.LOCALHOST,
+    }
+    let n = l.token.text.len()
+    if !loopback || n < 32 || n > 256 { return false }
+    for i in 0..n {
+        let b = std.text.byte(l.token.text, i)
+        if b < 33 || b > 126 { return false }
+    }
+    true
+}
+
+priv fn open_web(mut w: Web, config: LiveWebConfig) -> LiveWebAddresses needs { std.sys.Net, std.sys.Fs } fails { LiveWebError } {
+    if w.hls is .Some(_) || w.lan is .Some(_) { fail LiveWebError.AlreadyOpen }
+    let bound = LiveWebAddresses {}
+    if config.hls is .Some(l) {
+        if !valid_hls(l) { fail LiveWebError.InvalidHls }
+        let .Some((raw, address)) = listen(l.address) else { fail LiveWebError.BindHls }
+        w.hls = .Some((raw, address))
+        bound.hls = .Some(address)
+    }
+    if config.live_lan is .Some(wanted) {
+        let .Some((raw, address)) = listen(wanted) else {
+            close_web(mut w)
+            fail LiveWebError.BindLiveLan
+        }
+        w.lan = .Some((raw, address))
+        bound.live_lan = .Some(address)
+    }
+    bound
+}
+
+priv fn close_web(mut w: Web) needs { std.sys.Net, std.sys.Fs } {
+    if w.hls is .Some((raw, _)) { close_raw(raw) }
+    if w.lan is .Some((raw, _)) { close_raw(raw) }
+    for c in mut w.conns { c.phase = .Gone }
+    sweep(mut w)
+    w = empty_web()
+}
+
+priv fn sweep(mut w: Web) needs { std.sys.Net, std.sys.Fs } {
+    let i: u64 = 0
+    while i < w.conns.len() {
+        if w.conns[i].phase != .Gone {
+            i += 1
+            continue
+        }
+        if w.conns.try_remove(i) is .Some(c) {
+            close_file(mut c)
+            close_raw(c.raw)
+        }
+    }
+}
+
+priv fn drop_lan(mut w: Web) {
+    for c in mut w.conns { if c.lan && c.phase == .Sending { c.phase = .Gone } }
+}
+
+priv fn replace_routes(mut w: Web, routes: Vec<HlsRoute>) -> Vec<str> needs { std.sys.Fs } {
+    let next: Vec<Route> = []
+    let left_out: Vec<str> = []
+    for r in routes {
+        let good = r.target.len() <= 64 && all_name_bytes(r.target) && next.len() < WEB_MAX_ROUTES
+        for other in next { if other.target == r.target { good = false } }
+        let root: Option<Root> = if good { approve(r.directory) } else { .None }
+        match root {
+            .Some(root) => next.push(Route { target: r.target.clone(), root: root.clone() }),
+            .None => left_out.push(r.target.clone()),
+        }
+    }
+    for c in mut w.conns {
+        if c.lan || c.target.len() == 0 { continue }
+        if root_of(w.routes, c.target) != root_of(next, c.target) { c.phase = .Gone }
+    }
+    w.routes = next
+    left_out
+}
+
+priv fn root_of(routes: Vec<Route>, target: str) -> Option<Root> {
+    for r in routes { if r.target == target { return .Some(r.root.clone()) } }
+    .None
+}
+
+priv fn accept_on(mut w: Web, listener: i32, lan: bool, now: u64) needs { std.sys.Net, std.os.Libc } {
+    for _ in 0..ACCEPTS_PER_POLL {
+        let fd = std.os.from_raw(listener)
+        let taken: Option<i32> = try {
+            let accepted = std.sys.Net.accept_nonblocking(fd)?
+            Option.Some(std.os.into_raw(move accepted))
+        } catch { _ => Option.None }
+        let _ = std.os.into_raw(move fd)
+        let .Some(raw) = taken else { return }
+        let peer: Option<std.sys.IpAddr> = match socket_ip(raw, true) {
+            .Some(ip) => .Some(throttle_key(ip, socket_ip(raw, false))),
+            .None => .None,
+        }
+        let same: u64 = 0
+        let all: u64 = 0
+        for c in w.conns {
+            if c.lan != lan { continue }
+            all += 1
+            if peer == .Some(c.peer) { same += 1 }
+        }
+        let room = if lan { all < MAX_LAN_CONNECTIONS && same < MAX_PEER_CONNECTIONS } else { all < MAX_HLS_CONNECTIONS }
+        match peer {
+            .Some(ip) if room => w.conns.push(new_conn(raw, lan, ip, now)),
+            _ => close_raw(raw),
+        }
+    }
+}
+
+priv fn poll_web(mut w: Web, config: LiveWebConfig, now: u64) -> u64 needs {
+    std.sys.Net, std.sys.Fs, std.sys.Random, std.os.Libc,
+} {
+    if w.hls is .Some((raw, _)) { accept_on(mut w, raw, false, now) }
+    if w.lan is .Some((raw, _)) { accept_on(mut w, raw, true, now) }
+    let n = w.conns.len()
+    let budget = POLL_BYTES
+    // Starts one further each time, so the shared budget goes round.
+    w.turn += 1
+    for k in 0..n {
+        let i = (w.turn + k) % n
+        if w.conns[i].phase == .Reading { read_conn(mut w, i, config, now) }
+        if w.conns[i].phase == .Sending {
+            let sent = send(mut w.conns[i], budget, now)
+            budget -= sent
+            if w.conns[i].lan { w.lan_bytes += sent } else { w.hls_bytes += sent }
+        } else if w.conns[i].phase == .Lingering {
+            linger(mut w.conns[i], now)
+        }
+    }
+    sweep(mut w)
+    let elapsed = now.saturating_sub(w.sampled)
+    if elapsed >= 1000 {
+        w.kbps = (w.lan_bytes - w.sampled_bytes) * 8 / elapsed
+        w.sampled = now
+        w.sampled_bytes = w.lan_bytes
+    }
+    w.conns.len()
+}
+
+priv fn linger(mut c: Conn, now: u64) needs { std.sys.Net } {
+    c.rx.clear()
+    if now.saturating_sub(c.since) >= LINGER_MS || receive(c.raw, mut c.rx, 4096) is .None { c.phase = .Gone }
+}
+
+priv fn read_conn(mut w: Web, i: u64, config: LiveWebConfig, now: u64) needs {
+    std.sys.Net, std.sys.Fs, std.sys.Random,
+} {
+    let room = MAX_HEAD_BYTES + MAX_BODY_BYTES - w.conns[i].rx.len()
+    let .Some(n) = receive(w.conns[i].raw, mut w.conns[i].rx, room) else {
+        w.conns[i].phase = .Gone
+        return
+    }
+    let parsed = if n == 0 { Parsed.Incomplete } else { parse_request(w.conns[i].rx) }
+    match parsed {
+        .Incomplete => {
+            if now.saturating_sub(w.conns[i].since) < REQUEST_MS { return }
+            if w.conns[i].rx.len() == 0 { w.conns[i].phase = .Gone } else { reply(mut w.conns[i], 408, "", "", now) }
+        }
+        .Refused { status } => reply(mut w.conns[i], status, "", "", now),
+        .Ready { request } => {
+            if w.conns[i].lan {
+                route_lan(mut w.conns[i], mut w.viewers, request, now)
+            } else if config.hls is .Some(l) {
+                route_hls(mut w.conns[i], w.routes, l.token, request, now)
+            }
+        }
+    }
+}
+
+priv fn route_hls(mut c: Conn, routes: Vec<Route>, token: WebSecret, r: Request, now: u64) needs { std.sys.Fs } {
+    if !std.crypto.ct_eq(r.bearer ?? "", token.text) {
+        reply(mut c, 401, "", "WWW-Authenticate: Bearer\r\n", now)
+        return
+    }
+    if r.method != "GET" && r.method != "HEAD" {
+        reply(mut c, 405, "", "Allow: GET, HEAD\r\n", now)
+        return
+    }
+    if std.text.starts_with(r.path, "/v1/hls/") {
+        let slash = std.text.find_from(r.path, "/", 8) ?? 0
+        if slash > 8 {
+            let target = r.path[8..slash].clone()
+            let (rung, leaf) = split_rung(r.path[slash + 1..r.path.len()].clone())
+            if media_type(leaf) is .Some(kind) {
+                if root_of(routes, target) is .Some(root) {
+                    c.target = target.clone()
+                    serve(mut c, root, rung, leaf, kind, r.method == "HEAD", now)
+                    return
+                }
+            }
+        }
+    }
+    reply(mut c, 404, "", "", now)
+}
+
+priv fn route_lan(mut c: Conn, mut v: Viewers, r: Request, now: u64) needs { std.sys.Fs, std.sys.Random } {
+    let query = std.text.find(r.path, "?") ?? r.path.len()
+    let path = r.path[0..query].clone()
+    let reads = r.method == "GET" || r.method == "HEAD"
+    if path == "/" {
+        if !reads {
+            reply(mut c, 405, "", "Allow: GET, HEAD\r\n", now)
+            return
+        }
+        let pin = match v.access { .Some(a) => a.pin is .Some(_), .None => false }
+        let page = viewer_page(pin)
+        head(mut c, 200, "text/html; charset=utf-8", page.len(), page_headers(), now)
+        if r.method == "GET" { c.tx.push_str(page) }
+    } else if path == "/v1/live/session" {
+        if r.method != "POST" {
+            reply(mut c, 405, "", "Allow: POST\r\n", now)
+            return
+        }
+        // Another site's page must not guess, or lock its visitor out.
+        if r.origin is .Some(from) {
+            if std.text.lower(from) != "http://${std.text.lower(r.host)}" {
+                reply(mut c, 403, "", "", now)
+                return
+            }
+        }
+        let .Some(pin) = form_pin(r.body) else {
+            reply(mut c, 400, "", "", now)
+            return
+        }
+        let .Ok(random) = (try std.sys.Random.bytes(16)) else {
+            refuse(mut c, .Off, now)
+            return
+        }
+        match viewers_join(mut v, c.peer, pin, r.session, std.text.to_hex(random), now) {
+            .Ok(token) => reply(mut c, 204, "", "Set-Cookie: ${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict\r\n", now),
+            .Err(why) => refuse(mut c, why, now),
+        }
+    } else if std.text.starts_with(path, "/live/") {
+        let leaf = path[6..path.len()].clone()
+        let .Some(kind) = media_type(leaf) else {
+            reply(mut c, 404, "", "", now)
+            return
+        }
+        if !reads {
+            reply(mut c, 405, "", "Allow: GET, HEAD\r\n", now)
+            return
+        }
+        match viewers_admit(mut v, r.session, now) {
+            .Ok(root) => serve(mut c, root, .None, leaf, kind, r.method == "HEAD", now),
+            .Err(why) => refuse(mut c, why, now),
+        }
+    } else {
+        reply(mut c, 404, "", "", now)
+    }
+}
+
+/// The address viewers open. A listener on every address shows a private IPv4 one of this host.
+priv fn viewer_url(bound: std.sys.SocketAddr) -> str needs { std.sys.Net } {
+    let ip = bound.ip()
+    if ip == .V4(std.sys.Ipv4Addr.UNSPECIFIED) || ip == .V6(std.sys.Ipv6Addr.UNSPECIFIED) {
+        let best: Option<std.sys.Ipv4Addr> = .None
+        let rank: u64 = 0
+        let .Ok(found) = (try std.sys.Net.local_addrs()) else { return "" }
+        for a in found {
+            let o = a.octets()
+            if o[0] == 127 || (o[0] == 169 && o[1] == 254) { continue }
+            let private = o[0] == 10 || (o[0] == 192 && o[1] == 168) || (o[0] == 172 && o[1] >= 16 && o[1] < 32)
+            let r: u64 = if private { 2 } else { 1 }
+            if r > rank {
+                rank = r
+                best = .Some(a)
+            }
+        }
+        let .Some(a) = best else { return "" }
+        return "http://${std.sys.SocketAddr.v4(a, bound.port()).text()}/"
+    }
+    "http://${std.sys.SocketAddr.from_ip(ip, bound.port()).text()}/"
+}
+
+priv fn web_status(mut w: Web, now: u64) -> LiveWebStatus needs { std.sys.Net } {
+    let on = w.viewers.access is .Some(_)
+    let phase: LiveLanPhase = if !on { .Off } else if w.lan is .None { .Unavailable } else if w.viewers.media is .None { .Starting } else { .Live }
+    if w.lan is .Some((_, address)) {
+        let due = match w.url_at { .Some(at) => now.saturating_sub(at) >= URL_REFRESH_MS, .None => true }
+        if on && due {
+            w.url = viewer_url(address)
+            w.url_at = .Some(now)
+        }
+    }
+    LiveWebStatus {
+        phase, url: if on { w.url.clone() } else { "" }, viewers: viewers_count(w.viewers, now),
+        egress_kbps: if on { w.kbps } else { 0 }, live_lan_bytes: w.lan_bytes, hls_bytes: w.hls_bytes,
+        connections: w.conns.len(),
+    }
+}

@@ -1,0 +1,69 @@
+namespace freemix.live_web
+
+priv fn parse(text: str) -> Parsed {
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    parse_request(b)
+}
+
+test "hosts a public name cannot use" {
+    for h in ["127.0.0.1", "10.0.0.2:8080", "[::1]:80", "[fe80::1]", "localhost", "studio", "Studio.local.", "a.home.arpa:1", "x.lan"] {
+        assert allowed_host(h)
+    }
+    for h in ["", "example.com", "10.0.0.1.example.com", "local.evil.io:80", "a:b", "a:", "a:123456", "[::1", "[zz]", "[::1]x", ".local", "a b", "a@b", "1.2.3.4:80:80"] {
+        assert !allowed_host(h)
+    }
+}
+
+test "only published names are media" {
+    for n in ["index.m3u8", "seg-000000.ts", "seg-1234567.ts", "segment-00001.ts"] { assert media_type(n) is .Some(_) }
+    for n in ["", "seg-.ts", "seg-00000.ts", "seg-12345678901.ts", "segment-0001.ts", "seg-00000a.ts", "../index.m3u8", "index.m3u8.tmp", "audio.wav", "%69ndex.m3u8", "0/index.m3u8", ".ts", "seg-000000.ts/"] {
+        assert media_type(n) is .None
+    }
+    assert split_rung("7/index.m3u8") == (.Some("7"), "index.m3u8")
+    assert split_rung("8/index.m3u8") == (.None, "8/index.m3u8")
+}
+
+test "requests are complete, single-valued and bounded" {
+    let ok = parse("POST /v1/live/session HTTP/1.1\r\nHost: a.local\r\nCookie: x=1; fmlive=0123456789abcdef0123456789abcdef\r\nContent-Length: 8\r\n\r\npin=1234")
+    let .Ready { request } = ok else {
+        assert false
+        return
+    }
+    assert request.session == .Some("0123456789abcdef0123456789abcdef")
+    assert form_pin(request.body) == .Some("1234")
+    assert form_pin("pin=12x4") is .None
+    assert form_pin("PIN=1") is .None
+    assert parse("GET / HTTP/1.1\r\nHost: a\r\n") == .Incomplete
+    assert parse("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\npin") == .Incomplete
+    let bad: Vec<(str, u64)> = [
+        ("GET / HTTP/1.1\r\n\r\n", 421),
+        ("GET / HTTP/1.1\r\nHost: evil.com\r\n\r\n", 421),
+        ("GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/2\r\nHost: a\r\n\r\n", 400),
+        ("GET  / HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET /\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost : a\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\n b: c\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\nX: y\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\nx", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: +1\r\n\r\nx", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nContent-Length: 65\r\n\r\n", 413),
+        ("GET / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", 411),
+        ("\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nX: ${std.text.repeat("x", 8192)}", 431),
+    ]
+    for (text, status) in bad { assert parse(text) == .Refused { status } }
+}
+
+test "parsing never traps on arbitrary bytes" (seed: u64, mut t: std.Tape) {
+    let parts = ["GET", " ", "/", "HTTP/1.1", "\r\n", "\r\n\r\n", "Host:", "a", ":", "Cookie: fmlive=", ";", "Content-Length: 3", "é", "\0", "["]
+    for _ in 0..64 {
+        let s = "".clone()
+        for _ in 0..t.uint_span(0, 24) { s.push(parts[t.uint_span(0, parts.len() - 1)]) }
+        let _ = parse(s)
+        let _ = split_rung(s)
+        let _ = media_type(s)
+        let _ = allowed_host(s)
+    }
+}

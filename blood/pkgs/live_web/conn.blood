@@ -1,0 +1,209 @@
+namespace freemix.live_web
+
+priv const REQUEST_MS: u64 = 5_000
+priv const STALL_MS: u64 = 5_000
+priv const RESPONSE_MS: u64 = 30_000
+/// How long a finished connection waits for the peer's close, so unread bytes do not reset it.
+priv const LINGER_MS: u64 = 1_000
+/// Body bytes one connection may send in one poll.
+priv const CONN_CHUNK: u64 = 65_536
+
+@derive(Copy, Eq)
+priv enum Phase { Reading, Sending, Lingering, Gone }
+
+// Descriptors are kept raw between polls. Each call restores the linear handle and gives it back.
+priv struct Conn {
+    raw: i32
+    lan: bool
+    /// The address wrong PINs and open connections count against.
+    peer: std.sys.IpAddr
+    phase: Phase
+    since: u64
+    progress: u64
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    sent: u64
+    /// -1 for none.
+    file: i32
+    offset: u64
+    length: u64
+    /// The HLS target being served.
+    target: str
+}
+
+priv fn new_conn(raw: i32, lan: bool, peer: std.sys.IpAddr, now: u64) -> Conn {
+    Conn {
+        raw, lan, peer, phase: .Reading, since: now, progress: now,
+        rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sent: 0,
+        file: -1, offset: 0, length: 0, target: "",
+    }
+}
+
+priv fn close_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn close_file(mut c: Conn) needs { std.sys.Fs } {
+    if c.file >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(c.file)) }
+    c.file = -1
+}
+
+/// `.None` is a fatal error or the end; `.Some(0)` means nothing was ready.
+priv fn moved(result: Result<u64, std.sys.IoError>) -> Option<u64> {
+    match result {
+        .Ok(0) => .None,
+        .Ok(n) => .Some(n),
+        .Err(std.sys.IoError { kind, .. }) => if kind is .WouldBlock { .Some(0) } else { .None },
+    }
+}
+
+priv fn receive(raw: i32, mut into: std.bytes.Bytes, room: u64) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.recv_upto(fd, mut into, room)
+    let _ = std.os.into_raw(move fd)
+    moved(result)
+}
+
+/// The address of the peer, or of our own end.
+priv fn socket_ip(raw: i32, peer: bool) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    let address = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128 }
+    try {
+        if peer {
+            let _ = std.os.Libc.getpeername(raw, mut address, mut len)?
+        } else {
+            let _ = std.os.Libc.getsockname(raw, mut address, mut len)?
+        }
+        Option.Some(std.os.sockaddr_decode(address, len.len)?.ip())
+    } catch { _ => Option.None }
+}
+
+priv fn reason(status: u64) -> str {
+    match status {
+        200 => "OK", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
+        404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 411 => "Length Required",
+        413 => "Content Too Large", 421 => "Misdirected Request", 429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large", _ => "Service Unavailable",
+    }
+}
+
+/// Queues a response head. Nothing a request carried is ever put in one.
+priv fn head(mut c: Conn, status: u64, kind: str, length: u64, extra: str, now: u64) {
+    c.rx.clear()
+    c.tx.push_str("HTTP/1.1 ${status} ${reason(status)}\r\n")
+    if kind.len() > 0 { c.tx.push_str("Content-Type: ${kind}\r\n") }
+    if status != 204 { c.tx.push_str("Content-Length: ${length}\r\n") }
+    c.tx.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n${extra}\r\n")
+    c.phase = .Sending
+    c.since = now
+    c.progress = now
+}
+
+priv fn reply(mut c: Conn, status: u64, body: str, extra: str, now: u64) {
+    head(mut c, status, if body.len() > 0 { "text/plain; charset=utf-8" } else { "" }, body.len(), extra, now)
+    c.tx.push_str(body)
+}
+
+priv fn refuse(mut c: Conn, why: Refusal, now: u64) {
+    match why {
+        .Off => reply(mut c, 503, "off", "", now),
+        .Full => reply(mut c, 503, "full", "", now),
+        .Unauthorized => reply(mut c, 401, "pin", "", now),
+        .RateLimited { seconds } => reply(mut c, 429, "wait", "Retry-After: ${seconds}\r\n", now),
+    }
+}
+
+/// Pins an existing directory. A link in its place is refused.
+priv fn approve(directory: str) -> Option<Root> needs { std.sys.Fs } {
+    if directory.len() < 2 || directory.len() > 4096 || !std.path.is_abs_in(std.path.host_flavor(), directory)
+        || std.text.contains(directory, "\0") { return .None }
+    let .Ok(st) = (try std.sys.Fs.lstat(directory)) else { return .None }
+    if st.kind != .Dir { return .None }
+    .Some(Root { directory: directory.clone(), id: st.file_id() })
+}
+
+/// Opens an allowed name inside `root`, following no link below it.
+priv fn open_media(root: Root, rung: Option<str>, leaf: str) -> Option<(i32, u64)> needs { std.sys.Fs } {
+    let .Some(here) = approve(root.directory) else { return .None }
+    if here != root { return .None }
+    let dir = here.directory
+    if rung is .Some(r) {
+        dir = "${dir}/${r}"
+        if approve(dir) is .None { return .None }
+    }
+    let fd: std.os.Fd = match (try std.sys.Fs.open("${dir}/${leaf}", .ReadNonBlockNoFollow)) {
+        .Ok(fd) => fd,
+        .Err(_) => return .None,
+    }
+    let length: Option<u64> = match (try std.sys.Fs.stat_fd(fd)) {
+        .Ok(st) => if st.kind == .File && st.len <= WEB_MAX_FILE_BYTES { .Some(st.len) } else { .None },
+        .Err(_) => .None,
+    }
+    match length {
+        .Some(n) => .Some((std.os.into_raw(move fd), n)),
+        .None => {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        }
+    }
+}
+
+priv fn serve(mut c: Conn, root: Root, rung: Option<str>, leaf: str, kind: str, only_head: bool, now: u64)
+    needs { std.sys.Fs } {
+    let .Some((file, length)) = open_media(root, rung, leaf) else {
+        // Not published yet, or already rotated out.
+        reply(mut c, 404, "", "", now)
+        return
+    }
+    c.file = file
+    c.length = length
+    if only_head { close_file(mut c) }
+    head(mut c, 200, kind, length, "", now)
+}
+
+/// Sends what the socket takes, up to `budget` body bytes. Returns the body bytes sent.
+priv fn send(mut c: Conn, budget: u64, now: u64) -> u64 needs { std.sys.Net, std.sys.Fs } {
+    if now.saturating_sub(c.progress) >= STALL_MS || now.saturating_sub(c.since) >= RESPONSE_MS {
+        c.phase = .Gone
+        return 0
+    }
+    if c.sent < c.tx.len() {
+        let fd = std.os.from_raw(c.raw)
+        let result = try std.sys.Net.send_from(fd, c.tx, c.sent)
+        let _ = std.os.into_raw(move fd)
+        let .Some(n) = moved(result) else {
+            c.phase = .Gone
+            return 0
+        }
+        if n == 0 { return 0 }
+        c.sent += n
+        c.progress = now
+        if c.sent < c.tx.len() { return 0 }
+    }
+    let body: u64 = 0
+    if c.file >= 0 && c.offset < c.length {
+        let want = c.length - c.offset
+        if want > CONN_CHUNK { want = CONN_CHUNK }
+        if want > budget { want = budget }
+        if want == 0 { return 0 }
+        let fd = std.os.from_raw(c.raw)
+        let file = std.os.from_raw(c.file)
+        let result = try std.sys.Net.sendfile(fd, file, c.offset, want)
+        let _ = std.os.into_raw(move fd)
+        let _ = std.os.into_raw(move file)
+        // The end here means the file shrank below the length already promised.
+        let .Some(n) = moved(result) else {
+            c.phase = .Gone
+            return 0
+        }
+        if n > 0 { c.progress = now }
+        body = n
+        c.offset += n
+        if c.offset < c.length { return body }
+    }
+    close_file(mut c)
+    let fd = std.os.from_raw(c.raw)
+    let ended = try std.sys.Net.shutdown_write(fd)
+    let _ = std.os.into_raw(move fd)
+    c.phase = if ended.is_ok() { .Lingering } else { .Gone }
+    c.since = now
+    body
+}

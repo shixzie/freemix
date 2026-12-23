@@ -1,0 +1,24 @@
+namespace freemix.live_web
+
+// The browser plays HLS itself. The PIN stays in the page's memory only, and is forgotten once refused,
+// so joining again never repeats a wrong guess.
+priv const PAGE_SCRIPT: str = "(()=>{const $=i=>document.getElementById(i),v=$('v'),f=$('f'),m=$('m'),need=document.body.dataset.pin==='1';let pin='',timer=0;const say=t=>{m.textContent=t};const later=s=>{clearTimeout(timer);timer=setTimeout(join,s*1000)};const ask=t=>{pin='';f.hidden=false;v.hidden=true;say(t);f.pin.focus()};async function join(){let r;try{r=await fetch('/v1/live/session',{method:'POST',body:'pin='+pin})}catch(e){say('No connection. Trying again…');return later(3)}if(r.status===204){f.hidden=true;v.hidden=false;say('');v.src='/live/index.m3u8';v.load();v.play().catch(()=>{});return}if(r.status===401){if(!need)return location.reload();return ask('That PIN is not right.')}if(r.status===429)return ask('Too many wrong PINs. Try again in '+(r.headers.get('Retry-After')||60)+' seconds.');say(await r.text()==='full'?'All viewer places are taken. Trying again…':'The stream is off. Trying again…');later(5)}v.addEventListener('error',()=>{say('Waiting for the stream…');later(2)});v.addEventListener('playing',()=>say(''));f.addEventListener('submit',e=>{e.preventDefault();pin=f.pin.value;join()});if(!v.canPlayType('application/vnd.apple.mpegurl')){f.hidden=true;say('This browser cannot play the stream. Open this page in Safari, on a phone, or in a current Chrome or Edge.');return}if(need)ask('Enter the PIN to watch.');else join()})()"
+
+priv const PAGE_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;gap:1rem;padding:1rem}video{width:100%;max-height:85vh;background:#000}[hidden]{display:none}form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}input,button{font:inherit;min-height:2.8rem;padding:.5rem .8rem;border-radius:.5rem;border:1px solid #39465d}button{background:#85dfff;color:#0b1019;border:0;font-weight:600}"
+
+priv fn viewer_page(pin: bool) -> str {
+    let flag = if pin { "1" } else { "0" }
+    let s = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Live</title><style>"
+    s.push(PAGE_STYLE)
+    s.push("</style></head><body data-pin=\"${flag}\"><video id=\"v\" controls autoplay muted playsinline hidden></video><form id=\"f\" hidden><label for=\"pin\">PIN</label><input id=\"pin\" name=\"pin\" inputmode=\"numeric\" pattern=\"[0-9]*\" maxlength=\"12\" autocomplete=\"off\"><button>Watch</button></form><p id=\"m\" role=\"status\"></p><noscript>Turn on JavaScript to watch.</noscript><script>")
+    s.push(PAGE_SCRIPT)
+    s.push("</script></body></html>")
+    s
+}
+
+/// Allows exactly the page's own script and style, by hash.
+priv fn page_headers() -> str {
+    let js = std.enc.base64_str(std.crypto.sha256(PAGE_SCRIPT), .Standard)
+    let css = std.enc.base64_str(std.crypto.sha256(PAGE_STYLE), .Standard)
+    "Content-Security-Policy: default-src 'none'; script-src 'sha256-${js}'; style-src 'sha256-${css}'; media-src 'self' blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+}

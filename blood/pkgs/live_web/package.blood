@@ -1,0 +1,6 @@
+/// `freemix.live_web`: a bounded, polled HTTP listener for local HLS outputs and LiveLAN viewers.
+/// `getpeername` goes through std's libc service, so this package names no symbols itself.
+Package {
+    name: "freemix.live_web"
+    ffi: Ffi {}
+}
