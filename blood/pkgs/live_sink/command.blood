@@ -69,6 +69,14 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
             if window == 0 { add(mut args, ["-hls_playlist_type", "event"]) }
             add(mut args, ["-hls_segment_type", "mpegts", "-hls_segment_filename", "seg-%06d.ts", "index.m3u8"])
         }
+        .Cmaf { .. } => {
+            add(mut args, [
+                "-f", "hls", "-hls_time", "1", "-hls_list_size", "6", "-hls_delete_threshold", "2",
+                "-hls_flags", "independent_segments+temp_file+delete_segments",
+                "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4",
+                "-hls_segment_filename", "seg-%06d.m4s", "index.m3u8",
+            ])
+        }
         .Rtmp { url, ca_file, .. } => {
             add(mut args, ["-rtmp_app", rtmp_app(url)?, "-flvflags", "no_duration_filesize"])
             if url.starts_with("rtmps://") {

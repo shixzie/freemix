@@ -80,8 +80,10 @@ priv fn tool(program: str, args: Vec<str>) -> Vec<u8>
 
 priv fn text_of(bytes: Vec<u8>) -> str { std.text.from_utf8_lossy(bytes.view_of()) }
 
-priv fn has_ffmpeg() -> bool needs { Sinks } {
-    (try Sinks.probe()) is .Ok(_)
+priv fn has_ffmpeg() -> bool needs { Sinks, std.sys.Env, std.test.Asserts } {
+    let found = (try Sinks.probe()) is .Ok(_)
+    assert found || std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+    found
 }
 
 priv fn decoded_video(path: str) -> Vec<u8> needs { freemix.process.Processes } fails { freemix.process.ProcError } {
@@ -211,6 +213,27 @@ test "segments and HLS split on keyframes in a new directory" {
         assert decoded_video("${hls}/index.m3u8")?.len() == 75 * 64 * 48 * 3
         assert std.sys.Fs.read_text("${hls}/index.m3u8")?.contains("#EXT-X-ENDLIST")
         assert (try Sinks.open(spec_for(.Hls { dir: hls, seconds: 1, window: 0 }))) is .Err(.Exists { .. })
+    } } }
+}
+
+test "LiveLAN keeps its fragmented MP4 private and publishes a sliding playlist" {
+    provide { HostRig } { provide { freemix.process.Processes.Posix } { provide { Sinks.Live(SinkConfig {}) } {
+        if !has_ffmpeg() { return }
+        let tmp = std.test.TempDir.with_prefix("fmviewer")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = "${std.test.TempDir.path(tmp)}/media"
+        let spec = spec_for(.Cmaf { dir: dir.clone() })
+        let handle = Sinks.open(spec)?
+        assert (std.sys.Fs.stat(dir)?.mode & 0o777) == 0o700
+        assert (try Sinks.open(spec)) is .Err(.Exists { .. })
+        for n in 0..300 { assert send(handle, n, 1)? }
+        Sinks.stop(handle)?
+        assert finish(handle)?.status.phase == .Finished
+        let playlist = std.sys.Fs.read_text("${dir}/index.m3u8")?
+        assert playlist.contains("#EXT-X-MAP:URI=\"init.mp4\"") && playlist.contains("#EXT-X-ENDLIST")
+        assert playlist.contains("seg-000009.m4s") && !playlist.contains("seg-000003.m4s")
+        assert !std.sys.Fs.exists("${dir}/seg-000000.m4s")?
+        assert decoded_video("${dir}/index.m3u8")?.len() > 120 * 64 * 48 * 3
     } } }
 }
 

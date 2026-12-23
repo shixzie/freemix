@@ -128,6 +128,10 @@ priv fn reserve(target: SinkTarget, mut made: Vec<Output>) needs { std.sys.Fs } 
             std.sys.Fs.create_dir_mode(dir, 493)?
             made.push(Output { path: dir.clone(), is_dir: true })
         }
+        .Cmaf { dir } => {
+            std.sys.Fs.create_dir_mode(dir, 0o700)?
+            made.push(Output { path: dir.clone(), is_dir: true })
+        }
         _ => (),
     }
 }
@@ -136,6 +140,7 @@ priv fn working_dir(target: SinkTarget) -> Option<str> {
     match target {
         .Segments { dir, .. } => .Some(dir.clone()),
         .Hls { dir, .. } => .Some(dir.clone()),
+        .Cmaf { dir } => .Some(dir.clone()),
         _ => .None,
     }
 }

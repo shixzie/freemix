@@ -29,6 +29,8 @@ priv struct Conn {
     length: u64
     /// The HLS target being served.
     target: str
+    keep_alive: bool = false
+    served: u64 = 0
 }
 
 priv fn new_conn(raw: i32, lan: bool, peer: std.sys.IpAddr, now: u64) -> Conn {
@@ -78,9 +80,9 @@ priv fn socket_ip(raw: i32, peer: bool) -> Option<std.sys.IpAddr> needs { std.os
 
 priv fn reason(status: u64) -> str {
     match status {
-        200 => "OK", 204 => "No Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
+        200 => "OK", 204 => "No Content", 206 => "Partial Content", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
         404 => "Not Found", 405 => "Method Not Allowed", 408 => "Request Timeout", 411 => "Length Required",
-        413 => "Content Too Large", 421 => "Misdirected Request", 429 => "Too Many Requests",
+        413 => "Content Too Large", 416 => "Range Not Satisfiable", 421 => "Misdirected Request", 429 => "Too Many Requests",
         431 => "Request Header Fields Too Large", _ => "Service Unavailable",
     }
 }
@@ -91,7 +93,8 @@ priv fn head(mut c: Conn, status: u64, kind: str, length: u64, extra: str, now: 
     c.tx.push_str("HTTP/1.1 ${status} ${reason(status)}\r\n")
     if kind.len() > 0 { c.tx.push_str("Content-Type: ${kind}\r\n") }
     if status != 204 { c.tx.push_str("Content-Length: ${length}\r\n") }
-    c.tx.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n${extra}\r\n")
+    let mode = if c.keep_alive { "keep-alive" } else { "close" }
+    c.tx.push_str("Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: ${mode}\r\n${extra}\r\n")
     c.phase = .Sending
     c.since = now
     c.progress = now
@@ -146,7 +149,7 @@ priv fn open_media(root: Root, rung: Option<str>, leaf: str) -> Option<(i32, u64
     }
 }
 
-priv fn serve(mut c: Conn, root: Root, rung: Option<str>, leaf: str, kind: str, only_head: bool, now: u64)
+priv fn serve(mut c: Conn, root: Root, rung: Option<str>, leaf: str, kind: str, request: Request, now: u64)
     needs { std.sys.Fs } {
     let .Some((file, length)) = open_media(root, rung, leaf) else {
         // Not published yet, or already rotated out.
@@ -155,8 +158,22 @@ priv fn serve(mut c: Conn, root: Root, rung: Option<str>, leaf: str, kind: str, 
     }
     c.file = file
     c.length = length
-    if only_head { close_file(mut c) }
-    head(mut c, 200, kind, length, "", now)
+    if request.method == "HEAD" { close_file(mut c) }
+    let status = 200u64
+    let extra = "Accept-Ranges: bytes\r\n"
+    if request.range is .Some(value) && value.starts_with("bytes=") {
+        let .Some((start, end)) = byte_range(value, length) else {
+            close_file(mut c)
+            reply(mut c, 416, "", "Content-Range: bytes */${length}\r\n", now)
+            return
+        }
+        c.offset = start
+        c.length = end
+        status = 206
+        extra.push("Content-Range: bytes ${start}-${end - 1}/${length}\r\n")
+    }
+    c.keep_alive = request.keep_alive && c.served < 15
+    head(mut c, status, kind, c.length - c.offset, extra, now)
 }
 
 /// Sends what the socket takes, up to `budget` body bytes. Returns the body bytes sent.
@@ -200,6 +217,19 @@ priv fn send(mut c: Conn, budget: u64, now: u64) -> u64 needs { std.sys.Net, std
         if c.offset < c.length { return body }
     }
     close_file(mut c)
+    if c.keep_alive {
+        c.served += 1
+        c.keep_alive = false
+        c.phase = .Reading
+        c.tx.clear()
+        c.sent = 0
+        c.offset = 0
+        c.length = 0
+        c.target = ""
+        c.since = now
+        c.progress = now
+        return body
+    }
     let fd = std.os.from_raw(c.raw)
     let ended = try std.sys.Net.shutdown_write(fd)
     let _ = std.os.into_raw(move fd)

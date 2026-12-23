@@ -1,8 +1,140 @@
 namespace freemix.live_web
 
-// The browser plays HLS itself. The PIN stays in the page's memory only, and is forgotten once refused,
-// so joining again never repeats a wrong guess.
-priv const PAGE_SCRIPT: str = "(()=>{const $=i=>document.getElementById(i),v=$('v'),f=$('f'),m=$('m'),need=document.body.dataset.pin==='1';let pin='',timer=0;const say=t=>{m.textContent=t};const later=s=>{clearTimeout(timer);timer=setTimeout(join,s*1000)};const ask=t=>{pin='';f.hidden=false;v.hidden=true;say(t);f.pin.focus()};async function join(){let r;try{r=await fetch('/v1/live/session',{method:'POST',body:'pin='+pin})}catch(e){say('No connection. Trying again…');return later(3)}if(r.status===204){f.hidden=true;v.hidden=false;say('');v.src='/live/index.m3u8';v.load();v.play().catch(()=>{});return}if(r.status===401){if(!need)return location.reload();return ask('That PIN is not right.')}if(r.status===429)return ask('Too many wrong PINs. Try again in '+(r.headers.get('Retry-After')||60)+' seconds.');say(await r.text()==='full'?'All viewer places are taken. Trying again…':'The stream is off. Trying again…');later(5)}v.addEventListener('error',()=>{say('Waiting for the stream…');later(2)});v.addEventListener('playing',()=>say(''));f.addEventListener('submit',e=>{e.preventDefault();pin=f.pin.value;join()});if(!v.canPlayType('application/vnd.apple.mpegurl')){f.hidden=true;say('This browser cannot play the stream. Open this page in Safari, on a phone, or in a current Chrome or Edge.');return}if(need)ask('Enter the PIN to watch.');else join()})()"
+// The viewer accepts only our own single-rendition playlist. Each playback
+// attempt owns its fetches, SourceBuffer and object URL. No CDN or saved PIN.
+priv const PAGE_SCRIPT: str = r##"
+(()=>{
+  const v=document.getElementById('v'), f=document.getElementById('f');
+  const say=t=>document.getElementById('m').textContent=t;
+  const native=!!v.canPlayType('application/vnd.apple.mpegurl');
+  const need=document.body.dataset.pin==='1';
+  let pin='', timer, active, url;
+  function stop(){
+    clearTimeout(timer);
+    if(active) active.abort();
+    v.onerror=null;
+    v.removeAttribute('src');
+    v.load();
+    if(url) URL.revokeObjectURL(url);
+    url=null;
+  }
+  function retry(message,seconds){
+    stop();
+    say(message);
+    timer=setTimeout(join,seconds*1000);
+  }
+  function ask(message){
+    stop();
+    pin='';
+    f.pin.value='';
+    f.hidden=false;
+    v.hidden=true;
+    say(message);
+    f.pin.focus();
+  }
+  function once(target,event,signal){
+    return new Promise((ok,bad)=>{
+      const done=e=>{
+        target.removeEventListener(event,done);
+        target.removeEventListener('error',done);
+        signal.removeEventListener('abort',done);
+        if(e.type===event) ok(); else bad();
+      };
+      signal.addEventListener('abort',done);
+      target.addEventListener(event,done);
+      target.addEventListener('error',done);
+    });
+  }
+  async function mse(signal){
+    const source=new MediaSource();
+    const ready=once(source,'sourceopen',signal);
+    v.src=url=URL.createObjectURL(source);
+    await ready;
+    const get=async name=>{
+      const r=await fetch('/live/'+name,{signal,cache:'no-store'});
+      if(r.status===404) return null;
+      if(!r.ok) throw Error();
+      return r;
+    };
+    const init=new Uint8Array(await (await get('init.mp4')).arrayBuffer());
+    // AVC profile, compatibility and level are in the AVCDecoderConfigurationRecord.
+    const i=init.findIndex((b,i)=>b===97 && init[i+1]===118 && init[i+2]===99 &&
+      init[i+3]===67 && init[i+4]===1 && i+7<init.length);
+    if(i<0) throw Error();
+    const profile=Array.from(init.slice(i+5,i+8),b=>b.toString(16).padStart(2,'0')).join('');
+    const mime='video/mp4; codecs="avc1.'+profile+',mp4a.40.2"';
+    if(!MediaSource.isTypeSupported(mime)){
+      stop();
+      say('This browser cannot play the H.264 and AAC stream.');
+      return;
+    }
+    const buffer=source.addSourceBuffer(mime);
+    const append=data=>{
+      buffer.appendBuffer(data);
+      return once(buffer,'updateend',signal);
+    };
+    await append(init);
+    let next=-1, stalled=0, first=true;
+    while(!signal.aborted){
+      const r=await get('index.m3u8');
+      const lines=r ? (await r.text()).split(/\r?\n/).filter(x=>/^seg-[0-9]{6,10}\.m4s$/.test(x)) : [];
+      const before=next;
+      for(const name of lines.slice(-3)){
+        const n=Number(name.slice(4,-4));
+        if(n<next) continue;
+        const segment=await get(name);
+        if(!segment) continue;
+        await append(await segment.arrayBuffer());
+        next=n+1;
+        if(!buffer.buffered.length) continue;
+        const last=buffer.buffered.length-1, start=buffer.buffered.start(last), end=buffer.buffered.end(last);
+        if(first || v.currentTime<start || end-v.currentTime>7) v.currentTime=Math.max(start,end-2);
+        if(first){ first=false; v.play().catch(()=>{}); }
+        if(end-buffer.buffered.start(0)>30){
+          buffer.remove(0,end-15);
+          await once(buffer,'updateend',signal);
+        }
+      }
+      stalled=next===before ? stalled+1 : 0;
+      if(stalled>=20) throw Error();
+      await new Promise(ok=>setTimeout(ok,500));
+    }
+  }
+  async function join(){
+    stop();
+    const signal=(active=new AbortController()).signal;
+    try{
+      const r=await fetch('/v1/live/session',{method:'POST',body:'pin='+pin,signal});
+      if(signal.aborted) return;
+      if(r.status===401){
+        if(!need) return location.reload();
+        return ask('That PIN is not right.');
+      }
+      if(r.status===429) return ask('Too many wrong PINs. Try again in '+(r.headers.get('Retry-After')||60)+' seconds.');
+      if(r.status!==204){
+        const full=(await r.text())==='full';
+        if(!signal.aborted) retry(full?'All viewer places are taken. Trying again…':'The stream is off. Trying again…',5);
+        return;
+      }
+      f.hidden=true;
+      v.hidden=false;
+      say('Waiting for the stream…');
+      v.onerror=()=>retry('Waiting for the stream…',2);
+      if(native){
+        v.src='/live/index.m3u8';
+        v.play().catch(()=>{if(!signal.aborted) say('Press play to watch.');});
+      }else await mse(signal);
+    }catch(e){
+      if(!signal.aborted) retry('Waiting for the stream…',2);
+    }
+  }
+  v.onplaying=()=>say('');
+  f.onsubmit=e=>{e.preventDefault();pin=f.pin.value;f.pin.value='';join();};
+  if(!native && !window.MediaSource) say('This browser cannot play the stream. Try Safari or a browser with Media Source Extensions.');
+  else if(need) ask('Enter the PIN to watch.');
+  else join();
+})();
+"##
 
 priv const PAGE_STYLE: str = "*{box-sizing:border-box}html{color-scheme:dark;font:100%/1.5 system-ui,sans-serif;background:#0b1019;color:#f2f6ff}body{margin:0;min-height:100vh;display:grid;place-content:center;justify-items:center;gap:1rem;padding:1rem}video{width:100%;max-height:85vh;background:#000}[hidden]{display:none}form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:center}input,button{font:inherit;min-height:2.8rem;padding:.5rem .8rem;border-radius:.5rem;border:1px solid #39465d}button{background:#85dfff;color:#0b1019;border:0;font-weight:600}"
 
@@ -20,5 +152,5 @@ priv fn viewer_page(pin: bool) -> str {
 priv fn page_headers() -> str {
     let js = std.enc.base64_str(std.crypto.sha256(PAGE_SCRIPT), .Standard)
     let css = std.enc.base64_str(std.crypto.sha256(PAGE_STYLE), .Standard)
-    "Content-Security-Policy: default-src 'none'; script-src 'sha256-${js}'; style-src 'sha256-${css}'; media-src 'self' blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
+    "Content-Security-Policy: default-src 'none'; script-src 'sha256-${js}'; style-src 'sha256-${css}'; media-src 'self' blob:; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n"
 }

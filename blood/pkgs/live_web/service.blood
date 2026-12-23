@@ -304,7 +304,7 @@ priv fn route_hls(mut c: Conn, routes: Vec<Route>, token: WebSecret, r: Request,
             if media_type(leaf) is .Some(kind) {
                 if root_of(routes, target) is .Some(root) {
                     c.target = target.clone()
-                    serve(mut c, root, rung, leaf, kind, r.method == "HEAD", now)
+                    serve(mut c, root, rung, leaf, kind, r, now)
                     return
                 }
             }
@@ -352,7 +352,7 @@ priv fn route_lan(mut c: Conn, mut v: Viewers, r: Request, now: u64) needs { std
         }
     } else if std.text.starts_with(path, "/live/") {
         let leaf = path[6..path.len()].clone()
-        let .Some(kind) = media_type(leaf) else {
+        let .Some(kind) = viewer_media_type(leaf) else {
             reply(mut c, 404, "", "", now)
             return
         }
@@ -361,7 +361,7 @@ priv fn route_lan(mut c: Conn, mut v: Viewers, r: Request, now: u64) needs { std
             return
         }
         match viewers_admit(mut v, r.session, now) {
-            .Ok(root) => serve(mut c, root, .None, leaf, kind, r.method == "HEAD", now),
+            .Ok(root) => serve(mut c, root, .None, leaf, kind, r, now),
             .Err(why) => refuse(mut c, why, now),
         }
     } else {

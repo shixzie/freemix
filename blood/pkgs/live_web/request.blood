@@ -14,6 +14,8 @@ priv struct Request {
     bearer: Option<str>
     session: Option<str>
     body: str
+    range: Option<str> = .None
+    keep_alive: bool = false
 }
 
 @derive(Eq, Show)
@@ -109,6 +111,9 @@ priv fn parse_request(rx: std.bytes.Bytes) -> Parsed {
     let hosts: u64 = 0
     let headers: u64 = 0
     let length: Option<u64> = .None
+    let connection: Option<str> = .None
+    let conditional = false
+    let authorization = false
     let at = line_end + 2
     while at < end {
         headers += 1
@@ -134,10 +139,23 @@ priv fn parse_request(rx: std.bytes.Bytes) -> Parsed {
                 length = .Some(std.num.parse_u64(value) ?? 0)
             }
             "transfer-encoding" => return refused(411),
-            "origin" => r.origin = .Some(value),
+            "origin" => {
+                if r.origin is .Some(_) { return refused(400) }
+                r.origin = .Some(value)
+            },
+            "range" => {
+                if r.range is .Some(_) { return refused(400) }
+                r.range = .Some(value)
+            },
+            "if-range" => conditional = true,
+            "connection" => {
+                if connection is .Some(_) { return refused(400) }
+                connection = .Some(std.text.lower(value))
+            },
             "cookie" => if r.session is .None { r.session = session_cookie(value) },
             "authorization" => {
-                if r.bearer is .Some(_) { return refused(400) }
+                if authorization { return refused(400) }
+                authorization = true
                 if value.len() > 7 && std.text.lower(value[0..7]) == "bearer " {
                     r.bearer = .Some(std.text.trim(value[7..value.len()]))
                 }
@@ -151,7 +169,34 @@ priv fn parse_request(rx: std.bytes.Bytes) -> Parsed {
     if want > MAX_BODY_BYTES { return refused(413) }
     if rx.len() < end + 4 + want { return .Incomplete }
     r.body = head[end + 4..end + 4 + want].clone()
+    // We do not send validators. An If-Range condition cannot match.
+    if conditional || r.method != "GET" { r.range = .None }
+    // Reuse only complete, non-pipelined requests. A new request must
+    // supply credentials and pass the same routing checks all over again.
+    r.keep_alive = version == "HTTP/1.1" && connection == .Some("keep-alive") && rx.len() == end + 4 + want
     Parsed.Ready { request: r }
+}
+
+/// One inclusive HTTP byte range, returned as a half-open file interval.
+/// Refuse multipart responses and ranges outside the file.
+priv fn byte_range(value: str, length: u64) -> Option<(u64, u64)> {
+    if length == 0 || value.len() > 47 || !value.starts_with("bytes=") { return .None }
+    let dash = std.text.find_from(value, "-", 6) ?? value.len()
+    if dash >= value.len() { return .None }
+    let first = value[6..dash].clone()
+    let last = value[dash + 1..].clone()
+    if !digits(first) || !digits(last) { return .None }
+    if first.is_empty() {
+        let n = std.num.parse_u64(last) ?? 0
+        if n == 0 { return .None }
+        return .Some((length.saturating_sub(n), length))
+    }
+    let start = std.num.parse_u64(first) ?? length
+    if start >= length { return .None }
+    if last.is_empty() { return .Some((start, length)) }
+    let end = std.num.parse_u64(last) catch { _ => return .None }
+    if end < start { return .None }
+    .Some((start, std.num.min(length, end.saturating_add(1))))
 }
 
 /// The PIN of a `pin=<digits>` body, empty when none was typed.
@@ -171,6 +216,15 @@ priv fn media_type(leaf: str) -> Option<str> {
     let to = leaf.len() - 3
     if to < from + least || to > from + 10 || !digits(leaf[from..to]) { return .None }
     .Some("video/mp2t")
+}
+
+/// Only the private viewer encoder writes fragmented MP4. The public HLS
+/// listener never serves an arbitrary MP4 dropped into an output directory.
+priv fn viewer_media_type(leaf: str) -> Option<str> {
+    if leaf == "init.mp4" { return .Some("video/mp4") }
+    if leaf.starts_with("seg-") && leaf.ends_with(".m4s") && leaf.len() >= 14 && leaf.len() <= 18 &&
+        digits(leaf[4..leaf.len() - 4]) { return .Some("video/iso.segment") }
+    media_type(leaf)
 }
 
 /// `leaf`, or `<rung>/leaf` with a rung of 0 to 7 (one rendition of a bitrate ladder).

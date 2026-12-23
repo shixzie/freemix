@@ -163,7 +163,7 @@ priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkEr
     match spec.target {
         .File { .. } => require(caps.files, "file output")?,
         .Segments { .. } => require(caps.files && caps.segments, "segmented output")?,
-        .Hls { .. } => require(caps.files && caps.hls, "HLS output")?,
+        .Hls { .. } | .Cmaf { .. } => require(caps.files && caps.hls, "HLS output")?,
         .Rtmp { url, .. } => if url.starts_with("rtmps://") {
             require(caps.rtmps, "RTMPS output")?
         } else {

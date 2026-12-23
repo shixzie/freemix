@@ -98,6 +98,40 @@ test "token-guarded HLS serves only published names in approved directories" {
     }
 }
 
+test "ranges and bounded socket reuse recheck credentials on every media request" {
+    provide { std.sys.Net.Live, std.os.Libc, std.sys.MemFs, std.sys.Random.Live, LiveWeb.Live(both()) } {
+        std.sys.Fs.make_dir_all("/media")?
+        std.sys.write_text("/media/init.mp4", "1234567890")?
+        let at = LiveWeb.open()?.live_lan
+        defer LiveWeb.close()
+        LiveWeb.set_access(on("", 1))?
+        LiveWeb.set_media(.Some("/media"))?
+        let auth = cookie(ask(at, join("", ""), 0)?)
+        let p = "/live/init.mp4"
+        let raw = dial(at, get(p, "${auth}Connection: Keep-Alive\r\nRange: bytes=2-5\r\n"))?
+        let got = std.bytes.Bytes.new()
+        for _ in 0..100_000 {
+            let _ = LiveWeb.poll_once(0)
+            if receive(raw, mut got, 4096) is .None { break }
+            if head_end(got.view_of()) is .Some(at) && got.len() == at + 8 { break }
+        }
+        let first = got.to_str_ascii()?
+        assert code(first) == "206"
+        assert first.contains("Connection: keep-alive\r\n")
+        assert first.contains("Content-Range: bytes 2-5/10\r\n")
+        assert first.ends_with("\r\n\r\n3456")
+        assert LiveWeb.status(0).live_lan_bytes == 4
+        let fd = std.os.from_raw(raw)
+        let _ = try std.sys.Net.send(fd, get(p, ""))
+        let second = answer(std.os.into_raw(move fd), 1)
+        assert code(second.to_str_ascii()?) == "401"
+        let invalid = ask(at, get(p, "${auth}Range: bytes=10-\r\n"), 1)?
+        assert code(invalid) == "416" && invalid.contains("Content-Range: bytes */10\r\n")
+        let all = ask(at, get(p, "${auth}Range: bytes=-5\r\nIf-Range: foo\r\n"), 1)?
+        assert code(all) == "200" && all.ends_with("1234567890")
+    }
+}
+
 test "LiveLAN page, PIN session, media, limits and revocation" {
     provide { std.sys.Net.Live, std.os.Libc, std.sys.MemFs, std.sys.Random.Live, LiveWeb.Live(both()) } {
         std.sys.Fs.make_dir_all("/cast/1")?
