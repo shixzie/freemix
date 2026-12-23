@@ -88,6 +88,34 @@ pub fn TitleAssets.empty() -> TitleAssets {
     TitleAssets { images: [], fonts: [] }
 }
 
+/// Install an independently decoded set without replacing resources another
+/// title is using. Count the union before moving even one image or face.
+pub fn TitleAssets.extend_missing(mut assets: TitleAssets, move incoming: TitleAssets) fails { TitleAssetError } {
+    let bytes = 0u64
+    let images = assets.images.len()
+    let fonts = assets.fonts.len()
+    for item in assets.images { bytes += item.picture.rgba.len() }
+    for item in incoming.images {
+        if assets.image_index(item.asset).is_some() { continue }
+        images += 1
+        bytes += item.picture.rgba.len()
+    }
+    if images > MAX_TITLE_IMAGES { fail TitleAssetError.TooManyImages }
+    if bytes > MAX_TITLE_IMAGE_BYTES { fail TitleAssetError.ImageBudget { bytes } }
+    for item in incoming.fonts {
+        if !(assets.fonts.any { f => f.family == item.family && f.weight == item.weight }) { fonts += 1 }
+    }
+    if fonts > MAX_TITLE_FONTS { fail TitleAssetError.TooManyFonts }
+    for image in move incoming.images {
+        if assets.image_index(image.asset).is_none() { assets.images.push(move image) }
+    }
+    for face in move incoming.fonts {
+        if !(assets.fonts.any { f => f.family == face.family && f.weight == face.weight }) {
+            assets.fonts.push(move face)
+        }
+    }
+}
+
 /// Adds the pixels for `asset`, replacing any earlier ones.
 pub fn TitleAssets.add_image(mut assets: TitleAssets, asset: str, move picture: TitleImage) fails { TitleAssetError } {
     if asset.trim().is_empty() { fail TitleAssetError.EmptyName }

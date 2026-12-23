@@ -1,0 +1,270 @@
+namespace freemixd_main
+
+// Only memory-backed assets and inert descriptors. No polling, host
+// subprocess, live capture device, network, or storage service.
+priv bundle InputTestHost = {
+    std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty,
+    freemix.process.Processes.Unavailable, freemix.devices.Displays, InputQueue.Live,
+}
+
+priv fn with_input(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand)
+    -> freemix.engine.ShowState needs { std.test.Asserts } {
+    let result = freemix.engine.step(show, command)
+    assert result.accepted()
+    move result.show
+}
+
+priv fn pending_request() -> InputRequest needs { InputQueue } fails { MediaError } {
+    if InputQueue.idle() { fail MediaError { message: "no request was dispatched" } }
+    let .Some(item) = InputQueue.next() else { fail MediaError { message: "queue unexpectedly closed" } }
+    move item
+}
+
+priv fn admit_edits(mut live: MediaState, mut show: freemix.engine.ShowState, template: freemix.model.Project)
+    needs { InputQueue, freemix.live_source.Sources, freemix.process.Processes, freemix.devices.Displays, std.sys.Fs } {
+    let p = freemix.control.project_from_show(template, show)
+    if reconcile_inputs(mut live, show, p) is .Some(answer) { activate_input(mut show, answer) }
+}
+
+priv fn test_roster(p: freemix.model.Project) -> MediaState fails { MediaError } {
+    let live = new_media()
+    live.native = true
+    live.roster.canvas = .Some(native_canvas(p)?)
+    live.roster.root = "show"
+    move live
+}
+
+test "input preparation: the worker drains one ticket at a time and shuts down blocked on an empty queue" {
+    provide { InputTestHost, std.tasks.PoolTasks } {
+        let p = default_demo_project()?
+        let request = InputRequest {
+            ticket: InputTicket { input: p.inputs[2].id, generation: 45 },
+            root: "show", canvas: native_canvas(p)?, format: p.settings.video,
+            source: .Media { asset_uri: "asset://missing.mov", playback: freemix.model.MediaPlaybackSettings {} },
+        }
+        assert InputQueue.offer(request.clone())
+        assert !InputQueue.offer(request.clone()) && InputQueue.take(false).is_none()
+        let (one, sent, two, joined) = scope {
+            let worker = fork { provide { std.sys.Env.Empty } { input_worker() } }
+            let one = InputQueue.take(true)
+            request.ticket.generation += 1
+            let sent = InputQueue.offer(request.clone())
+            let two = InputQueue.take(sent)
+            InputQueue.close()
+            (one, sent, two, std.tasks.Task.join(move worker))
+        }
+        assert joined.is_ok() && sent && !InputQueue.offer(request.clone())
+        assert one is .Some(a) && a.ticket.generation == 45 && a.result is .Err(.SourceMissing)
+        assert two is .Some(b) && b.ticket == request.ticket && b.result is .Err(.SourceMissing)
+    }
+}
+
+test "input preparation: missing movies boot offline, closed assets stay unopened and unsafe links still fail" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        let cfg = freemix.daemon_arguments.DaemonConfig.new("show")
+        p.inputs[0].kind = .Media { asset_uri: "asset://private.mov", playback: freemix.model.MediaPlaybackSettings {} }
+        p.inputs[2].kind = .Media { asset_uri: "asset://linked.mp4", playback: freemix.model.MediaPlaybackSettings {} }
+        p.input_lifecycle[2].lifecycle.closed = true
+        std.sys.Fs.make_dir_all("show/assets")?
+        std.sys.Fs.symlink("target", "show/assets/linked.mp4")?
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        prepare_inputs(mut live, mut show, p, cfg)?
+        let report = describe_media(live)
+        assert report.inputs.len() == 1 && report.inputs[0].offline == .Some(.SourceMissing)
+        assert !std.json.encode(report).contains("private") && show.media.is_empty()
+        assert freemix.live_source.Sources.list().is_empty() && InputQueue.idle()
+        let frame = freemix.live_video.render(mut live.video, show, p, live.frames, .Program, 64, 32)?
+        assert frame.data[0] == 0 && frame.data[3] == 255
+        p.input_lifecycle[2].lifecycle.closed = false
+        let unsafe = freemix.engine.from_project(p)?
+        let next = new_media()
+        assert (try prepare_inputs(mut next, mut unsafe, p, cfg)) is .Err(error) && error.unsafe_asset
+    }
+}
+
+test "input preparation: an old still queued before close or undo cannot reappear under the reused ID" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let input = freemix.types.InputId { value: 20 }
+        let a = image.png_encode(image.Image { w: 2, h: 1, pixels: [220, 0, 0, 255, 220, 0, 0, 255] })?
+        let b = image.png_encode(image.Image { w: 2, h: 1, pixels: [0, 0, 190, 255, 0, 0, 190, 255] })?
+        std.sys.Fs.make_dir_all("show/assets")?
+        std.sys.Fs.write_atomic("show/assets/first.png", a.view_of())?
+        std.sys.Fs.write_atomic("show/assets/second.png", b.view_of())?
+        let add = freemix.engine.EngineCommand.Catalogue { edit: .Create { input, name: "Slate",
+            source: .Image { config: freemix.model.ImageInputConfig { asset_uri: "asset://first.png" } } } }
+        show = with_input(show, add)
+        admit_edits(mut live, mut show, p)
+        assert live.inactive_inputs.len() == 1 && !InputQueue.idle()
+        let job = pending_request()?
+        let ready = complete_preparation(job)
+        assert ready.result.is_ok() && !InputQueue.offer(job.clone())
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+        show = with_input(show, .Undo { expected_edit: .None })
+        admit_edits(mut live, mut show, p)
+        assert !InputQueue.current(job.ticket) && live.frames.is_empty()
+        assert InputQueue.finish(move ready)
+        admit_edits(mut live, mut show, p)
+        assert live.frames.is_empty() && live.inactive_inputs.len() == 1
+        assert !InputQueue.idle()
+        let retry = pending_request()?
+        assert retry.ticket.generation != job.ticket.generation
+        assert InputQueue.finish(complete_preparation(retry))
+        admit_edits(mut live, mut show, p)
+        assert live.frames.len() == 1 && live.frames[0].frame.data[0] == 220
+        assert live.inactive_inputs.is_empty() && live.roster.stills.len() == 1
+        show = with_input(show, .Catalogue { edit: .Replace { input, source: .Image {
+            config: freemix.model.ImageInputConfig { asset_uri: "asset://second.png" } } } })
+        admit_edits(mut live, mut show, p)
+        assert live.frames.is_empty() && live.roster.stills.is_empty()
+        assert !InputQueue.idle()
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        admit_edits(mut live, mut show, p)
+        assert live.frames[0].frame.data[2] == 190
+        show = with_input(show, .Undo { expected_edit: .None })
+        admit_edits(mut live, mut show, p)
+        assert !InputQueue.idle()
+        let delayed = complete_preparation(pending_request()?)
+        show = with_input(show, .RemoveInput { input })
+        show = with_input(show, .AddInput { input, name: "New", source: .Bars })
+        assert InputQueue.finish(move delayed)
+        admit_edits(mut live, mut show, p)
+        assert live.frames.is_empty() && live.roster.stills.is_empty() && InputQueue.idle()
+        assert live.inactive_inputs.is_empty() && live.roster.owners.is_empty()
+        InputQueue.close()
+        assert !InputQueue.idle() && InputQueue.next().is_none()
+    }
+}
+
+test "input preparation: an asynchronous list installs both bounded readers and removes both on close" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = test_list_project()?
+        for item in mut p.media_lists[0].list.items { item.mark_in = 0; item.mark_out = .None }
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let input = freemix.types.InputId { value: 15 }
+        show = with_input(show, .Catalogue { edit: .Duplicate { input, source: p.inputs[0].id, name: .None } })
+        std.sys.Fs.make_dir_all("show/assets")?
+        std.sys.Fs.write_atomic("show/assets/a.mkv", b"a")?
+        std.sys.Fs.write_atomic("show/assets/b.mkv", b"b")?
+        // The original reader is already owned; only its new copy opens.
+        live.roster.owners.push(input_ticket(show.inputs[0]))
+        admit_edits(mut live, mut show, p)
+        let request = pending_request()?
+        assert request.ticket.input == input && request.list.is_some()
+        assert InputQueue.finish(complete_preparation(request))
+        admit_edits(mut live, mut show, p)
+        assert live.inactive_inputs.is_empty() && show.media_lists[1].provider
+        assert live.feeds.len() == 1 && freemix.live_source.Sources.list().len() == 2
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+        admit_edits(mut live, mut show, p)
+        assert live.feeds.is_empty() && freemix.live_source.Sources.list().is_empty()
+        assert !show.media_lists[1].provider
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: false } })
+        admit_edits(mut live, mut show, p)
+        let delayed = complete_preparation(pending_request()?)
+        std.sys.Fs.write_atomic("show/assets/a.mkv", b"x")?
+        assert InputQueue.finish(move delayed)
+        admit_edits(mut live, mut show, p)
+        assert live.inactive_inputs[0].offline == .Some(.SourceChanged)
+        assert live.feeds.is_empty() && !show.media_lists[1].provider
+        // Leave one free descriptor. The main reader opens, but the pre-roll
+        // cannot. Installation must roll the pair back without evicting others.
+        let borrowed: Vec<u64> = []
+        for _ in 1..freemix.live_source.MAX_SOURCES {
+            borrowed.push(freemix.live_source.Sources.open(freemix.live_source.SourceSpec {
+                input: .Clips { clips: [freemix.live_source.Clip { path: "other" }], repeat: false }, audio: true,
+            })?)
+        }
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: false } })
+        admit_edits(mut live, mut show, p)
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        admit_edits(mut live, mut show, p)
+        assert live.feeds.is_empty() && !show.media_lists[1].provider
+        assert live.inactive_inputs[0].offline.is_some()
+        assert freemix.live_source.Sources.list().len() == borrowed.len()
+        for handle in borrowed { freemix.live_source.Sources.close(handle)? }
+    }
+}
+
+test "input preparation: a closed network input can reopen only the exact source granted at startup" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "http://127.0.0.1:8765/private" } }
+        p.input_lifecycle[2].lifecycle.closed = true
+        let input = p.inputs[2].id
+        let config = freemix.daemon_arguments.DaemonConfig.new("show")
+        config.network_inputs = [input.value]
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        prepare_inputs(mut live, mut show, p, config)?
+        assert live.feeds.is_empty()
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: false } })
+        admit_edits(mut live, mut show, p)
+        assert live.feeds.len() == 1 && live.feeds[0].owner == show.inputs[2].generation
+        assert !std.json.encode(describe_media(live)).contains("private")
+        let old = live.feeds[0].handle
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+        show = with_input(show, .Undo { expected_edit: .None })
+        admit_edits(mut live, mut show, p)
+        assert live.feeds.len() == 1 && live.feeds[0].handle != old
+        assert (try freemix.live_source.Sources.status(old)).is_err()
+        // Exercise the second authorization check independently of the normal
+        // authority, which refuses this replacement before it reaches media.
+        show = with_input(show, .Catalogue { edit: .Replace { input,
+            source: .Network { config: freemix.model.NetworkStreamConfig { url: "http://127.0.0.1:8766/other" } } } })
+        admit_edits(mut live, mut show, p)
+        assert live.feeds.is_empty() && freemix.live_source.Sources.list().is_empty()
+        assert live.inactive_inputs.len() == 1 && live.inactive_inputs[0].offline.is_some()
+        assert InputQueue.idle()
+    }
+}
+
+test "input preparation: missing movie retries only on reopen and uses the latest hold at installation" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        let show = freemix.engine.from_project(p)?
+        let live = test_roster(p)?
+        let input = freemix.types.InputId { value: 20 }
+        show = with_input(show, .Catalogue { edit: .Import { items: [
+            freemix.engine.ImportItem { input, uri: "asset://private.mov" },
+        ] } })
+        admit_edits(mut live, mut show, p)
+        assert InputQueue.finish(complete_preparation(pending_request()?))
+        for _ in 0..4 { admit_edits(mut live, mut show, p) }
+        assert InputQueue.idle() && live.inactive_inputs[0].offline == .Some(.SourceMissing)
+        std.sys.Fs.make_dir_all("show/assets")?
+        let path = "show/assets/private.mov"
+        std.sys.Fs.write_atomic(path, b"sample")?
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: false } })
+        admit_edits(mut live, mut show, p)
+        let job = pending_request()?
+        let binding = MovieBinding { path, root: "show", uri: "asset://private.mov", canvas: job.canvas,
+            original: .Some(std.sys.Fs.lstat(path)?) }
+        let info = freemix.codec.parse_probe("{\"format\":{\"format_name\":\"mov\",\"duration\":\"1\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"avg_frame_rate\":\"30/1\",\"disposition\":{\"default\":1,\"attached_pic\":0}}]}", 4)?
+        let reply = InputResult { ticket: job.ticket, result: .Ok(.Movie { binding, info }) }
+        show = with_input(show, .SetInputLifecycle { edit: .SetPaused { input, paused: true } })
+        assert InputQueue.finish(move reply)
+        admit_edits(mut live, mut show, p)
+        assert show.media.len() == 1 && show.media[0].provider_clock && show.media[0].playback.state == .Playing
+        assert live.feeds.len() == 1 && live.feeds[0].paused && live.inactive_inputs.is_empty()
+        let handle = live.feeds[0].handle
+        assert freemix.live_source.Sources.status(handle)?.paused
+        show = with_input(show, .SetInputLifecycle { edit: .SetPaused { input, paused: false } })
+        let steps: Vec<MediaStep> = []
+        sync_reader(mut live.feeds[0], show, show.inputs[4], mut steps)?
+        assert !freemix.live_source.Sources.status(handle)?.paused
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input, closed: true } })
+        admit_edits(mut live, mut show, p)
+        assert show.media.is_empty() && live.feeds.is_empty() && freemix.live_source.Sources.list().is_empty()
+    }
+}

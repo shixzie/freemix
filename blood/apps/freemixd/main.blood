@@ -278,7 +278,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
     }
     track_displays(mut initial, options, core.project_template, displays)
     initial.replay = move session
-    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+    provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live } {
         if recording is .Some(c) {
             provide { freemix.live_replay.ReplayDesk.Live(c.clone()), MediaDriver.Connected, DaemonControlLayer(core, move initial) } {
                 // Only the worker moves off the main thread. All display,
@@ -316,6 +316,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+        std.sys.Process, std.sys.Env, InputQueue,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
@@ -323,8 +324,11 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     provide { ProgressQueue.Live } {
         scope {
             let writer = fork { progress_worker(root) }
+            let loader = fork { provide { std.sys.Env.Snapshot } { input_worker() } }
             let result = serve_sessions(options, server, timebase, gateway, delivery, displays)
+            InputQueue.close()
             ProgressQueue.close()
+            let _ = std.tasks.Task.join(move loader)
             let _ = std.tasks.Task.join(move writer)
             result
         }

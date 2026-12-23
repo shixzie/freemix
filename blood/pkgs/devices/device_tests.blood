@@ -1,5 +1,26 @@
 namespace freemix.devices
 
+test "input preparation: screen grants cannot move to a different rectangle or ordinal on reopen" {
+    let a = Device { kind: .Screen, backend: .CoreGraphics, key: "screen-A", label: "Stage",
+        source: "Capture screen 0", width: 1280, height: 720 }
+    let b = a.clone()
+    b.key = "screen-B"
+    assert screen_still_bound(a, [a.clone()])
+    assert !screen_still_bound(a, [a.clone(), a.clone()])
+    assert !screen_still_bound(a, [b.clone()])
+    b.key = a.key.clone()
+    b.source = "Capture screen 1"
+    assert !screen_still_bound(a, [b.clone()])
+    a.backend = .X11
+    a.source = ":0.0+0,0"
+    b = a.clone()
+    b.width += 1
+    assert !screen_still_bound(a, [b.clone()])
+    b.width -= 1
+    b.source = ":0.0+1280,0"
+    assert !screen_still_bound(a, [b])
+}
+
 test "read only CoreGraphics active displays" {
     if !std.os.macos() { return }
     provide { Displays } {

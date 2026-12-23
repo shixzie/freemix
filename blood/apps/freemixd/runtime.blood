@@ -75,14 +75,17 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         let result = state.with_try { mut core =>
             let now = core.now_ms
             let before = core.revision()
+            let generation = freemix.engine.authority_show_view(core.engine).input_generation
             let reply = freemix.control.control_submit_at(mut core, caller, scoped, now)?
-            if core.revision() != before && cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. } {
+            let changed = generation != freemix.engine.authority_show_view(core.engine).input_generation
+            if changed { update_inputs(media, mut core) }
+            if changed || (core.revision() != before && cmd.payload is .Inputs { .. } | .Undo { .. } | .Redo { .. }) {
                 update_holds(media, core)
             }
             // A generator or a shared resident clip can be fired by the very
             // next command. Decoder work itself runs only at a frame or I/O turn.
-            if core.revision() != before && cmd.payload is .Bank { operation: .ConfigureStinger { .. } } |
-                .Undo { .. } | .Redo { .. } {
+            if changed || (core.revision() != before && cmd.payload is .Bank { operation: .ConfigureStinger { .. } } |
+                .Undo { .. } | .Redo { .. }) {
                 media.with { mut live =>
                     if cmd.payload is .Bank { operation: .ConfigureStinger { media_input, preload: true, .. } } {
                         retry_stinger(mut live.stingers, media_input.value)
@@ -144,6 +147,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn tick(frame: u64, now_ms: u64) -> DaemonTickSummary {
         state.with { mut core =>
+            update_inputs(media, mut core)
             let result = freemix.control.tick_control(mut core, frame, now_ms)
             let delivered = update_media(media, result.show, core.project_template, now_ms)
             let failures = commit_media_steps(mut core, media, delivered.view_of())

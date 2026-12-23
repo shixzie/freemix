@@ -764,6 +764,7 @@ fn apply_command_body(
             }
             apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveInput { input }, mut events)?
             let _ = show.inputs.try_remove(index)
+            show.input_generation = show.input_generation.wrapping_add(1)
             remove_auxiliary_input_state(mut show, input)
             events.push(EngineEvent.InputRemoved { input })
             .Ok(.None)

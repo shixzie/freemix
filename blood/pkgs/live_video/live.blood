@@ -45,6 +45,9 @@ pub struct Cache {
     priv mixes: MixPictures = MixPictures {}
     priv stingers: Vec<StingerPictures> = []
     priv paused: Vec<PausedPicture> = []
+    // Only an explicitly registered live provider can render an empty
+    // slot while it prepares or recovers. Unbound inputs still report errors.
+    priv providers: Vec<freemix.types.InputId> = []
 }
 
 pub fn Cache.new() -> Cache {
@@ -59,6 +62,10 @@ pub fn Cache.new() -> Cache {
 pub fn Cache.title_hits(c: Cache) -> u64 { c.titles.hits }
 pub fn Cache.grade_reuses(c: Cache) -> u64 { c.grades.reuses }
 
+pub fn Cache.bind_providers(mut c: Cache, move inputs: Vec<freemix.types.InputId>) {
+    c.providers = move inputs
+}
+
 /// Keep raster caches at each consumer's resolution, using the same loaded
 /// fonts and title images. Call again after the draw, including on failure.
 pub fn Cache.swap_rasters(mut c: Cache, mut other: Cache) {
@@ -71,6 +78,13 @@ pub fn Cache.swap_rasters(mut c: Cache, mut other: Cache) {
 pub fn Cache.replace_assets(mut c: Cache, move assets: freemix.titles.TitleAssets) {
     c.titles.entries.clear()
     c.assets = move assets
+    c.asset_revision = c.asset_revision.wrapping_add(1)
+    c.diagnostics.clear()
+}
+
+pub fn Cache.extend_assets(mut c: Cache, move assets: freemix.titles.TitleAssets) fails { freemix.titles.TitleAssetError } {
+    c.assets.extend_missing(move assets)?
+    c.titles.entries.clear()
     c.asset_revision = c.asset_revision.wrapping_add(1)
     c.diagnostics.clear()
 }
@@ -316,6 +330,8 @@ priv fn source_frame(
             fail VideoError.InvalidFrame(id.value)
         }
         scaled(c, sources[i].frame)?
+    } else if cache.providers.contains(id) && !(row.source is .Title && show.title_index(id).is_some()) {
+        return solid(c, 0, 0, 0, 0)
     } else {
         match row.source {
             .Color { r, g, b, a } => solid(c, r, g, b, a)

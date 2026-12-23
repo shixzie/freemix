@@ -16,6 +16,7 @@ pub struct StingerBuffer {
 
 priv struct StingerLoad {
     input: freemix.types.InputId
+    owner: u64 = 0
     uri: str
     settings: freemix.model.MediaPlaybackSettings
     report: StingerBuffer
@@ -77,7 +78,7 @@ priv fn stinger_available(live: MediaState, show: freemix.engine.ShowState, proj
         .Title => show.title_index(input).is_some(),
         .Media { asset_uri } => {
             let .Some(key) = requested_movie(show, input) else { return false }
-            live.stingers.loads.any { clip => clip.input == input && clip.uri == asset_uri &&
+            live.stingers.loads.any { clip => clip.input == input && clip.owner == show.inputs[i].generation && clip.uri == asset_uri &&
                 clip.rate == show.frame_rate && clip.settings == key && clip.report.state == "ready" }
         }
         _ => false,
@@ -146,7 +147,7 @@ priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], clip: Stinge
     let .Media { asset_uri } = show.inputs[i].source else { fail freemix.live_source.SourceError.InvalidSpec }
     let .Some(m) = show.media_index(input) else { fail freemix.live_source.SourceError.NotFound }
     for feed in feeds {
-        if feed.id != input || feed.closed { continue }
+        if feed.id != input || feed.closed || feed.owner != clip.owner { continue }
         let .Some(binding) = feed.movie else { continue }
         // Only the original validated bundle asset may open a second reader.
         if binding.uri != asset_uri || binding.canvas.rate != show.frame_rate { fail freemix.live_source.SourceError.InvalidSpec }
@@ -170,7 +171,8 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
     let i = 0u64
     while i < live.stingers.loads.len() {
         let input = live.stingers.loads[i].input
-        let bound = show.input_index(input) is .Some(k) && show.inputs[k].source is .Media { asset_uri } &&
+        let bound = show.input_index(input) is .Some(k) && show.inputs[k].generation == live.stingers.loads[i].owner &&
+            show.inputs[k].source is .Media { asset_uri } &&
             asset_uri == live.stingers.loads[i].uri && live.stingers.loads[i].rate == show.frame_rate
         if !bound || requested_movie(show, input) != .Some(live.stingers.loads[i].settings) {
             retire_clip(mut live.stingers, mut live.video, i)
@@ -186,12 +188,13 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
         let .Media { asset_uri } = show.inputs[row].source else { continue }
         live.stingers.generation = live.stingers.generation.wrapping_add(1)
         let generation = live.stingers.generation
-        live.stingers.loads.push(StingerLoad { input, uri: asset_uri.clone(), settings, rate: show.frame_rate,
+        live.stingers.loads.push(StingerLoad { input, owner: show.inputs[row].generation, uri: asset_uri.clone(), settings, rate: show.frame_rate,
             report: StingerBuffer { input: input.value, generation } })
     }
     if (live.stingers.loads.any { clip => clip.reader.is_some() }) { return }
     for clip in mut live.stingers.loads {
         if clip.report.state != "queued" { continue }
+        if (live.inactive_inputs.any { item => item.input == clip.input.value && item.state == "preparing" }) { continue }
         match (try open_stinger(show, live.feeds, clip)) {
             .Ok(id) => {
                 clip.reader = .Some(id)
@@ -248,7 +251,7 @@ priv fn load_blocks(mut clip: StingerLoad, mut bytes: u64, id: u64) -> bool
 
 priv fn current_movie(feeds: [Feed], clip: StingerLoad) -> bool needs { std.sys.Fs } {
     for feed in feeds {
-        if feed.id == clip.input && !feed.closed && feed.movie is .Some(movie) {
+        if feed.id == clip.input && feed.owner == clip.owner && !feed.closed && feed.movie is .Some(movie) {
             return movie.uri == clip.uri && same_movie(movie, clip.input)
         }
     }

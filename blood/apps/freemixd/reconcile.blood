@@ -1,0 +1,93 @@
+namespace freemixd_main
+
+priv fn retire_camera_binding(mut cameras: Cameras, id: freemix.types.InputId) needs { freemix.process.Processes } {
+    for track in mut cameras.tracks {
+        if track.id != id { continue }
+        track.supervisor.set_closed(true)
+        track.queue.pending.clear()
+        if track.helper.take() is .Some(source) {
+            if cameras.helper.take() is .Some(host) {
+                stop_capture(mut source, mut host.retiring)
+                cameras.helper = .Some(move host)
+            }
+            source.failure = .None
+            track.helper = .Some(move source)
+        }
+        camera_health(mut track, false)
+        track.status.buffered = 0
+    }
+}
+
+/// A close followed by an undo or a remove/recreate can fit between two
+/// frames. Retire by ticket before evaluating any new source with that ID.
+priv fn retire_input(mut live: MediaState, ticket: InputTicket)
+    needs { InputQueue, freemix.live_source.Sources, freemix.process.Processes } {
+    InputQueue.cancel(ticket)
+    let id = ticket.input
+    let i = 0u64
+    while i < live.feeds.len() {
+        if live.feeds[i].id != id || live.feeds[i].owner != ticket.generation { i += 1; continue }
+        if live.feeds.try_remove(i) is .Some(feed) { close_feed(mut feed) }
+    }
+    let k = 0u64
+    while k < live.stingers.loads.len() {
+        if live.stingers.loads[k].input == id { retire_clip(mut live.stingers, mut live.video, k) }
+        else { k += 1 }
+    }
+    retire_camera_binding(mut live.cameras, id)
+    clear_picture(mut live.frames, id.value)
+    live.inactive_inputs.retain { f => f.input != id.value }
+    live.roster.stills.retain { s => s != id }
+}
+
+priv fn refresh_roster(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    canvas: freemix.live_source.Canvas) needs { InputQueue, freemix.live_source.Sources, freemix.process.Processes,
+        freemix.devices.Displays } {
+    let i = 0u64
+    while i < live.roster.owners.len() {
+        if owns_input(show, live.roster.owners[i]) { i += 1; continue }
+        if live.roster.owners.try_remove(i) is .Some(ticket) { retire_input(mut live, ticket) }
+    }
+    for input in show.inputs {
+        let ticket = input_ticket(input)
+        if input.lifecycle.closed || live.roster.owners.contains(ticket) { continue }
+        let .Some(row) = project.input(input.id) else { continue }
+        if (try register_input(mut live, show, row, ticket, canvas, project.settings.video)) is .Err(error) {
+            if !live.roster.owners.contains(ticket) { live.roster.owners.push(ticket) }
+            live.inactive_inputs.push(offline_status(input.id, "source", preparation_reason(error)))
+        }
+    }
+    live.roster.generation = show.input_generation
+    live.program = .None
+    live.preview = .None
+    bind_pictures(mut live, show)
+}
+
+priv fn dispatch_input(live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    canvas: freemix.live_source.Canvas) needs { InputQueue } {
+    if live.inactive_inputs.is_empty() || !InputQueue.idle() { return }
+    for status in live.inactive_inputs {
+        if status.state != "preparing" { continue }
+        let id = freemix.types.InputId { value: status.input }
+        let .Some(i) = show.input_index(id) else { continue }
+        let ticket = input_ticket(show.inputs[i])
+        if !live.roster.owners.contains(ticket) || !owns_input(show, ticket) { continue }
+        let .Some(row) = project.input(id) else { continue }
+        let request = input_request(live.roster, show, row, ticket, canvas, project.settings.video)
+        let _ = InputQueue.offer(move request)
+        return
+    }
+}
+
+/// At most one result and one new request per turn. A source that could
+/// not start stays offline until an explicit new generation retries it.
+priv fn reconcile_inputs(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
+    -> Option<InputActivation> needs { InputQueue, freemix.live_source.Sources, freemix.process.Processes,
+        freemix.devices.Displays, std.sys.Fs } {
+    let .Some(canvas) = live.roster.canvas else { return .None }
+    if live.roster.generation != show.input_generation { refresh_roster(mut live, show, project, canvas) }
+    let activation: Option<InputActivation> = .None
+    if InputQueue.take(false) is .Some(answer) { activation = finish_input(mut live, show, project, move answer) }
+    dispatch_input(live, show, project, canvas)
+    move activation
+}

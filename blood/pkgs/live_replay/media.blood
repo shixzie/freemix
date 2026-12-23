@@ -22,6 +22,7 @@ priv struct OnAir {
 
 priv struct MonitorDeck {
     input: Option<freemix.types.InputId> = .None
+    owner: u64 = 0
     generation: u64 = 0
     blank: bool = false
     extra: Vec<f32> = []
@@ -96,10 +97,16 @@ priv fn deck_id(w: ReplayWiring, index: u64) -> Option<freemix.types.InputId> {
     .Some(freemix.types.InputId { value: w.decks[index].value })
 }
 
-priv fn clear_old(mut deck: MonitorDeck, id: Option<freemix.types.InputId>, generation: u64,
+// A worker cue and an input lifetime are independent. Moving the deck or
+// reopening it drops retained samples, even when the worker has not sought.
+// Another source can already have acquired this numeric ID in the same tick.
+priv fn clear_old(mut deck: MonitorDeck, show: freemix.engine.ShowState,
+    id: Option<freemix.types.InputId>, generation: u64,
     mut frames: Vec<freemix.render.SourceFrame>) {
-    if deck.input == id && deck.generation == generation { return }
-    if deck.input is .Some(old) && deck.input != id {
+    let owner = if id is .Some(input) && show.input_index(input) is .Some(i) { show.inputs[i].generation } else { 0u64 }
+    if deck.input == id && deck.generation == generation && deck.owner == owner { return }
+    if deck.input is .Some(old) && deck.input != id && show.input_index(old) is .Some(index) &&
+        show.inputs[index].generation == deck.owner && show.inputs[index].source is .Replay {
         for i in 0..frames.len() {
             if frames[i].input == old.value {
                 let _ = frames.try_remove(i)
@@ -107,7 +114,7 @@ priv fn clear_old(mut deck: MonitorDeck, id: Option<freemix.types.InputId>, gene
             }
         }
     }
-    deck = MonitorDeck { input: id, generation }
+    deck = MonitorDeck { input: id, owner, generation }
 }
 
 priv fn black(mut deck: MonitorDeck, mut frames: Vec<freemix.render.SourceFrame>, format: freemix.types.VideoFormat) {
@@ -143,8 +150,8 @@ priv fn present_deck(
     let .Some(input) = deck.input else { return }
     let .Some(index) = show.input_index(input) else { return }
     let row = show.inputs[index]
-    if row.lifecycle.paused && !row.lifecycle.closed { deck.extra.clear(); return }
-    if row.lifecycle.closed || position.event.is_none() {
+    if row.lifecycle.closed || row.lifecycle.paused { deck.extra.clear(); return }
+    if position.event.is_none() {
         black(mut deck, mut frames, format)
         return
     }
@@ -212,8 +219,8 @@ pub fn ReplaySession.frame(
     let format = project.settings.video
     let dims = format.dims
     let samples = mixer.next_frames()
-    clear_old(mut s.media.a, deck_id(s.wiring, 0), pair.generation_a, mut frames)
-    clear_old(mut s.media.b, deck_id(s.wiring, 1), pair.generation_b, mut frames)
+    clear_old(mut s.media.a, show, deck_id(s.wiring, 0), pair.generation_a, mut frames)
+    clear_old(mut s.media.b, show, deck_id(s.wiring, 1), pair.generation_b, mut frames)
     let (at_ns, duration_ns) = capture_time(mut s.media, status_rate(s.wiring), show.current_frame, now_ms)
     let live_a = false
     let live_b = false

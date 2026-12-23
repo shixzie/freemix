@@ -109,6 +109,22 @@ test "lifecycle: closed sources override stale providers with transparent pixels
     assert render(mut cache, show, project, frames, .Preview, 64, 32)?.data[0] == 255
 }
 
+test "input preparation: only registered providers can go black while absent, and return without a cached placeholder" {
+    let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
+    let cache = Cache.new()
+    let input = show.inputs[1].id
+    show.inputs[1].source = .Media { asset_uri: "asset://missing.mov" }
+    assert (try render(mut cache, show, project, [], .Preview, 64, 32)) is .Err(.ProviderRequired(_))
+    cache.bind_providers([input])
+    let offline = render(mut cache, show, project, [], .Preview, 64, 32)?
+    assert offline.data[3] == 255 && offline.data[0] == 0
+    let c = begin(mut cache, show, project, 64, 32)?
+    let frames = [freemix.render.SourceFrame.new(input.value, solid(c, 147, 20, 10, 255))]
+    assert render(mut cache, show, project, frames, .Preview, 64, 32)?.data[0] == 147
+    cache.bind_providers([])
+    assert (try render(mut cache, show, project, [], .Preview, 64, 32)) is .Err(.ProviderRequired(_))
+}
+
 test "lifecycle: paused generators hold counters and nested scenes keep their own last acquisition until resume" {
     let (show, project) = rig([box(0, 0, 64, 32)].to_vec())
     let cache = Cache.new()

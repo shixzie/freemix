@@ -52,6 +52,7 @@ pub fn Cache.reconcile_holds(mut cache: Cache, show: freemix.engine.ShowState, p
     }
     for row in show.inputs {
         if !row.lifecycle.paused || row.lifecycle.closed || !(row.source is .Scene { .. } | .Title) { continue }
+        if row.source is .Title && show.title_index(row.id).is_none() { continue }
         if (cache.paused.any { h => same_pause(h, row) }) { continue }
         let d = project.settings.video.dims
         let size = d.width.saturating_mul(d.height).saturating_mul(4)

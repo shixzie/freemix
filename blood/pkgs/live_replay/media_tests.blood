@@ -114,6 +114,32 @@ test "lifecycle: paused replay input holds the live image and drops queued sound
     assert blocks.len() == 1 && deck_red(frames, input.value) == 0
 }
 
+test "input preparation: reopening a deck drops leftover sound and releasing its old ID preserves the next provider" {
+    let show = freemix.engine.ShowState.demo()
+    let input = show.inputs[0].id
+    show.inputs[0].source = .Replay
+    show.inputs[0].generation = 15
+    let deck = MonitorDeck { input: .Some(input), generation: 3, owner: 12, extra: [0.5f32, 0.5] }
+    let frames: Vec<freemix.render.SourceFrame> = []
+    clear_old(mut deck, show, .Some(input), 3, mut frames)
+    assert deck.owner == 15 && deck.extra.is_empty()
+    let format = freemix.model.default_video_format()
+    format.dims = freemix.types.VideoDimensions { width: 2, height: 2 }
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    let lost = 0u64
+    show.inputs[0].lifecycle.closed = true
+    present_deck(mut deck, DeckPosition {}, .None, show, format, 4, mut frames, mut blocks, mut lost)
+    assert frames.is_empty() && blocks.is_empty()
+    show.inputs[0].lifecycle.closed = false
+    show.inputs[0].source = .Bars
+    show.inputs[0].generation = 16
+    let next = blank_deck(format)
+    next.data[0] = 201
+    frames.push(freemix.render.SourceFrame.new(input.value, next))
+    clear_old(mut deck, show, .None, 3, mut frames)
+    assert deck.input.is_none() && deck_red(frames, input.value) == 201
+}
+
 test "replay timestamps preserve rational spacing across catch-up ticks and the sound queue stays bounded" {
     let media = ReplayMedia {}
     let rate = TickRate { num: 30000, den: 1001 }

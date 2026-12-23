@@ -51,7 +51,8 @@ pub struct MediaState {
     native: bool = false
     frames: Vec<freemix.render.SourceFrame> = []
     feeds: Vec<Feed> = []
-    missing_movies: Vec<FeedStatus> = []
+    inactive_inputs: Vec<FeedStatus> = []
+    roster: InputRoster = InputRoster {}
     stingers: StingerPool = StingerPool {}
     cameras: Cameras = Cameras {}
     destinations: Vec<Destination> = []
@@ -88,6 +89,18 @@ priv fn update_media(
 priv fn update_holds(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore) {
     let show = freemix.engine.authority_show_view(core.engine)
     media.with { mut live => live.video.reconcile_holds(show, core.project_template, live.frames) }
+}
+
+priv fn inspect_inputs(media: std.sync.Mutex<MediaState>, core: freemix.control.ControlCore)
+    -> Option<InputActivation> needs { MediaDriver } {
+    let show = freemix.engine.authority_show_view(core.engine)
+    media.with { mut live => MediaDriver.catalogue(mut live, show, core.project_template) }
+}
+
+priv fn update_inputs(media: std.sync.Mutex<MediaState>, mut core: freemix.control.ControlCore) needs { MediaDriver } {
+    if inspect_inputs(media, core) is .Some(activation) {
+        core.engine.runtime_update { mut show => activate_input(mut show, activation) }
+    }
 }
 
 priv fn read_monitor(

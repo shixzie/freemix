@@ -24,7 +24,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     let diagnostics = live.video.title_diagnostics().len()
     for output in live.output_caches { diagnostics += output.rasters.title_diagnostics().len() }
     let inputs = live.feeds.map { feed => feed.status.clone() }
-    for status in live.missing_movies { inputs.push(status.clone()) }
+    for status in live.inactive_inputs { inputs.push(status.clone()) }
     for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
     MediaStatus {
         native: live.native, frame: live.meters.frame,
@@ -84,6 +84,7 @@ pub enum MediaStep {
 /// The frame callback alone may consume media. Socket wakes can service the
 /// bounded queues without advancing playback or the mixer's sample clock.
 pub service MediaDriver default MediaDriver.Generated {
+    fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation>
     fn display_change(mut live: MediaState, project: freemix.model.Project)
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64)
     fn advance(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
@@ -92,6 +93,9 @@ pub service MediaDriver default MediaDriver.Generated {
 }
 
 pub layer MediaDriver.Generated: MediaDriver {
+    fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
+        .None
+    }
     fn display_change(mut live: MediaState, project: freemix.model.Project) {
         waiting_screens(mut live, project.display_outputs)
     }
@@ -278,7 +282,7 @@ priv fn receive(
     }
     let input = show.inputs[index]
     let changed = feed.movie is .Some(movie) && !(input.source is .Media { asset_uri } && asset_uri == movie.uri)
-    if input.lifecycle.closed || changed {
+    if input.lifecycle.closed || feed.owner != input.generation || changed {
         close_feed(mut feed)
         if feed.video { clear_picture(mut frames, id.value) }
         return
@@ -347,12 +351,6 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
     let samples = if live.audio is .Some(mixer) { mixer.next_frames() } else { 48_000 * show.frame_rate.den / show.frame_rate.num }
     let blocks: Vec<freemix.live_audio.SourceBlock> = []
     let delivered: Vec<MediaStep> = []
-    let missing = 0u64
-    while missing < live.missing_movies.len() {
-        let id = freemix.types.InputId { value: live.missing_movies[missing].input }
-        if show.input_index(id) is .Some(i) && show.inputs[i].source is .Media { .. } { missing += 1 }
-        else { let _ = live.missing_movies.try_remove(missing) }
-    }
     if live.native { reconcile_stingers(mut live, show) }
     stinger_changes(live, show, project, mut delivered)
     capture_tick(mut live.cameras, show, project.settings.video, mut live.frames, now_ms)
@@ -360,6 +358,10 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
     for feed in mut live.feeds {
         if (try receive(mut feed, show, samples, mut live.frames, mut blocks, mut delivered)) is .Err(error) {
             source_state(mut feed.status, .Failed { error })
+            if feed.video && feed.loss_slate {
+                feed.queue.pending.clear()
+                clear_picture(mut live.frames, feed.id.value)
+            }
         }
     }
     if live.replay.take() is .Some(session) {
@@ -373,10 +375,13 @@ priv fn source_tick(mut live: MediaState, show: freemix.engine.ShowState, projec
 }
 
 pub layer MediaDriver.Connected: MediaDriver needs {
-    freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
+    InputQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
     freemix.live_replay.ReplayDesk, freemix.process.Processes,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
+    fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
+        reconcile_inputs(mut live, show, project)
+    }
     fn display_change(mut live: MediaState, project: freemix.model.Project) {
         reconcile_displays(mut live, project)
     }
@@ -418,7 +423,6 @@ pub layer MediaDriver.Connected: MediaDriver needs {
             if !stop_helpers(mut live.cameras) { ok = false }
             close_stingers(mut live.stingers, mut live.video)
             for feed in mut live.feeds {
-                if feed.status.state == "failed" { ok = false }
                 close_feed(mut feed)
             }
             return service_outputs(mut live, true) && ok

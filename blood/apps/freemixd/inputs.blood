@@ -25,6 +25,7 @@ pub struct FeedStatus {
 
 priv struct Feed {
     id: freemix.types.InputId
+    owner: u64 = 0
     handle: u64
     status: FeedStatus
     video: bool
@@ -180,7 +181,7 @@ priv fn open_feed(
     mut live: MediaState, id: freemix.types.InputId, kind: str,
     spec: freemix.live_source.SourceSpec, loss_slate: bool,
 ) -> u64 needs { freemix.live_source.Sources } fails { MediaError } {
-    let handle = freemix.live_source.Sources.open(spec) catch { error => fail input_error(id, std.text.show(error)) }
+    let handle = freemix.live_source.Sources.open(spec) catch { error => fail decoder_error(id, kind, error) }
     live.feeds.push(Feed {
         id, handle, status: FeedStatus { input: id.value, kind: kind.clone() },
         video: spec.video is .Some(_),
@@ -189,13 +190,21 @@ priv fn open_feed(
     handle
 }
 
-priv fn open_movie(
-    mut live: MediaState, mut show: freemix.engine.ShowState, root: str, id: freemix.types.InputId,
-    uri: str, settings: freemix.model.MediaPlaybackSettings, paused: bool, canvas: freemix.live_source.Canvas,
-) needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
+priv fn inspect_movie(root: str, id: freemix.types.InputId, uri: str, canvas: freemix.live_source.Canvas)
+    -> PreparedInput needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
     let path = asset_path(root, uri, id)?
-    let original = std.sys.Fs.lstat(path) catch { _ => fail input_error(id, "asset changed during preparation") }
-    let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
+    let original = std.sys.Fs.lstat(path) catch { e => fail unavailable_asset(id, e) }
+    if original.kind != .File || original.file_id().is_none() { fail unsafe_asset(id) }
+    let info = freemix.live_source.inspect_clip(path) catch { error => fail decoder_error(id, "media", error) }
+    let binding = MovieBinding { path, canvas, uri: uri.clone(), root: root.clone(), original: .Some(original) }
+    .Movie { binding: move binding, info: move info }
+}
+
+priv fn install_movie(
+    mut live: MediaState, show: freemix.engine.ShowState, id: freemix.types.InputId, binding: MovieBinding,
+    info: freemix.codec.MediaProbe, settings: freemix.model.MediaPlaybackSettings, paused: bool,
+) -> freemix.engine.ShowMedia needs { freemix.live_source.Sources, std.sys.Fs } fails { MediaError } {
+    let canvas = binding.canvas
     // Input pause gates the reader independently of the operator's transport.
     // A saved input hold can be lifted without sending an extra media Play.
     let held_take = show.playlist.state is .Paused { .. } && show.playlist.followed_movie() == .Some(id)
@@ -204,35 +213,35 @@ priv fn open_movie(
         _ => fail input_error(id, "the saved playlist position no longer fits this movie")
     }
     let hold = paused || (playback.state != .Playing && playback.state != .Waiting)
-    let binding = MovieBinding { path, canvas, uri: uri.clone(), root: root.clone(), original: .Some(original) }
-    if !settings.is_growing() && !same_movie(binding, id) { fail input_error(id, "asset changed during preparation") }
+    if !settings.is_growing() && !same_movie(binding, id) { fail decoder_error(id, "media", .Replaced) }
     let spec = movie_spec(binding, playback, settings, hold)?
+    if settings.is_growing() && spec.input is .Clips { clips, .. } {
+        clips[0].verify_asset(true) catch { e => fail decoder_error(id, "media", e) }
+    }
     spec.speed_basis_points = (playback.rate.numerator * 10_000 / playback.rate.denominator).to_u32()
     let handle = open_feed(mut live, id, "media", spec, true)?
     let last = live.feeds.len() - 1
-    live.feeds[last].movie = .Some(move binding)
+    live.feeds[last].movie = .Some(binding.clone())
     live.feeds[last].status.settings = .Some(settings)
     if playback.position().value > settings.trim_in {
         let initial = source_ms(playback.position().value - settings.trim_in, playback.source_rate)?
-        freemix.live_source.Sources.seek(handle, 0, initial) catch { _ => fail input_error(id, "invalid initial frame") }
+        freemix.live_source.Sources.seek(handle, 0, initial) catch { e => fail decoder_error(id, "media", e) }
     }
-    show.media.push(freemix.engine.ShowMedia { input: id, playback, provider_clock: true })
+    freemix.engine.ShowMedia { input: id, playback, provider_clock: true }
 }
 
-priv fn open_list(
-    mut live: MediaState, root: str, mut slot: freemix.engine.ShowMediaList,
-    paused: bool, canvas: freemix.live_source.Canvas,
-) needs { freemix.live_source.Sources, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
-    let id = slot.input
-    let list = slot.list
+priv fn inspect_list(root: str, id: freemix.types.InputId, list: freemix.model.MediaList,
+    canvas: freemix.live_source.Canvas, ticket: Option<InputTicket>)
+    -> Vec<freemix.live_source.Clip> needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
     let clips: Vec<freemix.live_source.Clip> = []
-    let .Some(active) = list.position() else { fail input_error(id, "missing active list item") }
     for item in list.items {
+        if ticket is .Some(t) && !InputQueue.current(t) { fail input_error(id, "superseded") }
         let path = asset_path(root, item.asset_uri, id)?
-        let original = std.sys.Fs.lstat(path) catch { _ => fail input_error(id, "list item changed during preparation") }
+        let original = std.sys.Fs.lstat(path) catch { e => fail unavailable_asset(id, e) }
+        if original.kind != .File || original.file_id().is_none() { fail unsafe_asset(id) }
         let rate = canvas.rate
         if item.mark_in > 0 || item.mark_out is .Some(_) {
-            let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
+            let info = freemix.live_source.inspect_clip(path) catch { error => fail decoder_error(id, "list", error) }
             for stream in info.streams {
                 if stream.kind == .Video && !stream.attached_picture {
                     rate = stream.frame_rate ?? rate
@@ -245,16 +254,31 @@ priv fn open_list(
         clip.asset_parents = asset_depth(item.asset_uri)
         clips.push(move clip)
     }
+    move clips
+}
+
+priv fn install_list(
+    mut live: MediaState, slot: freemix.engine.ShowMediaList, move clips: Vec<freemix.live_source.Clip>,
+    paused: bool, canvas: freemix.live_source.Canvas,
+) needs { freemix.live_source.Sources, std.sys.Fs } fails { MediaError } {
+    let id = slot.input
+    let list = slot.list
+    let .Some(active) = list.position() else { fail input_error(id, "missing active list item") }
+    if clips.len() != list.items.len() || active >= clips.len() { fail input_error(id, "list changed") }
+    // `position` is in shuffled play order, the clips are in saved order.
+    for i in 0..list.items.len() {
+        if list.items[i].id == list.active { clips[i].verify_asset(false) catch { e => fail decoder_error(id, "list", e) } }
+    }
     let reader = ListReader {
         clips: move clips, canvas, active: list.active, cycle: list.cycle, position: active,
         next: list.forward(true),
     }
-    let spec = list_source(reader, list, list.active, paused) catch { _ => fail input_error(id, "unknown list item") }
+    let spec = list_source(reader, list, list.active, paused || !slot.playing) catch { _ => fail input_error(id, "unknown list item") }
     let _ = open_feed(mut live, id, "list", spec, true)?
-    prime_next(mut reader, list) catch { error => fail input_error(id, std.text.show(error)) }
+    prime_next(mut reader, list) catch { error => fail decoder_error(id, "list", error) }
     let last = live.feeds.len() - 1
     live.feeds[last].list = .Some(move reader)
-    slot.provider = true
+    live.feeds[last].cue = slot.cue_generation
 }
 
 priv fn open_network(
@@ -276,17 +300,6 @@ priv fn open_network(
     }, net.loss_slate)?
 }
 
-priv fn open_device(
-    mut live: MediaState, id: freemix.types.InputId, kind: freemix.devices.Kind, key: str,
-    canvas: freemix.live_source.Canvas, mode: Option<freemix.devices.VideoMode>, paused: bool, loss_slate: bool,
-) needs { freemix.live_source.Sources, freemix.devices.Displays, std.sys.Process, std.sys.Env } fails { MediaError } {
-    let device = freemix.devices.probe(kind, key) catch { error => fail input_error(id, std.text.show(error)) }
-    let audio = kind == .Microphone || kind == .SystemAudio
-    let _ = open_feed(mut live, id, std.text.show(kind), freemix.live_source.SourceSpec {
-        input: .Device(move device), video: if audio { .None } else { .Some(canvas) }, device_mode: mode, audio, paused,
-    }, loss_slate)?
-}
-
 /// Prepare topology before the reactor starts. A grant never applies to a new
 /// input later reusing the same ID. Child creation is driven by Sources.poll.
 priv fn prepare_inputs(
@@ -296,67 +309,41 @@ priv fn prepare_inputs(
     fails { MediaError } {
     let canvas = native_canvas(p)?
     prepare_cameras(mut live, p, config, canvas)?
-    let root = config.project
-    let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
-    let still_bytes = 0u64
+    live.roster.root = config.project.clone()
+    live.roster.canvas = .Some(canvas)
+    live.roster.generation = show.input_generation
     for row in p.inputs {
         let id = row.id
         let .Some(index) = show.input_index(id) else { fail input_error(id, "input disappeared during preparation") }
-        let lifecycle = show.inputs[index].lifecycle
-        if lifecycle.closed { continue }
-        let paused = lifecycle.paused
-        match row.kind {
-            .Color | .Simulated { .. } | .Scene { .. } => (),
-            .Replay => put_picture(mut live.frames, id.value, freemix.live_replay.blank_deck(p.settings.video)),
-            .Media { asset_uri, playback } => {
-                if show.media_list_index(id) is .Some(i) {
-                    open_list(mut live, root, mut show.media_lists[i], paused, canvas)?
-                } else {
-                    open_movie(mut live, mut show, root, id, asset_uri, playback, paused, canvas) catch {
-                        error => {
-                            // A missing optional clip has an explicit fallback. Bad
-                            // paths, symlinks and unreadable decoders still fail.
-                            if !error.absent_asset || !(p.stingers.any { s => s.media_input == id }) || p.needs_source(id) ||
-                                show.current_program() == .Some(id) || show.current_preview() == .Some(id) {
-                                fail error
-                            }
-                            live.missing_movies.push(FeedStatus { input: id.value, kind: "media", state: "failed",
-                                 fault: .Some("NotFound"), offline: .Some(.SourceMissing), settings: .Some(playback) })
-                        }
-                    }
-                }
-            },
-            .Image { config: picture } => {
-                still_bytes += canvas.width * canvas.height * 4
-                if still_bytes > 268_435_456 { fail input_error(id, "still image budget exhausted") }
-                let frame = read_still(root, picture, id, p.settings.video)?
-                live.frames.push(freemix.render.SourceFrame { input: id.value, frame: move frame })
-            },
-            .Title { title } => {
-                let loaded = load_title(mut assets, root, id, title, show.next_title_id)?
-                show.titles.push(move loaded)
-                show.next_title_id += 1
-            },
-            .Device { stable_key, capture } => {
-                if config.capture_inventory.is_some() || config.camera_helper.is_some() { continue }
-                if capture.scan != .Progressive { fail input_error(id, "capture requires progressive video") }
-                let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
-                open_device(mut live, id, .Camera, stable_key, canvas, .Some(mode), paused, capture.loss_slate)?
-                if capture.audio_device is .Some(key) { open_device(mut live, id, .Microphone, key, canvas, .None, paused, false)? }
-            },
-            .SystemAudio { config: audio } => open_device(mut live, id, .SystemAudio, audio.device, canvas, .None, paused, false)?,
-            .ScreenCapture { config: screen } => {
+        if config.capture_inputs.contains(id.value) || config.network_inputs.contains(id.value) {
+            let grant = BoundGrant { input: id, source: row.kind.clone() }
+            // Resolve the authorized screen index once on the main thread.
+            // A later inventory reorder must never select a different display.
+            if row.kind is .ScreenCapture { config: screen } {
                 if screen.screen == 0 || screen.crop is .Some(_) || screen.audio || !screen.window.is_empty() {
                     fail input_error(id, "select one whole display without audio")
                 }
                 let displays = freemix.devices.discover(.Screen) catch { error => fail input_error(id, std.text.show(error)) }
                 if screen.screen > displays.len() { fail input_error(id, "unknown display") }
                 let key = displays[screen.screen - 1].key
-                open_device(mut live, id, .Screen, key, canvas, .None, paused, true)?
-            },
-            .NetworkStream { config: net } => open_network(mut live, id, net, paused, canvas)?,
-            _ => fail input_error(id, "no native provider for this input kind"),
+                grant.screen = .Some(freemix.devices.probe(.Screen, key) catch { e => fail input_error(id, std.text.show(e)) })
+            }
+            live.roster.grants.push(move grant)
+        }
+        if show.inputs[index].lifecycle.closed { clear_picture(mut live.frames, id.value); continue }
+        let ticket = input_ticket(show.inputs[index])
+        if !register_input(mut live, show, row, ticket, canvas, p.settings.video)? { continue }
+        let request = input_request(live.roster, show, row, ticket, canvas, p.settings.video)
+        // Startup has no render deadlines. Use the same inspection and
+        // installation boundaries the running reactor uses after an edit.
+        let result = provide { InputQueue.Off } { try prepare_one(request) }
+        if result is .Err(error) && error.unsafe_asset { fail error.clone() }
+        let answer = InputResult { ticket, result: match result {
+            .Ok(value) => .Ok(move value), .Err(error) => .Err(preparation_reason(error)),
+        } }
+        if finish_input(mut live, show, p, move answer) is .Some(activation) {
+            activate_input(mut show, activation)
         }
     }
-    live.video.replace_assets(move assets.decoded)
+    bind_pictures(mut live, show)
 }

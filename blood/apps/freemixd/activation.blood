@@ -1,0 +1,273 @@
+namespace freemixd_main
+
+priv struct BoundGrant {
+    input: freemix.types.InputId
+    source: freemix.model.InputKind
+    screen: Option<freemix.devices.Device> = .None
+}
+
+priv struct InputRoster {
+    root: str = ""
+    canvas: Option<freemix.live_source.Canvas> = .None
+    generation: u64 = 0
+    owners: Vec<InputTicket> = []
+    grants: Vec<BoundGrant> = []
+    stills: Vec<freemix.types.InputId> = []
+    fonts: Vec<FontAsset> = []
+}
+
+/// The only engine-side state an activation can install. Feedback is
+/// consumed under the authority lock, before the first reader tick.
+pub enum InputActivation {
+    Movie { ticket: InputTicket, media: freemix.engine.ShowMedia }
+    List { ticket: InputTicket }
+    Title { ticket: InputTicket, title: freemix.engine.ShowTitle }
+}
+
+priv fn owns_input(show: freemix.engine.ShowState, ticket: InputTicket) -> bool {
+    let .Some(i) = show.input_index(ticket.input) else { return false }
+    !show.inputs[i].lifecycle.closed && show.inputs[i].generation == ticket.generation
+}
+
+priv fn activate_input(mut show: freemix.engine.ShowState, activation: InputActivation) {
+    match activation {
+        .Movie { ticket, media } => {
+            if owns_input(show, ticket) && media.input == ticket.input && show.media_index(ticket.input).is_none() {
+                show.media.push(media.clone())
+            }
+        },
+        .List { ticket } => {
+            if owns_input(show, ticket) && show.media_list_index(ticket.input) is .Some(i) {
+                show.media_lists[i].provider = true
+            }
+        },
+        .Title { ticket, title } => {
+            if owns_input(show, ticket) && title.input == ticket.input && show.title_index(ticket.input).is_none() {
+                show.titles.push(title.clone())
+                show.next_title_id = show.next_title_id.saturating_add(1)
+            }
+        },
+    }
+}
+
+priv fn input_request(roster: InputRoster, show: freemix.engine.ShowState, row: freemix.model.Input,
+    ticket: InputTicket, canvas: freemix.live_source.Canvas, format: freemix.types.VideoFormat) -> InputRequest {
+    let request = InputRequest { ticket, root: roster.root.clone(), canvas, format, source: row.kind.clone() }
+    if show.media_list_index(row.id) is .Some(i) { request.list = .Some(show.media_lists[i].list.clone()) }
+    if row.kind is .ScreenCapture { .. } && grant_index(roster, row) is .Some(k) {
+        request.screen = roster.grants[k].screen.clone()
+    }
+    move request
+}
+
+priv fn open_capture(
+    mut live: MediaState, id: freemix.types.InputId, device: freemix.devices.Device,
+    canvas: freemix.live_source.Canvas, mode: Option<freemix.devices.VideoMode>, paused: bool, loss_slate: bool,
+) needs { freemix.live_source.Sources } fails { MediaError } {
+    let audio = device.kind == .Microphone || device.kind == .SystemAudio
+    let _ = open_feed(mut live, id, std.text.show(device.kind), freemix.live_source.SourceSpec {
+        input: .Device(device.clone()), video: if audio { .None } else { .Some(canvas) }, device_mode: mode, audio, paused,
+    }, loss_slate)?
+}
+
+priv fn grant_index(roster: InputRoster, row: freemix.model.Input) -> Option<u64> {
+    for i in 0..roster.grants.len() {
+        let grant = roster.grants[i]
+        if grant.input == row.id && grant.source == row.kind { return .Some(i) }
+    }
+    .None
+}
+
+priv fn offline_status(id: freemix.types.InputId, kind: str, reason: freemix.protocol.InputOfflineReason) -> FeedStatus {
+    FeedStatus { input: id.value, kind: kind.clone(), state: "failed", offline: .Some(reason),
+        fault: .Some(if reason == .SourceMissing { "NotFound" } else { reason.token() }) }
+}
+
+/// Admit only the exact launch-time configuration for a device or socket.
+/// The auth check in control is repeated here at the actual effect boundary.
+/// True means the row needs a worker; opening a network descriptor only
+/// reserves queue space and does not initiate a connection.
+priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row: freemix.model.Input,
+    ticket: InputTicket, canvas: freemix.live_source.Canvas, format: freemix.types.VideoFormat)
+    -> bool needs { freemix.live_source.Sources, freemix.devices.Displays } fails { MediaError } {
+    let id = row.id
+    if ticket.input != id || !owns_input(show, ticket) { fail input_error(id, "source no longer active") }
+    if row.kind is .Color | .Simulated { .. } | .Scene { .. } { return false }
+    if row.kind is .Title { .. } && show.title_index(id).is_some() { return false }
+    let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown source") }
+    let paused = show.inputs[i].lifecycle.paused
+    let granted = grant_index(live.roster, row)
+    if row.kind is .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } | .NetworkStream { .. } {
+        if granted.is_none() { fail input_error(id, "missing runtime grant") }
+    }
+    live.roster.owners.push(ticket)
+    let kind = match row.kind {
+        .Replay => {
+            put_picture(mut live.frames, id.value, freemix.live_replay.blank_deck(format))
+            return false
+        },
+        .NetworkStream { config } => {
+            open_network(mut live, id, config, paused, canvas)?
+            live.feeds[live.feeds.len() - 1].owner = ticket.generation
+            return false
+        },
+        .ScreenCapture { .. } => {
+            let .Some(k) = granted else { fail input_error(id, "missing screen grant") }
+            let .Some(device) = live.roster.grants[k].screen.clone() else { fail input_error(id, "screen unavailable") }
+            if device.backend == .CoreGraphics {
+                let displays = freemix.devices.displays() catch { _ => fail decoder_error(id, "Screen", .Disconnected) }
+                if !freemix.devices.screen_still_bound(device, displays) { fail decoder_error(id, "Screen", .Disconnected) }
+                open_capture(mut live, id, device, canvas, .None, paused, true)?
+                live.feeds[live.feeds.len() - 1].owner = ticket.generation
+                return false
+            }
+            "screen"
+        },
+        .Device { .. } => {
+            for track in mut live.cameras.tracks {
+                if track.id == id {
+                    track.status.state = if paused { "paused" } else { "buffering" }
+                    return false
+                }
+            }
+            "camera"
+        },
+        .SystemAudio { .. } => "system_audio",
+        .Image { .. } => "image",
+        .Title { .. } => "title",
+        .Media { .. } => if show.media_list_index(id).is_some() { "list" } else { "media" },
+        _ => fail input_error(id, "no native provider for this input kind"),
+    }
+    live.inactive_inputs.push(FeedStatus { input: id.value, kind, state: "preparing", settings: show.inputs[i].playback })
+    true
+}
+
+priv fn bind_pictures(mut live: MediaState, show: freemix.engine.ShowState) {
+    let providers: Vec<freemix.types.InputId> = []
+    for owner in live.roster.owners {
+        if show.title_index(owner.input).is_none() { providers.push(owner.input) }
+    }
+    live.video.bind_providers(move providers)
+}
+
+priv fn install_fonts(mut live: MediaState, id: freemix.types.InputId, move set: AssetSet) fails { MediaError } {
+    for font in set.fonts {
+        for old in live.roster.fonts {
+            if font.family == old.family && font.weight == old.weight && font.asset_uri != old.asset_uri {
+                fail input_error(id, "conflicting title font")
+            }
+        }
+    }
+    live.video.extend_assets(move set.decoded) catch { _ => fail input_error(id, "title asset capacity") }
+    for font in move set.fonts {
+        if !(live.roster.fonts.any { f => f.family == font.family && f.weight == font.weight }) {
+            live.roster.fonts.push(move font)
+        }
+    }
+}
+
+priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    ticket: InputTicket, move prepared: PreparedInput) -> Option<InputActivation>
+    needs { freemix.live_source.Sources, std.sys.Fs } fails { MediaError } {
+    let id = ticket.input
+    let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown input") }
+    let .Some(canvas) = live.roster.canvas else { fail input_error(id, "missing canvas") }
+    let .Some(row) = project.input(id) else { fail input_error(id, "unknown input") }
+    let paused = show.inputs[i].lifecycle.paused
+    match prepared {
+        .Movie { binding, info } => {
+            let .Media { asset_uri } = show.inputs[i].source else { fail input_error(id, "expected movie") }
+            let .Some(settings) = show.inputs[i].playback else { fail input_error(id, "missing settings") }
+            if binding.uri != asset_uri || binding.root != live.roster.root || canvas != binding.canvas ||
+                show.media_list_index(id).is_some() || show.media_index(id).is_some() { fail input_error(id, "movie changed") }
+            let media = install_movie(mut live, show, id, binding, info, settings, paused)?
+            .Some(.Movie { ticket, media: move media })
+        },
+        .List(clips) => {
+            let .Some(k) = show.media_list_index(id) else { fail input_error(id, "expected list") }
+            install_list(mut live, show.media_lists[k], move clips, paused, canvas)?
+            .Some(.List { ticket })
+        },
+        .Image(frame) => {
+            let bytes = canvas.width * canvas.height * 4
+            if !(row.kind is .Image { .. }) || frame.format.dims != project.settings.video.dims ||
+                frame.format.pixel != .Rgba8 || frame.data.len() != bytes ||
+                bytes * (live.roster.stills.len() + 1) > 268_435_456 {
+                fail input_error(id, "invalid still layout or capacity")
+            }
+            live.roster.stills.push(id)
+            put_picture(mut live.frames, id.value, move frame)
+            .None
+        },
+        .Title { title, assets } => {
+            if title.input != id || !(row.kind is .Title { .. }) || show.title_index(id).is_some() {
+                fail input_error(id, "title changed")
+            }
+            install_fonts(mut live, id, move assets)?
+            .Some(.Title { ticket, title: move title })
+        },
+        .Capture { device, mic } => {
+            let .Some(grant) = grant_index(live.roster, row) else { fail input_error(id, "missing capture grant") }
+            match row.kind {
+                .Device { stable_key, capture } => {
+                    if device.kind != .Camera || device.key != stable_key || mic.is_some() != capture.audio_device.is_some() {
+                        fail input_error(id, "unexpected capture devices")
+                    }
+                    let mode = freemix.devices.VideoMode { width: capture.width, height: capture.height, fps: capture.frame_rate.fps_nominal() }
+                    open_capture(mut live, id, device, canvas, .Some(mode), paused, capture.loss_slate)?
+                    if mic is .Some(m) {
+                        if m.kind != .Microphone || capture.audio_device != .Some(m.key.clone()) {
+                            fail input_error(id, "unexpected microphone")
+                        }
+                        open_capture(mut live, id, m, canvas, .None, paused, false)?
+                    }
+                },
+                .SystemAudio { config } if mic.is_none() && device.kind == .SystemAudio && device.key == config.device =>
+                    open_capture(mut live, id, device, canvas, .None, paused, false)?,
+                .ScreenCapture { .. } if mic.is_none() && device.backend == .X11 => {
+                    let .Some(bound) = live.roster.grants[grant].screen else { fail input_error(id, "screen not authorized") }
+                    if !freemix.devices.screen_still_bound(bound, [device.clone()]) { fail input_error(id, "screen changed") }
+                    open_capture(mut live, id, device, canvas, .None, paused, true)?
+                },
+                _ => fail input_error(id, "capture changed"),
+            }
+            .None
+        },
+    }
+}
+
+/// Stage all required handles before publishing a transport. A failed
+/// initial seek, spare reader or paired microphone must release its siblings.
+priv fn finish_input(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
+    move answer: InputResult) -> Option<InputActivation> needs { freemix.live_source.Sources, std.sys.Fs } {
+    let ticket = answer.ticket
+    if !owns_input(show, ticket) || !live.roster.owners.contains(ticket) { return .None }
+    let id = ticket.input
+    for i in 0..live.inactive_inputs.len() {
+        if live.inactive_inputs[i].input != id.value || live.inactive_inputs[i].state != "preparing" { continue }
+        let first = live.feeds.len()
+        let reason = match answer.result {
+            .Err(error) => error,
+            .Ok(prepared) => {
+                match (try install_prepared(mut live, show, project, ticket, move prepared)) {
+                    .Ok(activation) => {
+                        for k in first..live.feeds.len() { live.feeds[k].owner = ticket.generation }
+                        let _ = live.inactive_inputs.try_remove(i)
+                        live.preview = .None
+                        live.program = .None
+                        return move activation
+                    },
+                    .Err(error) => preparation_reason(error),
+                }
+            },
+        }
+        while live.feeds.len() > first {
+            if live.feeds.try_remove(first) is .Some(feed) { close_feed(mut feed) }
+        }
+        let failed = offline_status(id, live.inactive_inputs[i].kind, reason)
+        failed.settings = live.inactive_inputs[i].settings
+        live.inactive_inputs[i] = move failed
+        break
+    }
+    .None
+}

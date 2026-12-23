@@ -23,7 +23,7 @@ test "input availability: snapshots and complete samples share the authority sta
         let other = FeedStatus { kind: "network", input: 4 }
         source_state(mut other, .Failed { error: .NotFound })
         assert other.offline == .Some(.NetworkUnavailable)
-        live.missing_movies = [movie.clone(), FeedStatus { kind: "Camera", input: 2 }, mic,
+        live.inactive_inputs = [movie.clone(), FeedStatus { kind: "Camera", input: 2 }, mic,
             FeedStatus { kind: "media", input: 3, state: "preparing" }, other]
         provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
             let snap = freemix.ingress.Authority.snapshot()?

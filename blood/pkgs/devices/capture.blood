@@ -207,13 +207,48 @@ priv fn check_av(device: Device, inventory: Vec<Device>) fails { DeviceError } {
 
 pub fn probe(kind: Kind, key: str) -> Device needs { Displays, std.sys.Process, std.sys.Env } fails { DeviceError } {
     if key.trim().len() == 0 { fail DeviceError.InvalidSelection }
+    if kind != .Screen { return probe_capture(kind, key)? }
     if std.os.macos() {
         let av = av_list()?
-        let device = if kind == .Screen { resolve(displays()?, kind, key)? } else { resolve(av, kind, key)? }
+        let device = resolve(displays()?, kind, key)?
         check_av(device, av)?
         return device
     }
-    let device = resolve(discover(kind)?, kind, key)?
+    probe_linux(kind, key)?
+}
+
+/// Camera and audio discovery is allowed on a worker with process access.
+/// It has no authority to enumerate or choose a display.
+pub fn probe_capture(kind: Kind, key: str) -> Device needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    if kind == .Screen || key.trim().len() == 0 { fail DeviceError.InvalidSelection }
+    if std.os.macos() {
+        let av = av_list()?
+        let device = resolve(av, kind, key)?
+        check_av(device, av)?
+        return device
+    }
+    probe_linux(kind, key)?
+}
+
+/// A capture grant identifies a physical display. Re-resolve its key
+/// before using a volatile AVFoundation ordinal or X11 screen rectangle.
+pub fn screen_still_bound(bound: Device, inventory: Vec<Device>) -> bool {
+    if bound.kind != .Screen { return false }
+    let .Ok(now) = (try resolve(inventory, .Screen, bound.key)) else { return false }
+    now.backend == bound.backend && now.source == bound.source &&
+        now.width == bound.width && now.height == bound.height
+}
+
+pub fn refresh_x11(bound: Device) -> Device needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    if bound.backend != .X11 || bound.kind != .Screen { fail DeviceError.InvalidSelection }
+    let current = probe_linux(.Screen, bound.key)?
+    if !screen_still_bound(bound, [current.clone()]) { fail DeviceError.Lost }
+    move current
+}
+
+priv fn probe_linux(kind: Kind, key: str) -> Device needs { std.sys.Process, std.sys.Env } fails { DeviceError } {
+    if !std.os.linux() { fail DeviceError.Unsupported }
+    let device = resolve(linux_devices(kind)?, kind, key)?
     let driver = match device.backend {
         .V4l2 => "v4l2"
         .Pulse => "pulse"

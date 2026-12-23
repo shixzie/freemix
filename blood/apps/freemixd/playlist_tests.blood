@@ -104,7 +104,7 @@ test "native playlist: re-cue an ended movie twice, hold on pause and advance on
                 assert core.snapshot().inputs[0].movie
                 let media = std.sync.Mutex.new(move live)
                 defer { let _ = std.sync.Mutex.into_inner(move media) }
-                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), MediaDriver.Connected } {
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), InputQueue.Off, MediaDriver.Connected } {
                     let held = 0u64
                     let delivered = [0u64, 0u64, 0u64].to_vec()
                     let start = 0u64

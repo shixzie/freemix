@@ -1,5 +1,12 @@
 namespace freemix.live_source
 
+/// A prepared descriptor can wait in a queue. Recheck the original
+/// identity before installing it, and again on every child launch.
+pub fn Clip.verify_asset(clip: Clip, growing: bool) needs { std.sys.Fs } fails { SourceError } {
+    if clip.original.is_none() { fail SourceError.InvalidSpec }
+    let _ = check_clip_path(clip, growing, .None, 0)?
+}
+
 /// Every child reopens the path. Recheck on each spawn, including a loop
 /// or a delayed seek. A growing file can change length and timestamps but
 /// cannot change volume, identity or shrink below an observed measurement.

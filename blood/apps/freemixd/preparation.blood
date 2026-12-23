@@ -1,0 +1,172 @@
+namespace freemixd_main
+
+// A seek changes decoder time, but a replacement or reopening changes
+// who owns the decoder. Only the latter invalidates a pending inspection.
+@derive(Copy, Eq, Show)
+pub struct InputTicket {
+    input: freemix.types.InputId
+    generation: u64
+}
+
+priv fn input_ticket(row: freemix.engine.ShowInput) -> InputTicket {
+    InputTicket { input: row.id, generation: row.generation }
+}
+
+pub struct InputRequest {
+    ticket: InputTicket
+    root: str
+    canvas: freemix.live_source.Canvas
+    format: freemix.types.VideoFormat
+    source: freemix.model.InputKind
+    list: Option<freemix.model.MediaList> = .None
+    screen: Option<freemix.devices.Device> = .None
+}
+
+pub enum PreparedInput {
+    Movie { binding: MovieBinding, info: freemix.codec.MediaProbe }
+    List(Vec<freemix.live_source.Clip>)
+    Image(freemix.types.RawVideo)
+    Title { title: freemix.engine.ShowTitle, assets: AssetSet }
+    Capture { device: freemix.devices.Device, mic: Option<freemix.devices.Device> }
+}
+
+pub struct InputResult {
+    ticket: InputTicket
+    result: Result<PreparedInput, freemix.protocol.InputOfflineReason>
+}
+
+/// One foreground producer and one worker. No process, image, or mutable
+/// engine state crosses the boundary by reference. The active ticket stays
+/// occupied until its result is taken, so only one decoded still can wait.
+pub shareable service InputQueue default InputQueue.Off {
+    fn idle() -> bool
+    fn offer(move item: InputRequest) -> bool
+    fn next() -> Option<InputRequest>
+    fn cancel(ticket: InputTicket)
+    fn current(ticket: InputTicket) -> bool
+    fn finish(move item: InputResult) -> bool
+    fn take(wait: bool) -> Option<InputResult>
+    fn close()
+}
+
+pub layer InputQueue.Off: InputQueue {
+    fn idle() -> bool { false }
+    fn offer(move item: InputRequest) -> bool { false }
+    fn next() -> Option<InputRequest> { .None }
+    fn cancel(ticket: InputTicket) {}
+    fn current(ticket: InputTicket) -> bool { true }
+    fn finish(move item: InputResult) -> bool { false }
+    fn take(wait: bool) -> Option<InputResult> { .None }
+    fn close() {}
+}
+
+priv struct InputWork {
+    ticket: Option<InputTicket> = .None
+    cancelled: bool = false
+    closed: bool = false
+}
+
+priv fn empty_input_work() -> std.sync.Mutex<InputWork> { std.sync.Mutex.new(InputWork {}) }
+priv fn input_requests() -> std.sync.Channel<InputRequest> { std.sync.Channel.new<InputRequest>(1) }
+priv fn input_results() -> std.sync.Channel<InputResult> { std.sync.Channel.new<InputResult>(1) }
+priv fn release_requests(move ch: std.sync.Channel<InputRequest>) { std.sync.Channel.release(move ch) }
+priv fn release_results(move ch: std.sync.Channel<InputResult>) { std.sync.Channel.release(move ch) }
+
+pub layer InputQueue.Live: InputQueue {
+    let work: std.sync.Mutex<InputWork> = empty_input_work()
+    let requests: std.sync.Channel<InputRequest> = input_requests()
+    let results: std.sync.Channel<InputResult> = input_results()
+    defer release_requests(move requests)
+    defer release_results(move results)
+
+    fn idle() -> bool { work.with { w => w.ticket.is_none() && !w.closed } }
+    fn offer(move item: InputRequest) -> bool {
+        let key = item.ticket
+        let ready = work.with { mut w =>
+            if w.ticket.is_some() || w.closed { false }
+            else { w.ticket = .Some(key); w.cancelled = false; true }
+        }
+        if !ready { return false }
+        if requests.try_send(move item).is_ok() { return true }
+        work.with { mut w => { w.ticket = .None } }
+        false
+    }
+    fn next() -> Option<InputRequest> { (try requests.recv()).ok() }
+    fn cancel(ticket: InputTicket) {
+        work.with { mut w => if w.ticket == .Some(ticket) { w.cancelled = true } }
+    }
+    fn current(ticket: InputTicket) -> bool {
+        work.with { w => w.ticket == .Some(ticket) && !w.closed && !w.cancelled }
+    }
+    fn finish(move item: InputResult) -> bool { results.try_send(move item).is_ok() }
+    fn take(wait: bool) -> Option<InputResult> {
+        let received = if wait { (try results.recv()).ok() } else { results.try_recv().ok() }
+        let .Some(result) = received else { return .None }
+        work.with { mut w => { w.ticket = .None } }
+        .Some(move result)
+    }
+    fn close() {
+        work.with { mut w => { w.closed = true } }
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(results)
+    }
+}
+
+priv fn prepare_one(request: InputRequest) -> PreparedInput
+    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } fails { MediaError } {
+    let id = request.ticket.input
+    if !InputQueue.current(request.ticket) { fail input_error(id, "superseded") }
+    match request.source {
+        .Media { asset_uri, .. } => {
+            if request.list is .Some(list) {
+                return .List(inspect_list(request.root, id, list, request.canvas, .Some(request.ticket))?)
+            }
+            inspect_movie(request.root, id, asset_uri, request.canvas)?
+        },
+        .Image { config } => .Image(read_still(request.root, config, id, request.format)?),
+        .Title { title } => {
+            let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+            let loaded = load_title(mut assets, request.root, id, title, id.value)?
+            .Title { title: move loaded, assets: move assets }
+        },
+        .Device { stable_key, capture } => {
+            if capture.scan != .Progressive { fail input_error(id, "capture requires progressive video") }
+            let device = probe_input(id, .Camera, stable_key)?
+            let mic: Option<freemix.devices.Device> = .None
+            if capture.audio_device is .Some(key) {
+                if !InputQueue.current(request.ticket) { fail input_error(id, "superseded") }
+                mic = .Some(probe_input(id, .Microphone, key)?)
+            }
+            .Capture { device, mic }
+        },
+        .SystemAudio { config } => .Capture { device: probe_input(id, .SystemAudio, config.device)?, mic: .None },
+        .ScreenCapture { .. } => {
+            let .Some(bound) = request.screen else { fail input_error(id, "screen not authorized") }
+            let device = freemix.devices.refresh_x11(bound) catch { _ => fail decoder_error(id, "Screen", .Disconnected) }
+            .Capture { device, mic: .None }
+        },
+        _ => fail input_error(id, "unsupported source"),
+    }
+}
+
+priv fn probe_input(id: freemix.types.InputId, kind: freemix.devices.Kind, key: str)
+    -> freemix.devices.Device needs { std.sys.Process, std.sys.Env } fails { MediaError } {
+    freemix.devices.probe_capture(kind, key) catch { _ => fail MediaError {
+        message: "input ${id.value}: device unavailable", offline: .Some(.DeviceUnavailable),
+    } }
+}
+
+priv fn complete_preparation(request: InputRequest) -> InputResult
+    needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let result: Result<PreparedInput, freemix.protocol.InputOfflineReason> = match (try prepare_one(request)) {
+        .Ok(prepared) => .Ok(move prepared),
+        .Err(error) => .Err(preparation_reason(error)),
+    }
+    InputResult { ticket: request.ticket, result: move result }
+}
+
+priv fn input_worker() needs { InputQueue, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    while InputQueue.next() is .Some(request) {
+        if !InputQueue.finish(complete_preparation(request)) { break }
+    }
+}

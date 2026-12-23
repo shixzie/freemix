@@ -154,7 +154,7 @@ test "native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only a
                 let ordinary = live.feeds[0].handle
                 let editor = freemix.ingress.CallerContext { principal_id: 55, session_id: 55, role: .Admin }
                 let slot = freemix.protocol.WireStingerSlotId { number: 1 }
-                provide { MediaDriver.Connected, DaemonControlLayer(core, move live) } {
+                provide { InputQueue.Off, MediaDriver.Connected, DaemonControlLayer(core, move live) } {
                     let before = freemix.ingress.Authority.snapshot()?
                     assert before.stingers[0].readiness == .Missing && before.stingers[1].readiness == .Missing
                     let not_ready = stinger_call("early", .Stinger { slot, duration_frames: 14 })
@@ -268,7 +268,7 @@ test "native Stinger: shared FFmpeg alpha and stereo re-cue at zero, hold only a
     }
 }
 
-test "native Stinger: only an absent optional bundle file can start in fallback, never a symlink or a live bus" {
+test "native Stinger: missing ordinary and routed movies start offline, symlinks still prevent startup" {
     provide { NativeTestHost } {
         provide { freemix.process.Processes.Posix } {
             provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
@@ -292,26 +292,26 @@ test "native Stinger: only an absent optional bundle file can start in fallback,
                 let required = p.clone()
                 required.stingers = []
                 let plain = freemix.control.ControlCore.from_project(config, required)?
-                assert (try prepare_media(mut plain, options)).is_err()
+                assert describe_media(prepare_media(mut plain, options)?).inputs[0].offline == .Some(.SourceMissing)
                 let on_air = p.clone()
                 on_air.main_mix = .Some(freemix.model.MainMix {
                     desired_program: p.inputs[2].id, desired_preview: p.inputs[1].id })
                 let active = freemix.control.ControlCore.from_project(config, on_air)?
-                assert (try prepare_media(mut active, options)).is_err()
+                assert describe_media(prepare_media(mut active, options)?).inputs[0].offline == .Some(.SourceMissing)
                 let key = p.inputs[2].id
                 let secondary = p.clone()
                 secondary.secondary_mixes[0].preview = .Some(.Input { input: key })
                 let bank = freemix.control.ControlCore.from_project(config, secondary)?
-                assert (try prepare_media(mut bank, options)).is_err()
+                assert describe_media(prepare_media(mut bank, options)?).inputs[0].offline == .Some(.SourceMissing)
                 secondary.secondary_mixes[0].preview = p.secondary_mixes[0].preview
                 secondary.secondary_mixes[0].program = .Input { input: key }
                 let program = freemix.control.ControlCore.from_project(config, secondary)?
-                assert (try prepare_media(mut program, options)).is_err()
+                assert describe_media(prepare_media(mut program, options)?).inputs[0].offline == .Some(.SourceMissing)
                 let routed = p.clone()
                 routed.add_starter_outputs()
                 routed.logical_outputs[0].source = .Input { input: key }
                 let output = freemix.control.ControlCore.from_project(config, routed)?
-                assert (try prepare_media(mut output, options)).is_err()
+                assert describe_media(prepare_media(mut output, options)?).inputs[0].offline == .Some(.SourceMissing)
                 std.sys.Fs.symlink("${root}/other", "${root}/assets/key.mkv")?
                 let linked = freemix.control.ControlCore.from_project(config, p)?
                 assert (try prepare_media(mut linked, options)).is_err()
