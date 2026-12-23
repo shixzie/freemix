@@ -37,7 +37,29 @@ priv struct ManifestSource {
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
-priv struct ManifestField { field: u64, column: str, kind: str, required: bool = true, fallback: Option<std.json.Value> = .None }
+priv struct ManifestScale { multiply: i64 = 1, divide: i64 = 1, offset: i64 = 0, rounding: str = "reject" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestRule {
+    trim: bool = false
+    blank_is_missing: bool = false
+    number: Option<ManifestScale> = .None
+    case: str = "keep"
+    prefix: str = ""
+    suffix: str = ""
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ManifestField {
+    field: u64
+    column: str
+    kind: str
+    required: bool = true
+    fallback: Option<std.json.Value> = .None
+    rule: Option<ManifestRule> = .None
+}
 
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
@@ -83,7 +105,7 @@ pub enum FeedManifestError {
 pub enum FeedSourceProblem { Id, Origin, Format, Size, SecretName, SecretReused, SecretMissing, Cleartext, Credential, Folder, InsideProject, Refused }
 
 @derive(Copy, Eq, Show)
-pub enum FeedTitleProblem { Id, Source, Input, Template, Fields, Kind, Fallback, Row, Missing }
+pub enum FeedTitleProblem { Id, Source, Input, Template, Fields, Kind, Fallback, Rule, Row, Missing }
 
 pub fn FeedManifestError.message(e: FeedManifestError) -> str {
     match e {
@@ -123,6 +145,7 @@ pub fn FeedManifestError.message(e: FeedManifestError) -> str {
                 .Fields => "the fields are not valid"
                 .Kind => "a field must be text, number or color"
                 .Fallback => "a fallback must match its field's kind, and when_missing fallback needs one for every field"
+                .Rule => "a field rule is not valid or does not fit its field's kind"
                 .Row => "give either a row or a valid key"
                 .Missing => "when_missing must be keep, clear or fallback"
             }
@@ -180,7 +203,8 @@ priv fn parent_folder(path: str) -> str {
     if end == 0 { "/" } else { path[0..end].clone() }
 }
 
-priv fn read_feed_file(path: str, project: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { FeedManifestError } {
+priv fn read_feed_file(path: str, project: str, limit: u64 = MAX_FEED_MANIFEST_BYTES)
+    -> std.bytes.Bytes needs { std.sys.Fs } fails { FeedManifestError } {
     try {
         if !(std.sys.Fs.stat(path)?.kind is .File) { fail FeedManifestError.Unreadable }
         let real = std.sys.Fs.resolve(path)?
@@ -190,8 +214,8 @@ priv fn read_feed_file(path: str, project: str) -> std.bytes.Bytes needs { std.s
         if (before.mode & 0o022) != 0 || (std.sys.Fs.stat(parent_folder(real))?.mode & 0o022) != 0 {
             fail FeedManifestError.Unprotected
         }
-        if before.len > MAX_FEED_MANIFEST_BYTES { fail FeedManifestError.TooLarge }
-        let bytes = std.sys.Fs.read_regular_bounded_nofollow(real, MAX_FEED_MANIFEST_BYTES)?
+        if before.len > limit { fail FeedManifestError.TooLarge }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(real, limit)?
         if std.sys.Fs.stat(real)? != before { fail FeedManifestError.Unreadable }
         bytes
     } catch {
@@ -221,6 +245,22 @@ priv fn feed_format(source: ManifestSource) -> Option<freemix.data.ProviderForma
     }
 }
 
+/// `None` when a word, a limit or the field's kind does not fit.
+priv fn feed_rule(given: ManifestRule, kind: freemix.data.TitleFieldKind) -> Option<freemix.data.TitleFieldRule> {
+    let .Some(case) = freemix.data.TitleTextCase.from_token(given.case) else { return .None }
+    let number: Option<freemix.data.TitleNumberScale> = .None
+    if given.number is .Some(n) {
+        let .Some(rounding) = freemix.data.NumberRounding.from_token(n.rounding) else { return .None }
+        number = .Some(freemix.data.TitleNumberScale { multiply: n.multiply, divide: n.divide, offset: n.offset, rounding })
+    }
+    let rule = freemix.data.TitleFieldRule {
+        trim: given.trim, blank_is_missing: given.blank_is_missing, number, case
+        prefix: given.prefix.clone(), suffix: given.suffix.clone()
+    }
+    if (try rule.validate(kind)).is_err() { return .None }
+    .Some(rule)
+}
+
 priv fn feed_link(title: ManifestTitle, row: u64) -> FeedLink fails { FeedManifestError } {
     if !feed_name(title.id) { fail FeedManifestError.Title { row, problem: .Id } }
     if title.input == 0 { fail FeedManifestError.Title { row, problem: .Input } }
@@ -246,6 +286,10 @@ priv fn feed_link(title: ManifestTitle, row: u64) -> FeedLink fails { FeedManife
             binding.fallback = feed_fallback(given, kind)
             if binding.fallback.is_none() { fail bad_fallback }
         } else if title.when_missing == "fallback" { fail bad_fallback }
+        if entry.rule is .Some(given) {
+            binding.rule = feed_rule(given, kind)
+            if binding.rule.is_none() { fail FeedManifestError.Title { row, problem: .Rule } }
+        }
         bindings.push(binding)
         fields.push((freemix.titles.FieldId.new(entry.field), expected))
     }

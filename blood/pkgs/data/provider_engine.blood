@@ -426,6 +426,7 @@ priv fn provider_status_code(status: TitleFieldStatus) -> str {
         .Path(_) => "path"
         .Transform(_) => "transform"
         .Coercion(_) => "coercion"
+        .Rule(error) => error.code()
         plain => plain.message()
     }
 }

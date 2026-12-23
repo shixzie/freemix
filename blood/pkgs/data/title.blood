@@ -181,6 +181,25 @@ fn parse_color_text(text: str) -> Option<TitleColor> {
     .Some(TitleColor { r, g, b, a })
 }
 
+/// Reads a number written as text, with spaces around it and a leading `+` allowed.
+priv fn title_text_decimal(text: str) -> DataDecimal fails { CoercionError } {
+    let trimmed = std.text.trim(text.clone())
+    let decoded: str = ""
+    if trimmed.len() > 0u64 && std.text.byte(trimmed, 0u64) == '+' {
+        if trimmed.len() == 1u64 || std.text.byte(trimmed, 1u64) == '-' {
+            fail CoercionError.InvalidNumber(text.clone())
+        }
+        decoded.push(trimmed[1u64..trimmed.len()].clone())
+    } else {
+        decoded.push(trimmed.clone())
+    }
+    try {
+        DataDecimal.parse(decoded)?
+    } catch {
+        _ => { fail CoercionError.InvalidNumber(text.clone()) }
+    }
+}
+
 /// Coerces one present value into a title field value.
 pub fn coerce_title_value(value: DataValue, kind: TitleFieldKind, policy: CoercionPolicy) -> TitleFieldValue fails { CoercionError } {
     match kind {
@@ -203,21 +222,7 @@ pub fn coerce_title_value(value: DataValue, kind: TitleFieldKind, policy: Coerci
                 .Integer(i) => .Number(i)
                 .Decimal(d) => .Number(round_decimal_value(d, policy.rounding)?)
                 .String(text) => {
-                    let trimmed = std.text.trim(text.clone())
-                    let decoded: str = ""
-                    if trimmed.len() > 0u64 && std.text.byte(trimmed, 0u64) == '+' {
-                        if trimmed.len() == 1u64 || std.text.byte(trimmed, 1u64) == '-' {
-                            fail CoercionError.InvalidNumber(text.clone())
-                        }
-                        decoded.push(trimmed[1u64..trimmed.len()].clone())
-                    } else {
-                        decoded.push(trimmed.clone())
-                    }
-                    let decimal = try {
-                        DataDecimal.parse(decoded)?
-                    } catch {
-                        _ => { fail CoercionError.InvalidNumber(text.clone()) }
-                    }
+                    let decimal = title_text_decimal(text)?
                     .Number(round_decimal_value(decimal, policy.rounding)?)
                 }
                 _ => { fail CoercionError.Unsupported { kind, actual: value.value_type() } }
@@ -259,6 +264,8 @@ pub struct TitleFieldBinding {
     pub transforms: Vec<Transform>
     pub required: bool
     pub fallback: Option<TitleFieldValue>
+    /// Runs after `transforms`. `None` leaves the value as it is.
+    pub rule: Option<TitleFieldRule> = .None
 }
 
 pub fn TitleFieldBinding.new(field: str, source: DataPath, kind: TitleFieldKind) -> TitleFieldBinding {
@@ -284,6 +291,12 @@ pub fn TitleFieldBinding.with_fallback(b: TitleFieldBinding, fallback: TitleFiel
     out
 }
 
+pub fn TitleFieldBinding.with_rule(b: TitleFieldBinding, rule: TitleFieldRule) -> TitleFieldBinding {
+    let out = b.clone()
+    out.rule = .Some(rule.clone())
+    out
+}
+
 pub fn TitleFieldBinding.with_transform(b: TitleFieldBinding, transform: Transform) -> TitleFieldBinding {
     let out = b.clone()
     out.transforms.push(transform.clone())
@@ -298,6 +311,7 @@ pub enum TitleMapperError {
     DuplicateField(str)
     FallbackKindMismatch { field: str, expected: TitleFieldKind, actual: TitleFieldKind }
     InvalidFallback { field: str, error: CoercionError }
+    InvalidRule { field: str, problem: TitleRuleProblem }
 }
 
 pub fn TitleMapperError.message(e: TitleMapperError) -> str {
@@ -310,6 +324,7 @@ pub fn TitleMapperError.message(e: TitleMapperError) -> str {
             "fallback for `${field}` has the wrong kind; expected ${kind_name(expected)}, found ${kind_name(actual)}"
         }
         .InvalidFallback { field, error } => "fallback for `${field}` is invalid: ${CoercionError.message(error)}"
+        .InvalidRule { field, problem } => "rule for `${field}` is invalid: ${problem.message()}"
     }
 }
 
@@ -333,11 +348,12 @@ pub enum TitleFieldStatus {
     Path(DataPathError)
     Transform(TransformError)
     Coercion(CoercionError)
+    Rule(TitleRuleError)
 }
 
 pub fn TitleFieldStatus.is_error(s: TitleFieldStatus) -> bool {
     match s {
-        .Missing | .Path(_) | .Transform(_) | .Coercion(_) => true
+        .Missing | .Path(_) | .Transform(_) | .Coercion(_) | .Rule(_) => true
         _ => false
     }
 }
@@ -352,6 +368,7 @@ pub fn TitleFieldStatus.message(s: TitleFieldStatus) -> str {
         .Path(e) => DataPathError.message(e)
         .Transform(e) => TransformError.message(e)
         .Coercion(e) => CoercionError.message(e)
+        .Rule(e) => e.message()
     }
 }
 
@@ -443,6 +460,11 @@ pub fn TitleMapper.new(raw_bindings: Vec<TitleFieldBinding>, policy: CoercionPol
         if binding.transforms.len() > TITLE_MAX_TRANSFORMS_PER_BINDING {
             fail TitleMapperError.TooManyTransforms { field: binding.field.clone(), limit: TITLE_MAX_TRANSFORMS_PER_BINDING }
         }
+        if binding.rule is .Some(rule) {
+            try { rule.validate(binding.kind)? } catch {
+                problem => fail TitleMapperError.InvalidRule { field: binding.field.clone(), problem }
+            }
+        }
         match binding.fallback.clone() {
             .Some(fallback) => {
                 if TitleFieldValue.kind(fallback.clone()) != binding.kind {
@@ -495,6 +517,11 @@ priv fn map_title_binding(binding: TitleFieldBinding, row: DataValue, policy: Co
         value = mapped
     }
     if value.is_null() { return (.None, .Missing) }
+    if binding.rule is .Some(rule) {
+        let ruled = try { apply_title_rule(rule, value)? } catch { error => return (.None, .Rule(error)) }
+        let .Some(shown) = ruled else { return (.None, .Missing) }
+        value = shown
+    }
     if binding.kind != .Text && policy.empty_string_is_missing {
         match value.clone() {
             .String(text) => {

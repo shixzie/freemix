@@ -232,6 +232,52 @@ test "data feeds: a typed fallback fills the title when its row is missing" {
     }
 }
 
+test "data feeds: field rules in the launch file shape what the title gets" {
+    let text = "\"kind\":\"text\""
+    let number = "\"kind\":\"number\""
+    let named = std.text.replace(feed_text("live"), text,
+        "${text},\"fallback\":\"TBC\",\"rule\":{\"trim\":true,\"blank_is_missing\":true,\"case\":\"upper\",\"prefix\":\"<\",\"suffix\":\">\"}")
+    let ruled = std.text.replace(named, number,
+        "${number},\"rule\":{\"number\":{\"multiply\":3,\"divide\":2,\"offset\":-1,\"rounding\":\"half_away\"}}")
+    let launch = provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        plan_feeds(std.bytes.of_str(ruled).view_of(), "/show.freemix", feed_logins())?
+    }
+    let cases: Vec<(str, str, i64)> = [("name,score\n Ana ,3\n", "<ANA>", 4), ("name,score\n  ,1\n", "TBC", 1)]
+    for (body, name, score) in cases {
+        provide { DataFeeds.Live(launch) } {
+            let desk = FeedDesk {}
+            DataFeeds.open_pushes(0)
+            DataFeeds.bind(feed_targets(DataFeeds.wanted(), feed_show(4, 9)))
+            assert DataFeeds.push("live", 6_000, feed_sign("live", 6_000, body), std.bytes.of_str(body).view_of(), 0, 6_000) is .Queued
+            feed_turn_at(mut desk, launch, 0)
+            let .Some(batch) = DataFeeds.ready() else { assert false; return }
+            let .SetTitleFields { fields: written, .. } = batch.command else { assert false; return }
+            assert written.len() == 2 && written[0].value == .Text(name.clone()) && written[1].value == .Number(score)
+        }
+    }
+}
+
+test "data feeds: field rules are refused when misspelled, out of range or on the wrong kind" {
+    let good = feed_text("scores")
+    let text = "\"kind\":\"text\""
+    let number = "\"kind\":\"number\""
+    assert feed_problem(std.text.replace(good, text, "${text},\"rule\":{}")) is .None
+    let long = std.text.repeat("x", freemix.data.TITLE_RULE_MAX_AFFIX_BYTES + 1)
+    for rule in ["{\"case\":\"Upper\"}", "{\"prefix\":\"${long}\"}", "{\"suffix\":\"a\\nb\"}", "{\"number\":{\"divide\":0}}",
+        "{\"number\":{\"rounding\":\"up\"}}", "{\"number\":{},\"case\":\"lower\"}"] {
+        assert feed_problem(std.text.replace(good, text, "${text},\"rule\":${rule}")) is .Some(.Title { row: 1, problem: .Rule })
+    }
+    for rule in ["{\"trim\":true}", "{\"suffix\":\"%\"}", "{\"number\":{\"multiply\":0}}", "{\"number\":{\"offset\":1000000000001}}"] {
+        assert feed_problem(std.text.replace(good, number, "${number},\"rule\":${rule}")) is .Some(.Title { row: 1, problem: .Rule })
+    }
+    for rule in ["{\"upper\":true}", "{\"number\":{\"scale\":2}}", "{\"number\":{\"multiply\":1.5}}", "{\"trim\":true,\"trim\":false}", "\"trim\""] {
+        assert feed_problem(std.text.replace(good, text, "${text},\"rule\":${rule}")) is .Some(.Invalid)
+    }
+    let message = FeedManifestError.Title { row: 1, problem: .Rule }.message()
+    assert message.starts_with("data feed title 1: ") && !message.contains(long)
+}
+
 test "data feeds: a file reaches the bound title as one guarded engine command" {
     let launch = feed_launch("scores")?
     provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch) } {

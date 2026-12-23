@@ -1,0 +1,148 @@
+namespace freemix.data
+
+priv fn fr_map(rule: TitleFieldRule, kind: TitleFieldKind, value: DataValue, fallback: Option<TitleFieldValue>)
+    -> (Option<TitleFieldValue>, TitleFieldStatus) fails { TitleMapperError } {
+    let binding = TitleFieldBinding.new("1", DataPath.root().field("v"), kind).with_rule(rule)
+    binding.fallback = fallback.clone()
+    let row: Map<str, DataValue> = Map.new()
+    row.insert("v", value.clone())
+    let report = TitleMapper.new([binding], CoercionPolicy.default())?.map_row(.Object(row))
+    (report.values.get_cloned_str("1"), report.fields[0].status.clone())
+}
+
+priv fn fr_text(rule: TitleFieldRule, cell: str) -> Option<TitleFieldValue> fails { TitleMapperError } {
+    fr_map(rule, .Text, .String(cell.clone()), .None)?.0
+}
+
+priv fn fr_scaled(text: str, scale: TitleNumberScale) -> Result<i64, TitleRuleError> {
+    try { .Ok(scale_title_number(rule_decimal(.String(text.clone()))?, scale)?) } catch { e => .Err(e) }
+}
+
+test "feed transforms: text steps run in one order and change nothing by default" {
+    assert fr_text(TitleFieldRule {}, "  Ana ")? == .Some(.Text("  Ana "))
+    assert fr_text(TitleFieldRule { trim: true, case: .Upper, prefix: "<", suffix: " >" }, "  Ana María ")? == .Some(.Text("<ANA MARíA >"))
+    assert fr_text(TitleFieldRule { case: .Lower }, "ÁBC")? == .Some(.Text("Ábc"))
+    assert fr_text(TitleFieldRule { prefix: "{value}", suffix: "{first}" }, "{last}")? == .Some(.Text("{value}{last}{first}"))
+    // Other scalars read as they would without a rule.
+    assert fr_map(TitleFieldRule { trim: true, suffix: "%" }, .Text, .Integer(-5), .None)?.0 == .Some(.Text("-5%"))
+    let points = TitleFieldRule { number: .Some(TitleNumberScale { multiply: 3, offset: 1 }), suffix: " pts" }
+    assert fr_text(points, " 4 ")? == .Some(.Text("13 pts"))
+}
+
+test "feed transforms: only a missing value takes the fallback, as written" {
+    let fallback: Option<TitleFieldValue> = .Some(.Text("TBC"))
+    let rule = TitleFieldRule { blank_is_missing: true, case: .Lower, prefix: "#" }
+    assert fr_map(rule, .Text, .String(" \t "), fallback)? == (.Some(.Text("TBC")), .Fallback)
+    assert fr_map(rule, .Text, .Null, fallback)? == (.Some(.Text("TBC")), .Fallback)
+    assert fr_map(rule, .Text, .String(""), .None)? == (.None, .Missing)
+    // Without the step a blank cell is still a value.
+    assert fr_map(TitleFieldRule { prefix: "#" }, .Text, .String(""), fallback)? == (.Some(.Text("#")), .Mapped)
+    let number = TitleFieldRule { number: .Some(TitleNumberScale {}) }
+    assert fr_map(number, .Number, .String("n/a"), .Some(.Number(0)))? == (.None, .Rule(.NotNumber))
+}
+
+test "feed transforms: scaling is exact and rounds once" {
+    let half = TitleNumberScale { divide: 2, rounding: .HalfAwayFromZero }
+    let cut = TitleNumberScale { divide: 2, rounding: .Truncate }
+    let halves: Vec<(str, i64, i64)> = [("5", 3, 2), ("-5", -3, -2), ("4", 2, 2), ("1", 1, 0), ("-1", -1, 0), ("0", 0, 0), ("0.9", 0, 0), ("+2.9", 1, 1)]
+    for (text, near, down) in halves {
+        assert fr_scaled(text, half) == .Ok(near) && fr_scaled(text, cut) == .Ok(down)
+    }
+    // The offset counts before rounding: -0.5 + 1 is 0.5, which rounds to 1.
+    assert fr_scaled("-1", TitleNumberScale { offset: 1, ..half }) == .Ok(1)
+    assert fr_scaled("1", TitleNumberScale { offset: -1, ..half }) == .Ok(-1)
+    assert fr_scaled("1", TitleNumberScale { offset: -2, ..half }) == .Ok(-2)
+    assert fr_scaled("1", TitleNumberScale { offset: -2, ..cut }) == .Ok(-1)
+    assert fr_scaled("3", TitleNumberScale { multiply: -1, ..half }) == .Ok(-2)
+    let strict = TitleNumberScale { multiply: 100 }
+    assert fr_scaled("12.34", strict) == .Ok(1234) && fr_scaled("12.345", strict) == .Err(.Fraction)
+    // 18 places times a million needs more than 64 bits on the way.
+    let million = TitleNumberScale { multiply: 1_000_000, divide: 999_999, rounding: .HalfAwayFromZero }
+    assert fr_scaled("9.223372036854775807", TitleNumberScale { multiply: 1_000_000, rounding: .Truncate }) == .Ok(9_223_372)
+    assert fr_scaled("0.499999500000000000", million) == .Ok(1) && fr_scaled("0.499999499999999999", million) == .Ok(0)
+    assert fr_scaled("-0.499999499999999999", million) == .Ok(0) && fr_scaled("-0.499999500000000000", million) == .Ok(-1)
+}
+
+test "feed transforms: the ends of the number range neither wrap nor trap" {
+    let same = TitleNumberScale {}
+    for text in ["9223372036854775807", "-9223372036854775808"] {
+        let .Ok(value) = fr_scaled(text, same) else { assert false; return }
+        assert "${value}" == text
+        assert fr_scaled(text, TitleNumberScale { multiply: 1_000_000 }) == .Err(.OutOfRange)
+        assert fr_scaled(text, TitleNumberScale { multiply: 1_000_000, divide: 1_000_000 }) == .Ok(value)
+    }
+    assert fr_scaled("9223372036854775807", TitleNumberScale { offset: 1 }) == .Err(.OutOfRange)
+    assert fr_scaled("-9223372036854775808", TitleNumberScale { offset: -1 }) == .Err(.OutOfRange)
+    assert fr_scaled("-9223372036854775808", TitleNumberScale { multiply: -1 }) == .Err(.OutOfRange)
+    assert fr_scaled("9223372036854775808", same) == .Err(.NotNumber)
+    for text in ["", "+", "+-1", "1e3", "0x1", "1,000", "NaN"] { assert fr_scaled(text, same) == .Err(.NotNumber) }
+}
+
+test "feed transforms: scaling agrees with plain arithmetic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0..200 {
+        let value = t.int_span(-1_000_000, 1_000_000)
+        let multiply = t.int_span(1, 1_000)
+        let divide = t.int_span(1, 1_000)
+        let offset = t.int_span(-2_000, 2_000)
+        // Tenths, so that the decimal path is used too.
+        let top = value * multiply + offset * divide * 10
+        let bottom = divide * 10
+        let size = if top < 0 { -top } else { top }
+        let near = (size * 2 + bottom) / (bottom * 2)
+        let scale = TitleNumberScale { multiply, divide, offset, rounding: .HalfAwayFromZero }
+        let decimal = DataDecimal.new(value, 1)?
+        assert scale_title_number(decimal, scale)? == (if top < 0 { -near } else { near })
+        scale.rounding = .Truncate
+        assert scale_title_number(decimal, scale)? == (if top < 0 { -(size / bottom) } else { size / bottom })
+        scale.rounding = .Reject
+        assert (try scale_title_number(decimal, scale)).is_ok() == (size % bottom == 0)
+    }
+}
+
+test "feed transforms: rules are bounded and must fit the field" {
+    let long = std.text.repeat("x", TITLE_RULE_MAX_AFFIX_BYTES)
+    TitleFieldRule { prefix: long.clone(), suffix: long.clone() }.validate(.Text)?
+    let bad: Vec<(TitleFieldRule, TitleFieldKind, TitleRuleProblem)> = [
+        (TitleFieldRule { prefix: "${long}x" }, .Text, .Affix), (TitleFieldRule { suffix: "a\nb" }, .Text, .Affix),
+        (TitleFieldRule { trim: true }, .Number, .WrongKind), (TitleFieldRule { blank_is_missing: true }, .Color, .WrongKind),
+        (TitleFieldRule { case: .Upper }, .Image, .WrongKind), (TitleFieldRule { suffix: "%" }, .Number, .WrongKind),
+        (TitleFieldRule { number: .Some(TitleNumberScale {}) }, .Color, .WrongKind),
+        (TitleFieldRule { number: .Some(TitleNumberScale {}), case: .Upper }, .Text, .CaseOfNumber),
+        (TitleFieldRule { number: .Some(TitleNumberScale { multiply: 0 }) }, .Number, .Multiply),
+        (TitleFieldRule { number: .Some(TitleNumberScale { multiply: -1_000_001 }) }, .Number, .Multiply),
+        (TitleFieldRule { number: .Some(TitleNumberScale { divide: 0 }) }, .Number, .Divide),
+        (TitleFieldRule { number: .Some(TitleNumberScale { divide: 1_000_001 }) }, .Number, .Divide),
+        (TitleFieldRule { number: .Some(TitleNumberScale { offset: std.i64.MIN }) }, .Number, .Offset),
+    ]
+    for (rule, kind, problem) in bad {
+        assert (try rule.validate(kind)) is .Err(found) && found == problem
+        let binding = TitleFieldBinding.new("1", DataPath.root().field("v"), kind).with_rule(rule)
+        assert (try TitleMapper.new([binding], CoercionPolicy.default())) is .Err(why) && why == .InvalidRule { field: "1", problem }
+    }
+    assert TitleTextCase.from_token("upper") == .Some(.Upper) && TitleTextCase.from_token("Upper") is .None
+    assert NumberRounding.from_token("half_away") == .Some(.HalfAwayFromZero) && NumberRounding.from_token("") is .None
+}
+
+test "feed transforms: a link writes ruled values and reports codes without the cell" {
+    let p = only(push_grant()?)?
+    let spec = name_link(.Row(0))
+    spec.bindings[0] = spec.bindings[0].with_rule(TitleFieldRule { trim: true, case: .Upper, suffix: "!" })
+    spec.bindings[1] = spec.bindings[1].with_rule(TitleFieldRule { number: .Some(TitleNumberScale { multiply: 10 }) })
+    p.link(spec)?
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\n Ana ,3.5\nBo,0.25\nCy,secret\n", 0)?
+    let first = p.take_batches(0, 8)
+    assert first.len() == 1 && first[0].updates[0].value == .Text("ANA!") && first[0].updates[1].value == .Number(35)
+    assert p.settle(first[0].batch_id, .Applied { revision: 5 })
+    let refused: Vec<(u64, str)> = [(1, "rule_fraction"), (2, "rule_not_number")]
+    for (row, code) in refused {
+        let _ = p.navigate("lower", .Index(row), 10)?
+        assert p.take_batches(10, 8).is_empty()
+        let shown = p.summary(10).links[0]
+        assert shown.state == "blocked" && shown.problems == [ProviderFieldDiagnostic { field: "2", status: code.clone() }]
+        assert !std.json.encode(p.summary(10)).contains("secret")
+    }
+    // A key names the cell as the source wrote it, not as the title shows it.
+    assert p.select_key("lower", "name", "Bo", 10)? == 1
+    assert (try p.select_key("lower", "name", "BO!", 10)).is_err()
+}
