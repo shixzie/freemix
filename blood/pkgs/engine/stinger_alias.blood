@@ -1,0 +1,76 @@
+namespace freemix.engine
+
+// A Stinger slot may name an alias, but its clip is read from the concrete
+// input at the end of the chain. Whatever changes that input's clip changes
+// the slot, so its readiness is withdrawn in the same draft as the edit.
+
+/// The input whose clip `input` plays: itself, unless it is an alias. None
+/// while any link is closed or missing, or when the chain is a cycle.
+pub fn ShowState.stinger_source(show: ShowState, input: freemix.types.InputId) -> Option<freemix.types.InputId> {
+    let at = input
+    for _ in 0..show.inputs.len() {
+        let .Some(i) = show.input_index(at) else { return .None }
+        if show.inputs[i].lifecycle.closed { return .None }
+        let .Some(.Alias { target, .. }) = show.inputs[i].saved_kind else { return .Some(at) }
+        at = target
+    }
+    .None
+}
+
+/// Whether `input` is `named` or any link after it. Closed links count: a
+/// slot behind one must not stay armed either.
+priv fn stinger_reaches(show: ShowState, named: freemix.types.InputId, input: freemix.types.InputId) -> bool {
+    let at = named
+    for _ in 0..show.inputs.len() {
+        if at == input { return true }
+        let .Some(i) = show.input_index(at) else { return false }
+        let .Some(.Alias { target, .. }) = show.inputs[i].saved_kind else { return false }
+        at = target
+    }
+    false
+}
+
+/// Disarms every ready slot that plays `input`, directly or through aliases.
+/// The switcher refuses while such a slot runs on any mix, by transition or
+/// T-bar; the caller then drops the whole draft and the clip plays out.
+priv fn revoke_stingers(mut show: ShowState, input: freemix.types.InputId, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    for i in 0..show.switcher.stingers.len() {
+        let slot = show.switcher.stingers[i]
+        let .Some(desc) = slot.descriptor else { continue }
+        if slot.preload_state != .Ready || !stinger_reaches(show, desc.media_input, input) { continue }
+        apply_switcher(mut show, .PreloadStinger { slot: (i + 1).to_u8(), media_available: false }, mut events)?
+    }
+    .Ok(())
+}
+
+/// A slideshow or numbered sequence (IN-009, IN-010). It shows whatever slide
+/// its own clock has reached, so it is no still and has no clip to start.
+priv fn is_timed_images(row: ShowInput) -> bool {
+    row.saved_kind is .Some(.Slideshow { .. }) ||
+        (row.saved_kind is .Some(.Image { config }) && config.sequence.is_some())
+}
+
+/// Whether the engine draws `input` itself, with no decoder or picture from a
+/// host. Bars is also the placeholder for kinds the engine cannot draw, so
+/// the saved kind decides.
+pub fn ShowState.stinger_generated(show: ShowState, input: freemix.types.InputId) -> bool {
+    let .Some(source) = show.stinger_source(input) else { return false }
+    let .Some(i) = show.input_index(source) else { return false }
+    show.inputs[i].source is .Color { .. } | .Bars &&
+        show.inputs[i].saved_kind is .None | .Some(.Color) | .Some(.Simulated { .. })
+}
+
+/// Records what the host found for a slot. A clip behind a closed or broken
+/// chain is never available, whatever the host still has in memory. Nor are
+/// timed images, until they can start from their first frame with the take.
+pub fn arm_stinger(mut show: ShowState, slot: u8, media_available: bool, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let available = media_available
+    if show.switcher.stinger_slot(slot) is .Some(state) && state.descriptor is .Some(desc) {
+        let playable = show.stinger_source(desc.media_input) is .Some(source) &&
+            show.input_index(source) is .Some(i) && !is_timed_images(show.inputs[i])
+        available = available && playable
+    }
+    apply_switcher(mut show, .PreloadStinger { slot, media_available: available }, mut events)
+}

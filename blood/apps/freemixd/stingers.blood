@@ -44,7 +44,7 @@ priv fn frame_authority(core: freemix.control.ControlCore, live: MediaState) -> 
 
 priv fn settle_stinger(mut show: freemix.engine.ShowState, slot: u8, available: bool) {
     let events: Vec<freemix.engine.EngineEvent> = []
-    let _ = freemix.engine.apply_switcher(mut show, .PreloadStinger { slot, media_available: available }, mut events)
+    let _ = freemix.engine.arm_stinger(mut show, slot, available, mut events)
 }
 
 priv fn settle_cached_stingers(mut core: freemix.control.ControlCore, live: MediaState) {
@@ -67,16 +67,18 @@ priv fn stinger_available(live: MediaState, show: freemix.engine.ShowState, proj
         .Color { .. } => true,
         .Bars => {
             // The engine also uses Bars as the placeholder for unsupported
-            // model variants. A placeholder cannot arm a real input.
-            for row in project.inputs {
-                if row.id != input { continue }
-                if row.kind is .Simulated { .. } { return true }
-                if row.kind is .Image { .. } && live.native {
-                    return live.frames.any { picture => picture.input == input.value }
-                }
-                return false
+            // model variants. A placeholder cannot arm a real input. The live
+            // row knows about replacements; the project covers older rows.
+            let kind = show.inputs[i].saved_kind.clone()
+            for row in project.inputs { if kind.is_none() && row.id == input { kind = .Some(row.kind.clone()) } }
+            match kind {
+                .Some(.Simulated { .. }) => true,
+                // Timed images use the same frame slot, but only a still can
+                // stand in for a clip.
+                .Some(.Image { config }) => live.native && config.sequence.is_none() &&
+                    (live.frames.any { picture => picture.input == input.value }),
+                _ => false,
             }
-            false
         }
         .Title => show.title_index(input).is_some(),
         .Media { asset_uri } => {

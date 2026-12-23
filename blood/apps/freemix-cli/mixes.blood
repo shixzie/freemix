@@ -39,6 +39,18 @@ priv fn operation_ticks(op: freemix.protocol.BankCommand) -> u32 {
     }
 }
 
+/// Simulated generators are available immediately. Never claim the file
+/// decoder, a camera or any other external provider is present here.
+priv fn arm_rehearsal(mut show: freemix.engine.ShowState, stingers: [freemix.model.StingerConfig]) fails { CliFailure } {
+    for c in stingers {
+        if !c.preload { continue }
+        let available = show.stinger_generated(c.media_input)
+        let result = freemix.engine.step(show, .PreloadStinger { slot: c.slot.to_u8(), media_available: available })
+        if result.rejection is .Some(reason) { fail CliFailure.domain(reason.message) }
+        show = move result.show
+    }
+}
+
 // Each local invocation starts at the saved homes. Run --then actions on
 // that same draft, including intermediate T-bar positions. No journal entry
 // or manifest write is permitted for runtime-only changes.
@@ -52,16 +64,7 @@ priv fn rehearse(path: str, first: freemix.protocol.BankCommand, following: [fre
     let runtime = freemix.engine.EngineRuntime.new()
     let actions: Vec<freemix.protocol.BankCommand> = [first.clone()]
     for item in following { actions.push(item.clone()) }
-    // Simulated generators are available immediately. Never claim the file
-    // decoder, a camera or any other external provider is present here.
-    for c in session.project.stingers {
-        if !c.preload { continue }
-        let available = show.input_by_id(c.media_input) is .Some(input) && !input.lifecycle.closed &&
-            (input.source is .Color { .. } | .Bars)
-        let result = freemix.engine.step(show, .PreloadStinger { slot: c.slot.to_u8(), media_available: available })
-        if result.rejection is .Some(reason) { fail CliFailure.domain(reason.message) }
-        show = move result.show
-    }
+    arm_rehearsal(mut show, session.project.stingers.view_of())?
     for op in actions {
         let payload = freemix.protocol.CommandPayload.Bank { operation: op.clone() }
         let cmd = match freemix.control.command_payload_to_engine(payload, show, show.current_frame) {

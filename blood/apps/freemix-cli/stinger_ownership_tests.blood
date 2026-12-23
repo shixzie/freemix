@@ -1,0 +1,36 @@
+namespace freemix_cli_main
+
+test "stinger ownership: a rehearsal arms generators through aliases and no file, camera or image behind one" {
+    let show = freemix.engine.ShowState.demo()
+    let source = show.inputs[2].id
+    let alias = freemix.types.InputId { value: 30 }
+    let row = freemix.engine.ShowInput.initial(alias, "Alias", .Bars)
+    row.saved_kind = .Some(.Alias { target: source })
+    show.inputs.push(move row)
+    let stingers: Vec<freemix.model.StingerConfig> = []
+    for (slot, input) in [(1u64, alias), (8, source)] {
+        let c = freemix.model.StingerConfig { slot: freemix.model.StingerSlot.check(slot) ?? freemix.model.StingerSlot(1),
+            media_input: input, preload: true }
+        show.switcher.stingers[slot - 1].descriptor = .Some(freemix.engine.stinger_descriptor(c))
+        stingers.push(c)
+    }
+    let still = freemix.model.ImageInputConfig {}
+    let sequence = freemix.model.ImageInputConfig { sequence: .Some(freemix.model.ImageSequenceConfig {}) }
+    let bars: freemix.model.InputKind = .Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }
+    let cases: Vec<(freemix.engine.EngineInputSource, freemix.model.InputKind, bool)> = [
+        (.Bars, bars, true), (.Bars, .Image { config: still }, false), (.Bars, .Image { config: sequence }, false),
+        (.Bars, .Slideshow { config: freemix.model.SlideshowConfig {} }, false),
+        (.Device { stable_key: "cam" }, .Device { stable_key: "cam", capture: freemix.model.CaptureConfig {} }, false),
+        (.Media { asset_uri: "asset://m.mov" }, .Media { asset_uri: "asset://m.mov", playback: freemix.model.MediaPlaybackSettings {} }, false),
+    ]
+    for (provider, kind, can) in cases {
+        let next = show.clone()
+        next.inputs[2].source = provider.clone()
+        next.inputs[2].saved_kind = .Some(kind.clone())
+        arm_rehearsal(mut next, stingers)?
+        for i in [0u64, 7] { assert next.switcher.stingers[i].preload_state == (if can { .Ready } else { .Missing }) }
+    }
+    show.inputs[2].lifecycle.closed = true
+    arm_rehearsal(mut show, stingers)?
+    for i in [0u64, 7] { assert show.switcher.stingers[i].preload_state == .Missing }
+}

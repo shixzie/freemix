@@ -1,0 +1,49 @@
+namespace freemixd_main
+
+test "stinger ownership: the daemon arms a still by its picture, never a sequence or slideshow in the same slot" {
+    let p = default_demo_project()?
+    let show = freemix.engine.from_project(p)?
+    let source = show.inputs[2].id
+    add_alias(mut show, 30, source.value)
+    for (slot, input) in [(0u64, aid(30)), (1, source)] {
+        show.switcher.stingers[slot].descriptor = .Some(freemix.switcher.StingerDescriptor {
+            media_input: input, cut_point_frames: 1, audio_policy: .StingerOnly, preload: true, missing_media_fallback: .Cut })
+    }
+    show.inputs[2].source = .Bars
+    let still = freemix.model.ImageInputConfig { asset_uri: "asset://sting/f_0001.png" }
+    let sequence = still.clone()
+    sequence.sequence = .Some(freemix.model.ImageSequenceConfig {})
+    let cases: Vec<(freemix.model.InputKind, bool)> = [
+        (.Image { config: still }, true), (.Image { config: sequence }, false),
+        (.Slideshow { config: freemix.model.SlideshowConfig {} }, false),
+    ]
+    let live = new_media()
+    live.native = true
+    let format = freemix.sim.sim_video_format(1, 1, freemix.types.FPS_30)
+    let picture = freemix.types.RawVideo { format, pts_ns: 0, duration_ns: 1, data: [9u8, 9, 9, 255] }
+    for (kind, can) in cases {
+        live.frames.clear()
+        show.inputs[2].saved_kind = .Some(kind.clone())
+        // The project still says generator, as it does before a save. With no
+        // picture the placeholder must not arm on the strength of that.
+        for id in [30u64, source.value] { assert !stinger_available(live, show, p, aid(id)) }
+        put_picture(mut live.frames, source.value, picture.clone())
+        for id in [30u64, source.value] { assert stinger_available(live, show, p, aid(id)) == can }
+        let ready = show.clone()
+        let steps: Vec<MediaStep> = []
+        stinger_changes(live, ready, p, mut steps)
+        assert steps.len() == 2
+        for step in steps { if step is .Stinger { slot, available } { settle_stinger(mut ready, slot, available) } }
+        for i in [0u64, 1] { assert ready.switcher.stingers[i].preload_state == (if can { .Ready } else { .Missing }) }
+        // An older row without a saved kind falls back to the project.
+        let plain = show.clone()
+        plain.inputs[2].saved_kind = .None
+        let saved = p.clone()
+        saved.inputs[2].kind = kind.clone()
+        assert stinger_available(live, plain, saved, source) == can
+    }
+    // Even a stale answer from the host cannot arm a slot past a closed link.
+    show.inputs[row_at(show, 30)].lifecycle.closed = true
+    for slot in [1u8, 2] { settle_stinger(mut show, slot, true) }
+    for i in [0u64, 1] { assert show.switcher.stingers[i].preload_state == .Missing }
+}

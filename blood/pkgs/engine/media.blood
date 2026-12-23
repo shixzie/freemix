@@ -207,12 +207,7 @@ fn apply_media_settings(
     // before the next tick must never fire an earlier generation. The
     // switcher rejects this atomically if even one shared slot is on air.
     if show.inputs[row].playback is .Some(old) && stinger_settings(old) != stinger_settings(settings) {
-        for i in 0..show.switcher.stingers.len() {
-            let slot = show.switcher.stingers[i]
-            if slot.preload_state == .Ready && slot.descriptor is .Some(desc) && desc.media_input == input {
-                apply_switcher(mut show, .PreloadStinger { slot: (i+1).to_u8(), media_available: false }, mut events)?
-            }
-        }
+        revoke_stingers(mut show, input, mut events)?
     }
     if show.media_index(input) is .Some(i) {
         let slot = show.media[i].clone()

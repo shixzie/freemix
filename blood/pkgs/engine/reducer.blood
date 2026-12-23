@@ -578,11 +578,7 @@ fn apply_command_body(
             .Ok(.None)
         }
         .PreloadStinger { slot, media_available } => {
-            apply_switcher(
-                mut show,
-                freemix.switcher.SwitcherCommand.PreloadStinger { slot, media_available },
-                mut events,
-            )?
+            arm_stinger(mut show, slot, media_available, mut events)?
             .Ok(.None)
         }
         .FireStinger { slot, duration_frames } => {
@@ -1157,6 +1153,7 @@ fn apply_command_body(
         }
         .MediaConfigure { input, config } => {
             check_input_open(show, input)?
+            revoke_stingers(mut show, input, mut events)?
             let playback = try {
                 freemix.playback.MediaPlayback.new(config.clone())?
             } catch {

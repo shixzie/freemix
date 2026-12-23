@@ -1,0 +1,198 @@
+namespace freemix.engine
+
+priv fn so_id(n: u64) -> freemix.types.InputId { freemix.switcher.input(n) }
+
+priv fn so_slot(input: u64) -> freemix.switcher.StingerDescriptor {
+    freemix.switcher.StingerDescriptor {
+        media_input: so_id(input), preload: true, cut_point_frames: 2, audio_policy: .StingerOnly,
+        missing_media_fallback: .KeepProgram,
+    }
+}
+
+/// Movie 5 behind aliases 6 and 7, movie 8 behind alias 9. Slots 1 to 4 are
+/// ready and name 7, 5, 8 and 9; slot 5 names 7 and was never loaded.
+priv fn so_show() -> ShowState {
+    let show = ok(movie(), .AddInput { input: so_id(8), name: "Other", source: .Media { asset_uri: "asset://o.mp4" } }).show
+    for (id, target) in [(6u64, 5u64), (7, 6), (9, 8)] {
+        show = ok(show, .AddInput { input: so_id(id), name: "Alias ${id}", source: .Bars }).show
+        let i = show.inputs.len() - 1
+        show.inputs[i].saved_kind = .Some(.Alias { target: so_id(target) })
+    }
+    show = ok(show, .SetSecondaryMix { number: 2, config: .Some(bank_pair()) }).show
+    for (slot, input) in [(1u8, 7u64), (2, 5), (3, 8), (4, 9), (5, 7)] {
+        show = ok(show, .ConfigureStinger { slot, descriptor: so_slot(input) }).show
+        if slot < 5 { show = ok(show, .PreloadStinger { slot, media_available: true }).show }
+    }
+    show
+}
+
+priv fn so_states(show: ShowState) -> str {
+    let out = ""
+    for i in 0..5 {
+        out.push(match show.switcher.stingers[i].preload_state { .Ready => "R", .Missing => "M", .NotRequested => "-" })
+    }
+    out
+}
+
+priv fn so_trim(input: u64, frame: u64) -> EngineCommand {
+    .SetMediaPlayback { input: so_id(input), settings: freemix.model.MediaPlaybackSettings { trim_in: frame, start_frame: frame } }
+}
+
+priv fn so_close(input: u64, closed: bool) -> EngineCommand {
+    .SetInputLifecycle { edit: .SetClosed { input: so_id(input), closed } }
+}
+
+priv fn so_fire(slot: u8, targets: [u8]) -> EngineCommand {
+    .ApplyMixEffect { targets: targets.to_vec(), effect: .Stinger { slot, duration_frames: 4 } }
+}
+
+priv fn so_replace(input: u64) -> EngineCommand {
+    .Catalogue { edit: .Replace { input: so_id(input), source: .Media { asset_uri: "asset://new.mp4" } } }
+}
+
+test "stinger ownership: new marks disarm every slot on the movie's chain and no other, on both mixes" {
+    let show = so_show()
+    assert so_states(show) == "RRRR-"
+    // The clip ignores the loop and the ordinary cursor.
+    let look = freemix.model.MediaPlaybackSettings { end_action: .Loop, start_frame: 12 }
+    assert so_states(ok(show, .SetMediaPlayback { input: so_id(5), settings: look }).show) == "RRRR-"
+    let edited = ok(show, so_trim(5, 6))
+    assert so_states(edited.show) == "MMRR-"
+    let changed = 0u64
+    for event in edited.events { if event is .Switcher(.StingerPreloadChanged { state: .Missing, .. }) { changed += 1 } }
+    assert changed == 2
+    // No tick has passed. Neither mix may start the clip with the old marks.
+    let taken = ok(edited.show, so_fire(1, [1, 2])).show
+    assert taken.switcher.mixes[0].is_idle() && taken.switcher.mixes[1].is_idle()
+    assert taken.current_program() == show.current_program()
+    for mix in [1u8, 2] {
+        let bar = edited.show.clone()
+        let events: Vec<EngineEvent> = []
+        assert apply_switcher(mut bar, .StartStingerTBar { mix, slot: 1, duration_frames: 4 }, mut events).is_err()
+    }
+    assert !ok(edited.show, so_fire(4, [2])).show.switcher.mixes[1].is_idle()
+    let armed = ok(edited.show, .PreloadStinger { slot: 1, media_available: true }).show
+    let undone = ok(armed, .Undo { expected_edit: .None }).show
+    assert so_states(undone) == "MMRR-" && undone.inputs[4].playback == show.inputs[4].playback
+    assert so_states(ok(show, so_trim(8, 3)).show) == "RRMM-"
+}
+
+test "stinger ownership: a clip running on either mix refuses every edit of its chain and plays out" {
+    let base = ok(so_show(), so_trim(5, 6)).show
+    for slot in [1u8, 2] { base = ok(base, .PreloadStinger { slot, media_available: true }).show }
+    for mix in [1u8, 2] {
+        let row = (mix - 1).to_u64()
+        let live = ok(base, so_fire(1, [mix])).show
+        let bar = base.clone()
+        let events: Vec<EngineEvent> = []
+        assert apply_switcher(mut bar, .StartStingerTBar { mix, slot: 1, duration_frames: 4 }, mut events).is_ok()
+        for show in [live.clone(), bar] {
+            // Slot 2 is idle and shares the movie; it must not be disarmed alone.
+            for edit in [so_trim(5, 9), .Undo { expected_edit: .None }, so_replace(5), so_close(5, true), so_close(6, true), so_close(7, true)] {
+                let out = refused(show, edit)
+                assert out.show.switcher == show.switcher && so_states(out.show) == "RRRR-"
+            }
+            let other = ok(show, so_trim(8, 3)).show
+            assert so_states(other) == "RRMM-" && other.switcher.mixes[row] == show.switcher.mixes[row]
+        }
+        let show = live
+        for n in 1..=4 { show = tick_frame(show, EngineRuntime.new(), n, n * 33).show }
+        assert show.switcher.mixes[row].is_idle()
+        assert so_states(ok(show, so_trim(5, 9)).show) == "MMRR-"
+    }
+}
+
+test "stinger ownership: a configured slot keeps each link of its chain open and in place" {
+    let show = so_show()
+    // Ready, missing or never loaded, the assignment itself holds the source.
+    let missing = ok(show, so_trim(5, 6)).show
+    for state in [show.clone(), missing] {
+        for id in [5u64, 6, 7, 8, 9] { let _ = refused(state, so_close(id, true)) }
+        for id in [5u64, 8] { let _ = refused(state, so_replace(id)) }
+        for id in [5u64, 6, 7] { let _ = refused(state, .RemoveInput { input: so_id(id) }) }
+    }
+    for slot in [1u8, 2, 5] { show = ok(show, .RemoveStinger { slot }).show }
+    let _ = refused(show, so_close(8, true))
+    let closed = ok(show, so_close(6, true)).show
+    assert so_states(closed) == "--RR-"
+    let _ = refused(closed, .ConfigureStinger { slot: 1, descriptor: so_slot(7) })
+    let replaced = ok(show, so_replace(5)).show
+    assert so_states(replaced) == "--RR-" && replaced.inputs[4].generation != show.inputs[4].generation
+    let again = ok(replaced, .ConfigureStinger { slot: 1, descriptor: so_slot(7) }).show
+    assert so_states(again) == "--RR-" && ok(again, so_fire(1, [1, 2])).show.switcher.mixes == again.switcher.mixes
+}
+
+test "stinger ownership: a chain saved with a closed or broken link cannot be armed and reopens disarmed" {
+    let show = so_show()
+    assert show.stinger_source(so_id(7)) == .Some(so_id(5)) && show.stinger_source(so_id(5)) == .Some(so_id(5))
+    show.inputs[show.input_index(so_id(7)) ?? 0].lifecycle.paused = true
+    assert show.stinger_source(so_id(7)) == .Some(so_id(5))
+    let link = show.input_index(so_id(6)) ?? 0
+    let closed = show.clone()
+    closed.inputs[link].lifecycle.closed = true
+    let looped = show.clone()
+    looped.inputs[link].saved_kind = .Some(.Alias { target: so_id(7) })
+    let lost = show.clone()
+    lost.inputs[link].saved_kind = .Some(.Alias { target: so_id(77) })
+    for saved in [closed.clone(), looped, lost] {
+        let broken = saved.clone()
+        assert broken.stinger_source(so_id(7)).is_none()
+        let events: Vec<EngineEvent> = []
+        for slot in [1u8, 2, 5] { assert arm_stinger(mut broken, slot, true, mut events).is_ok() }
+        assert so_states(broken) == "MRRRM"
+        assert ok(broken, so_fire(1, [1, 2])).show.switcher.mixes == broken.switcher.mixes
+        assert arm_stinger(mut broken, 6, true, mut events).is_err() && arm_stinger(mut broken, 9, true, mut events).is_err()
+        assert ok(broken, so_trim(8, 3)).accepted()
+    }
+    // Slot 1 was armed before the link closed: a reopen is a new acquisition.
+    let open = ok(closed, so_close(6, false)).show
+    assert so_states(open) == "MRRR-" && open.stinger_source(so_id(7)) == .Some(so_id(5))
+    let events: Vec<EngineEvent> = []
+    assert arm_stinger(mut open, 1, true, mut events).is_ok() && so_states(open) == "RRRR-"
+}
+
+test "stinger ownership: the preload command itself honours closed links and a reconfigured movie disarms" {
+    let show = so_show()
+    let link = show.input_index(so_id(6)) ?? 0
+    let closed = show.clone()
+    closed.inputs[link].lifecycle.closed = true
+    assert so_states(ok(closed, .PreloadStinger { slot: 1, media_available: true }).show) == "MRRR-"
+    assert so_states(ok(closed, .PreloadStinger { slot: 2, media_available: true }).show) == "RRRR-"
+    let config = freemix.playback.MediaSourceConfig {
+        source_rate: freemix.types.FPS_30, output_rate: freemix.types.FPS_30, available_frames: 40,
+        complete: true, audio_tracks: [], selected_audio: .None,
+    }
+    let edit = EngineCommand.MediaConfigure { input: so_id(5), config }
+    let next = ok(show, edit).show
+    assert so_states(next) == "MMRR-" && next.media[0].playback != show.media[0].playback
+    for mix in [1u8, 2] {
+        let live = ok(show, so_fire(1, [mix])).show
+        let out = refused(live, edit)
+        assert out.show.media == live.media && out.show.switcher == live.switcher
+        let _ = refused(live, .PreloadStinger { slot: 1, media_available: true })
+    }
+}
+
+test "stinger ownership: a still can be armed but a sequence or slideshow cannot, directly or by alias" {
+    let show = so_show()
+    let still = freemix.model.ImageInputConfig { asset_uri: "asset://sting/f_0001.png" }
+    let sequence = still.clone()
+    sequence.sequence = .Some(freemix.model.ImageSequenceConfig {})
+    let cases: Vec<(freemix.model.InputKind, bool)> = [
+        (.Image { config: still }, true), (.Image { config: sequence }, false),
+        (.Slideshow { config: freemix.model.SlideshowConfig {} }, false),
+    ]
+    let row = show.input_index(so_id(5)) ?? 0
+    show.inputs[row].source = .Bars
+    show.inputs[row].playback = .None
+    for (kind, can) in cases {
+        show.inputs[row].saved_kind = .Some(kind.clone())
+        for id in [5u64, 7] { assert !show.stinger_generated(so_id(id)) }
+        let next = show.clone()
+        for slot in [1u8, 2] { next = ok(next, .PreloadStinger { slot, media_available: true }).show }
+        assert so_states(next) == (if can { "RRRR-" } else { "MMRR-" })
+        assert ok(next, so_fire(1, [1])).show.switcher.mixes[0].is_idle() == !can
+    }
+    show.inputs[row].saved_kind = .None
+    assert show.stinger_generated(so_id(5)) && show.stinger_generated(so_id(7)) && !show.stinger_generated(so_id(9))
+}
