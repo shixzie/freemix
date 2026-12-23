@@ -142,6 +142,8 @@ pub struct InputAudioStripState {
     pub soloed: bool = false
     pub follow_video: bool = true
     pub sends: AudioSends = AudioSends.master_only()
+    /// Absent for an unpatched strip.
+    @std.Json(omit_empty: true) pub channel_map: Option<InputChannelMap> = Option.None
 }
 
 pub const MAX_INPUT_DELAY_SAMPLES: u32 = 48_000
@@ -151,6 +153,7 @@ pub fn InputAudioStripState.validate(state: InputAudioStripState) -> () fails { 
         fail ModelError.OutOfRange { field: "audio_strip.delay_samples" }
     }
     state.sends.validate()?
+    if state.channel_map is .Some(map) { map.validate()? }
 }
 
 /// Strip DSP stage shapes.

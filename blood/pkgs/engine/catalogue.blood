@@ -39,6 +39,9 @@ pub struct SourceDefinition {
     pub kind: Option<freemix.model.InputKind>
     pub requirements: Vec<str>
     pub playback: Option<freemix.model.MediaPlaybackSettings>
+    /// Crosspoints belong to the source they were drawn for. A new source
+    /// starts unpatched, and undo brings the map back with the old one.
+    pub channel_map: Option<freemix.model.InputChannelMap> = .None
 }
 
 @derive(Eq, Show)
@@ -83,6 +86,7 @@ priv fn source_definition(row: ShowInput) -> SourceDefinition {
     SourceDefinition {
         source: row.source.clone(), kind: row.saved_kind.clone(),
         requirements: row.required_capabilities.clone(), playback: row.playback,
+        channel_map: saved_channel_map(row),
     }
 }
 
@@ -117,6 +121,7 @@ priv fn set_definition(mut row: ShowInput, definition: SourceDefinition) {
     row.saved_kind = definition.kind.clone()
     row.required_capabilities = definition.requirements.clone()
     row.playback = definition.playback
+    set_channel_map(mut row, definition.channel_map)
 }
 
 priv fn replace_definition(mut show: ShowState, input: freemix.types.InputId, definition: SourceDefinition,

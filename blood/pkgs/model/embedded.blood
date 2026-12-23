@@ -1,0 +1,86 @@
+namespace freemix.model
+
+// Which channels of a multichannel source one stereo strip hears. A strip
+// without a map is unpatched: the mixer then goes by the source's own layout.
+// Gains are integers, so a saved map loads back exactly.
+
+pub const MIN_CHANNEL_GAIN_MILLIDB: i64 = -96_000
+pub const MAX_CHANNEL_GAIN_MILLIDB: i64 = 12_000
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum StripSide {
+    @std.Default(default) Left
+    Right
+}
+
+/// One crosspoint. `source` is a zero-based channel of the device.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ChannelCrosspoint {
+    pub source: u64
+    pub side: StripSide
+    pub gain_millidb: i64 = 0
+    pub inverted: bool = false
+}
+
+/// Routes are saved in one order, all of Left by source and then Right, so
+/// equal maps compare and encode equally. No routes at all is a silent strip.
+@derive(Eq, Show, std.Json)
+pub struct InputChannelMap {
+    /// The source's exact channel count, not the highest one routed.
+    pub channels: u64
+    pub routes: Vec<ChannelCrosspoint> = []
+}
+
+priv fn ChannelCrosspoint.rank(p: ChannelCrosspoint) -> u64 {
+    if p.side is .Left { p.source } else { MAX_AUDIO_CHANNELS + p.source }
+}
+
+/// Puts the crosspoints in saved order. Refuses anything `validate` would,
+/// including two crosspoints between the same source and side.
+pub fn InputChannelMap.new(channels: u64, routes: [ChannelCrosspoint]) -> InputChannelMap fails { ModelError } {
+    let map = InputChannelMap { channels, routes: [] }
+    check_channel_bounds(channels, routes)?
+    // Bounded above: at most 32 crosspoints.
+    for route in routes {
+        let at: u64 = 0
+        while at < map.routes.len() && map.routes[at].rank() < route.rank() { at += 1 }
+        let tail = map.routes[at..].to_vec()
+        map.routes.truncate(at)
+        map.routes.push(route)
+        for later in tail { map.routes.push(later) }
+    }
+    map.validate()?
+    map
+}
+
+/// Two zero-based channels at unity. Name one twice for a mono source.
+pub fn InputChannelMap.pair(channels: u64, left: u64, right: u64) -> InputChannelMap fails { ModelError } {
+    InputChannelMap.new(channels, [ChannelCrosspoint { source: left, side: .Left }, ChannelCrosspoint { source: right, side: .Right }])?
+}
+
+priv fn check_channel_bounds(channels: u64, routes: [ChannelCrosspoint]) fails { ModelError } {
+    if channels == 0 || channels > MAX_AUDIO_CHANNELS {
+        fail ModelError.OutOfRange { field: "audio_strip.channel_map.channels" }
+    }
+    if routes.len() > 2 * channels {
+        fail ModelError.TooMany { what: "audio_strip.channel_map.routes", count: routes.len(), maximum: 2 * channels }
+    }
+    for route in routes {
+        if route.source >= channels { fail ModelError.OutOfRange { field: "audio_strip.channel_map.source" } }
+        if route.gain_millidb < MIN_CHANNEL_GAIN_MILLIDB || route.gain_millidb > MAX_CHANNEL_GAIN_MILLIDB {
+            fail ModelError.OutOfRange { field: "audio_strip.channel_map.gain_millidb" }
+        }
+    }
+}
+
+pub fn InputChannelMap.validate(map: InputChannelMap) -> () fails { ModelError } {
+    check_channel_bounds(map.channels, map.routes)?
+    for i in 1..std.num.max<u64>(map.routes.len(), 1) {
+        let before = map.routes[i - 1].rank()
+        let here = map.routes[i].rank()
+        if here == before { fail ModelError.DuplicateId { what: "audio_strip.channel_map.routes", id: map.routes[i].source } }
+        if here < before {
+            fail ModelError.Invalid { field: "audio_strip.channel_map.routes", detail: "crosspoints are out of order" }
+        }
+    }
+}

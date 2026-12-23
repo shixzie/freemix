@@ -1,0 +1,25 @@
+namespace freemix.live_audio
+
+test "channel map: the show's saved maps drive the mixer and an edit repatches it in place" {
+    let show = desk()
+    assert channel_patches(show).is_empty()
+    let map = freemix.model.InputChannelMap.new(16, [
+        freemix.model.ChannelCrosspoint { source: 3, side: .Left, inverted: true },
+        freemix.model.ChannelCrosspoint { source: 9, side: .Right, gain_millidb: -6000 },
+        freemix.model.ChannelCrosspoint { source: 10, side: .Right, gain_millidb: -96_000 },
+    ])?
+    let edited = freemix.engine.step(show, .SetInputChannelMap { input: iid(30), map: .Some(map) })
+    assert edited.rejection.is_none()
+    show = edited.show
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, channel_patches(show))?
+    let _ = a.render(show, [sixteen()])?
+    let quiet = level(9) * freemix.audio.db_to_linear(-6000)
+    assert aux_is(a, 1, level(0), level(1)) && aux_is(a, 2, -level(3), quiet)
+    let at = row_of(show, 30)
+    // The crosspoint at -96 dB is off and not heard.
+    assert a.channels[at].patch.reads == (1u64 << 3) | (1u64 << 9)
+    show = freemix.engine.step(show, .Undo { expected_edit: .None }).show
+    a.reconcile_patches(channel_patches(show))?
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 2, level(0), level(1))
+}

@@ -1,0 +1,75 @@
+namespace freemix.model
+
+priv fn mapped_project() -> Project {
+    let p = Project {}
+    for i in 1..=2 {
+        let id = freemix.types.InputId { value: i }
+        p.inputs.push(Input { id, name: "Input ${i}", kind: .Color })
+        p.input_audio_strips.push(InputAudioStrip { input: id })
+    }
+    p
+}
+
+test "channel map: an unpatched strip writes no key and a map round-trips exactly" {
+    let state = default_input_audio_strip_state()
+    assert !std.json.encode(state).contains("channel_map")
+    assert std.json.decode<InputAudioStripState>(std.json.encode(state))? == state
+    state.channel_map = .Some(InputChannelMap.new(16, [
+        ChannelCrosspoint { source: 15, side: .Right, gain_millidb: -3010, inverted: true },
+        ChannelCrosspoint { source: 6, side: .Left },
+    ])?)
+    let text = std.json.encode(state)
+    assert text.contains("channel_map") && std.json.decode<InputAudioStripState>(text)? == state
+}
+
+test "channel map: construction puts crosspoints in one saved order" {
+    let a = ChannelCrosspoint { source: 3, side: .Right }
+    let b = ChannelCrosspoint { source: 0, side: .Right }
+    let c = ChannelCrosspoint { source: 2, side: .Left }
+    let d = ChannelCrosspoint { source: 1, side: .Left, gain_millidb: -6000 }
+    let map = InputChannelMap.new(4, [a, b, c, d])?
+    assert map.routes == [d, c, b, a].to_vec()
+    assert InputChannelMap.new(4, [c, a, d, b])? == map
+    assert InputChannelMap.pair(4, 2, 2)?.routes.len() == 2
+    // An empty map is a silent strip, not an unpatched one.
+    InputChannelMap { channels: 8 }.validate()?
+}
+
+test "channel map: project validation refuses stale, repeated, disordered and out-of-range crosspoints" {
+    let good = mapped_project()
+    let before = good.validate().errors.len()
+    good.input_audio_strips[1].state.channel_map = .Some(InputChannelMap.pair(16, 0, 15)?)
+    assert good.validate().errors.len() == before
+    let left = ChannelCrosspoint { source: 0, side: .Left }
+    let right = ChannelCrosspoint { source: 1, side: .Right }
+    let beyond = ChannelCrosspoint { source: 2, side: .Left }
+    let loud = ChannelCrosspoint { source: 0, side: .Left, gain_millidb: 12_001 }
+    let faint = ChannelCrosspoint { source: 0, side: .Left, gain_millidb: -96_001 }
+    let bad = [
+        InputChannelMap { channels: 0 }, InputChannelMap { channels: 17 },
+        InputChannelMap { channels: 2, routes: [beyond] }, InputChannelMap { channels: 2, routes: [left, left] },
+        InputChannelMap { channels: 2, routes: [right, left] }, InputChannelMap { channels: 2, routes: [loud] },
+        InputChannelMap { channels: 2, routes: [faint] }, InputChannelMap { channels: 1, routes: [left, left, left] },
+        InputChannelMap { channels: std.u64.MAX, routes: [ChannelCrosspoint { source: std.u64.MAX - 1, side: .Right }] },
+    ]
+    for map in bad {
+        assert (try map.validate()).is_err()
+        let p = good.clone()
+        p.input_audio_strips[1].state.channel_map = .Some(map.clone())
+        assert p.validate().errors.len() == before + 1
+    }
+    assert (try InputChannelMap.new(2, [left, left])) is .Err(.DuplicateId { .. })
+}
+
+test "channel map: labels, groups and reordering keep each strip's map" {
+    let p = mapped_project()
+    let one = freemix.types.InputId { value: 1 }
+    let two = freemix.types.InputId { value: 2 }
+    let map = InputChannelMap.pair(8, 4, 5)?
+    p.input_audio_strips[0].state.channel_map = .Some(map.clone())
+    p.set_input_audio_label(one, "Guest")?
+    p.set_input_audio_group(one, .Some(AudioGroupNumber(2)))?
+    p.reorder_inputs([two, one])?
+    assert p.input_audio_strips[0].state.channel_map.is_none()
+    assert p.input_audio_strips[1].input == one && p.input_audio_strips[1].state.channel_map == .Some(map)
+}

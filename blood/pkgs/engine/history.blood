@@ -24,6 +24,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .RemoveInput { .. }
         | .SetInputLifecycle { .. }
         | .SetInputVideoDelay { .. }
+        | .SetInputChannelMap { .. }
         | .SetMediaPlayback { .. }
         | .SetLiveLan { .. }
         | .SetMultiview { .. }
@@ -67,7 +68,8 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         | .RemoveInput { input: id }
         | .RenameInput { input: id, .. }
         | .SetMediaPlayback { input: id, .. }
-        | .SetInputVideoDelay { input: id, .. } => id == input,
+        | .SetInputVideoDelay { input: id, .. }
+        | .SetInputChannelMap { input: id, .. } => id == input,
         .SetInputLifecycle { edit } => edit.names_input(input),
         .Catalogue { edit } => edit.names_input(input),
         .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer_names_input(layer, input),
@@ -145,6 +147,19 @@ fn find_lut(show: ShowState, id: u64) -> Option<freemix.model.ProjectLut> {
     .None
 }
 
+/// The channel map a strip has now, or `None` while it is unpatched.
+pub fn saved_channel_map(row: ShowInput) -> Option<freemix.model.InputChannelMap> {
+    let .Some(strip) = row.saved_strip else { return .None }
+    strip.state.channel_map.clone()
+}
+
+priv fn set_channel_map(mut row: ShowInput, map: Option<freemix.model.InputChannelMap>) {
+    if row.saved_strip.is_none() && map.is_none() { return }
+    let saved = row.saved_strip.clone() ?? freemix.model.InputAudioStrip { input: row.id }
+    saved.state.channel_map = map.clone()
+    row.saved_strip = .Some(move saved)
+}
+
 /// Computes the exact inverse command for an accepted project edit, from the
 /// pre-edit state. Returns None for edits that are not undoable.
 pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineCommand> {
@@ -199,6 +214,10 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
                 input,
                 frames: existing.video_delay_frames,
             }),
+            .None => .None,
+        },
+        .SetInputChannelMap { input, .. } => match show.input_by_id(input) {
+            .Some(existing) => .Some(EngineCommand.SetInputChannelMap { input, map: saved_channel_map(existing) }),
             .None => .None,
         },
         .SetAuxBus { aux, change: .Name { .. } } => {

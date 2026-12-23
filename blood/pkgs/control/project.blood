@@ -226,9 +226,12 @@ pub fn project_from_show(
             required_capabilities: input.required_capabilities.clone()
         })
         let base = input.saved_strip.clone() ?? freemix.model.InputAudioStrip { input: input.id }
+        let state = model_strip_state_from_engine(input.strip)
+        // The mixer strip has no map; the saved one belongs to this generation.
+        state.channel_map = base.state.channel_map.clone()
         strips.push(freemix.model.InputAudioStrip {
             input: input.id
-            state: model_strip_state_from_engine(input.strip)
+            state: move state
             label: move base.label
             group: base.group
             dsp: move base.dsp

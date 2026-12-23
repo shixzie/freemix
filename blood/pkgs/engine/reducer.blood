@@ -115,7 +115,8 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             .RenameInput { input: target, .. }
             | .RemoveInput { input: target }
             | .SetMediaPlayback { input: target, .. }
-            | .SetInputVideoDelay { input: target, .. } => {
+            | .SetInputVideoDelay { input: target, .. }
+            | .SetInputChannelMap { input: target, .. } => {
                 if target == input.id { return .Err(reject_input_locked(input.id)) }
             }
             .SetInputLifecycle { edit } => {
@@ -845,6 +846,15 @@ fn apply_command_body(
             events.push(EngineEvent.StripChanged { input })
             .Ok(.None)
         }
+        .SetInputChannelMap { input, map } => {
+            let index = require_strip_index(show, input)?
+            if map is .Some(next) && (try next.validate()).is_err() {
+                return .Err(reject_invalid("map", "invalid_channel_map", "check the channel count, crosspoints and gains"))
+            }
+            set_channel_map(mut show.inputs[index], map)
+            events.push(EngineEvent.StripChanged { input })
+            .Ok(.None)
+        }
         .SetStripGain { input, gain_millidb } => {
             let index = require_strip_index(show, input)?
             if gain_millidb < MIN_GAIN_MILLIDB || gain_millidb > MAX_GAIN_MILLIDB {
@@ -1045,7 +1055,12 @@ fn apply_command_body(
                 .Some(_) => return .Err(reject_invalid("field", "type_mismatch", "field is not a number"))
                 .None => return .Err(reject_not_found("field", "unknown_field", "title has no such field"))
             }
-            let next = if add { current + value } else { value }
+            let next = value
+            if add {
+                next = try { std.i64.checked_add(current, value)? } catch {
+                    _ => return .Err(reject_invalid("value", "out_of_range", "the number would leave its range"))
+                }
+            }
             let base = show.titles[index].runtime.revision()
             let updates: Vec<freemix.titles.FieldUpdate> =
                 [freemix.titles.FieldUpdate.new(field, .Number(next))]
@@ -1829,6 +1844,8 @@ fn apply_title_fields(
     mut events: Vec<EngineEvent>,
 ) -> Result<(), freemix.command.Rejection> {
     let index = title_index_required(show, input)?
+    // Every way to edit a field ends here: desks, feeds, cues and scripts.
+    if show.input_by_id(input) is .Some(row) && row.locked { return .Err(reject_input_locked(input)) }
     if fields.len() > MAX_TITLE_FIELDS_UPDATES {
         return .Err(reject_invalid("fields", "too_many_fields", "title field batch is too large"))
     }

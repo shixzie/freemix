@@ -633,6 +633,9 @@ pub enum EngineCommand {
     SetInputVideoDelay { input: freemix.types.InputId, frames: u32 }
     FreezeInput { input: freemix.types.InputId, frozen: bool }
     SetInputAudioStrip { input: freemix.types.InputId, strip: EngineStrip }
+    /// Which source channels the strip hears. `None` is an unpatched strip.
+    /// Unlike a fader this is wiring: a padlocked, undoable project edit.
+    SetInputChannelMap { input: freemix.types.InputId, map: Option<freemix.model.InputChannelMap> }
     SetStripGain { input: freemix.types.InputId, gain_millidb: i64 }
     SetStripBalance { input: freemix.types.InputId, balance_bp: i64 }
     SetStripPan { input: freemix.types.InputId, pan_bp: i64 }

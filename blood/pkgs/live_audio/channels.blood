@@ -5,7 +5,7 @@ namespace freemix.live_audio
 // fader. The device's block is never altered, so one device can feed several
 // alias strips, each with its own patch.
 //
-// A project has no field for this yet: the owner passes the patches in.
+// The patches come from the show's saved strips, or from the owner directly.
 
 /// The most channels one source block can carry.
 pub const MAX_CHANNELS: u64 = freemix.audio.EMBEDDED_AUDIO_MAX_CHANNELS
@@ -53,6 +53,26 @@ pub fn ChannelPatch.downmix(input: freemix.types.InputId, layout: freemix.types.
         routes.push(freemix.audio.EmbeddedChannelRoute { source: i % 16, destination: i / 16, coefficient: gains[i] })
     }
     ChannelPatch { input, channels, routes }
+}
+
+/// The show's saved channel maps, for `new_patched`, `reconcile_patches` and
+/// `rebuild_patched`. Unpatched strips are left out. A crosspoint at -96 dB
+/// is off, so it does not count as heard when a mix-minus is worked out.
+pub fn channel_patches(show: freemix.engine.ShowState) -> Vec<ChannelPatch> {
+    let patches: Vec<ChannelPatch> = []
+    for row in show.inputs {
+        let .Some(strip) = row.saved_strip else { continue }
+        let .Some(map) = strip.state.channel_map else { continue }
+        let routes: Vec<freemix.audio.EmbeddedChannelRoute> = Vec.with_capacity(map.routes.len())
+        for p in map.routes {
+            let gain = linear(p.gain_millidb)
+            routes.push(freemix.audio.EmbeddedChannelRoute {
+                source: p.source, destination: if p.side is .Left { 0 } else { 1 }, coefficient: if p.inverted { -gain } else { gain },
+            })
+        }
+        patches.push(ChannelPatch { input: row.id, channels: map.channels, routes: move routes })
+    }
+    patches
 }
 
 /// A patch prepared for one strip: left coefficients, then right.

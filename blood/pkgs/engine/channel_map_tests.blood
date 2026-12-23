@@ -1,0 +1,130 @@
+namespace freemix.engine
+
+priv fn cm_pair(channels: u64, left: u64, right: u64) -> Option<freemix.model.InputChannelMap> {
+    match (try freemix.model.InputChannelMap.pair(channels, left, right)) {
+        .Ok(map) => .Some(map),
+        .Err(_) => { assert false; .None },
+    }
+}
+
+priv fn cm_map(show: ShowState, input: freemix.types.InputId) -> Option<freemix.model.InputChannelMap> {
+    let .Some(row) = show.input_by_id(input) else { return .None }
+    saved_channel_map(row)
+}
+
+test "channel map: an edit is one strip event with an exact undo and redo" {
+    let show = ShowState.demo()
+    let first = ok(show, .SetInputChannelMap { input: input3(), map: cm_pair(16, 6, 7) })
+    assert first.events == [EngineEvent.StripChanged { input: input3() }].to_vec()
+    assert cm_map(first.show, input3()) == cm_pair(16, 6, 7) && cm_map(first.show, input2()).is_none()
+    let second = ok(first.show, .SetInputChannelMap { input: input3(), map: cm_pair(8, 0, 1) }).show
+    // Live fader moves are not history, and undo leaves them alone.
+    let moved = ok(second, .SetStripGain { input: input3(), gain_millidb: -6000 }).show
+    let back = ok(moved, .Undo { expected_edit: .None }).show
+    assert cm_map(back, input3()) == cm_pair(16, 6, 7) && back.inputs[2].strip.gain_millidb == -6000
+    let unpatched = ok(back, .Undo { expected_edit: .None }).show
+    assert cm_map(unpatched, input3()).is_none()
+    let redone = ok(ok(unpatched, .Redo { expected_edit: .None }).show, .Redo { expected_edit: .None }).show
+    assert cm_map(redone, input3()) == cm_pair(8, 0, 1)
+    assert cm_map(ok(redone, .SetInputChannelMap { input: input3(), map: .None }).show, input3()).is_none()
+    assert scheduled_domains(.SetInputChannelMap { input: input3(), map: .None }) == [EngineDomain.Audio].to_vec()
+}
+
+test "channel map: invalid maps and unknown inputs are refused without a trace" {
+    let show = ok(ShowState.demo(), .SetInputChannelMap { input: input3(), map: cm_pair(4, 0, 1) }).show
+    let stale = freemix.model.InputChannelMap { channels: 2, routes: [freemix.model.ChannelCrosspoint { source: 2, side: .Left }] }
+    for bad in [stale, freemix.model.InputChannelMap { channels: 17 }] {
+        let out = refused(show, .SetInputChannelMap { input: input3(), map: .Some(bad.clone()) })
+        assert out.show == show && out.rejection is .Some(why) && why.fields[0].code == "invalid_channel_map"
+    }
+    assert refused(show, .SetInputChannelMap { input: input6(), map: .None }).show == show
+}
+
+test "channel map: strip edits, renames, reorders and copies keep it, and a reused input ID starts clean" {
+    let show = ok(ShowState.demo(), .SetInputChannelMap { input: input3(), map: cm_pair(16, 2, 3) }).show
+    show = ok(show, .SetInputAudioStrip { input: input3(), strip: EngineStrip { muted: true, ..EngineStrip.default() } }).show
+    show = ok(show, .RenameInput { input: input3(), name: "Stage box" }).show
+    show = ok(show, .ReorderInputs { inputs: [input3(), input1(), input2(), input4()] }).show
+    assert cm_map(show, input3()) == cm_pair(16, 2, 3)
+    show = ok(show, .Catalogue { edit: .Duplicate { source: input3(), input: input5(), name: .None } }).show
+    assert cm_map(show, input5()) == cm_pair(16, 2, 3)
+    show = ok(show, .SetInputChannelMap { input: input5(), map: cm_pair(16, 8, 9) }).show
+    assert cm_map(show, input3()) == cm_pair(16, 2, 3)
+    show = ok(show, .RemoveInput { input: input3() }).show
+    // Undo may no longer reach a map of the removed input.
+    assert !(show.history.undo.any { entry => command_names_input(entry.forward, input3()) })
+    show = ok(show, .AddInput { input: input3(), name: "New", source: .Bars }).show
+    assert cm_map(show, input3()).is_none()
+}
+
+/// The demo with a one-field title as input 6, on overlay 1.
+priv fn cm_title() -> ShowState {
+    let show = ok(ShowState.demo(), .AddTitle { input: input6(), name: "Score", template: score_template() }).show
+    ok(show, .TitleTake { input: input6(), channel: 1 }).show
+}
+
+priv fn cm_locked(out: StepOutcome) -> bool {
+    out.rejection is .Some(why) && why.fields.len() == 1 && why.fields[0].code == "input_locked"
+}
+
+test "input padlock: it holds channel wiring, including undo, but not the fader" {
+    let show = ok(ShowState.demo(), .SetInputChannelMap { input: input3(), map: cm_pair(16, 2, 3) }).show
+    show = ok(show, .SetEditLock { scope: .Input(input3()), locked: true }).show
+    assert cm_locked(refused(show, .SetInputChannelMap { input: input3(), map: .None }))
+    let undo = refused(show, .Undo { expected_edit: .None })
+    assert cm_locked(undo) && undo.show == show
+    let _ = ok(show, .SetStripMute { input: input3(), muted: true })
+    let _ = ok(show, .SetInputChannelMap { input: input2(), map: cm_pair(2, 1, 0) })
+    show = ok(show, .SetEditLock { scope: .Project, locked: true }).show
+    let _ = refused(show, .SetInputChannelMap { input: input2(), map: .None })
+}
+
+test "input padlock: title fields are held while take, playback and off-air still work" {
+    let show = ok(cm_title(), .SetEditLock { scope: .Input(input6()), locked: true }).show
+    let field = freemix.titles.FieldId.new(1)
+    let updates: Vec<freemix.titles.FieldUpdate> = [freemix.titles.FieldUpdate.new(field, .Number(3))]
+    let edits: Vec<EngineCommand> = [
+        .SetTitleFields { input: input6(), expected_revision: 0, fields: updates },
+        .SetTitleField { input: input6(), field, value: .Number(3) },
+        .TitleAdjustNumber { input: input6(), field, add: true, value: 1 },
+    ]
+    for edit in edits {
+        let out = refused(show, edit.clone())
+        assert cm_locked(out) && out.show == show
+    }
+    show = ok(show, .TitlePause { input: input6() }).show
+    show = ok(show, .TitleOffAir { input: input6() }).show
+    show = ok(show, .TitleTake { input: input6(), channel: 2 }).show
+    // Another input's padlock is none of this title's business.
+    show = ok(show, .SetEditLock { scope: .Input(input6()), locked: false }).show
+    show = ok(show, .SetEditLock { scope: .Input(input3()), locked: true }).show
+    for edit in edits { show = if edit is .SetTitleFields { .. } { ok(show, edit.clone()).show } else { show } }
+    assert show.titles[0].runtime.value(field) == .Some(.Number(3))
+}
+
+test "channel map: replacing the source clears its crosspoints and undo restores them with it" {
+    let show = ok(ShowState.demo(), .SetInputChannelMap { input: input3(), map: cm_pair(2, 1, 0) }).show
+    show = ok(show, .SetStripGain { input: input3(), gain_millidb: -3000 }).show
+    let before = show.inputs[2].clone()
+    let replaced = ok(show, .Catalogue { edit: .Replace { input: input3(), source: .Generator { tone_hz: .Some(440) } } }).show
+    assert cm_map(replaced, input3()).is_none() && replaced.inputs[2].strip.gain_millidb == -3000
+    // The new source can be wired in its own right.
+    let wired = ok(replaced, .SetInputChannelMap { input: input3(), map: cm_pair(16, 4, 5) }).show
+    let undone = ok(ok(wired, .Undo { expected_edit: .None }).show, .Undo { expected_edit: .None }).show
+    assert cm_map(undone, input3()) == cm_pair(2, 1, 0) && undone.inputs[2].source == before.source
+    let redone = ok(undone, .Redo { expected_edit: .None }).show
+    assert cm_map(redone, input3()).is_none()
+    assert cm_map(ok(redone, .Redo { expected_edit: .None }).show, input3()) == cm_pair(16, 4, 5)
+}
+
+test "input padlock: a title number refuses to run past its range, and an unlocked one still counts" {
+    let field = freemix.titles.FieldId.new(1)
+    let show = ok(cm_title(), .SetTitleField { input: input6(), field, value: .Number(std.i64.MAX) }).show
+    let over = refused(show, .TitleAdjustNumber { input: input6(), field, add: true, value: 1 })
+    assert over.show == show && over.rejection is .Some(why) && why.fields[0].code == "out_of_range"
+    show = ok(show, .TitleAdjustNumber { input: input6(), field, add: true, value: -1 }).show
+    assert show.titles[0].runtime.value(field) == .Some(.Number(std.i64.MAX - 1))
+    show = ok(show, .TitleAdjustNumber { input: input6(), field, add: false, value: std.i64.MIN }).show
+    let under = refused(show, .TitleAdjustNumber { input: input6(), field, add: true, value: -1 })
+    assert under.show == show && under.events.is_empty()
+}
