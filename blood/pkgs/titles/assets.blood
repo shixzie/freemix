@@ -193,7 +193,8 @@ pub enum TitleDiagnostic {
     MissingImage { element: ElementId, field: FieldId, asset: str }
     /// No face was supplied for the family; the built-in bitmap face was used.
     FontFallback { element: ElementId, family: str }
-    /// The face has no usable glyph for the scalar; its replacement was drawn.
+    /// No supplied face has a usable glyph for the scalar. A replacement, or the
+    /// parts that could be found, was drawn.
     MissingGlyph { element: ElementId, scalar: u32 }
 }
 

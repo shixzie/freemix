@@ -157,250 +157,281 @@ pub fn align_block_y(block_height_px: u64, box_height_px: u64, align: VerticalAl
     }
 }
 
-priv struct Layouter {
-    metrics: TextMetrics,
-    advances: Map<u32, u64>,
-    max_width: u64,
-    lines: Vec<LaidLine>,
-    current: Vec<LaidGlyph>,
-    line_pen: u64,
-    line_width: u64,
-    fresh_line: bool,
-    word: Vec<LaidGlyph>,
-    word_pen: u64,
-    used: u64,
-    truncated: bool,
+/// No space separates this glyph from the one before it.
+const NO_GAP: u8 = 255
+
+/// One glyph on a line: an index into the shaped glyphs and a pixel position.
+@derive(Copy)
+struct LineGlyph {
+    source: u64
+    x: i64
+    level: u8
+    /// Direction level of the space before this glyph, or `NO_GAP`.
+    gap: u8
 }
 
-fn Layouter.new(metrics: TextMetrics, advances: Map<u32, u64>, max_width: u64) -> Layouter {
-    Layouter {
-        metrics,
-        advances: advances.clone(),
-        max_width,
-        lines: [],
-        current: [],
-        line_pen: 0,
-        line_width: 0,
-        fresh_line: true,
-        word: [],
-        word_pen: 0,
-        used: 0,
-        truncated: false,
-    }
+struct FaceLine {
+    glyphs: Vec<LineGlyph>
+    width: u64
+}
+
+struct FaceText {
+    lines: Vec<FaceLine>
+    width_px: u64
+    height_px: u64
+    line_height_px: u64
+    truncated: bool
+    ellipsis_applied: bool
+}
+
+struct Layouter {
+    max_width: i64
+    lines: Vec<FaceLine>
+    current: Vec<LineGlyph>
+    pen: i64
+    width: i64
+    gap: u8
+    fresh: bool
+    word: Vec<LineGlyph>
+    word_pen: i64
+    /// Position of the glyph that marks in the word attach to.
+    word_base: i64
+    truncated: bool
 }
 
 fn Layouter.flush_line(mut l: Layouter) {
     if l.lines.len() >= MAX_LAYOUT_LINES {
         l.truncated = true
-        l.current.clear()
-        l.line_pen = 0
-        l.line_width = 0
-        l.fresh_line = true
-        return
+    } else {
+        l.lines.push(FaceLine { glyphs: l.current.clone(), width: std.num.max(l.width, 0).to_u64() })
     }
-    let glyphs = l.current.clone()
-    l.lines.push(LaidLine { glyphs, width_px: l.line_width })
     l.current.clear()
-    l.line_pen = 0
-    l.line_width = 0
-    l.fresh_line = true
+    l.pen = 0
+    l.width = 0
+    l.gap = NO_GAP
+    l.fresh = true
 }
 
-fn Layouter.emit_word(mut l: Layouter, word: [LaidGlyph], offset_x: u64, word_width: u64) {
-    for glyph in word {
-        l.current.push(LaidGlyph {
-            ch: glyph.ch,
-            x: offset_x.to_i64() + glyph.x,
-            width_px: glyph.width_px,
-            advance_px: glyph.advance_px,
-        })
-    }
-    l.line_pen = offset_x.saturating_add(word_width)
-    l.line_width = l.line_pen
-    l.fresh_line = false
-}
-
-fn Layouter.hard_break_word(mut l: Layouter, word: [LaidGlyph]) {
-    if !l.fresh_line {
-        l.flush_line()
-    }
-    for glyph in word {
-        if l.max_width > 0
-            && l.current.len() > 0
-            && l.line_pen.saturating_add(glyph.advance_px) > l.max_width
-        {
-            l.flush_line()
+/// Breaks a word wider than the box between clusters.
+fn Layouter.hard_break_word(mut l: Layouter, word: [LineGlyph], glyphs: [ShapedGlyph], pixels: [GlyphPixels]) {
+    if !l.fresh { l.flush_line() }
+    let from: i64 = 0
+    let to: i64 = 0
+    for g in word {
+        if glyphs[g.source].mark {
+            l.current.push(LineGlyph { x: to + g.x - from, ..g })
+            continue
         }
-        let x = l.line_pen
-        l.current.push(LaidGlyph {
-            ch: glyph.ch,
-            x: x.to_i64(),
-            width_px: glyph.width_px,
-            advance_px: glyph.advance_px,
-        })
-        l.line_pen = l.line_pen.saturating_add(glyph.advance_px)
-        l.line_width = l.line_pen
-        l.fresh_line = false
+        let advance = pixels[g.source].advance.to_i64()
+        let kern = if l.current.is_empty() { 0 } else { pixels[g.source].kern }
+        if !l.current.is_empty() && !glyphs[g.source].joined && l.pen + kern + advance > l.max_width {
+            l.flush_line()
+            kern = 0
+        }
+        from = g.x
+        to = std.num.max(l.pen + kern, 0)
+        l.current.push(LineGlyph { x: to, ..g })
+        l.pen = to + advance
+        l.width = l.pen
+        l.fresh = false
     }
 }
 
-fn Layouter.commit_word(mut l: Layouter) {
-    if l.word.len() == 0 { return }
+fn Layouter.commit_word(mut l: Layouter, glyphs: [ShapedGlyph], pixels: [GlyphPixels]) {
+    if l.word.is_empty() { return }
     let word = l.word.clone()
-    let word_width = l.word_pen
+    let width = l.word_pen
     l.word.clear()
     l.word_pen = 0
+    l.word_base = 0
     if l.max_width > 0 {
-        if !l.fresh_line && l.line_pen.saturating_add(word_width) > l.max_width {
-            l.flush_line()
-        }
-        if word_width > l.max_width {
-            l.hard_break_word(word)
+        if !l.fresh && l.pen + width > l.max_width { l.flush_line() }
+        if width > l.max_width {
+            l.hard_break_word(word, glyphs, pixels)
             return
         }
     }
-    let offset = l.line_pen
-    l.emit_word(word, offset, word_width)
+    for g in word {
+        l.current.push(LineGlyph { x: l.pen + g.x, gap: l.gap, ..g })
+        l.gap = NO_GAP
+    }
+    l.pen += width
+    l.width = l.pen
+    l.fresh = false
 }
 
-fn Layouter.push_char(mut l: Layouter, ch: u32) {
-    if l.used >= MAX_LAYOUT_GLYPHS || l.lines.len() >= MAX_LAYOUT_LINES {
-        l.truncated = true
-        return
+/// Where the next glyph of a line would start.
+fn line_end(line: [LineGlyph], glyphs: [ShapedGlyph], pixels: [GlyphPixels]) -> i64 {
+    let i = line.len()
+    while i > 0 {
+        i -= 1
+        if !glyphs[line[i].source].mark { return line[i].x + pixels[line[i].source].advance.to_i64() }
     }
-    l.used += 1
-    if ch == 10 {
-        l.commit_word()
-        l.flush_line()
-        return
-    }
-    let code: u32 = if ch == 9 { 32 } else { ch }
-    if code < 32 || code == 127 { return }
-    if code == 32 {
-        l.commit_word()
-        if l.fresh_line { return }
-        l.line_pen = l.line_pen.saturating_add(face_advance_px(l.metrics, l.advances, 32))
-        return
-    }
-    let advance = face_advance_px(l.metrics, l.advances, code)
-    let width = glyph_ink_width(l.metrics)
-    l.word.push(LaidGlyph {
-        ch: code,
-        x: l.word_pen.to_i64(),
-        width_px: width,
-        advance_px: advance,
-    })
-    l.word_pen = l.word_pen.saturating_add(advance)
+    0
 }
 
-fn Layouter.finish(mut l: Layouter, max_lines: u64, ellipsis: str) -> LaidText {
-    l.commit_word()
-    l.flush_line()
-    let lines = l.lines.clone()
-    let truncated = l.truncated
-    let ellipsis_applied = false
-    if max_lines > 0 && lines.len() > max_lines {
-        let kept: Vec<LaidLine> = []
-        let count = max_lines
-        for i in 0..count {
-            kept.push(lines[i].clone())
-        }
-        lines = kept
-        truncated = true
-        if lines.len() > 0 {
-            let last_index = lines.len() - 1
-            let last = lines[last_index].clone()
-            let replaced = apply_ellipsis(last, l.metrics, l.advances, l.max_width, ellipsis)
-            lines[last_index] = replaced
-            ellipsis_applied = true
-        }
-    }
-    let line_height = metric_line_height(l.metrics)
-    let width: u64 = 0
-    for line in lines {
-        if line.width_px > width { width = line.width_px }
-    }
-    let height = lines.len().saturating_mul(line_height)
-    LaidText {
-        lines,
-        width_px: width,
-        height_px: height,
-        line_height_px: line_height,
-        truncated,
-        ellipsis_applied,
-    }
-}
-
-fn ellipsis_glyphs(metrics: TextMetrics, advances: Map<u32, u64>, ellipsis: str) -> Vec<LaidGlyph> {
-    let glyphs: Vec<LaidGlyph> = []
-    let pen: u64 = 0
-    for c: u32 in ellipsis.chars() {
-        if c == 10 || c == 13 || c == 9 { continue }
-        let advance = face_advance_px(metrics, advances, c)
-        let width = glyph_ink_width(metrics)
-        glyphs.push(LaidGlyph {
-            ch: c,
-            x: pen.to_i64(),
-            width_px: width,
-            advance_px: advance,
-        })
-        pen = pen.saturating_add(advance)
-    }
-    glyphs
-}
-
-fn apply_ellipsis(
-    line: LaidLine,
-    metrics: TextMetrics,
-    advances: Map<u32, u64>,
-    max_width: u64,
-    ellipsis: str,
-) -> LaidLine {
+/// Trims whole clusters until the ellipsis fits, then appends it.
+fn apply_ellipsis(line: FaceLine, shaped: ShapedText, pixels: [GlyphPixels], max_width: i64) -> FaceLine {
     let glyphs = line.glyphs.clone()
-    let ell = ellipsis_glyphs(metrics, advances, ellipsis)
-    if ell.len() == 0 {
-        return LaidLine { glyphs, width_px: line.width_px }
+    let level: u8 = if glyphs.is_empty() { 0 } else { shaped.glyphs[glyphs[0].source].paragraph }
+    let total: i64 = 0
+    let any = false
+    for i in shaped.text_len..shaped.glyphs.len() {
+        if shaped.glyphs[i].kind == .Newline { continue }
+        total += pixels[i].advance.to_i64() + pixels[i].kern
+        any = true
     }
-    let ell_width: u64 = ell[ell.len() - 1].x.to_u64().saturating_add(ell[ell.len() - 1].advance_px)
-    if max_width > 0 {
-        while glyphs.len() > 0 {
-            let last = glyphs[glyphs.len() - 1]
-            let pen = last.x.to_u64().saturating_add(last.advance_px)
-            if pen.saturating_add(ell_width) <= max_width {
-                break
+    if !any { return line.clone() }
+    let pen = line_end(glyphs, shaped.glyphs, pixels)
+    while max_width > 0 && glyphs.len() > 0 && pen + total > max_width {
+        let at = glyphs.len() - 1
+        while at > 0 && shaped.glyphs[glyphs[at].source].joined { at -= 1 }
+        glyphs.truncate(at)
+        pen = line_end(glyphs, shaped.glyphs, pixels)
+    }
+    let base = pen
+    for i in shaped.text_len..shaped.glyphs.len() {
+        let g = shaped.glyphs[i]
+        if g.kind == .Newline { continue }
+        if g.mark {
+            glyphs.push(LineGlyph { source: i, x: base + pixels[i].dx, level, gap: NO_GAP })
+            continue
+        }
+        let x = std.num.max(pen + pixels[i].kern, 0)
+        let end = x + pixels[i].advance.to_i64()
+        if max_width > 0 && end > max_width { break }
+        glyphs.push(LineGlyph { source: i, x, level, gap: NO_GAP })
+        base = x
+        pen = end
+    }
+    FaceLine { glyphs, width: std.num.max(pen, 0).to_u64() }
+}
+
+/// A cluster, or the space before one, while a line is put in visual order.
+@derive(Copy)
+struct VisualItem {
+    level: u8
+    start: u64
+    count: u64
+    width: i64
+}
+
+/// Reorders a line that mixes directions; marks move with their base.
+fn reorder_line(line: FaceLine, glyphs: [ShapedGlyph], pixels: [GlyphPixels]) -> FaceLine {
+    let highest: u8 = 0
+    for g in line.glyphs { highest = std.num.max(highest, g.level) }
+    if highest == 0 { return line.clone() }
+    let items: Vec<VisualItem> = []
+    let end: i64 = 0
+    let before: u8 = 0
+    for i in 0..line.glyphs.len() {
+        let g = line.glyphs[i]
+        let right = g.x + pixels[g.source].advance.to_i64()
+        if glyphs[g.source].joined && items.len() > 0 {
+            let last = items.len() - 1
+            let grown = if glyphs[g.source].mark { 0 } else { right - end }
+            items[last] = VisualItem { count: items[last].count + 1, width: items[last].width + grown, ..items[last] }
+            end += grown
+            continue
+        }
+        if g.x != end {
+            let level = if g.gap != NO_GAP { g.gap } else { std.num.min(before, g.level) }
+            items.push(VisualItem { level, start: i, count: 0, width: g.x - end })
+        }
+        items.push(VisualItem { level: g.level, start: i, count: 1, width: right - g.x })
+        before = g.level
+        end = right
+    }
+    let level = highest
+    while level > 0 {
+        let start: u64 = 0
+        while start < items.len() {
+            if items[start].level < level {
+                start += 1
+                continue
             }
-            let popped = try { let _ = glyphs.pop()?; true } catch { _ => false }
-            if !popped { break }
+            let stop = start
+            while stop < items.len() && items[stop].level >= level { stop += 1 }
+            for k in 0..(stop - start) / 2 {
+                let held = items[start + k]
+                items[start + k] = items[stop - 1 - k]
+                items[stop - 1 - k] = held
+            }
+            start = stop
         }
+        level -= 1
     }
-    let pen: u64 = 0
-    if glyphs.len() > 0 {
-        let last = glyphs[glyphs.len() - 1]
-        pen = last.x.to_u64().saturating_add(last.advance_px)
-    }
-    if max_width == 0 {
-        for glyph in ell {
-            glyphs.push(LaidGlyph {
-                ch: glyph.ch,
-                x: pen.to_i64() + glyph.x,
-                width_px: glyph.width_px,
-                advance_px: glyph.advance_px,
-            })
-            pen = pen.saturating_add(glyph.advance_px)
+    let out: Vec<LineGlyph> = []
+    let pen: i64 = 0
+    for item in items {
+        for k in 0..item.count {
+            let g = line.glyphs[item.start + k]
+            out.push(LineGlyph { x: pen + g.x - line.glyphs[item.start].x, ..g })
         }
-    } else {
-        for glyph in ell {
-            if pen.saturating_add(glyph.advance_px) > max_width { break }
-            glyphs.push(LaidGlyph {
-                ch: glyph.ch,
-                x: pen.to_i64(),
-                width_px: glyph.width_px,
-                advance_px: glyph.advance_px,
-            })
-            pen = pen.saturating_add(glyph.advance_px)
-        }
+        pen += item.width
     }
-    LaidLine { glyphs, width_px: pen }
+    FaceLine { glyphs: out, width: line.width }
+}
+
+/// Greedy word wrap of shaped glyphs, in visual order.
+fn layout_shaped(
+    shaped: ShapedText,
+    pixels: [GlyphPixels],
+    metrics: TextMetrics,
+    max_width_px: u64,
+    max_lines: u64,
+) -> FaceText {
+    let max_width = std.num.min(max_width_px, 4_294_967_295).to_i64()
+    let l = Layouter {
+        max_width, lines: [], current: [], pen: 0, width: 0, gap: NO_GAP, fresh: true,
+        word: [], word_pen: 0, word_base: 0, truncated: shaped.truncated,
+    }
+    for i in 0..shaped.text_len {
+        if l.lines.len() >= MAX_LAYOUT_LINES {
+            l.truncated = true
+            break
+        }
+        let g = shaped.glyphs[i]
+        if g.kind != .Ink {
+            l.commit_word(shaped.glyphs, pixels)
+            if g.kind == .Newline {
+                l.flush_line()
+            } else if !l.fresh {
+                l.pen += pixels[i].advance.to_i64()
+                l.gap = g.level
+            }
+            continue
+        }
+        if g.breaks { l.commit_word(shaped.glyphs, pixels) }
+        if g.mark {
+            l.word.push(LineGlyph { source: i, x: l.word_base + pixels[i].dx, level: g.level, gap: NO_GAP })
+            continue
+        }
+        let x = if l.word.is_empty() { 0 } else { std.num.max(l.word_pen + pixels[i].kern, 0) }
+        l.word.push(LineGlyph { source: i, x, level: g.level, gap: NO_GAP })
+        l.word_base = x
+        l.word_pen = x + pixels[i].advance.to_i64()
+    }
+    l.commit_word(shaped.glyphs, pixels)
+    l.flush_line()
+    let ellipsis_applied = max_lines > 0 && l.lines.len() > max_lines
+    if ellipsis_applied {
+        l.lines.truncate(max_lines)
+        l.truncated = true
+        let last = apply_ellipsis(l.lines[max_lines - 1], shaped, pixels, max_width)
+        l.lines[max_lines - 1] = last
+    }
+    let lines: Vec<FaceLine> = []
+    let width: u64 = 0
+    for line in l.lines {
+        width = std.num.max(width, line.width)
+        lines.push(reorder_line(line, shaped.glyphs, pixels))
+    }
+    let line_height = metric_line_height(metrics)
+    let height_px = lines.len().saturating_mul(line_height)
+    FaceText {
+        lines, width_px: width, height_px, line_height_px: line_height, truncated: l.truncated, ellipsis_applied,
+    }
 }
 
 /// Greedy word-wrap layout. `max_width_px == 0` disables wrapping (explicit
@@ -418,10 +449,13 @@ pub fn layout_text(
 ///
 /// * Whitespace ends a word; leading whitespace on a line is dropped.
 /// * `'\n'` ends the line explicitly; `'\t'` advances one space.
+/// * Chinese and Japanese text may break between characters, but not before
+///   closing or after opening punctuation.
 /// * A word that does not fit moves to the next line; a word wider than the
-///   wrap width is hard-broken between glyphs, always making progress.
+///   wrap width is hard-broken between clusters, always making progress.
 /// * When more than `max_lines` lines are produced, the last kept line is
 ///   trimmed and given `ellipsis`.
+/// * Glyphs of a line are in visual order, left to right.
 pub fn layout_text_with_ellipsis(
     text: str,
     metrics: TextMetrics,
@@ -429,30 +463,25 @@ pub fn layout_text_with_ellipsis(
     max_lines: u64,
     ellipsis: str,
 ) -> LaidText {
-    layout_face_text(text, metrics, Map.new(), max_width_px, max_lines, ellipsis)
-}
-
-/// Advance of one scalar: the face's own when known, else the built-in one.
-fn face_advance_px(metrics: TextMetrics, advances: Map<u32, u64>, ch: u32) -> u64 {
-    advances.lookup(ch) ?? char_advance_px(metrics, ch)
-}
-
-/// Layout using the per-scalar `advances` of a proportional face.
-fn layout_face_text(
-    text: str,
-    metrics: TextMetrics,
-    advances: Map<u32, u64>,
-    max_width_px: u64,
-    max_lines: u64,
-    ellipsis: str,
-) -> LaidText {
-    let lay = Layouter.new(metrics, advances, max_width_px)
-    for c: u32 in text.chars() {
-        if lay.used >= MAX_LAYOUT_GLYPHS || lay.lines.len() >= MAX_LAYOUT_LINES {
-            lay.truncated = true
-            break
+    let assets = TitleAssets.empty()
+    let shaped = shape_text(assets, [BUILTIN_FACE], text, ellipsis)
+    let pixels = size_glyphs(assets, shaped.glyphs, metrics)
+    let laid = layout_shaped(shaped, pixels, metrics, max_width_px, max_lines)
+    let width_px = glyph_ink_width(metrics)
+    let lines: Vec<LaidLine> = []
+    for line in laid.lines {
+        let glyphs: Vec<LaidGlyph> = []
+        for g in line.glyphs {
+            glyphs.push(LaidGlyph { ch: shaped.glyphs[g.source].ch, x: g.x, width_px, advance_px: pixels[g.source].advance })
         }
-        lay.push_char(c)
+        lines.push(LaidLine { glyphs, width_px: line.width })
     }
-    lay.finish(max_lines, ellipsis)
+    LaidText {
+        lines,
+        width_px: laid.width_px,
+        height_px: laid.height_px,
+        line_height_px: laid.line_height_px,
+        truncated: laid.truncated,
+        ellipsis_applied: laid.ellipsis_applied,
+    }
 }

@@ -1,7 +1,8 @@
 namespace freemix.titles
 
 /// A TrueType face parsed from caller-supplied bytes: face 0 of a collection,
-/// `glyf` outlines, and `cmap` formats 4 and 12. It never opens a file or looks
+/// `glyf` outlines, `cmap` formats 4, 6, and 12, and pair kerning and mark
+/// anchors from GPOS, or `kern` pairs. It never opens a file or looks
 /// up a system font. Every read is bounds-checked and out-of-range reads give
 /// zero, so damaged outlines draw wrongly but never trap.
 pub struct TitleFont {
@@ -18,6 +19,12 @@ pub struct TitleFont {
     hmtx: u64
     cmap: u64
     cmap_format: u64
+    /// A symbol face, whose characters live at U+F000..=U+F0FF.
+    cmap_symbol: bool
+    kern_pairs: Vec<KernPairs>
+    pair_subtables: Vec<LayoutSubtable>
+    mark_base_subtables: Vec<LayoutSubtable>
+    mark_mark_subtables: Vec<LayoutSubtable>
 }
 
 const MAX_GLYPH_POINTS: u64 = 65_536
@@ -100,23 +107,28 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
     if metric_count == 0 || hmtx_len < metric_count * 4 {
         fail TitleAssetError.FontMalformed { reason: "short hmtx table" }
     }
-    // Prefer a full-repertoire Unicode map over a BMP-only one.
+    // Prefer a full-repertoire Unicode map, then a BMP one, then a symbol map.
     let chosen: u64 = 0
     let chosen_format: u64 = 0
+    let chosen_rank: u64 = 0
     for i in 0..be16(bytes, cmap + 2) {
         let record = cmap + 4 + i * 8
         let platform = be16(bytes, record)
         let encoding = be16(bytes, record + 2)
-        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let symbol = platform == 3 && encoding == 0
+        if platform != 0 && !symbol && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
         let at = cmap + be32(bytes, record + 4)
         let format = be16(bytes, at)
-        if (format == 4 || format == 12) && format > chosen_format {
+        let rank: u64 = if symbol { if format == 4 { 1 } else { 0 } }
+            else if format == 12 { 4 } else if format == 4 { 3 } else if format == 6 { 2 } else { 0 }
+        if rank > chosen_rank {
             chosen = at
             chosen_format = format
+            chosen_rank = rank
         }
     }
     if chosen_format == 0 {
-        fail TitleAssetError.FontUnsupported { reason: "no Unicode format 4 or 12 cmap" }
+        fail TitleAssetError.FontUnsupported { reason: "no Unicode format 4, 6, or 12 cmap" }
     }
     TitleFont {
         ascent,
@@ -131,13 +143,18 @@ pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError
         hmtx,
         cmap: chosen,
         cmap_format: chosen_format,
+        cmap_symbol: chosen_rank == 1,
+        kern_pairs: kern_tables(bytes, face),
+        pair_subtables: gpos_subtables(bytes, face, 0x6B65726E, 2),
+        mark_base_subtables: gpos_subtables(bytes, face, 0x6D61726B, 4),
+        mark_mark_subtables: gpos_subtables(bytes, face, 0x6D6B6D6B, 6),
         data: move bytes,
     }
 }
 
 /// Glyph index of a scalar; `0` is the missing glyph.
 pub fn TitleFont.glyph_index(font: TitleFont, scalar: u32) -> u64 {
-    let c = scalar.to_u64()
+    let c = if font.cmap_symbol && scalar < 0x100 { 0xF000 + scalar.to_u64() } else { scalar.to_u64() }
     let at = font.cmap
     let glyph: u64 = 0
     if font.cmap_format == 12 {
@@ -152,6 +169,9 @@ pub fn TitleFont.glyph_index(font: TitleFont, scalar: u32) -> u64 {
         if lo < be32(font.data, at + 12) && c >= start && c <= be32(font.data, group + 4) {
             glyph = be32(font.data, group + 8) + c - start
         }
+    } else if font.cmap_format == 6 {
+        let first = be16(font.data, at + 6)
+        if c >= first && c - first < be16(font.data, at + 8) { glyph = be16(font.data, at + 10 + (c - first) * 2) }
     } else if c < 0xFFFF {
         let segments = be16(font.data, at + 6) / 2
         let lo: u64 = 0
@@ -279,12 +299,26 @@ fn f2dot14(data: [u8], at: u64) -> f64 {
     be16s(data, at).to_f64() / 16_384.0
 }
 
-fn TitleFont.collect(font: TitleFont, glyph: u64, m: GlyphMatrix, depth: u64, mut out: GlyphOutline) {
-    if glyph >= font.glyph_count || depth > MAX_COMPONENT_DEPTH { return }
+/// Offset of a glyph's outline, or `None` when it has no ink.
+fn TitleFont.outline_at(font: TitleFont, glyph: u64) -> Option<u64> {
+    if glyph >= font.glyph_count { return .None }
     let from = if font.long_loca { be32(font.data, font.loca + glyph * 4) } else { be16(font.data, font.loca + glyph * 2) * 2 }
     let to = if font.long_loca { be32(font.data, font.loca + glyph * 4 + 4) } else { be16(font.data, font.loca + glyph * 2 + 2) * 2 }
-    if to <= from || to > font.glyf_len { return }
-    let base = font.glyf + from
+    if to <= from || to > font.glyf_len { return .None }
+    .Some(font.glyf + from)
+}
+
+/// Left and right ink edges from the glyph header, in font units.
+fn TitleFont.ink_span(font: TitleFont, glyph: u64) -> Option<(i64, i64)> {
+    let .Some(at) = font.outline_at(glyph) else { return .None }
+    let left = be16s(font.data, at + 2)
+    let right = be16s(font.data, at + 6)
+    if right > left { .Some((left, right)) } else { .None }
+}
+
+fn TitleFont.collect(font: TitleFont, glyph: u64, m: GlyphMatrix, depth: u64, mut out: GlyphOutline) {
+    if glyph >= font.glyph_count || depth > MAX_COMPONENT_DEPTH { return }
+    let .Some(base) = font.outline_at(glyph) else { return }
     let contours = be16s(font.data, base)
     if contours < 0 {
         font.collect_components(base + 10, m, depth, mut out)

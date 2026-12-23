@@ -1,0 +1,509 @@
+namespace freemix.titles
+
+// Faces here are assembled in memory: 1000 units from ascent 800 to descent
+// -200, so at 20 px one pixel is 50 units and the baseline is 16 px down.
+
+/// A rectangle standing on `y`; `left` may be negative.
+@derive(Copy)
+priv struct Block {
+    advance: u64
+    left: i64
+    width: u64
+    y: u64
+    height: u64
+}
+
+priv fn block(advance: u64, left: i64, width: u64, height: u64) -> Block {
+    Block { advance, left, width, y: 0, height }
+}
+
+priv fn wrapped16(value: i64) -> u64 { ((value + 65_536) % 65_536).to_u64() }
+
+priv fn words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values { put16(mut out, value) }
+    out
+}
+
+/// Glyph 0 is empty and 400 units wide; `blocks` follow from glyph 1.
+priv fn block_font(blocks: [Block], cmap: Vec<u8>, extra: Vec<(u64, Vec<u8>)>) -> Vec<u8> {
+    let head = zeros(54)
+    head[51] = 1u8
+    let hhea = zeros(36)
+    hhea[4] = 3u8
+    hhea[5] = 32u8
+    hhea[6] = 255u8
+    hhea[7] = 56u8
+    hhea[35] = (blocks.len() + 1).to_u8()
+    let maxp = zeros(6)
+    maxp[5] = (blocks.len() + 1).to_u8()
+    let hmtx = words([400, 0])
+    let loca: Vec<u8> = []
+    let glyf: Vec<u8> = []
+    put32(mut loca, 0)
+    put32(mut loca, 0)
+    for b in blocks {
+        put16(mut hmtx, b.advance)
+        put16(mut hmtx, 0)
+        let x0 = wrapped16(b.left)
+        let x1 = wrapped16(b.left + b.width.to_i64())
+        let y1 = b.y + b.height
+        if b.width > 0 {
+            let drawn = contour_glyph([(x0, b.y), (x0, y1), (x1, y1), (x1, b.y)])
+            let bounds = words([x0, b.y, x1, y1])
+            for i in 0..8 { drawn[2 + i] = bounds[i] }
+            for byte in drawn { glyf.push(byte) }
+        }
+        put32(mut loca, glyf.len())
+    }
+    let tables: Vec<(u64, Vec<u8>)> = []
+    tables.push((0x68656164, head))
+    tables.push((0x68686561, hhea))
+    tables.push((0x6D617870, maxp))
+    tables.push((0x686D7478, hmtx))
+    tables.push((0x6C6F6361, loca))
+    tables.push((0x676C7966, glyf))
+    tables.push((0x636D6170, cmap.clone()))
+    for table in extra { tables.push((table.0, table.1.clone())) }
+    let out: Vec<u8> = []
+    put32(mut out, 0x00010000)
+    put16(mut out, tables.len())
+    for _ in 0..3 { put16(mut out, 0) }
+    let offset = 12 + tables.len() * 16
+    for table in tables {
+        put32(mut out, table.0)
+        put32(mut out, 0)
+        put32(mut out, offset)
+        put32(mut out, table.1.len())
+        offset += table.1.len()
+    }
+    for table in tables {
+        for byte in table.1 { out.push(byte) }
+    }
+    out
+}
+
+/// Format 12 map; scalars must ascend and take glyphs 1, 2, 3, ...
+priv fn map_of(scalars: [u32]) -> Vec<u8> {
+    let out = words([0, 1, 3, 10, 0, 12, 12, 0])
+    put32(mut out, 16 + scalars.len() * 12)
+    put32(mut out, 0)
+    put32(mut out, scalars.len())
+    let glyph: u64 = 1
+    for scalar in scalars {
+        put32(mut out, scalar.to_u64())
+        put32(mut out, scalar.to_u64())
+        put32(mut out, glyph)
+        glyph += 1
+    }
+    out
+}
+
+/// A GPOS table with one feature and one lookup holding `subtable`.
+priv fn gpos_of(features: [(u64, u64, Vec<u8>)]) -> Vec<u8> {
+    let count = features.len()
+    let feature_list = 10u64
+    let lookup_list = feature_list + 2 + count * 12
+    let out = words([1, 0, 0, feature_list, lookup_list, count])
+    for i in 0..count {
+        put32(mut out, features[i].0)
+        put16(mut out, 2 + count * 6 + i * 6)
+    }
+    for i in 0..count {
+        for word in [0u64, 1, i] { put16(mut out, word) }
+    }
+    put16(mut out, count)
+    let at = 2 + count * 2
+    for feature in features {
+        put16(mut out, at)
+        at += 8 + feature.2.len()
+    }
+    for feature in features {
+        for word in [feature.1, 0, 1, 8] { put16(mut out, word) }
+        for byte in feature.2 { out.push(byte) }
+    }
+    out
+}
+
+const TAG_KERN: u64 = 0x6B65726E
+const TAG_GPOS: u64 = 0x47504F53
+const TAG_MARK: u64 = 0x6D61726B
+const TAG_MKMK: u64 = 0x6D6B6D6B
+
+/// Kerns glyphs 1 and 2 by -200 units.
+priv fn pair_list() -> Vec<u8> { words([1, 18, 4, 0, 1, 12, 1, 2, 65_336, 1, 1, 1]) }
+
+/// The same by class, one matrix cell; class 0 pairs stay unkerned.
+priv fn pair_classes() -> Vec<u8> {
+    words([2, 24, 4, 0, 30, 38, 2, 2, 0, 0, 0, 65_336, 1, 1, 1, 1, 1, 1, 1, 1, 2, 1, 1])
+}
+
+priv fn extension_of(kind: u64, inner: Vec<u8>) -> Vec<u8> {
+    let out = words([1, kind, 0, 8])
+    for byte in inner { out.push(byte) }
+    out
+}
+
+priv fn old_kern(value: i64) -> Vec<u8> {
+    words([0, 1, 0, 20, 1, 1, 6, 0, 0, 1, 2, wrapped16(value)])
+}
+
+priv fn face_assets(bytes: Vec<u8>) -> TitleAssets fails { TitleAssetError } {
+    let assets = TitleAssets.empty()
+    assets.add_font("Test", .Regular, bytes.clone())?
+    assets
+}
+
+priv fn draw(assets: TitleAssets, text: str) -> TitleFrame fails { InstantiateError, RenderError } {
+    let scene = text_scene(text, TextStyle.new("Test", 20, COLOR_WHITE), Bounds.new(0, 0, 64, 32))?
+    render_scene_with(scene, assets, RenderOptions.hold(0))?
+}
+
+priv fn width_of(assets: TitleAssets, text: str) -> u64 {
+    let shaped = shape_text(assets, [0u64], text, "")
+    shaped_width(shaped, size_glyphs(assets, shaped.glyphs, TextMetrics.new(20)))
+}
+
+/// Characters and positions of a one-line layout, in visual order.
+priv fn visual(assets: TitleAssets, text: str) -> Vec<(u32, i64)> {
+    let shaped = shape_text(assets, [0u64], text, "")
+    let pixels = size_glyphs(assets, shaped.glyphs, TextMetrics.new(20))
+    let laid = layout_shaped(shaped, pixels, TextMetrics.new(20), 0, 0)
+    let out: Vec<(u32, i64)> = []
+    for g in laid.lines[0].glyphs { out.push((shaped.glyphs[g.source].ch, g.x)) }
+    out
+}
+
+priv fn visual_order(text: str) -> Vec<u32> {
+    layout_text(text, TextMetrics.new(7), 0, 0).lines[0].chars()
+}
+
+priv fn line_texts(laid: LaidText) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for line in laid.lines { out.push(line.chars()) }
+    out
+}
+
+priv fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in text.chars() { out.push(c) }
+    out
+}
+
+test "title layout: pair kerning from kern and GPOS tables moves real ink" {
+    let blocks = [block(600, 0, 500, 500), block(600, 0, 500, 500)]
+    let cmap = map_of([65, 86])
+    let plain = face_assets(block_font(blocks, cmap, []))?
+    assert width_of(plain, "AV") == 24
+    assert rgba_at(draw(plain, "AV")?.video, 9, 10) == COLOR_WHITE
+    assert rgba_at(draw(plain, "AV")?.video, 10, 10) == COLOR_BLACK
+    let sources: Vec<Vec<(u64, Vec<u8>)>> = []
+    sources.push([(TAG_KERN, old_kern(-200))].to_vec())
+    sources.push([(TAG_GPOS, gpos_of([(TAG_KERN, 2, pair_list())]))].to_vec())
+    sources.push([(TAG_GPOS, gpos_of([(TAG_KERN, 2, pair_classes())]))].to_vec())
+    sources.push([(TAG_GPOS, gpos_of([(TAG_KERN, 9, extension_of(2, pair_list()))]))].to_vec())
+    // GPOS wins over a disagreeing kern table.
+    sources.push([(TAG_GPOS, gpos_of([(TAG_KERN, 2, pair_list())])), (TAG_KERN, old_kern(300))].to_vec())
+    for extra in sources {
+        let assets = face_assets(block_font(blocks, cmap, extra))?
+        assert width_of(assets, "AV") == 20
+        assert width_of(assets, "VA") == 24
+        assert width_of(assets, "AAVV") == 44
+        // Kerned by 4 px, the second block starts at 8 and ends at 18.
+        let frame = draw(assets, "AV")?
+        assert frame.diagnostics.is_empty()
+        assert rgba_at(frame.video, 17, 10) == COLOR_WHITE && rgba_at(frame.video, 18, 10) == COLOR_BLACK
+        // A space or a line break ends the pair.
+        assert visual(assets, "A V")[1].1 == 20
+        let shaped = shape_text(assets, [0u64], "AV", "")
+        let laid = layout_shaped(shaped, size_glyphs(assets, shaped.glyphs, TextMetrics.new(20)), TextMetrics.new(20), 15, 0)
+        assert laid.lines.len() == 2 && laid.lines[1].glyphs[0].x == 0 && laid.lines[1].width == 12
+    }
+}
+
+test "title layout: glyphs missing from the styled face come from another on one baseline" {
+    let assets = face_assets(block_font([block(600, 0, 500, 500)], map_of([65]), []))?
+    let other = block_font([block(800, 0, 700, 250)], map_of([0x416]), [])
+    // A taller ascent moves this face's own baseline to 18 px.
+    let tables = be16(other, 4)
+    for i in 0..tables {
+        if be32(other, 12 + i * 16) == 0x68686561 {
+            let hhea = be32(other, 20 + i * 16)
+            other[hhea + 4] = 3u8
+            other[hhea + 5] = 132u8
+            other[hhea + 6] = 255u8
+            other[hhea + 7] = 156u8
+        }
+    }
+    assets.add_font("Other", .Bold, other)?
+    let frame = draw(assets, "AЖ")?
+    assert frame.diagnostics.is_empty()
+    assert rgba_at(frame.video, 9, 15) == COLOR_WHITE && rgba_at(frame.video, 9, 16) == COLOR_BLACK
+    assert rgba_at(frame.video, 12, 15) == COLOR_WHITE && rgba_at(frame.video, 12, 16) == COLOR_BLACK
+    assert rgba_at(frame.video, 25, 11) == COLOR_WHITE && rgba_at(frame.video, 25, 10) == COLOR_BLACK
+    let lost = draw(assets, "AЯ")?
+    assert lost.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0x42F }].to_vec()
+    // An unknown family keeps the bitmap face but still borrows what it lacks.
+    let scene = text_scene("AЖ", TextStyle.new("Gone", 20, COLOR_WHITE), Bounds.new(0, 0, 64, 32))?
+    let borrowed = render_scene_with(scene, assets, RenderOptions.hold(0))?
+    assert borrowed.diagnostics == [TitleDiagnostic.FontFallback { element: ElementId.new(1), family: "Gone" }].to_vec()
+}
+
+test "title layout: face order prefers the family, then weight" {
+    let bytes = block_font([block(600, 0, 500, 500)], map_of([65]), [])
+    let assets = TitleAssets.empty()
+    assets.add_font("Other", .Regular, bytes.clone())?
+    assets.add_font("Test", .Black, bytes.clone())?
+    assets.add_font("Test", .Regular, bytes.clone())?
+    assets.add_font("Test", .Bold, bytes.clone())?
+    let style = TextStyle.new("Test", 20, COLOR_WHITE)
+    assert assets.face_order(assets.font_index("Test", .Regular), style) == [2u64, 3, 1, 0]
+}
+
+test "title layout: decomposed and precomposed text render the same" {
+    let accent = Block { advance: 0, left: 0, width: 100, y: 600, height: 100 }
+    let whole = face_assets(block_font([block(600, 0, 500, 500), block(600, 0, 300, 500)], map_of([101, 0xE9]), []))?
+    let composed = draw(whole, "é")?
+    let combining = draw(whole, "e\u{301}")?
+    assert combining.diagnostics.is_empty()
+    assert combining.video.data == composed.video.data
+    // With only the parts, both spellings draw the base and a centred mark.
+    let parts = face_assets(block_font([block(600, 0, 500, 500), accent], map_of([101, 0x301]), []))?
+    let split = draw(parts, "é")?
+    assert split.diagnostics.is_empty()
+    assert split.video.data == draw(parts, "e\u{301}")?.video.data
+    assert rgba_at(split.video, 3, 3) == COLOR_BLACK && rgba_at(split.video, 4, 3) == COLOR_WHITE
+    assert rgba_at(split.video, 5, 3) == COLOR_WHITE && rgba_at(split.video, 6, 3) == COLOR_BLACK
+    assert width_of(parts, "éé") == 24
+    // Without the mark, the letter survives and the loss is reported.
+    let bare = face_assets(block_font([block(600, 0, 500, 500)], map_of([101]), []))?
+    let lossy = draw(bare, "é")?
+    assert lossy.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0xE9 }].to_vec()
+    assert count_pixels_equal(lossy.video, COLOR_WHITE) == 100
+}
+
+test "title layout: GPOS anchors place and stack combining marks" {
+    let accent = Block { advance: 0, left: 0, width: 100, y: 0, height: 100 }
+    // Base anchor (300, 600), mark anchor (50, 0); a second mark sits 150 higher.
+    let on_base = words([1, 12, 18, 1, 24, 36, 1, 1, 2, 1, 1, 1, 1, 0, 6, 1, 50, 0, 1, 4, 1, 300, 600])
+    let on_mark = words([1, 12, 18, 1, 24, 36, 1, 1, 2, 1, 1, 2, 1, 0, 6, 1, 50, 0, 1, 4, 1, 50, 150])
+    let gpos = gpos_of([(TAG_MARK, 4, on_base), (TAG_MKMK, 6, on_mark)])
+    let assets = face_assets(block_font([block(600, 0, 500, 500), accent], map_of([120, 0x301]), [(TAG_GPOS, gpos)]))?
+    let frame = draw(assets, "xx\u{301}\u{301}")?
+    assert frame.diagnostics.is_empty()
+    // The second x starts at 12; its mark covers 17..19 by 2..4 (y up 600..700).
+    assert rgba_at(frame.video, 17, 2) == COLOR_WHITE && rgba_at(frame.video, 18, 3) == COLOR_WHITE
+    assert rgba_at(frame.video, 16, 3) == COLOR_BLACK && rgba_at(frame.video, 19, 3) == COLOR_BLACK
+    assert rgba_at(frame.video, 17, 4) == COLOR_BLACK
+    let shaped = shape_text(assets, [0u64], "x\u{301}\u{301}", "")
+    assert shaped.glyphs[1].dx == 250 && shaped.glyphs[1].dy == 600
+    assert shaped.glyphs[2].dx == 250 && shaped.glyphs[2].dy == 750
+}
+
+test "title layout: the bitmap face draws the letter under an accent it lacks" {
+    let style = TextStyle { size_px: 7, ..TextStyle.default() }
+    let accented = render_scene_hold(text_scene("é", style, Bounds.new(0, 0, 64, 32))?)?
+    let plain = render_scene_hold(text_scene("e", style, Bounds.new(0, 0, 64, 32))?)?
+    assert accented.data == plain.data
+    let split = render_scene_with(text_scene("e\u{301}q\u{301}", style, Bounds.new(0, 0, 64, 32))?, TitleAssets.empty(), RenderOptions.hold(0))?
+    assert split.diagnostics.contains(TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0xE9 })
+    assert split.diagnostics.contains(TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0x301 })
+}
+
+test "title layout: canonical tables are sorted and compose what they decompose" {
+    for i in 1..MARK_RUNS.len() / 3 { assert MARK_RUNS[i * 3] > MARK_RUNS[i * 3 - 2] }
+    for i in 1..CANONICAL_PAIRS.len() / 3 { assert CANONICAL_PAIRS[i * 3] > CANONICAL_PAIRS[i * 3 - 3] }
+    for i in 0..COMPOSE_ORDER.len() {
+        let row = COMPOSE_ORDER[i].to_u64() * 3
+        assert compose_pair(CANONICAL_PAIRS[row + 1], CANONICAL_PAIRS[row + 2]) == .Some(CANONICAL_PAIRS[row])
+    }
+    // Vietnamese marks compose in either order; Hangul jamo become syllables.
+    assert normalize_cluster(97, [0x302, 0x323]) == (0x1EADu32, Vec<u32>.new())
+    assert normalize_cluster(97, [0x323, 0x302]) == (0x1EADu32, Vec<u32>.new())
+    assert normalize_cluster(0xE2, [0x323]) == (0x1EADu32, Vec<u32>.new())
+    assert normalize_cluster(113, [0x301, 0x323]) == (113u32, [0x323u32, 0x301].to_vec())
+    let (clusters, _) = read_clusters("\u{1112}\u{1161}\u{11ab}\u{1100}\u{1173}\u{11af}")
+    assert clusters.len() == 2 && clusters[0].base == 0xD55C && clusters[1].base == 0xAE00
+}
+
+test "title layout: Chinese and Japanese wrap between characters around punctuation" {
+    let m = TextMetrics.new(7)
+    assert line_texts(layout_text("ab 日本語", m, 25, 0)) == [scalars("ab日本"), scalars("語")].to_vec()
+    // A full stop may not start a line, nor an opening bracket end one.
+    assert line_texts(layout_text("日本。", m, 10, 0)) == [scalars("日"), scalars("本。")].to_vec()
+    assert line_texts(layout_text("日「本", m, 10, 0)) == [scalars("日"), scalars("「本")].to_vec()
+    // Zero-width spaces break without drawing, and fixed spaces do not break.
+    assert line_texts(layout_text("ab\u{200b}cd", m, 15, 0)) == [scalars("ab"), scalars("cd")].to_vec()
+    assert layout_text("ab\u{200b}cd", m, 0, 0).width_px == 20
+    assert layout_text("a b\u{a0}c", m, 20, 0).lines[0].chars() == [97u32]
+    assert layout_text("a\u{ad}\u{fe0f}\u{2060}b", m, 0, 0).width_px == 10
+}
+
+test "title layout: right-to-left text is ordered, joined, and mirrored" {
+    let m = TextMetrics.new(7)
+    // Hebrew alone, inside Latin, and with a number and brackets.
+    assert visual_order("אבג") == scalars("גבא")
+    assert visual_order("ab אב גד cd") == scalars("abדגבאcd")
+    assert visual_order("אב 12 גד") == scalars("דג12בא")
+    assert visual_order("א(ב)") == scalars("(ב)א")
+    assert visual_order("ab (cd)") == scalars("ab(cd)")
+    // Each wrapped line is reordered on its own.
+    assert line_texts(layout_text("אב גד", m, 10, 0)) == [scalars("בא"), scalars("דג")].to_vec()
+    // Spaces keep their width when the words around them change places.
+    let laid = layout_text("אב ג", m, 0, 0)
+    assert laid.width_px == 20 && laid.lines[0].glyphs[1].x == 10
+    // beh-yeh-teh joins as initial, medial, final; lam-alef is one glyph.
+    let blocks: Vec<Block> = Vec.filled(7, block(500, 0, 400, 400))
+    let forms = [0x628u32, 0x644, 0xFE91, 0xFE96, 0xFEDF, 0xFEF4, 0xFEFB]
+    let assets = face_assets(block_font(blocks, map_of(forms), []))?
+    let word = shape_text(assets, [0u64], "بيت", "")
+    assert word.glyphs[0].glyph == 3 && word.glyphs[1].glyph == 6 && word.glyphs[2].glyph == 4
+    let broken = shape_text(assets, [0u64], "ب\u{200c}ب", "")
+    assert broken.glyphs[0].glyph == 1 && broken.glyphs[1].glyph == 1
+    let ligature = shape_text(assets, [0u64], "لا", "")
+    assert ligature.text_len == 1 && ligature.glyphs[0].glyph == 7 && ligature.glyphs[0].missing == 0
+}
+
+test "title layout: a mark travels with its base when a line is reordered" {
+    let mark = Block { advance: 0, left: 0, width: 100, y: 600, height: 100 }
+    let face = block_font([mark, block(600, 0, 500, 500), block(600, 0, 500, 500)], map_of([0x5B8, 0x5D0, 0x5D1]), [])
+    // Centred over alef, which moves to the right of bet.
+    assert visual(face_assets(face)?, "א\u{5b8}ב") == [(0x5D1u32, 0i64), (0x5D0, 12), (0x5B8, 16)]
+}
+
+test "title layout: format 6 and symbol character maps are read" {
+    let blocks = [block(600, 0, 500, 500), block(700, 0, 500, 500)]
+    let trimmed = TitleFont.parse(block_font(blocks, words([0, 1, 0, 3, 0, 12, 6, 14, 0, 65, 2, 1, 2]), []))?
+    assert trimmed.glyph_index(65) == 1 && trimmed.glyph_index(66) == 2
+    assert trimmed.glyph_index(64) == 0 && trimmed.glyph_index(67) == 0
+    let symbol = words([0, 1, 3, 0, 0, 12, 4, 32, 0, 4, 0, 0, 0, 0xF041, 0xFFFF, 0, 0xF041, 0xFFFF, 0xFC0, 1, 0, 0])
+    let wingdings = TitleFont.parse(block_font(blocks, symbol, []))?
+    assert wingdings.glyph_index(65) == 1 && wingdings.glyph_index(0xF041) == 1 && wingdings.glyph_index(66) == 0
+}
+
+test "title layout: damaged kerning, anchors, and maps never trap" {
+    let accent = Block { advance: 0, left: 0, width: 100, y: 0, height: 100 }
+    let anchors = words([1, 12, 18, 1, 24, 36, 1, 1, 3, 1, 1, 1, 1, 0, 6, 1, 50, 0, 1, 4, 1, 300, 600])
+    let gpos = gpos_of([
+        (TAG_KERN, 2, pair_classes()), (TAG_KERN, 9, extension_of(2, pair_list())),
+        (TAG_MARK, 4, anchors.clone()), (TAG_MKMK, 6, anchors),
+    ])
+    let good = block_font(
+        [block(600, 0, 500, 500), block(600, 0, 500, 500), accent], map_of([65, 86, 0x301]),
+        [(TAG_GPOS, gpos), (TAG_KERN, old_kern(-200))],
+    )
+    let tables = 12 + be16(good, 4) * 16
+    let state: u64 = 29
+    let parsed: u64 = 0
+    for _ in 0..400 {
+        let bytes = good.clone()
+        for _ in 0..3 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let at = tables + state / 256 % (bytes.len() - tables)
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[at] = if state / 256 % 3 == 0 { 255u8 } else { (state / 1_024 % 256).to_u8() }
+        }
+        let damaged = TitleAssets.empty()
+        if (try damaged.add_font("Test", .Regular, move bytes)).is_err() { continue }
+        parsed += 1
+        let _ = draw(damaged, "AVA\u{301}\u{301}V")?
+    }
+    assert parsed > 200
+}
+
+test "title layout: hostile feature counts and long mark runs stay bounded" {
+    // Every count claims 65,535 entries that all point back into the table.
+    let hostile = words([1, 0, 0, 10, 10, 65_535])
+    for _ in 0..2_000 {
+        put32(mut hostile, TAG_KERN)
+        put16(mut hostile, 0)
+    }
+    let assets = face_assets(block_font([block(600, 0, 500, 500)], map_of([65]), [(TAG_GPOS, hostile)]))?
+    assert assets.fonts[0].face.pair_subtables.len() <= MAX_LAYOUT_SUBTABLES
+    let _ = draw(assets, "AAAA")?
+    let stacked = std.bytes.Bytes.new()
+    stacked.push_str("e")
+    for _ in 0..6_000 { stacked.push_str("\u{323}\u{301}") }
+    let laid = layout_text(stacked.to_str()?, TextMetrics.new(7), 20, 0)
+    assert laid.truncated && laid.lines.len() == 1 && laid.width_px == 5
+    assert laid.lines[0].glyphs.len() <= MAX_LAYOUT_GLYPHS
+}
+
+test "title layout: Latin wrapping, breaking, and ellipsis are unchanged" {
+    let m = TextMetrics.new(7)
+    let wrapped = layout_text("hi there", m, 30, 0)
+    assert line_texts(wrapped) == [scalars("hi"), scalars("there")].to_vec()
+    assert wrapped.width_px == 25 && wrapped.height_px == 18
+    assert line_texts(layout_text("a\n\nb", m, 0, 0)) == [scalars("a"), [], scalars("b")].to_vec()
+    assert layout_text("a\tb", m, 0, 0).width_px == 15
+    assert line_texts(layout_text("abcdefghij", m, 15, 0)) == [scalars("abc"), scalars("def"), scalars("ghi"), scalars("j")].to_vec()
+    assert layout_text("abc", m, 3, 0).lines.len() == 3
+    let cut = layout_text("abcdefghij", m, 20, 2)
+    assert cut.truncated && cut.ellipsis_applied && cut.lines[1].width_px == 20
+    assert cut.lines[1].chars() == scalars("e…")
+    assert layout_text_with_ellipsis("abcdefghij", m, 30, 1, "..").lines[0].chars() == scalars("abcd..")
+    assert layout_text("", m, 10, 0).lines.len() == 1
+}
+
+test "title layout: wrapping keeps every character and the width" {
+    let state: u64 = 41
+    let pool = [32u32, 10, 97, 98, 0x65E5, 0x3002, 0x300C, 0x5D0, 0x5D1, 49, 40]
+    for round in 0..200 {
+        let text = std.bytes.Bytes.new()
+        let expected: Vec<u32> = []
+        for _ in 0..round % 60 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let ch = pool[state / 65_536 % 11]
+            let _ = text.push_scalar(ch)
+            if ch != 32 && ch != 10 { expected.push(ch) }
+        }
+        let width = 10 + state / 65_536 % 70
+        let laid = layout_text(text.to_str()?, TextMetrics.new(7), width, 0)
+        let seen: Vec<u32> = []
+        for line in laid.lines {
+            assert line.width_px <= width
+            let pen: i64 = 0
+            for g in line.glyphs {
+                // Visual order never overlaps, whatever the direction.
+                assert g.x >= pen
+                pen = g.x + g.advance_px.to_i64()
+                // Right-to-left runs draw the mirrored bracket.
+                seen.push(if g.ch == 41 || g.ch == 0x300D { mirrored(g.ch) } else { g.ch })
+            }
+            assert pen <= line.width_px.to_i64()
+        }
+        expected.sort_by_key { c => c }
+        seen.sort_by_key { c => c }
+        assert seen == expected
+    }
+}
+
+test "title layout: supplied outlines, outlines, shadows, and dots draw as before" {
+    let assets = TitleAssets.empty()
+    assets.add_font("Test", .Regular, test_font(4))?
+    let style = TextStyle.new("Test", 20, COLOR_WHITE)
+    let at = RenderOptions.hold(0)
+    let pair = render_scene_with(text_scene("éA", style, Bounds.new(4, 4, 56, 24))?, assets, at)?
+    assert pair.diagnostics.is_empty() && count_pixels_equal(pair.video, COLOR_WHITE) == 200
+    assert rgba_at(pair.video, 17, 12) == COLOR_BLACK && rgba_at(pair.video, 18, 12) == COLOR_WHITE
+    let unknown = render_scene_with(text_scene("😀", style, Bounds.new(4, 4, 56, 24))?, assets, at)?
+    assert unknown.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0x1F600 }].to_vec()
+    let framed = TextStyle {
+        outline: .Some(TextOutline { color: COLOR_RED, width_px: 1 }),
+        shadow: .Some(TextShadow { color: COLOR_BLUE, offset_x_px: 4, offset_y_px: 4 }),
+        ..style
+    }
+    let ringed = render_scene_with(text_scene("é", framed, Bounds.new(0, 0, 64, 32))?, assets, at)?
+    assert rgba_at(ringed.video, 5, 10) == COLOR_WHITE && rgba_at(ringed.video, 10, 10) == COLOR_RED
+    assert rgba_at(ringed.video, 13, 18) == COLOR_BLUE && rgba_at(ringed.video, 16, 10) == COLOR_BLACK
+    let plain = render_scene_with(text_scene("aЖ", TextStyle { size_px: 7, ..TextStyle.default() }, Bounds.new(0, 0, 64, 32))?, TitleAssets.empty(), at)?
+    assert plain.diagnostics == [
+        TitleDiagnostic.FontFallback { element: ElementId.new(1), family: "Sans" },
+        TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0x416 },
+    ].to_vec()
+    // A face without an ellipsis draws three full stops of its own.
+    let dotted = face_assets(block_font([block(200, 0, 100, 100)], map_of([46]), []))?
+    let dots = draw(dotted, "…")?
+    assert dots.diagnostics.is_empty() && count_pixels_equal(dots.video, COLOR_WHITE) == 12
+    assert rgba_at(dots.video, 8, 15) == COLOR_WHITE && rgba_at(dots.video, 6, 15) == COLOR_BLACK
+}

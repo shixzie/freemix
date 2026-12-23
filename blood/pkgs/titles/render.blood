@@ -393,33 +393,24 @@ fn face_metrics(assets: TitleAssets, font: Option<u64>, style: TextStyle, size_p
     }
 }
 
-/// Advances of every scalar in `text`; empty for the built-in face.
-fn face_advances(assets: TitleAssets, font: Option<u64>, metrics: TextMetrics, text: str) -> Map<u32, u64> {
-    let out: Map<u32, u64> = Map.new()
-    let .Some(at) = font else { return out }
-    let scale = assets.fonts[at].face.scale(metrics.font_size_px) * metrics.char_width_factor_permille.to_f64() / 1000.0
-    for c: u32 in text.chars() {
-        if out.contains(c) { continue }
-        let glyph = assets.fonts[at].face.glyph_index(c)
-        let dots = c == 0x2026 && glyph == 0
-        let shown = if dots { assets.fonts[at].face.glyph_index(46) } else { glyph }
-        let units = assets.fonts[at].face.advance_units(shown)
-        // Combining marks have no advance and take no letter spacing.
-        let advance = if units == 0 { 0 } else {
-            std.num.max(round_i64(units.to_f64() * scale) + metrics.letter_spacing_px.to_i64(), 0)
-        }
-        out.insert(c, if dots { advance.to_u64() * 3 } else { advance.to_u64() })
-    }
-    out
+/// Pixels from the top of a line to the baseline.
+fn face_baseline(assets: TitleAssets, face: u64, metrics: TextMetrics) -> i64 {
+    if face == BUILTIN_FACE { return glyph_ink_height(metrics).to_i64() }
+    round_i64(assets.fonts[face].face.ascent.to_f64() * assets.fonts[face].face.scale(metrics.font_size_px))
 }
 
 /// One glyph to paint, in canvas coordinates.
 @derive(Copy)
 struct PlacedGlyph {
+    face: u64
+    glyph: u64
     ch: u32
     x: i64
     y: i64
 }
+
+/// Identifies a glyph's mask within one text block.
+fn PlacedGlyph.key(g: PlacedGlyph) -> u64 { g.face * 0x200000 + g.glyph }
 
 fn draw_text_in_rect(
     mut pixels: Vec<u8>,
@@ -445,21 +436,22 @@ fn draw_text_in_rect(
     if font is .None && !text.is_empty() {
         report(mut diagnostics, TitleDiagnostic.FontFallback { element, family: style.font_family.clone() })
     }
-    let measured = "${text}${style.ellipsis}"
+    let faces = assets.face_order(font, style)
+    let shaped = shape_text(assets, faces, text, style.ellipsis)
     // A ticker is one line that scrolls through its box, so it never wraps.
     let box_w: u64 = clip.width.to_u64()
     let wrap: u64 = if forced_x is .Some(_) { 0 } else { box_w }
     let max_lines = style.max_lines.to_u64()
     let size = style.size_px
     let metrics = face_metrics(assets, font, style, size)
-    let advances = face_advances(assets, font, metrics, measured)
-    let laid = layout_face_text(text, metrics, advances, wrap, max_lines, style.ellipsis)
+    let pixels_at = size_glyphs(assets, shaped.glyphs, metrics)
+    let laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
     if style.auto_fit_min_px > 0 {
         while size > style.auto_fit_min_px && (laid.width_px > box_w || laid.height_px > clip.height.to_u64()) {
             size -= 1
             metrics = face_metrics(assets, font, style, size)
-            advances = face_advances(assets, font, metrics, measured)
-            laid = layout_face_text(text, metrics, advances, wrap, max_lines, style.ellipsis)
+            pixels_at = size_glyphs(assets, shaped.glyphs, metrics)
+            laid = layout_shaped(shaped, pixels_at, metrics, wrap, max_lines)
         }
     }
 
@@ -476,29 +468,28 @@ fn draw_text_in_rect(
     let min_y = std.num.max(clip.y, 0) - reach - std.num.max(shadow_y, 0)
     let max_y = std.num.min(clip.y + clip.height.to_i64(), canvas_h.to_i64()) + reach - std.num.min(shadow_y, 0)
 
+    // Glyphs from other faces share the styled face's baseline.
+    let baseline = face_baseline(assets, faces[0], metrics)
     let placed: Vec<PlacedGlyph> = []
     let line_y = clip.y + align_block_y(laid.height_px, clip.height.to_u64(), style.alignment.vertical)
     for line in laid.lines {
         let line_x = match forced_x {
             .Some(x) => clip.x + x
-            .None => clip.x + align_line_x(line.width_px, box_w, style.alignment.horizontal)
+            .None => clip.x + align_line_x(line.width, box_w, style.alignment.horizontal)
         }
         for glyph in line.glyphs {
-            let known = match font {
-                .Some(at) => assets.fonts[at].face.glyph_index(glyph.ch) != 0
-                .None => glyph.ch >= FONT_FIRST_CHAR && glyph.ch <= FONT_LAST_CHAR
-            }
+            let g = shaped.glyphs[glyph.source]
+            if g.missing != 0 { report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: g.missing }) }
+            if g.kind != .Ink { continue }
+            let sized = pixels_at[glyph.source]
+            let y = line_y + sized.dy + baseline - face_baseline(assets, g.face, metrics)
             // Faces without an ellipsis draw it as three dots.
-            let dots = !known && glyph.ch == 0x2026
-            if !known && !dots {
-                report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
-            }
-            let count: i64 = if dots { 3 } else { 1 }
+            let count: i64 = if g.dots { 3 } else { 1 }
             let k: i64 = 0
             while k < count {
-                let x = line_x + glyph.x + k * (glyph.advance_px.to_i64() / 3)
+                let x = line_x + glyph.x + k * (sized.advance.to_i64() / 3)
                 if x >= min_x && x <= max_x && line_y >= min_y && line_y <= max_y {
-                    placed.push(PlacedGlyph { ch: if dots { 46 } else { glyph.ch }, x, y: line_y })
+                    placed.push(PlacedGlyph { face: g.face, glyph: g.glyph, ch: g.ch, x, y })
                 }
                 k += 1
             }
@@ -506,31 +497,29 @@ fn draw_text_in_rect(
         line_y += laid.line_height_px.to_i64()
     }
 
-    let fills: Map<u32, GlyphMask> = Map.new()
-    let outlines: Map<u32, GlyphMask> = Map.new()
+    let fills: Map<u64, GlyphMask> = Map.new()
+    let outlines: Map<u64, GlyphMask> = Map.new()
     for glyph in placed {
-        if fills.contains(glyph.ch) { continue }
-        let mask = match font {
-            .Some(at) => {
-                let index = assets.fonts[at].face.glyph_index(glyph.ch)
-                match assets.fonts[at].face.rasterize(index, metrics) {
-                    .Some(drawn) => drawn
-                    .None => {
-                        report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
-                        GlyphMask.empty()
-                    }
+        if fills.contains(glyph.key()) { continue }
+        let mask = if glyph.face == BUILTIN_FACE {
+            bitmap_mask(glyph.glyph.to_u32(), metrics)
+        } else {
+            match assets.fonts[glyph.face].face.rasterize(glyph.glyph, metrics) {
+                .Some(drawn) => drawn
+                .None => {
+                    report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
+                    GlyphMask.empty()
                 }
             }
-            .None => bitmap_mask(glyph.ch, metrics)
         }
         if style.outline is .Some(outline) {
-            outlines.insert(glyph.ch, mask.dilated(outline.width_px))
+            outlines.insert(glyph.key(), mask.dilated(outline.width_px))
         }
-        fills.insert(glyph.ch, mask)
+        fills.insert(glyph.key(), mask)
     }
     if style.shadow is .Some(shadow) {
         for glyph in placed {
-            let found = if style.outline is .Some(_) { outlines.get_view(glyph.ch) } else { fills.get_view(glyph.ch) }
+            let found = if style.outline is .Some(_) { outlines.get_view(glyph.key()) } else { fills.get_view(glyph.key()) }
             if found is .Some(mask) {
                 draw_mask(
                     mut pixels, canvas_w, canvas_h, clip, mask,
@@ -541,13 +530,13 @@ fn draw_text_in_rect(
     }
     if style.outline is .Some(outline) {
         for glyph in placed {
-            if outlines.get_view(glyph.ch) is .Some(mask) {
+            if outlines.get_view(glyph.key()) is .Some(mask) {
                 draw_mask(mut pixels, canvas_w, canvas_h, clip, mask, glyph.x, glyph.y, outline.color, opacity)
             }
         }
     }
     for glyph in placed {
-        if fills.get_view(glyph.ch) is .Some(mask) {
+        if fills.get_view(glyph.key()) is .Some(mask) {
             draw_mask(mut pixels, canvas_w, canvas_h, clip, mask, glyph.x, glyph.y, color, opacity)
         }
     }
@@ -796,11 +785,8 @@ fn render_element(
             }
             let font = assets.font_index(style.font_family, style.weight)
             let metrics = face_metrics(assets, font, style, style.size_px)
-            let advances = face_advances(assets, font, metrics, text)
-            let measured: u64 = 0
-            for c: u32 in text.chars() {
-                if c != 10 { measured += face_advance_px(metrics, advances, c) }
-            }
+            let shaped = shape_text(assets, assets.face_order(font, style), text, "")
+            let measured = shaped_width(shaped, size_glyphs(assets, shaped.glyphs, metrics))
             let content_width = std.num.min(measured, 4_294_967_295).to_u32()
             let x = evaluate_ticker_position(spec, options.time_ms, rect.width, content_width)
             let _ = draw_text_in_rect(

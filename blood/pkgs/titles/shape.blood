@@ -1,0 +1,431 @@
+namespace freemix.titles
+
+/// Stands for the built-in bitmap face, whose glyph indices are scalars.
+const BUILTIN_FACE: u64 = 4_096
+
+@derive(Copy, Eq)
+enum GlyphKind { Ink, Space, Newline, Hidden }
+
+/// A base character with the combining marks that belong to it.
+struct TextCluster {
+    base: u32
+    /// Arabic presentation form to prefer over `base`; 0 is none.
+    form: u32
+    marks: Vec<u32>
+    kind: GlyphKind
+    level: u8
+    paragraph: u8
+}
+
+/// One glyph chosen from one face, before a size is known. Lengths are units of
+/// that face; `dx` and `dy` place a mark relative to its base's origin.
+@derive(Copy)
+struct ShapedGlyph {
+    ch: u32
+    face: u64
+    glyph: u64
+    kind: GlyphKind
+    advance: u64
+    kern: i64
+    dx: i64
+    dy: i64
+    /// Draws at its base's position and takes no advance.
+    mark: bool
+    /// Never separated from the glyph before it.
+    joined: bool
+    /// An ellipsis drawn as three full stops.
+    dots: bool
+    /// A line may break before this glyph.
+    breaks: bool
+    level: u8
+    paragraph: u8
+    /// The scalar to report as undrawable; 0 is none.
+    missing: u32
+}
+
+/// Shaped text followed by its shaped ellipsis.
+struct ShapedText {
+    glyphs: Vec<ShapedGlyph>
+    text_len: u64
+    truncated: bool
+}
+
+/// A shaped glyph's lengths at one size, in pixels.
+@derive(Copy)
+struct GlyphPixels {
+    advance: u64
+    kern: i64
+    dx: i64
+    dy: i64
+}
+
+/// Groups at most `MAX_LAYOUT_GLYPHS` characters into clusters.
+fn read_clusters(text: str) -> (Vec<TextCluster>, bool) {
+    let out: Vec<TextCluster> = []
+    let used: u64 = 0
+    for ch: u32 in text.chars() {
+        if used >= MAX_LAYOUT_GLYPHS { return (out, true) }
+        used += 1
+        let kind: GlyphKind = if is_line_separator(ch) { .Newline }
+            else if is_breaking_space(ch) { .Space }
+            else if is_layout_control(ch) { .Hidden }
+            else { .Ink }
+        if kind == .Ink {
+            if is_invisible(ch) { continue }
+            if out.len() > 0 && out[out.len() - 1].kind == .Ink {
+                let last = out.len() - 1
+                if mark_class(ch) is .Some(_) {
+                    out[last].marks.push(ch)
+                    continue
+                }
+                if out[last].marks.is_empty() {
+                    if compose_hangul(out[last].base, ch) is .Some(syllable) {
+                        out[last].base = syllable
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(TextCluster {
+            base: if ch == 9 { 32 } else { ch }, form: 0, marks: [], kind, level: 0, paragraph: 0,
+        })
+    }
+    for i in 0..out.len() {
+        if out[i].marks.is_empty() { continue }
+        let (base, marks) = normalize_cluster(out[i].base, out[i].marks)
+        out[i].base = base
+        out[i].marks = marks
+    }
+    (out, false)
+}
+
+/// Faces to try for text: the styled one, then the rest of its family, then
+/// every other supplied face, each group by nearest weight.
+fn TitleAssets.face_order(assets: TitleAssets, font: Option<u64>, style: TextStyle) -> Vec<u64> {
+    let out: Vec<u64> = []
+    out.push(font ?? BUILTIN_FACE)
+    let wanted = style.weight.numeric()
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..assets.fonts.len() {
+        if font == .Some(i) { continue }
+        let have = assets.fonts[i].weight.numeric()
+        let distance = if have > wanted { have - wanted } else { wanted - have }
+        let group: u64 = if assets.fonts[i].family == style.font_family { 0 } else { 1 }
+        ranked.push(((group * 10_000 + distance) * 1_024 + i, i))
+    }
+    ranked.sort_by_key { r => r.0 }
+    for r in ranked { out.push(r.1) }
+    out
+}
+
+/// Glyph of `ch` in one face; 0 is missing.
+fn face_glyph(assets: TitleAssets, face: u64, ch: u32) -> u64 {
+    if face == BUILTIN_FACE {
+        return if ch >= FONT_FIRST_CHAR && ch <= FONT_LAST_CHAR { ch.to_u64() } else { 0 }
+    }
+    assets.fonts[face].face.glyph_index(ch)
+}
+
+/// Chooses joined Arabic forms and merges lam with alef where a face can draw it.
+fn join_arabic(mut clusters: Vec<TextCluster>, assets: TitleAssets, faces: [u64]) {
+    let previous = false
+    for i in 0..clusters.len() {
+        let ch = clusters[i].base
+        let has_next = i + 1 < clusters.len()
+        let after: u32 = if has_next { clusters[i + 1].base } else { 0 }
+        let before = previous && joins_previous(ch)
+        previous = joins_next(ch)
+        let ligature = if ch == 0x644 { lam_alef(after) } else { 0 }
+        if ligature != 0 {
+            if before { ligature += 1 }
+            let drawable = false
+            for face in faces {
+                if face_glyph(assets, face, 0x644) == 0 && face_glyph(assets, face, ligature) == 0 { continue }
+                drawable = face_glyph(assets, face, ligature) != 0
+                break
+            }
+            if drawable {
+                let marks = clusters[i + 1].marks.clone()
+                for mark in marks { clusters[i].marks.push(mark) }
+                clusters[i].base = ligature
+                clusters[i + 1].base = 0
+                clusters[i + 1].kind = .Hidden
+                clusters[i + 1].marks = []
+                previous = false
+                continue
+            }
+        }
+        clusters[i].form = arabic_form(ch, before, previous && joins_previous(after))
+    }
+}
+
+fn set_levels(mut clusters: Vec<TextCluster>) {
+    let start: u64 = 0
+    while start < clusters.len() {
+        let end = start
+        let chars: Vec<u32> = []
+        while end < clusters.len() && clusters[end].kind != .Newline {
+            chars.push(clusters[end].base)
+            end += 1
+        }
+        let (levels, paragraph) = bidi_levels(chars)
+        for i in start..end {
+            clusters[i].level = levels[i - start]
+            clusters[i].paragraph = paragraph
+        }
+        start = end + 1
+    }
+}
+
+/// A cluster's glyphs in one face.
+struct ClusterGlyphs {
+    base: u64
+    marks: Vec<(u32, u64)>
+}
+
+/// Every glyph of the cluster from one face, decomposing the base if the face
+/// has only its parts, or `None` when any part is missing.
+fn resolve_cluster(assets: TitleAssets, face: u64, cluster: TextCluster) -> Option<ClusterGlyphs> {
+    let ch = cluster.base
+    let base: u64 = if cluster.form != 0 { face_glyph(assets, face, cluster.form) } else { 0 }
+    let peeled: Vec<u32> = []
+    if base == 0 { base = face_glyph(assets, face, ch) }
+    while base == 0 {
+        let .Some(step) = canonical_step(ch) else { return .None }
+        ch = step.0
+        if step.1 != 0 { peeled.push(step.1) }
+        base = face_glyph(assets, face, ch)
+    }
+    let marks: Vec<(u32, u64)> = []
+    for i in 0..peeled.len() + cluster.marks.len() {
+        let mark = if i < peeled.len() { peeled[peeled.len() - 1 - i] } else { cluster.marks[i - peeled.len()] }
+        let glyph = face_glyph(assets, face, mark)
+        if glyph == 0 { return .None }
+        marks.push((mark, glyph))
+    }
+    .Some(ClusterGlyphs { base, marks })
+}
+
+/// The first face with a glyph for `ch`.
+fn find_glyph(assets: TitleAssets, faces: [u64], ch: u32) -> Option<(u64, u64)> {
+    for face in faces {
+        let glyph = face_glyph(assets, face, ch)
+        if glyph != 0 { return .Some((face, glyph)) }
+    }
+    .None
+}
+
+struct Shaper {
+    out: Vec<ShapedGlyph>
+    /// Index of the glyph that marks attach to and kerning looks back at.
+    base: Option<u64>
+}
+
+fn advance_of(assets: TitleAssets, face: u64, glyph: u64) -> u64 {
+    if face == BUILTIN_FACE { 0 } else { assets.fonts[face].face.advance_units(glyph) }
+}
+
+fn Shaper.push_base(mut s: Shaper, assets: TitleAssets, face: u64, glyph: u64, ch: u32, cluster: TextCluster) {
+    let kern: i64 = 0
+    if s.base is .Some(at) {
+        let left = s.out[at]
+        // Pair values describe left-to-right order.
+        if face != BUILTIN_FACE && left.face == face && left.level % 2 == 0 && cluster.level % 2 == 0 {
+            kern = assets.fonts[face].face.kerning(left.glyph, glyph)
+        }
+    }
+    s.base = .Some(s.out.len())
+    s.out.push(ShapedGlyph {
+        ch, face, glyph, kind: cluster.kind, advance: advance_of(assets, face, glyph), kern, dx: 0, dy: 0,
+        mark: false, joined: false, dots: false, breaks: false,
+        level: cluster.level, paragraph: cluster.paragraph, missing: 0,
+    })
+}
+
+fn Shaper.push_mark(mut s: Shaper, assets: TitleAssets, face: u64, glyph: u64, ch: u32, missing: u32) {
+    let .Some(at) = s.base else { return }
+    let base = s.out[at]
+    let added = ShapedGlyph {
+        ch, face, glyph, advance: 0, kern: 0, dx: 0, dy: 0, mark: true, joined: true, dots: false, breaks: false, missing, ..base
+    }
+    if mark_class(ch) == .Some(255) && missing == 0 {
+        // Spacing marks advance like letters but stay in their cluster.
+        s.base = .Some(s.out.len())
+        s.out.push(ShapedGlyph { mark: false, advance: advance_of(assets, face, glyph), ..added })
+        return
+    }
+    if face == BUILTIN_FACE {
+        s.out.push(added)
+        return
+    }
+    let last = s.out[s.out.len() - 1]
+    if last.mark && last.face == face {
+        let found = anchor_offset(
+            assets.fonts[face].face.data, assets.fonts[face].face.mark_mark_subtables, glyph, last.glyph,
+        )
+        if found is .Some(offset) {
+            s.out.push(ShapedGlyph { dx: last.dx + offset.0, dy: last.dy + offset.1, ..added })
+            return
+        }
+    }
+    if base.face == face {
+        let found = anchor_offset(
+            assets.fonts[face].face.data, assets.fonts[face].face.mark_base_subtables, glyph, base.glyph,
+        )
+        if found is .Some(offset) {
+            s.out.push(ShapedGlyph { dx: offset.0, dy: offset.1, ..added })
+            return
+        }
+    }
+    // Without anchors a mark drawn left of its origin already overlaps the
+    // glyph before it. Any other mark is centred over the base.
+    let span = assets.fonts[face].face.ascent - assets.fonts[face].face.descent
+    let advance = if base.face == BUILTIN_FACE { span * 5 / 7 } else {
+        base.advance.to_i64() * span / (assets.fonts[base.face].face.ascent - assets.fonts[base.face].face.descent)
+    }
+    let dx = advance
+    if assets.fonts[face].face.ink_span(glyph) is .Some(ink) {
+        if base.level % 2 == 1 || ink.0 >= 0 {
+            let middle = advance
+            if base.face == face {
+                if assets.fonts[face].face.ink_span(base.glyph) is .Some(under) { middle = under.0 + under.1 }
+            }
+            dx = (middle - ink.0 - ink.1) / 2
+        }
+    }
+    s.out.push(ShapedGlyph { dx, ..added })
+}
+
+fn Shaper.push_cluster(mut s: Shaper, assets: TitleAssets, faces: [u64], cluster: TextCluster) {
+    let ch = cluster.base
+    if ch == 0x2026 && face_glyph(assets, faces[0], ch) == 0 && face_glyph(assets, faces[0], 46) != 0 {
+        s.push_base(assets, faces[0], face_glyph(assets, faces[0], 46), ch, cluster)
+        s.out[s.out.len() - 1].dots = true
+        return
+    }
+    for face in faces {
+        if resolve_cluster(assets, face, cluster) is .Some(found) {
+            s.push_base(assets, face, found.base, ch, cluster)
+            for mark in found.marks { s.push_mark(assets, face, mark.1, mark.0, 0) }
+            return
+        }
+    }
+    // No face has the whole cluster: draw what can be drawn and report the rest.
+    let root = ch
+    let peeled: Vec<u32> = []
+    let found = find_glyph(assets, faces, ch)
+    while found is .None {
+        let .Some(step) = canonical_step(root) else { break }
+        root = step.0
+        if step.1 != 0 { peeled.push(step.1) }
+        found = find_glyph(assets, faces, root)
+    }
+    let missing: u32 = 0
+    match found {
+        .Some((face, glyph)) => s.push_base(assets, face, glyph, ch, cluster)
+        .None => {
+            peeled.clear()
+            missing = ch
+            // The built-in face draws its replacement for any unknown scalar.
+            s.push_base(assets, faces[0], if faces[0] == BUILTIN_FACE { ch.to_u64() } else { 0 }, ch, cluster)
+        }
+    }
+    let at = s.out.len() - 1
+    for i in 0..peeled.len() {
+        let mark = peeled[peeled.len() - 1 - i]
+        match find_glyph(assets, faces, mark) {
+            .Some((face, glyph)) => s.push_mark(assets, face, glyph, mark, 0)
+            .None => missing = ch
+        }
+    }
+    s.out[at].missing = missing
+    for mark in cluster.marks {
+        match find_glyph(assets, faces, mark) {
+            .Some((face, glyph)) => s.push_mark(assets, face, glyph, mark, 0)
+            .None => s.push_mark(assets, BUILTIN_FACE, 32, mark, mark)
+        }
+    }
+}
+
+fn Shaper.push_text(mut s: Shaper, assets: TitleAssets, faces: [u64], text: str) -> bool {
+    let (clusters, truncated) = read_clusters(text)
+    join_arabic(mut clusters, assets, faces)
+    set_levels(mut clusters)
+    let previous: u32 = 0
+    s.base = .None
+    for cluster in clusters {
+        if cluster.kind == .Hidden { continue }
+        if cluster.kind != .Ink {
+            // Unusual spaces fall back to the ordinary one.
+            let own = face_glyph(assets, faces[0], cluster.base)
+            let glyph = if own != 0 { own } else { face_glyph(assets, faces[0], 32) }
+            s.base = .None
+            s.push_base(assets, faces[0], glyph, cluster.base, cluster)
+            s.base = .None
+            previous = 0
+            continue
+        }
+        let at = s.out.len()
+        if is_fixed_space(cluster.base) && face_glyph(assets, faces[0], cluster.base) == 0 {
+            s.push_base(assets, faces[0], face_glyph(assets, faces[0], 32), 32, cluster)
+        } else if cluster.level % 2 == 1 {
+            s.push_cluster(assets, faces, TextCluster { base: mirrored(cluster.base), ..cluster.clone() })
+        } else {
+            s.push_cluster(assets, faces, cluster)
+        }
+        s.out[at].breaks = previous != 0 && breaks_between(previous, cluster.base)
+        previous = cluster.base
+    }
+    truncated
+}
+
+/// Turns text and its ellipsis into glyphs once, for layout at any size.
+fn shape_text(assets: TitleAssets, faces: [u64], text: str, ellipsis: str) -> ShapedText {
+    let s = Shaper { out: [], base: .None }
+    let truncated = s.push_text(assets, faces, text)
+    let text_len = s.out.len()
+    let _ = s.push_text(assets, faces, ellipsis)
+    ShapedText { glyphs: s.out.clone(), text_len, truncated }
+}
+
+/// Every glyph's lengths at one size.
+fn size_glyphs(assets: TitleAssets, glyphs: [ShapedGlyph], metrics: TextMetrics) -> Vec<GlyphPixels> {
+    let out: Vec<GlyphPixels> = Vec.with_capacity<GlyphPixels>(glyphs.len())
+    let left: u64 = 0
+    for g in glyphs {
+        let pixels = GlyphPixels { advance: 0, kern: 0, dx: 0, dy: 0 }
+        let empty = g.kind == .Newline || g.ch == 0x200B
+        if g.face == BUILTIN_FACE {
+            if !g.mark && !empty { pixels.advance = char_advance_px(metrics, g.ch) }
+        } else if !empty {
+            let tall = assets.fonts[g.face].face.scale(metrics.font_size_px)
+            let wide = tall * metrics.char_width_factor_permille.to_f64() / 1000.0
+            if g.mark {
+                pixels.dx = round_i64(g.dx.to_f64() * wide)
+                pixels.dy = round_i64(0.0 - g.dy.to_f64() * tall)
+            } else {
+                // Glyphs without an advance take no letter spacing either.
+                if g.advance > 0 {
+                    let advance = round_i64(g.advance.to_f64() * wide) + metrics.letter_spacing_px.to_i64()
+                    pixels.advance = std.num.max(advance, 0).to_u64()
+                    if g.dots { pixels.advance *= 3 }
+                }
+                if g.kern != 0 {
+                    // Kern the rounded advance to where the exact one ends.
+                    let exact = round_i64((left.to_i64() + g.kern).to_f64() * wide)
+                    pixels.kern = exact - round_i64(left.to_f64() * wide)
+                }
+            }
+        }
+        if !g.mark { left = g.advance }
+        out.push(pixels)
+    }
+    out
+}
+
+/// Width of the text on one line, ignoring line breaks.
+fn shaped_width(shaped: ShapedText, pixels: [GlyphPixels]) -> u64 {
+    let pen: i64 = 0
+    for i in 0..shaped.text_len { pen += pixels[i].advance.to_i64() + pixels[i].kern }
+    std.num.max(pen, 0).to_u64()
+}

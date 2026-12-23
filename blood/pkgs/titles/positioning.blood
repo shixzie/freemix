@@ -1,0 +1,231 @@
+namespace freemix.titles
+
+/// One GPOS subtable and the lookup it belongs to.
+@derive(Copy)
+struct LayoutSubtable {
+    at: u64
+    lookup: u64
+}
+
+/// Sorted pairs of one format 0 `kern` subtable.
+@derive(Copy)
+struct KernPairs {
+    at: u64
+    count: u64
+}
+
+// Limits on what a face can make the parser and each lookup do.
+const MAX_LAYOUT_FEATURES: u64 = 512
+const MAX_FEATURE_LOOKUPS: u64 = 64
+const MAX_LAYOUT_SUBTABLES: u64 = 256
+const MAX_KERN_TABLES: u64 = 32
+
+/// Subtables of type `kind` used by every feature called `tag`, in lookup order.
+fn gpos_subtables(data: [u8], face: u64, tag: u64, kind: u64) -> Vec<LayoutSubtable> {
+    let out: Vec<LayoutSubtable> = []
+    let .Some((gpos, length)) = font_table(data, face, 0x47504F53) else { return out }
+    if length < 10 || be16(data, gpos) != 1 { return out }
+    let features = gpos + be16(data, gpos + 6)
+    let lookups = gpos + be16(data, gpos + 8)
+    let wanted: Vec<u64> = []
+    for i in 0..std.num.min(be16(data, features), MAX_LAYOUT_FEATURES) {
+        let record = features + 2 + i * 6
+        if be32(data, record) != tag { continue }
+        let feature = features + be16(data, record + 4)
+        for k in 0..std.num.min(be16(data, feature + 2), MAX_FEATURE_LOOKUPS) {
+            let lookup = be16(data, feature + 4 + k * 2)
+            if wanted.len() < MAX_FEATURE_LOOKUPS && !wanted.contains(lookup) { wanted.push(lookup) }
+        }
+    }
+    wanted.sort_by_key { x => x }
+    for lookup in wanted {
+        if lookup >= be16(data, lookups) { continue }
+        let at = lookups + be16(data, lookups + 2 + lookup * 2)
+        let lookup_kind = be16(data, at)
+        for k in 0..std.num.min(be16(data, at + 4), MAX_LAYOUT_SUBTABLES) {
+            let subtable = at + be16(data, at + 6 + k * 2)
+            let actual = lookup_kind
+            if lookup_kind == 9 {
+                // An extension only holds a wider offset to the real subtable.
+                actual = be16(data, subtable + 2)
+                subtable += be32(data, subtable + 4)
+            }
+            if actual != kind || subtable >= gpos + length { continue }
+            if out.len() >= MAX_LAYOUT_SUBTABLES { return out }
+            out.push(LayoutSubtable { at: subtable, lookup })
+        }
+    }
+    out
+}
+
+/// Horizontal format 0 subtables of a Microsoft or Apple `kern` table.
+fn kern_tables(data: [u8], face: u64) -> Vec<KernPairs> {
+    let out: Vec<KernPairs> = []
+    let .Some((kern, length)) = font_table(data, face, 0x6B65726E) else { return out }
+    let end = kern + length
+    let apple = be32(data, kern) == 0x00010000
+    if !apple && be16(data, kern) != 0 { return out }
+    let count = if apple { be32(data, kern + 4) } else { be16(data, kern + 2) }
+    let header: u64 = if apple { 8 } else { 6 }
+    let at = kern + (if apple { 8 } else { 4 })
+    for _ in 0..std.num.min(count, MAX_KERN_TABLES) {
+        if at + header + 8 > end { break }
+        let size = if apple { be32(data, at) } else { be16(data, at + 2) }
+        let coverage = be16(data, at + 4)
+        // Microsoft: horizontal, not minimum or cross-stream. Apple: no flags.
+        let usable = if apple { coverage == 0 } else { coverage / 256 == 0 && coverage % 8 == 1 }
+        if usable {
+            // Large tables overflow their 16-bit length, so trust the pair count.
+            let pairs = std.num.min(be16(data, at + header), (end - at - header - 8) / 6)
+            out.push(KernPairs { at: at + header + 8, count: pairs })
+        }
+        if size < header { break }
+        at += size
+    }
+    out
+}
+
+/// Index of `glyph` in a coverage table.
+fn coverage_index(data: [u8], at: u64, glyph: u64) -> Option<u64> {
+    let format = be16(data, at)
+    let lo: u64 = 0
+    let hi = be16(data, at + 2)
+    if format == 1 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let have = be16(data, at + 4 + mid * 2)
+            if have == glyph { return .Some(mid) }
+            if have < glyph { lo = mid + 1 } else { hi = mid }
+        }
+    } else if format == 2 {
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let range = at + 4 + mid * 6
+            if glyph < be16(data, range) { hi = mid }
+            else if glyph > be16(data, range + 2) { lo = mid + 1 }
+            else { return .Some(be16(data, range + 4) + glyph - be16(data, range)) }
+        }
+    }
+    .None
+}
+
+fn glyph_class(data: [u8], at: u64, glyph: u64) -> u64 {
+    let format = be16(data, at)
+    if format == 1 {
+        let first = be16(data, at + 2)
+        if glyph < first || glyph - first >= be16(data, at + 4) { return 0 }
+        return be16(data, at + 6 + (glyph - first) * 2)
+    }
+    if format != 2 { return 0 }
+    let lo: u64 = 0
+    let hi = be16(data, at + 2)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let range = at + 4 + mid * 6
+        if glyph < be16(data, range) { hi = mid }
+        else if glyph > be16(data, range + 2) { lo = mid + 1 }
+        else { return be16(data, range + 4) }
+    }
+    0
+}
+
+/// Bytes of a value record: two per set bit.
+fn value_size(format: u64) -> u64 {
+    let bits: u64 = 0
+    let rest = format
+    while rest > 0 {
+        bits += rest % 2
+        rest /= 2
+    }
+    bits * 2
+}
+
+/// Advance change of a value record at `at`.
+fn value_advance(data: [u8], at: u64, format: u64) -> i64 {
+    if (format & 4) == 0 { 0 } else { be16s(data, at + value_size(format & 3)) }
+}
+
+/// Adjustment of one PairPos subtable, or `None` when it does not match.
+fn pair_adjustment(data: [u8], at: u64, left: u64, right: u64) -> Option<i64> {
+    let .Some(index) = coverage_index(data, at + be16(data, at + 2), left) else { return .None }
+    let first = be16(data, at + 4)
+    let size = value_size(first) + value_size(be16(data, at + 6))
+    let format = be16(data, at)
+    if format == 1 {
+        if index >= be16(data, at + 8) { return .None }
+        let set = at + be16(data, at + 10 + index * 2)
+        let lo: u64 = 0
+        let hi = be16(data, set)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let record = set + 2 + mid * (2 + size)
+            let have = be16(data, record)
+            if have == right { return .Some(value_advance(data, record + 2, first)) }
+            if have < right { lo = mid + 1 } else { hi = mid }
+        }
+        return .None
+    }
+    if format != 2 { return .None }
+    let columns = be16(data, at + 14)
+    let row = glyph_class(data, at + be16(data, at + 8), left)
+    let column = glyph_class(data, at + be16(data, at + 10), right)
+    if row >= be16(data, at + 12) || column >= columns { return .None }
+    .Some(value_advance(data, at + 16 + (row * columns + column) * size, first))
+}
+
+/// Kerning between two adjacent glyphs, in font units. GPOS replaces `kern`.
+fn TitleFont.kerning(font: TitleFont, left: u64, right: u64) -> i64 {
+    let total: i64 = 0
+    if font.pair_subtables.len() > 0 {
+        let done: Option<u64> = .None
+        for subtable in font.pair_subtables {
+            // Only the first matching subtable of a lookup applies.
+            if done == .Some(subtable.lookup) { continue }
+            if pair_adjustment(font.data, subtable.at, left, right) is .Some(value) {
+                total += value
+                done = .Some(subtable.lookup)
+            }
+        }
+        return total
+    }
+    let key = left * 65_536 + right
+    for table in font.kern_pairs {
+        let lo: u64 = 0
+        let hi = table.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let have = be32(font.data, table.at + mid * 6)
+            if have == key {
+                total += be16s(font.data, table.at + mid * 6 + 4)
+                break
+            }
+            if have < key { lo = mid + 1 } else { hi = mid }
+        }
+    }
+    total
+}
+
+/// Where `mark` sits relative to the origin of `target`, from the first
+/// subtable that anchors both. Base and mark attachment share this layout.
+fn anchor_offset(data: [u8], subtables: [LayoutSubtable], mark: u64, target: u64) -> Option<(i64, i64)> {
+    for subtable in subtables {
+        let at = subtable.at
+        if be16(data, at) != 1 { continue }
+        let .Some(mark_index) = coverage_index(data, at + be16(data, at + 2), mark) else { continue }
+        let .Some(target_index) = coverage_index(data, at + be16(data, at + 4), target) else { continue }
+        let classes = be16(data, at + 6)
+        let marks = at + be16(data, at + 8)
+        let targets = at + be16(data, at + 10)
+        if mark_index >= be16(data, marks) || target_index >= be16(data, targets) { continue }
+        let class = be16(data, marks + 2 + mark_index * 4)
+        if class >= classes { continue }
+        let mark_anchor = be16(data, marks + 4 + mark_index * 4)
+        let target_anchor = be16(data, targets + 2 + (target_index * classes + class) * 2)
+        if mark_anchor == 0 || target_anchor == 0 { continue }
+        return .Some((
+            be16s(data, targets + target_anchor + 2) - be16s(data, marks + mark_anchor + 2),
+            be16s(data, targets + target_anchor + 4) - be16s(data, marks + mark_anchor + 4),
+        ))
+    }
+    .None
+}
