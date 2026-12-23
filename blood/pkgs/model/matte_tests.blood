@@ -1,0 +1,63 @@
+namespace freemix.model
+
+priv fn matte_of(points: [(u32, u32)]) -> LayerMatte {
+    let matte = LayerMatte { points: [] }
+    for p in points { matte.points.push(LayerMattePoint { x: p.0, y: p.1 }) }
+    move matte
+}
+
+priv fn matte_refusal(matte: LayerMatte) -> Option<ModelError> {
+    try { matte.validate()?; .None } catch { e => .Some(e) }
+}
+
+test "layer matte: point count, unit, feather and flat polygons are bounded" {
+    assert matte_refusal(LayerMatte {}) is .Some(.TooFew { .. })
+    assert matte_refusal(matte_of([(0, 0), (1000, 1000)])) == .Some(ModelError.TooFew { what: "layers.matte", got: 2, required: 3 })
+    let ring = matte_of([(0, 0), (300, 0), (700, 0), (1000, 300), (1000, 700), (700, 1000), (300, 1000), (0, 700)])
+    assert matte_refusal(ring) is .None
+    ring.points.push(LayerMattePoint { x: 0, y: 300 })
+    assert matte_refusal(ring) == .Some(ModelError.TooMany { what: "layers.matte", count: 9, maximum: 8 })
+    for bad in [1001u32, 4_294_967_295u32] {
+        assert matte_refusal(matte_of([(0, 0), (bad, 0), (0, 1000)])) == .Some(ModelError.OutOfRange { field: "layers.matte" })
+        assert matte_refusal(matte_of([(0, 0), (1000, 0), (0, bad)])) == .Some(ModelError.OutOfRange { field: "layers.matte" })
+    }
+    // Leading repeats must not hide a line, nor a line hide a real corner.
+    assert matte_refusal(matte_of([(5, 5), (5, 5), (5, 5)])) is .Some(.Invalid { .. })
+    assert matte_refusal(matte_of([(5, 5), (5, 5), (500, 500), (1000, 1000)])) is .Some(.Invalid { .. })
+    assert matte_refusal(matte_of([(5, 5), (5, 5), (500, 500), (1000, 999)])) is .None
+    let soft = LayerMatte.inset(100)
+    soft.feather = 64
+    assert matte_refusal(soft) is .None
+    soft.feather = 65
+    assert matte_refusal(soft) == .Some(ModelError.OutOfRange { field: "layers.matte" })
+    let whole: LayerMatte = std.Default.default()
+    assert whole == LayerMatte.inset(0) && matte_refusal(whole) is .None
+    assert matte_refusal(LayerMatte.inset(4_294_967_295)) is .None
+}
+
+test "layer matte: projects keep it and older layers read as unmatted" {
+    let matte = matte_of([(0, 0), (1000, 0), (500, 900)])
+    matte.invert = true
+    matte.feather = 12
+    let layer = Layer { matte: .Some(matte.clone()) }
+    let back = std.json.decode<Layer>(std.json.encode(layer))?
+    assert back == layer && back.matte == .Some(matte)
+    assert std.json.decode<Layer>("{\"name\":\"Old\"}")?.matte is .None
+}
+
+test "layer matte: scene edits check it and leave a refused scene alone" {
+    let id = freemix.types.LayerId { value: 1 }
+    let next = freemix.types.LayerId { value: 2 }
+    let scene = Scene { layers: [Layer { id, matte: .Some(LayerMatte.inset(50)) }] }
+    // Normalized points survive every crop and mask edit.
+    scene.apply_layer_change(id, .Crop { crop: .Some(CropRect { x: 0, y: 0, width: 2, height: 2 }) }, 1920, 1080)?
+    scene.apply_layer_change(id, .Appearance { enabled: true, opacity: 9 }, 1920, 1080)?
+    assert scene.layers[0].matte == .Some(LayerMatte.inset(50))
+    let before = scene.clone()
+    let bad = Layer { id: next, matte: .Some(matte_of([(0, 0), (1, 1)])) }
+    assert (try scene.apply_layer_change(next, .Add { index: 0, layer: bad }, 1920, 1080)) is .Err(.TooFew { .. })
+    assert scene == before
+    let good = Layer { id: next, matte: .Some(LayerMatte.inset(10)) }
+    scene.apply_layer_change(next, .Add { index: 0, layer: good }, 1920, 1080)?
+    assert scene.layers[0].matte == .Some(LayerMatte.inset(10))
+}

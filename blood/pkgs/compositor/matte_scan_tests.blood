@@ -1,0 +1,68 @@
+namespace freemix.compositor
+
+// A plain generator keeps these pixel loops native.
+priv struct MatteDice { state: u64 }
+
+priv fn matte_roll(mut d: MatteDice, low: u64, high: u64) -> u64 {
+    d.state = (d.state * 48_271) % 2_147_483_647
+    low + (d.state >> 4) % (high - low + 1)
+}
+
+priv fn matte_random_polygon(mut t: MatteDice) -> Option<GarbageMatte> {
+    let points: Vec<MattePoint> = []
+    for _ in 0..matte_roll(mut t, 3, 8) {
+        // Edges and corners of the unit are where the clamps matter.
+        let x = if matte_roll(mut t, 0, 3) == 0 { matte_roll(mut t, 0, 1) * 1000 } else { matte_roll(mut t, 0, 1000) }
+        let y = if matte_roll(mut t, 0, 3) == 0 { matte_roll(mut t, 0, 1) * 1000 } else { matte_roll(mut t, 0, 1000) }
+        points.push(MattePoint.new(x.to_u16(), y.to_u16()))
+    }
+    let matte = try { GarbageMatte.new(points, matte_roll(mut t, 0, 1) == 1)? } catch { _ => return .None }
+    .Some(matte)
+}
+
+test "layer matte: the scan matches the per-pixel polygon for any shape, feather and size" {
+    let t = MatteDice { state: 494 }
+    let checked: u64 = 0
+    for _ in 0..400 {
+        let .Some(matte) = matte_random_polygon(mut t) else { continue }
+        let w = matte_roll(mut t, 1, 24)
+        let h = matte_roll(mut t, 1, 20)
+        let feather = if matte_roll(mut t, 0, 2) == 0 { 0u64 } else { matte_roll(mut t, 1, 64) }
+        let data: Vec<u8> = []
+        for _ in 0..w * h * 4 { data.push(matte_roll(mut t, 0, 255).to_u8()) }
+        let expected = data.clone()
+        let points = matte.half_pixel_points(w, h)
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4 + 3
+                expected[i] = multiply_u8(expected[i], polygon_coverage(points, matte.invert(), feather, w, h, x, y))
+            }
+        }
+        apply_garbage_matte(mut data, w, h, matte, feather)?
+        assert data == expected
+        checked += 1
+    }
+    assert checked > 380
+}
+
+test "layer matte: a full-size picture and a crossed polygon keep exact edges" {
+    let bow = GarbageMatte.new([MattePoint.new(0, 0), MattePoint.new(1000, 1000), MattePoint.new(1000, 0), MattePoint.new(0, 1000)], false)?
+    let w: u64 = 1920
+    let h: u64 = 1080
+    let data: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    apply_garbage_matte(mut data, w, h, bow, 64)?
+    let points = bow.half_pixel_points(w, h)
+    for at in [(0u64, 0u64), (1919, 1079), (960, 540), (40, 540), (960, 20), (400, 230), (1500, 800), (30, 5)] {
+        assert data[(at.1 * w + at.0) * 4 + 3] == polygon_coverage(points, false, 64, w, h, at.0, at.1)
+        assert data[(at.1 * w + at.0) * 4] == 255
+    }
+}
+
+test "layer matte: a wrong buffer or size is refused before any write" {
+    let matte = GarbageMatte.inset(100)
+    let data: Vec<u8> = Vec.filled(63, 7u8)
+    assert (try apply_garbage_matte(mut data, 4, 4, matte, 0)) is .Err(.BufferLayout { expected: 64, actual: 63 })
+    assert (try apply_garbage_matte(mut data, 0, 4, matte, 0)) is .Err(.ZeroWidth)
+    assert (try apply_garbage_matte(mut data, 16_385, 4, matte, 0)) is .Err(.DimensionsTooLarge { .. })
+    assert data == Vec.filled(63, 7u8)
+}

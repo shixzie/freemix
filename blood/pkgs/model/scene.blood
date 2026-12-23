@@ -385,6 +385,7 @@ pub struct Layer {
     pub crop: Option<CropRect> = Option.None
     pub mask: Option<RectMask> = Option.None
     pub key: Option<LayerKey> = Option.None
+    pub matte: Option<LayerMatte> = Option.None
     pub effects: Vec<LayerEffect> = []
     pub opacity: u8 = 255
     pub z_order: i32 = 0
@@ -401,6 +402,7 @@ impl std.Default for Layer {
             crop: Option.None,
             mask: Option.None,
             key: Option.None,
+            matte: Option.None,
             effects: [],
             opacity: 255,
             z_order: 0,
@@ -525,7 +527,7 @@ pub fn Scene.check_animation(scene: Scene) -> () fails { ModelError } {
     }
 }
 
-/// Inserts a layer's id check, bounds, geometry, crop, mask, key, effects.
+/// Inserts a layer's id check, bounds, geometry, crop, mask, key, matte, effects.
 pub fn check_scene_layer(layer: Layer, canvas_width: u32, canvas_height: u32) -> () fails { ModelError } {
     if layer.name.trim().is_empty() {
         fail ModelError.EmptyName { what: "layers.name" }
@@ -553,6 +555,9 @@ pub fn check_scene_layer(layer: Layer, canvas_width: u32, canvas_height: u32) ->
     }
     if layer.key is .Some(key) {
         key.validate()?
+    }
+    if layer.matte is .Some(matte) {
+        matte.validate()?
     }
     check_effects(layer.effects)?
 }

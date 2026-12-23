@@ -1,0 +1,60 @@
+namespace freemix.live_video
+
+// The compositor's polygon for a persisted matte. A project file can hold one
+// no edit would accept, so it is checked again here.
+priv fn matte_polygon(layer: freemix.model.Layer, matte: freemix.model.LayerMatte) -> freemix.compositor.GarbageMatte fails { VideoError } {
+    try {
+        matte.validate()?
+        let points: Vec<freemix.compositor.MattePoint> = Vec.with_capacity(matte.points.len())
+        for p in matte.points { points.push(freemix.compositor.MattePoint.new(p.x.to_u16(), p.y.to_u16())) }
+        freemix.compositor.GarbageMatte.new(points, matte.invert)?
+    } catch { _ => fail VideoError.InvalidLayer(layer.id.value) }
+}
+
+// Cuts the cropped straight-alpha picture `f`. The feather is authored in
+// project pixels, like key softness.
+priv fn apply_layer_matte(c: Canvas, mut f: freemix.types.RawVideo, layer: freemix.model.Layer) -> () fails { VideoError } {
+    let .Some(matte) = layer.matte else { return }
+    let polygon = matte_polygon(layer, matte)?
+    let dims = f.format.dims
+    try {
+        freemix.compositor.apply_garbage_matte(mut f.data, dims.width, dims.height, polygon, radius(c, matte.feather.to_u64()))?
+    } catch { e => fail VideoError.Composite(e) }
+}
+
+/// A proposed key for an operator to preview, then accept as
+/// `SceneLayerChange.Key { key: .Some(.Chroma(proposal.key)) }`.
+@derive(Copy, Eq, Show)
+pub struct AutoKeyProposal {
+    pub key: freemix.model.ChromaLayerKey
+    pub backing: freemix.compositor.AutoKeyBacking
+    /// How much of the opaque sampled area the backing fills, in permille.
+    pub coverage_permille: u64
+}
+
+/// Reads a green or blue backing out of the layer's straight RGBA8 source
+/// picture, before any key. `sample` is in that picture's own pixels.
+pub fn propose_auto_key(
+    picture: freemix.types.RawVideo, sample: Option<freemix.model.CropRect>,
+) -> AutoKeyProposal fails { freemix.compositor.AutoKeyError } {
+    if picture.format.pixel != .Rgba8 { fail freemix.compositor.AutoKeyError.InvalidPicture }
+    let area: Option<freemix.compositor.CropRect> = match sample {
+        .Some(r) => .Some(freemix.compositor.CropRect.new(r.x.to_u64(), r.y.to_u64(), r.width.to_u64(), r.height.to_u64()))
+        .None => .None
+    }
+    let dims = picture.format.dims
+    let e = freemix.compositor.estimate_auto_key(picture.data, dims.width, dims.height, area)?
+    let despill: freemix.model.KeyDespill = match e.backing {
+        .Green => .Green { strength: 128 }
+        .Blue => .Blue { strength: 128 }
+    }
+    AutoKeyProposal {
+        key: freemix.model.ChromaLayerKey {
+            red: e.key.color.r, green: e.key.color.g, blue: e.key.color.b,
+            similarity: e.key.tolerance, smoothness: e.key.softness, spill: e.key.spill,
+            refinement: freemix.model.KeyRefinement { despill }
+        },
+        backing: e.backing,
+        coverage_permille: e.coverage_permille,
+    }
+}

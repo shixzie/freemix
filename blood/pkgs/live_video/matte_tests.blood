@@ -1,0 +1,140 @@
+namespace freemix.live_video
+
+priv const MW: u64 = 64
+priv const MH: u64 = 48
+
+// Refuses any plan Metal would refuse over a key or matte, then draws it.
+priv layer Raster.MattePlans: Raster {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        for layer in plan.layers {
+            if layer.key is .Some(_) || layer.matte is .Some(_) { fail freemix.compositor.CompositorError.ConflictingKeys { layer: 0 } }
+        }
+        freemix.compositor.compose_cpu(plan, frames)?
+    }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError } {
+        freemix.compositor.execute_transition(plan, from, to)?
+    }
+}
+
+// Input 2 as a device, so its picture is exactly what a test supplies.
+priv fn matte_show(layer: freemix.model.Layer) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([layer.clone()].to_vec())
+    project.settings.video.dims = freemix.types.VideoDimensions { width: MW, height: MH }
+    show.inputs[1].source = .Device { stable_key: "synthetic" }
+    (show, project)
+}
+
+priv fn matte_source(r: u8, g: u8, b: u8) -> Vec<freemix.render.SourceFrame> {
+    let data: Vec<u8> = []
+    for _ in 0..MW * MH { for v in [r, g, b, 255u8] { data.push(v) } }
+    [freemix.render.SourceFrame.new(2, freemix.types.RawVideo {
+        data: move data, format: freemix.sim.sim_video_format(MW, MH, freemix.types.FPS_30), pts_ns: 0, duration_ns: 1
+    })].to_vec()
+}
+
+// Every raster path must agree before a test looks at the pixels.
+priv fn matte_draw(
+    show: freemix.engine.ShowState, project: freemix.model.Project, sources: [freemix.render.SourceFrame], w: u64, h: u64,
+) -> freemix.types.RawVideo fails { VideoError } {
+    let cache = Cache.new()
+    let bus = Bus.Scene(freemix.types.SceneId { value: 1 })
+    let result = render(mut cache, show, project, sources, bus, w, h)?
+    provide { freemix.metal.MetalCompositor.Unavailable } {
+        assert render_local(mut cache, show, project, sources, bus, w, h)? == result
+    }
+    provide { Raster.MattePlans } { assert render_on(mut cache, show, project, sources, bus, w, h)? == result }
+    move result
+}
+
+priv fn matte_red(f: freemix.types.RawVideo, x: u64, y: u64) -> u8 { f.data[(y * f.format.dims.width + x) * 4] }
+
+priv fn left_half(invert: bool, feather: u8) -> freemix.model.LayerMatte {
+    freemix.model.LayerMatte { invert, feather, points: [
+        freemix.model.LayerMattePoint { x: 0, y: 0 }, freemix.model.LayerMattePoint { x: 500, y: 0 },
+        freemix.model.LayerMattePoint { x: 500, y: 1000 }, freemix.model.LayerMattePoint { x: 0, y: 1000 }] }
+}
+
+test "layer matte: every raster draws the same cut, inverted cut and scaled feather" {
+    let layer = box(0, 0, 64, 48)
+    let sources = matte_source(200, 200, 200)
+    layer.matte = .Some(left_half(false, 0))
+    let (show, project) = matte_show(layer)
+    let f = matte_draw(show, project, sources, MW, MH)?
+    assert matte_red(f, 31, 20) == 200 && matte_red(f, 32, 20) == 0
+    show.scenes[0].layers[0].matte = .Some(left_half(true, 0))
+    f = matte_draw(show, project, sources, MW, MH)?
+    assert matte_red(f, 31, 20) == 0 && matte_red(f, 32, 20) == 200
+    show.scenes[0].layers[0].matte = .Some(left_half(false, 8))
+    f = matte_draw(show, project, sources, MW, MH)?
+    assert matte_red(f, 20, 20) == 200 && matte_red(f, 44, 20) == 0
+    assert matte_red(f, 28, 20) > matte_red(f, 32, 20) && matte_red(f, 32, 20) > matte_red(f, 36, 20)
+    // Half the size, half the feather in pixels.
+    let half = matte_draw(show, project, sources, MW / 2, MH / 2)?
+    assert matte_red(half, 10, 10) == 200 && matte_red(half, 22, 10) == 0
+    assert matte_red(half, 14, 10) > matte_red(half, 16, 10)
+}
+
+test "layer matte: it follows the crop and the turn, and joins the mask and key" {
+    let layer = box(0, 0, 64, 48)
+    let sources = matte_source(200, 200, 200)
+    // The matte halves the cropped picture, which then fills the canvas.
+    layer.crop = .Some(freemix.model.CropRect { x: 32, y: 0, width: 32, height: 48 })
+    layer.matte = .Some(left_half(false, 0))
+    let (show, project) = matte_show(layer)
+    let f = matte_draw(show, project, sources, MW, MH)?
+    assert matte_red(f, 31, 5) == 200 && matte_red(f, 32, 5) == 0
+    // Clockwise, the picture's left half lands on top.
+    let turned = box(0, 0, 48, 64)
+    turned.geometry.rotation = .Deg90
+    turned.matte = .Some(left_half(false, 0))
+    show.scenes[0].layers[0] = turned
+    f = matte_draw(show, project, sources, MW, MH)?
+    assert matte_red(f, 5, 5) == 200 && matte_red(f, 60, 5) == 200 && matte_red(f, 5, 40) == 0
+    let joined = box(0, 0, 64, 48)
+    joined.mask = .Some(freemix.model.RectMask { x: 0, y: 0, width: 64, height: 24 })
+    joined.key = .Some(.Luma(freemix.model.LumaLayerKey { low: 16, softness: 0 }))
+    joined.matte = .Some(left_half(false, 0))
+    show.scenes[0].layers[0] = joined
+    f = matte_draw(show, project, sources, MW, MH)?
+    assert matte_red(f, 10, 10) == 200 && matte_red(f, 10, 30) == 0 && matte_red(f, 50, 10) == 0
+}
+
+test "layer matte: a stored matte no edit would accept is refused, not drawn" {
+    let layer = box(0, 0, 64, 48)
+    let (show, project) = matte_show(layer)
+    let sources = matte_source(200, 200, 200)
+    for points in [
+        [freemix.model.LayerMattePoint { x: 0, y: 0 }].to_vec(),
+        [freemix.model.LayerMattePoint { x: 0, y: 0 }, freemix.model.LayerMattePoint { x: 70_000, y: 0 }, freemix.model.LayerMattePoint { x: 0, y: 9 }].to_vec(),
+    ] {
+        show.scenes[0].layers[0].matte = .Some(freemix.model.LayerMatte { points: points.clone() })
+        assert (try matte_draw(show, project, sources, MW, MH)) is .Err(.InvalidLayer(1))
+    }
+}
+
+test "layer matte: an accepted auto key removes the backing and keeps the subject" {
+    let sources = matte_source(45, 175, 60)
+    for y in 12..48u64 {
+        for x in 20..44u64 {
+            let i = (y * MW + x) * 4
+            sources[0].frame.data[i] = 205
+            sources[0].frame.data[i + 1] = 150
+            sources[0].frame.data[i + 2] = 125
+        }
+    }
+    let proposal = propose_auto_key(sources[0].frame, .None)?
+    assert proposal.backing == .Green && proposal.key.refinement.despill is .Green { .. }
+    let layer = box(0, 0, 64, 48)
+    let key = freemix.model.LayerKey.Chroma(proposal.key)
+    key.validate()?
+    layer.key = .Some(key)
+    let (show, project) = matte_show(layer)
+    let f = matte_draw(show, project, sources, MW, MH)?
+    assert matte_red(f, 5, 5) == 0 && matte_red(f, 30, 30) == 205
+    let outside = freemix.model.CropRect { x: 4_294_967_295, y: 0, width: 4_294_967_295, height: 1 }
+    assert (try propose_auto_key(sources[0].frame, .Some(outside))) == .Err(freemix.compositor.AutoKeyError.InvalidSample)
+    sources[0].frame.format.pixel = .Bgra8
+    assert (try propose_auto_key(sources[0].frame, .None)) == .Err(freemix.compositor.AutoKeyError.InvalidPicture)
+}

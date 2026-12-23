@@ -1,0 +1,214 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Auto key: reads a green or blue backing out of a picture. The backing is the
+// densest patch of the Cb/Cr plane the chroma key itself measures distance on,
+// and its colour is a median, so tracking marks, noise and people in shot do
+// not pull it. Settings are a proposal for the operator to preview.
+// ---------------------------------------------------------------------------
+
+/// Samples read at most, whatever the picture size.
+pub const AUTO_KEY_MAX_SAMPLES: u64 = 65_536
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum AutoKeyBacking { Green, Blue }
+
+@derive(Copy, Eq, Show)
+pub struct AutoKeyEstimate {
+    pub key: ChromaKey
+    pub backing: AutoKeyBacking
+    /// How much of the opaque sampled area the backing fills, in permille.
+    pub coverage_permille: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum AutoKeyError {
+    /// The buffer is not packed RGBA8 of the stated size.
+    InvalidPicture
+    /// The sample rectangle is empty or leaves the picture.
+    InvalidSample
+    /// Hardly anything sampled is opaque.
+    Transparent
+    /// No green or blue backing fills enough of the sampled area.
+    Unsupported
+    /// Two different backing colours are about equally present.
+    Ambiguous
+}
+
+priv const AUTO_KEY_OPAQUE: u8 = 250
+/// Least lead of the backing channel, and least distance from grey.
+priv const AUTO_KEY_MIN_LEAD: u8 = 24
+/// Cb/Cr codes per histogram cell side.
+priv const AUTO_KEY_CELL: u64 = 4
+priv const AUTO_KEY_SIDE: u64 = 64
+priv const AUTO_KEY_GREY: Rgba8 = Rgba8 { r: 128, g: 128, b: 128, a: 255 }
+
+@derive(Copy)
+priv struct AutoKeyGrid {
+    x: u64
+    y: u64
+    right: u64
+    bottom: u64
+    width: u64
+    step: u64
+}
+
+priv fn auto_key_backing(p: Rgba8) -> Option<AutoKeyBacking> {
+    let backing: AutoKeyBacking = if p.g > p.b { .Green } else { .Blue }
+    let (lead, other) = if p.g > p.b { (p.g, std.num.max(p.r, p.b)) } else { (p.b, std.num.max(p.r, p.g)) }
+    if lead < other || lead - other < AUTO_KEY_MIN_LEAD { return .None }
+    if chroma_distance(p, AUTO_KEY_GREY) < AUTO_KEY_MIN_LEAD { return .None }
+    .Some(backing)
+}
+
+priv fn auto_key_median(counts: [u64], base: u64, total: u64) -> u8 {
+    let seen: u64 = 0
+    for v in 0..256 {
+        seen += counts[base + v]
+        if seen * 2 >= total { return v.to_u8() }
+    }
+    255u8
+}
+
+priv fn cell_middle(cell: u64) -> i64 { (cell * AUTO_KEY_CELL + AUTO_KEY_CELL / 2).to_i64() }
+
+priv fn cell_distance(cell: u64, at: (i64, i64)) -> i64 {
+    std.num.max(abs_i64(cell_middle(cell % AUTO_KEY_SIDE) - at.0), abs_i64(cell_middle(cell / AUTO_KEY_SIDE) - at.1))
+}
+
+/// The densest 3x3 patch at least `clear` codes from `from`, as its middle.
+priv fn densest_cell(cells: [u64], from: (i64, i64), clear: i64) -> (i64, i64) {
+    let best: u64 = 0
+    let found: (i64, i64) = (128i64, 128i64)
+    for v in 1..AUTO_KEY_SIDE - 1 {
+        for u in 1..AUTO_KEY_SIDE - 1 {
+            let cell = v * AUTO_KEY_SIDE + u
+            if cells[cell] == 0 || cell_distance(cell, from) <= clear { continue }
+            let sum = cells[cell]
+            for dv in 0..3 {
+                for du in 0..3 { sum += cells[(v + dv - 1) * AUTO_KEY_SIDE + u + du - 1] }
+            }
+            if sum > best {
+                best = sum
+                found = (cell_middle(u), cell_middle(v))
+            }
+        }
+    }
+    found
+}
+
+/// How far around a backing its own noise and shading may reach: never far
+/// enough to take in greys.
+priv fn backing_reach(at: (i64, i64)) -> i64 {
+    clamp_i64(std.num.max(abs_i64(at.0 - 128), abs_i64(at.1 - 128)) * 2 / 3, 12, 48)
+}
+
+priv fn near_backing(p: Rgba8, at: (i64, i64), reach: i64) -> bool {
+    let c = chroma_cb_cr(p)
+    abs_i64(c.0.to_i64() - at.0) <= reach && abs_i64(c.1.to_i64() - at.1) <= reach
+}
+
+/// Proposes a chroma key for packed straight RGBA8. `sample` limits the search
+/// to a patch of backing the operator marked; half of it must then agree.
+/// Without one the backing must fill at least a twentieth of the picture.
+pub fn estimate_auto_key(
+    data: [u8], width: u64, height: u64, sample: Option<CropRect>,
+) -> AutoKeyEstimate fails { AutoKeyError } {
+    if width == 0 || height == 0 || width > MAX_SCENE_WIDTH || height > MAX_SCENE_HEIGHT || data.len() != width * height * 4 {
+        fail AutoKeyError.InvalidPicture
+    }
+    let area = sample ?? CropRect.new(0, 0, width, height)
+    // Compare against what is left: a hostile origin plus size overflows.
+    if area.width == 0 || area.height == 0 || area.width > width || area.height > height
+        || area.x > width - area.width || area.y > height - area.height {
+        fail AutoKeyError.InvalidSample
+    }
+    let step: u64 = 1
+    while ((area.width + step - 1) / step) * ((area.height + step - 1) / step) > AUTO_KEY_MAX_SAMPLES { step += 1 }
+    let grid = AutoKeyGrid { x: area.x, y: area.y, right: area.x + area.width, bottom: area.y + area.height, width, step }
+
+    let cells: Vec<u64> = Vec.filled(AUTO_KEY_SIDE * AUTO_KEY_SIDE, 0u64)
+    let visited: u64 = 0
+    let opaque: u64 = 0
+    let y = grid.y
+    while y < grid.bottom {
+        let x = grid.x
+        while x < grid.right {
+            let p = pixel_at(data, (y * grid.width + x) * 4)
+            visited += 1
+            x += grid.step
+            if p.a < AUTO_KEY_OPAQUE { continue }
+            opaque += 1
+            if auto_key_backing(p) is .None { continue }
+            let c = chroma_cb_cr(p)
+            cells[c.1.to_u64() / AUTO_KEY_CELL * AUTO_KEY_SIDE + c.0.to_u64() / AUTO_KEY_CELL] += 1
+        }
+        y += grid.step
+    }
+    if opaque * 100 < visited { fail AutoKeyError.Transparent }
+
+    let mode = densest_cell(cells, (128, 128), 0)
+    let reach = backing_reach(mode)
+    let second = densest_cell(cells, mode, reach)
+    let second_reach = backing_reach(second)
+    let near: u64 = 0
+    let rival: u64 = 0
+    for cell in 0..cells.len() {
+        if cell_distance(cell, mode) <= reach { near += cells[cell] }
+        else if cell_distance(cell, second) <= second_reach { rival += cells[cell] }
+    }
+    if near == 0 { fail AutoKeyError.Unsupported }
+    if rival * 2 >= near { fail AutoKeyError.Ambiguous }
+
+    // The colour itself: a median per channel over the backing's samples.
+    let counts: Vec<u64> = Vec.filled(768, 0u64)
+    let total: u64 = 0
+    y = grid.y
+    while y < grid.bottom {
+        let x = grid.x
+        while x < grid.right {
+            let p = pixel_at(data, (y * grid.width + x) * 4)
+            x += grid.step
+            if p.a < AUTO_KEY_OPAQUE || auto_key_backing(p) is .None || !near_backing(p, mode, reach) { continue }
+            total += 1
+            counts[p.r.to_u64()] += 1
+            counts[256 + p.g.to_u64()] += 1
+            counts[512 + p.b.to_u64()] += 1
+        }
+        y += grid.step
+    }
+    let coverage = total * 1000 / opaque
+    if total == 0 || coverage < (if sample is .Some(_) { 500u64 } else { 50u64 }) { fail AutoKeyError.Unsupported }
+    let color = Rgba8.new(auto_key_median(counts, 0, total), auto_key_median(counts, 256, total), auto_key_median(counts, 512, total), 255)
+    let .Some(backing) = auto_key_backing(color) else { fail AutoKeyError.Unsupported }
+
+    // Tolerance covers 95% of the backing's own spread and stops well before
+    // grey, so neutral clothing and skin stay solid.
+    let spread: Vec<u64> = Vec.filled(256, 0u64)
+    y = grid.y
+    while y < grid.bottom {
+        let x = grid.x
+        while x < grid.right {
+            let p = pixel_at(data, (y * grid.width + x) * 4)
+            x += grid.step
+            if p.a < AUTO_KEY_OPAQUE || auto_key_backing(p) is .None || !near_backing(p, mode, reach) { continue }
+            spread[chroma_distance(p, color).to_u64()] += 1
+        }
+        y += grid.step
+    }
+    let seen: u64 = 0
+    let edge: u64 = 0
+    while edge < 255 {
+        seen += spread[edge]
+        if seen * 20 >= total * 19 { break }
+        edge += 1
+    }
+    let grey = chroma_distance(color, AUTO_KEY_GREY).to_u64()
+    let tolerance = std.num.min(std.num.max(edge + 4, 8u64), grey * 2 / 3)
+    let softness = std.num.max((grey - tolerance) / 2, 2u64)
+    AutoKeyEstimate {
+        key: ChromaKey.new(color, tolerance.to_u8(), softness.to_u8(), 192),
+        backing,
+        coverage_permille: coverage,
+    }
+}

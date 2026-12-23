@@ -1,0 +1,104 @@
+namespace freemix.compositor
+
+priv const AK_W: u64 = 64
+priv const AK_H: u64 = 48
+
+priv fn ak_fill(mut data: [u8], x0: u64, y0: u64, x1: u64, y1: u64, p: Rgba8) {
+    for y in y0..y1 {
+        for x in x0..x1 { set_pixel_at(mut data, (y * AK_W + x) * 4, p) }
+    }
+}
+
+priv fn ak_picture(p: Rgba8) -> Vec<u8> {
+    let data: Vec<u8> = Vec.filled(AK_W * AK_H * 4, 0u8)
+    ak_fill(mut data, 0, 0, AK_W, AK_H, p)
+    data
+}
+
+priv fn ak_alpha(p: Rgba8, e: AutoKeyEstimate) -> u8 { key_factor(p, .Some(.Chroma(e.key))) }
+
+test "layer matte: auto key finds an uneven backing behind a subject and keeps the subject solid" {
+    let t = MatteDice { state: 7 }
+    for blue in [false, true] {
+        let data = ak_picture(Rgba8.new(0, 0, 0, 255))
+        let backing: Vec<Rgba8> = []
+        for y in 0..AK_H {
+            for x in 0..AK_W {
+                // Lighting falls off across the wall, under sensor noise.
+                let main = (150 + x * 30 / AK_W + matte_roll(mut t, 0, 8)).to_u8()
+                let low = (50 + x * 10 / AK_W + matte_roll(mut t, 0, 8)).to_u8()
+                let mid = (60 + x * 10 / AK_W + matte_roll(mut t, 0, 8)).to_u8()
+                let p = if blue { Rgba8.new(low, mid, main, 255) } else { Rgba8.new(mid, main, low, 255) }
+                backing.push(p)
+                set_pixel_at(mut data, (y * AK_W + x) * 4, p)
+            }
+        }
+        let skin = Rgba8.new(205, 150, 125, 255)
+        let grey = Rgba8.new(90, 92, 95, 255)
+        ak_fill(mut data, 20, 10, 44, 24, skin)
+        ak_fill(mut data, 14, 24, 50, 48, grey)
+        // Tracking marks and a hot reflection.
+        ak_fill(mut data, 2, 2, 5, 5, Rgba8.new(240, 20, 20, 255))
+        ak_fill(mut data, 58, 2, 61, 5, Rgba8.new(255, 255, 255, 255))
+        let e = estimate_auto_key(data, AK_W, AK_H, .None)?
+        assert e.backing == (if blue { AutoKeyBacking.Blue } else { AutoKeyBacking.Green })
+        assert e.coverage_permille > 500 && e.coverage_permille < 700
+        let gone: u64 = 0
+        for p in backing { if ak_alpha(p, e) == 0 { gone += 1 } }
+        assert gone * 100 >= backing.len() * 94
+        for p in [skin, grey, Rgba8.new(0, 0, 0, 255), Rgba8.new(255, 255, 255, 255)] { assert ak_alpha(p, e) == 255 }
+    }
+}
+
+test "layer matte: auto key takes the operator's patch over the rest and shrugs off outliers" {
+    let green = Rgba8.new(40, 170, 60, 255)
+    let blue = Rgba8.new(30, 60, 190, 255)
+    let data = ak_picture(blue)
+    ak_fill(mut data, 0, 0, 16, 16, green)
+    ak_fill(mut data, 0, 0, 16, 4, Rgba8.new(250, 10, 10, 255))
+    let e = estimate_auto_key(data, AK_W, AK_H, .Some(CropRect.new(0, 0, 16, 16)))?
+    assert e.key.color == green && e.backing == .Green && e.coverage_permille == 750
+    // One marked pixel is a colour picker.
+    assert estimate_auto_key(data, AK_W, AK_H, .Some(CropRect.new(63, 47, 1, 1)))?.key.color == blue
+    // Most of this patch is not backing.
+    assert (try estimate_auto_key(data, AK_W, AK_H, .Some(CropRect.new(0, 0, 16, 7)))) == .Err(AutoKeyError.Unsupported)
+}
+
+test "layer matte: auto key ignores transparent pixels and refuses pictures without opaque ones" {
+    let green = Rgba8.new(40, 170, 60, 255)
+    let data = ak_picture(Rgba8.new(0, 0, 255, 0))
+    ak_fill(mut data, 0, 0, 20, 20, green)
+    let e = estimate_auto_key(data, AK_W, AK_H, .None)?
+    assert e.key.color == green && e.coverage_permille == 1000
+    ak_fill(mut data, 0, 0, AK_W, AK_H, Rgba8.new(0, 255, 0, 128))
+    assert (try estimate_auto_key(data, AK_W, AK_H, .None)) == .Err(AutoKeyError.Transparent)
+}
+
+test "layer matte: auto key refuses unsupported and ambiguous backings" {
+    for p in [Rgba8.new(128, 128, 128, 255), Rgba8.new(255, 0, 0, 255), Rgba8.new(0, 255, 255, 255), Rgba8.new(205, 150, 125, 255), Rgba8.new(0, 9, 0, 255)] {
+        assert (try estimate_auto_key(ak_picture(p), AK_W, AK_H, .None)) == .Err(AutoKeyError.Unsupported)
+    }
+    // A green badge is not a backing.
+    let badge = ak_picture(Rgba8.new(128, 128, 128, 255))
+    ak_fill(mut badge, 0, 0, 10, 10, Rgba8.new(0, 200, 0, 255))
+    assert (try estimate_auto_key(badge, AK_W, AK_H, .None)) == .Err(AutoKeyError.Unsupported)
+    let split = ak_picture(Rgba8.new(0, 200, 0, 255))
+    ak_fill(mut split, 0, 0, 28, AK_H, Rgba8.new(0, 0, 200, 255))
+    assert (try estimate_auto_key(split, AK_W, AK_H, .None)) == .Err(AutoKeyError.Ambiguous)
+    ak_fill(mut split, 10, 0, 28, AK_H, Rgba8.new(0, 200, 0, 255))
+    assert estimate_auto_key(split, AK_W, AK_H, .None)?.backing == .Green
+}
+
+test "layer matte: auto key checks sizes and hostile rectangles, and accepts a whole large picture" {
+    let data = ak_picture(Rgba8.new(0, 255, 0, 255))
+    let big = std.u64.MAX
+    for r in [CropRect.new(0, 0, 0, 1), CropRect.new(big, 0, 2, 2), CropRect.new(0, 0, big, 1), CropRect.new(60, 0, 5, 1)] {
+        assert (try estimate_auto_key(data, AK_W, AK_H, .Some(r))) == .Err(AutoKeyError.InvalidSample)
+    }
+    assert (try estimate_auto_key(data, AK_W, AK_H + 1, .None)) == .Err(AutoKeyError.InvalidPicture)
+    assert (try estimate_auto_key(data, big, big, .None)) == .Err(AutoKeyError.InvalidPicture)
+    let large: Vec<u8> = Vec.filled(1280 * 720 * 4, 255u8)
+    for i in 0..1280 * 720u64 { set_pixel_at(mut large, i * 4, Rgba8.new(0, 255, 0, 255)) }
+    let e = estimate_auto_key(large, 1280, 720, .None)?
+    assert e.key.color == Rgba8.new(0, 255, 0, 255) && e.coverage_permille == 1000
+}

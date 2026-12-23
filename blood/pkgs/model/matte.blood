@@ -1,0 +1,86 @@
+namespace freemix.model
+
+pub const MIN_LAYER_MATTE_POINTS: u64 = 3
+pub const MAX_LAYER_MATTE_POINTS: u64 = 8
+/// Matte coordinates run from 0 to this value across the layer's picture.
+pub const LAYER_MATTE_UNIT: u32 = 1_000
+/// Widest feather, in project pixels.
+pub const MAX_LAYER_MATTE_FEATHER: u8 = 64
+
+@derive(Copy, Eq, Show, Default, std.Json)
+pub struct LayerMattePoint {
+    pub x: u32 = 0
+    pub y: u32 = 0
+}
+
+/// A garbage matte (SW-008): a closed polygon over the layer's picture, after
+/// its crop and before its scale and rotation. The inside is kept, or the
+/// outside with `invert`. Crossing edges follow the even-odd rule. Because
+/// the points are normalized, a new crop never makes a matte invalid.
+@derive(Eq, Show, std.Json)
+pub struct LayerMatte {
+    pub points: Vec<LayerMattePoint> = []
+    pub invert: bool = false
+    pub feather: u8 = 0
+}
+
+/// The whole picture, which is a usable starting point for an editor.
+impl std.Default for LayerMatte {
+    fn default() -> Self { LayerMatte.inset(0) }
+}
+
+/// A rectangle `margin` units inside every edge, clamped short of the centre.
+pub fn LayerMatte.inset(margin: u32) -> LayerMatte {
+    let near = std.num.min(margin, LAYER_MATTE_UNIT / 2 - 1)
+    let far = LAYER_MATTE_UNIT - near
+    LayerMatte {
+        points: [
+            LayerMattePoint { x: near, y: near },
+            LayerMattePoint { x: far, y: near },
+            LayerMattePoint { x: far, y: far },
+            LayerMattePoint { x: near, y: far },
+        ],
+        invert: false,
+        feather: 0,
+    }
+}
+
+pub fn LayerMatte.validate(matte: LayerMatte) -> () fails { ModelError } {
+    let count = matte.points.len()
+    if count < MIN_LAYER_MATTE_POINTS {
+        fail ModelError.TooFew { what: "layers.matte", got: count, required: MIN_LAYER_MATTE_POINTS }
+    }
+    if count > MAX_LAYER_MATTE_POINTS {
+        fail ModelError.TooMany { what: "layers.matte", count, maximum: MAX_LAYER_MATTE_POINTS }
+    }
+    for p in matte.points {
+        if p.x > LAYER_MATTE_UNIT || p.y > LAYER_MATTE_UNIT {
+            fail ModelError.OutOfRange { field: "layers.matte" }
+        }
+    }
+    if matte.feather > MAX_LAYER_MATTE_FEATHER {
+        fail ModelError.OutOfRange { field: "layers.matte" }
+    }
+    if matte_is_flat(matte.points) {
+        fail ModelError.Invalid { field: "layers.matte", detail: "points lie on one line" }
+    }
+}
+
+// Coordinates are already bounded, so the products cannot overflow.
+priv fn matte_is_flat(points: [LayerMattePoint]) -> bool {
+    let ox = points[0].x.to_i64()
+    let oy = points[0].y.to_i64()
+    let dx: i64 = 0
+    let dy: i64 = 0
+    for p in points {
+        let x = p.x.to_i64() - ox
+        let y = p.y.to_i64() - oy
+        if dx == 0 && dy == 0 {
+            dx = x
+            dy = y
+        } else if x * dy != y * dx {
+            return false
+        }
+    }
+    true
+}

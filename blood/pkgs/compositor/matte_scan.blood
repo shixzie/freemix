@@ -1,0 +1,97 @@
+namespace freemix.compositor
+
+// ---------------------------------------------------------------------------
+// Whole-picture garbage matte. Same bytes as `polygon_coverage` per pixel,
+// but each sample row is crossed with the polygon once. Every tap column then
+// adds its inside spans to a difference row, so the cost per pixel is one
+// addition however wide the feather is.
+// ---------------------------------------------------------------------------
+
+priv const MATTE_TAPS: u64 = 81
+
+/// Ascending columns, in half pixels, where a sample row changes side.
+@derive(Copy)
+priv struct MatteCrossings {
+    at: [i64; 8]
+    len: u64
+}
+
+priv fn matte_crossings(points: [(i64, i64)], py: i64) -> MatteCrossings {
+    let at: [i64; 8] = [0i64; 8]
+    let len: u64 = 0
+    let n = points.len()
+    for i in 0..n {
+        let a = points[i]
+        let b = points[if i + 1 == n { 0u64 } else { i + 1 }]
+        if (a.1 > py) == (b.1 > py) { continue }
+        let rise = b.1 - a.1
+        let run = (py - a.1) * (b.0 - a.0)
+        // `contains_point` flips for px < a.0 + run / rise: round up.
+        let x = a.0 - (if rise > 0 { std.i64.div_floor(0 - run, rise) } else { std.i64.div_floor(run, 0 - rise) })
+        let j = len
+        while j > 0 && at[j - 1] > x {
+            at[j] = at[j - 1]
+            j -= 1
+        }
+        at[j] = x
+        len += 1
+    }
+    MatteCrossings { at, len }
+}
+
+/// The first pixel whose tap, `offset` half pixels off its centre and clamped
+/// to the picture, is at or past `x`. `width` when none is.
+priv fn first_tap(x: i64, offset: i64, width: u64) -> u64 {
+    let w = width.to_i64()
+    if x <= 1 { return 0u64 }
+    if x > 2 * w - 1 { return width }
+    clamp_i64(std.i64.div_floor(x - offset, 2), 0, w).to_u64()
+}
+
+/// Multiplies the matte's coverage into the alpha of packed straight RGBA8.
+/// `feather` is in pixels of this picture and replaces the matte's own, so a
+/// smaller monitor can scale it; it is capped at `MAX_SCENE_WIDTH`.
+pub fn apply_garbage_matte(
+    mut data: [u8], width: u64, height: u64, matte: GarbageMatte, feather: u64,
+) -> () fails { CompositorError } {
+    validate_dimensions(width, height)?
+    if data.len() != width * height * 4 {
+        fail CompositorError.BufferLayout { expected: width * height * 4, actual: data.len() }
+    }
+    let f = std.num.min(feather, MAX_SCENE_WIDTH).to_i64()
+    let points = matte.half_pixel_points(width, height)
+    let reach: i64 = if f == 0 { 0 } else { FEATHER_SAMPLES / 2 }
+    let taps: u64 = if f == 0 { 1 } else { MATTE_TAPS }
+    let covers: [u8; 82] = [0u8; 82]
+    for kept in 0..=taps {
+        let k = if matte.invert() { taps - kept } else { kept }
+        covers[kept] = ((k * 255 + taps / 2) / taps).to_u8()
+    }
+    let bottom = height.to_i64() * 2 - 1
+    let delta: Vec<i64> = Vec.filled(width + 1, 0i64)
+    for y in 0..height {
+        for x in 0..=width { delta[x] = 0 }
+        for row in 0 - reach..=reach {
+            let edges = matte_crossings(points, clamp_i64(y.to_i64() * 2 + 1 + row * f / 2, 1, bottom))
+            for column in 0 - reach..=reach {
+                let offset = column * f / 2
+                let k: u64 = 0
+                while k + 1 < edges.len {
+                    delta[first_tap(edges.at[k], offset, width)] += 1
+                    delta[first_tap(edges.at[k + 1], offset, width)] -= 1
+                    k += 2
+                }
+            }
+        }
+        let inside: i64 = 0
+        let cover = covers[0]
+        let base = y * width * 4 + 3
+        for x in 0..width {
+            if delta[x] != 0 {
+                inside += delta[x]
+                cover = covers[inside.to_u64()]
+            }
+            if cover != 255 { data[base + x * 4] = multiply_u8(data[base + x * 4], cover) }
+        }
+    }
+}

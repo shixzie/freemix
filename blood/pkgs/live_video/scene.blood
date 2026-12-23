@@ -109,8 +109,9 @@ priv fn cropped(f: freemix.types.RawVideo, crop: Option<freemix.compositor.CropR
     freemix.types.RawVideo { data: move data, format, pts_ns: f.pts_ns, duration_ns: f.duration_ns }
 }
 
-// Crop, key with its refinement and mask, then ordered effects, all on
-// straight RGBA. The layer grade follows, as in the reference compositor.
+// Crop, key with its refinement and mask, garbage matte, then ordered
+// effects, all on straight RGBA before any raster sees the frame, so every
+// Raster layer draws the same matte. The layer grade follows, as in the reference compositor.
 priv fn prepared_layer(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, source: freemix.types.RawVideo, depth: u64,
@@ -163,6 +164,7 @@ priv fn prepared_layer(
         freemix.compositor.apply_refined_matte(
             mut f.data, w, h, move matte, .None, freemix.compositor.MatteRefinement {}, mask)
     }
+    apply_layer_matte(c, mut f, layer)?
     if layer.effects.len() > freemix.model.MAX_EFFECTS_PER_LAYER { fail VideoError.InvalidLayer(layer.id.value) }
     for effect in layer.effects {
         let .Some(parsed) = freemix.compositor.VideoEffect.parse(effect.name, effect.parameters) else {
@@ -242,7 +244,7 @@ priv fn scene_frame(
             .Scene { id: child } => scene_frame(mut cache, c, show, project, sources, child, depth + 1)?
         }
         let spec = layer_spec(c, frames.len(), layer)
-        if layer.key is .None && layer.effects.is_empty() {
+        if layer.key is .None && layer.matte is .None && layer.effects.is_empty() {
             spec.crop = crop_rect(area, layer)?
             spec.mask = mask_rect(area, layer)
         } else {
