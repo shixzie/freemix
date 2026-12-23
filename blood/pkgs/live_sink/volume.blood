@@ -12,7 +12,8 @@ pub layer Volume.Unavailable: Volume {
     fn available(directory: str) -> Option<u64> { .None }
 }
 
-pub extern service VolumeSys {
+/// statvfs writes into the caller's private buffer and has no thread affinity.
+pub shareable extern service VolumeSys {
     @target(os: "macos")
     priv fn darwin_stats(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 = "statvfs";
     @target(os: "linux")

@@ -489,11 +489,23 @@ priv fn ServeParser.handle_loop(mut parser: ServeParser, args: Vec<str>) -> () f
             parser.seen_once("--native-media")?
             parser.config.native_media = true
             at += 1
-        } else if name == "--allow-capture" || name == "--allow-network-input" || name == "--allow-stream" {
+        } else if name == "--allow-capture" || name == "--allow-network-input" || name == "--allow-stream" || name == "--allow-replay" {
             let (value, next) = next_value(args, at, inline, name, false)?
             if name == "--allow-capture" { grant(mut parser.config.capture_inputs, name, value)? }
             else if name == "--allow-network-input" { grant(mut parser.config.network_inputs, name, value)? }
+            else if name == "--allow-replay" { grant(mut parser.config.replay_inputs, name, value)? }
             else { grant(mut parser.config.stream_targets, name, value)? }
+            at = next
+        } else if name == "--replay-dir" || name == "--replay-export-dir" {
+            parser.seen_once(name)?
+            let (value, next) = next_value(args, at, inline, name, true)?
+            if name == "--replay-dir" { parser.config.replay_dir = .Some(value) }
+            else { parser.config.replay_export_dir = .Some(value) }
+            at = next
+        } else if name == "--replay-max-mib" {
+            parser.seen_once(name)?
+            let (value, next) = next_value(args, at, inline, name, false)?
+            parser.config.replay_max_mib = .Some(parse_bounded_u64(value, name, 16, 1_073_741_824)?)
             at = next
         } else if name == "--record-on-start" || name == "--videotoolbox" {
             reject_inline(inline, name)?
@@ -783,6 +795,10 @@ pub fn help_text() -> str {
     out.push("  --allow-capture INPUT          grant camera, microphone or screen access for one input\n")
     out.push("  --allow-network-input INPUT    allow one project URL source to connect\n")
     out.push("  --allow-stream TARGET          arm one project streaming destination\n")
+    out.push("  --allow-replay INPUT           record this input for replay (repeat up to 8)\n")
+    out.push("  --replay-dir DIR               dedicated replay store; --native-media required\n")
+    out.push("  --replay-export-dir DIR        existing separate export directory for /exports/\n")
+    out.push("  --replay-max-mib N             replay media budget in MiB (default 4096)\n")
     out.push("  --videotoolbox                 use Apple's H.264 encoder instead of libx264\n")
     out.push("  --record-on-start              start configured recorders when the clock starts\n")
     out.push("  --headless                     refuse windowed display options\n")

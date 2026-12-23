@@ -1,5 +1,26 @@
 namespace freemix.daemon_arguments
 
+test "replay: require positive camera grants, separate roots, a bounded budget and native execution" {
+    let options = ["--native-media", "--replay-dir", "/replay", "--replay-export-dir", "/exports",
+        "--allow-replay", "4", "--allow-replay=2", "--replay-max-mib", "256"].to_vec()
+    let config = config_of(serve_words(options.clone()))?
+    assert config.replay_inputs == [4u64, 2u64].to_vec() && config.replay_max_mib == .Some(256)
+    assert config.replay_dir == .Some("/replay") && config.replay_export_dir == .Some("/exports")
+    assert error_of(serve_words(options[1..].to_vec())).contains("native-media")
+    assert error_of(serve_words(options[..5].to_vec())).contains("allow-replay")
+    assert error_of(serve_words(["--native-media", "--allow-replay", "2"].to_vec())).contains("replay-dir")
+    options[4] = "/replay"
+    assert error_of(serve_words(options.clone())).contains("distinct")
+    options[4] = "/exports"
+    options[9] = "15"
+    assert error_of(serve_words(options.clone())).contains("--replay-max-mib")
+    options[9] = "256"
+    options[6] = "2"
+    assert error_of(serve_words(options.clone())).contains("distinct")
+    options[6] = "0"
+    assert error_of(serve_words(options)).contains("--allow-replay")
+}
+
 test "native grants name distinct inputs and targets and never imply capture in simulation" {
     let config = config_of(serve_words(["--native-media", "--allow-capture", "4", "--allow-network-input=3",
         "--allow-stream", "5", "--allow-stream=7", "--record-program", "show.mp4", "--record-on-start", "--videotoolbox"].to_vec()))?

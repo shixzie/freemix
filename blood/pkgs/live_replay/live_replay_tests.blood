@@ -298,13 +298,8 @@ priv fn ask(action: ReplayAction) -> ReplayAnswer needs { ReplayDesk, std.sys.Cl
     .Pending
 }
 
-/// `Volume.Posix` cannot be used on a forked worker until `VolumeSys` is `shareable`.
-priv layer LiveVolume: freemix.live_sink.Volume {
-    fn available(_directory: str) -> Option<u64> { .Some(1_000_000_000) }
-}
-
 test "a threaded worker records, replays, exports and shuts down" {
-    provide { HostRig, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } {
+    provide { HostRig, std.tasks.PoolTasks, freemix.live_sink.VolumeSys } { provide { freemix.process.Processes.Posix } {
         let tmp = std.test.TempDir.with_prefix("fmlive")?
         defer std.test.TempDir.close_quiet(move tmp)
         let dir = std.test.TempDir.path(tmp)
@@ -319,7 +314,7 @@ test "a threaded worker records, replays, exports and shuts down" {
                 // Its own encoder service, and an environment that is safe to read from a thread.
                 let worker = fork {
                     provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
-                        provide { LiveVolume, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { run_live_replay()? }
+                        provide { freemix.live_sink.Volume.Posix, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { run_live_replay()? }
                     }
                 }
                 let t0 = std.sys.Clock.now()
