@@ -186,7 +186,8 @@ priv fn route_source(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowSt
 
 // A mix carries its own fade and those of the mixes inside it. The output
 // fade is applied after summing, and never touches the metering lanes.
-priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState, groups: [Mix], n: u64) {
+priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState, groups: [Mix],
+    channels: [Channel], n: u64) {
     lane.fade = Ramp {}
     for k in 0..STRIPS { lane.gains[k] = NOTHING }
     for i in 0..lane.samples.len() { lane.samples[i] = 0.0 }
@@ -205,7 +206,7 @@ priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowStat
         }
     }
     if lane.minus is .Some(id) {
-        if strip_index(show, id) is .Some(k) { lane.gains[k] = NOTHING }
+        for k in 0..channels.len() { if channels[k].heard == id { lane.gains[k] = NOTHING } }
     }
 }
 

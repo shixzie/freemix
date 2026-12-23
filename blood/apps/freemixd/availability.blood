@@ -45,3 +45,53 @@ priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.M
         server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues,
     }))
 }
+
+/// Who an alias reads. None when the chain is broken or one of its links is
+/// closed. Rebuilt with the roster; a closed alias has no row at all.
+@derive(Copy)
+priv struct AliasBinding {
+    input: freemix.types.InputId
+    source: Option<freemix.types.InputId>
+}
+
+priv fn alias_bindings(show: freemix.engine.ShowState) -> Vec<AliasBinding> {
+    let out: Vec<AliasBinding> = []
+    for row in show.inputs {
+        if row.lifecycle.closed || !(row.saved_kind is .Some(.Alias { .. })) { continue }
+        out.push(AliasBinding { input: row.id, source: freemix.live_video.open_source(show, row.id) })
+    }
+    out
+}
+
+/// One line per alias, following its source. Counters and capture details stay
+/// with the source, so a shared reader is never reported twice. A generator or
+/// a title has no provider and therefore adds nothing here either.
+priv fn alias_statuses(aliases: [AliasBinding], mut feeds: Vec<FeedStatus>) {
+    let count = feeds.len()
+    for alias in aliases {
+        let status = FeedStatus { input: alias.input.value, kind: "alias" }
+        if alias.source is .Some(source) {
+            let found = false
+            for i in 0..count {
+                if feeds[i].input != source.value { continue }
+                if !found { status.state = feeds[i].state.clone() }
+                found = true
+            }
+            if !found { continue }
+            if input_issue(feeds[0..count], source.value) is .Some(issue) {
+                status.offline = issue.reason
+                status.state = if issue.reason.is_some() { "failed" } else { "buffering" }
+            }
+        } else {
+            status.state = "failed"
+            status.offline = .Some(.SourceMissing)
+        }
+        feeds.push(move status)
+    }
+}
+
+/// A freeze keeps the last picture in the shared slot, unless an alias reads
+/// that slot too. The renderer then holds the frozen row by itself.
+priv fn freezes_slot(show: freemix.engine.ShowState, input: freemix.engine.ShowInput) -> bool {
+    input.frozen && !freemix.live_video.acquisition_shared(show, input.id)
+}

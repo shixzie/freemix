@@ -142,6 +142,11 @@ priv fn fit_block(mut deck: MonitorDeck, move sound: Vec<f32>, n: u64, mut lost:
     move block
 }
 
+// A frozen row keeps its picture in the renderer when aliases share the deck.
+priv fn takes_picture(show: freemix.engine.ShowState, row: freemix.engine.ShowInput) -> bool {
+    !row.frozen || freemix.live_video.acquisition_shared(show, row.id)
+}
+
 priv fn present_deck(
     mut deck: MonitorDeck, position: DeckPosition, move output: Option<ReplayOutput>, show: freemix.engine.ShowState,
     format: freemix.types.VideoFormat, samples: u64, mut frames: Vec<freemix.render.SourceFrame>,
@@ -150,7 +155,8 @@ priv fn present_deck(
     let .Some(input) = deck.input else { return }
     let .Some(index) = show.input_index(input) else { return }
     let row = show.inputs[index]
-    if row.lifecycle.closed || row.lifecycle.paused { deck.extra.clear(); return }
+    // Pausing a deck holds its own input; running aliases still read it.
+    if !freemix.live_video.acquisition_needed(show, input) { deck.extra.clear(); return }
     if position.event.is_none() {
         black(mut deck, mut frames, format)
         return
@@ -159,7 +165,7 @@ priv fn present_deck(
     if output.take() is .Some(o) {
         lost = lost.saturating_add(o.lost_samples)
         if o.moving { audio = std.mem.take(mut o.audio) }
-        if o.picture.take() is .Some(p) && !row.frozen {
+        if o.picture.take() is .Some(p) && takes_picture(show, row) {
             let f = format
             f.pixel = .Rgba8
             f.dims = freemix.types.VideoDimensions { width: p.frame.width, height: p.frame.height }
@@ -184,8 +190,8 @@ priv fn mirror(
     let .Some(index) = show.input_index(input) else { return false }
     let row = show.inputs[index]
     if row.lifecycle.closed { return false }
-    if row.lifecycle.paused { deck.extra.clear(); return true }
-    if !row.frozen {
+    if !freemix.live_video.acquisition_needed(show, input) { deck.extra.clear(); return true }
+    if takes_picture(show, row) {
         replace_picture(mut frames, input.value, frame.clone())
         deck.blank = false
     }

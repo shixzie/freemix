@@ -1,0 +1,228 @@
+namespace freemixd_main
+
+priv fn aid(n: u64) -> freemix.types.InputId { freemix.types.InputId { value: n } }
+
+priv fn add_alias(mut show: freemix.engine.ShowState, id: u64, target: u64) {
+    let row = freemix.engine.ShowInput.initial(aid(id), "Alias ${id}", .Bars)
+    row.saved_kind = .Some(.Alias { target: aid(target), crop: .None, effects: [], opacity: 255, mask: .None })
+    show.input_generation += 1
+    row.generation = show.input_generation
+    show.inputs.push(move row)
+}
+
+priv fn row_at(show: freemix.engine.ShowState, id: u64) -> u64 { show.input_index(aid(id)) ?? 9999 }
+
+priv fn state_of(live: MediaState, id: u64) -> str {
+    for status in describe_media(live).inputs { if status.input == id { return status.state.clone() } }
+    "none"
+}
+
+priv struct ReaderState {
+    opened: u64 = 0
+    reads: u64 = 0
+    held: bool = false
+}
+
+priv service ReaderLog {
+    fn opened() -> u64
+    fn reads() -> u64
+}
+
+// One reader in memory. Every read is a new picture, whose red is the count.
+priv layer CountedReader: freemix.live_source.Sources, ReaderLog {
+    let state: std.sync.Mutex<ReaderState> = std.sync.Mutex.new(ReaderState {})
+    fn opened() -> u64 { state.with { s => s.opened } }
+    fn reads() -> u64 { state.with { s => s.reads } }
+    fn open(spec: freemix.live_source.SourceSpec) -> u64 {
+        state.with { mut s => s.opened += 1; s.held = spec.paused; s.opened }
+    }
+    fn poll(budget_ms: u64) {}
+    fn read(id: u64, frames: u64) -> freemix.live_source.Block {
+        let (n, held) = state.with { mut s =>
+            if !s.held { s.reads += 1 }
+            (s.reads, s.held)
+        }
+        let format = freemix.sim.sim_video_format(1, 1, freemix.types.FPS_30)
+        freemix.live_source.Block {
+            state: if held { .Paused } else { .Playing },
+            image: .Some(freemix.types.RawVideo { format, pts_ns: 0, duration_ns: 1, data: [n.to_u8(), 0, 0, 255] }),
+            audio: if held { .None } else { .Some(Vec.filled(frames * 2, 0.5f32)) },
+        }
+    }
+    fn pause(id: u64) { state.with { mut s => s.held = true } }
+    fn resume(id: u64) { state.with { mut s => s.held = false } }
+    fn seek(id: u64, clip: u64, at_ms: u64) {}
+    fn reconfigure(id: u64, spec: freemix.live_source.SourceSpec, clip: u64, at_ms: u64) {}
+    fn set_speed(id: u64, basis_points: u32, mute: bool) {}
+    fn set_repeat(id: u64, repeat: bool) {}
+    fn restart(id: u64) {}
+    fn status(id: u64) -> freemix.live_source.SourceStatus {
+        let held = state.with { s => s.held }
+        freemix.live_source.SourceStatus {
+            id, state: if held { .Paused } else { .Playing }, paused: held, generation: 1, clip: 0, position_ms: 0,
+            duration_ms: .None, growth: .None, buffered_frames: 1, buffered_samples: 0, dropped: 0, underruns: 0,
+            reconnects: 0, last_error: .None, message_bytes: 0,
+        }
+    }
+    fn reserve_stinger_bytes(bytes: u64) {}
+    fn list() -> Vec<u64> { [] }
+    fn close(id: u64) {}
+}
+
+test "virtual alias: one reader feeds a held target's running aliases and stops with the last of them" {
+    provide { CountedReader } {
+        let show = freemix.engine.ShowState.demo()
+        add_alias(mut show, 30, 1)
+        add_alias(mut show, 31, 30)
+        let live = new_media()
+        let spec = freemix.live_source.SourceSpec {
+            input: .Clips { clips: [freemix.live_source.Clip { path: "shared" }], repeat: false }, audio: true }
+        let handle = freemix.live_source.Sources.open(spec)?
+        live.feeds.push(Feed { id: aid(1), owner: show.inputs[0].generation, handle,
+            status: FeedStatus { input: 1, kind: "network" }, video: true, paused: false })
+        let steps: Vec<MediaStep> = []
+        // Rows 1, 30 and 31: held, held, held, target frozen, whether it runs.
+        for (a, b, c, frozen, runs) in [
+            (false, false, false, false, true), (true, false, false, false, true), (true, true, false, false, true),
+            (false, false, false, true, true), (true, true, true, false, false), (true, false, true, true, true),
+        ] {
+            show.inputs[0].lifecycle.paused = a
+            show.inputs[0].frozen = frozen
+            show.inputs[row_at(show, 30)].lifecycle.paused = b
+            show.inputs[row_at(show, 31)].lifecycle.paused = c
+            let before = ReaderLog.reads()
+            let blocks: Vec<freemix.live_audio.SourceBlock> = []
+            receive(mut live.feeds[0], show, 4, mut live.frames, mut blocks, mut steps)?
+            assert ReaderLog.reads() == before + (if runs { 1u64 } else { 0u64 })
+            assert live.feeds[0].paused == !runs && blocks.len() == (if runs { 1u64 } else { 0u64 })
+            // Always the target's ID, and never a second slot for an alias.
+            assert live.frames.len() == 1 && live.frames[0].input == 1
+            assert live.frames[0].frame.data[0].to_u64() == ReaderLog.reads()
+        }
+        // Without an alias, a freeze keeps the slot and a pause stops the reader.
+        show.inputs[row_at(show, 30)].lifecycle.closed = true
+        show.inputs[0].lifecycle.paused = false
+        let shown = live.frames[0].frame.data[0]
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        receive(mut live.feeds[0], show, 4, mut live.frames, mut blocks, mut steps)?
+        assert blocks.len() == 1 && live.frames[0].frame.data[0] == shown
+        show.inputs[0].lifecycle.paused = true
+        receive(mut live.feeds[0], show, 4, mut live.frames, mut blocks, mut steps)?
+        assert blocks.len() == 1 && live.feeds[0].paused && ReaderLog.opened() == 1
+    }
+}
+
+test "virtual alias: a camera is acquired once and survives a pause or freeze of its own row" {
+    provide { std.sys.MemFs } {
+        let project = test_camera_project(true)?
+        let show = freemix.engine.from_project(project)?
+        add_alias(mut show, 30, 1)
+        let live = new_media()
+        write_camera("\trgba=FF0000FF")?
+        prepare_cameras(mut live, project, test_camera_config(), native_canvas(project)?)?
+        bind_pictures(mut live, show)
+        assert test_camera_tick(mut live, show, 0).state == "playing" && state_of(live, 30) == "playing"
+        show.inputs[0].lifecycle.paused = true
+        write_camera("\trgba=0000FFFF")?
+        let held = test_camera_tick(mut live, show, 200)
+        assert held.state == "playing" && held.generation == 1 && live.frames[0].frame.data[2] == 255
+        show.inputs[0].lifecycle.paused = false
+        show.inputs[0].frozen = true
+        write_camera("\trgba=00FF00FF")?
+        let _ = test_camera_tick(mut live, show, 400)
+        assert live.frames.len() == 1 && live.frames[0].frame.data[1] == 255
+        std.sys.Fs.write_atomic("cameras.tsv", b"")?
+        assert test_camera_tick(mut live, show, 600).fault == .Some("unplugged")
+        let inputs = describe_media(live).inputs
+        assert input_issue(inputs, 30) is .Some(issue) && issue.input.value == 30 && issue.reason == .Some(.DeviceUnavailable)
+        assert !std.json.encode(inputs[1]).contains("Private") && inputs[1].capture.is_none()
+        show.inputs[0].lifecycle.paused = true
+        show.inputs[row_at(show, 30)].lifecycle.paused = true
+        assert test_camera_tick(mut live, show, 800).state == "paused"
+        assert live.cameras.tracks.len() == 1
+    }
+}
+
+test "virtual alias: catalogue rows open no provider and follow the availability of their source" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        p.inputs[2].kind = .Media { asset_uri: "asset://private.mov", playback: freemix.model.MediaPlaybackSettings {} }
+        let show = freemix.engine.from_project(p)?
+        let source = show.inputs[2].id.value
+        add_alias(mut show, 30, source)
+        add_alias(mut show, 31, 30)
+        add_alias(mut show, 32, 1)
+        let live = test_roster(p)?
+        admit_edits(mut live, mut show, p)
+        let waiting = describe_media(live).inputs
+        for id in [source, 30, 31] {
+            assert input_issue(waiting, id) is .Some(issue) && issue.reason.is_none()
+        }
+        assert input_issue(waiting, 32).is_none()
+        let job = pending_request()?
+        assert job.ticket.input.value == source
+        assert InputQueue.finish(complete_preparation(job))
+        admit_edits(mut live, mut show, p)
+        // Only the movie was ever asked for.
+        assert InputQueue.idle() && live.inactive_inputs.len() == 1 && live.feeds.is_empty()
+        for owner in live.roster.owners { assert owner.input.value < 30 }
+        let report = describe_media(live)
+        for id in [source, 30, 31] {
+            assert input_issue(report.inputs, id) is .Some(issue) && issue.reason == .Some(.SourceMissing)
+        }
+        assert !std.json.encode(report).contains("private")
+        // Closing a link leaves the source's own line alone.
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: aid(31), closed: true } })
+        admit_edits(mut live, mut show, p)
+        assert state_of(live, 31) == "none" && state_of(live, 30) == "failed"
+    }
+}
+
+test "virtual alias: stinger slots naming a movie and its alias share one clip under the movie" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        p.inputs[2].kind = .Media { asset_uri: "asset://wipe.mov", playback: freemix.model.MediaPlaybackSettings {} }
+        let show = freemix.engine.from_project(p)?
+        let source = show.inputs[2].id
+        add_alias(mut show, 30, source.value)
+        add_alias(mut show, 31, 30)
+        show.inputs[2].lifecycle.paused = true
+        for (slot, input) in [(0u64, aid(31)), (1, source)] {
+            show.switcher.stingers[slot].descriptor = .Some(freemix.switcher.StingerDescriptor {
+                media_input: input, cut_point_frames: 1, audio_policy: .StingerOnly, preload: true, missing_media_fallback: .Cut })
+        }
+        std.sys.Fs.make_dir_all("show/assets")?
+        std.sys.Fs.write_atomic("show/assets/wipe.mov", b"sample")?
+        let live = test_roster(p)?
+        admit_edits(mut live, mut show, p)
+        let job = pending_request()?
+        let binding = MovieBinding { path: "show/assets/wipe.mov", root: "show", uri: "asset://wipe.mov", canvas: job.canvas,
+            original: .Some(std.sys.Fs.lstat("show/assets/wipe.mov")?) }
+        let info = freemix.codec.parse_probe("{\"format\":{\"format_name\":\"mov\",\"duration\":\"1\"},\"streams\":[{\"index\":0,\"codec_type\":\"video\",\"avg_frame_rate\":\"30/1\",\"disposition\":{\"default\":1,\"attached_pic\":0}}]}", 4)?
+        assert InputQueue.finish(InputResult { ticket: job.ticket, result: .Ok(.Movie { binding, info }) })
+        admit_edits(mut live, mut show, p)
+        // The held movie starts running, because its aliases are.
+        assert live.feeds.len() == 1 && !live.feeds[0].paused
+        reconcile_stingers(mut live, show)
+        reconcile_stingers(mut live, show)
+        assert live.stingers.loads.len() == 1 && live.stingers.loads[0].input == source
+        assert live.stingers.loads[0].report.state == "loading" && freemix.live_source.Sources.list().len() == 2
+        assert !stinger_available(live, show, p, aid(31))
+        close_clip_reader(mut live.stingers.loads[0])
+        live.stingers.loads[0].report.state = "failed"
+        retry_stinger(mut live.stingers, 31)
+        assert live.stingers.loads[0].report.state == "queued" && live.stingers.loads[0].report.input == source.value
+        live.stingers.loads[0].report.state = "ready"
+        assert stinger_available(live, show, p, aid(31)) && stinger_available(live, show, p, source)
+        show.inputs[row_at(show, 30)].lifecycle.closed = true
+        assert !stinger_available(live, show, p, aid(31)) && stinger_available(live, show, p, source)
+        // The slot naming the movie still wants the clip; without it, it goes.
+        reconcile_stingers(mut live, show)
+        assert live.stingers.loads.len() == 1
+        show.switcher.stingers[1].descriptor = .None
+        reconcile_stingers(mut live, show)
+        assert live.stingers.loads.is_empty() && freemix.live_source.Sources.list().len() == 1
+    }
+}

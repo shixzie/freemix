@@ -28,7 +28,7 @@ pub fn LiveAudio.source_samples(a: LiveAudio, show: freemix.engine.ShowState, in
         a.channels[i].generation != show.inputs[i].generation ||
         !same_source(a.channels[i], show, i) { fail RenderError.Topology }
     if !sounding(show, i) { return zeros(n) }
-    let heard = show.inputs[a.channels[i].source].id
+    let heard = a.channels[i].heard
     for block in sources {
         if block.input == heard {
             if block.samples.len() != n { fail RenderError.Source { input } }
@@ -90,9 +90,9 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     solo
 }
 
-priv fn send(mut mixes: Vec<Mix>, id: freemix.types.InputId, bus: u64, block: [f32], l: f32, r: f32) {
+priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, bus: u64, block: [f32], l: f32, r: f32) {
     for mix in mut mixes {
-        if mix.minus == .Some(id) { continue }
+        if mix.minus == .Some(heard) { continue }
         freemix.audio.mix_accumulate_stereo_at(block, l, r, mut mix.samples, bus * block.len())
     }
 }
@@ -135,14 +135,14 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     if audible { ch.stereo = peaks }
     ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
     if strip.master_send && audible {
-        send(mut mixes, ch.id, 0, scratch, 1.0, 1.0)
+        send(mut mixes, ch.heard, 0, scratch, 1.0, 1.0)
     }
     for j in 0..strip.aux_sends.len() {
         let s = strip.aux_sends[j]
         if !s.enabled { continue }
         let g = linear(s.level_millidb)
-        if s.pre_fader { send(mut mixes, ch.id, j+1, block, g, g) }
-        else { send(mut mixes, ch.id, j+1, scratch, g, g) }
+        if s.pre_fader { send(mut mixes, ch.heard, j+1, block, g, g) }
+        else { send(mut mixes, ch.heard, j+1, scratch, g, g) }
     }
 }
 
@@ -197,7 +197,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     for i in 0..BANK { a.bank.state[i] = 0 }
     a.bank.paths = freemix.switcher.mix_paths(show.switcher)
     sync_lanes(mut a.lanes, a.output_lanes, show, a.mixes, a.block.len())
-    for lane in mut a.lanes { route_lane(mut lane, mut a.bank, show, a.mixes, n) }
+    for lane in mut a.lanes { route_lane(mut lane, mut a.bank, show, a.mixes, a.channels, n) }
     let main = freemix.switcher.mix_index(show.switcher, 1)
     if a.afv && main is .Some(row) { resolve_mix(mut a.bank, show, row) }
     for k in 0..a.channels.len() {

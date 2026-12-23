@@ -26,6 +26,7 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
     let inputs = live.feeds.map { feed => feed.status.clone() }
     for status in live.inactive_inputs { inputs.push(status.clone()) }
     for camera in live.cameras.tracks { inputs.push(camera.status.clone()) }
+    alias_statuses(live.roster.aliases, mut inputs)
     MediaStatus {
         native: live.native, frame: live.meters.frame,
         inputs: move inputs,
@@ -174,7 +175,7 @@ priv fn clear_picture(mut frames: Vec<freemix.render.SourceFrame>, id: u64) {
 /// A hold at the out point must retain the last picture actually delivered.
 priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, input: freemix.engine.ShowInput, mut steps: Vec<MediaStep>)
     needs { freemix.live_source.Sources } fails { freemix.live_source.SourceError } {
-    let pause = input.lifecycle.paused
+    let pause = !freemix.live_video.acquisition_needed(show, input.id)
     if show.media_index(feed.id) is .Some(i) {
         let slot = show.media[i]
         if input.playback is .Some(settings) && reload_movie(mut feed, slot, settings, pause, mut steps)? { return }
@@ -287,13 +288,16 @@ priv fn receive(
         if feed.video { clear_picture(mut frames, id.value) }
         return
     }
+    // Pausing the row holds its picture and strip in the renderers. Only when
+    // no alias is running either does the reader itself stop.
+    let paused = !freemix.live_video.acquisition_needed(show, id)
     if feed.list is .None { sync_reader(mut feed, show, input, mut delivered)? }
     if feed.hold {
         feed.status.state = "ended"
         return
     }
     let block = if feed.list.take() is .Some(reader) {
-        let result = try list_block(mut reader, mut feed, show, input.lifecycle.paused, samples, frames.view_of(), mut delivered)
+        let result = try list_block(mut reader, mut feed, show, paused, samples, frames.view_of(), mut delivered)
         feed.list = .Some(move reader)
         match result {
             .Ok(value) => value,
@@ -322,7 +326,7 @@ priv fn receive(
             feed.status.state = "waiting"
         }
     }
-    if input.lifecycle.paused {
+    if paused {
         // Sources.read can return the next buffered picture while stopped.
         // Hold the one already on screen, including the exact delay queue.
         if feed.video && !input.frozen && !(frames.any { f => f.input == id.value }) &&
@@ -332,7 +336,7 @@ priv fn receive(
     if block.audio.take() is .Some(data) {
         audio.push(freemix.live_audio.SourceBlock { input: id, samples: move data })
     }
-    if !feed.video || input.frozen { return }
+    if !feed.video || freezes_slot(show, input) { return }
     if block.image.take() is .Some(picture) {
         deliver_picture(mut feed.queue, mut frames, input, move picture)?
     } else if feed.loss_slate && feed.status.fault is .Some(_) {

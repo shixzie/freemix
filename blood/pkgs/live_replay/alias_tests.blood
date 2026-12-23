@@ -1,0 +1,47 @@
+namespace freemix.live_replay
+
+test "virtual alias: a held or frozen deck keeps supplying its running aliases only" {
+    let show = freemix.engine.ShowState.demo()
+    let input = show.inputs[0].id
+    show.inputs[0].source = .Replay
+    let row = freemix.engine.ShowInput.initial(freemix.types.InputId { value: 30 }, "Alias", .Bars)
+    row.saved_kind = .Some(.Alias { target: input, crop: .None, effects: [], opacity: 255, mask: .None })
+    show.inputs.push(move row)
+    let last = show.inputs.len() - 1
+    let format = freemix.model.default_video_format()
+    let deck = MonitorDeck { input: .Some(input) }
+    let frames: Vec<freemix.render.SourceFrame> = []
+    let lost = 0u64
+    let position = DeckPosition { event: .Some(freemix.replay.EventId { value: 1 }), playing: true }
+    // Deck held, deck frozen, alias held, then whether sound and picture move.
+    let red = 0u8
+    for (held, frozen, idle, sound, picture) in [
+        (true, false, false, true, true), (false, true, false, true, true),
+        (true, false, true, false, false), (false, false, true, true, true),
+    ] {
+        show.inputs[0].lifecycle.paused = held
+        show.inputs[0].frozen = frozen
+        show.inputs[last].lifecycle.paused = idle
+        red += 40
+        let image = blank_deck(format)
+        image.data[0] = red
+        let blocks: Vec<freemix.live_audio.SourceBlock> = []
+        assert mirror(mut deck, image, [0.5f32, 0.5], show, mut frames, mut blocks)
+        assert blocks.len() == (if sound { 1u64 } else { 0u64 })
+        assert (deck_red(frames, input.value) == red) == picture
+        let audio = [0.25f32; 8].to_vec()
+        let output = ReplayOutput { event: freemix.replay.EventId { value: 1 }, position_ns: 0, picture: .None,
+            audio: move audio, moving: true, lost_samples: 0 }
+        blocks.clear()
+        present_deck(mut deck, position, .Some(move output), show, format, 4, mut frames, mut blocks, mut lost)
+        assert blocks.len() == (if sound { 1u64 } else { 0u64 })
+        for block in blocks { assert block.input == input && block.samples == [0.25f32; 8].to_vec() }
+        assert frames.len() == 1
+    }
+    show.inputs[last].lifecycle = freemix.model.InputLifecycle {}
+    show.inputs[0].lifecycle.closed = true
+    let blocks: Vec<freemix.live_audio.SourceBlock> = []
+    assert !mirror(mut deck, blank_deck(format), [0.5f32, 0.5], show, mut frames, mut blocks)
+    present_deck(mut deck, position, .None, show, format, 4, mut frames, mut blocks, mut lost)
+    assert blocks.is_empty() && lost == 0
+}

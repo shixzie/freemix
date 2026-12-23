@@ -14,6 +14,7 @@ priv struct InputRoster {
     grants: Vec<BoundGrant> = []
     stills: Vec<freemix.types.InputId> = []
     fonts: Vec<FontAsset> = []
+    aliases: Vec<AliasBinding> = []
 }
 
 /// The only engine-side state an activation can install. Feedback is
@@ -92,10 +93,11 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
     -> bool needs { freemix.live_source.Sources, freemix.devices.Displays } fails { MediaError } {
     let id = row.id
     if ticket.input != id || !owns_input(show, ticket) { fail input_error(id, "source no longer active") }
-    if row.kind is .Color | .Simulated { .. } | .Scene { .. } { return false }
+    // An alias reads its target's provider and never opens one.
+    if row.kind is .Color | .Simulated { .. } | .Scene { .. } | .Alias { .. } { return false }
     if row.kind is .Title { .. } && show.title_index(id).is_some() { return false }
     let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown source") }
-    let paused = show.inputs[i].lifecycle.paused
+    let paused = !freemix.live_video.acquisition_needed(show, id)
     let granted = grant_index(live.roster, row)
     if row.kind is .Device { .. } | .SystemAudio { .. } | .ScreenCapture { .. } | .NetworkStream { .. } {
         if granted.is_none() { fail input_error(id, "missing runtime grant") }
@@ -148,6 +150,8 @@ priv fn bind_pictures(mut live: MediaState, show: freemix.engine.ShowState) {
         if show.title_index(owner.input).is_none() { providers.push(owner.input) }
     }
     live.video.bind_providers(move providers)
+    live.roster.aliases = alias_bindings(show)
+    live.stingers.aliases = live.roster.aliases.clone()
 }
 
 priv fn install_fonts(mut live: MediaState, id: freemix.types.InputId, move set: AssetSet) fails { MediaError } {
@@ -173,7 +177,7 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
     let .Some(i) = show.input_index(id) else { fail input_error(id, "unknown input") }
     let .Some(canvas) = live.roster.canvas else { fail input_error(id, "missing canvas") }
     let .Some(row) = project.input(id) else { fail input_error(id, "unknown input") }
-    let paused = show.inputs[i].lifecycle.paused
+    let paused = !freemix.live_video.acquisition_needed(show, id)
     match prepared {
         .Movie { binding, info } => {
             let .Media { asset_uri } = show.inputs[i].source else { fail input_error(id, "expected movie") }

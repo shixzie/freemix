@@ -138,3 +138,58 @@ test "virtual alias: a stinger on an alias plays the target's clip from its star
     let _ = a.render_with_stingers(show, [], [track])?
     assert near(a.master()[0], 0.5)
 }
+
+test "virtual alias: mix-minus removes the source from every strip, bus and followed mix, whichever row it names" {
+    for named in [1u64, 30, 31] {
+        let show = alias_show()
+        for row in mut show.inputs { row.strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, pre_fader: row.id.value == 30 } }
+        show.switcher.mixes[0].program = .Input(iid(2))
+        show.switcher.mixes.push(secondary(2, .Input(iid(31))))
+        show.switcher.mixes.push(secondary(3, .Mix(2)))
+        let follow = freemix.model.LogicalAudioMap.FollowVideo
+        let p = routed([(.Program, .Master), (.Mix { number: 2 }, follow), (.Mix { number: 3 }, follow), (.Input { input: iid(30) }, follow)])
+        for i in 1..=4 {
+            p.output_mix_minus.push(freemix.model.OutputMixMinus { output: oid(i), input: iid(named) })
+        }
+        for i in 11..=12 { p.outputs.push(freemix.model.Output { id: oid(i) }) }
+        p.output_aux_buses = [
+            freemix.model.OutputAuxAssignment { output: oid(11), bus: freemix.model.AuxBusNumber(1) },
+            freemix.model.OutputAuxAssignment { output: oid(12), bus: freemix.model.AuxBusNumber(1) },
+        ]
+        p.output_mix_minus.push(freemix.model.OutputMixMinus { output: oid(11), input: iid(named) })
+        let a = LiveAudio.new(p, show)?
+        // The taps of a nested mix read the block before.
+        for _ in 0..3 {
+            show.current_frame += 1
+            let _ = a.render(show, [constant(1, 0.25), constant(2, 0.125)])?
+        }
+        assert near(a.master()[0], 0.875)
+        assert a.mix_peaks(3) is .Some(peaks) && near(peaks.left, 0.25)
+        assert all_near(left(a, 1), [0.125f32; 4]) && all_near(left(a, 11), [0.125f32; 4])
+        assert all_near(left(a, 12), [0.875f32; 4])
+        for id in 2..=4 { assert all_near(left(a, id), [0.0f32; 4]) }
+        // Two outputs naming different rows of one source share the exclusion.
+        p.output_mix_minus[0].input = iid(30)
+        a = a.rebuild(p, show)?
+        let _ = a.render(show, [constant(1, 0.25), constant(2, 0.125)])?
+        assert all_near(left(a, 1), [0.125f32; 4])
+    }
+}
+
+test "virtual alias: mix-minus also removes a stinger clip taken through another row" {
+    for (clip, named) in [(30u64, 1u64), (1, 31), (31, 30)] {
+        let show = alias_show()
+        show.inputs[row_of(show, 1)].source = .Media { asset_uri: "asset://wipe.mov" }
+        for row in mut show.inputs { row.strip.muted = true }
+        show.switcher.stingers[0].descriptor = .Some(freemix.switcher.StingerDescriptor {
+            media_input: iid(clip), cut_point_frames: 1, audio_policy: .StingerOnly, preload: true, missing_media_fallback: .Cut })
+        show.switcher.mixes[0].transition = .Some(
+            freemix.switcher.TransitionRun.for_mix(.Stinger { slot: 1 }, .Input(iid(2)), .Input(iid(3)), 3))
+        let p = routed([(.Program, .Master), (.Program, .Master)])
+        p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(2), input: iid(named) }]
+        let a = LiveAudio.new(p, show)?
+        let track = StingerSound { input: iid(1), samples: [0.5f32; 16].to_vec() }
+        let _ = a.render_with_stingers(show, [], [track])?
+        assert all_near(left(a, 1), [0.5f32; 4]) && all_near(left(a, 2), [0.0f32; 4])
+    }
+}

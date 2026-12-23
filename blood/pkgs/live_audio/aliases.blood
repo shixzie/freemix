@@ -37,3 +37,9 @@ priv fn same_source(ch: Channel, show: freemix.engine.ShowState, i: u64) -> bool
     sound_source(show, i) is .Some(tap) && tap.row == ch.source &&
         show.inputs[tap.row].generation == ch.source_generation
 }
+
+/// Mix-minus works on what is heard, not on the strip that was named.
+priv fn physical(channels: [Channel], id: freemix.types.InputId) -> freemix.types.InputId {
+    for ch in channels { if ch.id == id { return ch.heard } }
+    id
+}

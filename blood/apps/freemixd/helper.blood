@@ -236,7 +236,7 @@ priv fn helper_tick(
             reconcile_mic(mut source, mut host, show.frame_rate, track.status.generation, now)
         }
         let frame = camera_block(mut track, mut source, mut audio, samples, now)
-        publish_camera(mut track, show.inputs[i], format, mut frames, move frame)
+        publish_camera(mut track, show, i, format, mut frames, move frame)
         track.helper = .Some(move source)
     }
     cameras.helper = .Some(move host)

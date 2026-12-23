@@ -36,6 +36,14 @@ pub fn acquired_input(show: freemix.engine.ShowState, input: freemix.types.Input
     .Some(show.inputs[source.row].id)
 }
 
+/// As `acquired_input`, but None as well when any link of the chain is closed:
+/// there is then nothing to show, whatever the provider is doing.
+pub fn open_source(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Option<freemix.types.InputId> {
+    let .Some(i) = show.input_index(input) else { return .None }
+    let .Ok(source) = (try acquisition(show, i)) else { return .None }
+    if source.closed { .None } else { .Some(show.inputs[source.row].id) }
+}
+
 priv fn has_alias(show: freemix.engine.ShowState, row: u64, running: bool) -> bool {
     for i in 0..show.inputs.len() {
         if !is_alias(show.inputs[i]) || (running && show.inputs[i].lifecycle.paused) { continue }

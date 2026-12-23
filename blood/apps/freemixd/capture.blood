@@ -200,8 +200,9 @@ priv fn camera_input(mut track: Camera, show: freemix.engine.ShowState, mut fram
     if show.input_index(id) is .Some(i) {
         let input = show.inputs[i]
         if !input.lifecycle.closed && input.source is .Device { stable_key } && stable_key == track.supervisor.key {
-            track.supervisor.set_closed(input.lifecycle.paused)
-            if !input.lifecycle.paused { return .Some(i) }
+            let needed = freemix.live_video.acquisition_needed(show, id)
+            track.supervisor.set_closed(!needed)
+            if needed { return .Some(i) }
             track.queue.pending.clear()
             camera_health(mut track, false)
             track.status.state = "paused"
@@ -215,9 +216,10 @@ priv fn camera_input(mut track: Camera, show: freemix.engine.ShowState, mut fram
     .None
 }
 
-priv fn publish_camera(mut track: Camera, input: freemix.engine.ShowInput, format: freemix.types.VideoFormat,
+priv fn publish_camera(mut track: Camera, show: freemix.engine.ShowState, index: u64, format: freemix.types.VideoFormat,
     mut frames: Vec<freemix.render.SourceFrame>, move frame: Option<freemix.types.RawVideo>) {
-    if input.frozen {
+    let input = show.inputs[index]
+    if freezes_slot(show, input) {
         track.queue.pending.clear()
         return
     }
@@ -246,7 +248,7 @@ priv fn capture_tick(
     for track in mut cameras.tracks {
         let .Some(i) = camera_input(mut track, show, mut frames) else { continue }
         let frame = diagnostic_frame(mut track, diagnostic, now_ms, format)
-        publish_camera(mut track, show.inputs[i], format, mut frames, move frame)
+        publish_camera(mut track, show, i, format, mut frames, move frame)
     }
     cameras.diagnostic = .Some(move diagnostic)
 }

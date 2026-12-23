@@ -29,6 +29,8 @@ priv struct StingerLoad {
 priv struct StingerPool {
     loads: Vec<StingerLoad> = []
     tracks: Vec<freemix.live_audio.StingerSound> = []
+    /// A slot may name an alias; its clip is loaded under the source.
+    aliases: Vec<AliasBinding> = []
     bytes: u64 = 0
     generation: u64 = 0
 }
@@ -57,7 +59,8 @@ priv fn settle_cached_stingers(mut core: freemix.control.ControlCore, live: Medi
 }
 
 priv fn stinger_available(live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
-    input: freemix.types.InputId) -> bool {
+    named: freemix.types.InputId) -> bool {
+    let .Some(input) = freemix.live_video.open_source(show, named) else { return false }
     let .Some(i) = show.input_index(input) else { return false }
     if show.inputs[i].lifecycle.closed { return false }
     match show.inputs[i].source {
@@ -103,7 +106,7 @@ priv fn requested_movie(show: freemix.engine.ShowState, input: freemix.types.Inp
     let .Some(settings) = show.inputs[row].playback else { return .None }
     if settings.is_growing() || show.media_list_index(input).is_some() { return .None }
     for slot in show.switcher.stingers {
-        if slot.descriptor is .Some(d) && d.media_input == input && d.preload {
+        if slot.descriptor is .Some(d) && d.preload && freemix.live_video.open_source(show, d.media_input) == .Some(input) {
             return .Some(freemix.engine.stinger_settings(settings))
         }
     }
@@ -132,7 +135,11 @@ priv fn close_stingers(mut pool: StingerPool, mut cache: freemix.live_video.Cach
 
 /// A new explicit preload retries a failed reader once. An idempotent
 /// replay, unrelated command or repeated tick never starts a decoder.
-priv fn retry_stinger(mut pool: StingerPool, input: u64) {
+priv fn retry_stinger(mut pool: StingerPool, named: u64) {
+    let input = named
+    for alias in pool.aliases {
+        if alias.input.value == named && alias.source is .Some(source) { input = source.value }
+    }
     for clip in mut pool.loads {
         if clip.input.value != input || clip.report.state != "failed" { continue }
         pool.generation = pool.generation.wrapping_add(1)
@@ -181,7 +188,7 @@ priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState)
     for slot in show.switcher.stingers {
         let .Some(desc) = slot.descriptor else { continue }
         if !desc.preload { continue }
-        let input = desc.media_input
+        let .Some(input) = freemix.live_video.open_source(show, desc.media_input) else { continue }
         if (live.stingers.loads.any { clip => clip.input == input }) { continue }
         let .Some(settings) = requested_movie(show, input) else { continue }
         let .Some(row) = show.input_index(input) else { continue }

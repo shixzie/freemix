@@ -65,7 +65,7 @@ priv fn clip_cues(a: LiveAudio, show: freemix.engine.ShowState, tracks: [Stinger
             // Direct callers may supply a test generator via its ordinary strip.
             continue
         }
-        cues[mix.number.to_u64()] = .Some(ClipCue { input, track, tone, first, solo: desc.audio_policy == .StingerOnly })
+        cues[mix.number.to_u64()] = .Some(ClipCue { input: owner, track, tone, first, solo: desc.audio_policy == .StingerOnly })
     }
     cues
 }
