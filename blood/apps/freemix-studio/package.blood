@@ -23,6 +23,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "pthread_main_np", "readpassphrase", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop",
+            "NSView", "setToolTip:",
             "objc_release", "sel_registerName", "NSApplication", "NSWindow", "NSString", "NSTextField",
             "NSSecureTextField", "NSButton", "NSPopUpButton", "NSMutableArray", "NSMenu", "NSMenuItem", "NSDate",
             "NSFont", "NSColor", "NSDictionary", "alloc", "autorelease", "initWithBytes:length:encoding:",

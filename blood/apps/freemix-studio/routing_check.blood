@@ -1,0 +1,86 @@
+namespace freemix_studio_main
+
+// Exercise real popup menus and buttons without touching the live session.
+// The checks run only when an offscreen snapshot is requested.
+priv fn check_routes() -> bool needs { OutputKit } fails { OutputsError } {
+    let b = build_board()?
+    defer {
+        OutputKit.close(b.win)
+        OutputKit.release(b.win)
+    }
+    let view = freemix.studio_admin.OutputView {
+        online: true, can_inspect: true, revision: 5, role: "admin", show: "Test",
+        outputs: [freemix.studio_admin.OutputChoice { id: 4294967340, name: "Broadcast" }],
+        mix_numbers: [1, 2], audio_buses: [freemix.studio_admin.OutputChoice { id: 5000000000, name: "Remote" }],
+    }
+    let mode = freemix.protocol.DisplayMode { width: 1920, height: 1080, refresh_millihertz: 59940 }
+    let screen = freemix.protocol.DisplayInventoryEntry {
+        id: "screen-test", name: "Green Room", x: 123, y: 0, current_mode: mode, modes: [mode], hdr_capability: .Sdr,
+    }
+    let info = freemix.protocol.DisplayInventory {
+        presenter: true, error: .None, displays: [screen.clone()],
+        settings: .Some(freemix.protocol.DisplaySettings { revision: 5, saved: [], overridden: false }),
+    }
+    paint_board(mut b, view, 0)
+    OutputKit.click(b.pages, .None)
+    let _ = take_input(mut b, view, 1)
+    if !b.routing || OutputKit.visible(b.win) { return false }
+    paint_board(mut b, view, 2, .Some(info.clone()))
+    OutputKit.choose(b.panel.routes.slot, 3)
+    OutputKit.choose(b.panel.screens.slot, 1)
+    paint_board(mut b, view, 3, .Some(info.clone()))
+    pick_value(b.panel.routes.source, "grid")
+    pick_value(b.panel.routes.audio, "bus:5000000000")
+    pick_value(b.panel.routes.overlays, "channels")
+    OutputKit.set_text(b.panel.routes.channels, words("2,8"))
+    OutputKit.set_text(b.panel.routes.cells, words("program,output:4"))
+    paint_board(mut b, view, 4, .Some(info.clone()))
+    if OutputKit.enabled(b.panel.routes.edit.save) { return false }
+    OutputKit.set_text(b.panel.routes.cells, words("preview,mix:2"))
+    paint_board(mut b, view, 5, .Some(info.clone()))
+    OutputKit.click(b.panel.routes.edit.save, .None)
+    let logical = take_input(mut b, view, 6)
+    if logical.actions.len() != 1 { return false }
+    let .Route { slot, config: .Some(c), revision: 5 } = logical.actions[0] else { return false }
+    if slot.number != 4 || c.output.value != 4294967340 || freemix.routing.source_text(c.source) != "grid:preview,mix:2"
+        || freemix.routing.audio_text(c.audio) != "bus:5000000000" || freemix.routing.overlays_text(c.overlays) != "channels:2,8" {
+        return false
+    }
+    pick_value(b.panel.screens.mode, freemix.protocol.ModeRequest.Exact(mode))
+    pick_value(b.panel.screens.source, freemix.protocol.DisplayOutputSource.Preview)
+    pick_value(b.panel.screens.hdr, freemix.protocol.HdrRequest.Auto)
+    pick_value(b.panel.screens.scaling, freemix.types.OutputScaling.OneToOne)
+    // Unplug just before the click; the selection must not jump to another monitor.
+    info.displays[0].id = "other"
+    info.displays[0].name = "Other"
+    paint_board(mut b, view, 7, .Some(info.clone()))
+    OutputKit.click(b.panel.screens.edit.save, .None)
+    let physical = take_input(mut b, view, 8)
+    if physical.actions.len() != 1 { return false }
+    let .Display { slot: .Secondary, config: .Some(d), revision: 5 } = physical.actions[0] else { return false }
+    if d.source != .Preview || d.mode != .Exact(mode) || d.hdr != .Auto || d.scaling != .OneToOne
+        || (d.display != .IdOrName { id: screen.id.clone(), name: screen.name.clone() }) { return false }
+    let binding = freemix.protocol.DisplayBinding { slot: .Secondary, config: d.clone() }
+    view.revision = 6
+    view.displays.push(binding.route())
+    info.settings = .Some(freemix.protocol.DisplaySettings { revision: 6, saved: [binding], overridden: false })
+    paint_board(mut b, view, 9, .Some(info.clone()))
+    if OutputKit.enabled(b.panel.screens.edit.save) || !OutputKit.enabled(b.panel.screens.edit.clear) { return false }
+    OutputKit.click(b.panel.screens.edit.clear, .None)
+    if !take_input(mut b, view, 10).actions.is_empty() { return false }
+    paint_board(mut b, view, 11, .Some(info.clone()))
+    OutputKit.click(b.panel.screens.edit.clear, .None)
+    let remove = take_input(mut b, view, 12)
+    if remove.actions.len() != 1 || (remove.actions[0] != .Display { slot: .Secondary, config: .None, revision: 6 }) { return false }
+    view.can_inspect = false
+    view.edit_refusal = .Some("read-only")
+    paint_board(mut b, view, 13, .Some(info))
+    if !b.panel.screens.screen.values.is_empty() || b.panel.screens.detail.text.contains("Green Room")
+        || b.panel.screens.detail.text.contains("screen-test") || OutputKit.enabled(b.panel.screens.edit.clear)
+        || OutputKit.enabled(b.panel.routes.edit.save) || selected(b.panel.screens.mode) != .Some(d.mode)
+        || selected(b.panel.screens.hdr) != .Some(d.hdr) || selected(b.panel.screens.scaling) != .Some(d.scaling) { return false }
+    OutputKit.choose(b.panel.screens.slot, 0)
+    paint_board(mut b, view, 14)
+    selected(b.panel.screens.mode).is_none() && selected(b.panel.screens.source).is_none()
+        && selected(b.panel.screens.scaling).is_none() && selected(b.panel.screens.hdr).is_none()
+}

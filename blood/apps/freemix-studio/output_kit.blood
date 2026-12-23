@@ -30,6 +30,8 @@ pub extern service OutputKit {
     priv fn app_class() -> Ref;
     @objc_class("NSWindow")
     priv fn window_class() -> Ref;
+    @objc_class("NSView")
+    priv fn view_class() -> Ref;
     @objc_class("NSString")
     priv fn string_class() -> Ref;
     @objc_class("NSTextField")
@@ -160,6 +162,8 @@ pub extern service OutputKit {
     priv fn enabled(obj: Ref) -> bool;
     @objc("setHidden:")
     priv fn hide(view: Ref, flag: bool);
+    @objc("setToolTip:")
+    priv fn tip(view: Ref, hint: Ref);
     @objc("setState:")
     priv fn set_state(obj: Ref, state: i64);
     @objc("state")

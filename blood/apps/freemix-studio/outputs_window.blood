@@ -14,6 +14,7 @@ priv const TAG_UNDO: i64 = 3
 priv const TAG_REDO: i64 = 4
 priv const TAG_QUIT: i64 = 5
 priv const TAG_MINIMIZE: i64 = 6
+priv const TAG_ROUTING: i64 = 7
 priv const TAG_RECORD: i64 = 10
 priv const TAG_STREAM: i64 = 20
 // A stop must be pressed again within this time.
@@ -29,6 +30,10 @@ priv struct RunRow { priv name: TextLine, priv state: TextLine, priv button: Ref
 priv struct Board {
     priv win: Ref
     priv picks: Ref
+    priv controls: Ref
+    priv pages: Ref
+    priv routing: bool = false
+    priv panel: RoutePanel
     priv header: TextLine
     priv link: TextLine
     priv lan: TextLine
@@ -128,6 +133,12 @@ priv fn run_row(root: Ref, picks: Ref, tag: i64, top: f64) -> RunRow needs { Out
 }
 
 // Views join the window in reading order, which is also the Tab order.
+priv fn board_page(parent: Ref) -> Ref needs { OutputKit } {
+    let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.view_class()), OutputKit.bounds(parent)))
+    OutputKit.add(parent, view)
+    view
+}
+
 priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     let area = Box { x: 0.0, y: 0.0, w: OUT_W, h: OUT_H }
     // Titled, closable and minimizable.
@@ -136,16 +147,20 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     }
     OutputKit.release_on_close(win, false)
     OutputKit.title(win, words("FreeMix Studio Outputs"))
-    let root = OutputKit.content(win)
+    let parent = OutputKit.content(win)
     let picks = OutputKit.array(OutputKit.array_class())
     // Snapshots draw only the views, so the window color is a view too.
-    let backdrop = text_line(root, 0.0, 0.0, OUT_W)
-    OutputKit.frame(backdrop.view, OutputKit.bounds(root))
+    let backdrop = text_line(parent, 0.0, 0.0, OUT_W)
+    OutputKit.frame(backdrop.view, OutputKit.bounds(parent))
     OutputKit.background(backdrop.view, OutputKit.window_color(OutputKit.color_class()))
     OutputKit.fill(backdrop.view, true)
     OutputKit.spoken(backdrop.view, false)
-    let header = text_line(root, 20.0, 16.0, 640.0, true)
-    let link = text_line(root, 20.0, 38.0, 640.0)
+    let root = board_page(parent)
+    let panel = build_route_panel(board_page(parent), picks)
+    OutputKit.hide(panel.root, true)
+    let header = text_line(parent, 20.0, 12.0, 430.0, true)
+    let pages = push_button(parent, picks, "Routing & Displays", TAG_ROUTING, spot(479.0, 8.0, 187.0, 28.0))
+    let link = text_line(parent, 20.0, 38.0, 640.0)
     heading(root, 72.0, "LiveLAN")
     let lan = text_line(root, 140.0, 72.0, 520.0)
     caption(root, 98.0, "Address")
@@ -172,11 +187,22 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     let streams: Vec<RunRow> = []
     for i in 0..STREAM_ROWS { streams.push(run_row(root, picks, TAG_STREAM + i.to_i64(), 426.0 + 28.0 * i.to_f64())) }
     let more = text_line(root, 20.0, 598.0, 640.0)
-    let undo = push_button(root, picks, "Undo Show Edit", TAG_UNDO, spot(14.0, 620.0, 150.0, 28.0))
-    let redo = push_button(root, picks, "Redo Show Edit", TAG_REDO, spot(166.0, 620.0, 150.0, 28.0))
-    let note = text_line(root, 20.0, 654.0, 640.0)
+    let undo = push_button(parent, picks, "Undo Show Edit", TAG_UNDO, spot(14.0, 620.0, 150.0, 28.0))
+    let redo = push_button(parent, picks, "Redo Show Edit", TAG_REDO, spot(166.0, 620.0, 150.0, 28.0))
+    let note = text_line(parent, 20.0, 654.0, 640.0)
     Board { win, picks, header, link, lan, address, enable, source, viewers, pin, clear, hint, apply, revert,
-        recorders, streams, more, undo, redo, note }
+        recorders, streams, more, undo, redo, note, controls: root, pages, panel }
+}
+
+priv fn set_page(mut b: Board, routing: bool) needs { OutputKit } {
+    b.routing = routing
+    b.armed = 0
+    OutputKit.hide(b.controls, routing)
+    OutputKit.hide(b.panel.root, !routing)
+    OutputKit.title(b.pages, words(if routing { "Recorders & Streams" } else { "Routing & Displays" }))
+    // Leaving the page removes physical selectors from the window. The
+    // session requests a new authorized inventory when returning.
+    if !routing { forget_screens(mut b.panel) }
 }
 
 priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: Option<Ref>, tag: i64) needs { OutputKit } {
@@ -212,6 +238,8 @@ priv fn build_menus(picks: Ref) -> Ref needs { OutputKit } {
                 item(menu, "Select All", "selectAll:", "a", command, .None, 0)
             }
             _ => {
+                item(menu, "Switch Routing and Output Controls", "addObject:", "d", command, .Some(picks), TAG_ROUTING)
+                OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
                 item(menu, "Apply LiveLAN Settings", "addObject:", "s", command, .Some(picks), TAG_APPLY)
                 item(menu, "Revert LiveLAN Settings", "addObject:", "r", command, .Some(picks), TAG_REVERT)
                 for i in 0..2 {
@@ -303,9 +331,33 @@ priv fn first_reason(view: freemix.studio_admin.OutputView) -> str {
     "Role ${view.role}, revision ${view.revision}"
 }
 
-priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u64,
+    inventory: Option<freemix.protocol.DisplayInventory> = .None, problem: str = "") needs { OutputKit } {
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
-    put(mut b.link, first_reason(view))
+    if b.routing {
+        let text = if !view.online { first_reason(view) } else if view.edit_refusal is .Some(reason) {
+            "Role ${view.role}. Read-only: ${reason}"
+        } else { "Role ${view.role}, revision ${view.revision}" }
+        put(mut b.link, text)
+        paint_routes(mut b.panel, view, inventory, problem, now)
+    } else {
+        put(mut b.link, first_reason(view))
+        paint_controls(mut b, view, now)
+    }
+    OutputKit.enable(b.undo, view.online && !view.busy && view.undo_refusal is .None)
+    OutputKit.enable(b.redo, view.online && !view.busy && view.redo_refusal is .None)
+    put(mut b.note, view.note)
+    if b.tone != view.tone {
+        b.tone = view.tone
+        let color = OutputKit.color_class()
+        OutputKit.ink(b.note.view, match view.tone {
+            .Quiet => OutputKit.plain_color(color), .Good => OutputKit.green(color),
+            .Warn => OutputKit.orange(color), .Bad => OutputKit.red(color),
+        })
+    }
+}
+
+priv fn paint_controls(mut b: Board, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
     if view.online {
         list_sources(mut b, view)
         let untouched = read_draft(b) == lan_draft(b.base)
@@ -361,17 +413,6 @@ priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u6
         else if view.streams.is_empty() { "This show has no streams." }
         else if view.recorders.is_empty() { "This daemon has no recorders." } else { "" }
     put(mut b.more, extra)
-    OutputKit.enable(b.undo, view.online && view.undo_refusal is .None)
-    OutputKit.enable(b.redo, view.online && view.redo_refusal is .None)
-    put(mut b.note, view.note)
-    if b.tone != view.tone {
-        b.tone = view.tone
-        let color = OutputKit.color_class()
-        OutputKit.ink(b.note.view, match view.tone {
-            .Quiet => OutputKit.plain_color(color), .Good => OutputKit.green(color),
-            .Warn => OutputKit.orange(color), .Bad => OutputKit.red(color),
-        })
-    }
 }
 
 // Pressing Stop only arms it. The second press in time sends it.
@@ -395,6 +436,17 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
     for tag in tags {
         if tag == TAG_QUIT { out.quit = true }
         if tag == TAG_MINIMIZE { OutputKit.minimize(b.win, .None) }
+        if tag == TAG_ROUTING {
+            let to = !b.routing
+            set_page(mut b, to)
+            continue
+        }
+        if tag == TAG_UNDO && view.online && view.undo_refusal is .None { out.actions.push(.Undo) }
+        if tag == TAG_REDO && view.online && view.redo_refusal is .None { out.actions.push(.Redo) }
+        if b.routing {
+            if route_button(mut b.panel, view, tag, now) is .Some(action) { out.actions.push(move action) }
+            continue
+        }
         if tag == TAG_REVERT { load_draft(mut b, view.live_lan) }
         if !view.online { continue }
         if tag == TAG_APPLY && view.edit_refusal is .None {
@@ -407,8 +459,6 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
                 b.applied = true
             }
         }
-        if tag == TAG_UNDO && view.undo_refusal is .None { out.actions.push(.Undo) }
-        if tag == TAG_REDO && view.redo_refusal is .None { out.actions.push(.Redo) }
         if view.run_refusal is .Some(_) { continue }
         if tag >= TAG_STREAM {
             let at = (tag - TAG_STREAM).to_u64()
@@ -477,21 +527,41 @@ priv fn check_board() -> bool needs { OutputKit } fails { OutputsError } {
     !OutputKit.enabled(b.enable) && !OutputKit.enabled(b.pin) && !OutputKit.enabled(b.recorders[0].button)
 }
 
+priv enum BoardJob { Act(freemix.studio_admin.OutputAction), Routing(bool) }
+
+// Intentionally not Show: this frame can contain an editor's screen names.
+@derive(Eq)
+priv struct BoardFrame {
+    view: freemix.studio_admin.OutputView = freemix.studio_admin.OutputView {}
+    inventory: Option<freemix.protocol.DisplayInventory> = .None
+    problem: str = ""
+}
+
 priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
-    jobs: std.sync.Channel<freemix.studio_admin.OutputAction>, views: std.sync.Channel<freemix.studio_admin.OutputView>)
+    jobs: std.sync.Channel<BoardJob>, views: std.sync.Channel<BoardFrame>)
     needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     provide { freemix.client.ClientTransport.Tcp } {
         let s = freemix.studio_admin.OutputSession.new(nonce)
         defer s.close()
-        let shown = freemix.studio_admin.OutputView {}
+        let shown = BoardFrame {}
+        let routing = false
+        let inventory: Option<freemix.protocol.DisplayInventory> = .None
+        let next_request = 0u64
+        let last_requested: Option<u64> = .None
         let tick = 0u64
         loop {
             let now = std.sys.Clock.now() / 1_000_000
             s.step(target, now)
             let acted = false
             match jobs.try_recv() {
-                .Ok(action) => {
+                .Ok(.Act(action)) => {
                     let _ = s.act(action, now)
+                    acted = true
+                }
+                .Ok(.Routing(visible)) => {
+                    routing = visible
+                    inventory = .None
+                    next_request = 0
                     acted = true
                 }
                 .Err(.Closed) => return,
@@ -500,7 +570,25 @@ priv fn outputs_worker(target: freemix.studio_admin.AdminTarget, nonce: str,
             tick += 1
             if acted || tick % 5 == 0 {
                 let view = s.view()
-                if view != shown && views.try_send(view.clone()) is .Ok(_) { shown = move view }
+                let reply = s.take_inventory()
+                let problem = ""
+                if routing && view.can_inspect {
+                    if reply.is_some() { inventory = move reply }
+                    problem = s.inventory_error()
+                    if !problem.is_empty() { inventory = .None }
+                    if !s.inventory_pending() && s.settled() && (now >= next_request || last_requested != .Some(view.revision)) {
+                        let _ = s.request_inventory(now)
+                        next_request = now + 1_500
+                        last_requested = .Some(view.revision)
+                    }
+                } else {
+                    inventory = .None
+                    last_requested = .None
+                }
+                if view != shown.view || inventory != shown.inventory || problem != shown.problem {
+                    let frame = BoardFrame { view, inventory: inventory.clone(), problem }
+                    if views.try_send(frame.clone()) is .Ok(_) { shown = move frame }
+                }
             }
             std.tasks.sleep(std.time.millis(4)) catch { _ => return }
         }
@@ -516,9 +604,10 @@ priv fn capture_window(win: Ref, path: str) -> bool needs { OutputKit } {
     OutputKit.save(data, words(path), true)
 }
 
-priv fn drive_board(mut b: Board, app: Ref, offscreen: bool, jobs: std.sync.Channel<freemix.studio_admin.OutputAction>,
-    views: std.sync.Channel<freemix.studio_admin.OutputView>) -> freemix.studio_admin.OutputView needs { OutputKit, std.sys.Clock } {
-    let view = freemix.studio_admin.OutputView {}
+priv fn drive_board(mut b: Board, app: Ref, offscreen: bool, jobs: std.sync.Channel<BoardJob>,
+    views: std.sync.Channel<BoardFrame>) -> freemix.studio_admin.OutputView needs { OutputKit, std.sys.Clock } {
+    let frame = BoardFrame {}
+    let routing = false
     let mode = words("kCFRunLoopDefaultMode")
     let started = std.sys.Clock.now()
     loop {
@@ -532,25 +621,38 @@ priv fn drive_board(mut b: Board, app: Ref, offscreen: bool, jobs: std.sync.Chan
             OutputKit.send(app, event)
         }
         let now = std.sys.Clock.now()
-        let input = take_input(mut b, view, now)
-        for action in input.actions { let _ = jobs.try_send(action.clone()) }
+        let input = take_input(mut b, frame.view, now)
+        let missed = false
+        for action in input.actions {
+            if jobs.try_send(.Act(action.clone())) is .Err(_) { missed = true }
+        }
         if input.quit { break }
-        while views.try_recv() is .Ok(next) { view = move next }
-        paint_board(mut b, view, now)
+        if b.routing != routing && jobs.try_send(.Routing(b.routing)) is .Ok(_) { routing = b.routing }
+        while views.try_recv() is .Ok(next) { frame = move next }
+        if missed {
+            frame.view.note = "Control queue full. The last action was not sent."
+            frame.view.tone = .Warn
+        }
+        let view = frame.view
+        paint_board(mut b, view, now, frame.inventory, frame.problem)
         OutputKit.update(app)
         if offscreen {
-            let reported = view.online && (!view.live_lan.enabled || view.live_lan_status is .Some(_))
-                && view.recorders.all { row => row.sample is .Some(_) }
+            let reported = if b.routing {
+                view.online && (!view.can_inspect || frame.inventory.is_some() || !frame.problem.is_empty())
+            } else {
+                view.online && (!view.live_lan.enabled || view.live_lan_status is .Some(_))
+                    && view.recorders.all { row => row.sample is .Some(_) }
+            }
             let waited = now - started
             if (reported && waited > 300_000_000) || waited > 6_000_000_000 { break }
         } else if !OutputKit.visible(b.win) && !OutputKit.minimized(b.win) && !OutputKit.hidden(app) { break }
     }
-    view
+    frame.view.clone()
 }
 
 /// Shows the window until it closes. With `picture`, it stays offscreen, checks
 /// its own controls, writes the live view as a PNG and returns. Main thread only.
-pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>)
+pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Option<str>, routing: bool = false)
     needs { OutputKit, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { OutputsError } {
     if std.os.target() is .MacOs {
         if OutputKit.main_thread() == 0 { fail OutputsError.MainThreadRequired }
@@ -560,21 +662,22 @@ pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Opt
         let app = OutputKit.shared(OutputKit.app_class())
         let offscreen = picture is .Some(_)
         if offscreen {
-            if !check_board()? { fail OutputsError.CheckFailed }
+            if !check_board()? || !check_routes()? { fail OutputsError.CheckFailed }
         } else {
             let _ = OutputKit.policy(app, 0)
             OutputKit.launch(app)
         }
         let b = build_board()?
         defer OutputKit.release(b.win)
+        set_page(mut b, routing)
         if !offscreen {
             OutputKit.main_menu(app, build_menus(b.picks))
             OutputKit.center(b.win)
             OutputKit.show(b.win, .None)
             OutputKit.activate(app, true)
         }
-        let jobs = std.sync.Channel.new<freemix.studio_admin.OutputAction>(4)
-        let views = std.sync.Channel.new<freemix.studio_admin.OutputView>(2)
+        let jobs = std.sync.Channel.new<BoardJob>(4)
+        let views = std.sync.Channel.new<BoardFrame>(2)
         let saved = true
         let last = scope {
             let work = fork { outputs_worker(target, nonce.text(), jobs, views) }

@@ -1,0 +1,282 @@
+namespace freemix_studio_main
+
+// A chooser stores exact selectors rather than indices into a changing
+// inventory. Newly selected screens use the platform ID and a name fallback.
+priv struct DisplayEditor {
+    presenter: TextLine
+    signals: Vec<TextLine>
+    slot: Ref
+    screen: Picker<freemix.protocol.DisplaySelector>
+    source: Picker<freemix.protocol.DisplayOutputSource>
+    mode: Picker<freemix.protocol.ModeRequest>
+    scaling: Picker<freemix.types.OutputScaling>
+    hdr: Picker<freemix.protocol.HdrRequest>
+    detail: TextLine
+    edit: EditButtons
+    slot_loaded: Option<freemix.protocol.DisplayOutputSlot> = .None
+    saved: Option<freemix.protocol.DisplayOutputConfig> = .None
+    initial: Option<freemix.protocol.DisplayOutputConfig> = .None
+    for_screen: Option<freemix.protocol.DisplaySelector> = .None
+}
+
+priv fn build_display_editor(root: Ref, picks: Ref) -> DisplayEditor needs { OutputKit } {
+    heading(root, 332.0, "Fullscreen displays")
+    let presenter = text_line(root, 171.0, 332.0, 489.0)
+    let signals = [text_line(root, 20.0, 356.0, 640.0), text_line(root, 20.0, 377.0, 640.0)].to_vec()
+    let slot = pop_up(root, "Display slot", spot(17.0, 407.0, 125.0, 26.0))
+    OutputKit.add_choice(slot, words("Display 1"))
+    OutputKit.add_choice(slot, words("Display 2"))
+    OutputKit.tip(slot, words("Choose a fullscreen assignment. / Elegir una salida de pantalla completa."))
+    let screen = picker<freemix.protocol.DisplaySelector>(root, "Physical display",
+        "Follow the display by ID, then unique name. / Seguir la pantalla por ID y después por nombre único.", 146.0, 407.0, 517.0)
+    caption_at(root, 20.0, 444.0, 112.0, "Source")
+    let source = picker<freemix.protocol.DisplayOutputSource>(root, "Fullscreen source",
+        "Choose the signal to send to this display. / Elegir la señal que se enviará a esta pantalla.", 146.0, 440.0, 517.0)
+    caption_at(root, 20.0, 477.0, 123.0, "Mode")
+    let mode = picker<freemix.protocol.ModeRequest>(root, "Display mode",
+        "An unavailable exact mode falls back to current. / Si el modo no está disponible, se usa el actual.",
+        146.0, 473.0, 259.0)
+    let scaling = picker<freemix.types.OutputScaling>(root, "Display scaling",
+        "Fit, crop to fill, stretch or use actual pixels. / Ajustar, rellenar, estirar o usar píxeles reales.", 407.0, 473.0, 119.0)
+    fill_picker(mut scaling, [(freemix.types.OutputScaling.Fit, "Fit"), (.Fill, "Fill"), (.Stretch, "Stretch"), (.OneToOne, "1:1")].to_vec())
+    let hdr = picker<freemix.protocol.HdrRequest>(root, "HDR preference",
+        "Auto reports the available capability. Presentation is SDR. / Auto informa de la capacidad. La salida es SDR.",
+        528.0, 473.0, 135.0)
+    fill_picker(mut hdr, [(freemix.protocol.HdrRequest.Off, "HDR off"), (.Auto, "HDR auto")].to_vec())
+    let detail = text_line(root, 20.0, 510.0, 640.0)
+    let edit = edit_buttons(root, picks, "Display", SAVE_SCREEN, 539.0)
+    caption_at(root, 20.0, 584.0, 640.0, "Saved assignments need a presenter grant. Launch overrides last until the daemon restarts.")
+    DisplayEditor { presenter, signals, slot, screen, source, mode, scaling, hdr, detail, edit }
+}
+
+priv fn forget_screens(mut panel: RoutePanel) needs { OutputKit } { clear_private(mut panel.screens) }
+
+priv fn clear_private(mut e: DisplayEditor) needs { OutputKit } {
+    e.initial = .None
+    e.saved = .None
+    e.slot_loaded = .None
+    e.for_screen = .None
+    e.edit.reload_next = true
+    e.edit.armed_until = 0
+    e.edit.sent_at = .None
+    fill_picker(mut e.screen, [])
+    fill_picker(mut e.mode, [])
+    if !e.detail.text.is_empty() {
+        put(mut e.detail, "")
+        OutputKit.tip(e.detail.view, words(""))
+    }
+}
+
+priv fn screen_slot(e: DisplayEditor) -> freemix.protocol.DisplayOutputSlot needs { OutputKit } {
+    if OutputKit.chosen(e.slot) == 1 { .Secondary } else { .Primary }
+}
+
+priv fn draft_display(e: DisplayEditor) -> Option<freemix.protocol.DisplayOutputConfig> needs { OutputKit } {
+    let .Some(display) = selected(e.screen) else { return .None }
+    let .Some(source) = selected(e.source) else { return .None }
+    let .Some(mode) = selected(e.mode) else { return .None }
+    let .Some(scaling) = selected(e.scaling) else { return .None }
+    let .Some(hdr) = selected(e.hdr) else { return .None }
+    .Some(freemix.protocol.DisplayOutputConfig { display, source, mode, scaling, hdr })
+}
+
+priv fn screen_sources(view: freemix.studio_admin.OutputView) -> Vec<(freemix.protocol.DisplayOutputSource, str)> {
+    let list: Vec<(freemix.protocol.DisplayOutputSource, str)> = [(.Program, "Program"), (.Preview, "Preview")]
+    for row in view.outputs {
+        list.push((.Output(freemix.protocol.WireOutputId { value: row.id }), "Output ${row.id} · ${row.name}"))
+    }
+    for n in 1..=2 {
+        let suffix = if view.grid(n.to_u8()) is .Some(g) { " · ${g.name}" } else { " · not configured" }
+        list.push((.Multiview(n.to_u8()), "Multiview ${n}${suffix}"))
+        list.push((.Confidence(n.to_u8()), "Confidence ${n}${suffix}"))
+    }
+    list
+}
+
+priv fn screen_choices(inventory: freemix.protocol.DisplayInventory, keep: Option<freemix.protocol.DisplaySelector>)
+    -> Vec<(freemix.protocol.DisplaySelector, str)> {
+    let items: Vec<(freemix.protocol.DisplaySelector, str)> = []
+    for i in 0..inventory.displays.len() {
+        let row = inventory.displays[i]
+        let selector = freemix.protocol.DisplaySelector.IdOrName { id: row.id.clone(), name: row.name.clone() }
+        items.push((selector, "${i + 1} · ${row.name}  (${freemix.routing.mode_text(row.current_mode)})  [${row.id}]"))
+    }
+    // Retain the operator's exact choice (including saved index/name-only
+    // selectors) on unplug. Never fall through to the first other device.
+    if keep is .Some(value) && !(items.any { item => item.0 == value }) {
+        items.push((value.clone(), "Selected · ${freemix.routing.selector_text(value)}"))
+    }
+    items
+}
+
+priv fn screen_row(inventory: freemix.protocol.DisplayInventory, selector: freemix.protocol.DisplaySelector) -> Option<u64> {
+    let name = ""
+    match selector {
+        .Index(n) => return if n < inventory.displays.len() { .Some(n) } else { .None },
+        .Name(s) => name = s.clone(),
+        .Id(id) | .IdOrName { id, .. } => {
+            for i in 0..inventory.displays.len() { if inventory.displays[i].id == id { return .Some(i) } }
+            if selector is .IdOrName { name: fallback, .. } { name = fallback.clone() }
+        },
+    }
+    if name.is_empty() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..inventory.displays.len() {
+        if inventory.displays[i].name != name { continue }
+        if found.is_some() { return .None }
+        found = .Some(i)
+    }
+    found
+}
+
+priv fn screen_modes(mut e: DisplayEditor, inventory: freemix.protocol.DisplayInventory, saved: Option<freemix.protocol.ModeRequest>)
+    needs { OutputKit } {
+    let screen = selected(e.screen)
+    let keep: Option<freemix.protocol.ModeRequest> = if saved.is_some() { saved.clone() }
+        else if screen == e.for_screen { selected(e.mode) } else { .None }
+    let modes: Vec<(freemix.protocol.ModeRequest, str)> = [(.Current, "Current mode")]
+    let label = "No connected display selected"
+    if screen is .Some(key) && screen_row(inventory, key) is .Some(i) {
+        let row = inventory.displays[i]
+        label = "${row.name}    ·    ${freemix.routing.mode_text(row.current_mode)}    ·    origin ${row.x},${row.y}    ·    ${row.hdr_capability.token()}"
+        for mode in row.modes {
+            if !(modes.any { pair => pair.0 == .Exact(mode) }) {
+                modes.push((.Exact(mode), freemix.routing.mode_text(mode)))
+            }
+        }
+    }
+    if keep is .Some(.Exact(mode)) && !(modes.any { pair => pair.0 == .Exact(mode) }) {
+        modes.push((.Exact(mode), "${freemix.routing.mode_text(mode)} (saved)"))
+    }
+    fill_picker(mut e.mode, modes)
+    if keep is .Some(value) { pick_value(e.mode, value) } else { pick_value(e.mode, freemix.protocol.ModeRequest.Current) }
+    if e.detail.text != label { OutputKit.tip(e.detail.view, words(label)) }
+    put(mut e.detail, label)
+    e.for_screen = move screen
+}
+
+priv fn load_display(mut e: DisplayEditor, inventory: freemix.protocol.DisplayInventory,
+    saved: Option<freemix.protocol.DisplayOutputConfig>, revision: u64) needs { OutputKit } {
+    let slot = screen_slot(e)
+    e.slot_loaded = .Some(slot)
+    e.saved = saved.clone()
+    let selector: Option<freemix.protocol.DisplaySelector> = .None
+    if saved is .Some(row) { selector = .Some(row.display.clone()) }
+    fill_picker(mut e.screen, screen_choices(inventory, selector))
+    if saved is .Some(row) {
+        pick_value(e.screen, row.display)
+        pick_value(e.source, row.source)
+        pick_value(e.scaling, row.scaling)
+        pick_value(e.hdr, row.hdr)
+        screen_modes(mut e, inventory, .Some(row.mode))
+    } else {
+        if !e.screen.values.is_empty() {
+            OutputKit.choose(e.screen.view, if slot == .Secondary && e.screen.values.len() > 1 { 1 } else { 0 })
+        }
+        pick_value(e.source, freemix.protocol.DisplayOutputSource.Program)
+        pick_value(e.scaling, freemix.types.OutputScaling.Fit)
+        pick_value(e.hdr, freemix.protocol.HdrRequest.Off)
+        screen_modes(mut e, inventory, .Some(.Current))
+    }
+    e.initial = draft_display(e)
+    reset_edit(mut e.edit, revision)
+}
+
+priv fn public_screen(view: freemix.studio_admin.OutputView, number: u64) -> str {
+    let saved = "Unassigned"
+    for d in view.displays {
+        if d.slot.number() == number { saved = freemix.routing.route_text(d) }
+    }
+    for s in view.signals {
+        if s.slot.number() == number && view.online {
+            let state = match s.signal {
+                .Waiting(reason) => "Waiting: ${reason.token()}",
+                .Active { mode, mode_fallback, hdr, live } => {
+                    let fallback = if mode_fallback { " (fallback)" } else { "" }
+                    let picture = if live { "Live" } else { "No picture" }
+                    "${picture}    ·    ${freemix.routing.mode_text(mode)}${fallback}    ·    ${hdr.token()}"
+                },
+            }
+            let label = if s.overridden { "Override" } else { "Display" }
+            return "${label} ${number}    ${s.source.token()}    ·    ${state}"
+        }
+    }
+    "Display ${number}    ${saved}"
+}
+
+// Read-only users can still inspect the saved route. Never leave an old
+// selection, a mode from the inventory, or a previous editor's draft visible.
+priv fn show_public_route(mut e: DisplayEditor, view: freemix.studio_admin.OutputView,
+    slot: freemix.protocol.DisplayOutputSlot) needs { OutputKit } {
+    if e.slot_loaded.is_some() || !e.screen.values.is_empty() { clear_private(mut e) }
+    for d in view.displays {
+        if d.slot != slot { continue }
+        let label = match d.mode { .Current => "Current mode", .Exact(mode) => freemix.routing.mode_text(mode) }
+        fill_picker(mut e.mode, [(d.mode, label)].to_vec())
+        pick_value(e.source, d.source)
+        pick_value(e.hdr, d.hdr)
+        pick_value(e.scaling, d.scaling)
+        put(mut e.detail, "Saved display ${slot.number()}    ·    ${freemix.routing.route_text(d)}")
+        return
+    }
+    fill_picker(mut e.mode, [])
+    OutputKit.choose(e.source.view, -1)
+    OutputKit.choose(e.scaling.view, -1)
+    OutputKit.choose(e.hdr.view, -1)
+    put(mut e.detail, "No saved assignment for display ${slot.number()}")
+}
+
+priv fn paint_physical(mut e: DisplayEditor, view: freemix.studio_admin.OutputView, inventory: Option<freemix.protocol.DisplayInventory>,
+    problem: str, now: u64) needs { OutputKit } {
+    for i in 0..2 { put(mut e.signals[i], public_screen(view, i + 1)) }
+    fill_picker(mut e.source, screen_sources(view))
+    let slot = screen_slot(e)
+    let live = view.online && view.can_inspect
+    let enabled = false
+    let state = if !live { "Physical inventory restricted to graphics and admin" } else if !problem.is_empty() {
+        problem.clone()
+    } else { "Waiting for current inventory" }
+    let issue = ""
+    let tip = ""
+    if live && inventory is .Some(inv) && inv.settings is .Some(settings) && settings.revision == view.revision {
+        enabled = true
+        state = if settings.overridden { "Launch override active. Edits only change the saved slots." }
+            else if !inv.presenter { "No presenter. Assignments are saved for the next launch." }
+            else { "Presenter enabled    ·    ${inv.displays.len()} connected" }
+        if inv.error is .Some(message) { state = message.clone() }
+        let saved: Option<freemix.protocol.DisplayOutputConfig> = .None
+        for row in settings.saved { if row.slot == slot { saved = .Some(row.config.clone()) } }
+        let draft = draft_display(e)
+        if e.slot_loaded != .Some(slot) || e.edit.reload_next ||
+            (e.edit.revision != view.revision && (draft == e.initial || draft == saved ||
+                (e.edit.sent_at.is_some() && !view.busy && view.tone == .Good))) {
+            load_display(mut e, inv, saved, settings.revision)
+        } else {
+            let old = selected(e.screen)
+            fill_picker(mut e.screen, screen_choices(inv, old))
+            screen_modes(mut e, inv, .None)
+        }
+        let next = draft_display(e)
+        if next is .Some(c) {
+            for row in settings.saved {
+                if row.slot != slot && c.display.conflicts(row.config.display) { issue = "Display used by the other slot" }
+            }
+            match c.source {
+                .Multiview(n) | .Confidence(n) => if view.grid(n).is_none() { tip = "Blank until a grid is configured" },
+                _ => (),
+            }
+        } else { issue = "Choose a display" }
+        if tip.is_empty() {
+            tip = if next == saved { "Matches saved slot" } else if !inv.presenter || settings.overridden { "Save for a future launch" }
+                else { "Applies to the live display" }
+        }
+    } else {
+        if !live || inventory.is_none() { show_public_route(mut e, view, slot) }
+    }
+    put(mut e.presenter, state)
+    let editable = enabled && view.edit_refusal.is_none() && !view.busy
+    for item in [e.screen.view, e.source.view, e.mode.view, e.scaling.view, e.hdr.view] { OutputKit.enable(item, editable) }
+    let changed = draft_display(e) != e.saved
+    paint_edit(mut e.edit, view, now, enabled && e.saved.is_some(), enabled && changed, issue, tip)
+    if !enabled { put(mut e.edit.hint, if live { "Refreshing display settings" } else { "Read-only" }) }
+}

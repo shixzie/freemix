@@ -77,11 +77,17 @@ priv fn t_options(args: Vec<str>) -> StudioCliOptions fails { StudioUsageError }
 }
 
 test "outputs: options keep supervised and remote sessions apart" {
+    assert t_options(["--project", "a.freemix", "--routing"].to_vec())?.routing
+    let routing = t_options(["--control", "127.0.0.1:9100", "--routing-snapshot", "routing.png"].to_vec())?
+    assert routing.routing && routing.outputs_snapshot == .Some("routing.png")
     let run = t_options(["--project", "show.freemix/", "--outputs", "--live-lan-listen", "0.0.0.0:8088", "--record-program", "a.mp4"].to_vec())?
     assert run.outputs && run.project is .Some(_) && run.grants.native_media && run.grants.args.len() == 4
     assert t_options(["--control", "127.0.0.1:9100", "--once", "record", "start"].to_vec())?.once == .Some("record start")
     assert t_options(["--project", "a.freemix", "--window", "--devices"].to_vec())?.window
     for bad in [
+        ["--project", "a.freemix", "--routing", "--outputs"].to_vec(),
+        ["--project", "a.freemix", "--routing-snapshot", "a", "--outputs-snapshot", "b"].to_vec(),
+        ["--project", "a.freemix", "--routing", "--multiview"].to_vec(),
         ["--outputs"].to_vec(), ["--project", "show"].to_vec(), ["--project", "a.freemix", "--token", "x"].to_vec(),
         ["--project", "a.freemix", "--url", "http://127.0.0.1:1"].to_vec(), ["--live-lan-listen", "0.0.0.0:80"].to_vec(),
         ["--project", "a.freemix", "--record-wav"].to_vec(), ["--outputs", "--window", "--control", "127.0.0.1:1", "--token", "x"].to_vec(),

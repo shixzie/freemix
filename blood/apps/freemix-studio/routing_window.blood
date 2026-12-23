@@ -1,0 +1,324 @@
+namespace freemix_studio_main
+
+// Two editors in the Outputs window. Popup titles are never parsed for
+// identifiers: names can repeat, ports can move and IDs are full width.
+priv const SAVE_ROUTE: i64 = 50
+priv const CLEAR_ROUTE: i64 = 51
+priv const LOAD_ROUTE: i64 = 52
+priv const SAVE_SCREEN: i64 = 53
+priv const CLEAR_SCREEN: i64 = 54
+priv const LOAD_SCREEN: i64 = 55
+
+priv struct Picker<T> {
+    view: Ref
+    values: Vec<T> = []
+    titles: Vec<str> = []
+}
+
+priv fn picker<T>(root: Ref, title: str, hint: str, x: f64, top: f64, w: f64) -> Picker<T> needs { OutputKit } {
+    let view = pop_up(root, title, spot(x, top, w, 26.0))
+    OutputKit.tip(view, words(hint))
+    Picker<T> { view }
+}
+
+priv fn selected<T: Clone>(m: Picker<T>) -> Option<T> needs { OutputKit } {
+    let i = OutputKit.chosen(m.view)
+    if i < 0 { return .None }
+    m.values.get_cloned(i.to_u64())
+}
+
+priv fn pick_value<T: Eq>(m: Picker<T>, value: T) needs { OutputKit } {
+    for i in 0..m.values.len() {
+        if m.values[i] == value {
+            OutputKit.choose(m.view, i.to_i64())
+            return
+        }
+    }
+}
+
+priv fn fill_picker<T: Clone + Eq>(mut m: Picker<T>, items: Vec<(T, str)>) needs { OutputKit } {
+    if m.values.len() == items.len() {
+        let same = true
+        for i in 0..items.len() {
+            if m.values[i] != items[i].0 || m.titles[i] != items[i].1 { same = false; break }
+        }
+        if same { return }
+    }
+    let old = selected(m)
+    OutputKit.clear_choices(m.view)
+    m.values.clear()
+    m.titles.clear()
+    for row in items {
+        OutputKit.add_choice(m.view, words(row.1))
+        m.values.push(row.0.clone())
+        m.titles.push(row.1.clone())
+    }
+    if !items.is_empty() { OutputKit.choose(m.view, 0) }
+    if old is .Some(v) { pick_value(m, v) }
+}
+
+priv struct EditButtons {
+    save: Ref
+    reload: Ref
+    clear: Ref
+    hint: TextLine
+    armed_until: u64 = 0
+    reload_next: bool = true
+    sent_at: Option<u64> = .None
+    revision: u64 = 0
+}
+
+priv fn edit_buttons(root: Ref, picks: Ref, what: str, save: i64, top: f64) -> EditButtons needs { OutputKit } {
+    let apply = push_button(root, picks, "Save ${what}", save, spot(15.0, top, 131.0, 28.0))
+    let revert = push_button(root, picks, "Reload", save + 2, spot(147.0, top, 92.0, 28.0))
+    let clear = push_button(root, picks, "Clear", save + 1, spot(240.0, top, 98.0, 28.0))
+    OutputKit.speak(revert, words("Reload ${what} from show"))
+    OutputKit.speak(clear, words("Clear selected ${what}"))
+    OutputKit.tip(apply, words("Apply to this show immediately. / Aplicar a este proyecto ahora."))
+    OutputKit.tip(clear, words("Press twice to remove the assignment. / Pulsa dos veces para quitar la asignación."))
+    OutputKit.tip(revert, words("Discard unsaved changes. / Descartar cambios sin guardar."))
+    EditButtons { save: apply, reload: revert, clear, hint: text_line(root, 345.0, top + 5.0, 316.0) }
+}
+
+priv fn paint_edit(mut b: EditButtons, view: freemix.studio_admin.OutputView, now: u64, saved: bool,
+    changed: bool, issue: str, tip: str) needs { OutputKit } {
+    let stale = b.revision != view.revision
+    let editable = view.online && view.edit_refusal.is_none() && !view.busy
+    if now >= b.armed_until || !editable || stale || !saved { b.armed_until = 0 }
+    let armed = b.armed_until > 0
+    let hint = if !view.online { "Waiting for the daemon" } else if view.edit_refusal.is_some() { "Read-only" }
+        else if stale { "Show changed. Reload to edit." } else if armed { "Press Confirm to remove this assignment" }
+        else if !issue.is_empty() { issue.clone() } else { tip.clone() }
+    put(mut b.hint, hint)
+    OutputKit.enable(b.save, editable && !stale && changed && issue.is_empty())
+    OutputKit.enable(b.clear, editable && !stale && saved)
+    OutputKit.enable(b.reload, view.online && !view.busy)
+    OutputKit.title(b.clear, words(if armed { "Confirm" } else { "Clear" }))
+}
+
+priv fn reset_edit(mut b: EditButtons, revision: u64) {
+    b.armed_until = 0
+    b.revision = revision
+    b.reload_next = false
+    b.sent_at = .None
+}
+
+priv fn edit_click(mut b: EditButtons, save: bool, now: u64) -> bool needs { OutputKit } {
+    if !OutputKit.enabled(if save { b.save } else { b.clear }) { return false }
+    if !save && now >= b.armed_until {
+        b.armed_until = now + CONFIRM_NS
+        return false
+    }
+    b.armed_until = 0
+    b.sent_at = .Some(b.revision)
+    true
+}
+
+priv struct RoutePanel {
+    root: Ref
+    routes: RouteEditor
+    screens: DisplayEditor
+}
+
+priv struct RouteEditor {
+    summaries: Vec<TextLine>
+    slot: Ref
+    destination: Picker<u64>
+    source: Picker<str>
+    audio: Picker<str>
+    overlays: Picker<str>
+    cells: Ref
+    channels: Ref
+    edit: EditButtons
+    number: u8 = 0
+    saved: Option<freemix.protocol.WireLogicalOutputConfig> = .None
+    initial: Option<freemix.protocol.WireLogicalOutputConfig> = .None
+}
+
+priv fn route_field(root: Ref, name: str, help: str, x: f64, top: f64, width: f64) -> Ref needs { OutputKit } {
+    let view = OutputKit.autorelease(OutputKit.with_frame(OutputKit.alloc(OutputKit.field_class()), spot(x, top, width, 22.0)))
+    OutputKit.speak(view, words(name))
+    OutputKit.tip(view, words(help))
+    OutputKit.add(root, view)
+    view
+}
+
+priv fn caption_at(root: Ref, x: f64, top: f64, w: f64, title: str) needs { OutputKit } {
+    let line = text_line(root, x, top, w)
+    put(mut line, title)
+}
+
+priv fn build_route_panel(root: Ref, picks: Ref) -> RoutePanel needs { OutputKit } {
+    heading(root, 66.0, "Logical outputs")
+    let summaries: Vec<TextLine> = []
+    for i in 0..4 { summaries.push(text_line(root, 20.0, 88.0 + i.to_f64() * 19.0, 640.0)) }
+    let slot = pop_up(root, "Logical slot", spot(17.0, 170.0, 110.0, 26.0))
+    for i in 1..=4 { OutputKit.add_choice(slot, words("Slot ${i}")) }
+    OutputKit.tip(slot, words("Load a saved route. / Cargar una ruta guardada."))
+    let destination = picker<u64>(root, "Project output", "Destination for recorders and displays. / Destino de grabación y pantallas.",
+        130.0, 170.0, 260.0)
+    let source = picker<str>(root, "Picture source", "Video for this output. / Vídeo de esta salida.", 393.0, 170.0, 270.0)
+    caption_at(root, 20.0, 203.0, 98.0, "Grid cells")
+    let cells = route_field(root, "Grid cells in order",
+        "Up to 16: program,preview,input:2,mix:3,output:1. / Hasta 16 celdas separadas por comas.", 132.0, 201.0, 527.0)
+    caption_at(root, 20.0, 236.0, 100.0, "Audio")
+    let audio = picker<str>(root, "Audio map", "Master, follow video or a project bus. / Máster, seguir vídeo o bus.",
+        130.0, 232.0, 260.0)
+    let overlays = picker<str>(root, "Overlays", "Choose which overlays to take. / Elegir las superposiciones.",
+        393.0, 232.0, 165.0)
+    fill_picker(mut overlays, [("all", "All overlays"), ("clean", "Clean feed"), ("routed", "Routed"),
+        ("channels", "Channels")].to_vec())
+    let channels = route_field(root, "Overlay channels", "Channels 1–8, e.g. 1,3. / Canales 1–8, p. ej. 1,3.", 564.0, 234.0, 95.0)
+    caption_at(root, 20.0, 264.0, 640.0, "Grid: program,preview,input:2,mix:3,output:1    •    Channels: 1,3    •    Reload discards edits")
+    let routes = RouteEditor {
+        summaries, slot, destination, source, audio, overlays, channels, cells,
+        edit: edit_buttons(root, picks, "Route", SAVE_ROUTE, 286.0),
+    }
+    RoutePanel { root, routes, screens: build_display_editor(root, picks) }
+}
+
+priv fn route_number(e: RouteEditor) -> u8 needs { OutputKit } {
+    if OutputKit.chosen(e.slot) < 0 { 1 } else { (OutputKit.chosen(e.slot) + 1).to_u8() }
+}
+
+priv fn draft_route(e: RouteEditor) -> Option<freemix.protocol.WireLogicalOutputConfig> needs { OutputKit } {
+    let .Some(id) = selected(e.destination) else { return .None }
+    let .Some(source) = selected(e.source) else { return .None }
+    let .Some(audio) = selected(e.audio) else { return .None }
+    let .Some(policy) = selected(e.overlays) else { return .None }
+    let picture = if source == "grid" { "grid:${deck_typed(e.cells) ?? ""}" } else { source.clone() }
+    let overlays = if policy == "channels" { "channels:${deck_typed(e.channels) ?? ""}" } else { policy.clone() }
+    let .Ok(.Route { config, .. }) = (try freemix.routing.parse(["route", "set", "${e.number}", "${id}", picture,
+        "--audio", audio, "--overlays", overlays])) else { return .None }
+    config.clone()
+}
+
+priv fn load_route(mut e: RouteEditor, view: freemix.studio_admin.OutputView, number: u8,
+    saved: Option<freemix.protocol.WireLogicalOutputConfig>) needs { OutputKit } {
+    let outputs: Vec<(u64, str)> = []
+    let sources: Vec<(str, str)> = [("program", "Program"), ("preview", "Preview"), ("grid", "Grid")]
+    let buses: Vec<(str, str)> = [("master", "Master"), ("follow", "Follow video")]
+    for row in view.outputs { outputs.push((row.id, "${row.id} · ${row.name}")) }
+    for row in view.inputs { sources.push(("input:${row.id}", "Input ${row.id} · ${row.name}")) }
+    for n in view.mix_numbers { sources.push(("mix:${n}", "Mix ${n}")) }
+    for row in view.audio_buses { buses.push(("bus:${row.id}", "Bus ${row.id} · ${row.name}")) }
+    fill_picker(mut e.destination, outputs)
+    fill_picker(mut e.source, sources)
+    fill_picker(mut e.audio, buses)
+    e.number = number
+    e.saved = saved.clone()
+    let id = 0u64
+    let source = "program"
+    let audio = "master"
+    let policy = "all"
+    let cells = "program,preview"
+    let channels = "1"
+    if saved is .Some(c) {
+        id = c.output.value
+        audio = freemix.routing.audio_text(c.audio)
+        if c.source is .MultiView(grid) {
+            source = "grid"
+            let names = grid.map { row => freemix.routing.cell_text(row) }
+            cells = std.text.join(names, ",")
+        } else { source = freemix.routing.source_text(c.source) }
+        if c.overlays is .Channels(list) && !list.is_empty() {
+            policy = "channels"
+            let names = list.map { row => "${row.number}" }
+            channels = std.text.join(names, ",")
+        } else { policy = freemix.routing.overlays_text(c.overlays) }
+    } else {
+        for row in view.outputs {
+            if !(view.routes.any { c => c.output.value == row.id }) {
+                id = row.id
+                if id == number.to_u64() { break }
+            }
+        }
+    }
+    pick_value(e.destination, id)
+    pick_value(e.source, source)
+    pick_value(e.audio, audio)
+    pick_value(e.overlays, policy)
+    OutputKit.set_text(e.cells, words(cells))
+    OutputKit.set_text(e.channels, words(channels))
+    e.initial = draft_route(e)
+    reset_edit(mut e.edit, view.revision)
+}
+
+priv fn paint_logical(mut e: RouteEditor, view: freemix.studio_admin.OutputView, now: u64) needs { OutputKit } {
+    let number = route_number(e)
+    let saved: Option<freemix.protocol.WireLogicalOutputConfig> = .None
+    for i in 0..4 {
+        let n = (i + 1).to_u8()
+        let line = "${n}    Unassigned"
+        for c in view.routes {
+            if c.slot.number != n { continue }
+            if n == number { saved = .Some(c.clone()) }
+            let source = freemix.routing.source_text(c.source)
+            line = "${n}    Output ${c.output.value}    ←    ${source}    ·    ${freemix.routing.audio_text(c.audio)} audio    ·    ${freemix.routing.overlays_text(c.overlays)} overlays"
+        }
+        if line != e.summaries[i].text { OutputKit.tip(e.summaries[i].view, words(line)) }
+        put(mut e.summaries[i], line)
+    }
+    let draft = draft_route(e)
+    if view.online && (number != e.number || e.edit.reload_next ||
+        (e.edit.revision != view.revision && (draft == e.initial || saved == draft ||
+            (e.edit.sent_at.is_some() && !view.busy && view.tone == .Good)))) {
+        load_route(mut e, view, number, saved)
+        draft = e.initial.clone()
+    }
+    let editable = view.online && !view.busy && view.edit_refusal.is_none()
+    for item in [e.destination.view, e.source.view, e.audio.view, e.overlays.view] { OutputKit.enable(item, editable) }
+    OutputKit.enable(e.cells, editable && selected(e.source) == .Some("grid"))
+    OutputKit.enable(e.channels, editable && selected(e.overlays) == .Some("channels"))
+    let key = freemix.protocol.WireLogicalOutputSlot { number }
+    let used = saved.is_some() && (try freemix.protocol.edited_logical_outputs(view.routes, key, .None)).is_err()
+    let issue = if view.outputs.is_empty() { "No project outputs" }
+        else if draft.is_none() { "Check the grid or channel list" }
+        else if (try freemix.protocol.edited_logical_outputs(view.routes, key, draft)).is_err() {
+            "Output in use or invalid grid reference"
+        } else if draft is .Some(c) && c.source is .MultiView(cells) { check_grid_choices(view, cells) }
+        else { "" }
+    let changed = draft != e.saved
+    paint_edit(mut e.edit, view, now, saved.is_some() && !used, changed, issue,
+        if changed { "Save applies to all users of this output" }
+        else if used { "Used by another grid. Clear disabled." } else { "Matches saved route" })
+}
+
+priv fn check_grid_choices(view: freemix.studio_admin.OutputView, cells: [freemix.protocol.WireLogicalOutputCell]) -> str {
+    for cell in cells {
+        if cell is .Input(id) && !(view.inputs.any { row => row.id == id.value }) { return "Grid input ${id.value} is missing" }
+        if cell is .Mix(n) && !view.mix_numbers.contains(n) { return "Grid mix ${n} is missing" }
+    }
+    ""
+}
+
+priv fn paint_routes(mut p: RoutePanel, view: freemix.studio_admin.OutputView, inventory: Option<freemix.protocol.DisplayInventory>,
+    problem: str, now: u64) needs { OutputKit } {
+    paint_logical(mut p.routes, view, now)
+    paint_physical(mut p.screens, view, inventory, problem, now)
+}
+
+priv fn route_button(mut p: RoutePanel, view: freemix.studio_admin.OutputView, tag: i64, now: u64)
+    -> Option<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    if tag == LOAD_ROUTE { p.routes.edit.reload_next = true }
+    if tag == LOAD_SCREEN { p.screens.edit.reload_next = true }
+    if !view.online || view.busy || view.edit_refusal.is_some() { return .None }
+    if tag == SAVE_ROUTE || tag == CLEAR_ROUTE {
+        let number = route_number(p.routes)
+        if number != p.routes.number || p.routes.edit.revision != view.revision { return .None }
+        let config = draft_route(p.routes)
+        if tag == SAVE_ROUTE && config.is_none() { return .None }
+        if !edit_click(mut p.routes.edit, tag == SAVE_ROUTE, now) { return .None }
+        return .Some(.Route { slot: freemix.protocol.WireLogicalOutputSlot { number },
+            config: if tag == SAVE_ROUTE { config } else { .None }, revision: view.revision })
+    }
+    if tag == SAVE_SCREEN || tag == CLEAR_SCREEN {
+        let slot = screen_slot(p.screens)
+        if !view.can_inspect || p.screens.slot_loaded != .Some(slot) || p.screens.edit.revision != view.revision { return .None }
+        let config = draft_display(p.screens)
+        if tag == SAVE_SCREEN && config.is_none() { return .None }
+        if !edit_click(mut p.screens.edit, tag == SAVE_SCREEN, now) { return .None }
+        return .Some(.Display { slot, config: if tag == SAVE_SCREEN { config } else { .None }, revision: view.revision })
+    }
+    .None
+}
