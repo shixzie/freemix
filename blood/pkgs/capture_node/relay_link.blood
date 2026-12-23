@@ -1,0 +1,319 @@
+namespace freemix.capture_node
+
+/// What protects a connection. Neither end sends a token, a control message or
+/// media over `Plain`.
+@derive(Copy, Eq, Show)
+pub enum RelayTrust { Plain, Loopback, Tls }
+
+@derive(Copy, Eq, Show)
+pub enum RelayLinkError { NotOpen, Capacity, Failed, Untrusted }
+
+@derive(Eq, Show)
+pub enum RelayRead {
+    Data { bytes: Vec<u8> }
+    Idle
+    Closed
+}
+
+@derive(Copy, Eq, Show)
+pub struct RelayArrival { pub id: u64, pub trust: RelayTrust }
+
+/// Nonblocking byte streams. IDs are never reused.
+pub shareable service RelayLink {
+    /// Starts a dial. `ready` tells what protects it once it is done.
+    fn dial(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError }
+    fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError }
+    fn listen(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError }
+    fn port(listener: u64) -> u16 fails { RelayLinkError }
+    fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError }
+    /// How many leading bytes were taken; zero means try again later.
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError }
+    fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError }
+    /// Closing an unknown ID does nothing.
+    fn close(id: u64)
+}
+
+/// A host whose `std.sys.Net` can carry TLS under a listener answers for each
+/// descriptor here. Without one, only loopback works.
+pub shareable service RelaySeal {
+    /// Puts TLS on a listener before anyone can connect. False: it cannot.
+    fn guard(listener: i32) -> bool
+    /// Whether this accepted descriptor carries TLS.
+    fn sealed(raw: i32) -> bool
+}
+
+pub layer RelaySeal.Nothing: RelaySeal {
+    fn guard(_listener: i32) -> bool { false }
+    fn sealed(_raw: i32) -> bool { false }
+}
+
+priv const RELAY_MAX_SOCKETS: u64 = 64
+
+@derive(Copy)
+priv struct RelaySocket {
+    id: u64
+    /// `std.os.Fd` is linear and cannot sit in a mutex.
+    raw: i32
+    dialing: bool = false
+    loopback: bool = false
+}
+
+priv struct RelaySockets {
+    next: u64 = 1
+    rows: Vec<RelaySocket> = []
+}
+
+/// Names are never resolved, so a name cannot lead off this machine.
+pub fn relay_address(e: BrokerEndpoint) -> Option<std.sys.SocketAddr> {
+    if e.host == "localhost" { return .Some(std.sys.SocketAddr.localhost(e.port)) }
+    match (try std.sys.IpAddr.parse(e.host)) {
+        .Ok(ip) => .Some(std.sys.SocketAddr.from_ip(ip, e.port)),
+        .Err(_) => .None,
+    }
+}
+
+pub fn relay_loopback(a: std.sys.SocketAddr) -> bool {
+    match a.ip() {
+        .V4(ip) => ip.addr >> 24 == 127,
+        .V6(ip) => ip.hi == 0 && ip.lo == 1,
+    }
+}
+
+priv fn relay_socket(t: RelaySockets, id: u64) -> u64 fails { RelayLinkError } {
+    for i in 0..t.rows.len() { if t.rows[i].id == id { return i } }
+    fail RelayLinkError.NotOpen
+}
+
+priv fn relay_keep(mut t: RelaySockets, raw: i32, dialing: bool, loopback: bool) -> u64 {
+    let id = t.next
+    t.next += 1
+    t.rows.push(RelaySocket { id, raw, dialing, loopback })
+    id
+}
+
+priv fn relay_room(t: RelaySockets) fails { RelayLinkError } {
+    if t.rows.len() >= RELAY_MAX_SOCKETS { fail RelayLinkError.Capacity }
+}
+
+priv fn relay_close_raw(raw: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(raw)) }
+
+priv fn relay_writable(raw: i32) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    let events: Vec<std.sys.PollEvent> = []
+    let result = try {
+        std.sys.Poll.register(mut queue, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        std.sys.Poll.wait(mut queue, mut events, .Some(0))?
+    }
+    let _ = try std.sys.Poll.close(mut queue)
+    match result {
+        .Ok(n) => n > 0,
+        .Err(error) => fail error,
+    }
+}
+
+priv fn relay_finish(raw: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(raw)
+    let result = try std.sys.Net.connect_finish(fd)
+    let _ = std.os.into_raw(move fd)
+    if result is .Err(error) { fail error.clone() }
+}
+
+priv fn relay_listener(address: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions {})?
+    let result = try std.sys.Net.set_nonblocking(fd, true)
+    if result is .Err(error) {
+        std.sys.Net.close_quiet(move fd)
+        fail error.clone()
+    }
+    std.os.into_raw(move fd)
+}
+
+priv fn relay_blocked(error: std.sys.IoError) -> bool { error.kind is .WouldBlock }
+
+priv fn relay_close_all(state: std.sync.Mutex<RelaySockets>) needs { std.sys.Net } {
+    state.with { mut t =>
+        for row in t.rows { relay_close_raw(row.raw) }
+        t.rows = []
+    }
+}
+
+/// TCP. Dials loopback only. Listens elsewhere only if `RelaySeal` guards the
+/// listener, and then admits only descriptors that it says carry TLS.
+/// Leaving the scope closes every socket.
+pub layer RelayLink.Tcp: RelayLink needs { std.sys.Net, std.sys.Poll, RelaySeal } {
+    let state: std.sync.Mutex<RelaySockets> = std.sync.Mutex.new(RelaySockets {})
+    defer relay_close_all(state)
+
+    fn dial(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } {
+        let .Some(address) = relay_address(endpoint) else { fail RelayLinkError.Untrusted }
+        if !relay_loopback(address) { fail RelayLinkError.Untrusted }
+        state.with_try { mut t =>
+            relay_room(t)?
+            let started = std.sys.Net.connect_start(address) catch { _ => fail RelayLinkError.Failed }
+            match move started {
+                .Connected { fd } => relay_keep(mut t, std.os.into_raw(move fd), false, true),
+                .InProgress { fd } => relay_keep(mut t, std.os.into_raw(move fd), true, true),
+            }
+        }
+    }
+
+    fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError } {
+        state.with_try { mut t =>
+            let i = relay_socket(t, id)?
+            if t.rows[i].dialing {
+                let done = relay_writable(t.rows[i].raw) catch { _ => fail RelayLinkError.Failed }
+                if !done { return .None }
+                relay_finish(t.rows[i].raw) catch { _ => fail RelayLinkError.Failed }
+                t.rows[i].dialing = false
+            }
+            .Some(if t.rows[i].loopback { RelayTrust.Loopback } else { RelayTrust.Tls })
+        }
+    }
+
+    fn listen(endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } {
+        let .Some(address) = relay_address(endpoint) else { fail RelayLinkError.Failed }
+        let loopback = relay_loopback(address)
+        state.with_try { mut t =>
+            relay_room(t)?
+            let raw = relay_listener(address) catch { _ => fail RelayLinkError.Failed }
+            if !loopback && !RelaySeal.guard(raw) {
+                relay_close_raw(raw)
+                fail RelayLinkError.Untrusted
+            }
+            relay_keep(mut t, raw, false, loopback)
+        }
+    }
+
+    fn port(listener: u64) -> u16 fails { RelayLinkError } {
+        state.with_try { mut t =>
+            let fd = std.os.from_raw(t.rows[relay_socket(t, listener)?].raw)
+            let result = try std.sys.Net.local_port(fd)
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(port) => port,
+                .Err(_) => fail RelayLinkError.Failed,
+            }
+        }
+    }
+
+    fn accept(listener: u64) -> Option<RelayArrival> fails { RelayLinkError } {
+        state.with_try { mut t =>
+            let i = relay_socket(t, listener)?
+            relay_room(t)?
+            let loopback = t.rows[i].loopback
+            let fd = std.os.from_raw(t.rows[i].raw)
+            let result: Result<i32, std.sys.IoError> = try {
+                std.os.into_raw(std.sys.Net.accept_nonblocking(fd)?)
+            }
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(raw) => {
+                    if !loopback && !RelaySeal.sealed(raw) {
+                        relay_close_raw(raw)
+                        return .None
+                    }
+                    let trust: RelayTrust = if loopback { .Loopback } else { .Tls }
+                    .Some(RelayArrival { id: relay_keep(mut t, raw, false, loopback), trust })
+                }
+                .Err(error) => {
+                    if !relay_blocked(error) { fail RelayLinkError.Failed }
+                    .None
+                }
+            }
+        }
+    }
+
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } {
+        state.with_try { mut t =>
+            let raw = t.rows[relay_socket(t, id)?].raw
+            // `send_from` is the one write that every TLS host implements.
+            let chunk = std.bytes.Bytes.with_capacity(std.num.min<u64>(bytes.len(), RELAY_READ_BYTES))
+            chunk.push_bytes(bytes[0..std.num.min<u64>(bytes.len(), RELAY_READ_BYTES)])
+            let fd = std.os.from_raw(raw)
+            let result = try std.sys.Net.send_from(fd, chunk, 0)
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(n) => n,
+                .Err(error) => {
+                    if !relay_blocked(error) { fail RelayLinkError.Failed }
+                    0
+                }
+            }
+        }
+    }
+
+    fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError } {
+        state.with_try { mut t =>
+            let fd = std.os.from_raw(t.rows[relay_socket(t, id)?].raw)
+            let into = std.bytes.Bytes.with_capacity(max_bytes)
+            let result = try std.sys.Net.recv_upto(fd, mut into, max_bytes)
+            let _ = std.os.into_raw(move fd)
+            match result {
+                .Ok(0) => .Closed,
+                .Ok(_) => .Data { bytes: std.bytes.Bytes.into_vec(move into) },
+                .Err(error) => {
+                    if !relay_blocked(error) { fail RelayLinkError.Failed }
+                    .Idle
+                }
+            }
+        }
+    }
+
+    fn close(id: u64) {
+        state.with { mut t =>
+            for i in 0..t.rows.len() {
+                if t.rows[i].id != id { continue }
+                relay_close_raw(t.rows[i].raw)
+                let _ = t.rows.try_remove(i)
+                break
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- grants
+
+/// What one node may do. Only the token's SHA-256 digest is kept.
+@derive(Copy, Eq)
+pub struct RelayToken { priv digest: [u8; 32] }
+
+/// Tokens are random secrets of at least 32 visible characters.
+pub fn RelayToken.of(token: str) -> Option<RelayToken> {
+    if !relay_token_ok(token) { return .None }
+    let raw: [u8] = token
+    .Some(RelayToken { digest: std.crypto.sha256(raw) })
+}
+
+pub fn RelayToken.from_digest(digest: [u8; 32]) -> RelayToken { RelayToken { digest } }
+
+pub fn RelayToken.matches(a: RelayToken, b: RelayToken) -> bool {
+    let left: [u8; 32] = a.digest
+    let right: [u8; 32] = b.digest
+    std.crypto.ct_eq_fixed(left, right)
+}
+
+@derive(Eq)
+pub struct RelayGrant {
+    pub node_id: str
+    pub token: RelayToken
+    /// The kinds of source this node may send.
+    pub sources: Vec<CaptureSource>
+}
+
+/// Asked at every hello and again with every ping, so removing a grant ends
+/// the session within one ping.
+pub shareable service RelayGate {
+    fn grant(node_id: str, token: RelayToken) -> Option<RelayGrant>
+}
+
+pub layer RelayGate.DenyAll: RelayGate {
+    fn grant(_node_id: str, _token: RelayToken) -> Option<RelayGrant> { .None }
+}
+
+pub layer RelayGate.Table(grants: Vec<RelayGrant>): RelayGate {
+    fn grant(node_id: str, token: RelayToken) -> Option<RelayGrant> {
+        let found: Option<RelayGrant> = .None
+        for g in grants { if g.node_id == node_id && g.token.matches(token) { found = .Some(g.clone()) } }
+        found
+    }
+}

@@ -1,0 +1,555 @@
+namespace freemix.capture_node
+
+// Every connection here is a pair of byte vectors and every clock a number.
+// Nothing opens a socket, a device or a file.
+
+priv struct RelayTestEnd { id: u64, other: u64, rx: Vec<u8> = [], open: bool = true }
+
+priv struct RelayTestNet {
+    next: u64 = 1
+    ends: Vec<RelayTestEnd> = []
+    door: Option<u64> = .None
+    waiting: Vec<u64> = []
+    trust: RelayTrust = .Loopback
+    /// Most bytes one call moves, and most one end holds unread.
+    chunk: u64 = 1_048_576
+    window: u64 = 67_108_864
+    moved: u64 = 0
+    granted: bool = true
+}
+
+priv fn relay_test_end(s: RelayTestNet, id: u64) -> u64 fails { RelayLinkError } {
+    for i in 0..s.ends.len() { if s.ends[i].id == id { return i } }
+    fail RelayLinkError.NotOpen
+}
+
+/// The in-memory network, and the switch behind the test's grants.
+priv shareable service RelayTestWire {
+    fn tune(chunk: u64, window: u64)
+    fn protect(trust: RelayTrust)
+    fn allow(on: bool)
+    fn allowed() -> bool
+    fn cut()
+    fn moved() -> u64
+    fn dial() -> u64 fails { RelayLinkError }
+    fn trust(id: u64) -> RelayTrust fails { RelayLinkError }
+    fn listen() -> u64
+    fn accept() -> Option<RelayArrival>
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError }
+    fn recv(id: u64, max: u64) -> RelayRead fails { RelayLinkError }
+    fn close(id: u64)
+}
+
+priv layer RelayTestWire.Memory: RelayTestWire {
+    let net: std.sync.Mutex<RelayTestNet> = std.sync.Mutex.new(RelayTestNet {})
+    fn tune(chunk: u64, window: u64) {
+        net.with { mut s =>
+            s.chunk = chunk
+            s.window = window
+        }
+    }
+    fn protect(trust: RelayTrust) { net.with { mut s => s.trust = trust } }
+    fn allow(on: bool) { net.with { mut s => s.granted = on } }
+    fn allowed() -> bool { net.with { mut s => s.granted } }
+    fn cut() { net.with { mut s => for e in mut s.ends { e.open = false } } }
+    fn moved() -> u64 { net.with { mut s => s.moved } }
+    fn dial() -> u64 fails { RelayLinkError } {
+        net.with_try { mut s =>
+            if s.door.is_none() { fail RelayLinkError.Failed }
+            let id = s.next
+            s.next += 2
+            s.ends.push(RelayTestEnd { id, other: id + 1 })
+            s.ends.push(RelayTestEnd { id: id + 1, other: id })
+            s.waiting.push(id + 1)
+            id
+        }
+    }
+    fn trust(id: u64) -> RelayTrust fails { RelayLinkError } {
+        net.with_try { mut s =>
+            let _ = relay_test_end(s, id)?
+            s.trust
+        }
+    }
+    fn listen() -> u64 {
+        net.with { mut s =>
+            let id = s.next
+            s.next += 1
+            s.door = .Some(id)
+            id
+        }
+    }
+    fn accept() -> Option<RelayArrival> {
+        net.with { mut s =>
+            let trust = s.trust
+            let got: Option<u64> = s.waiting.try_remove(0)
+            match got {
+                .Some(id) => Option.Some(RelayArrival { id, trust }),
+                .None => Option.None,
+            }
+        }
+    }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } {
+        net.with_try { mut s =>
+            let i = relay_test_end(s, id)?
+            if !s.ends[i].open { fail RelayLinkError.Failed }
+            let to = relay_test_end(s, s.ends[i].other)?
+            let room = s.window.saturating_sub(s.ends[to].rx.len())
+            let n = std.num.min<u64>(std.num.min<u64>(room, s.chunk), bytes.len())
+            s.ends[to].rx.push_bytes(bytes[0..n])
+            s.moved += n
+            n
+        }
+    }
+    fn recv(id: u64, max: u64) -> RelayRead fails { RelayLinkError } {
+        net.with_try { mut s =>
+            let i = relay_test_end(s, id)?
+            let n = std.num.min<u64>(std.num.min<u64>(max, s.chunk), s.ends[i].rx.len())
+            if n == 0 { return if s.ends[i].open { RelayRead.Idle } else { RelayRead.Closed } }
+            let bytes = s.ends[i].rx[0..n].to_vec()
+            s.ends[i].rx = s.ends[i].rx[n..s.ends[i].rx.len()].to_vec()
+            RelayRead.Data { bytes }
+        }
+    }
+    fn close(id: u64) {
+        net.with { mut s =>
+            s.ends.retain { e => e.id != id }
+            for e in mut s.ends { if e.other == id { e.open = false } }
+        }
+    }
+}
+
+priv layer RelayTestLink: RelayLink needs { RelayTestWire } {
+    fn dial(_endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } { RelayTestWire.dial()? }
+    fn ready(id: u64) -> Option<RelayTrust> fails { RelayLinkError } { .Some(RelayTestWire.trust(id)?) }
+    fn listen(_endpoint: BrokerEndpoint) -> u64 fails { RelayLinkError } { RelayTestWire.listen() }
+    fn port(_listener: u64) -> u16 fails { RelayLinkError } { 9_000u16 }
+    fn accept(_listener: u64) -> Option<RelayArrival> fails { RelayLinkError } { RelayTestWire.accept() }
+    fn send(id: u64, bytes: [u8]) -> u64 fails { RelayLinkError } { RelayTestWire.send(id, bytes)? }
+    fn recv(id: u64, max_bytes: u64) -> RelayRead fails { RelayLinkError } { RelayTestWire.recv(id, max_bytes)? }
+    fn close(id: u64) { RelayTestWire.close(id) }
+}
+
+priv const RELAY_TEST_TOKEN: str = "0123456789abcdef0123456789abcdef"
+/// The node's clock is this far ahead of the studio's.
+priv const RELAY_TEST_AHEAD: u64 = 5_000_000_000
+
+/// Grants both test nodes the screen and the camera while allowed.
+priv layer RelayTestGate: RelayGate needs { RelayTestWire } {
+    fn grant(node_id: str, token: RelayToken) -> Option<RelayGrant> {
+        let .Some(good) = RelayToken.of(RELAY_TEST_TOKEN) else { return .None }
+        if !RelayTestWire.allowed() || !good.matches(token) || !(node_id == "desk" || node_id == "other") { return .None }
+        .Some(RelayGrant { node_id: node_id.clone(), token: good, sources: [CaptureSource.Screen, CaptureSource.Camera] })
+    }
+}
+
+priv fn relay_test_engine(id: str) -> EngineIdentity {
+    EngineIdentity { engine_id: id.clone(), state_epoch: 1, log_id: "log" }
+}
+
+priv fn relay_test_format(pixel_format: freemix.io.CapturePixelFormat) -> freemix.io.CaptureFormat {
+    freemix.io.CaptureFormat {
+        width: 16, height: 16, rate: freemix.types.FrameRate { num: 30, den: 1 }, pixel_format, scan: .Progressive,
+    }
+}
+
+priv fn relay_test_offer(id: u64, source: CaptureSource, key: str) -> RelayOffer {
+    RelayOffer {
+        id, source, key: key.clone(), name: "Source", formats: [relay_test_format(.Bgra)],
+        sound: .Some(RelaySound { sample_rate: 48_000, channels: 2 }),
+    }
+}
+
+priv fn relay_test_config(node_id: str, token: str) -> RelayNodeConfig {
+    RelayNodeConfig {
+        studio: BrokerEndpoint { host: "127.0.0.1", port: 9_000 }, node_id: node_id.clone(), node_name: "Edit suite",
+        session_id: "user-1", token: token.clone(),
+    }
+}
+
+/// Started, with every permission.
+priv fn relay_test_node(node_id: str) -> RelayNode fails { RelayFault } {
+    let n = RelayNode.new(relay_test_config(node_id, RELAY_TEST_TOKEN), [relay_test_offer(1, .Screen, "screen:1")])?
+    n.permit(.ScreenRecording, .Granted)
+    n.permit(.ApplicationAudio, .Granted)
+    n.start()
+    n
+}
+
+priv fn relay_test_desk() -> RelayDesk needs { RelayLink } fails { RelayFault } {
+    let d = RelayDesk.new(RelayDeskConfig {
+        listen: BrokerEndpoint { host: "127.0.0.1", port: 9_000 }, engine: relay_test_engine("studio"),
+    })?
+    let _ = d.open()?
+    d
+}
+
+priv fn relay_test_choice(node_id: str, key: str) -> RelayChoice {
+    RelayChoice {
+        node_id: node_id.clone(), key: key.clone(),
+        target: freemix.io.capture_target(16, 16, freemix.types.FrameRate { num: 30, den: 1 }),
+    }
+}
+
+/// Pumps both ends, ten milliseconds a turn, and returns the time after.
+priv fn relay_test_run(mut n: RelayNode, mut d: RelayDesk, from_ms: u64, turns: u64) -> u64
+    needs { RelayLink, RelayGate } {
+    for i in 0..turns {
+        let now = (from_ms + i * 10) * 1_000_000
+        n.pump(now + RELAY_TEST_AHEAD)
+        d.pump(now)
+    }
+    from_ms + turns * 10
+}
+
+priv fn relay_test_picture(shade: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..256 {
+        out.push(shade)
+        out.push(2u8)
+        out.push(3u8)
+        out.push(0u8)
+    }
+    out
+}
+
+/// The stream the studio opened last.
+priv fn relay_test_stream(mut n: RelayNode) -> u64 {
+    let stream: u64 = 0
+    for e in n.take_events() { if e is .Start { stream: s, .. } { stream = s } }
+    stream
+}
+
+test "capture relay: records survive every split of the byte stream" {
+    let limits: Vec<RelayLimit> = [RelayLimit { stream: 7, picture: 8, channels: 1 }]
+    let all: Vec<u8> = []
+    all.push_bytes(relay_encode_header(RelayHeader { kind: .Control, length: 2 }).view_of())
+    all.push_bytes(b"{}")
+    let media = RelayHeader { kind: .Picture, length: 8, stream: 7, sequence: 3, pts_ns: 99, captured_ns: 101 }
+    all.push_bytes(relay_encode_header(media).view_of())
+    all.push_bytes(b"pictures")
+    for step in 1..=all.len() {
+        let inbox = RelayInbox { limits: limits.clone() }
+        let bodies: Vec<Vec<u8>> = []
+        let at: u64 = 0
+        while at < all.len() {
+            let to = std.num.min<u64>(all.len(), at + step)
+            at += relay_feed(mut inbox, all[at..to])?
+            if inbox.ready.take() is .Some(r) {
+                if r.header.kind == .Picture { assert r.header == media }
+                bodies.push(r.body.clone())
+            }
+        }
+        assert bodies.len() == 2
+        assert bodies[0] == b"{}".to_vec()
+        assert bodies[1] == b"pictures".to_vec()
+    }
+}
+
+priv fn relay_test_header(h: RelayHeader) -> Result<u64, RelayFault> {
+    let inbox = RelayInbox { limits: [RelayLimit { stream: 7, picture: 1_024, channels: 2 }] }
+    try relay_feed(mut inbox, relay_encode_header(h).view_of())
+}
+
+test "capture relay: hostile headers are refused before any body is held" {
+    assert relay_test_header(RelayHeader { kind: .Picture, length: 1_024, stream: 7 }) is .Ok(_)
+    assert relay_test_header(RelayHeader { kind: .Sound, length: 8, stream: 7 }) is .Ok(_)
+    assert relay_test_header(RelayHeader { kind: .Picture, length: 1_025, stream: 7 }) is .Err(.Protocol)
+    assert relay_test_header(RelayHeader { kind: .Picture, length: 1_024, stream: 8 }) is .Err(.Protocol)
+    assert relay_test_header(RelayHeader { kind: .Sound, length: 4, stream: 7 }) is .Err(.Protocol)
+    assert relay_test_header(RelayHeader { kind: .Sound, length: 38_408, stream: 7 }) is .Err(.Protocol)
+    assert relay_test_header(RelayHeader { kind: .Control, length: 65_537 }) is .Err(.Protocol)
+    assert relay_test_header(RelayHeader { kind: .Control, length: 0 }) is .Err(.Protocol)
+    assert relay_test_header(RelayHeader { kind: .Picture, length: 1_024, stream: 7, pts_ns: 0xffff_ffff_ffff_ffff }) is .Err(.Protocol)
+}
+
+test "capture relay: random bytes never trap the framing" (seed: u64, mut t: std.Tape) {
+    for _ in 0..64 {
+        let bytes = relay_encode_header(RelayHeader { kind: .Control, length: t.uint_span(0, 70_000) })
+        bytes[t.uint_span(0, 39)] = t.uint_span(0, 255).to_u8()
+        for _ in 0..t.uint_span(0, 60) { bytes.push(t.uint_span(0, 255).to_u8()) }
+        let inbox = RelayInbox {}
+        let at: u64 = 0
+        while at < bytes.len() {
+            let fed = try relay_feed(mut inbox, bytes[at..bytes.len()])
+            let _ = inbox.ready.take()
+            let .Ok(n) = fed else { break }
+            assert n > 0 && inbox.bytes.len() <= RELAY_CONTROL_BYTES
+            at += n
+        }
+    }
+}
+
+test "capture relay: a chosen screen arrives with sound, times, latency and tally" {
+    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+        RelayTestWire.tune(37, 4_096)
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        d.tally(4, true, false)
+        let now = relay_test_run(mut n, mut d, 0, 60)
+        assert n.status().phase == .Live && n.status().trust == .Some(.Loopback)
+        assert d.listings().len() == 1 && d.listings()[0].allowed
+        assert d.take_events() == [RelayDeskEvent.Live {
+            input: 4, format: .Some(relay_test_format(.Bgra)), sound: .Some(RelaySound { sample_rate: 48_000, channels: 2 }),
+        }]
+        let events = n.take_events()
+        assert events.len() == 3
+        assert events[0] is .Connected { engine, .. } && engine == relay_test_engine("studio")
+        assert events[1] is .Start { source, key, .. } && source == 1 && key == "screen:1"
+        assert events[2] is .Tally { preview, program, .. } && preview && !program
+        let stream: u64 = if events[1] is .Start { stream: s, .. } { s } else { 0 }
+
+        // Captured 20 ms before it is sent.
+        let captured = now * 1_000_000 + RELAY_TEST_AHEAD - 20_000_000
+        let samples: Vec<f32> = [0.5f32, -0.5f32, 0.25f32, 0.0f32]
+        assert n.picture(stream, 1_000, captured, relay_test_picture(1u8)) == .Queued { displaced: 0 }
+        assert n.sound(stream, 1_000, captured, samples) == .Queued { displaced: 0 }
+        now = relay_test_run(mut n, mut d, now, 1)
+        let got = d.take_events()
+        assert got.len() == 2
+        // Sound never waits behind a picture.
+        assert got[0] is .Sound { input, block } && input == 4 && block.samples == samples && block.pts_ns == 1_000
+        let .Picture { input, frame } = got[1] else { assert false; return }
+        assert input == 4 && frame.pts_ns == 1_000 && frame.format.pixel == .Rgba8 && frame.data.len() == 1_024
+        assert frame.data[0..4].to_vec() == [3u8, 2, 1, 255].to_vec()
+        assert frame.data[1_020..1_024].to_vec() == [3u8, 2, 1, 255].to_vec()
+        let .Some(report) = d.report(4) else { assert false; return }
+        assert report.live && report.pictures == 1 && report.sounds == 1 && report.lost_pictures == 0
+        let latency = report.latency_us ?? 0
+        assert latency >= 20_000 && latency <= 30_000
+
+        // On air, then off.
+        d.tally(4, false, true)
+        now = relay_test_run(mut n, mut d, now, 5)
+        assert n.take_events() == [RelayNodeEvent.Tally { stream, source: 1, preview: false, program: true }]
+        d.release(4)
+        let _ = relay_test_run(mut n, mut d, now, 5)
+        assert n.take_events() == [RelayNodeEvent.Stop { stream, source: 1, reason: .Studio }]
+        assert d.take_events() == [RelayDeskEvent.Down { input: 4, reason: .Studio }]
+        assert n.picture(stream, 2_000, captured, relay_test_picture(1u8)) == .Closed
+        assert n.status().streams == 0 && n.broker.publications.is_empty()
+    } }
+}
+
+test "capture relay: a cut link resumes the same input with its tally" {
+    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        d.tally(4, false, true)
+        let now = relay_test_run(mut n, mut d, 0, 10)
+        let first = relay_test_stream(mut n)
+        let _ = d.take_events()
+        RelayTestWire.cut()
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert n.status().phase is .Waiting { .. }
+        assert n.take_events() == [
+            RelayNodeEvent.Stop { stream: first, source: 1, reason: .Link }, RelayNodeEvent.Lost { fault: .Closed },
+        ]
+        assert d.take_events() == [RelayDeskEvent.Down { input: 4, reason: .Link }]
+        assert d.report(4) is .Some(r) && !r.live && r.latency_us.is_none()
+        // Nothing is dialed before the backoff ends.
+        now = relay_test_run(mut n, mut d, now, 15)
+        assert n.status().phase is .Waiting { .. }
+        now = relay_test_run(mut n, mut d, now, 25)
+        let events = n.take_events()
+        assert events.len() == 3
+        assert events[0] is .Connected { session, .. } && session.generation == 2
+        assert events[2] is .Tally { program, .. } && program
+        let second: u64 = if events[1] is .Start { stream: s, .. } { s } else { 0 }
+        assert second > first
+        // A new stream may restart its clock.
+        assert n.picture(second, 0, 0, relay_test_picture(9u8)) is .Queued { .. }
+        let _ = relay_test_run(mut n, mut d, now, 2)
+        assert d.report(4) is .Some(r) && r.live && r.opens == 2 && r.pictures == 1 && r.lost_pictures == 0
+    } }
+}
+
+test "capture relay: only a protected link and a granted token are served" {
+    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+        RelayTestWire.protect(.Plain)
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        let now = relay_test_run(mut n, mut d, 0, 5)
+        assert n.status().phase == .Halted && n.status().fault == .Some(.Untrusted)
+        assert RelayTestWire.moved() == 0 && d.refusals() == 1
+
+        RelayTestWire.protect(.Tls)
+        let wrong = RelayNode.new(relay_test_config("desk", "0123456789abcdef0123456789abcdeX"), [])?
+        wrong.start()
+        now = relay_test_run(mut wrong, mut d, now, 5)
+        assert wrong.status().fault == .Some(.Denied) && wrong.status().phase is .Waiting { .. }
+        assert d.listings().is_empty() && d.refusals() == 2
+        let stranger = RelayNode.new(relay_test_config("nobody", RELAY_TEST_TOKEN), [])?
+        stranger.start()
+        now = relay_test_run(mut stranger, mut d, now, 5)
+        assert stranger.status().fault == .Some(.Denied)
+
+        // Taking the grant away ends a running session.
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        n.start()
+        now = relay_test_run(mut n, mut d, now, 10)
+        assert n.status().phase == .Live && n.status().trust == .Some(.Tls)
+        assert d.report(4) is .Some(r) && r.live
+        RelayTestWire.allow(false)
+        let _ = relay_test_run(mut n, mut d, now, 150)
+        assert d.report(4) is .Some(r) && !r.live
+        assert n.status().fault == .Some(.Denied) && n.status().streams == 0
+    } }
+    assert (try RelayNode.new(relay_test_config("desk", "short"), [])) is .Err(.Config)
+    assert RelayToken.of("short").is_none()
+}
+
+test "capture relay: the operating system's permission decides what is captured" {
+    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = RelayNode.new(relay_test_config("desk", RELAY_TEST_TOKEN), [relay_test_offer(1, .Screen, "screen:1")])?
+        n.start()
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        let now = relay_test_run(mut n, mut d, 0, 10)
+        assert d.report(4) is .Some(r) && !r.live && r.refused == .Some(.Permission)
+        assert relay_test_stream(mut n) == 0
+        n.permit(.ScreenRecording, .Granted)
+        now = relay_test_run(mut n, mut d, now, 110)
+        // Desktop sound was not granted, so the picture comes alone.
+        assert d.take_events() == [RelayDeskEvent.Live { input: 4, format: .Some(relay_test_format(.Bgra)), sound: .None }]
+        let stream = relay_test_stream(mut n)
+        assert n.sound(stream, 1, 1, [0.0f32, 0.0f32]) == .Refused
+        assert n.picture(stream, 1, 1, [0u8, 0, 0, 0]) == .Refused
+        assert n.picture(stream, 1, 1, relay_test_picture(1u8)) is .Queued { .. }
+        n.permit(.ScreenRecording, .Denied)
+        assert n.picture(stream, 2, 2, relay_test_picture(1u8)) == .Closed
+        now = relay_test_run(mut n, mut d, now, 5)
+        assert d.report(4) is .Some(r) && !r.live && r.pictures == 0 && r.refused == .Some(.Permission)
+        // The grant of the studio is separate: applications are not covered.
+        n.offer([relay_test_offer(2, .ApplicationAudio, "app:music")])?
+        n.permit(.ApplicationAudio, .Granted)
+        d.choose(5, relay_test_choice("desk", "app:music"))?
+        let _ = relay_test_run(mut n, mut d, now, 10)
+        assert d.listings().len() == 1 && !d.listings()[0].allowed
+        assert d.report(5) is .Some(r) && !r.live && r.refused == .Some(.Permission)
+    } }
+}
+
+test "capture relay: a slow studio loses old pictures, never sound, and counts them" {
+    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        let now = relay_test_run(mut n, mut d, 0, 10)
+        let stream = relay_test_stream(mut n)
+        let _ = d.take_events()
+        let displaced: Vec<u64> = []
+        for i in 0..5 {
+            let at = i.to_i64() + 1
+            if n.picture(stream, at, 1, relay_test_picture(i.to_u8())) is .Queued { displaced: lost } { displaced.push(lost) }
+            assert n.sound(stream, at, 1, [0.0f32, 0.0f32]) == .Queued { displaced: 0 }
+            // The studio does not run.
+            n.pump(now * 1_000_000 + RELAY_TEST_AHEAD)
+        }
+        assert displaced == [0u64, 0, 0, 1, 1]
+        let _ = relay_test_run(mut n, mut d, now, 5)
+        let shades: Vec<u8> = []
+        for e in d.take_events() { if e is .Picture { frame, .. } { shades.push(frame.data[2]) } }
+        assert shades == [0u8, 1, 4]
+        let .Some(report) = d.report(4) else { assert false; return }
+        assert report.pictures == 3 && report.lost_pictures == 2 && report.sounds == 5 && report.lost_sounds == 0
+        assert n.status().displaced == 2
+    } }
+}
+
+/// Writes one control record by hand.
+priv fn relay_test_say(conn: u64, message: RelayToStudio) needs { RelayLink } fails { RelayLinkError } {
+    let json = std.json.encode(message)
+    let bytes = relay_encode_header(RelayHeader { kind: .Control, length: json.len() })
+    bytes.push_str(json)
+    let _ = RelayLink.send(conn, bytes.view_of())?
+}
+
+test "capture relay: a hostile node costs only its own connection" {
+    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let n = relay_test_node("desk")?
+        d.choose(4, relay_test_choice("desk", "screen:1"))?
+        let now = relay_test_run(mut n, mut d, 0, 10)
+        let stream = relay_test_stream(mut n)
+        let studio = BrokerEndpoint { host: "127.0.0.1", port: 9_000 }
+
+        // Anything before the hello.
+        let early = RelayLink.dial(studio)?
+        relay_test_say(early, .Pong { id: 1, node_ns: 1 })?
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert d.last_fault() == .Some(.Protocol) && d.peers.len() == 1
+
+        // A granted node that sends into another node's stream.
+        let thief = RelayLink.dial(studio)?
+        relay_test_say(thief, .Hello {
+            protocol: RELAY_PROTOCOL, token: RELAY_TEST_TOKEN, node_id: "other", node_name: "Other", session_id: "s", offers: [],
+        })?
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert d.peers.len() == 2
+        let forged = relay_encode_header(RelayHeader { kind: .Picture, length: 1_024, stream })
+        forged.push_bytes(relay_test_picture(66u8).view_of())
+        let _ = RelayLink.send(thief, forged.view_of())?
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert d.peers.len() == 1
+
+        // Silence is not a way to keep a place.
+        let _ = RelayLink.dial(studio)?
+        now = relay_test_run(mut n, mut d, now, 2)
+        assert d.peers.len() == 2
+        now = relay_test_run(mut n, mut d, now, 510)
+        assert d.peers.len() == 1 && d.last_fault() == .Some(.Stalled)
+
+        assert n.picture(stream, 1, 1, relay_test_picture(1u8)) == .Queued { displaced: 0 }
+        let _ = relay_test_run(mut n, mut d, now, 1)
+        assert d.report(4) is .Some(r) && r.live && r.pictures == 1 && r.opens == 1
+    } }
+}
+
+test "capture relay: a node keeps to the engine it was paired with" {
+    provide { RelayTestWire.Memory } { provide { RelayTestLink, RelayTestGate } {
+        let d = relay_test_desk()?
+        let config = relay_test_config("desk", RELAY_TEST_TOKEN)
+        config.engine = .Some(relay_test_engine("another"))
+        let n = RelayNode.new(move config, [])?
+        n.start()
+        let now = relay_test_run(mut n, mut d, 0, 100)
+        assert n.status().phase == .Halted && n.status().fault == .Some(.Identity) && n.status().connections == 0
+        let good = relay_test_node("desk")?
+        now = relay_test_run(mut good, mut d, now, 5)
+        assert good.status().phase == .Live
+        good.logout(now * 1_000_000 + RELAY_TEST_AHEAD)
+        good.start()
+        let _ = relay_test_run(mut good, mut d, now, 5)
+        assert good.status().phase == .Stopped && d.listings().is_empty()
+    } }
+}
+
+test "capture relay: formats, colours and addresses are checked" {
+    assert relay_picture_bytes(relay_test_format(.Bgra)) == .Some(1_024)
+    assert relay_picture_bytes(relay_test_format(.Nv12)) == .Some(384)
+    assert relay_picture_bytes(relay_test_format(.Mjpeg)).is_none() && relay_picture_bytes(relay_test_format(.Yuyv)).is_none()
+    let odd = relay_test_format(.Nv12)
+    odd.width = 17
+    assert relay_picture_bytes(odd).is_none()
+    let huge = relay_test_format(.Bgra)
+    huge.width = 7_680
+    huge.height = 4_320
+    assert relay_picture_bytes(huge).is_none()
+
+    // Two by two pixels: white and black over a neutral pair, then red.
+    let grey = relay_nv12([235u8, 16, 235, 16, 128, 128], 2, 2)
+    assert grey[0..8].to_vec() == [255u8, 255, 255, 255, 0, 0, 0, 255].to_vec()
+    let red = relay_nv12([63u8, 63, 63, 63, 102, 240], 2, 2)
+    assert red[12] >= 254 && red[13] <= 2 && red[14] <= 2 && red[15] == 255
+    assert relay_pack_sound([0.0f32 / 0.0f32]).is_none()
+
+    for host in ["localhost", "127.0.0.1", "127.8.0.1", "::1"] {
+        assert relay_address(BrokerEndpoint { host: host.clone(), port: 1 }) is .Some(a) && relay_loopback(a)
+    }
+    for host in ["0.0.0.0", "192.168.1.2", "::", "::ffff:127.0.0.1"] {
+        assert relay_address(BrokerEndpoint { host: host.clone(), port: 1 }) is .Some(a) && !relay_loopback(a)
+    }
+    assert relay_address(BrokerEndpoint { host: "studio.example", port: 1 }).is_none()
+}

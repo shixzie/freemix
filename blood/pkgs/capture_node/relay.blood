@@ -1,0 +1,452 @@
+namespace freemix.capture_node
+
+// Media relay between a capture node and the studio: shared terms, the binary
+// record format and one connection's queues. The node dials, proves its token
+// and offers sources; the studio opens the ones it wants. Nothing here waits:
+// both ends pump with their own monotonic clock.
+//
+// A record is a 40-byte little-endian header and a body:
+//   0 "FMRL"   4 kind u8   5 three zero bytes   8 length u32   12 stream u32
+//   16 sequence u64   24 presentation ns u64   32 captured ns u64
+//
+// Control bodies are JSON of at most 64 KiB. A media body is admitted only for
+// a stream the studio opened, and only at a length its format can have, so
+// every length is checked before memory is reserved for it.
+
+pub const RELAY_PROTOCOL: u32 = 1
+pub const RELAY_HEADER_BYTES: u64 = 40
+pub const RELAY_CONTROL_BYTES: u64 = 65_536
+/// One 3840x2160 BGRA picture.
+pub const RELAY_PICTURE_BYTES: u64 = 33_177_600
+pub const RELAY_BLOCK_FRAMES: u64 = 4_800
+pub const RELAY_MAX_OFFERS: u64 = 64
+pub const RELAY_MIN_TOKEN: u64 = 32
+pub const RELAY_MAX_TOKEN: u64 = 256
+priv const RELAY_PUMP_BYTES: u64 = 67_108_864
+priv const RELAY_READ_BYTES: u64 = 262_144
+priv const RELAY_CONTROLS: u64 = 256
+priv const RELAY_MAX_NS: u64 = 9_223_372_036_854_775_807
+
+/// Safe to show: it never holds an address, a token or what a peer sent.
+@derive(Copy, Eq, Show)
+pub enum RelayFault {
+    Config
+    /// The dial failed or timed out.
+    Unreachable
+    /// The connection is neither loopback nor TLS. Nothing was sent on it.
+    Untrusted
+    Closed
+    Link
+    /// The peer broke the record format or the order of the session.
+    Protocol
+    /// Nothing was heard, or a record stopped halfway.
+    Stalled
+    /// The token is not, or no longer, granted.
+    Denied
+    /// The studio is not the engine this node was paired with.
+    Identity
+    /// The same node connected again.
+    Replaced
+    Busy
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum RelayRefusal { Version, Denied, Busy }
+
+/// Why a stream ended or was not opened.
+@derive(Copy, Eq, Show, std.Json)
+pub enum RelayStop { Studio, Source, Permission, Format, Busy, Link }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct RelaySound {
+    pub sample_rate: u64
+    pub channels: u64
+}
+
+/// One screen, window, camera or application the node can send. `key` is
+/// stable across restarts; `id` is not. Several formats may be offered.
+@derive(Eq, Show, std.Json)
+pub struct RelayOffer {
+    pub id: u64
+    pub source: CaptureSource
+    pub key: str
+    pub name: str
+    pub formats: Vec<freemix.io.CaptureFormat>
+    pub sound: Option<RelaySound>
+}
+
+/// Bytes of one picture, or None for what the relay does not carry: it moves
+/// uncompressed, progressive BGRA and NV12 only.
+pub fn relay_picture_bytes(f: freemix.io.CaptureFormat) -> Option<u64> {
+    if (try f.validate()).is_err() || f.scan != .Progressive { return .None }
+    let n: u64 = match f.pixel_format {
+        .Bgra => f.width * f.height * 4,
+        .Nv12 => if f.width % 2 == 0 && f.height % 2 == 0 { f.width * f.height * 3 / 2 } else { 0 },
+        .Yuyv | .Mjpeg => 0,
+    }
+    if n == 0 || n > RELAY_PICTURE_BYTES { .None } else { .Some(n) }
+}
+
+priv fn relay_sound_ok(s: RelaySound) -> bool {
+    s.sample_rate >= 8_000 && s.sample_rate <= 192_000 && s.channels >= 1 && s.channels <= 8
+}
+
+priv fn relay_text_ok(s: str, most: u64) -> bool {
+    if s.len() == 0 || s.len() > most { return false }
+    for i in 0..s.len() { if s.byte(i) < 32 || s.byte(i) == 127 { return false } }
+    true
+}
+
+priv fn relay_token_ok(s: str) -> bool {
+    if s.len() < RELAY_MIN_TOKEN || s.len() > RELAY_MAX_TOKEN { return false }
+    for i in 0..s.len() { if s.byte(i) < 33 || s.byte(i) > 126 { return false } }
+    true
+}
+
+priv fn relay_offers_ok(offers: Vec<RelayOffer>) -> bool {
+    if offers.len() > RELAY_MAX_OFFERS { return false }
+    for i in 0..offers.len() {
+        let o = offers[i].clone()
+        if o.id == 0 || !relay_text_ok(o.key, 256) || !relay_text_ok(o.name, 256) || o.formats.len() > 32 { return false }
+        if o.formats.is_empty() && o.sound.is_none() { return false }
+        if o.sound is .Some(s) && !relay_sound_ok(s) { return false }
+        for f in o.formats { if relay_picture_bytes(f).is_none() { return false } }
+        for j in 0..i { if offers[j].id == o.id || offers[j].key == o.key { return false } }
+    }
+    true
+}
+
+// ---------------------------------------------------------------- control
+
+// The hello carries the token, so these types are never shown.
+@derive(std.Json)
+priv enum RelayToStudio {
+    Hello {
+        protocol: u32
+        token: str
+        node_id: str
+        node_name: str
+        session_id: str
+        offers: Vec<RelayOffer>
+    }
+    Offers { offers: Vec<RelayOffer> }
+    Opened { stream: u64, sound: bool }
+    Closed { stream: u64, reason: RelayStop }
+    Pong { id: u64, node_ns: u64 }
+}
+
+@derive(std.Json)
+priv enum RelayToNode {
+    Welcome { session: SessionToken, engine: EngineIdentity }
+    Refused { reason: RelayRefusal }
+    Open { stream: u64, source: u64, format: Option<freemix.io.CaptureFormat>, sound: bool }
+    Close { stream: u64 }
+    /// The studio holds every picture up to this one.
+    Seen { stream: u64, sequence: u64 }
+    Tally { stream: u64, preview: bool, program: bool }
+    Ping { id: u64 }
+}
+
+// ---------------------------------------------------------------- records
+
+@derive(Copy, Eq, Show)
+priv enum RelayKind { Control, Picture, Sound }
+
+@derive(Copy, Eq, Show)
+priv struct RelayHeader {
+    kind: RelayKind
+    length: u64
+    stream: u64 = 0
+    sequence: u64 = 0
+    pts_ns: u64 = 0
+    captured_ns: u64 = 0
+}
+
+priv struct RelayRecord { header: RelayHeader, body: Vec<u8> }
+
+priv fn relay_encode_header(h: RelayHeader) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(RELAY_HEADER_BYTES)
+    out.push_bytes(b"FMRL")
+    let kind: u8 = match h.kind { .Control => 1, .Picture => 2, .Sound => 3 }
+    out.push(kind)
+    out.push(0u8)
+    out.push(0u8)
+    out.push(0u8)
+    out.push_u32_le(h.length.to_u32())
+    out.push_u32_le(h.stream.to_u32())
+    out.push_u64_le(h.sequence)
+    out.push_u64_le(h.pts_ns)
+    out.push_u64_le(h.captured_ns)
+    out
+}
+
+priv fn relay_decode_header(b: [u8]) -> RelayHeader fails { RelayFault } {
+    if b.len() != RELAY_HEADER_BYTES || b[0] != 'F' || b[1] != 'M' || b[2] != 'R' || b[3] != 'L' ||
+        b[5] != 0 || b[6] != 0 || b[7] != 0 { fail RelayFault.Protocol }
+    let kind: RelayKind = match b[4] {
+        1 => .Control,
+        2 => .Picture,
+        3 => .Sound,
+        _ => fail RelayFault.Protocol,
+    }
+    let h = RelayHeader {
+        kind, length: std.bytes.load_u32_le(b, 8).to_u64(), stream: std.bytes.load_u32_le(b, 12).to_u64(),
+        sequence: std.bytes.load_u64_le(b, 16), pts_ns: std.bytes.load_u64_le(b, 24),
+        captured_ns: std.bytes.load_u64_le(b, 32),
+    }
+    if h.pts_ns > RELAY_MAX_NS || h.captured_ns > RELAY_MAX_NS { fail RelayFault.Protocol }
+    h
+}
+
+/// The media one open stream may send. Zero bytes means none of that kind.
+@derive(Copy, Eq, Show)
+priv struct RelayLimit { stream: u64, picture: u64, channels: u64 }
+
+priv fn relay_admit(limits: Vec<RelayLimit>, h: RelayHeader) -> bool {
+    if h.kind == .Control { return h.stream == 0 && h.length > 0 && h.length <= RELAY_CONTROL_BYTES }
+    for l in limits {
+        if l.stream != h.stream { continue }
+        if h.kind == .Picture { return l.picture > 0 && h.length == l.picture }
+        return l.channels > 0 && h.length > 0 && h.length % (l.channels * 4) == 0 &&
+            h.length <= l.channels * 4 * RELAY_BLOCK_FRAMES
+    }
+    false
+}
+
+/// Reassembles records from any split of the byte stream.
+priv struct RelayInbox {
+    limits: Vec<RelayLimit> = []
+    bytes: Vec<u8> = []
+    header: Option<RelayHeader> = .None
+    ready: Option<RelayRecord> = .None
+}
+
+/// Takes bytes up to the end of the current record and says how many. Collect
+/// `ready` before the next call, since a record may change the limits.
+priv fn relay_feed(mut inbox: RelayInbox, bytes: [u8]) -> u64 fails { RelayFault } {
+    let current = inbox.header
+    let goal: u64 = if current is .Some(h) { h.length } else { RELAY_HEADER_BYTES }
+    let n = std.num.min<u64>(goal - inbox.bytes.len(), bytes.len())
+    inbox.bytes.push_bytes(bytes[0..n])
+    if inbox.bytes.len() < goal { return n }
+    let body = std.mem.take(mut inbox.bytes)
+    if current is .Some(h) {
+        inbox.ready = .Some(RelayRecord { header: h, body: move body })
+        inbox.header = .None
+        return n
+    }
+    let next = relay_decode_header(body.view_of())?
+    if !relay_admit(inbox.limits, next) { fail RelayFault.Protocol }
+    inbox.header = .Some(next)
+    n
+}
+
+// ---------------------------------------------------------------- one connection
+
+/// Pictures sent but not yet confirmed, so that old ones never pile up in the
+/// buffers of the network.
+priv struct RelayFlight { stream: u64, sent: Vec<u64> = [] }
+
+priv struct RelayLane {
+    conn: u64
+    inbox: RelayInbox = RelayInbox {}
+    waiting: Vec<RelayRecord> = []
+    head: Vec<u8> = []
+    sending: Option<RelayRecord> = .None
+    at: u64 = 0
+    flights: Vec<RelayFlight> = []
+    wrote_ns: u64
+    heard_ns: u64
+    sent_bytes: u64 = 0
+}
+
+priv fn relay_lane(conn: u64, now_ns: u64) -> RelayLane { RelayLane { conn, wrote_ns: now_ns, heard_ns: now_ns } }
+
+priv fn relay_put_control(mut lane: RelayLane, json: str) fails { RelayFault } {
+    let count: u64 = 0
+    for r in lane.waiting { if r.header.kind == .Control { count += 1 } }
+    if json.len() > RELAY_CONTROL_BYTES { fail RelayFault.Config }
+    if count >= RELAY_CONTROLS { fail RelayFault.Stalled }
+    let body: Vec<u8> = Vec.with_capacity(json.len())
+    body.push_str(json)
+    lane.waiting.push(RelayRecord { header: RelayHeader { kind: .Control, length: body.len() }, body: move body })
+}
+
+/// Queues media and says how many older records of the stream it displaced:
+/// only the newest picture waits, and at most `sounds` sound blocks.
+priv fn relay_put_media(mut lane: RelayLane, header: RelayHeader, move body: Vec<u8>, sounds: u64) -> u64 {
+    let keep: u64 = if header.kind == .Picture { 0 } else { sounds.saturating_sub(1) }
+    let held: u64 = 0
+    for r in lane.waiting { if r.header.stream == header.stream && r.header.kind == header.kind { held += 1 } }
+    let lost: u64 = 0
+    let i: u64 = 0
+    while held > keep && i < lane.waiting.len() {
+        if lane.waiting[i].header.stream == header.stream && lane.waiting[i].header.kind == header.kind {
+            let _ = lane.waiting.try_remove(i)
+            held -= 1
+            lost += 1
+        } else { i += 1 }
+    }
+    lane.waiting.push(RelayRecord { header, body: move body })
+    lost
+}
+
+priv fn relay_forget(mut lane: RelayLane, stream: u64) {
+    lane.waiting.retain { r => r.header.kind == .Control || r.header.stream != stream }
+    lane.flights.retain { f => f.stream != stream }
+    lane.inbox.limits.retain { l => l.stream != stream }
+}
+
+priv fn relay_flying(lane: RelayLane, stream: u64) -> u64 {
+    for f in lane.flights { if f.stream == stream { return f.sent.len() } }
+    0
+}
+
+priv fn relay_keep_after(mut sent: Vec<u64>, sequence: u64) { sent.retain { s => s > sequence } }
+
+priv fn relay_landed(mut lane: RelayLane, stream: u64, sequence: u64) {
+    for f in mut lane.flights { if f.stream == stream { relay_keep_after(mut f.sent, sequence) } }
+}
+
+/// Control first, then sound, then pictures whose stream has room in flight.
+priv fn relay_next(mut lane: RelayLane, window: u64) -> Option<RelayRecord> {
+    let best: Option<u64> = .None
+    let rank: u64 = 3
+    for i in 0..lane.waiting.len() {
+        let h = lane.waiting[i].header
+        let mine: u64 = match h.kind { .Control => 0, .Sound => 1, .Picture => 2 }
+        if mine >= rank || (mine == 2 && relay_flying(lane, h.stream) >= window) { continue }
+        best = .Some(i)
+        rank = mine
+    }
+    let .Some(i) = best else { return .None }
+    let h = lane.waiting[i].header
+    if h.kind == .Picture {
+        let known = false
+        for f in mut lane.flights {
+            if f.stream == h.stream {
+                f.sent.push(h.sequence)
+                known = true
+            }
+        }
+        if !known { lane.flights.push(RelayFlight { stream: h.stream, sent: [h.sequence] }) }
+    }
+    lane.waiting.try_remove(i)
+}
+
+/// One write from `at` bytes into the header and body.
+priv fn relay_send_part(conn: u64, head: Vec<u8>, body: Vec<u8>, at: u64, most: u64) -> u64
+    needs { RelayLink } fails { RelayFault } {
+    if at < head.len() { return RelayLink.send(conn, head[at..head.len()]) catch { _ => fail RelayFault.Link } }
+    let from = at - head.len()
+    let to = std.num.min<u64>(body.len(), from + most)
+    RelayLink.send(conn, body[from..to]) catch { _ => fail RelayFault.Link }
+}
+
+/// Sends what the connection will take now.
+priv fn relay_write(mut lane: RelayLane, window: u64, stall_ns: u64, now_ns: u64) needs { RelayLink } fails { RelayFault } {
+    let budget = RELAY_PUMP_BYTES
+    while budget > 0 {
+        if lane.sending.is_none() {
+            let .Some(next) = relay_next(mut lane, window) else { return }
+            lane.head = relay_encode_header(next.header)
+            lane.at = 0
+            lane.wrote_ns = now_ns
+            lane.sending = .Some(move next)
+        }
+        let .Some(r) = lane.sending.take() else { return }
+        let size = lane.head.len() + r.body.len()
+        let n = relay_send_part(lane.conn, lane.head, r.body, lane.at, budget)?
+        lane.at += n
+        lane.sent_bytes += n
+        budget = budget.saturating_sub(n)
+        if lane.at < size { lane.sending = .Some(move r) }
+        if n == 0 {
+            if now_ns.saturating_sub(lane.wrote_ns) >= stall_ns { fail RelayFault.Stalled }
+            return
+        }
+        lane.wrote_ns = now_ns
+    }
+}
+
+// ---------------------------------------------------------------- samples
+
+/// Interleaved floats to bytes. None if a sample is not finite and sane.
+pub fn relay_pack_sound(samples: Vec<f32>) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(samples.len() * 4)
+    for s in samples {
+        if !(s >= -16.0f32 && s <= 16.0f32) { return .None }
+        out.push_u32_le(std.f32.to_bits(s))
+    }
+    .Some(move out)
+}
+
+priv fn relay_unpack_sound(bytes: [u8]) -> Vec<f32> fails { RelayFault } {
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 {
+        let s = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))
+        if !(s >= -16.0f32 && s <= 16.0f32) { fail RelayFault.Protocol }
+        out.push(s)
+    }
+    out
+}
+
+/// BGRA to opaque RGBA in place.
+priv fn relay_bgra(mut data: Vec<u8>) {
+    let order = std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15])
+    let solid = std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255])
+    let i: u64 = 0
+    while i + 16 <= data.len() {
+        let v = std.simd.u8x16.swizzle(std.simd.u8x16.load(data, i), order)
+        std.simd.u8x16.max(v, solid).store(mut data, i)
+        i += 16
+    }
+    while i + 4 <= data.len() {
+        let b = data[i]
+        data[i] = data[i + 2]
+        data[i + 2] = b
+        data[i + 3] = 255u8
+        i += 4
+    }
+}
+
+priv fn relay_level(v: i64) -> u8 {
+    if v <= 0 { 0u8 } else if v >= 65_280 { 255u8 } else { (v / 256).to_u8() }
+}
+
+/// Limited-range Rec.709 NV12 to opaque RGBA, which is what the compositor
+/// takes. Each pair of pixels shares its chroma.
+priv fn relay_nv12(data: [u8], width: u64, height: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(width * height * 4)
+    for y in 0..height {
+        let chroma = width * height + y / 2 * width
+        for x in 0..width {
+            let c = chroma + x / 2 * 2
+            let luma = (data[y * width + x].to_i64() - 16) * 298 + 128
+            let u = data[c].to_i64() - 128
+            let v = data[c + 1].to_i64() - 128
+            let at = (y * width + x) * 4
+            out[at] = relay_level(luma + 459 * v)
+            out[at + 1] = relay_level(luma - 55 * u - 136 * v)
+            out[at + 2] = relay_level(luma + 541 * u)
+            out[at + 3] = 255u8
+        }
+    }
+    out
+}
+
+/// Opaque full-range RGBA, ready for the compositor.
+priv fn relay_raw_video(f: freemix.io.CaptureFormat, pts_ns: u64, move data: Vec<u8>) -> freemix.types.RawVideo {
+    let bgra = f.pixel_format == .Bgra
+    if bgra { relay_bgra(mut data) } else { data = relay_nv12(data.view_of(), f.width, f.height) }
+    freemix.types.RawVideo {
+        data: move data, pts_ns: pts_ns.to_i64(), duration_ns: 1_000_000_000 * f.rate.den / f.rate.num,
+        format: freemix.types.VideoFormat {
+            dims: freemix.types.VideoDimensions { width: f.width, height: f.height }, rate: f.rate,
+            pixel: .Rgba8, scan: .Progressive,
+            color: freemix.types.ColorMetadata {
+                primaries: .Rec709, transfer: if bgra { .Srgb } else { .Rec709 }, matrix: .Bt709, range: .Full,
+            },
+        },
+    }
+}
