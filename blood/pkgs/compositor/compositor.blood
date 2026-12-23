@@ -63,6 +63,19 @@ pub fn compose_band(
     row_start: u64,
     row_end: u64,
 ) fails { CompositorError } {
+    compose_band_with(plan, inputs, mut band, row_start, row_end, true)?
+}
+
+/// `direct` picks the table-driven loop for layers it draws exactly; tests
+/// turn it off to compare with the general per-pixel path.
+priv fn compose_band_with(
+    plan: RenderPlan,
+    inputs: [freemix.types.RawVideo],
+    mut band: [u8],
+    row_start: u64,
+    row_end: u64,
+    direct: bool,
+) fails { CompositorError } {
     validate_dimensions(plan.width, plan.height)?
     validate_plan(plan)?
     if row_start > row_end || row_end > plan.height {
@@ -87,6 +100,10 @@ pub fn compose_band(
             .None => CropRect.new(0, 0, frame.format.dims.width, frame.format.dims.height),
         }
         let tilt = tilt_new(layer.transform(), layer.rotation_millidegrees)
+        if direct && direct_layer(layer) {
+            compose_direct_band(plan, layer, frame, src_region, opacity, tilt, mut band, row_start, row_end)
+            continue
+        }
         match tilt {
             .Some(t) => compose_tilted_layer_band(plan, layer, frame, src_region, opacity, t, mut band, row_start, row_end),
             .None => compose_layer_band(plan, layer, frame, src_region, opacity, mut band, row_start, row_end),

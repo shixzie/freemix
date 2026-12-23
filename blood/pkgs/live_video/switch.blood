@@ -31,7 +31,7 @@ priv fn over_black(mut data: [u8]) {
 priv fn bus_source(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], source: freemix.switcher.MixSource, depth: u64,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     match source {
         .Input(id) => {
             let frame = source_frame(mut cache, c, show, project, sources, id, depth)?
@@ -113,7 +113,7 @@ priv fn blend_premultiplied(mut dst: [u8], src: [u8], alpha: u8) {
 priv fn switched(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], mix: freemix.switcher.MixState, depth: u64,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     visit(mut cache, depth)?
     let (kind, from, to, num, den) = if mix.t_bar is .Some(bar) {
         (bar.kind, bar.from, bar.to, bar.mix_numerator(), bar.mix_denominator())
@@ -158,7 +158,7 @@ priv fn switched(
     let right = bus_source(mut cache, c, show, project, sources, to, depth + 1)?
     try {
         let plan = freemix.compositor.TransitionPlan.compile(effect, num.to_u64(), den.to_u64())?
-        freemix.compositor.execute_transition(plan, left, right)?
+        Raster.transition(plan, left, right)?
     } catch { e => fail VideoError.Transition(e) }
 }
 
@@ -233,7 +233,7 @@ priv fn paint_overlay(
 priv fn overlays(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], move base: freemix.types.RawVideo,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     for ch in show.switcher.overlays {
         let .Some(id) = ch.source else { continue }
         if !ch.shows(id) || ch.opacity == 0 { continue }

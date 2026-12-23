@@ -1,0 +1,69 @@
+namespace freemix.live_video
+
+// Where the whole-canvas pixel work of a render runs. Every layer returns
+// the same bytes: the GPU repeats the CPU compositor's integer arithmetic,
+// and whatever it cannot repeat, or fails at, is drawn on the CPU. Public only
+// because `render` provides it; call `render` or `render_fast` instead.
+
+pub service Raster {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError }
+}
+
+/// The calling thread, with no authority.
+pub layer Raster.Cpu: Raster {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        freemix.compositor.compose_cpu(plan, frames)?
+    }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError } {
+        freemix.compositor.execute_transition(plan, from, to)?
+    }
+}
+
+/// The GPU first, then the task pool.
+pub layer Raster.Fast: Raster needs { freemix.metal.MetalCompositor, std.tasks.Tasks } {
+    fn compose(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+        fails { freemix.compositor.CompositorError } {
+        let drawn = try freemix.metal.MetalCompositor.compose_plan(plan, frames)
+        if drawn is .Ok(data) {
+            let format = if frames.len() > 0 { frames[0].format } else {
+                freemix.sim.sim_video_format(plan.width, plan.height, freemix.types.FPS_25)
+            }
+            format.dims = freemix.types.VideoDimensions { width: plan.width, height: plan.height }
+            return freemix.types.RawVideo { data, format, pts_ns: 0, duration_ns: format.rate.frame_ns() }
+        }
+        freemix.compositor.compose_parallel(plan, frames)?
+    }
+    fn transition(plan: freemix.compositor.TransitionPlan, from: freemix.types.RawVideo, to: freemix.types.RawVideo) -> freemix.types.RawVideo
+        fails { freemix.compositor.TransitionError } {
+        let dims = from.format.dims
+        let mixes = plan.kind == .Fade || plan.kind == .AlphaFade
+        if mixes && dims == to.format.dims && dims.width <= 16_384 && dims.height <= 16_384
+            && plan.denominator <= freemix.metal.METAL_MAX_MIX_DENOMINATOR.to_u64() {
+            let drawn = try freemix.metal.MetalCompositor.compose(
+                freemix.metal.MetalSize { width: dims.width.to_u32(), height: dims.height.to_u32() },
+                freemix.metal.MetalFrame { pixels: from.data }, freemix.metal.MetalFrame { pixels: to.data },
+                freemix.metal.MetalBlend.Mix { numerator: plan.numerator.to_u32(), denominator: plan.denominator.to_u32() })
+            if drawn is .Ok(data) {
+                return freemix.types.RawVideo { data, format: from.format, pts_ns: from.pts_ns, duration_ns: from.duration_ns, keyframe: from.keyframe }
+            }
+        }
+        freemix.compositor.execute_transition(plan, from, to)?
+    }
+}
+
+/// `render` with scenes and crossfades on the GPU and the rest of the scene
+/// work shared over the task pool. Same arguments, same pixels, same errors.
+/// Provide `freemix.metal.MetalCompositor.Live` where a GPU opens, otherwise
+/// `freemix.metal.MetalCompositor.Unavailable`; one compositor serves every
+/// bus, and `MetalCompositor.stats().composites` counts the draws it took.
+pub fn render_fast(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
+    provide { Raster.Fast } { render_on(mut cache, show, project, sources, bus, width, height)? }
+}

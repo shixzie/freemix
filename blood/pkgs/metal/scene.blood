@@ -1,0 +1,242 @@
+namespace freemix.metal
+
+// A whole compositor plan in one GPU submission. The kernel repeats the
+// integer arithmetic of freemix.compositor.compose_band for nearest-sampled,
+// source-over layers, so its pixels are identical. Plans outside that subset
+// are refused as `UnsupportedPlan`, never approximated.
+
+priv const SCENE_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct Layer {
+    int x0, y0; uint canvas;
+    int tx, ty; uint fw, fh, sw, sh, turn;
+    uint cx, cy, cw, ch, stride;
+    uint masked, invert, mx, my, mw, mh;
+    uint border, opacity, straight, tilted;
+    int sine, cosine, dcx, dcy;
+};
+static uint4 scale(uint4 c, uint by) { return (c * by + 127u) / 255u; }
+
+static uint4 tap(device const uchar4 *src, constant Layer &p, int px, int py) {
+    if (px < 0 || py < 0 || px >= int(p.fw) || py >= int(p.fh)) return uint4(0u);
+    uint x = uint(px), y = uint(py);
+    if (p.border > 0u && (x < p.border || p.fw - x <= p.border || y < p.border || p.fh - y <= p.border)) return uint4(255u);
+    uint2 s = uint2(x, y);
+    if (p.turn == 1u) s = uint2(y, p.sh - 1u - x);
+    else if (p.turn == 2u) s = uint2(p.sw - 1u - x, p.sh - 1u - y);
+    else if (p.turn == 3u) s = uint2(p.sw - 1u - y, x);
+    uint lx = min(s.x * p.cw / p.sw, p.cw - 1u);
+    uint ly = min(s.y * p.ch / p.sh, p.ch - 1u);
+    if (p.masked != 0u) {
+        bool inside = lx >= p.mx && ly >= p.my && lx < p.mx + p.mw && ly < p.my + p.mh;
+        if (inside == (p.invert != 0u)) return uint4(0u);
+    }
+    uint4 c = uint4(src[(p.cy + ly) * p.stride + p.cx + lx]);
+    if (p.straight != 0u) c.rgb = (c.rgb * c.a + 127u) / 255u;
+    return c;
+}
+
+kernel void scene_fill(device uint *out [[buffer(1)]], constant uint2 &p [[buffer(2)]],
+                       uint i [[thread_position_in_grid]]) {
+    if (i < p.x) out[i] = p.y;
+}
+
+kernel void scene_layer(device const uchar4 *src [[buffer(0)]], device uchar4 *out [[buffer(1)]],
+                        constant Layer &p [[buffer(2)]], constant uint2 &size [[buffer(3)]],
+                        uint2 at [[thread_position_in_grid]]) {
+    if (at.x >= size.x || at.y >= size.y) return;
+    int x = p.x0 + int(at.x), y = p.y0 + int(at.y);
+    uint4 c;
+    if (p.tilted != 0u) {
+        long dx = 2 * long(x) + 1 - long(p.dcx), dy = 2 * long(y) + 1 - long(p.dcy);
+        long u = long(p.cosine) * dx + long(p.sine) * dy + ((long(p.fw) - 1) << 30);
+        long v = long(p.cosine) * dy - long(p.sine) * dx + ((long(p.fh) - 1) << 30);
+        u >>= 23; v >>= 23;
+        long col = u >> 8, row = v >> 8;
+        if (col < -1 || row < -1 || col >= long(p.fw) || row >= long(p.fh)) return;
+        uint fx = uint(u & 255), fy = uint(v & 255);
+        int l = int(col), t = int(row);
+        uint4 top = tap(src, p, l, t) * (256u - fx) + tap(src, p, l + 1, t) * fx;
+        uint4 low = tap(src, p, l, t + 1) * (256u - fx) + tap(src, p, l + 1, t + 1) * fx;
+        c = min((top * (256u - fy) + low * fy + 32768u) >> 16, 255u);
+    } else {
+        c = tap(src, p, x - p.tx, y - p.ty);
+    }
+    if (p.opacity < 255u) c = scale(c, p.opacity);
+    if (c.a == 0u) return;
+    uint i = uint(y) * p.canvas + uint(x);
+    out[i] = uchar4(min(c + scale(uint4(out[i]), 255u - c.a), 255u));
+}
+"""
+
+/// Farthest a layer may sit or reach, in pixels. Keeps shader arithmetic in range.
+priv const SCENE_REACH: u64 = 4_194_304
+
+/// One draw: the frame it reads, the output window it touches and its shader constants.
+@derive(Copy)
+priv struct SceneDraw {
+    slot: u64
+    width: u32
+    height: u32
+    params: [u32; 29]
+}
+
+/// Two's complement bits of a value already known to fit `i32`.
+priv fn bits(v: i64) -> u32 { (if v < 0 { v + 4_294_967_296 } else { v }).to_u32() }
+
+priv fn far(v: i64) -> bool { v > SCENE_REACH.to_i64() || v < 0 - SCENE_REACH.to_i64() }
+
+priv fn refuse(detail: str) -> MetalError { MetalError.UnsupportedPlan { detail: detail.clone() } }
+
+/// Checks everything the shader assumes, and drops layers that cannot show.
+priv fn scene_draws(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<SceneDraw> fails { MetalError } {
+    if !plan.safe_areas.is_empty() || plan.center_cross.enabled { fail refuse("operator guides") }
+    let draws: Vec<SceneDraw> = []
+    for layer in plan.layers {
+        if layer.source_slot >= frames.len() { fail refuse("a layer has no frame") }
+        if layer.blend_mode != .Normal { fail refuse("blend mode") }
+        if layer.sampling != .Nearest { fail refuse("bilinear sampling") }
+        if layer.key is .Some(_) || layer.matte is .Some(_) { fail refuse("unapplied key or matte") }
+        let format = frames[layer.source_slot].format
+        if format.pixel != .Rgba8 { fail refuse("frame is not RGBA8") }
+        let sw = format.dims.width
+        let sh = format.dims.height
+        if sw == 0 || sh == 0 || sw > 16_384 || sh > 16_384 { fail refuse("frame size") }
+        check_layout(sw * sh * 4, frames[layer.source_slot].data.len())?
+        let r = layer.crop ?? freemix.compositor.CropRect.new(0, 0, sw, sh)
+        if !r.is_valid(sw, sh) { fail refuse("crop outside the frame") }
+        let w = layer.scale_width
+        let h = layer.scale_height
+        let opacity = freemix.compositor.opacity_u8(layer.opacity_bp)
+        if w == 0 || h == 0 || opacity == 0 { continue }
+        if w > 262_143 || h > 262_143 || w * r.width > 4_294_967_295 || h * r.height > 4_294_967_295 {
+            fail refuse("layer size")
+        }
+        if far(layer.translation_x) || far(layer.translation_y) { fail refuse("layer position") }
+        if layer.inset_border_width > SCENE_REACH { fail refuse("border width") }
+        let (masked, invert, mx, my, mw, mh) = if layer.mask is .Some(m) {
+            if m.x > SCENE_REACH || m.y > SCENE_REACH || m.width > SCENE_REACH || m.height > SCENE_REACH {
+                fail refuse("mask size")
+            }
+            (1u32, if m.invert { 1u32 } else { 0u32 }, m.x.to_u32(), m.y.to_u32(), m.width.to_u32(), m.height.to_u32())
+        } else { (0u32, 0u32, 0u32, 0u32, 0u32, 0u32) }
+        let (fw, fh) = layer.transform().footprint()
+        let x0 = layer.translation_x
+        let y0 = layer.translation_y
+        let x1 = x0 + fw.to_i64()
+        let y1 = y0 + fh.to_i64()
+        let (tilted, sine, cosine, dcx, dcy) =
+            if freemix.compositor.tilt_new(layer.transform(), layer.rotation_millidegrees) is .Some(t) {
+                x0 = t.x0
+                y0 = t.y0
+                x1 = t.x1
+                y1 = t.y1
+                (1u32, bits(t.sin_q30), bits(t.cos_q30), bits(t.double_center_x), bits(t.double_center_y))
+            } else { (0u32, 0u32, 0u32, 0u32, 0u32) }
+        x0 = std.num.max(x0, 0)
+        y0 = std.num.max(y0, 0)
+        x1 = std.num.min(x1, plan.width.to_i64())
+        y1 = std.num.min(y1, plan.height.to_i64())
+        if x0 >= x1 || y0 >= y1 { continue }
+        let turn: u32 = match layer.rotation {
+            .Deg0 => 0
+            .Deg90 => 1
+            .Deg180 => 2
+            .Deg270 => 3
+        }
+        draws.push(SceneDraw {
+            slot: layer.source_slot, width: (x1 - x0).to_u32(), height: (y1 - y0).to_u32(),
+            params: [
+                bits(x0), bits(y0), plan.width.to_u32(),
+                bits(layer.translation_x), bits(layer.translation_y), fw.to_u32(), fh.to_u32(), w.to_u32(), h.to_u32(), turn,
+                r.x.to_u32(), r.y.to_u32(), r.width.to_u32(), r.height.to_u32(), sw.to_u32(),
+                masked, invert, mx, my, mw, mh,
+                layer.inset_border_width.to_u32(), opacity.to_u32(),
+                if layer.alpha_mode == .Straight { 1u32 } else { 0u32 }, tilted,
+                sine, cosine, dcx, dcy,
+            ]
+        })
+    }
+    draws
+}
+
+/// Renders under the lock and reads back outside it, like `compose_locked`.
+priv fn plan_locked(state: std.sync.Mutex<Engine>, plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<u8>
+    needs { MetalSys } fails { MetalError } {
+    if plan.width > 16_384 || plan.height > 16_384 { fail refuse("canvas size") }
+    let size = MetalSize { width: plan.width.to_u32(), height: plan.height.to_u32() }
+    let bytes = frame_bytes(size)?
+    let draws = scene_draws(plan, frames)?
+    let rendered = state.with { mut e => try scene_render(mut e, size, bytes, plan.background, draws, frames) }
+    let slot = rendered?
+    let out = Vec.zeroed_u8(bytes)
+    let _ = MetalSys.copy_out(mut out, MetalSys.contents(slot.buffer), bytes)
+    state.with { mut e => keep_output(mut e, slot) }
+    out
+}
+
+priv fn scene_render(
+    mut e: Engine, size: MetalSize, bytes: u64, bg: freemix.compositor.Rgba8, draws: [SceneDraw], frames: [freemix.types.RawVideo],
+) -> Slot needs { MetalSys } fails { MetalError } {
+    if bytes > e.limit { fail MetalError.FrameTooLarge { bytes, limit: e.limit } }
+    let pool = MetalSys.pool()
+    defer MetalSys.drain(pool)
+    let target = take_output(mut e, size, bytes)?
+    errdefer keep_output(mut e, target)
+    let color = bg.r.to_u32() + bg.g.to_u32() * 256 + bg.b.to_u32() * 65_536 + bg.a.to_u32() * 16_777_216
+    e.stats.last_gpu_ns = 0
+    // Each batch reads at most as many frames as the pool can hold at once.
+    let next: u64 = 0
+    let first = true
+    while first || next < draws.len() {
+        // (frame, input buffer) pairs this batch has placed.
+        let placed: Vec<(u64, u64)> = []
+        let pinned: Vec<u64> = []
+        let end = next
+        while end < draws.len() {
+            let slot = draws[end].slot
+            let known = false
+            for p in placed { if p.0 == slot { known = true } }
+            if !known {
+                if pinned.len() == e.capacity { break }
+                let f = frames[slot]
+                let need = f.data.len()
+                if need > e.limit { fail MetalError.FrameTooLarge { bytes: need, limit: e.limit } }
+                let dims = MetalSize { width: f.format.dims.width.to_u32(), height: f.format.dims.height.to_u32() }
+                let i = resident(mut e, dims, need, MetalFrame { pixels: f.data }, pinned)?
+                pinned.push(i)
+                placed.push((slot, i))
+            }
+            end += 1
+        }
+        let .Some(commands) = MetalSys.commands(e.queue) else { fail MetalError.CreationFailed { object: "command buffer" } }
+        // A serial encoder: each draw sees the pixels of the one before it.
+        let .Some(encoder) = MetalSys.encoder(commands) else { fail MetalError.CreationFailed { object: "compute encoder" } }
+        MetalSys.set_buffer(encoder, target.buffer, 0, 1)
+        if first {
+            MetalSys.set_pipeline(encoder, e.fill)
+            MetalSys.set_bytes(encoder, [(bytes / 4).to_u32(), color], 8, 2)
+            MetalSys.dispatch(encoder, move Extent { width: (bytes / 4 + e.group - 1) / e.group, height: 1, depth: 1 },
+                move Extent { width: e.group, height: 1, depth: 1 })
+        }
+        MetalSys.set_pipeline(encoder, e.layer)
+        for n in next..end {
+            let d = draws[n]
+            for p in placed {
+                if p.0 == d.slot { MetalSys.set_buffer(encoder, e.inputs[p.1].buffer, 0, 0) }
+            }
+            MetalSys.set_bytes(encoder, d.params, 116, 2)
+            MetalSys.set_bytes(encoder, [d.width, d.height], 8, 3)
+            MetalSys.dispatch(encoder,
+                move Extent { width: (d.width.to_u64() + e.group - 1) / e.group, height: d.height.to_u64(), depth: 1 },
+                move Extent { width: e.group, height: 1, depth: 1 })
+        }
+        MetalSys.end_encoding(encoder)
+        e.stats.last_gpu_ns += finish(commands)?
+        next = end
+        first = false
+    }
+    e.stats.composites += 1
+    target
+}

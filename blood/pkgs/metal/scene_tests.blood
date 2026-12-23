@@ -1,0 +1,88 @@
+namespace freemix.metal
+
+priv fn scene_picture(w: u64, h: u64, seed: u64) -> freemix.types.RawVideo {
+    freemix.types.RawVideo {
+        data: picture(w * h, seed),
+        format: freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: w, height: h },
+            rate: freemix.types.FPS_30, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED },
+        pts_ns: 0, duration_ns: 1
+    }
+}
+
+priv fn scene_plan(w: u64, h: u64, layers: [freemix.compositor.LayerSpec]) -> freemix.compositor.RenderPlan fails { freemix.compositor.CompositorError } {
+    let spec = freemix.compositor.SceneSpec.new(w, h, freemix.compositor.Rgba8.new(20, 7, 90, 200))?
+    for l in layers { spec.push_layer(l) }
+    let (plan, _) = freemix.compositor.compile_scene(spec, .Program, .OperatorOnly)?
+    plan
+}
+
+/// Host tests cannot take a tape, so draws come from a fixed generator.
+priv struct Draws { x: u64 }
+
+priv fn Draws.uint_span(mut d: Draws, lo: u64, hi: u64) -> u64 {
+    d.x = (d.x * 48_271) % 2_147_483_647
+    lo + (d.x >> 5) % (hi - lo + 1)
+}
+
+test "GPU plans equal the CPU compositor for drawn placements" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Live(MetalConfig { input_buffers: 2 }) } {
+            let frames = [scene_picture(61, 37, 3), scene_picture(24, 50, 4), scene_picture(5, 3, 5)].to_vec()
+            let t = Draws { x: 12_345 }
+            for _ in 0..60 {
+                let layers: Vec<freemix.compositor.LayerSpec> = []
+                for _ in 0..t.uint_span(0, 5) {
+                    let slot = t.uint_span(0, 2)
+                    let d = frames[slot].format.dims
+                    let l = freemix.compositor.LayerSpec {
+                        source_slot: slot,
+                        translation_x: t.uint_span(0, 120).to_i64() - 60, translation_y: t.uint_span(0, 100).to_i64() - 50,
+                        scale_width: t.uint_span(1, 130), scale_height: t.uint_span(1, 90),
+                        opacity_bp: t.uint_span(0, 10_000),
+                        alpha_mode: if t.uint_span(0, 1) == 0 { .Straight } else { .Premultiplied },
+                        rotation: match t.uint_span(0, 3) { 0 => .Deg0, 1 => .Deg90, 2 => .Deg180, _ => .Deg270 },
+                    }
+                    if t.uint_span(0, 1) == 0 { l.rotation_millidegrees = t.uint_span(0, 720_000).to_i64() - 360_000 }
+                    if t.uint_span(0, 2) == 0 { l.inset_border_width = t.uint_span(1, 6) }
+                    if t.uint_span(0, 1) == 0 {
+                        let x = t.uint_span(0, d.width - 1)
+                        let y = t.uint_span(0, d.height - 1)
+                        l.crop = .Some(freemix.compositor.CropRect.new(x, y, t.uint_span(1, d.width - x), t.uint_span(1, d.height - y)))
+                    }
+                    if t.uint_span(0, 1) == 0 {
+                        l.mask = .Some(freemix.compositor.RectMask { x: t.uint_span(0, 9), y: t.uint_span(0, 9),
+                            width: t.uint_span(1, 30), height: t.uint_span(1, 30), invert: t.uint_span(0, 1) == 0 })
+                    }
+                    layers.push(l)
+                }
+                let plan = scene_plan(83, 59, layers)?
+                assert MetalCompositor.compose_plan(plan, frames)? == freemix.compositor.compose_cpu(plan, frames)?.data
+            }
+            assert MetalCompositor.stats().composites == 60
+        }
+    }
+}
+
+test "plans the GPU cannot reproduce are refused before drawing" {
+    if std.os.target() is .MacOs {
+        provide { MetalSys, MetalCompositor.Live(MetalConfig {}) } {
+            let frames = [scene_picture(8, 8, 1)].to_vec()
+            let base = freemix.compositor.LayerSpec { scale_width: 8, scale_height: 8 }
+            let add = base
+            add.blend_mode = .Add
+            let smooth = base
+            smooth.sampling = .Bilinear
+            let keyed = base
+            keyed.key = .Some(.Luma(freemix.compositor.LumaKey.new(10, 5, false)))
+            let lost = base
+            lost.source_slot = 3
+            for l in [add, smooth, keyed, lost] {
+                assert (try MetalCompositor.compose_plan(scene_plan(8, 8, [l])?, frames)) is .Err(.UnsupportedPlan { .. })
+            }
+            let short = frames.clone()
+            short[0].data = [1, 2, 3, 4]
+            assert (try MetalCompositor.compose_plan(scene_plan(8, 8, [base])?, short)) is .Err(.FrameLayout { expected: 256, actual: 4 })
+            assert MetalCompositor.stats() == MetalStats {}
+        }
+    }
+}

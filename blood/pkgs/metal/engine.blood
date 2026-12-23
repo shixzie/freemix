@@ -40,6 +40,8 @@ priv struct Engine {
     device: Obj
     queue: Obj
     pipeline: Obj
+    fill: Obj
+    layer: Obj
     name: str
     group: u64
     limit: u64
@@ -80,12 +82,16 @@ priv fn open_engine(device: Option<Obj>, config: MetalConfig, source: str) -> En
     }
     let pool = MetalSys.pool()
     defer MetalSys.drain(pool)
-    let pipeline = build_pipeline(gpu, source)?
+    let pipeline = build_pipeline(gpu, source, "compose")?
     errdefer MetalSys.release(pipeline)
+    let fill = build_pipeline(gpu, SCENE_MSL, "scene_fill")?
+    errdefer MetalSys.release(fill)
+    let layer = build_pipeline(gpu, SCENE_MSL, "scene_layer")?
+    errdefer MetalSys.release(layer)
     let .Some(queue) = MetalSys.queue(gpu) else { fail MetalError.CreationFailed { object: "command queue" } }
-    let most = MetalSys.max_threads(pipeline)
+    let most = std.num.min(MetalSys.max_threads(pipeline), std.num.min(MetalSys.max_threads(fill), MetalSys.max_threads(layer)))
     Engine {
-        device: gpu, queue, pipeline,
+        device: gpu, queue, pipeline, fill, layer,
         name: read_string(MetalSys.device_name(gpu)),
         group: if most < 64 { most } else { 64 },
         limit: MetalSys.max_buffer(gpu),
@@ -94,7 +100,7 @@ priv fn open_engine(device: Option<Obj>, config: MetalConfig, source: str) -> En
     }
 }
 
-priv fn build_pipeline(gpu: Obj, source: str) -> Obj needs { MetalSys } fails { MetalError } {
+priv fn build_pipeline(gpu: Obj, source: str, name: str) -> Obj needs { MetalSys } fails { MetalError } {
     let error: [u64; 1] = [0u64]
     let text = new_string(source)?
     defer MetalSys.release(text)
@@ -102,10 +108,10 @@ priv fn build_pipeline(gpu: Obj, source: str) -> Obj needs { MetalSys } fails { 
         fail MetalError.ShaderRejected { detail: read_error(error[0]) }
     }
     defer MetalSys.release(library)
-    let entry = new_string("compose")?
+    let entry = new_string(name)?
     defer MetalSys.release(entry)
     let .Some(function) = MetalSys.function(library, entry) else {
-        fail MetalError.ShaderRejected { detail: "no compose function" }
+        fail MetalError.ShaderRejected { detail: "no ${name} function" }
     }
     defer MetalSys.release(function)
     // A successful compile may still have reported warnings through `error`.
@@ -119,6 +125,8 @@ priv fn build_pipeline(gpu: Obj, source: str) -> Obj needs { MetalSys } fails { 
 priv fn engine_close(mut e: Engine) needs { MetalSys } {
     engine_trim(mut e)
     MetalSys.release(e.pipeline)
+    MetalSys.release(e.fill)
+    MetalSys.release(e.layer)
     MetalSys.release(e.queue)
     MetalSys.release(e.device)
 }
@@ -147,12 +155,14 @@ priv fn new_slot(mut e: Engine, size: MetalSize, bytes: u64) -> Slot needs { Met
 
 /// Picks the buffer a frame should overwrite: an older generation of its source, then any
 /// same-size buffer without a key, then a fresh one, then the least recently used.
-priv fn choose_slot(mut e: Engine, size: MetalSize, bytes: u64, key: Option<MetalFrameKey>, pinned: Option<u64>) -> u64
+priv fn choose_slot(mut e: Engine, size: MetalSize, bytes: u64, key: Option<MetalFrameKey>, pinned: [u64]) -> u64
     needs { MetalSys } fails { MetalError } {
     let spare: Option<u64> = .None
     let oldest: Option<u64> = .None
     for i in 0..e.inputs.len() {
-        if pinned == .Some(i) { continue }
+        let held_back = false
+        for p in pinned { if p == i { held_back = true } }
+        if held_back { continue }
         let slot = e.inputs[i]
         if slot.bytes == bytes {
             if slot.key is .Some(held) {
@@ -186,7 +196,7 @@ priv fn choose_slot(mut e: Engine, size: MetalSize, bytes: u64, key: Option<Meta
 }
 
 /// Index of an input buffer holding `frame`, uploading only when its key is not resident.
-priv fn resident(mut e: Engine, size: MetalSize, bytes: u64, frame: MetalFrame, pinned: Option<u64>) -> u64
+priv fn resident(mut e: Engine, size: MetalSize, bytes: u64, frame: MetalFrame, pinned: [u64]) -> u64
     needs { MetalSys } fails { MetalError } {
     e.tick += 1
     if frame.key is .Some(wanted) {
@@ -249,8 +259,8 @@ priv fn engine_render(mut e: Engine, size: MetalSize, base: MetalFrame, top: Met
 
     let pool = MetalSys.pool()
     defer MetalSys.drain(pool)
-    let under = resident(mut e, size, bytes, base, .None)?
-    let over = resident(mut e, size, bytes, top, .Some(under))?
+    let under = resident(mut e, size, bytes, base, [])?
+    let over = resident(mut e, size, bytes, top, [under])?
     let target = take_output(mut e, size, bytes)?
     errdefer keep_output(mut e, target)
 
@@ -264,6 +274,14 @@ priv fn engine_render(mut e: Engine, size: MetalSize, base: MetalFrame, top: Met
     let groups = (bytes / 4 + e.group - 1) / e.group
     MetalSys.dispatch(encoder, move Extent { width: groups, height: 1, depth: 1 }, move Extent { width: e.group, height: 1, depth: 1 })
     MetalSys.end_encoding(encoder)
+    let gpu_ns = finish(commands)?
+    e.stats.composites += 1
+    e.stats.last_gpu_ns = gpu_ns
+    target
+}
+
+/// Runs an encoded command buffer to completion and returns its GPU time.
+priv fn finish(commands: Obj) -> u64 needs { MetalSys } fails { MetalError } {
     MetalSys.commit(commands)
     MetalSys.wait(commands)
     let status = MetalSys.status(commands)
@@ -271,7 +289,5 @@ priv fn engine_render(mut e: Engine, size: MetalSize, base: MetalFrame, top: Met
         let detail = if MetalSys.command_error(commands) is .Some(error) { read_error(error.raw) } else { "unknown" }
         fail MetalError.CommandFailed { status, detail }
     }
-    e.stats.composites += 1
-    e.stats.last_gpu_ns = ((MetalSys.gpu_end(commands) - MetalSys.gpu_start(commands)) * 1.0e9).to_u64()
-    target
+    ((MetalSys.gpu_end(commands) - MetalSys.gpu_start(commands)) * 1.0e9).to_u64()
 }

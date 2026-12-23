@@ -1,0 +1,64 @@
+namespace freemix.compositor
+
+priv fn drawn_frame(mut t: std.Tape, w: u64, h: u64) -> freemix.types.RawVideo {
+    let data: Vec<u8> = []
+    let x = t.uint_span(1, 1_000_000)
+    for i in 0..w * h * 4 {
+        x = (x * 48_271) % 2_147_483_647
+        data.push(if i % 4 == 3 && x % 3 == 0 { 255u8 } else { ((x >> 9) % 256).to_u8() })
+    }
+    freemix.types.RawVideo {
+        data, pts_ns: 0, duration_ns: 1,
+        format: freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: w, height: h },
+            rate: freemix.types.FPS_30, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+    }
+}
+
+test "direct layers equal the general path in any band" (seed: u64, mut t: std.Tape) {
+    let frames = [drawn_frame(mut t, 23, 17), drawn_frame(mut t, 6, 31)].to_vec()
+    for _ in 0..24 {
+        let spec = SceneSpec.new(47, 39, Rgba8.new(9, 80, 3, 120))?
+        for _ in 0..t.uint_span(1, 3) {
+            let slot = t.uint_span(0, 1)
+            let d = frames[slot].format.dims
+            let x = t.uint_span(0, d.width - 1)
+            let y = t.uint_span(0, d.height - 1)
+            spec.push_layer(LayerSpec {
+                source_slot: slot,
+                translation_x: t.uint_span(0, 80).to_i64() - 40, translation_y: t.uint_span(0, 60).to_i64() - 30,
+                scale_width: t.uint_span(1, 70), scale_height: t.uint_span(1, 50), opacity_bp: t.uint_span(1, 10_000),
+                alpha_mode: if t.uint_span(0, 1) == 0 { .Straight } else { .Premultiplied },
+                rotation: match t.uint_span(0, 3) { 0 => .Deg0, 1 => .Deg90, 2 => .Deg180, _ => .Deg270 },
+                rotation_millidegrees: if t.uint_span(0, 1) == 0 { 0 } else { t.uint_span(0, 720_000).to_i64() - 360_000 },
+                crop: .Some(CropRect.new(x, y, t.uint_span(1, d.width - x), t.uint_span(1, d.height - y))),
+            })
+        }
+        let (plan, _) = compile_scene(spec, .Program, .OperatorOnly)?
+        let general: Vec<u8> = Vec.zeroed_u8(47 * 39 * 4)
+        compose_band_with(plan, frames, mut general, 0, 39, false)?
+        assert compose_cpu(plan, frames)?.data == general
+        let from = t.uint_span(0, 38)
+        let band: Vec<u8> = Vec.zeroed_u8((39 - from) * 47 * 4)
+        compose_band(plan, frames, mut band, from, 39)?
+        assert band.view_of() == general[from * 47 * 4..general.len()]
+    }
+}
+
+test "parallel rows equal one pass and report the same failures" {
+    provide { std.tasks.PoolTasks } {
+        let frame = freemix.types.RawVideo {
+            data: Vec.filled(64 * 90 * 4, 77u8), pts_ns: 0, duration_ns: 1,
+            format: freemix.types.VideoFormat { dims: freemix.types.VideoDimensions { width: 64, height: 90 },
+                rate: freemix.types.FPS_30, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED }
+        }
+        let spec = SceneSpec.new(70, 101, Rgba8.new(1, 2, 3, 255))?
+        spec.push_layer(LayerSpec { translation_x: 5, translation_y: 3, scale_width: 50, scale_height: 80, rotation_millidegrees: 9_000 })
+        spec.push_layer(LayerSpec { scale_width: 30, scale_height: 101, inset_border_width: 2 })
+        let (plan, _) = compile_scene(spec, .Program, .OperatorOnly)?
+        let frames = [frame].to_vec()
+        assert compose_parallel(plan, frames)? == compose_cpu(plan, frames)?
+        frames[0].data = [0]
+        assert (try compose_parallel(plan, frames)) is .Err(.BufferLayout { .. })
+        assert (try compose_parallel(plan, [])) is .Err(.MissingSource { slot: 0 })
+    }
+}

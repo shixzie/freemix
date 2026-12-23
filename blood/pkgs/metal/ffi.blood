@@ -16,8 +16,11 @@ priv struct Addr { priv raw: u64 }
 priv struct Extent { priv width: u64, priv height: u64, priv depth: u64 }
 
 /// System symbols behind `MetalCompositor.Live`. Provide it at a root; its operations are private.
+/// Shareable: Metal devices, queues and buffers may be used from any thread. Command buffers and
+/// encoders may not, so one is only touched by the call that made it, under the compositor's lock,
+/// and each autorelease pool is drained on the thread that opened it.
 @target(os: "macos")
-pub extern service MetalSys {
+pub shareable extern service MetalSys {
     priv fn default_device() -> Option<Obj> = "MTLCreateSystemDefaultDevice";
     priv fn pool() -> Obj = "objc_autoreleasePoolPush";
     priv fn drain(pool: Obj) = "objc_autoreleasePoolPop";

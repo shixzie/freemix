@@ -37,6 +37,8 @@ pub enum MetalError {
     InvalidSize { width: u32, height: u32 }
     InvalidBlend { detail: str }
     FrameLayout { expected: u64, actual: u64 }
+    /// The plan uses something the GPU does not reproduce exactly; render it on the CPU.
+    UnsupportedPlan { detail: str }
     FrameTooLarge { bytes: u64, limit: u64 }
     ShaderRejected { detail: str }
     OutOfMemory { bytes: u64 }
@@ -69,6 +71,8 @@ pub service MetalCompositor {
     /// Writes the composite to `out`, which must be exactly `width * height * 4` bytes.
     fn compose_into(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend, mut out: [u8]) fails { MetalError }
     fn compose(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend) -> Vec<u8> fails { MetalError }
+    /// Draws a whole plan in one submission, with the same pixels as `freemix.compositor.compose_cpu`.
+    fn compose_plan(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<u8> fails { MetalError }
     fn stats() -> MetalStats
     /// Releases every pooled buffer. The next call allocates again.
     fn trim()
@@ -89,8 +93,27 @@ pub layer MetalCompositor.Live(config: MetalConfig): MetalCompositor needs { Met
         compose_locked(state, size, base, top, blend, mut out)?
         out
     }
+    fn compose_plan(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<u8> fails { MetalError } {
+        plan_locked(state, plan, frames)?
+    }
     fn stats() -> MetalStats { state_stats(state) }
     fn trim() { state_trim(state) }
+}
+
+/// For hosts without a usable GPU: every render is refused, so callers take their CPU path.
+pub layer MetalCompositor.Unavailable: MetalCompositor {
+    fn device_name() -> str { "none" }
+    fn compose_into(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend, mut out: [u8]) fails { MetalError } {
+        fail MetalError.NoDevice
+    }
+    fn compose(size: MetalSize, base: MetalFrame, top: MetalFrame, blend: MetalBlend) -> Vec<u8> fails { MetalError } {
+        fail MetalError.NoDevice
+    }
+    fn compose_plan(plan: freemix.compositor.RenderPlan, frames: [freemix.types.RawVideo]) -> Vec<u8> fails { MetalError } {
+        fail MetalError.NoDevice
+    }
+    fn stats() -> MetalStats { MetalStats {} }
+    fn trim() {}
 }
 
 priv fn open_state(config: MetalConfig) -> std.sync.Mutex<Engine> needs { MetalSys } fails { MetalError } {

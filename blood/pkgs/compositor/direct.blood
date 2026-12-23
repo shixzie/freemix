@@ -1,0 +1,182 @@
+namespace freemix.compositor
+
+// Table-driven loops for the layers live scenes are made of: nearest
+// sampling and source-over without a per-pixel key, matte, mask or border.
+// Pixels equal the general path in compositor.blood exactly.
+
+priv fn direct_layer(layer: LayerSpec) -> bool {
+    layer.sampling == .Nearest && layer.blend_mode == .Normal && layer.key is .None && layer.matte is .None
+        && layer.mask is .None && layer.inset_border_width == 0
+}
+
+@inline
+priv fn times(a: u32, b: u32) -> u32 { (a * b + 127) / 255 }
+
+/// Source byte offset contributed by each footprint column and row. A side
+/// turn makes footprint rows run along source columns.
+priv fn direct_tables(layer: LayerSpec, frame: freemix.types.RawVideo, source: CropRect) -> (Vec<u64>, Vec<u64>) {
+    let stride = frame.format.dims.width * 4
+    let across: Vec<u64> = Vec.with_capacity<u64>(layer.scale_width)
+    for i in 0..layer.scale_width {
+        across.push((source.x + std.num.min(i * source.width / layer.scale_width, source.width - 1)) * 4)
+    }
+    let down: Vec<u64> = Vec.with_capacity<u64>(layer.scale_height)
+    for i in 0..layer.scale_height {
+        down.push((source.y + std.num.min(i * source.height / layer.scale_height, source.height - 1)) * stride)
+    }
+    match layer.rotation {
+        .Deg0 => (across, down)
+        .Deg90 => {
+            down.reverse()
+            (down, across)
+        }
+        .Deg180 => {
+            across.reverse()
+            down.reverse()
+            (across, down)
+        }
+        .Deg270 => {
+            across.reverse()
+            (down, across)
+        }
+    }
+}
+
+@inline
+priv fn put_direct(mut band: [u8], i: u64, r: u32, g: u32, b: u32, a: u32) {
+    if a == 0 { return }
+    if a == 255 {
+        band[i] = r.to_u8()
+        band[i + 1] = g.to_u8()
+        band[i + 2] = b.to_u8()
+        band[i + 3] = 255
+        return
+    }
+    let keep = 255 - a
+    band[i] = std.num.min(r + times(band[i].to_u32(), keep), 255).to_u8()
+    band[i + 1] = std.num.min(g + times(band[i + 1].to_u32(), keep), 255).to_u8()
+    band[i + 2] = std.num.min(b + times(band[i + 2].to_u32(), keep), 255).to_u8()
+    band[i + 3] = std.num.min(a + times(band[i + 3].to_u32(), keep), 255).to_u8()
+}
+
+priv fn compose_direct_band(
+    plan: RenderPlan, layer: LayerSpec, frame: freemix.types.RawVideo, source: CropRect, opacity: u8,
+    tilt: Option<Tilt>, mut band: [u8], row_start: u64, row_end: u64,
+) {
+    let (fw, fh) = layer.transform().footprint()
+    let (left, top, right, bottom) = if tilt is .Some(t) { (t.x0, t.y0, t.x1, t.y1) } else {
+        (layer.translation_x, layer.translation_y, layer.translation_x + fw.to_i64(), layer.translation_y + fh.to_i64())
+    }
+    let x0 = std.num.max(left, 0)
+    let x1 = std.num.min(right, plan.width.to_i64())
+    let y0 = std.num.max(top, row_start.to_i64())
+    let y1 = std.num.min(bottom, row_end.to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+    let (cols, rows) = direct_tables(layer, frame, source)
+    let straight = layer.alpha_mode == .Straight
+    let data = frame.data.view_of()
+    let fade = opacity.to_u32()
+    for y in y0.to_u64()..y1.to_u64() {
+        let at = ((y - row_start) * plan.width + x0.to_u64()) * 4
+        let end = at + (x1 - x0).to_u64() * 4
+        if tilt is .Some(t) {
+            tilted_line(mut band[at..end], data, cols, rows, t, x0, y.to_i64(), straight, fade)
+        } else {
+            let from = (x0 - left).to_u64()
+            level_line(mut band[at..end], data, cols[from..from + (x1 - x0).to_u64()], rows[(y.to_i64() - top).to_u64()], straight, fade)
+        }
+    }
+}
+
+priv fn level_line(mut line: [u8], data: [u8], cols: [u64], row: u64, straight: bool, fade: u32) {
+    let i: u64 = 0
+    for col in cols {
+        let s = row + col
+        let a = data[s + 3].to_u32()
+        let r = data[s].to_u32()
+        let g = data[s + 1].to_u32()
+        let b = data[s + 2].to_u32()
+        if straight && a != 255 {
+            r = times(r, a)
+            g = times(g, a)
+            b = times(b, a)
+        }
+        if fade != 255 {
+            r = times(r, fade)
+            g = times(g, fade)
+            b = times(b, fade)
+            a = times(a, fade)
+        }
+        put_direct(mut line, i, r, g, b, a)
+        i += 4
+    }
+}
+
+/// A premultiplied texel; transparent outside the footprint.
+@inline
+priv fn direct_tap(data: [u8], cols: [u64], rows: [u64], col: i64, row: i64, straight: bool) -> (u32, u32, u32, u32) {
+    if col < 0 || row < 0 || col >= cols.len().to_i64() || row >= rows.len().to_i64() { return (0u32, 0u32, 0u32, 0u32) }
+    let s = rows[row.to_u64()] + cols[col.to_u64()]
+    let a = data[s + 3].to_u32()
+    let r = data[s].to_u32()
+    let g = data[s + 1].to_u32()
+    let b = data[s + 2].to_u32()
+    if straight && a != 255 { (times(r, a), times(g, a), times(b, a), a) } else { (r, g, b, a) }
+}
+
+priv fn tilted_line(
+    mut line: [u8], data: [u8], cols: [u64], rows: [u64], t: Tilt, x0: i64, y: i64, straight: bool, fade: u32,
+) {
+    let dx = 2 * x0 + 1 - t.double_center_x
+    let dy = 2 * y + 1 - t.double_center_y
+    // The Q30 footprint position is linear along a row.
+    let u = t.cos_q30 * dx + t.sin_q30 * dy + (t.width.to_i64() - 1) * TRIG_ONE
+    let v = t.cos_q30 * dy - t.sin_q30 * dx + (t.height.to_i64() - 1) * TRIG_ONE
+    let i: u64 = 0
+    while i < line.len() {
+        let col = u >> 31
+        let row = v >> 31
+        if col >= -1 && row >= -1 && col < t.width.to_i64() && row < t.height.to_i64() {
+            let fx = ((u >> 23) & 255).to_u32()
+            let fy = ((v >> 23) & 255).to_u32()
+            let p = direct_tap(data, cols, rows, col, row, straight)
+            let q = direct_tap(data, cols, rows, col + 1, row, straight)
+            let m = direct_tap(data, cols, rows, col, row + 1, straight)
+            let n = direct_tap(data, cols, rows, col + 1, row + 1, straight)
+            let w00 = (256 - fx) * (256 - fy)
+            let w10 = fx * (256 - fy)
+            let w01 = (256 - fx) * fy
+            let w11 = fx * fy
+            let r = (p.0 * w00 + q.0 * w10 + m.0 * w01 + n.0 * w11 + 32_768) >> 16
+            let g = (p.1 * w00 + q.1 * w10 + m.1 * w01 + n.1 * w11 + 32_768) >> 16
+            let b = (p.2 * w00 + q.2 * w10 + m.2 * w01 + n.2 * w11 + 32_768) >> 16
+            let a = (p.3 * w00 + q.3 * w10 + m.3 * w01 + n.3 * w11 + 32_768) >> 16
+            if fade != 255 {
+                r = times(r, fade)
+                g = times(g, fade)
+                b = times(b, fade)
+                a = times(a, fade)
+            }
+            put_direct(mut line, i, r, g, b, a)
+        }
+        u += 2 * t.cos_q30
+        v -= 2 * t.sin_q30
+        i += 4
+    }
+}
+
+/// `compose_cpu` with rows shared out over the task pool. The same pixels.
+pub fn compose_parallel(plan: RenderPlan, inputs: [freemix.types.RawVideo]) -> freemix.types.RawVideo
+    needs { std.tasks.Tasks } fails { CompositorError } {
+    // An empty band runs every check once, so the bands below cannot fail.
+    let none: Vec<u8> = []
+    compose_band(plan, inputs, mut none, 0, 0)?
+    let format = default_output_format(plan.width, plan.height, inputs)
+    let data = Vec.zeroed_u8(plan.width * plan.height * 4)
+    let rows = std.num.max(8u64, plan.height / 32)
+    std.tasks.par_for_chunks_mut<u8>(mut data, rows * plan.width * 4) { n, mut band =>
+        let from = n * rows
+        let _ = try compose_band(plan, inputs, mut band, from, std.num.min(from + rows, plan.height))
+    }
+    freemix.types.RawVideo { data, format, pts_ns: 0, duration_ns: format.rate.frame_ns(), keyframe: true }
+}

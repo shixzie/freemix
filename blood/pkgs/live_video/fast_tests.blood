@@ -1,0 +1,135 @@
+namespace freemix.live_video
+
+priv fn noise_frame(id: u64, w: u64, h: u64, opaque: bool) -> freemix.render.SourceFrame {
+    let data: Vec<u8> = Vec.with_capacity<u8>(w * h * 4)
+    let x = id * 7919 + 1
+    for _ in 0..w * h {
+        x = (x * 48_271) % 2_147_483_647
+        data.push(((x >> 3) % 256).to_u8())
+        data.push(((x >> 11) % 256).to_u8())
+        data.push(((x >> 17) % 256).to_u8())
+        data.push(if opaque || x % 3 == 0 { 255u8 } else { ((x >> 7) % 256).to_u8() })
+    }
+    freemix.render.SourceFrame.new(id, freemix.types.RawVideo {
+        data, format: freemix.sim.sim_video_format(w, h, freemix.types.FPS_30), pts_ns: 0, duration_ns: 1
+    })
+}
+
+// Three moving 1080p sources in one scene, the middle one tilted.
+priv fn studio(sources: [freemix.render.SourceFrame]) -> (freemix.engine.ShowState, freemix.model.Project) {
+    let (show, project) = rig([box(0, 0, 1920, 1080), box(100, 100, 1400, 800), box(900, 300, 960, 540)].to_vec())
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    for i in 0..sources.len() {
+        show.inputs[i].source = .Device { stable_key: "synthetic" }
+        show.scenes[0].layers[i].id = freemix.types.LayerId { value: i + 1 }
+        show.scenes[0].layers[i].source = .Input { id: freemix.switcher.input(i + 1) }
+    }
+    show.scenes[0].layers[1].geometry.tilt_millidegrees = 7_000
+    (show, project)
+}
+
+// Renders each bus both ways and returns how many differ.
+priv fn disagreements(show: freemix.engine.ShowState, project: freemix.model.Project, sources: [freemix.render.SourceFrame], w: u64, h: u64) -> u64
+    needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
+    let cache = Cache.new()
+    let wrong: u64 = 0
+    for bus in [Bus.Program, Bus.Preview, Bus.Scene(freemix.types.SceneId { value: 1 })] {
+        if render(mut cache, show, project, sources, bus, w, h)? != render_fast(mut cache, show, project, sources, bus, w, h)? { wrong += 1 }
+    }
+    wrong
+}
+
+priv fn check_agreement() -> u64 needs { freemix.metal.MetalCompositor, std.tasks.Tasks } fails { VideoError } {
+    let sources = [noise_frame(1, 192, 108, true), noise_frame(2, 77, 45, false), noise_frame(3, 192, 108, false)].to_vec()
+    let (show, project) = studio(sources)
+    let wrong = disagreements(show, project, sources, 192, 108)?
+    // A keyed, light-wrapped, graded and masked nest under a turned layer.
+    show.scenes[0].layers[2].key = .Some(.Luma(freemix.model.LumaLayerKey { low: 40, high: 230, softness: 9,
+        refinement: freemix.model.KeyRefinement { light_wrap: 180, light_wrap_width: 8 } }))
+    show.scenes[0].layers[1].mask = .Some(freemix.model.RectMask { x: 30, y: 40, width: 900, height: 500, invert: true })
+    show.scenes[0].layers[1].opacity = 131
+    show.scenes[0].background = freemix.model.Rgba8 { red: 90, green: 10, blue: 200, alpha: 140 }
+    show.scenes[0].animation.tracks.push(track("rotation", [(0, 0), (30, 90_000)]))
+    show.current_frame = 11
+    wrong += disagreements(show, project, sources, 192, 108)?
+    // Program fades from the first camera to the second under an overlay.
+    let a = freemix.switcher.MixSource.Input(freemix.switcher.input(1))
+    let b = freemix.switcher.MixSource.Input(freemix.switcher.input(2))
+    for kind in [freemix.switcher.TransitionKind.Fade, freemix.switcher.TransitionKind.AlphaFade, freemix.switcher.TransitionKind.Slide] {
+        let run = freemix.switcher.TransitionRun.for_mix(kind, a, b, 30)
+        run.elapsed_frames = 13
+        show.switcher.mixes[0].transition = .Some(run)
+        show.switcher.overlays[0].take(freemix.switcher.input(3))
+        show.switcher.overlays[0].position = .TopLeft
+        show.switcher.overlays[0].opacity = 90
+        wrong += disagreements(show, project, sources, 192, 108)?
+    }
+    wrong
+}
+
+test "fast renders equal the reference with a GPU and without one" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable } {
+        assert check_agreement()? == 0
+    }
+    if std.os.target() is .MacOs {
+        provide { std.tasks.PoolTasks, freemix.metal.MetalSys, freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}) } {
+            assert check_agreement()? == 0
+            assert freemix.metal.MetalCompositor.stats().composites > 8
+        }
+    }
+}
+
+test "fast renders refuse what the reference refuses" {
+    provide { std.tasks.PoolTasks, freemix.metal.MetalCompositor.Unavailable } {
+        let sources = [noise_frame(1, 64, 32, true)].to_vec()
+        let (show, project) = studio(sources)
+        show.inputs[1].source = .Device { stable_key: "absent" }
+        let cache = Cache.new()
+        let bus = Bus.Scene(freemix.types.SceneId { value: 1 })
+        let plain = try render(mut cache, show, project, [], bus, 64, 32)
+        assert plain is .Err(.ProviderRequired(1))
+        assert (try render_fast(mut cache, show, project, [], bus, 64, 32)) == plain
+    }
+}
+
+test "1080p timing" {
+    if std.os.target() is .MacOs {
+        provide { std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks, freemix.metal.MetalSys,
+            freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}) } {
+            let sources = [noise_frame(1, 1920, 1080, true), noise_frame(2, 1920, 1080, false), noise_frame(3, 1920, 1080, false)].to_vec()
+            let (show, project) = studio(sources)
+            let bus = Bus.Scene(freemix.types.SceneId { value: 1 })
+            let cache = Cache.new()
+            let warm = render_fast(mut cache, show, project, sources, bus, 1920, 1080)?
+            let t = std.time.Timer.start()
+            assert render(mut cache, show, project, sources, bus, 1920, 1080)? == warm
+            let plain = t.elapsed_ns()
+            t = std.time.Timer.start()
+            for _ in 0..10 { let _ = render_fast(mut cache, show, project, sources, bus, 1920, 1080)? }
+            let gpu = t.elapsed_ns() / 10
+            let pool = provide { freemix.metal.MetalCompositor.Unavailable } {
+                t = std.time.Timer.start()
+                for _ in 0..10 { let _ = render_fast(mut cache, show, project, sources, bus, 1920, 1080)? }
+                t.elapsed_ns() / 10
+            }
+            std.sys.Stdio.eprintln("1080p scene, three layers: render ${plain / 1000} us, pool ${pool / 1000} us, GPU ${gpu / 1000} us")
+
+            let set = freemix.virtualset.SetRect.new(200, 100, 700, 900)
+            let stack = freemix.virtualset.LayerStack.new([
+                freemix.virtualset.StackLayer.new(freemix.virtualset.LayerId.new(1), .Background, freemix.types.InputId { value: 1 }, 0, freemix.virtualset.SetRect.full()),
+                freemix.virtualset.StackLayer.new(freemix.virtualset.LayerId.new(2), .Talent { talent_id: freemix.virtualset.TalentId.new(1), key: .FillAlpha }, freemix.types.InputId { value: 2 }, 0, set),
+                freemix.virtualset.StackLayer.new(freemix.virtualset.LayerId.new(3), .Foreground, freemix.types.InputId { value: 3 }, 0, freemix.virtualset.SetRect.new(0, 700, 1000, 1000)),
+            ])?
+            let plan = freemix.virtualset.plan_frame(stack, freemix.virtualset.CameraPose.wide().state(), freemix.virtualset.OutputSize.new(1920, 1080)?, 0)?
+            let pictures: Vec<freemix.virtualset.SetSource> = []
+            for s in sources { pictures.push(freemix.virtualset.SetSource.new(freemix.types.InputId { value: s.input }, freemix.virtualset.SetSurface.new(1920, 1080, s.frame.data.clone())?)) }
+            t = std.time.Timer.start()
+            let one = freemix.virtualset.composite_frame(plan, pictures)?
+            let serial = t.elapsed_ns()
+            assert freemix.virtualset.composite_frame_parallel(plan, pictures)? == one
+            t = std.time.Timer.start()
+            for _ in 0..10 { let _ = freemix.virtualset.composite_frame_parallel(plan, pictures)? }
+            std.sys.Stdio.eprintln("1080p virtual set, three layers: one thread ${serial / 1000} us, pool ${t.elapsed_ns() / 10_000} us")
+        }
+    }
+}

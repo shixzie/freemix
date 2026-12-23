@@ -81,6 +81,13 @@ pub fn render(
     mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
 ) -> freemix.types.RawVideo fails { VideoError } {
+    provide { Raster.Cpu } { render_on(mut cache, show, project, sources, bus, width, height)? }
+}
+
+priv fn render_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let design = project.settings.video.dims
     if !valid_size(width, height) || design.width == 0 || design.height == 0 ||
         design.width > 16384 || design.height > 16384 {
@@ -222,7 +229,7 @@ priv fn bars(mut cache: Cache, c: Canvas, project: freemix.model.Project, id: u6
 priv fn source_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.InputId, depth: u64,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     visit(mut cache, depth)?
     let .Some(index) = show.input_index(id) else { fail VideoError.MissingInput(id.value) }
     let provided: Option<u64> = .None

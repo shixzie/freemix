@@ -1,8 +1,9 @@
 /// Real macOS Metal compute compositor for packed RGBA8 frames. The `extern service` binds system
-/// frameworks only: the one shader is embedded MSL text compiled by the system at startup.
+/// frameworks only: the shaders are embedded MSL text compiled by the system at startup.
 Package {
     name: "freemix.metal"
-    test_deps: [
+    deps: [
+        Dep { name: "freemix.types" }
         Dep { name: "freemix.compositor" }
     ]
     ffi: Ffi {

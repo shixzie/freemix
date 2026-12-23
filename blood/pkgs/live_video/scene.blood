@@ -29,10 +29,10 @@ priv fn new_scene(c: Canvas, color: freemix.compositor.Rgba8) -> freemix.composi
 
 priv fn compose(
     spec: freemix.compositor.SceneSpec, frames: [freemix.types.RawVideo],
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     try {
         let (plan, _) = freemix.compositor.compile_scene(spec, .Program, .OperatorOnly)?
-        freemix.compositor.compose_cpu(plan, frames)?
+        Raster.compose(plan, frames)?
     } catch { e => fail VideoError.Composite(e) }
 }
 
@@ -110,7 +110,7 @@ priv fn cropped(f: freemix.types.RawVideo, crop: Option<freemix.compositor.CropR
 priv fn prepared_layer(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], layer: freemix.model.Layer, source: freemix.types.RawVideo, depth: u64,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let crop = crop_rect(c, layer)?
     let f = cropped(source, crop)
     let w = f.format.dims.width
@@ -204,7 +204,7 @@ priv fn draw_order(layers: [freemix.model.Layer]) -> Vec<u64> {
 priv fn wrap_layer(
     c: Canvas, move below: freemix.types.RawVideo, layer: freemix.compositor.LayerSpec,
     frame: freemix.types.RawVideo, amount: u8, width: u64,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     let alone = new_scene(c, freemix.compositor.Rgba8.transparent())?
     let spec = layer
     spec.source_slot = 0
@@ -220,7 +220,7 @@ priv fn wrap_layer(
 priv fn scene_frame(
     mut cache: Cache, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
-) -> freemix.types.RawVideo fails { VideoError } {
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
     visit(mut cache, depth)?
     let .Some(index) = show.scene_index(id) else { fail VideoError.MissingScene(id.value) }
     let bg = show.scenes[index].background
