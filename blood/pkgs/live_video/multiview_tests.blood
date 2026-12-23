@@ -1,0 +1,168 @@
+namespace freemix.live_video
+
+priv fn mv_input(id: u64) -> freemix.model.MultiviewSource { .Input(freemix.types.InputId { value: id }) }
+
+// Input 1 black on Program, 2 red (200, 40, 40) on Preview, 3 green.
+priv fn mv_project(definition: freemix.model.MultiviewDefinition) -> freemix.model.Project {
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: 1920, height: 1080 }
+    project.multiviews.push(freemix.model.MultiviewSlot { slot: 1, definition: definition.clone() })
+    project
+}
+
+priv fn mv_plain(sources: [freemix.model.MultiviewSource]) -> freemix.model.MultiviewDefinition {
+    freemix.model.MultiviewDefinition {
+        columns: 2, rows: 2, sources: sources.to_vec(),
+        overlays: freemix.model.MultiviewOverlayFlags { labels: false, tally: false }
+    }
+}
+
+priv fn mv_pixel(p: MultiviewPicture, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * p.frame.format.dims.width + x) * 4
+    (p.frame.data[i], p.frame.data[i+1], p.frame.data[i+2])
+}
+
+test "multiview: cells show live program, preview, input and mix, following a cut" {
+    let show = test_show()
+    let sources = [freemix.model.MultiviewSource.Program, .Preview, mv_input(3), .Mix(1)]
+    let project = mv_project(mv_plain(sources))
+    let cache = Cache.new()
+    let expected: Vec<freemix.types.RawVideo> = []
+    for bus in [Bus.Program, Bus.Preview, Bus.Input(freemix.switcher.input(3)), Bus.Program] {
+        expected.push(render(mut Cache.new(), show, project, [], bus, 64, 36)?)
+    }
+    let p = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert p.failures.len() == 0 && p.frame.format.dims.width == 128 && p.frame.pts_ns == show.frame_rate.pts_ns(show.current_frame)
+    for i in 0u64..4u64 {
+        for y in 0u64..36u64 {
+            for x in 0u64..256u64 {
+                assert p.frame.data[((i / 2 * 36 + y) * 128 + i % 2 * 64) * 4 + x] == expected[i].data[y * 64 * 4 + x]
+            }
+        }
+    }
+    show.switcher.mixes[0].program = .Input(freemix.switcher.input(2))
+    show.switcher.mixes[0].preview = .Some(.Input(freemix.switcher.input(1)))
+    let cut = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert mv_pixel(cut, 30, 18) == mv_pixel(p, 94, 18) && mv_pixel(cut, 94, 18) == mv_pixel(p, 30, 18)
+    assert mv_pixel(cut, 94, 54) == mv_pixel(cut, 30, 18)
+    // A square canvas pads the 16:9 pictures instead of stretching them.
+    let square = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 128, .None, .None)?
+    assert mv_pixel(square, 30, 2) == (0, 0, 0) && mv_pixel(square, 30, 32) == mv_pixel(cut, 30, 18)
+}
+
+test "multiview: confidence views and clicks resolve the source drawn there" {
+    let show = test_show()
+    let definition = mv_plain([freemix.model.MultiviewSource.Preview, mv_input(2), .Program, mv_input(3)])
+    definition.confidence = .InputsOnly
+    let project = mv_project(definition)
+    let cache = Cache.new()
+    let inline = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert mv_pixel(inline, 30, 18) == (0, 0, 0) && mv_pixel(inline, 94, 18).0 == 200
+    assert multiview_source_at(project, 1, .Multiview, 128, 72, 30, 18)? is .None
+    assert multiview_source_at(project, 1, .Multiview, 128, 72, 94, 54)? == .Some(mv_input(3))
+    project.multiviews[0].definition.confidence = .SingleInput(freemix.types.InputId { value: 3 })
+    project.multiviews[0].definition.confidence_display = .Separate
+    let grid = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert mv_pixel(grid, 30, 18).0 == 200
+    let one = render_multiview(mut cache, show, project, [], 1, .Confidence, 128, 72, .None, .None)?
+    assert one.frame.data == render(mut Cache.new(), show, project, [], .Input(freemix.switcher.input(3)), 128, 72)?.data
+    assert multiview_source_at(project, 1, .Confidence, 128, 72, 0, 0)? == .Some(mv_input(3))
+    project.multiviews[0].definition.confidence = .None
+    let refused = try { let _ = render_multiview(mut cache, show, project, [], 1, .Confidence, 128, 72, .None, .None)?; false }
+        catch { MultiviewRenderError.Plan(.NoConfidenceView) => true, _ => false }
+    let empty = try { let _ = render_multiview(mut cache, show, project, [], 2, .Multiview, 128, 72, .None, .None)?; false }
+        catch { MultiviewRenderError.EmptySlot(2) => true, _ => false }
+    assert refused && empty
+}
+
+test "multiview: a source without frames blacks out only its own cell" {
+    let show = test_show()
+    show.inputs[2].source = .Device { stable_key: "unplugged" }
+    let project = mv_project(mv_plain([freemix.model.MultiviewSource.Preview, mv_input(3), .Mix(9), .Program]))
+    let cache = Cache.new()
+    let p = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert mv_pixel(p, 30, 18).0 == 200 && mv_pixel(p, 94, 18) == (0, 0, 0)
+    assert p.failures.len() == 2
+    assert p.failures[0].source == mv_input(3) && p.failures[0].error == .ProviderRequired(3)
+    assert p.failures[1].source == .Mix(9) && p.failures[1].error == .MissingBus
+    let frames = [noise_frame(3, 64, 36, true)].to_vec()
+    let live = render_multiview(mut cache, show, project, frames, 1, .Multiview, 128, 72, .None, .None)?
+    assert live.failures.len() == 1
+    assert mv_pixel(live, 64, 0) == (frames[0].frame.data[0], frames[0].frame.data[1], frames[0].frame.data[2])
+    show.frame_rate.num = 0
+    assert (try render_multiview(mut cache, show, project, frames, 1, .Multiview, 128, 72, .None, .None)).is_err()
+}
+
+test "multiview: tally marks both sides of a transition and overlays on air" {
+    let show = test_show()
+    let definition = mv_plain([mv_input(1), mv_input(2), mv_input(3), .Mix(2)])
+    definition.overlays.tally = true
+    let project = mv_project(definition)
+    let cache = Cache.new()
+    let red = (255u8, 0u8, 0u8)
+    let green = (0u8, 255u8, 0u8)
+    let p = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert mv_pixel(p, 0, 0) == red && mv_pixel(p, 64, 0) == green
+    assert mv_pixel(p, 0, 36) != red && mv_pixel(p, 0, 36) != green
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(freemix.switcher.input(1)), .Input(freemix.switcher.input(2)), 30)
+    run.elapsed_frames = 5
+    show.switcher.mixes[0].transition = .Some(run)
+    show.switcher.overlays[0].take(freemix.switcher.input(3))
+    let busy = render_multiview(mut cache, show, project, [], 1, .Multiview, 128, 72, .None, .None)?
+    assert mv_pixel(busy, 0, 0) == red && mv_pixel(busy, 64, 0) == red && mv_pixel(busy, 0, 36) == red
+}
+
+test "multiview: chosen meters follow measured levels by input, then labels and clock draw" {
+    let show = test_show()
+    let definition = mv_plain([freemix.model.MultiviewSource.Program, .Preview, mv_input(3), mv_input(1)])
+    definition.overlays.meters = true
+    definition.audio_meters = [mv_input(3), .Preview, .Program]
+    let project = mv_project(definition)
+    let cache = Cache.new()
+    let level = MultiviewLevel.from_peaks([1_000_000, 0])
+    assert level.left == 255 && level.right == 0 && MultiviewLevel.from_peaks([500_000]).right == 128
+    let audio = MultiviewAudio {
+        master: MultiviewLevel.from_peaks([0, 1_000_000]),
+        // Mixer order, unlike the order the meters were chosen in.
+        inputs: [MultiviewInputLevel { input: freemix.switcher.input(2), level }, MultiviewInputLevel { input: freemix.switcher.input(3), level: MultiviewLevel {} }].to_vec(),
+    }
+    let p = render_multiview(mut cache, show, project, [], 1, .Multiview, 256, 144, .None, .Some(audio.clone()))?
+    // Bars start 11 pixels from the cell's right edge and end 52 below its top.
+    let lit = (0u8, 220u8, 0u8)
+    assert mv_pixel(p, 117, 50) != lit && mv_pixel(p, 121, 50) == lit
+    assert mv_pixel(p, 245, 50) == lit && mv_pixel(p, 249, 50) != lit
+    assert mv_pixel(p, 117, 122) != lit && mv_pixel(p, 245, 122) == (0, 0, 0)
+    // Before the first interval the faders stand in; muting silences them.
+    show.inputs[2].strip.muted = true
+    let faders = render_multiview(mut cache, show, project, [], 1, .Multiview, 256, 144, .None, .None)?
+    assert mv_pixel(faders, 117, 50) == lit && mv_pixel(faders, 117, 122) != lit
+    project.multiviews[0].definition.overlays.labels = true
+    project.multiviews[0].definition.overlays.clocks = true
+    let clock = multiview_clock(86_400 + 3_600 * 9 + 60 * 5 + 7)
+    assert clock == "09:05:07"
+    let a = render_multiview(mut cache, show, project, [], 1, .Multiview, 256, 144, .Some(clock), .Some(audio.clone()))?
+    let b = render_multiview(mut cache, show, project, [], 1, .Multiview, 256, 144, .Some("09:05:08"), .Some(audio.clone()))?
+    assert a.frame.data != b.frame.data
+    show.inputs[2].name = "Renamed"
+    let c = render_multiview(mut cache, show, project, [], 1, .Multiview, 256, 144, .Some("09:05:08"), .Some(audio))?
+    assert c.frame.data != b.frame.data
+}
+
+test "multiview: cells of uneven grids share cached work and Metal agrees with the CPU" {
+    let sources = [noise_frame(1, 192, 108, true), noise_frame(2, 77, 45, false), noise_frame(3, 192, 108, false)]
+    let (show, project) = studio(sources)
+    project.multiviews = [freemix.model.MultiviewSlot { slot: 2, definition: freemix.model.MultiviewDefinition {
+        columns: 3, rows: 2, sources: [.Program, .Preview, mv_input(1), mv_input(2), mv_input(3), .Mix(1)]
+    } }].to_vec()
+    let plain = render_multiview(mut Cache.new(), show, project, sources, 2, .Multiview, 641, 361, .None, .None)?
+    provide { freemix.metal.MetalCompositor.Unavailable } {
+        let p = render_multiview_local(mut Cache.new(), show, project, sources, 2, .Multiview, 641, 361, .None, .None)?
+        assert p.frame == plain.frame && p.failures.len() == 0
+    }
+    if std.os.target() is .MacOs {
+        provide { freemix.metal.MetalSys, freemix.metal.MetalCompositor.Live(freemix.metal.MetalConfig {}) } {
+            let p = render_multiview_local(mut Cache.new(), show, project, sources, 2, .Multiview, 641, 361, .None, .None)?
+            assert p.frame == plain.frame
+        }
+    }
+}

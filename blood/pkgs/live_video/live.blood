@@ -84,10 +84,10 @@ pub fn render(
     provide { Raster.Cpu } { render_on(mut cache, show, project, sources, bus, width, height)? }
 }
 
-priv fn render_on(
-    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
-    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
-) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+// Check the canvas and show time, then reset the per-render cache limits.
+priv fn begin(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project, width: u64, height: u64,
+) -> Canvas fails { VideoError } {
     let design = project.settings.video.dims
     if !valid_size(width, height) || design.width == 0 || design.height == 0 ||
         design.width > 16384 || design.height > 16384 {
@@ -109,6 +109,16 @@ priv fn render_on(
         let d = cache.titles.entries[0].frame.format.dims
         if d.width != width || d.height != height { cache.titles.entries = [] }
     }
+    c
+}
+
+priv fn render_on(
+    mut cache: Cache, show: freemix.engine.ShowState, project: freemix.model.Project,
+    sources: [freemix.render.SourceFrame], bus: Bus, width: u64, height: u64,
+) -> freemix.types.RawVideo needs { Raster } fails { VideoError } {
+    let c = begin(mut cache, show, project, width, height)?
+    let rate = c.rate
+    let frame = c.frame
     let .Some(mix) = show.switcher.mix(1) else { fail VideoError.MissingBus }
     let result = match bus {
         .Scene(id) => {

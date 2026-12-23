@@ -506,3 +506,22 @@ test "compositor tape property: alpha and bounds invariants" (seed: u64, mut t: 
         i += 1u64
     }
 }
+
+test "multiview confidence views keep input positions, fill with one input and route separately" {
+    let sources: Vec<MultiviewSource> = [.Program, .Input { id: 7u64 }, .Mix { number: 2u8 }, .Input { id: 9u64 }]
+    let grid = MultiviewDefinition.new("CONF", GridLayout.two_by_two(), sources, MULTIVIEW_OVERLAYS_NONE)?
+    let none = try { let _ = plan_multiview_view(65, 33, grid, .Confidence)?; false }
+        catch { MultiviewError.NoConfidenceView => true, _ => false }
+    assert none
+    let only = grid.with_confidence(.InputsOnly, .Inline)?
+    let full = plan_multiview(65, 33, grid)?
+    let inputs = plan_multiview_view(65, 33, only, .Multiview)?
+    assert inputs.cells == [full.cells[1].clone(), full.cells[3].clone()].to_vec()
+    assert inputs.hit_test(0, 0) is .None && inputs.hit_test(64, 0) == .Some(0)
+    let single = grid.with_confidence(.SingleInput { id: 9 }, .Separate)?
+    assert plan_multiview_view(65, 33, single, .Multiview)? == full
+    let one = plan_multiview_view(65, 33, single, .Confidence)?
+    assert one.cells.len() == 1 && one.cells[0].source == .Input { id: 9 }
+    assert one.cells[0].cell.width == 65 && one.cells[0].cell.height == 33
+    assert (try grid.with_confidence(.SingleInput { id: 8 }, .Inline)).is_err()
+}

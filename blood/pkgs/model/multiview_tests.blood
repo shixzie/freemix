@@ -1,0 +1,82 @@
+namespace freemix.model
+
+priv fn meter_view() -> MultiviewDefinition {
+    MultiviewDefinition {
+        name: "Studio A", columns: 2, rows: 2,
+        sources: [.Program, .Input(iid(1)), .Mix(2), .Input(iid(2))],
+        confidence: .SingleInput(iid(2)), confidence_display: .Separate,
+        overlays: MultiviewOverlayFlags { clocks: true, meters: true },
+        audio_meters: [.Input(iid(2)), .Program],
+    }
+}
+
+test "multiviews: slots persist in order and projects without them still load" {
+    let p = sample_project()?
+    assert p.multiviews.len() == 0
+    p.set_multiview(2, meter_view())?
+    p.set_multiview(1, MultiviewDefinition {})?
+    assert p.multiviews[0].slot == 1 && p.multiviews[1].slot == 2
+    assert p.validate().is_valid()
+    let back = std.json.decode<Project>(std.json.encode(p))?
+    assert back == p && back.multiview(2) == .Some(meter_view())
+    p.clear_multiview(1)?
+    p.clear_multiview(1)?
+    assert p.multiview(1) is .None && p.multiview(2) is .Some(_)
+    let old = std.json.decode<Project>("{\"name\":\"Before multiviews\"}")?
+    assert old.multiviews.len() == 0 && old.schema_version == CURRENT_SCHEMA_VERSION
+    let partial = std.json.decode<MultiviewSlot>("{}")?
+    assert partial.definition.sources == default_multiview_sources()
+    partial.definition.validate()?
+}
+
+test "multiviews: malformed definitions are refused without changing the project" {
+    let good = meter_view()
+    good.validate()?
+    let bad = [
+        MultiviewDefinition { name: " ", ..good.clone() },
+        MultiviewDefinition { name: "A\nB", ..good.clone() },
+        MultiviewDefinition { columns: 0, ..good.clone() },
+        MultiviewDefinition { rows: 5, ..good.clone() },
+        MultiviewDefinition { rows: 1, ..good.clone() },
+        MultiviewDefinition { rows: 3, ..good.clone() },
+        MultiviewDefinition { sources: [.Program, .Input(iid(2)), .Mix(17), .Preview], ..good.clone() },
+        MultiviewDefinition { sources: [.Program, .Input(iid(2)), .Mix(2), .Mix(2)], ..good.clone() },
+        MultiviewDefinition { confidence: .SingleInput(iid(9)), ..good.clone() },
+        MultiviewDefinition { confidence: .InputsOnly },
+        MultiviewDefinition { audio_meters: [], ..good.clone() },
+        MultiviewDefinition { audio_meters: [.Preview], ..good.clone() },
+        MultiviewDefinition { audio_meters: [.Program, .Program], ..good.clone() },
+        MultiviewDefinition { overlays: MultiviewOverlayFlags {}, ..good.clone() },
+        MultiviewDefinition { sources: [.Program, .Input(iid(2)), .Mix(2), .Input(iid(999))], ..good.clone() },
+    ].to_vec()
+    let p = sample_project()?
+    p.set_multiview(1, good)?
+    let before = p.clone()
+    for d in bad { assert (try p.set_multiview(1, d)).is_err() }
+    for slot in [0u8, 3u8] {
+        assert (try p.set_multiview(slot, good)).is_err()
+        assert (try p.clear_multiview(slot)).is_err()
+    }
+    p.locked = true
+    assert (try p.clear_multiview(1)).is_err()
+    p.locked = false
+    assert p == before
+}
+
+test "multiviews: loaded projects report bad slots and dangling inputs; cells hold their input" {
+    let p = sample_project()?
+    p.multiviews = [MultiviewSlot { slot: 2 }, MultiviewSlot { slot: 1 }, MultiviewSlot { slot: 1 }, MultiviewSlot { slot: 3 }].to_vec()
+    let report = p.validate()
+    assert report_has_field_kind(report, "multiviews.slot", .OutOfOrder)
+    assert report_has_field_kind(report, "multiviews.slot", .DuplicateId)
+    assert report_has_field_kind(report, "multiviews.slot", .OutOfRange)
+    p.multiviews = [MultiviewSlot { definition: MultiviewDefinition { sources: [.Program, .Input(iid(999))] } }].to_vec()
+    assert report_has_field_kind(p.validate(), "multiviews.sources",
+        .MissingReference { target: EntityRef.input(iid(999)) })
+    let fresh = Project {}
+    fresh.add_input(color_input(7, "Colour"))?
+    fresh.set_multiview(1, MultiviewDefinition { sources: [.Program, .Input(iid(7))] })?
+    assert (try fresh.remove_input(iid(7))).is_err()
+    fresh.clear_multiview(1)?
+    fresh.remove_input(iid(7))?
+}

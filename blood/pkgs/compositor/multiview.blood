@@ -199,6 +199,24 @@ pub fn MultiviewOverlays.with_meters(o: MultiviewOverlays, meters: bool) -> Mult
     MultiviewOverlays { labels: o.labels, tally: o.tally, clocks: o.clocks, meters }
 }
 
+/// What a multiview's confidence view shows.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MultiviewConfidence {
+    None
+    /// Only input cells, each kept at its grid position.
+    InputsOnly
+    /// One cell input over the whole canvas.
+    SingleInput { id: u64 }
+}
+
+/// Inline confidence replaces the slot's picture; Separate leaves the grid
+/// alone and is reached only through `MultiviewView.Confidence`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum MultiviewConfidenceDisplay { Inline, Separate }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MultiviewView { Multiview, Confidence }
+
 /// One independent multiview selection.
 @derive(Eq, Show)
 pub struct MultiviewDefinition {
@@ -207,6 +225,8 @@ pub struct MultiviewDefinition {
     pub sources: Vec<MultiviewSource>
     pub overlays: MultiviewOverlays
     pub audio_meters: Vec<MultiviewSource>
+    pub confidence: MultiviewConfidence = .None
+    pub confidence_display: MultiviewConfidenceDisplay = .Inline
 }
 
 pub fn MultiviewDefinition.new(
@@ -236,7 +256,21 @@ pub fn MultiviewDefinition.with_audio_meters(
         sources: d.sources.clone(),
         overlays: d.overlays,
         audio_meters: audio_meters.clone(),
+        confidence: d.confidence,
+        confidence_display: d.confidence_display,
     }
+    validate_multiview(next)?
+    next
+}
+
+pub fn MultiviewDefinition.with_confidence(
+    d: MultiviewDefinition,
+    confidence: MultiviewConfidence,
+    confidence_display: MultiviewConfidenceDisplay,
+) -> MultiviewDefinition fails { MultiviewError } {
+    let next = d.clone()
+    next.confidence = confidence
+    next.confidence_display = confidence_display
     validate_multiview(next)?
     next
 }
@@ -258,11 +292,19 @@ pub fn validate_multiview(definition: MultiviewDefinition) -> () fails { Multivi
         }
     }
     for i in 0..definition.sources.len() {
+        if definition.sources[i] is .Mix { number } && (number == 0 || number.to_u64() > MAX_MULTIVIEW_MIX_NUMBER) {
+            fail MultiviewError.InvalidMixNumber { number }
+        }
         for j in 0..definition.sources.len() {
             if i != j && definition.sources[i] == definition.sources[j] {
                 fail MultiviewError.DuplicateSource { source: definition.sources[i] }
             }
         }
+    }
+    if definition.confidence is .SingleInput { id } {
+        let present = false
+        for s in definition.sources { if s == (MultiviewSource.Input { id }) { present = true } }
+        if !present { fail MultiviewError.ConfidenceInputNotPresent { id } }
     }
     if definition.overlays.meters {
         for i in 0..definition.audio_meters.len() {
@@ -331,6 +373,38 @@ pub fn plan_multiview(
     }
 }
 
+/// Plans one routed view: the grid, its input cells alone, or one input over
+/// the whole canvas. Hit-test the returned plan to resolve a click exactly as
+/// the picture was drawn.
+pub fn plan_multiview_view(
+    canvas_width: u64,
+    canvas_height: u64,
+    definition: MultiviewDefinition,
+    view: MultiviewView,
+) -> MultiviewPlan fails { MultiviewError } {
+    let plan = plan_multiview(canvas_width, canvas_height, definition)?
+    let mode = definition.confidence
+    if view == .Confidence {
+        if mode == .None { fail MultiviewError.NoConfidenceView }
+    } else if definition.confidence_display == .Separate {
+        mode = .None
+    }
+    match mode {
+        .None => {}
+        .InputsOnly => {
+            let cells: Vec<MultiviewCell> = []
+            for cell in plan.cells { if cell.source is .Input { .. } { cells.push(cell.clone()) } }
+            if cells.len() == 0 { fail MultiviewError.NoConfidenceInputs }
+            plan.cells = cells
+        }
+        .SingleInput { id } => {
+            let grid = plan_grid(canvas_width, canvas_height, GridLayout.one_by_one(), 1)?
+            plan.cells = [MultiviewCell { cell: grid.cells[0], source: .Input { id } }].to_vec()
+        }
+    }
+    plan
+}
+
 pub fn MultiviewPlan.hit_test(p: MultiviewPlan, x: u64, y: u64) -> Option<u64> {
     for i in 0..p.cells.len() {
         if p.cells[i].cell.contains(x, y) { return .Some(i) }
@@ -359,5 +433,9 @@ pub enum MultiviewError {
     DuplicateSource { source: MultiviewSource }
     MeterSourceNotPresent { source: MultiviewSource }
     MissingFrame { source: MultiviewSource }
+    InvalidMixNumber { number: u8 }
+    ConfidenceInputNotPresent { id: u64 }
+    NoConfidenceView
+    NoConfidenceInputs
     RenderFailed
 }

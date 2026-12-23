@@ -1,0 +1,177 @@
+namespace freemix.model
+
+// Two independent operator multiviews (SW-011), saved with the project.
+// Cell limits match the compositor planner and the wire definition.
+
+pub const MAX_PROJECT_MULTIVIEWS: u8 = 2
+pub const MAX_MULTIVIEW_SIDE: u8 = 4
+pub const MAX_MULTIVIEW_NAME_BYTES: u64 = 128
+pub const MAX_MULTIVIEW_MIX: u8 = 16
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MultiviewSource {
+    Program
+    Preview
+    Input(freemix.types.InputId)
+    /// Main is 1; secondary mixes are 2 through 16.
+    Mix(u8)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MultiviewConfidence {
+    None
+    /// Only input cells, each kept at its grid position.
+    InputsOnly
+    /// One input over the whole canvas. It must also be a cell source.
+    SingleInput(freemix.types.InputId)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum MultiviewConfidenceDisplay {
+    /// The slot's own picture becomes the confidence view.
+    Inline
+    /// The slot keeps its full grid; the confidence view is routed separately.
+    Separate
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+pub enum MultiviewView { Multiview, Confidence }
+
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub struct MultiviewOverlayFlags {
+    pub labels: bool = true
+    pub tally: bool = true
+    pub clocks: bool = false
+    pub meters: bool = false
+}
+
+/// Row-major cells. A new definition shows Program beside Preview.
+@derive(Eq, Show, std.Json)
+pub struct MultiviewDefinition {
+    pub name: str = "Multiview"
+    pub columns: u8 = 2
+    pub rows: u8 = 1
+    pub sources: Vec<MultiviewSource> = default_multiview_sources()
+    pub confidence: MultiviewConfidence = .None
+    pub confidence_display: MultiviewConfidenceDisplay = .Inline
+    pub overlays: MultiviewOverlayFlags = MultiviewOverlayFlags {}
+    /// Cells drawing meters: nonempty exactly when `overlays.meters` is on.
+    pub audio_meters: Vec<MultiviewSource> = []
+}
+
+impl std.Default for MultiviewDefinition {
+    fn default() -> Self { MultiviewDefinition {} }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MultiviewSlot {
+    pub slot: u8 = 1
+    pub definition: MultiviewDefinition = MultiviewDefinition {}
+}
+
+pub fn default_multiview_sources() -> Vec<MultiviewSource> {
+    [MultiviewSource.Program, MultiviewSource.Preview].to_vec()
+}
+
+priv fn lists_source(sources: [MultiviewSource], wanted: MultiviewSource) -> bool {
+    for source in sources { if source == wanted { return true } }
+    false
+}
+
+/// Checks everything that does not depend on the project's inputs.
+pub fn MultiviewDefinition.validate(d: MultiviewDefinition) -> () fails { ModelError } {
+    if d.name.trim().is_empty() { fail ModelError.EmptyName { what: "multiviews.name" } }
+    if d.name.len() > MAX_MULTIVIEW_NAME_BYTES {
+        fail ModelError.NameTooLong { what: "multiviews.name", bytes: d.name.len(), maximum: MAX_MULTIVIEW_NAME_BYTES }
+    }
+    let bytes: [u8] = d.name
+    for b in bytes {
+        if b < 32 || b == 127 { fail ModelError.Invalid { field: "multiviews.name", detail: "control character" } }
+    }
+    if d.columns == 0 || d.columns > MAX_MULTIVIEW_SIDE { fail ModelError.OutOfRange { field: "multiviews.columns" } }
+    if d.rows == 0 || d.rows > MAX_MULTIVIEW_SIDE { fail ModelError.OutOfRange { field: "multiviews.rows" } }
+    // The wire carries exactly one source per grid position.
+    let cells = d.columns.to_u64() * d.rows.to_u64()
+    if d.sources.len() < cells { fail ModelError.TooFew { what: "multiviews.sources", got: d.sources.len(), required: cells } }
+    if d.sources.len() > cells { fail ModelError.TooMany { what: "multiviews.sources", count: d.sources.len(), maximum: cells } }
+    for i in 0..d.sources.len() {
+        if lists_source(d.sources[0..i], d.sources[i]) { fail ModelError.DuplicateReference { what: "multiviews.sources" } }
+        match d.sources[i] {
+            .Mix(number) => if number == 0 || number > MAX_MULTIVIEW_MIX { fail ModelError.OutOfRange { field: "multiviews.sources" } }
+            .Input(id) => if id.value == 0 { fail ModelError.InvalidId { value: 0 } }
+            _ => {}
+        }
+    }
+    if d.confidence is .SingleInput(id) && !lists_source(d.sources, .Input(id)) {
+        fail ModelError.Invalid { field: "multiviews.confidence", detail: "input ${id.value} is not a cell" }
+    }
+    if d.confidence is .InputsOnly {
+        let inputs: u64 = 0
+        for source in d.sources { if source is .Input(_) { inputs += 1 } }
+        if inputs == 0 { fail ModelError.Invalid { field: "multiviews.confidence", detail: "no input cells" } }
+    }
+    if d.overlays.meters != (d.audio_meters.len() > 0) {
+        fail ModelError.Invalid { field: "multiviews.audio_meters", detail: "choose meters exactly when the overlay is on" }
+    }
+    for i in 0..d.audio_meters.len() {
+        if !lists_source(d.sources, d.audio_meters[i]) {
+            fail ModelError.Invalid { field: "multiviews.audio_meters", detail: "not a cell" }
+        }
+        if lists_source(d.audio_meters[0..i], d.audio_meters[i]) {
+            fail ModelError.DuplicateReference { what: "multiviews.audio_meters" }
+        }
+    }
+}
+
+pub fn MultiviewDefinition.uses_input(d: MultiviewDefinition, id: freemix.types.InputId) -> bool {
+    lists_source(d.sources, .Input(id))
+}
+
+pub fn Project.multiview(project: Project, slot: u8) -> Option<MultiviewDefinition> {
+    for entry in project.multiviews { if entry.slot == slot { return .Some(entry.definition.clone()) } }
+    .None
+}
+
+/// Replaces one slot after checking its inputs, keeping slots in order.
+/// A refused edit leaves the project unchanged.
+pub fn Project.set_multiview(mut project: Project, slot: u8, definition: MultiviewDefinition) -> () fails { ModelError } {
+    if project.locked { fail ModelError.Locked { what: "project" } }
+    if slot == 0 || slot > MAX_PROJECT_MULTIVIEWS { fail ModelError.OutOfRange { field: "multiviews.slot" } }
+    definition.validate()?
+    for source in definition.sources {
+        if source is .Input(id) && project.input_position(id) is .None { fail ModelError.UnknownInput { id: id.value } }
+    }
+    let next: Vec<MultiviewSlot> = []
+    for entry in project.multiviews { if entry.slot < slot { next.push(entry.clone()) } }
+    next.push(MultiviewSlot { slot, definition: definition.clone() })
+    for entry in project.multiviews { if entry.slot > slot { next.push(entry.clone()) } }
+    project.multiviews = next
+}
+
+/// Clearing an empty slot is a no-op.
+pub fn Project.clear_multiview(mut project: Project, slot: u8) -> () fails { ModelError } {
+    if project.locked { fail ModelError.Locked { what: "project" } }
+    if slot == 0 || slot > MAX_PROJECT_MULTIVIEWS { fail ModelError.OutOfRange { field: "multiviews.slot" } }
+    let next: Vec<MultiviewSlot> = []
+    for entry in project.multiviews { if entry.slot != slot { next.push(entry.clone()) } }
+    project.multiviews = next
+}
+
+priv fn validate_multiviews_report(project: Project, mut errors: Vec<ValidationError>) {
+    for i in 0..project.multiviews.len() {
+        let entry = project.multiviews[i]
+        if entry.slot == 0 || entry.slot > MAX_PROJECT_MULTIVIEWS {
+            errors.push(ValidationError { field: "multiviews.slot", kind: .OutOfRange })
+        }
+        if i > 0 && project.multiviews[i - 1].slot >= entry.slot {
+            errors.push(ValidationError { field: "multiviews.slot",
+                kind: if project.multiviews[i - 1].slot == entry.slot { .DuplicateId } else { .OutOfOrder } })
+        }
+        try { entry.definition.validate()? } catch { e => errors.push(map_model_error(.None, e, "multiviews.sources")) }
+        for source in entry.definition.sources {
+            if source is .Input(id) && project.input_position(id) is .None {
+                errors.push(ValidationError { field: "multiviews.sources", kind: .MissingReference { target: EntityRef.input(id) } })
+            }
+        }
+    }
+}

@@ -18,6 +18,7 @@ pub fn validate_project(project: Project) -> ValidationReport {
     validate_content_report(project, mut errors)
     validate_references_report(project, mut errors)
     validate_cycles_report(project, mut errors)
+    validate_multiviews_report(project, mut errors)
     ValidationReport { schema_version: project.schema_version, errors }
 }
 

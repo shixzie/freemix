@@ -209,6 +209,7 @@ pub struct Project {
     pub scope_monitor: ScopeMonitorSettings = default_scope_monitor()
     pub scene_flatten: Vec<SceneFlattenEntry> = []
     pub automix: AutomixConfig = default_automix()
+    pub multiviews: Vec<MultiviewSlot> = []
 }
 
 /// The journal watermark is published atomically with the corresponding project.
@@ -217,6 +218,8 @@ pub struct Project {
 pub struct ProjectDocument {
     pub schema_version: u64 = CURRENT_SCHEMA_VERSION
     pub applied_sequence: u64 = 0
+    /// Revision at `applied_sequence`, for checkpoint-only recovery when the journal header is damaged.
+    pub applied_revision: Option<u64> = .None
     pub project: Project = Project {}
 }
 
@@ -394,6 +397,9 @@ pub fn Project.input_is_referenced(project: Project, id: freemix.types.InputId) 
     }
     for grading in project.grading.inputs {
         if grading.input == id { return true }
+    }
+    for entry in project.multiviews {
+        if entry.definition.uses_input(id) { return true }
     }
     false
 }
