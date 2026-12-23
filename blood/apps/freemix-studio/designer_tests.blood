@@ -1,0 +1,495 @@
+namespace freemix_studio_main
+
+priv fn dz_server(epoch: u64) -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: epoch, log_id: "log" }
+}
+
+priv fn dz_scene(id: u64) -> freemix.protocol.WireSceneId { freemix.protocol.WireSceneId { value: id } }
+
+priv fn dz_layer(id: u32) -> freemix.protocol.WireSceneLayer {
+    freemix.protocol.WireSceneLayer {
+        id: freemix.protocol.WireSceneLayerId { value: id }, name: "Layer ${id}", source: .Input { input: input_wire(1) },
+        enabled: true, opacity: 255, z_order: 0, crop: .None, mask: .None, key: .None, effects: [],
+        geometry: freemix.protocol.WireLayerGeometry { x: 100, y: 200, width: 640, height: 360, quarter_turns: 0, tilt_millidegrees: 0,
+            anchor_x: 5_000, anchor_y: 5_000 },
+    }
+}
+
+priv fn dz_data(layers: Vec<freemix.protocol.WireSceneLayer>, revision: u64) -> DesignerData fails { freemix.protocol.WireError } {
+    let layout = freemix.protocol.SceneLayout.pack(dz_scene(7), 1920, 1080, .Auto, layers)?
+    let view = input_check_view()
+    view.revision = revision
+    DesignerData {
+        view, total: .Some(2), scenes: [freemix.protocol.SceneSummary { scene: dz_scene(7), name: "Two up", layers: layers.len().to_u32(), inputs: [input_wire(4)] },
+            freemix.protocol.SceneSummary { scene: dz_scene(9), name: "Lower", layers: 0, inputs: [] }],
+        layout: .Some(freemix.protocol.SceneLayoutView { server: dz_server(1), scene: dz_scene(7), revision, layout: .Some(layout) }),
+    }
+}
+
+priv fn dz_layers(data: DesignerData) -> Vec<freemix.protocol.WireSceneLayer> {
+    if data.layout is .Some(held) && held.layout is .Some(layout) { return (try layout.layers()).unwrap_or([]) }
+    []
+}
+
+priv fn dz_open(data: DesignerData) -> DesignerState fails { freemix.desktop.CanvasError } {
+    let s = designer_open(1_000, DS_CANVAS_W, DS_CANVAS_H)?
+    designer_sync(mut s, data, 1)
+    s
+}
+
+// The server applies an edit and publishes the layout with it.
+priv fn dz_apply(mut data: DesignerData, edit: freemix.protocol.SceneEdit) fails { freemix.protocol.WireError } {
+    let layers = dz_layers(data)
+    if edit.operation is .Layer { layer, change, .. } { designer_land(mut layers, layer.value, change) }
+    let held = dz_data(layers, data.view.revision + 1)?
+    let change = freemix.protocol.SceneLayoutChange { scene: edit.scene, layer: edit.layer(), edit: .Some(edit.clone()),
+        layout: match held.layout { .Some(v) => v.layout.clone(), .None => .None } }
+    // The real wire check: the layout must show exactly this edit.
+    if edit.operation is .Layer { .. } { change.validate()? }
+    data.view.revision += 1
+    data.layout = held.layout.clone()
+}
+
+// Sends everything due and lets the server accept it.
+priv fn dz_drain(mut s: DesignerState, mut data: DesignerData) -> Vec<freemix.protocol.SceneEdit> fails { freemix.protocol.WireError } {
+    let out: Vec<freemix.protocol.SceneEdit> = []
+    for i in 0..40 {
+        let .Some(.Submit { token, edit, expected_revision }) = designer_next(mut s, data, 1_000_000 + i * 100) else { break }
+        if expected_revision != data.view.revision { break }
+        dz_apply(mut data, edit)?
+        let _ = designer_answer(mut s, .Accepted { token, revision: data.view.revision })
+        designer_sync(mut s, data, 1)
+        out.push(edit)
+    }
+    out
+}
+
+priv fn dz_why(s: DesignerState, data: DesignerData, tag: i64) -> str {
+    match designer_plan(s, data, tag) { .Ok(_) => "", .Err(why) => why }
+}
+
+priv fn dz_type(mut s: DesignerState, section: DesignerSection, at: u64, text: str) {
+    s.section = section
+    let values = designer_shown(s, section)
+    values[at] = text.clone()
+    designer_typed(mut s, section, designer_chosen(s), values)
+}
+
+test "studio designer: numbers keep their exact value and refuse anything else" {
+    assert designer_decimal(-12_345, 3) == "-12.345" && designer_decimal(45_000, 3) == "45" && designer_decimal(50, 3) == "0.05"
+    assert designer_parse("-12,345", 3) == .Some(-12_345) && designer_parse(" 45 ", 3) == .Some(45_000) && designer_parse(".5", 1) == .Some(5)
+    for bad in ["", "-", ".", "1.2345", "1e3", "1.2.3", "12345678901", "٣", "1 2", "\n"] { assert designer_parse(bad, 3) is .None }
+    assert designer_parse("1.0", 0) is .None
+    assert designer_color("#00ff7F") == .Some((0u8, 255u8, 127u8)) && designer_color("00ff7") is .None && designer_color("00ff7g") is .None
+}
+
+test "studio designer: every section reads back as the layer it came from" (seed: u64, mut t: std.Tape) {
+    for _ in 0..60 {
+        let l = dz_layer(3)
+        l.opacity = t.uint_span(0, 255).to_u8()
+        l.enabled = t.bool()
+        l.z_order = t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+        l.geometry = freemix.protocol.WireLayerGeometry {
+            x: t.int_span(std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32(), y: t.int_span(-9_000, 9_000).to_i32(),
+            width: t.uint_span(1, 8_192).to_u32(), height: t.uint_span(1, 8_192).to_u32(), quarter_turns: t.uint_span(0, 3).to_u8(),
+            tilt_millidegrees: t.int_span(-45_000, 44_999).to_i32(), anchor_x: t.uint_span(0, 10_000).to_u16(), anchor_y: t.uint_span(0, 10_000).to_u16(),
+        }
+        if t.bool() { l.crop = .Some(freemix.protocol.WireLayerCrop { x: 10, y: 20, width: t.uint_span(100, 1_900).to_u32(), height: 500 }) }
+        if t.bool() { l.mask = .Some(freemix.protocol.WireLayerMask { x: 5, y: 6, width: t.uint_span(1, 95).to_u32(), height: 7, invert: t.bool() }) }
+        let refinement = freemix.protocol.WireKeyRefinement { clip_black: 3, clip_white: 200, choke: t.int_span(-8, 8).to_i32(), edge_softness: 4,
+            despill: if t.bool() { .Green { strength: 9 } } else { .Off }, light_wrap: 7, light_wrap_width: 2 }
+        l.key = match t.pick(4) {
+            0 => .None,
+            1 => .Some(.Chroma { red: 1, green: t.uint_span(0, 255).to_u8(), blue: 171, similarity: 4, smoothness: 5, spill: 6, refinement }),
+            2 => .Some(.Luma { low: 1, high: 9, softness: 8, invert: t.bool(), refinement }),
+            _ => .Some(.Fill { input: input_wire(5_000_000_000), channel: if t.bool() { .Alpha } else { .Luma }, low: 0, high: 1, softness: 2, invert: t.bool(), refinement }),
+        }
+        l.effects = [freemix.protocol.WireLayerEffect { name: "levels", parameters: [t.int_span(0, 99).to_i32(), 200] },
+            freemix.protocol.WireLayerEffect { name: "blur", parameters: [16] }].to_vec()
+        for section in [DesignerSection.Position, .Look, .Crop, .Key, .Effects] {
+            let values = designer_values(section, l, 1920, 1080)
+            assert values.len() == designer_slots(section).len()
+            assert designer_changes(section, values, l, 1920, 1080) == .Ok([])
+            // The same values rebuild the settings on a plain layer.
+            if section != .Position && section != .Crop {
+                let plain = dz_layer(3)
+                let rows = [plain.clone()].to_vec()
+                for change in designer_changes(section, values, plain, 1920, 1080).unwrap_or([]) { designer_land(mut rows, 3, change) }
+                assert designer_values(section, rows[0], 1920, 1080) == values
+            }
+        }
+        assert designer_wire_geometry(designer_canvas_geometry(l.geometry)) == l.geometry
+    }
+}
+
+test "studio designer: rotation and anchor edits keep the layer in place" {
+    let g = dz_layer(1).geometry
+    let values = designer_values(.Position, dz_layer(1), 1920, 1080)
+    values[4] = "90"
+    // About its centre (420, 380): a 360 by 640 footprint.
+    assert designer_position(values, g) == .Ok(freemix.protocol.WireLayerGeometry { x: 240, y: 60, quarter_turns: 1, ..g })
+    values[4] = "-30.5"
+    assert designer_position(values, g) == .Ok(freemix.protocol.WireLayerGeometry { tilt_millidegrees: -30_500, ..g })
+    values[0] = "0"
+    values[4] = "450"
+    assert designer_position(values, g) == .Ok(freemix.protocol.WireLayerGeometry { x: 0, quarter_turns: 1, ..g })
+    let turned = freemix.protocol.WireLayerGeometry { tilt_millidegrees: 30_000, ..g }
+    let pivot = designer_values(.Position, freemix.protocol.WireSceneLayer { geometry: turned, ..dz_layer(1) }, 1920, 1080)
+    pivot[5] = "0"
+    pivot[6] = "12.34"
+    let .Ok(moved) = designer_position(pivot, turned) else { return assert false }
+    assert moved.anchor_x == 0 && moved.anchor_y == 1_234 && moved.tilt_millidegrees == 30_000 && moved != turned
+    let was = designer_canvas_geometry(turned).corners()
+    let now = designer_canvas_geometry(moved).corners()
+    for i in 0..4 { assert (was[i].x - now[i].x).abs() <= 0.51 && (was[i].y - now[i].y).abs() <= 0.51 }
+    for bad in [(0u64, "1.5"), (0, "1000001"), (2, "0"), (3, "8193"), (4, "north"), (5, "100.01"), (6, "-1")] {
+        let wrong = designer_values(.Position, dz_layer(1), 1920, 1080)
+        wrong[bad.0] = bad.1.clone()
+        assert designer_position(wrong, g) is .Err(why) && !why.contains("north")
+    }
+}
+
+test "studio designer: crop and mask steps are each valid on their own" {
+    let l = dz_layer(1)
+    l.crop = .Some(freemix.protocol.WireLayerCrop { x: 0, y: 0, width: 400, height: 400 })
+    l.mask = .Some(freemix.protocol.WireLayerMask { x: 300, y: 300, width: 100, height: 100, invert: false })
+    let goals = [["on", "0", "0", "100", "100", "on", "0", "0", "50", "50", "off"], ["on", "0", "0", "900", "100", "on", "800", "0", "50", "50", "on"],
+        ["off", "0", "0", "1", "1", "on", "1900", "0", "20", "1080", "off"], ["on", "0", "0", "10", "10", "off", "0", "0", "1", "1", "off"],
+        ["on", "5", "5", "400", "400", "on", "300", "300", "100", "100", "off"]]
+    let counts = [2u64, 3, 2, 2, 1]
+    for i in 0..goals.len() {
+        let values: Vec<str> = []
+        for v in goals[i] { values.push(v.clone()) }
+        let .Ok(steps) = designer_changes(.Crop, values, l, 1920, 1080) else { return assert false }
+        assert steps.len() == counts[i]
+        let rows = [l.clone()].to_vec()
+        for step in steps {
+            designer_land(mut rows, 1, step)
+            // Packing checks the mask against the crop, as the engine does.
+            let _ = freemix.protocol.SceneLayout.pack(dz_scene(7), 1920, 1080, .Auto, rows)?
+        }
+        assert designer_changes(.Crop, values, rows[0], 1920, 1080) == .Ok([])
+    }
+    for bad in [(3u64, "1921"), (1, "1900"), (8, "500"), (4, "0")] {
+        let values = designer_values(.Crop, l, 1920, 1080)
+        values[bad.0] = bad.1.clone()
+        assert designer_changes(.Crop, values, l, 1920, 1080).is_err()
+    }
+}
+
+test "studio designer: keys and effects are checked before they are sent" {
+    let l = dz_layer(1)
+    let base = designer_values(.Key, l, 1920, 1080)
+    base[0] = "fill"
+    assert designer_key(base) is .Err(why) && why.contains("matte")
+    base[10] = "4"
+    assert designer_key(base).is_ok()
+    for bad in [(5u64, "255"), (11, "255"), (13, "9"), (14, "-1"), (17, "3"), (18, "2"), (7, "256")] {
+        let values = base.clone()
+        values[bad.0] = bad.1.clone()
+        assert designer_key(values).is_err()
+    }
+    // Fields another kind uses do not block this one.
+    base[0] = "chroma"
+    base[5] = "nonsense"
+    assert designer_key(base).is_ok() && !designer_used(.Key, base, 5) && designer_used(.Key, base, 1) && !designer_used(.Key, base, 16)
+    let effects = designer_values(.Effects, l, 1920, 1080)
+    let picked = effects.clone()
+    picked[3] = "levels"
+    designer_effect_defaults(effects, mut picked)
+    picked[21] = "flip"
+    picked[22] = "1"
+    picked[23] = "0"
+    let .Ok(list) = designer_effects(picked) else { return assert false }
+    assert list.len() == 2 && list[0].parameters == [0i32, 255].to_vec() && list[1].name == "flip"
+    picked[4] = "255"
+    assert designer_effects(picked).is_err()
+    picked[4] = "0"
+    picked[22] = "2"
+    assert designer_effects(picked).is_err()
+}
+
+test "studio designer: a typed draft is saved once, against the revision on screen" {
+    let data = dz_data([dz_layer(1), dz_layer(2)], 9)?
+    let s = dz_open(data)?
+    assert s.loaded && s.scene == 7 && s.lock.is_empty() && dz_why(s, data, DS_APPLY) == "Select a layer."
+    let _ = s.canvas.select([2])
+    dz_type(mut s, .Look, 1, "50")
+    dz_type(mut s, .Look, 2, "-3")
+    // Another layer's fields are untouched, and the draft is still there after.
+    let _ = s.canvas.select([1])
+    assert designer_shown(s, .Look)[1] == "100" && dz_why(s, data, DS_APPLY).contains("already saved") && designer_unsaved(s).contains("1 layer")
+    let _ = s.canvas.select([2])
+    assert designer_shown(s, .Look)[1] == "50"
+    designer_press(mut s, data, DS_APPLY, 1)
+    let .Some(.Submit { token, edit, expected_revision }) = designer_next(mut s, data, 5) else { return assert false }
+    assert expected_revision == 9 && edit == designer_edit_of(s, 2, .Appearance { enabled: true, opacity: 128 })
+    // One edit at a time, whatever is pressed.
+    assert designer_next(mut s, data, 6) is .None && dz_why(s, data, DS_SHOW).contains("Waiting")
+    dz_apply(mut data, edit)?
+    assert designer_answer(mut s, .Accepted { token, revision: 10 }) && !designer_answer(mut s, .Accepted { token, revision: 10 })
+    designer_sync(mut s, data, 2)
+    let rest = dz_drain(mut s, mut data)?
+    assert rest.len() == 1 && rest[0] == designer_edit_of(s, 2, .ZOrder { z_order: -3 })
+    assert s.drafts.is_empty() && designer_settled(s) && s.note == "Saved."
+}
+
+test "studio designer: another operator's change merges, conflicts or removes a draft" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    dz_type(mut s, .Look, 1, "50")
+    let theirs = dz_layer(1)
+    theirs.z_order = 8
+    data = dz_data([theirs.clone()], 4)?
+    designer_sync(mut s, data, 1)
+    assert designer_shown(s, .Look) == ["on".clone(), "50".clone(), "8".clone()].to_vec() && dz_why(s, data, DS_APPLY).is_empty()
+    theirs.opacity = 0
+    data = dz_data([theirs.clone()], 5)?
+    designer_sync(mut s, data, 1)
+    assert dz_why(s, data, DS_APPLY).contains("keep yours") && designer_hint(s, data).contains("Keep mine")
+    designer_press(mut s, data, DS_KEEP, 1)
+    assert dz_why(s, data, DS_APPLY).is_empty() && designer_shown(s, .Look)[1] == "50"
+    designer_press(mut s, data, DS_RELOAD, 1)
+    assert s.drafts.is_empty() && designer_shown(s, .Look)[1] == "0"
+    dz_type(mut s, .Effects, 0, "blur")
+    data = dz_data([], 6)?
+    designer_sync(mut s, data, 1)
+    assert s.drafts.is_empty() && s.note.contains("removed") && designer_chosen(s) == 0
+}
+
+test "studio designer: a refused or overtaken edit never replaces unseen work" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    designer_press(mut s, data, DS_SHOW, 1)
+    let .Some(.Submit { token, .. }) = designer_next(mut s, data, 1) else { return assert false }
+    // An unrelated edit raced it. It waits for the new revision, then retries.
+    assert designer_answer(mut s, .Stale { token }) && designer_next(mut s, data, 2) is .None
+    data.view.revision = 4
+    let .Some(.Submit { token: again, expected_revision, .. }) = designer_next(mut s, data, 3) else { return assert false }
+    assert again == token && expected_revision == 4
+    let _ = designer_answer(mut s, .Stale { token })
+    // This time the same property changed: give up.
+    let theirs = dz_layer(1)
+    theirs.opacity = 9
+    data = dz_data([theirs], 5)?
+    designer_sync(mut s, data, 1)
+    assert designer_next(mut s, data, 4) is .None && designer_settled(s) && designer_hint(s, data).contains("changed this layer first")
+    designer_press(mut s, data, DS_SHOW, 1)
+    let .Some(.Submit { token: last, .. }) = designer_next(mut s, data, 5) else { return assert false }
+    assert designer_answer(mut s, .Refused { token: last, reason: "The layer is animated." }) && s.note == "The layer is animated." && designer_settled(s)
+}
+
+test "studio designer: a drag becomes one gesture of guarded edits" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    dz_type(mut s, .Position, 0, "7")
+    let none = freemix.desktop.CanvasModifiers { command: true }
+    let from = s.canvas.viewport().to_view(freemix.desktop.CanvasPoint { x: 420.0, y: 300.0 })
+    let to = s.canvas.viewport().to_view(freemix.desktop.CanvasPoint { x: 520.0, y: 340.0 })
+    assert designer_input(mut s, .Down { at: from, modifiers: none }) && designer_input(mut s, .Drag { at: to, modifiers: none })
+    // The drag replaces a typed position and shows its own.
+    assert s.drafts.is_empty() && designer_shown(s, .Position)[0] == "200" && designer_shown(s, .Position)[1] == "240"
+    assert dz_why(s, data, DS_SHOW).contains("Waiting")
+    let first = dz_drain(mut s, mut data)?
+    assert first.len() == 1 && first[0].operation is .Layer { continues: false, gesture, .. } && gesture != 0
+    let back = s.canvas.viewport().to_view(freemix.desktop.CanvasPoint { x: 430.0, y: 300.0 })
+    let _ = designer_input(mut s, .Drag { at: back, modifiers: none })
+    designer_let_go(mut s)
+    let last = dz_drain(mut s, mut data)?
+    assert last.len() == 1 && last[0].operation is .Layer { continues: true, change: .Geometry { geometry }, .. } && geometry.x == 110
+    assert designer_settled(s) && s.layers[0].geometry.x == 110
+    // A refusal puts the layer back and ends the drag.
+    let _ = designer_input(mut s, .Down { at: from, modifiers: none })
+    let _ = designer_input(mut s, .Drag { at: to, modifiers: none })
+    let .Some(.Submit { token, .. }) = designer_next(mut s, data, 9_000_000) else { return assert false }
+    let _ = designer_answer(mut s, .Refused { token, reason: "Locked" })
+    assert !s.canvas.is_dragging() && designer_shown(s, .Position)[0] == "110" && designer_settled(s)
+}
+
+test "studio designer: roles, locks, gaps and restarts stop edits and keep drafts" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    dz_type(mut s, .Look, 1, "40")
+    for block in 0..4 {
+        let shut = dz_data([dz_layer(1)], 3)?
+        if block == 0 { shut.view.edit_refusal = .Some("viewer") }
+        if block == 1 { shut.view.locked_inputs = [4] }
+        if block == 2 { shut.view.online = false }
+        if block == 3 { shut.view.busy = true }
+        for tag in [DS_APPLY, DS_FLATTEN, DS_SHOW, DS_REMOVE, DS_COPY] { assert block == 3 || !dz_why(s, shut, tag).is_empty() }
+        designer_sync(mut s, shut, 1)
+        assert designer_next(mut s, shut, 1) is .None
+        assert block == 3 || !s.canvas.nudge(1, 0)
+        designer_sync(mut s, data, 1)
+    }
+    assert designer_shown(s, .Look)[1] == "40" && s.lock.is_empty()
+    // Unanswered work is dropped, not repeated, after a gap.
+    designer_press(mut s, data, DS_SHOW, 1)
+    assert designer_next(mut s, data, 1) is .Some(.Submit { .. })
+    let gone = dz_data([dz_layer(1)], 3)?
+    gone.view.online = false
+    designer_sync(mut s, gone, 1)
+    assert s.note.contains("Connection lost")
+    // The restarted daemon counts from the start again.
+    let fresh = dz_data([dz_layer(1), dz_layer(5)], 1)?
+    if fresh.layout is .Some(held) { fresh.layout = .Some(freemix.protocol.SceneLayoutView { server: dz_server(2), ..held.clone() }) }
+    designer_sync(mut s, fresh, 1)
+    assert s.layers.len() == 2 && s.revision == 1 && designer_settled(s) && designer_next(mut s, fresh, 2) is .None
+    let unseen = dz_data([dz_layer(5)], 1)?
+    if unseen.layout is .Some(held) { unseen.layout = .Some(freemix.protocol.SceneLayoutView { server: dz_server(3), ..held.clone() }) }
+    designer_sync(mut s, unseen, 1)
+    assert s.layers.len() == 1 && s.drafts.is_empty()
+}
+
+test "studio designer: queries load scenes, then the open one, without flooding" {
+    let s = designer_open(1, 400.0, 200.0)?
+    let data = DesignerData {}
+    assert designer_next(mut s, data, 0) is .None
+    data.view.online = true
+    designer_sync(mut s, data, 1)
+    assert designer_next(mut s, data, 0) == .Some(.Query { query: .Index { offset: 0 } })
+    assert designer_next(mut s, data, 999) is .None && designer_next(mut s, data, 1_000).is_some()
+    let full = dz_data([dz_layer(1)], 3)?
+    let partial = DesignerData { view: full.view.clone(), scenes: full.scenes.clone(), total: .Some(3), layout: .None }
+    designer_sync(mut s, partial, 1)
+    assert designer_next(mut s, partial, 1_001) == .Some(.Query { query: .Layout { scene: dz_scene(7) } })
+    partial.layout = full.layout.clone()
+    designer_sync(mut s, partial, 1)
+    assert designer_next(mut s, partial, 1_002) == .Some(.Query { query: .Index { offset: 2 } })
+    // A change without its layout asks again, and holds edits until it is here.
+    let _ = s.canvas.select([1])
+    designer_press(mut s, partial, DS_SHOW, 1)
+    let hollow = dz_data([dz_layer(1)], 4)?
+    if hollow.layout is .Some(held) { hollow.layout = .Some(freemix.protocol.SceneLayoutView { layout: .None, ..held.clone() }) }
+    designer_sync(mut s, hollow, 1)
+    assert designer_next(mut s, hollow, 2_000) == .Some(.Query { query: .Layout { scene: dz_scene(7) } }) && designer_next(mut s, hollow, 2_001) is .None
+    assert !designer_choose_scene(mut s, 9)
+    let _ = dz_drain(mut s, mut full)?
+    assert designer_settled(s) && designer_choose_scene(mut s, 9) && !s.loaded && dz_why(s, full, DS_SHOW).contains("Loading")
+    assert designer_next(mut s, full, 3_000) == .Some(.Query { query: .Layout { scene: dz_scene(9) } })
+}
+
+test "studio designer: layers are added, copied, restacked and removed" {
+    let data = dz_data([dz_layer(1), dz_layer(2)], 3)?
+    let s = dz_open(data)?
+    s.section = .Add
+    assert dz_why(s, data, DS_APPLY).contains("source")
+    s.adding = ["", "scene:9"].to_vec()
+    assert dz_why(s, data, DS_APPLY).contains("name")
+    s.adding = [" Lower \"third\" ", "scene:7"].to_vec()
+    assert dz_why(s, data, DS_APPLY).contains("itself")
+    s.adding[1] = "scene:9"
+    designer_press(mut s, data, DS_APPLY, 1)
+    let added = dz_drain(mut s, mut data)?
+    assert added.len() == 1 && s.layers.len() == 3 && s.layers[2].name == "Lower \"third\"" && s.layers[2].source == .Scene { scene: dz_scene(9) }
+    assert designer_chosen(s) == 3 && s.adding[0].is_empty()
+    designer_press(mut s, data, DS_COPY, 1)
+    let _ = dz_drain(mut s, mut data)?
+    assert designer_chosen(s) == 4 && s.layers[3].name.ends_with(" copy") && s.layers[3].geometry.x == 20
+    // Removal needs a second press in time.
+    designer_press(mut s, data, DS_REMOVE, 10)
+    assert s.confirm > 0 && designer_settled(s) && designer_hint(s, data).contains("Confirm")
+    designer_press(mut s, data, DS_REMOVE, 10 + CONFIRM_NS)
+    assert designer_settled(s) && s.layers.len() == 4
+    designer_press(mut s, data, DS_REMOVE, 11 + CONFIRM_NS)
+    let removed = dz_drain(mut s, mut data)?
+    assert removed.len() == 1 && s.layers.len() == 3 && designer_chosen(s) == 0
+    let many: Vec<freemix.protocol.WireSceneLayer> = []
+    for i in 1..=64u32 { many.push(dz_layer(i)) }
+    many[0].enabled = false
+    many.push(dz_layer(65))
+    let full = dz_data(many, 9)?
+    designer_sync(mut s, full, 1)
+    let _ = s.canvas.select([1])
+    assert dz_why(s, full, DS_SHOW).contains("64") && dz_why(s, full, DS_COPY).is_empty()
+    let _ = s.canvas.select([2])
+    assert dz_why(s, full, DS_COPY).contains("64")
+    assert designer_copy_name("éééééééééééééééééééééééééééééééééééééééé").len() <= 80
+}
+
+test "studio designer: forward and backward pass exactly one layer" (seed: u64, mut t: std.Tape) {
+    for _ in 0..120 {
+        let layers: Vec<freemix.protocol.WireSceneLayer> = []
+        let count = t.uint_span(1, 7)
+        for i in 1..=count {
+            let l = dz_layer(i.to_u32())
+            l.z_order = t.int_span(-1, 2).to_i32()
+            layers.push(l)
+        }
+        let id = t.uint_span(1, count).to_u32()
+        let forward = t.bool()
+        let before = designer_order(layers).map { i => layers[i].id.value }
+        let at = 0u64
+        for i in 0..before.len() { if before[i] == id { at = i } }
+        let .Some(steps) = designer_restack(layers, id, forward) else {
+            assert if forward { at + 1 == count } else { at == 0 }
+            continue
+        }
+        let next = layers.clone()
+        for step in steps { designer_land(mut next, id, step) }
+        before.swap(at, if forward { at + 1 } else { at - 1 })
+        assert designer_order(next).map { i => next[i].id.value } == before
+    }
+}
+
+test "studio designer: snapping is local, and undo waits for the last change" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let values = designer_shown(s, .Snap)
+    values[5] = "40"
+    values[7] = "v960, h-20"
+    designer_typed(mut s, .Snap, 0, values)
+    assert s.snap.grid == 40 && s.snap.guides.len() == 2 && designer_snap_values(s.snap)[7] == "v960 h-20" && designer_settled(s)
+    values[7] = "x9"
+    designer_typed(mut s, .Snap, 0, values)
+    s.section = .Snap
+    assert s.snap.guides.len() == 2 && designer_hint(s, data).contains("v960")
+    designer_press(mut s, data, DS_RELOAD, 1)
+    assert s.snapping[7] == "v960 h-20"
+    let _ = s.canvas.select([1])
+    let _ = designer_input(mut s, .Key(.Nudge { dx: 1, dy: 0, repeated: false }))
+    assert designer_history(mut s, data, false) is .None
+    let _ = dz_drain(mut s, mut data)?
+    let .Some(.Undo { token, expected_revision }) = designer_history(mut s, data, false) else { return assert false }
+    assert expected_revision == 4 && !designer_settled(s) && designer_next(mut s, data, 1) is .None
+    assert designer_answer(mut s, .Accepted { token, revision: 5 }) && designer_settled(s)
+    data.view.redo_refusal = .Some("nothing")
+    assert designer_history(mut s, data, true) is .None
+    let tags: Vec<i64> = []
+    for row in designer_menu() {
+        assert row.tag >= DS_FIRST && row.tag <= DS_LAST && !tags.contains(row.tag)
+        tags.push(row.tag)
+    }
+}
+
+test "studio designer: saved, reloaded and dragged values are not typed again" {
+    let data = dz_data([dz_layer(1)], 3)?
+    let s = dz_open(data)?
+    let _ = s.canvas.select([1])
+    let clean = designer_shown(s, .Look)
+    dz_type(mut s, .Look, 1, "50")
+    let screen = designer_shown(s, .Look)
+    designer_press(mut s, data, DS_RELOAD, 1)
+    // The fields still read "50" until the next paint.
+    designer_typed(mut s, .Look, 1, designer_retyped(designer_shown(s, .Look), screen, screen))
+    assert s.drafts.is_empty() && designer_shown(s, .Look) == clean
+    let place = designer_shown(s, .Position)
+    let _ = designer_input(mut s, .Key(.Nudge { dx: 5, dy: 0, repeated: false }))
+    let typed = place.clone()
+    typed[1] = "9"
+    designer_typed(mut s, .Position, 1, designer_retyped(designer_shown(s, .Position), place, typed))
+    assert designer_shown(s, .Position)[0] == "105" && designer_shown(s, .Position)[1] == "9"
+    let _ = dz_drain(mut s, mut data)?
+    // Another operator saves the same opacity, which reads back as 50.2.
+    dz_type(mut s, .Look, 1, "50")
+    let theirs = dz_layers(data)
+    theirs[0].opacity = 128
+    data = dz_data(theirs, 9)?
+    designer_sync(mut s, data, 1)
+    assert designer_shown(s, .Look)[1] == "50.2" && designer_draft_at(s, .Look, 1).is_none()
+    assert designer_draft_at(s, .Position, 1).is_some() && dz_why(s, data, DS_APPLY).contains("already saved")
+}

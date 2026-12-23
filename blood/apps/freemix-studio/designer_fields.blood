@@ -1,0 +1,504 @@
+namespace freemix_studio_main
+
+// Layer inspector values without AppKit. Every section is a row of text
+// values: what the server holds, what the operator typed, and the checked
+// edits between them. No refusal repeats what was typed.
+
+@derive(Copy, Eq, Show)
+priv enum DesignerSection { Position, Look, Crop, Key, Effects, Add, Snap }
+
+priv const DESIGNER_SECTIONS: [DesignerSection; 7] = [.Position, .Look, .Crop, .Key, .Effects, .Add, .Snap]
+
+@derive(Copy, Eq, Show)
+priv enum DesignerKind { Text, Check, Pick }
+
+priv struct DesignerSlot { name: str, help: str, kind: DesignerKind, span: u64 }
+
+priv fn designer_slot(name: str, help: str, kind: DesignerKind = DesignerKind.Text, span: u64 = 1) -> DesignerSlot {
+    DesignerSlot { name: name.clone(), help: help.clone(), kind, span }
+}
+
+priv const DESIGNER_LEVEL: str = "0 to 255. / De 0 a 255."
+priv const DESIGNER_PIXELS: str = "Whole canvas pixels. / Píxeles enteros."
+
+priv fn designer_slots(section: DesignerSection) -> Vec<DesignerSlot> {
+    match section {
+        .Position => [designer_slot("X", DESIGNER_PIXELS), designer_slot("Y", DESIGNER_PIXELS), designer_slot("Width", "1 to 8192 pixels, before turning. / De 1 a 8192."),
+            designer_slot("Height", "1 to 8192 pixels, before turning. / De 1 a 8192."),
+            designer_slot("Rotation °", "Clockwise degrees, up to three decimals. / Grados en sentido horario."),
+            designer_slot("Anchor X %", "Pivot across the layer, 0 to 100. / Pivote horizontal."),
+            designer_slot("Anchor Y %", "Pivot down the layer, 0 to 100. / Pivote vertical.")].to_vec(),
+        .Look => [designer_slot("Visible", "Draw this layer. / Mostrar esta capa.", .Check), designer_slot("Opacity %", "0 to 100. / De 0 a 100."),
+            designer_slot("Stack order", "Higher values draw in front. / Los valores altos quedan delante.")].to_vec(),
+        .Crop => [designer_slot("Crop", "Use only part of the source. / Recortar la fuente.", .Check), designer_slot("Crop X", DESIGNER_PIXELS),
+            designer_slot("Crop Y", DESIGNER_PIXELS), designer_slot("Crop width", DESIGNER_PIXELS), designer_slot("Crop height", DESIGNER_PIXELS),
+            designer_slot("Mask", "Show only a rectangle of the cropped source. / Enmascarar.", .Check), designer_slot("Mask X", DESIGNER_PIXELS),
+            designer_slot("Mask Y", DESIGNER_PIXELS), designer_slot("Mask width", DESIGNER_PIXELS), designer_slot("Mask height", DESIGNER_PIXELS),
+            designer_slot("Invert mask", "Hide the rectangle instead. / Ocultar el rectángulo.", .Check)].to_vec(),
+        .Key => [designer_slot("Key", "Remove a color, a brightness range, or use a matte input. / Tipo de incrustación.", .Pick),
+            designer_slot("Key color", "RRGGBB, such as 00FF00. / Color RRGGBB."), designer_slot("Similarity", DESIGNER_LEVEL),
+            designer_slot("Smoothness", DESIGNER_LEVEL), designer_slot("Spill", DESIGNER_LEVEL),
+            designer_slot("Low", DESIGNER_LEVEL), designer_slot("High", DESIGNER_LEVEL), designer_slot("Softness", DESIGNER_LEVEL),
+            designer_slot("Channel", "Matte channel of the key input. / Canal de la máscara.", .Pick), designer_slot("Invert key", "Swap kept and removed parts. / Invertir.", .Check),
+            designer_slot("Key input", "Input that carries the matte. / Entrada con la máscara.", .Pick), designer_slot("Clip black", DESIGNER_LEVEL),
+            designer_slot("Clip white", DESIGNER_LEVEL), designer_slot("Choke", "-8 to 8 pixels. / De -8 a 8."), designer_slot("Edge soft", "0 to 8 pixels. / De 0 a 8."),
+            designer_slot("Despill", "Remove reflected backing color. / Quitar reflejos del fondo.", .Pick), designer_slot("Strength", DESIGNER_LEVEL),
+            designer_slot("Light wrap", "0 to 255. Needs a wrap width. / Requiere anchura."),
+            designer_slot("Wrap width", "0 to 8 pixels. Needs light wrap. / De 0 a 8.")].to_vec(),
+        .Effects => {
+            let out: Vec<DesignerSlot> = []
+            for i in 1..=freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
+                out.push(designer_slot("Effect ${i}", "Effects run in this order. / Se aplican en este orden.", .Pick))
+                out.push(designer_slot("Effect ${i} first value", "First value. / Primer valor."))
+                out.push(designer_slot("Effect ${i} second value", "Second value, for Levels, Brightness and Flip. / Segundo valor."))
+            }
+            out
+        }
+        .Add => [designer_slot("New layer name", "1 to 80 bytes. / De 1 a 80 bytes.", .Text, 2),
+            designer_slot("New layer source", "An input, or another scene. / Una entrada u otra escena.", .Pick, 3)].to_vec(),
+        .Snap => [designer_slot("Snapping", "Hold Command to move freely. / Command para mover sin ajuste.", .Check), designer_slot("Canvas edges", "", .Check),
+            designer_slot("Center", "", .Check), designer_slot("Safe areas", "Action 93 % and title 90 %. / Áreas seguras.", .Check),
+            designer_slot("Other layers", "", .Check), designer_slot("Grid", "Pixels between lines, 0 for none. / Cuadrícula."),
+            designer_slot("Reach", "Screen points, 0 to 64. / Alcance en puntos."),
+            designer_slot("Guides", "Such as v960 h540: vertical at x, horizontal at y. / Guías.", .Text, 3)].to_vec(),
+    }
+}
+
+priv fn designer_section_title(section: DesignerSection) -> str {
+    match section {
+        .Position => "Position", .Look => "Appearance", .Crop => "Crop and Mask", .Key => "Key", .Effects => "Effects", .Add => "Add Layer",
+        .Snap => "Snapping",
+    }
+}
+
+// Sections that edit the selected layer.
+priv fn designer_layered(section: DesignerSection) -> bool { section != .Add && section != .Snap }
+
+// ---- Numbers -------------------------------------------------------------
+
+priv fn designer_power(places: u64) -> i64 {
+    let unit: i64 = 1
+    for _ in 0..places { unit *= 10 }
+    unit
+}
+
+/// `value` in units of 10^-places, without trailing zeros.
+priv fn designer_decimal(value: i64, places: u64) -> str {
+    let unit = designer_power(places)
+    let size = if value < 0 { -value } else { value }
+    let sign = if value < 0 { "-" } else { "" }
+    let rest = size % unit
+    if rest == 0 { return "${sign}${size / unit}" }
+    let digits = "${unit + rest}"
+    let end = digits.len()
+    while digits.byte(end - 1) == '0' { end -= 1 }
+    "${sign}${size / unit}.${digits[1..end]}"
+}
+
+/// Accepts a point or a comma. `None` for anything else, or too many digits.
+priv fn designer_parse(text: str, places: u64) -> Option<i64> {
+    let body = text.trim().clone()
+    let at: u64 = 0
+    let below = false
+    if body.len() > 0 && (body.byte(0) == '-' || body.byte(0) == '+') {
+        below = body.byte(0) == '-'
+        at = 1
+    }
+    let value: i64 = 0
+    let whole: u64 = 0
+    let part: u64 = 0
+    let split = false
+    while at < body.len() {
+        let c = body.byte(at)
+        at += 1
+        if (c == '.' || c == ',') && !split && places > 0 {
+            split = true
+            continue
+        }
+        if c < '0' || c > '9' { return .None }
+        if split { part += 1 } else { whole += 1 }
+        if whole > 10 || part > places { return .None }
+        value = value * 10 + (c - '0').to_i64()
+    }
+    if whole + part == 0 { return .None }
+    value *= designer_power(places - part)
+    .Some(if below { -value } else { value })
+}
+
+priv fn designer_whole(text: str, low: i64, high: i64, why: str) -> Result<i64, str> {
+    match designer_parse(text, 0) { .Some(n) if n >= low && n <= high => .Ok(n), _ => .Err(why.clone()) }
+}
+
+priv fn designer_level(text: str, name: str) -> Result<u8, str> {
+    match designer_parse(text, 0) { .Some(n) if n >= 0 && n <= 255 => .Ok(n.to_u8()), _ => .Err("${name} must be a whole number from 0 to 255.") }
+}
+
+priv fn designer_flag(on: bool) -> str { if on { "on" } else { "off" } }
+
+priv fn designer_hex(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    let high = (n / 16).to_u64()
+    let low = (n % 16).to_u64()
+    "${digits[high..high + 1]}${digits[low..low + 1]}"
+}
+
+priv fn designer_color(text: str) -> Option<(u8, u8, u8)> {
+    let body = text.trim().replace("#", "")
+    if body.len() != 6 { return .None }
+    let parts: Vec<u8> = []
+    for i in 0..6 {
+        let c = body.byte(i)
+        parts.push(if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None })
+    }
+    .Some((parts[0] * 16 + parts[1], parts[2] * 16 + parts[3], parts[4] * 16 + parts[5]))
+}
+
+// ---- Conversions ---------------------------------------------------------
+
+priv fn designer_canvas_geometry(g: freemix.protocol.WireLayerGeometry) -> freemix.desktop.CanvasGeometry {
+    freemix.desktop.CanvasGeometry { x: g.x, y: g.y, width: g.width, height: g.height, quarter_turns: g.quarter_turns,
+        tilt_millidegrees: g.tilt_millidegrees, anchor_x: g.anchor_x, anchor_y: g.anchor_y }
+}
+
+priv fn designer_wire_geometry(g: freemix.desktop.CanvasGeometry) -> freemix.protocol.WireLayerGeometry {
+    freemix.protocol.WireLayerGeometry { x: g.x, y: g.y, width: g.width, height: g.height, quarter_turns: g.quarter_turns,
+        tilt_millidegrees: g.tilt_millidegrees, anchor_x: g.anchor_x, anchor_y: g.anchor_y }
+}
+
+priv fn designer_canvas_scene(layout: freemix.protocol.SceneLayout, layers: [freemix.protocol.WireSceneLayer], revision: u64)
+    -> freemix.desktop.CanvasScene {
+    let out: Vec<freemix.desktop.CanvasLayer> = []
+    for l in layers {
+        out.push(freemix.desktop.CanvasLayer {
+            id: l.id.value, name: l.name.clone(), geometry: designer_canvas_geometry(l.geometry), enabled: l.enabled, opacity: l.opacity,
+            z_order: l.z_order,
+            crop: match l.crop { .Some(c) => .Some(freemix.desktop.CanvasCrop { x: c.x, y: c.y, width: c.width, height: c.height }), .None => .None },
+            mask: match l.mask {
+                .Some(m) => .Some(freemix.desktop.CanvasMask { x: m.x, y: m.y, width: m.width, height: m.height, invert: m.invert }),
+                .None => .None,
+            },
+        })
+    }
+    freemix.desktop.CanvasScene { scene: layout.scene.value, revision, width: layout.width, height: layout.height, layers: move out }
+}
+
+priv fn designer_effect_label(name: str) -> str {
+    match name {
+        "levels" => "Levels", "brightness_contrast" => "Brightness/Contrast", "saturation" => "Saturation", "sharpen" => "Sharpen",
+        "flip" => "Flip", "deinterlace" => "Deinterlace", "blur" => "Blur", _ => "No effect",
+    }
+}
+
+// Value count, minimum, maximum and the values a new effect starts with.
+priv fn designer_effect_shape(name: str) -> (u64, i64, i64, str, str) {
+    match name {
+        "levels" => (2, 0, 255, "0", "255"), "brightness_contrast" => (2, -100, 100, "0", "0"), "saturation" => (1, -100, 100, "0", ""),
+        "sharpen" => (1, 0, 1000, "0", ""), "flip" => (2, 0, 1, "0", "0"), "deinterlace" => (1, 0, 3, "0", ""),
+        "blur" => (1, 0, 16, "0", ""), _ => (0, 0, 0, "", ""),
+    }
+}
+
+priv fn designer_key_values(key: Option<freemix.protocol.WireLayerKey>) -> Vec<str> {
+    let kind = "none"
+    let color = "00FF00"
+    let (similarity, smoothness, spill): (u8, u8, u8) = (64, 32, 0)
+    let (low, high, softness): (u8, u8, u8) = (16, 255, 32)
+    let channel = "luma"
+    let invert = false
+    let input: u64 = 0
+    let r = freemix.protocol.WireKeyRefinement.identity()
+    if key is .Some(k) {
+        match k {
+            .Chroma { red, green, blue, similarity: a, smoothness: b, spill: c, refinement } => {
+                kind = "chroma"
+                color = "${designer_hex(red)}${designer_hex(green)}${designer_hex(blue)}"
+                similarity = a
+                smoothness = b
+                spill = c
+                r = refinement
+            }
+            .Luma { low: a, high: b, softness: c, invert: on, refinement } => {
+                kind = "luma"
+                low = a
+                high = b
+                softness = c
+                invert = on
+                r = refinement
+            }
+            .Fill { input: from, channel: which, low: a, high: b, softness: c, invert: on, refinement } => {
+                kind = "fill"
+                input = from.value
+                channel = if which == .Alpha { "alpha" } else { "luma" }
+                low = a
+                high = b
+                softness = c
+                invert = on
+                r = refinement
+            }
+        }
+    }
+    let (despill, strength): (str, u8) = match r.despill {
+        .Off => ("off", 128), .Green { strength } => ("green", strength), .Blue { strength } => ("blue", strength),
+    }
+    [kind, color, "${similarity}", "${smoothness}", "${spill}", "${low}", "${high}", "${softness}", channel, designer_flag(invert), "${input}",
+        "${r.clip_black}", "${r.clip_white}", "${r.choke}", "${r.edge_softness}", despill, "${strength}", "${r.light_wrap}", "${r.light_wrap_width}"].to_vec()
+}
+
+/// What a section shows for a layer as the server holds it.
+priv fn designer_values(section: DesignerSection, l: freemix.protocol.WireSceneLayer, width: u32, height: u32) -> Vec<str> {
+    match section {
+        .Position => {
+            let g = l.geometry
+            ["${g.x}", "${g.y}", "${g.width}", "${g.height}", designer_decimal(g.rotation_millidegrees().to_i64(), 3),
+                designer_decimal(g.anchor_x.to_i64(), 2), designer_decimal(g.anchor_y.to_i64(), 2)].to_vec()
+        }
+        // A tenth of a percent tells all 256 values apart.
+        .Look => [designer_flag(l.enabled), designer_decimal((l.opacity.to_i64() * 1000 + 127) / 255, 1), "${l.z_order}"].to_vec(),
+        .Crop => {
+            let c = l.crop ?? freemix.protocol.WireLayerCrop { x: 0, y: 0, width, height }
+            let m = l.mask ?? freemix.protocol.WireLayerMask { x: 0, y: 0, width: c.width, height: c.height, invert: false }
+            [designer_flag(l.crop.is_some()), "${c.x}", "${c.y}", "${c.width}", "${c.height}",
+                designer_flag(l.mask.is_some()), "${m.x}", "${m.y}", "${m.width}", "${m.height}", designer_flag(m.invert)].to_vec()
+        }
+        .Key => designer_key_values(l.key),
+        .Effects => {
+            let out: Vec<str> = []
+            for i in 0..freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
+                if i < l.effects.len() {
+                    let e = l.effects[i]
+                    out.push(e.name.clone())
+                    out.push(if e.parameters.len() > 0 { "${e.parameters[0]}" } else { "" })
+                    out.push(if e.parameters.len() > 1 { "${e.parameters[1]}" } else { "" })
+                } else { for _ in 0..3 { out.push("") } }
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+// ---- Edits ---------------------------------------------------------------
+
+priv fn designer_position(values: [str], old: freemix.protocol.WireLayerGeometry) -> Result<freemix.protocol.WireLayerGeometry, str> {
+    let limit = freemix.desktop.CANVAS_MAX_POSITION.to_i64()
+    let far = "Position must be a whole number within 1,000,000 pixels."
+    let g = designer_canvas_geometry(old)
+    // A layer stored farther out keeps its place until it is changed.
+    let x = if values[0] == "${old.x}" { old.x.to_i64() } else { designer_whole(values[0], -limit, limit, far)? }
+    let y = if values[1] == "${old.y}" { old.y.to_i64() } else { designer_whole(values[1], -limit, limit, far)? }
+    let side = "Width and height must be whole numbers from 1 to 8192."
+    let w = designer_whole(values[2], 1, 8_192, side)?
+    let h = designer_whole(values[3], 1, 8_192, side)?
+    let .Some(turn) = designer_parse(values[4], 3) else { return .Err("Rotation must be degrees with up to three decimals.") }
+    let share = "The anchor must be from 0 to 100 percent."
+    let .Some(ax) = designer_parse(values[5], 2) else { return .Err(share) }
+    let .Some(ay) = designer_parse(values[6], 2) else { return .Err(share) }
+    if ax < 0 || ax > 10_000 || ay < 0 || ay > 10_000 { return .Err(share) }
+    let placed = x != old.x.to_i64() || y != old.y.to_i64()
+    g.x = x.to_i32()
+    g.y = y.to_i32()
+    g.width = w.to_u32()
+    g.height = h.to_u32()
+    if ax != old.anchor_x.to_i64() || ay != old.anchor_y.to_i64() {
+        // Moving only the pivot leaves the picture where it is.
+        let c = g.corners()
+        let fx = ax.to_f64() / 10_000.0
+        let fy = ay.to_f64() / 10_000.0
+        if !placed {
+            g = g.anchored(freemix.desktop.CanvasPoint {
+                x: c[0].x + (c[1].x - c[0].x) * fx + (c[3].x - c[0].x) * fy, y: c[0].y + (c[1].y - c[0].y) * fx + (c[3].y - c[0].y) * fy,
+            })
+        }
+        g.anchor_x = ax.to_u16()
+        g.anchor_y = ay.to_u16()
+    }
+    if std.i64.rem_floor(turn, 360_000) != old.rotation_millidegrees().to_i64() {
+        // A new angle turns the layer about its anchor, unless it was also placed.
+        let next = g.rotated(turn)
+        if placed {
+            next.x = g.x
+            next.y = g.y
+        }
+        g = next
+    }
+    .Ok(designer_wire_geometry(g))
+}
+
+priv fn designer_rect(values: [str], at: u64, width: u32, height: u32, name: str) -> Result<(u32, u32, u32, u32), str> {
+    let why = "The ${name} must stay inside ${width} by ${height} pixels."
+    let x = designer_whole(values[at], 0, width.to_i64() - 1, why)?
+    let y = designer_whole(values[at + 1], 0, height.to_i64() - 1, why)?
+    let w = designer_whole(values[at + 2], 1, width.to_i64() - x, why)?
+    let h = designer_whole(values[at + 3], 1, height.to_i64() - y, why)?
+    .Ok((x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()))
+}
+
+priv fn designer_mask_fits(mask: Option<freemix.protocol.WireLayerMask>, crop: Option<freemix.protocol.WireLayerCrop>, width: u32, height: u32) -> bool {
+    let .Some(m) = mask else { return true }
+    let (w, h) = match crop { .Some(c) => (c.width, c.height), .None => (width, height) }
+    m.x.to_u64() + m.width.to_u64() <= w.to_u64() && m.y.to_u64() + m.height.to_u64() <= h.to_u64()
+}
+
+priv fn designer_crop_changes(values: [str], l: freemix.protocol.WireSceneLayer, width: u32, height: u32)
+    -> Result<Vec<freemix.protocol.WireLayerChange>, str> {
+    let crop: Option<freemix.protocol.WireLayerCrop> = .None
+    let (inner_w, inner_h) = (width, height)
+    if values[0] == "on" {
+        let r = designer_rect(values, 1, width, height, "crop")?
+        crop = .Some(freemix.protocol.WireLayerCrop { x: r.0, y: r.1, width: r.2, height: r.3 })
+        inner_w = r.2
+        inner_h = r.3
+    }
+    let mask: Option<freemix.protocol.WireLayerMask> = .None
+    if values[5] == "on" {
+        let r = designer_rect(values, 6, inner_w, inner_h, "mask")?
+        mask = .Some(freemix.protocol.WireLayerMask { x: r.0, y: r.1, width: r.2, height: r.3, invert: values[10] == "on" })
+    }
+    let out: Vec<freemix.protocol.WireLayerChange> = []
+    if crop == l.crop {
+        if mask != l.mask { out.push(.Mask { mask }) }
+        return .Ok(out)
+    }
+    // Every step must be valid on its own: a mask never leaves its cropped source.
+    if designer_mask_fits(l.mask, crop, width, height) {
+        out.push(.Crop { crop })
+        if mask != l.mask { out.push(.Mask { mask }) }
+    } else if designer_mask_fits(mask, l.crop, width, height) {
+        out.push(.Mask { mask })
+        out.push(.Crop { crop })
+    } else {
+        out.push(.Mask { mask: .None })
+        out.push(.Crop { crop })
+        out.push(.Mask { mask })
+    }
+    .Ok(out)
+}
+
+priv fn designer_key(values: [str]) -> Result<Option<freemix.protocol.WireLayerKey>, str> {
+    if values[0] == "none" { return .Ok(.None) }
+    let clip_black = designer_level(values[11], "Clip black")?
+    let clip_white = designer_level(values[12], "Clip white")?
+    if clip_black >= clip_white { return .Err("Clip black must be below clip white.") }
+    let choke = designer_whole(values[13], -8, 8, "Choke must be from -8 to 8.")?
+    let edge = designer_whole(values[14], 0, 8, "Edge softness must be from 0 to 8.")?
+    let despill: freemix.protocol.WireKeyDespill = match values[15] {
+        "green" => .Green { strength: designer_level(values[16], "Despill strength")? },
+        "blue" => .Blue { strength: designer_level(values[16], "Despill strength")? },
+        _ => .Off,
+    }
+    let light_wrap = designer_level(values[17], "Light wrap")?
+    let wrap_width = designer_whole(values[18], 0, 8, "Wrap width must be from 0 to 8.")?
+    if (light_wrap == 0) != (wrap_width == 0) { return .Err("Light wrap needs both an amount and a width.") }
+    let refinement = freemix.protocol.WireKeyRefinement { clip_black, clip_white, choke: choke.to_i32(), edge_softness: edge.to_u8(), despill,
+        light_wrap, light_wrap_width: wrap_width.to_u8() }
+    if values[0] == "chroma" {
+        let .Some(color) = designer_color(values[1]) else { return .Err("Enter the key color as RRGGBB.") }
+        return .Ok(.Some(.Chroma { red: color.0, green: color.1, blue: color.2, similarity: designer_level(values[2], "Similarity")?,
+            smoothness: designer_level(values[3], "Smoothness")?, spill: designer_level(values[4], "Spill")?, refinement }))
+    }
+    let low = designer_level(values[5], "Low")?
+    let high = designer_level(values[6], "High")?
+    let softness = designer_level(values[7], "Softness")?
+    if low >= high { return .Err("Low must be below High.") }
+    let invert = values[9] == "on"
+    if values[0] == "luma" { return .Ok(.Some(.Luma { low, high, softness, invert, refinement })) }
+    let id = std.num.parse_u64(values[10]) ?? 0
+    if id == 0 { return .Err("Choose the input that carries the matte.") }
+    .Ok(.Some(.Fill { input: input_wire(id), channel: if values[8] == "alpha" { .Alpha } else { .Luma }, low, high, softness, invert, refinement }))
+}
+
+priv fn designer_effects(values: [str]) -> Result<Vec<freemix.protocol.WireLayerEffect>, str> {
+    let out: Vec<freemix.protocol.WireLayerEffect> = []
+    for i in 0..freemix.protocol.MAX_SCENE_LAYER_EFFECTS {
+        let name = values[i * 3].clone()
+        if name.is_empty() { continue }
+        let (count, low, high, _, _) = designer_effect_shape(name)
+        let parameters: Vec<i32> = []
+        for k in 0..count {
+            parameters.push(designer_whole(values[i * 3 + 1 + k], low, high,
+                "${designer_effect_label(name)} takes whole numbers from ${low} to ${high}.")?.to_i32())
+        }
+        if name == "levels" && parameters[0] >= parameters[1] { return .Err("Levels: black must be below white.") }
+        out.push(freemix.protocol.WireLayerEffect { name, parameters: move parameters })
+    }
+    .Ok(out)
+}
+
+/// The edits that take a layer from what the server holds to these values.
+/// Empty when they mean the same.
+priv fn designer_changes(section: DesignerSection, values: [str], l: freemix.protocol.WireSceneLayer, width: u32, height: u32)
+    -> Result<Vec<freemix.protocol.WireLayerChange>, str> {
+    if values.len() != designer_slots(section).len() { return .Err("Reload this layer.") }
+    let out: Vec<freemix.protocol.WireLayerChange> = []
+    match section {
+        .Position => {
+            let geometry = designer_position(values, l.geometry)?
+            if geometry != l.geometry { out.push(.Geometry { geometry }) }
+        }
+        .Look => {
+            let .Some(tenths) = designer_parse(values[1], 1) else { return .Err("Opacity must be from 0 to 100 percent.") }
+            if tenths < 0 || tenths > 1000 { return .Err("Opacity must be from 0 to 100 percent.") }
+            let opacity = ((tenths * 255 + 500) / 1000).to_u8()
+            let enabled = values[0] == "on"
+            if enabled != l.enabled || opacity != l.opacity { out.push(.Appearance { enabled, opacity }) }
+            let z_order = designer_whole(values[2], std.i32.MIN.to_i64(), std.i32.MAX.to_i64(), "Stack order must be a 32-bit whole number.")?.to_i32()
+            if z_order != l.z_order { out.push(.ZOrder { z_order }) }
+        }
+        .Crop => out = designer_crop_changes(values, l, width, height)?,
+        .Key => {
+            let key = designer_key(values)?
+            if key != l.key { out.push(.Key { key }) }
+        }
+        .Effects => {
+            let effects = designer_effects(values)?
+            if effects != l.effects { out.push(.Effects { effects: move effects }) }
+        }
+        _ => (),
+    }
+    .Ok(out)
+}
+
+/// Which fields matter for the values chosen in the same section.
+priv fn designer_used(section: DesignerSection, values: [str], at: u64) -> bool {
+    match section {
+        .Crop => if at == 0 || at == 5 { true } else if at < 5 { values[0] == "on" } else { values[5] == "on" },
+        .Key => {
+            if at == 0 { return true }
+            let kind = values[0].clone()
+            if kind == "none" { return false }
+            if at <= 4 { return kind == "chroma" }
+            if at == 8 || at == 10 { return kind == "fill" }
+            if at <= 9 { return kind != "chroma" }
+            at != 16 || values[15] != "off"
+        }
+        .Effects => at % 3 == 0 || at % 3 <= designer_effect_shape(values[at - at % 3]).0,
+        .Snap => at == 0 || values[0] == "on",
+        _ => true,
+    }
+}
+
+// ---- Snapping ------------------------------------------------------------
+
+priv fn designer_snap_values(snap: freemix.desktop.CanvasSnap) -> Vec<str> {
+    let guides: Vec<str> = []
+    for g in snap.guides { guides.push("${if g.vertical { "v" } else { "h" }}${g.position.round().to_i64()}") }
+    [designer_flag(snap.enabled), designer_flag(snap.edges), designer_flag(snap.center), designer_flag(snap.safe_areas), designer_flag(snap.layers),
+        "${snap.grid}", "${snap.tolerance.round().to_i64()}", std.text.join(guides, " ")].to_vec()
+}
+
+priv fn designer_snap(values: [str]) -> Result<freemix.desktop.CanvasSnap, str> {
+    let guides: Vec<freemix.desktop.CanvasLine> = []
+    for word in std.text.split_whitespace(values[7].replace(",", " ")) {
+        let why = "Guides look like v960 h540."
+        if word.len() < 2 || (word.byte(0) != 'v' && word.byte(0) != 'h') { return .Err(why) }
+        let position = designer_whole(word[1..].clone(), -8_192, 16_384, why)?
+        guides.push(freemix.desktop.CanvasLine { vertical: word.byte(0) == 'v', position: position.to_f64() })
+    }
+    if guides.len() > freemix.desktop.CANVAS_MAX_GUIDES { return .Err("Use at most 64 guides.") }
+    .Ok(freemix.desktop.CanvasSnap {
+        enabled: values[0] == "on", edges: values[1] == "on", center: values[2] == "on", safe_areas: values[3] == "on", layers: values[4] == "on",
+        grid: designer_whole(values[5], 0, 8_192, "The grid must be from 0 to 8192 pixels.")?.to_u32(),
+        tolerance: designer_whole(values[6], 0, 64, "Reach must be from 0 to 64 points.")?.to_f64(), guides: move guides,
+    })
+}

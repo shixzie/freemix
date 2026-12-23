@@ -1,0 +1,940 @@
+namespace freemix_studio_main
+
+// The layer designer without AppKit: which scene is open, what the operator
+// has changed, and the next request for the daemon. One edit is out at a time,
+// and each names the revision and the value it replaces.
+
+priv const DS_FIRST: i64 = 601
+priv const DS_FLATTEN: i64 = 601
+priv const DS_ZOOM_OUT: i64 = 602
+priv const DS_ZOOM_FIT: i64 = 603
+priv const DS_ZOOM_IN: i64 = 604
+priv const DS_KEYS: i64 = 605
+priv const DS_FORWARD: i64 = 606
+priv const DS_BACKWARD: i64 = 607
+priv const DS_SHOW: i64 = 608
+priv const DS_COPY: i64 = 609
+priv const DS_REMOVE: i64 = 610
+priv const DS_APPLY: i64 = 611
+priv const DS_RELOAD: i64 = 612
+priv const DS_KEEP: i64 = 613
+priv const DS_CENTER: i64 = 614
+priv const DS_FULL: i64 = 615
+priv const DS_ROW: i64 = 620
+priv const DS_ROWS: u64 = 9
+priv const DS_LAST: i64 = 628
+
+priv const DESIGNER_ASK_MS: u64 = 1_000
+priv const DESIGNER_TRIES: u64 = 5
+// The compositor's own limit.
+priv const DESIGNER_VISIBLE: u64 = 64
+
+/// One consistent picture of the session. `layout` has seen every scene change
+/// up to `view.revision`. `total` is None until the first page of scenes.
+priv struct DesignerData {
+    view: freemix.studio_admin.OutputView = freemix.studio_admin.OutputView {}
+    scenes: Vec<freemix.protocol.SceneSummary> = []
+    total: Option<u32> = .None
+    layout: Option<freemix.protocol.SceneLayoutView> = .None
+}
+
+/// What the designer asks its host to do. Every edit and history step is
+/// answered once through `designer_answer`, unless the session goes offline.
+@derive(Eq, Show)
+priv enum DesignerOperation {
+    Query { query: freemix.protocol.SceneQuery }
+    Submit { token: u64, edit: freemix.protocol.SceneEdit, expected_revision: u64 }
+    Undo { token: u64, expected_revision: u64 }
+    Redo { token: u64, expected_revision: u64 }
+}
+
+@derive(Eq, Show)
+priv enum DesignerAnswer {
+    Accepted { token: u64, revision: u64 }
+    /// Refused only because the show moved past `expected_revision`.
+    Stale { token: u64 }
+    /// `reason` is shown to the operator.
+    Refused { token: u64, reason: str }
+}
+
+// What the operator typed over `base`, the saved values it started from.
+@derive(Eq, Show)
+priv struct DesignerDraft { scene: u64, layer: u32, section: DesignerSection, base: Vec<str>, mine: Vec<str>, conflict: bool = false }
+
+priv struct DesignerPending {
+    token: u64
+    batch: u64
+    edit: freemix.protocol.SceneEdit
+    // The value this edit replaces, once the edits before it have landed.
+    before: Option<freemix.protocol.WireLayerChange>
+    canvas: Option<u64> = .None
+    tries: u64 = 0
+    stale_at: u64 = 0
+}
+
+priv struct DesignerState {
+    canvas: freemix.desktop.CanvasSession
+    scene: u64 = 0
+    server: Option<freemix.protocol.ServerIdentity> = .None
+    loaded: bool = false
+    // Set after a gap: the next layout replaces everything unsent.
+    stale: bool = true
+    revision: u64 = 0
+    layout: Option<freemix.protocol.SceneLayout> = .None
+    layers: Vec<freemix.protocol.WireSceneLayer> = []
+    section: DesignerSection = .Position
+    drafts: Vec<DesignerDraft> = []
+    adding: Vec<str> = ["", ""]
+    snapping: Vec<str>
+    snap: freemix.desktop.CanvasSnap = freemix.desktop.CanvasSnap {}
+    pending: Vec<DesignerPending> = []
+    flight: Option<DesignerPending> = .None
+    history: u64 = 0
+    landed: u64 = 0
+    tokens: u64 = 0
+    asked: Option<(freemix.protocol.SceneQuery, u64)> = .None
+    choose: u32 = 0
+    confirm: u64 = 0
+    lock: str = "Waiting for the daemon."
+    note: str = ""
+    warn: bool = false
+    redraw: bool = true
+}
+
+/// `token` starts the gesture tokens and must be a fresh random number.
+priv fn designer_open(token: u64, width: f64, height: f64) -> DesignerState fails { freemix.desktop.CanvasError } {
+    let snap = freemix.desktop.CanvasSnap {}
+    // A stand-in until the first layout. It is never drawn or edited.
+    let blank = freemix.desktop.CanvasScene { scene: 1, revision: 0, width: 1920, height: 1080 }
+    let canvas = freemix.desktop.CanvasSession.open(move blank, width, height, token, snap.clone())?
+    canvas.set_locked(true)
+    DesignerState { canvas: move canvas, snapping: designer_snap_values(snap), snap: move snap }
+}
+
+priv fn designer_say(mut s: DesignerState, text: str, warn: bool = true) {
+    s.note = text.clone()
+    s.warn = warn
+}
+
+priv fn designer_layer_at(layers: [freemix.protocol.WireSceneLayer], id: u32) -> Option<u64> {
+    for i in 0..layers.len() { if layers[i].id.value == id { return .Some(i) } }
+    .None
+}
+
+/// The one selected layer, or 0.
+priv fn designer_chosen(s: DesignerState) -> u32 {
+    let ids = s.canvas.selected()
+    if s.loaded && ids.len() == 1 { ids[0] } else { 0 }
+}
+
+/// The selected layer with the geometry on screen, which a drag may lead.
+priv fn designer_layer(s: DesignerState) -> Option<freemix.protocol.WireSceneLayer> {
+    let id = designer_chosen(s)
+    let .Some(i) = designer_layer_at(s.layers, id) else { return .None }
+    let layer = s.layers[i].clone()
+    if s.canvas.geometry(id) is .Some(g) { layer.geometry = designer_wire_geometry(g) }
+    .Some(layer)
+}
+
+/// Nothing is unsent, unanswered or being dragged. Typed drafts do not count.
+priv fn designer_settled(s: DesignerState) -> bool {
+    s.pending.is_empty() && s.flight.is_none() && s.history == 0 && !s.canvas.is_dirty()
+}
+
+priv fn designer_summary_of(data: DesignerData, scene: u64) -> Option<freemix.protocol.SceneSummary> {
+    for row in data.scenes { if row.scene.value == scene { return .Some(row.clone()) } }
+    .None
+}
+
+/// Why nothing in this scene can be edited now, or "".
+priv fn designer_refusal(s: DesignerState, data: DesignerData) -> str {
+    let view = data.view
+    if !view.online { return "Waiting for the daemon." }
+    if view.edit_refusal is .Some(reason) { return "Read-only: ${reason}" }
+    if designer_summary_of(data, s.scene) is .Some(row) {
+        for id in row.inputs { if view.locked_inputs.contains(id.value) { return "An input that shows this scene is locked." } }
+    }
+    ""
+}
+
+// ---- Server to screen ----------------------------------------------------
+
+// True when a typed value means what the server now holds, however it is
+// spelled: 50 percent is saved as 128 of 255 and reads back as 50.2.
+priv fn designer_same(d: DesignerDraft, l: freemix.protocol.WireSceneLayer, saved: [str], at: u64, width: u32, height: u32) -> bool {
+    if saved[at] == d.base[at] || !designer_used(d.section, saved, at) { return false }
+    let values = saved.to_vec()
+    values[at] = d.mine[at].clone()
+    match designer_changes(d.section, values, l, width, height) { .Ok(changes) => changes.is_empty(), .Err(_) => false }
+}
+
+// Typed settings of this layer that are still on their way to the server.
+priv fn designer_sending(s: DesignerState, layer: u32) -> bool {
+    if s.flight is .Some(p) && p.canvas.is_none() && p.edit.layer() is .Some(id) && id.value == layer { return true }
+    s.pending.any { p => p.canvas.is_none() && p.edit.layer() is .Some(id) && id.value == layer }
+}
+
+// Untouched fields follow the server. A field both sides changed is a conflict.
+priv fn designer_rebase(mut s: DesignerState) {
+    let .Some(layout) = s.layout else { return }
+    let kept: Vec<DesignerDraft> = []
+    let lost = false
+    for d in s.drafts.clone() {
+        // Half of a save must not look like another operator's change.
+        if d.scene != s.scene || designer_sending(s, d.layer) {
+            kept.push(d.clone())
+            continue
+        }
+        let .Some(at) = designer_layer_at(s.layers, d.layer) else {
+            lost = true
+            continue
+        }
+        let layer = s.layers[at]
+        let saved = designer_values(d.section, layer, layout.width, layout.height)
+        let next = d.clone()
+        for i in 0..saved.len() {
+            if designer_same(d, layer, saved, i, layout.width, layout.height) {
+                next.mine[i] = saved[i].clone()
+                continue
+            }
+            let (value, clash) = merge_field(d.base[i], d.mine[i], saved[i])
+            next.mine[i] = value
+            if clash { next.conflict = true }
+        }
+        next.base = saved.clone()
+        // Once saved, leftovers in fields that do not count go too.
+        let landed = saved != d.base && !next.conflict && designer_changes(d.section, next.mine, layer, layout.width, layout.height) == .Ok([])
+        if next.mine != saved && !landed { kept.push(move next) }
+    }
+    if lost { designer_say(mut s, "A layer with unsaved settings was removed.") }
+    s.drafts = move kept
+}
+
+priv fn designer_install(mut s: DesignerState, layout: freemix.protocol.SceneLayout, revision: u64) {
+    let layers = match (try layout.layers()) {
+        .Ok(rows) => rows,
+        .Err(_) => {
+            s.loaded = false
+            designer_say(mut s, "This scene cannot be read. Update Studio.")
+            return
+        }
+    }
+    let scene = designer_canvas_scene(layout, layers, revision)
+    let fresh = s.stale || !s.loaded || s.canvas.scene_id() != layout.scene.value
+    let conflict = false
+    let failed = false
+    if fresh {
+        try { s.canvas.resync(move scene)? } catch { _ => failed = true }
+    } else {
+        try { conflict = s.canvas.update(move scene)? == .Conflict } catch { _ => failed = true }
+    }
+    if failed {
+        s.loaded = false
+        designer_say(mut s, "This scene cannot be shown.")
+        return
+    }
+    s.layers = move layers
+    s.layout = .Some(layout.clone())
+    s.revision = revision
+    s.loaded = true
+    s.stale = false
+    s.redraw = true
+    if conflict { designer_say(mut s, "Another operator changed this layer. The drag was dropped.") }
+    if s.choose != 0 && designer_layer_at(s.layers, s.choose).is_some() {
+        if s.canvas.select([s.choose]) { s.choose = 0 }
+    }
+    designer_rebase(mut s)
+}
+
+priv fn designer_disconnect(mut s: DesignerState) {
+    if !s.stale && !designer_settled(s) { designer_say(mut s, "Connection lost. Check whether the last change was saved.") }
+    // Ends a drag. Everything unanswered is dropped by the next layout.
+    s.canvas.set_locked(true)
+    s.lock = "Waiting for the daemon."
+    s.pending = []
+    s.flight = .None
+    s.history = 0
+    s.landed = 0
+    s.asked = .None
+    s.choose = 0
+    s.confirm = 0
+    s.stale = true
+    s.redraw = true
+}
+
+/// Takes the newest data. Call once per frame, before anything else.
+priv fn designer_sync(mut s: DesignerState, data: DesignerData, now: u64) {
+    if !data.view.online {
+        if !s.stale { designer_disconnect(mut s) }
+        return
+    }
+    if s.scene == 0 && !data.scenes.is_empty() { s.scene = data.scenes[0].scene.value }
+    if data.layout is .Some(held) && held.scene.value == s.scene {
+        // Revisions of another server run cannot be compared.
+        if s.server != .Some(held.server.clone()) {
+            if s.server.is_some() && !s.stale { designer_disconnect(mut s) }
+            s.server = .Some(held.server.clone())
+        }
+        if held.layout is .Some(layout) {
+            if s.stale || !s.loaded || held.revision > s.revision { designer_install(mut s, layout, held.revision) }
+        }
+        if held.fault.is_some() && s.loaded {
+            s.loaded = false
+            s.redraw = true
+        }
+    }
+    let lock = designer_refusal(s, data)
+    if !s.loaded && lock.is_empty() { lock = "Loading the scene." }
+    if s.stale && lock.is_empty() { lock = "Loading the scene." }
+    if lock != s.lock {
+        if lock.is_empty() != s.lock.is_empty() { s.redraw = true }
+        s.canvas.set_locked(!lock.is_empty())
+        s.lock = move lock
+    }
+    if now >= s.confirm { s.confirm = 0 }
+}
+
+/// Opens another scene. Typed drafts are kept for when it is opened again.
+priv fn designer_choose_scene(mut s: DesignerState, scene: u64) -> bool {
+    if scene == s.scene || scene == 0 { return scene != 0 }
+    if !designer_settled(s) {
+        designer_say(mut s, "Wait for the last change before opening another scene.")
+        return false
+    }
+    s.scene = scene
+    s.loaded = false
+    s.stale = true
+    s.layers = []
+    s.layout = .None
+    s.confirm = 0
+    s.choose = 0
+    s.lock = "Loading the scene."
+    s.canvas.set_locked(true)
+    s.redraw = true
+    true
+}
+
+// ---- Drafts --------------------------------------------------------------
+
+priv fn designer_draft_at(s: DesignerState, section: DesignerSection, layer: u32) -> Option<u64> {
+    for i in 0..s.drafts.len() {
+        let d = s.drafts[i]
+        if d.scene == s.scene && d.layer == layer && d.section == section { return .Some(i) }
+    }
+    .None
+}
+
+/// The values a section shows: typed ones over the saved ones.
+priv fn designer_shown(s: DesignerState, section: DesignerSection) -> Vec<str> {
+    if section == .Add { return s.adding.clone() }
+    if section == .Snap { return s.snapping.clone() }
+    let id = designer_chosen(s)
+    if designer_draft_at(s, section, id) is .Some(i) { return s.drafts[i].mine.clone() }
+    if designer_layer(s) is .Some(layer) && s.layout is .Some(layout) { return designer_values(section, layer, layout.width, layout.height) }
+    let blank: Vec<str> = []
+    for _ in designer_slots(section) { blank.push("") }
+    blank
+}
+
+/// Only what differs from the last paint was typed. The rest may have moved on
+/// since, through a drag, an answer or a reload.
+priv fn designer_retyped(shown: [str], painted: [str], read: [str]) -> Vec<str> {
+    let out = shown.to_vec()
+    for i in 0..read.len() { if read[i] != painted[i] { out[i] = read[i].clone() } }
+    out
+}
+
+/// Records what the fields of `layer` now hold. Drafts of other layers and
+/// sections stay, so changing the selection never loses typing.
+priv fn designer_typed(mut s: DesignerState, section: DesignerSection, layer: u32, values: Vec<str>) {
+    if values.len() != designer_slots(section).len() { return }
+    if section == .Add {
+        s.adding = values.clone()
+        return
+    }
+    if section == .Snap {
+        s.snapping = values.clone()
+        if designer_snap(values) is .Ok(snap) && snap != s.snap {
+            try {
+                s.canvas.set_snap(snap.clone())?
+                s.snap = snap.clone()
+                s.redraw = true
+            } catch { _ => () }
+        }
+        return
+    }
+    // The old fields can be read once more after the selection moved on.
+    if !s.loaded || layer == 0 || layer != designer_chosen(s) || values == designer_shown(s, section) { return }
+    if designer_draft_at(s, section, layer) is .Some(i) {
+        s.drafts[i].mine = values.clone()
+        if values == s.drafts[i].base { let _ = s.drafts.try_remove(i) }
+        return
+    }
+    let base = designer_shown(s, section)
+    s.drafts.push(DesignerDraft { scene: s.scene, layer, section, base, mine: values.clone() })
+}
+
+// A drag sets the position itself, so typed positions of those layers go.
+priv fn designer_drop_positions(mut s: DesignerState) {
+    let kept: Vec<DesignerDraft> = []
+    for d in s.drafts {
+        let moved = false
+        if d.scene == s.scene && d.section == .Position && designer_layer_at(s.layers, d.layer) is .Some(i) {
+            moved = s.canvas.geometry(d.layer) != .Some(designer_canvas_geometry(s.layers[i].geometry))
+        }
+        if !moved { kept.push(d.clone()) }
+    }
+    s.drafts = move kept
+}
+
+/// Applies pointer or keyboard input to the canvas. Returns whether it was used.
+priv fn designer_input(mut s: DesignerState, input: freemix.desktop.CanvasInput) -> bool {
+    if input is .Ignored || !s.loaded { return false }
+    let moves = input is .Down { .. } | .Key(.Nudge { .. })
+    if moves {
+        s.confirm = 0
+        // The canvas would start from a place about to be replaced.
+        if s.history != 0 || !s.pending.all({ p => p.canvas.is_some() }) || (s.flight is .Some(p) && p.canvas.is_none()) {
+            designer_say(mut s, "Waiting for the last change.")
+            return true
+        }
+        designer_say(mut s, "")
+    }
+    if s.canvas.handle(input) { s.redraw = true }
+    designer_drop_positions(mut s)
+    true
+}
+
+/// Ends a drag whose button release never arrived, where the pointer last was.
+priv fn designer_let_go(mut s: DesignerState) {
+    if !s.canvas.is_dragging() { return }
+    let nowhere = freemix.desktop.CanvasPoint { x: std.f64.NAN, y: std.f64.NAN }
+    let _ = s.canvas.pointer_up(nowhere, freemix.desktop.CanvasModifiers {})
+    s.redraw = true
+}
+
+// ---- Planning ------------------------------------------------------------
+
+priv fn designer_edit_of(s: DesignerState, layer: u32, change: freemix.protocol.WireLayerChange) -> freemix.protocol.SceneEdit {
+    freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: s.scene },
+        operation: .Layer { layer: freemix.protocol.WireSceneLayerId { value: layer }, change: change.clone(), continues: false, gesture: 0 } }
+}
+
+priv fn designer_edits(s: DesignerState, layer: u32, changes: Vec<freemix.protocol.WireLayerChange>) -> Vec<freemix.protocol.SceneEdit> {
+    changes.map { change => designer_edit_of(s, layer, change) }
+}
+
+/// Layer positions back to front, as they are drawn.
+priv fn designer_order(layers: [freemix.protocol.WireSceneLayer]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..layers.len() {
+        let at = order.len()
+        while at > 0 && layers[order[at - 1]].z_order > layers[i].z_order { at -= 1 }
+        order.push(i)
+        let k = order.len() - 1
+        while k > at {
+            order.swap(k, k - 1)
+            k -= 1
+        }
+    }
+    order
+}
+
+/// Passes exactly one layer in the drawn order, whatever mix of stack order
+/// and scene order put it there.
+priv fn designer_restack(layers: [freemix.protocol.WireSceneLayer], id: u32, forward: bool) -> Option<Vec<freemix.protocol.WireLayerChange>> {
+    let order = designer_order(layers)
+    for k in 0..order.len() {
+        let from = order[k]
+        if layers[from].id.value != id { continue }
+        if (forward && k + 1 == order.len()) || (!forward && k == 0) { return .None }
+        let past = order[if forward { k + 1 } else { k - 1 }]
+        let out: Vec<freemix.protocol.WireLayerChange> = []
+        if layers[past].z_order != layers[from].z_order { out.push(.ZOrder { z_order: layers[past].z_order }) }
+        // A move first takes the layer out, which shifts those behind it.
+        let to = if forward { if from < past { past } else { past + 1 } } else { if from < past { past - 1 } else { past } }
+        if to != from { out.push(.Move { index: to.to_u32() }) }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn designer_free_id(layers: [freemix.protocol.WireSceneLayer]) -> Option<u32> {
+    let top: u32 = 0
+    for l in layers { top = std.num.max(top, l.id.value) }
+    if top < std.u32.MAX { return .Some(top + 1) }
+    let next: u32 = 1
+    while designer_layer_at(layers, next).is_some() { next += 1 }
+    .Some(next)
+}
+
+priv fn designer_room(layers: [freemix.protocol.WireSceneLayer], visible: bool) -> str {
+    if layers.len() >= freemix.protocol.MAX_SCENE_LAYERS { return "A scene holds at most 192 layers." }
+    let shown = 0u64
+    for l in layers { if l.enabled { shown += 1 } }
+    if visible && shown >= DESIGNER_VISIBLE { "A scene draws at most 64 visible layers. Hide one first." } else { "" }
+}
+
+// `input:4` or `scene:9`, from the source menu.
+priv fn designer_source(text: str) -> Option<freemix.protocol.WireLayerSource> {
+    let parts = text.split(":")
+    if parts.len() != 2 { return .None }
+    let id = std.num.parse_u64(parts[1]) ?? 0
+    if id == 0 { return .None }
+    match parts[0] {
+        "input" => .Some(.Input { input: input_wire(id) }),
+        "scene" => .Some(.Scene { scene: freemix.protocol.WireSceneId { value: id } }),
+        _ => .None,
+    }
+}
+
+priv fn designer_copy_name(name: str) -> str {
+    let end = std.num.min(name.len(), freemix.protocol.MAX_SCENE_LAYER_NAME_BYTES - 5)
+    while !name.is_char_boundary(end) { end -= 1 }
+    "${name[0..end]} copy"
+}
+
+priv fn designer_added(s: DesignerState, layout: freemix.protocol.SceneLayout) -> Result<Vec<freemix.protocol.SceneEdit>, str> {
+    let .Some(source) = designer_source(s.adding[1]) else { return .Err("Choose a source for the new layer.") }
+    if source is .Scene { scene } && scene == layout.scene { return .Err("A scene cannot contain itself.") }
+    let full = designer_room(s.layers, true)
+    if !full.is_empty() { return .Err(full) }
+    let .Some(id) = designer_free_id(s.layers) else { return .Err("No layer ID is free.") }
+    // In front of everything: last in scene order at the highest stack order.
+    let z_order: i32 = 0
+    for l in s.layers { z_order = std.num.max(z_order, l.z_order) }
+    let layer = freemix.protocol.WireSceneLayer {
+        id: freemix.protocol.WireSceneLayerId { value: id }, name: s.adding[0].trim().clone(), source, enabled: true, opacity: 255, z_order,
+        geometry: freemix.protocol.WireLayerGeometry { x: 0, y: 0, width: layout.width, height: layout.height, quarter_turns: 0,
+            tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 },
+        crop: .None, mask: .None, key: .None, effects: [],
+    }
+    .Ok([designer_edit_of(s, id, .Add { index: s.layers.len().to_u32(), layer })].to_vec())
+}
+
+priv fn designer_planned(s: DesignerState, layout: freemix.protocol.SceneLayout, tag: i64) -> Result<Vec<freemix.protocol.SceneEdit>, str> {
+    if tag == DS_FLATTEN {
+        let mode: freemix.protocol.WireSceneFlatten = if layout.flatten == .Auto { .Precompose } else { .Auto }
+        return .Ok([freemix.protocol.SceneEdit { scene: layout.scene, operation: .Flatten { mode } }].to_vec())
+    }
+    if tag == DS_APPLY && s.section == .Add { return designer_added(s, layout) }
+    if tag == DS_APPLY && s.section == .Snap { return .Err("Snapping applies as you change it, in this window only.") }
+    let id = designer_chosen(s)
+    let .Some(at) = designer_layer_at(s.layers, id) else {
+        return .Err(if s.canvas.selected().len() > 1 { "Select a single layer." } else { "Select a layer." })
+    }
+    let layer = s.layers[at].clone()
+    let changes: Vec<freemix.protocol.WireLayerChange> = []
+    match tag {
+        DS_APPLY => {
+            if designer_draft_at(s, s.section, id) is .Some(i) && s.drafts[i].conflict {
+                return .Err("Another operator changed these settings. Reload them, or keep yours.")
+            }
+            changes = designer_changes(s.section, designer_shown(s, s.section), layer, layout.width, layout.height)?
+            if changes.is_empty() { return .Err("These settings are already saved.") }
+        }
+        DS_FORWARD | DS_BACKWARD => match designer_restack(s.layers, id, tag == DS_FORWARD) {
+            .Some(steps) => changes = steps,
+            .None => return .Err(if tag == DS_FORWARD { "This layer is already in front." } else { "This layer is already at the back." }),
+        },
+        DS_SHOW => changes.push(.Appearance { enabled: !layer.enabled, opacity: layer.opacity }),
+        DS_REMOVE => changes.push(.Remove),
+        DS_COPY => {
+            let full = designer_room(s.layers, layer.enabled)
+            if !full.is_empty() { return .Err(full) }
+            let .Some(copy) = designer_free_id(s.layers) else { return .Err("No layer ID is free.") }
+            let next = layer.clone()
+            next.id = freemix.protocol.WireSceneLayerId { value: copy }
+            next.name = designer_copy_name(layer.name)
+            // Offset so that the copy is visible, except at the far limits.
+            let limit = freemix.desktop.CANVAS_MAX_POSITION
+            if layer.geometry.x < limit && layer.geometry.y < limit {
+                next.geometry.x += 20
+                next.geometry.y += 20
+            }
+            return .Ok([designer_edit_of(s, copy, .Add { index: (at + 1).to_u32(), layer: next })].to_vec())
+        }
+        DS_CENTER | DS_FULL => {
+            let g = layer.geometry
+            if tag == DS_FULL {
+                g = freemix.protocol.WireLayerGeometry { x: 0, y: 0, width: layout.width, height: layout.height, quarter_turns: 0,
+                    tilt_millidegrees: 0, anchor_x: 5_000, anchor_y: 5_000 }
+            } else {
+                // The middle of the drawn box, which a tilt may have moved.
+                let c = designer_canvas_geometry(g).corners()
+                let dx = layout.width.to_f64() / 2.0 - (c[0].x + c[2].x) / 2.0
+                let dy = layout.height.to_f64() / 2.0 - (c[0].y + c[2].y) / 2.0
+                g.x = (g.x.to_f64() + (dx + 0.5).floor()).to_i32()
+                g.y = (g.y.to_f64() + (dy + 0.5).floor()).to_i32()
+            }
+            if g == layer.geometry { return .Err("This layer is already there.") }
+            changes.push(.Geometry { geometry: g })
+        }
+        _ => return .Err("Choose a layer command."),
+    }
+    if changes.any({ c => c is .Appearance { enabled: true, .. } }) && !layer.enabled {
+        let shown = 0u64
+        for l in s.layers { if l.enabled { shown += 1 } }
+        if shown >= DESIGNER_VISIBLE { return .Err("A scene draws at most 64 visible layers. Hide one first.") }
+    }
+    .Ok(designer_edits(s, id, changes))
+}
+
+/// The edits behind a control, or why it is off.
+priv fn designer_plan(s: DesignerState, data: DesignerData, tag: i64) -> Result<Vec<freemix.protocol.SceneEdit>, str> {
+    let why = designer_refusal(s, data)
+    if !why.is_empty() { return .Err(why) }
+    let .Some(layout) = s.layout else { return .Err("Loading the scene.") }
+    if !s.loaded || s.stale { return .Err("Loading the scene.") }
+    if !designer_settled(s) { return .Err("Waiting for the last change.") }
+    let edits = designer_planned(s, layout, tag)?
+    for edit in edits {
+        if (try edit.validate()).is_err() {
+            return .Err(if edit.token() == "scene_layer_add" { "Enter a layer name of 1 to 80 bytes." } else { "Check the layer settings." })
+        }
+    }
+    .Ok(edits)
+}
+
+// ---- Edits out -----------------------------------------------------------
+
+// The current value of the property a change replaces. None: no such layer.
+priv fn designer_current(layers: [freemix.protocol.WireSceneLayer], id: u32, change: freemix.protocol.WireLayerChange)
+    -> Option<freemix.protocol.WireLayerChange> {
+    let .Some(i) = designer_layer_at(layers, id) else { return .None }
+    let l = layers[i]
+    .Some(match change {
+        .Geometry { .. } => .Geometry { geometry: l.geometry },
+        .Appearance { .. } => .Appearance { enabled: l.enabled, opacity: l.opacity },
+        .Crop { .. } => .Crop { crop: l.crop },
+        .Mask { .. } => .Mask { mask: l.mask },
+        .ZOrder { .. } => .ZOrder { z_order: l.z_order },
+        .Key { .. } => .Key { key: l.key },
+        .Effects { .. } => .Effects { effects: l.effects.clone() },
+        .Move { .. } => .Move { index: i.to_u32() },
+        .Add { .. } | .Remove => .Add { index: 0, layer: l.clone() },
+    })
+}
+
+// What the layers become once a change lands.
+priv fn designer_land(mut layers: Vec<freemix.protocol.WireSceneLayer>, id: u32, change: freemix.protocol.WireLayerChange) {
+    if change is .Add { index, layer } {
+        layers.insert(std.num.min(index.to_u64(), layers.len()), layer.clone()) catch { _ => () }
+        return
+    }
+    let .Some(i) = designer_layer_at(layers, id) else { return }
+    match change {
+        .Geometry { geometry } => { layers[i].geometry = geometry }
+        .Appearance { enabled, opacity } => {
+            layers[i].enabled = enabled
+            layers[i].opacity = opacity
+        }
+        .Crop { crop } => { layers[i].crop = crop }
+        .Mask { mask } => { layers[i].mask = mask }
+        .ZOrder { z_order } => { layers[i].z_order = z_order }
+        .Key { key } => { layers[i].key = key }
+        .Effects { effects } => { layers[i].effects = effects.clone() }
+        .Move { index } => if layers.try_remove(i) is .Some(l) {
+            layers.insert(std.num.min(index.to_u64(), layers.len()), l.clone()) catch { _ => () }
+        },
+        .Add { .. } => (),
+        .Remove => { let _ = layers.try_remove(i) }
+    }
+}
+
+priv fn designer_token(mut s: DesignerState) -> u64 {
+    s.tokens += 1
+    s.tokens
+}
+
+priv fn designer_queue(mut s: DesignerState, edits: Vec<freemix.protocol.SceneEdit>, sequences: Vec<u64>) {
+    let after = s.layers.clone()
+    let batch = designer_token(mut s)
+    for i in 0..edits.len() {
+        let before: Option<freemix.protocol.WireLayerChange> = .None
+        if edits[i].operation is .Layer { layer, change, .. } {
+            before = designer_current(after, layer.value, change)
+            designer_land(mut after, layer.value, change)
+        }
+        let canvas: Option<u64> = if i < sequences.len() { .Some(sequences[i]) } else { .None }
+        s.pending.push(DesignerPending { token: designer_token(mut s), batch, edit: edits[i].clone(), before: move before, canvas })
+    }
+}
+
+priv fn designer_canvas_edits(mut s: DesignerState, now_ms: u64) {
+    let edits: Vec<freemix.protocol.SceneEdit> = []
+    let sequences: Vec<u64> = []
+    for e in s.canvas.poll(now_ms) {
+        edits.push(freemix.protocol.SceneEdit { scene: freemix.protocol.WireSceneId { value: e.scene },
+            operation: .Layer { layer: freemix.protocol.WireSceneLayerId { value: e.layer },
+                change: .Geometry { geometry: designer_wire_geometry(e.geometry) }, continues: e.continues, gesture: e.gesture } })
+        sequences.push(e.sequence)
+    }
+    if !edits.is_empty() { designer_queue(mut s, edits, sequences) }
+}
+
+// Gives up on one edit and on everything that counted on it.
+priv fn designer_fail(mut s: DesignerState, failed: DesignerPending, reason: str) {
+    let rest: Vec<DesignerPending> = []
+    let sequences: Vec<u64> = []
+    if failed.canvas is .Some(sequence) { sequences.push(sequence) }
+    let layer = failed.edit.layer()
+    for p in s.pending {
+        let tied = if failed.canvas.is_some() { p.canvas.is_some() && p.edit.layer() == layer } else { p.batch == failed.batch }
+        if !tied { rest.push(p.clone()) } else if p.canvas is .Some(sequence) { sequences.push(sequence) }
+    }
+    s.pending = move rest
+    for sequence in sequences { let _ = s.canvas.refused(sequence) }
+    s.choose = 0
+    s.redraw = true
+    designer_say(mut s, reason)
+}
+
+priv fn designer_wanted(s: DesignerState, data: DesignerData) -> Option<freemix.protocol.SceneQuery> {
+    let .Some(total) = data.total else { return .Some(.Index { offset: 0 }) }
+    if s.scene != 0 {
+        let missing = match data.layout { .Some(held) => held.scene.value != s.scene || held.needs_query(), .None => true }
+        if missing { return .Some(.Layout { scene: freemix.protocol.WireSceneId { value: s.scene } }) }
+    }
+    let have = data.scenes.len()
+    if have < total.to_u64() { .Some(.Index { offset: have.to_u32() }) } else { .None }
+}
+
+/// The next request, if one is due. Call after `designer_sync`, and send what
+/// it returns: an edit is out from this moment until it is answered.
+priv fn designer_next(mut s: DesignerState, data: DesignerData, now_ms: u64) -> Option<DesignerOperation> {
+    let view = data.view
+    if !view.online { return .None }
+    if designer_wanted(s, data) is .Some(query) {
+        let waiting = s.asked is .Some(last) && last.0 == query && now_ms >= last.1 && now_ms - last.1 < DESIGNER_ASK_MS
+        if !waiting {
+            s.asked = .Some((query, now_ms))
+            return .Some(.Query { query })
+        }
+    } else { s.asked = .None }
+    if s.flight.is_some() || s.history != 0 || view.busy || !s.loaded || s.stale || view.revision < s.landed { return .None }
+    // Without the newest layout an edit could replace something unseen.
+    let current = data.layout is .Some(held) && held.scene.value == s.scene && held.layout.is_some() && held.revision == s.revision
+    if !current { return .None }
+    if s.pending.is_empty() { designer_canvas_edits(mut s, now_ms) }
+    if s.pending.is_empty() || s.pending[0].stale_at == view.revision { return .None }
+    let .Some(p) = s.pending.try_remove(0) else { return .None }
+    let why = designer_refusal(s, data)
+    if !why.is_empty() {
+        designer_fail(mut s, p, why)
+        return .None
+    }
+    if p.edit.operation is .Layer { layer, change, .. } && designer_current(s.layers, layer.value, change) != p.before {
+        designer_fail(mut s, p, "Another operator changed this layer first. Nothing was replaced.")
+        return .None
+    }
+    let out = DesignerOperation.Submit { token: p.token, edit: p.edit.clone(), expected_revision: view.revision }
+    p.stale_at = view.revision
+    s.flight = .Some(move p)
+    .Some(out)
+}
+
+/// Undo or redo, only once nothing of this window is still on its way.
+priv fn designer_history(mut s: DesignerState, data: DesignerData, redo: bool) -> Option<DesignerOperation> {
+    let view = data.view
+    let refusal = if redo { view.redo_refusal.clone() } else { view.undo_refusal.clone() }
+    if !view.online || view.busy || refusal.is_some() || view.revision < s.landed { return .None }
+    if !designer_settled(s) {
+        designer_say(mut s, "Waiting for the last change.")
+        return .None
+    }
+    s.history = designer_token(mut s)
+    designer_say(mut s, "")
+    .Some(if redo { .Redo { token: s.history, expected_revision: view.revision } } else { .Undo { token: s.history, expected_revision: view.revision } })
+}
+
+/// Reports what became of a submitted edit. Unknown tokens are ignored.
+priv fn designer_answer(mut s: DesignerState, answer: DesignerAnswer) -> bool {
+    let token = match answer { .Accepted { token, .. } => token, .Stale { token } => token, .Refused { token, .. } => token }
+    if s.history != 0 && s.history == token {
+        s.history = 0
+        match answer {
+            .Accepted { revision, .. } => { s.landed = std.num.max(s.landed, revision) }
+            .Stale { .. } => designer_say(mut s, "The show changed. Try again."),
+            .Refused { reason, .. } => designer_say(mut s, reason),
+        }
+        return true
+    }
+    let ours = if s.flight is .Some(p) { p.token == token } else { false }
+    if !ours { return false }
+    let .Some(p) = s.flight.take() else { return false }
+    match answer {
+        .Accepted { revision, .. } => {
+            s.landed = std.num.max(s.landed, revision)
+            if p.canvas is .Some(sequence) { let _ = s.canvas.accepted(sequence, revision) }
+            if p.edit.operation is .Layer { layer, change: .Add { .. }, .. } {
+                s.choose = layer.value
+                // The layout can arrive before its receipt.
+                if designer_layer_at(s.layers, layer.value).is_some() && s.canvas.select([layer.value]) {
+                    s.choose = 0
+                    s.redraw = true
+                }
+                if s.section == .Add { s.adding[0] = "" }
+            }
+            if s.pending.is_empty() && p.canvas.is_none() { designer_say(mut s, "Saved.", false) }
+        }
+        .Stale { .. } => {
+            // Something else in the show changed. Look again at the next revision.
+            p.tries += 1
+            if p.tries >= DESIGNER_TRIES { designer_fail(mut s, p, "The show keeps changing. Try again.") }
+            else {
+                let rest = [move p].to_vec()
+                for next in s.pending { rest.push(next.clone()) }
+                s.pending = move rest
+            }
+        }
+        .Refused { reason, .. } => designer_fail(mut s, p, reason),
+    }
+    // The layout may have come before the answer.
+    designer_rebase(mut s)
+    true
+}
+
+/// Presses a control. Edits go to the queue behind `designer_next`.
+priv fn designer_press(mut s: DesignerState, data: DesignerData, tag: i64, now: u64) {
+    let confirmed = tag == DS_REMOVE && now < s.confirm
+    s.confirm = 0
+    match tag {
+        DS_ZOOM_OUT | DS_ZOOM_FIT | DS_ZOOM_IN => {
+            if !s.loaded { return }
+            let _ = s.canvas.key(if tag == DS_ZOOM_IN { .ZoomIn } else if tag == DS_ZOOM_OUT { .ZoomOut } else { .ZoomFit })
+            s.redraw = true
+            return
+        }
+        DS_RELOAD | DS_KEEP => {
+            if s.section == .Snap {
+                s.snapping = designer_snap_values(s.snap)
+                return
+            }
+            if s.section == .Add {
+                s.adding = ["", ""].to_vec()
+                return
+            }
+            let .Some(i) = designer_draft_at(s, s.section, designer_chosen(s)) else { return }
+            // Keeping only settles the conflict. Save still sends it.
+            if tag == DS_KEEP { s.drafts[i].conflict = false } else { let _ = s.drafts.try_remove(i) }
+            designer_say(mut s, "")
+            return
+        }
+        _ => (),
+    }
+    match designer_plan(s, data, tag) {
+        .Err(why) => designer_say(mut s, why),
+        .Ok(edits) => {
+            if tag == DS_REMOVE && !confirmed {
+                s.confirm = now.saturating_add(CONFIRM_NS)
+                return
+            }
+            designer_say(mut s, "")
+            designer_queue(mut s, edits, [])
+        }
+    }
+}
+
+// ---- Words ---------------------------------------------------------------
+
+priv fn designer_menu() -> Vec<MenuRow> {
+    // Control is 0x40000. These do not meet the Inputs or T-Bar shortcuts.
+    [menu_row("Edit Layers from the Keyboard", DS_KEYS, "k", 0x140000), menu_row("Bring Layer Forward", DS_FORWARD, "]", 0x140000),
+        menu_row("Send Layer Backward", DS_BACKWARD, "[", 0x140000), menu_row("Hide or Show Layer", DS_SHOW, "v", 0x140000),
+        menu_row("Copy Layer", DS_COPY, "j", 0x140000), menu_row("Remove Layer…", DS_REMOVE), menu_row("Center Layer", DS_CENTER, "e", 0x140000),
+        menu_row("Full Frame", DS_FULL), menu_row("Save Layer Settings", DS_APPLY, "\r", 0x140000),
+        menu_row("Reload Layer Settings", DS_RELOAD, "r", 0x140000), menu_row("Zoom In", DS_ZOOM_IN, "=", 0x140000),
+        menu_row("Zoom Out", DS_ZOOM_OUT, "-", 0x140000), menu_row("Zoom to Fit", DS_ZOOM_FIT, "0", 0x140000)].to_vec()
+}
+
+priv fn designer_source_text(data: DesignerData, source: freemix.protocol.WireLayerSource) -> str {
+    match source {
+        .Input { input } => match catalogue_row(data.view, input.value) { .Some(row) => row.name, .None => "Input ${input.value} (missing)" },
+        .Scene { scene } => match designer_summary_of(data, scene.value) { .Some(row) => row.name, .None => "Scene ${scene.value}" },
+    }
+}
+
+/// Menu choices of one field, each title unique.
+priv fn designer_choices(s: DesignerState, data: DesignerData, section: DesignerSection, at: u64) -> Vec<(str, str)> {
+    let inputs: Vec<(str, str)> = []
+    for i in 0..data.view.catalogue.len() {
+        let row = data.view.catalogue[i]
+        inputs.push(("${row.input.value}", "${i + 1}.  ${row.name}"))
+    }
+    match section {
+        .Key => match at {
+            0 => [("none", "No key"), ("chroma", "Chroma"), ("luma", "Luma"), ("fill", "Key and fill")].to_vec(),
+            8 => [("luma", "Luma"), ("alpha", "Alpha")].to_vec(),
+            10 => {
+                let out: Vec<(str, str)> = [("0", "Choose an input")]
+                for row in inputs { out.push(row.clone()) }
+                // A matte input that was removed must not turn into another one.
+                let held = designer_shown(s, .Key)[10].clone()
+                if !out.any({ row => row.0 == held }) && !held.is_empty() { out.push((held.clone(), "Input ${held} (missing)")) }
+                out
+            }
+            _ => [("off", "Off"), ("green", "Green"), ("blue", "Blue")].to_vec(),
+        },
+        .Effects => {
+            let out: Vec<(str, str)> = [("", "No effect")]
+            for name in ["levels", "brightness_contrast", "saturation", "sharpen", "flip", "deinterlace", "blur"] {
+                out.push((name.clone(), designer_effect_label(name)))
+            }
+            out
+        }
+        .Add => {
+            let out: Vec<(str, str)> = [("", "Choose a source")]
+            for row in inputs { out.push(("input:${row.0}", "Input ${row.1}")) }
+            for row in data.scenes {
+                if row.scene.value != s.scene { out.push(("scene:${row.scene.value}", "Scene ${row.name}  (${row.scene.value})")) }
+            }
+            out
+        }
+        _ => [],
+    }
+}
+
+priv fn designer_header(s: DesignerState, data: DesignerData) -> str {
+    if !data.view.online { return "Layers   ·   Waiting for the daemon" }
+    if data.total == .Some(0) { return "This show has no scenes" }
+    if data.layout is .Some(held) && held.scene.value == s.scene && held.fault is .Some(fault) {
+        return if fault == .UnknownScene { "This scene was removed. Choose another." } else { "This scene has settings Studio cannot show." }
+    }
+    let .Some(layout) = s.layout else { return "Layers   ·   Loading" }
+    let live = false
+    if designer_summary_of(data, s.scene) is .Some(row) {
+        for id in row.inputs { if id.value == data.view.program { live = true } }
+    }
+    "${s.layers.len()} of 192 layers   ·   ${layout.width} by ${layout.height}${if live { "   ·   ON PROGRAM: edits are live" } else { "" }}"
+}
+
+priv fn designer_unsaved(s: DesignerState) -> str {
+    let layers: Vec<u32> = []
+    for d in s.drafts { if d.scene == s.scene && !layers.contains(d.layer) { layers.push(d.layer) } }
+    match layers.len() { 0 => "", 1 => "Unsaved: 1 layer", n => "Unsaved: ${n} layers" }
+}
+
+priv fn designer_hint(s: DesignerState, data: DesignerData) -> str {
+    let why = designer_refusal(s, data)
+    if !why.is_empty() { return why }
+    if s.confirm > 0 { return "Press Confirm to remove this layer. Undo Show Edit restores it." }
+    if !s.note.is_empty() && s.warn { return s.note.clone() }
+    let id = designer_chosen(s)
+    if designer_layered(s.section) {
+        if designer_draft_at(s, s.section, id) is .Some(i) {
+            if s.drafts[i].conflict { return "Another operator changed these settings. Reload theirs, or Keep mine and then Save." }
+            if designer_plan(s, data, DS_APPLY) is .Err(reason) { return reason }
+            return "Save sends these settings to the show. Reload discards them."
+        }
+    } else if s.section == .Snap {
+        if designer_snap(s.snapping) is .Err(reason) { return reason }
+    } else if !s.adding[0].is_empty() && designer_plan(s, data, DS_APPLY) is .Err(reason) { return reason }
+    if !s.note.is_empty() { return s.note.clone() }
+    match s.section {
+        .Effects => "Levels, Sharpen 0–1000, Blur 0–16, Flip H and V 0–1, Deinterlace 0–3. Others −100 to 100.",
+        .Add => "A new layer fills the frame, in front of the others.",
+        .Snap => "Snapping applies at once, in this window only. Hold Command to move freely.",
+        _ => "Drag to move. Shift adds, keeps the ratio or turns by 15°. Option moves the anchor.",
+    }
+}

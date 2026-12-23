@@ -1,0 +1,419 @@
+namespace freemix_studio_main
+
+// The layer designer page of the Outputs window. The host owns the session:
+// it calls `designer_frame` once per pass and performs what that returns.
+
+priv const DS_CANVAS_X: f64 = 20.0
+priv const DS_CANVAS_TOP: f64 = 120.0
+priv const DS_CANVAS_W: f64 = 426.0
+priv const DS_CANVAS_H: f64 = 248.0
+// Studio's Macs have two pixels per point. One pixel only costs sharpness.
+priv const DS_SCALE: f64 = 2.0
+
+priv enum DesignerControl { Field(Ref), Check(Ref), Menu(Picker<str>) }
+
+// One inspector section. `views` includes captions and buttons, to hide together.
+priv struct DesignerSheet { section: DesignerSection, controls: Vec<DesignerControl>, views: Vec<Ref> }
+
+priv struct DesignerLine { button: Ref, name: TextLine, spoken: str = "" }
+
+priv struct DesignerPane {
+    root: Ref
+    canvas: freemix.desktop.CanvasView
+    summary: TextLine
+    scenes: Picker<u64>
+    flatten: Ref
+    keys_title: str = ""
+    lines: Vec<DesignerLine>
+    rows: Vec<u32> = []
+    detail: TextLine
+    sections: Picker<u64>
+    sheets: Vec<DesignerSheet>
+    unsaved: TextLine
+    hint: TextLine
+    buttons: Vec<(i64, Ref)>
+    // Which layer and section the fields hold. 0 is none.
+    layer: u32 = 0
+    section: Option<DesignerSection> = .None
+    // What the fields read right after they were painted.
+    painted: Vec<str> = []
+    // Canvas keys: arrows and Tab go to the layers, not to the controls.
+    focus: bool = false
+    held: bool = false
+    drawn: bool = false
+}
+
+priv fn designer_sheet(root: Ref, picks: Ref, section: DesignerSection) -> DesignerSheet needs { OutputKit } {
+    let controls: Vec<DesignerControl> = []
+    let views: Vec<Ref> = []
+    let slots = designer_slots(section)
+    let column: u64 = 0
+    let row: u64 = 0
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        let x = 20.0 + column.to_f64() * 129.0
+        let top = 424.0 + row.to_f64() * 43.0
+        let w = slot.span.to_f64() * 129.0 - 8.0
+        let titled = slot.kind != .Check
+        if section == .Effects {
+            // Two effects to a line: a menu and its two values.
+            x = 20.0 + (i / 3 % 2).to_f64() * 325.0 + (match i % 3 { 0 => 0.0, 1 => 172.0, _ => 240.0 })
+            top = 420.0 + (i / 6).to_f64() * 36.0
+            w = if i % 3 == 0 { 168.0 } else { 62.0 }
+            titled = false
+        } else {
+            column += slot.span
+            if column >= 5 {
+                column = 0
+                row += 1
+            }
+        }
+        if titled {
+            let line = text_line(root, x, top, w)
+            put(mut line, slot.name)
+            // The control itself carries this name.
+            OutputKit.spoken(line.view, false)
+            views.push(line.view)
+        }
+        match slot.kind {
+            .Text => {
+                let view = input_field(root, slot.name, slot.help, x, top + 18.0, w)
+                views.push(view)
+                controls.push(.Field(view))
+            }
+            .Check => {
+                let view = check_box(root, picks, slot.name, spot(x - 2.0, top + 18.0, w + 6.0, 22.0))
+                if !slot.help.is_empty() { OutputKit.tip(view, words(slot.help)) }
+                views.push(view)
+                controls.push(.Check(view))
+            }
+            .Pick => {
+                let menu = picker<str>(root, slot.name, slot.help, x - 3.0, top + 16.0, w + 6.0)
+                views.push(menu.view)
+                controls.push(.Menu(move menu))
+            }
+        }
+    }
+    DesignerSheet { section, controls: move controls, views: move views }
+}
+
+/// Builds the page inside `root`, which must fill the content view of `win`.
+priv fn build_designer_pane(win: Ref, root: Ref, picks: Ref) -> DesignerPane
+    needs { OutputKit, freemix.desktop.AppKit } fails { freemix.desktop.DesktopError } {
+    let buttons: Vec<(i64, Ref)> = []
+    let summary = text_line(root, 20.0, 66.0, 640.0, true)
+    let scenes = picker<u64>(root, "Scene", "Scene to design. / Escena que se diseña.", 16.0, 88.0, 246.0)
+    let flatten = check_box(root, picks, "Precompose", spot(268.0, 90.0, 104.0, 22.0))
+    OutputKit.set_tag(flatten, DS_FLATTEN)
+    OutputKit.tip(flatten, words("Draw the scene once and reuse the picture. / Componer la escena una sola vez."))
+    buttons.push((DS_ZOOM_OUT, push_button(root, picks, "−", DS_ZOOM_OUT, spot(376.0, 87.0, 40.0, 28.0))))
+    buttons.push((DS_ZOOM_FIT, push_button(root, picks, "Fit", DS_ZOOM_FIT, spot(414.0, 87.0, 50.0, 28.0))))
+    buttons.push((DS_ZOOM_IN, push_button(root, picks, "+", DS_ZOOM_IN, spot(462.0, 87.0, 40.0, 28.0))))
+    buttons.push((DS_KEYS, push_button(root, picks, "Canvas keys", DS_KEYS, spot(500.0, 87.0, 164.0, 28.0))))
+    let canvas = freemix.desktop.CanvasView.attach(win.raw, root.raw, DS_CANVAS_X, OUT_H - DS_CANVAS_TOP - DS_CANVAS_H, DS_CANVAS_W, DS_CANVAS_H)?
+    let lines: Vec<DesignerLine> = []
+    for i in 0..DS_ROWS {
+        let y = 120.0 + i.to_f64() * 21.0
+        lines.push(DesignerLine { button: push_button(root, picks, "", DS_ROW + i.to_i64(), spot(450.0, y - 2.0, 54.0, 22.0)),
+            name: text_line(root, 508.0, y, 152.0) })
+    }
+    buttons.push((DS_FORWARD, push_button(root, picks, "Forward", DS_FORWARD, spot(449.0, 313.0, 108.0, 28.0))))
+    buttons.push((DS_BACKWARD, push_button(root, picks, "Backward", DS_BACKWARD, spot(556.0, 313.0, 108.0, 28.0))))
+    buttons.push((DS_SHOW, push_button(root, picks, "Hide", DS_SHOW, spot(449.0, 341.0, 66.0, 28.0))))
+    buttons.push((DS_COPY, push_button(root, picks, "Copy", DS_COPY, spot(513.0, 341.0, 66.0, 28.0))))
+    buttons.push((DS_REMOVE, push_button(root, picks, "Remove", DS_REMOVE, spot(577.0, 341.0, 87.0, 28.0))))
+    let detail = text_line(root, 20.0, 372.0, 640.0)
+    let sections = picker<u64>(root, "Layer settings", "Settings to edit below. / Ajustes que se editan abajo.", 16.0, 393.0, 160.0)
+    let titles: Vec<(u64, str)> = []
+    for i in 0..DESIGNER_SECTIONS.len() { titles.push((i, designer_section_title(DESIGNER_SECTIONS[i]))) }
+    fill_picker(mut sections, titles)
+    buttons.push((DS_APPLY, push_button(root, picks, "Save", DS_APPLY, spot(176.0, 392.0, 100.0, 28.0))))
+    buttons.push((DS_RELOAD, push_button(root, picks, "Reload", DS_RELOAD, spot(274.0, 392.0, 84.0, 28.0))))
+    buttons.push((DS_KEEP, push_button(root, picks, "Keep mine", DS_KEEP, spot(356.0, 392.0, 104.0, 28.0))))
+    let unsaved = text_line(root, 470.0, 397.0, 190.0)
+    let sheets: Vec<DesignerSheet> = []
+    for section in DESIGNER_SECTIONS {
+        let sheet = designer_sheet(root, picks, section)
+        if section == .Position {
+            let center = push_button(root, picks, "Center", DS_CENTER, spot(274.0, 483.0, 110.0, 28.0))
+            let full = push_button(root, picks, "Full frame", DS_FULL, spot(403.0, 483.0, 110.0, 28.0))
+            sheet.views.push(center)
+            sheet.views.push(full)
+            buttons.push((DS_CENTER, center))
+            buttons.push((DS_FULL, full))
+        }
+        for view in sheet.views { OutputKit.hide(view, true) }
+        sheets.push(move sheet)
+    }
+    let hint = text_line(root, 20.0, 598.0, 640.0)
+    for row in buttons {
+        let help = match row.0 {
+            DS_ZOOM_OUT => "Zoom out. / Alejar.", DS_ZOOM_FIT => "Show the whole scene. / Ver toda la escena.", DS_ZOOM_IN => "Zoom in. / Acercar.",
+            DS_KEYS => "Arrows move layers, Shift by 10. Tab selects, Escape leaves. / Mover capas con el teclado.",
+            DS_FORWARD => "Pass the next layer in front. / Traer adelante.", DS_BACKWARD => "Pass the next layer behind. / Enviar atrás.",
+            DS_SHOW => "Hide or show this layer now. / Ocultar o mostrar ahora.", DS_COPY => "Copy this layer in front of it. / Duplicar la capa.",
+            DS_REMOVE => "Press twice to remove this layer. / Pulsa dos veces para quitarla.",
+            DS_APPLY => "Send these settings to the show. / Enviar al proyecto.", DS_RELOAD => "Discard what you typed here. / Descartar los cambios.",
+            DS_KEEP => "Keep your settings over another operator's. / Conservar los tuyos.",
+            DS_CENTER => "Center this layer now. / Centrar ahora.", _ => "Fill the canvas, without rotation. / Llenar el lienzo.",
+        }
+        OutputKit.tip(row.1, words(help))
+        if row.0 == DS_ZOOM_OUT { OutputKit.speak(row.1, words("Zoom out")) }
+        if row.0 == DS_ZOOM_IN { OutputKit.speak(row.1, words("Zoom in")) }
+        if row.0 == DS_ZOOM_FIT { OutputKit.speak(row.1, words("Zoom to fit")) }
+    }
+    DesignerPane { root, canvas, summary, scenes, flatten, lines: move lines, detail, sections, sheets: move sheets, unsaved, hint,
+        buttons: move buttons }
+}
+
+/// A state whose canvas has this page's size. `token` must be random.
+priv fn new_designer_state(token: u64) -> DesignerState fails { freemix.desktop.CanvasError } {
+    designer_open(token, DS_CANVAS_W, DS_CANVAS_H)?
+}
+
+priv fn designer_sheet_at(section: DesignerSection) -> u64 {
+    for i in 0..DESIGNER_SECTIONS.len() { if DESIGNER_SECTIONS[i] == section { return i } }
+    0
+}
+
+priv fn read_designer(p: DesignerPane, section: DesignerSection) -> Vec<str> needs { OutputKit } {
+    let out: Vec<str> = []
+    for control in p.sheets[designer_sheet_at(section)].controls {
+        out.push(match control {
+            .Field(view) => exact_text(view),
+            .Check(view) => designer_flag(OutputKit.state(view) == 1),
+            .Menu(menu) => selected(menu) ?? "",
+        })
+    }
+    out
+}
+
+priv fn put_designer(p: DesignerPane, section: DesignerSection, values: [str]) needs { OutputKit } {
+    let sheet = p.sheets[designer_sheet_at(section)]
+    for i in 0..sheet.controls.len() {
+        match sheet.controls[i] {
+            .Field(view) => put_field(view, values[i]),
+            .Check(view) => OutputKit.set_state(view, if values[i] == "on" { 1 } else { 0 }),
+            .Menu(menu) => pick_value(menu, values[i]),
+        }
+    }
+}
+
+// Choosing another effect replaces values that belonged to the old one.
+priv fn designer_effect_defaults(old: [str], mut now: Vec<str>) {
+    for i in 0..now.len() / 3 {
+        if now[i * 3] == old[i * 3] { continue }
+        let shape = designer_effect_shape(now[i * 3])
+        now[i * 3 + 1] = shape.3.clone()
+        now[i * 3 + 2] = shape.4.clone()
+    }
+}
+
+// Takes what the operator typed since the last pass, for the layer it was
+// typed for, then follows the menus.
+priv fn designer_collect(mut p: DesignerPane, mut s: DesignerState) needs { OutputKit } {
+    if p.section is .Some(section) {
+        let read = read_designer(p, section)
+        let values = designer_retyped(designer_shown(s, section), p.painted, read)
+        p.painted = move read
+        if section == .Effects && p.layer != 0 && p.layer == designer_chosen(s) { designer_effect_defaults(designer_shown(s, section), mut values) }
+        designer_typed(mut s, section, p.layer, values)
+    }
+    if selected(p.sections) is .Some(at) && DESIGNER_SECTIONS[at] != s.section {
+        s.section = DESIGNER_SECTIONS[at]
+        s.confirm = 0
+    }
+    if selected(p.scenes) is .Some(scene) && scene != s.scene && scene != 0 && s.scene != 0 {
+        if !designer_choose_scene(mut s, scene) { pick_value(p.scenes, s.scene) }
+    }
+}
+
+priv fn paint_designer_fields(mut p: DesignerPane, s: DesignerState, data: DesignerData, editable: bool) needs { OutputKit } {
+    let section = s.section
+    if p.section != .Some(section) {
+        for sheet in p.sheets { for view in sheet.views { OutputKit.hide(view, sheet.section != section) } }
+    }
+    let at = designer_sheet_at(section)
+    let values = designer_shown(s, section)
+    for i in 0..p.sheets[at].controls.len() {
+        let items = designer_choices(s, data, section, i)
+        if p.sheets[at].controls[i] is .Menu(menu) {
+            let next = Picker<str> { view: menu.view, values: menu.values.clone(), titles: menu.titles.clone() }
+            fill_picker(mut next, items)
+            p.sheets[at].controls[i] = .Menu(move next)
+        }
+    }
+    put_designer(p, section, values)
+    let layered = designer_layered(section)
+    p.layer = if layered { designer_chosen(s) } else { 0 }
+    p.section = .Some(section)
+    p.painted = read_designer(p, section)
+    let open = if section == .Snap { true } else { editable && (!layered || p.layer != 0) }
+    for i in 0..p.sheets[at].controls.len() {
+        let view = match p.sheets[at].controls[i] { .Field(v) => v, .Check(v) => v, .Menu(m) => m.view }
+        OutputKit.enable(view, open && designer_used(section, values, i))
+    }
+}
+
+priv fn paint_designer_list(mut p: DesignerPane, s: DesignerState, data: DesignerData) needs { OutputKit } {
+    // Front to back, as the operator sees them.
+    let order = designer_order(s.layers)
+    order.reverse()
+    let ids = s.canvas.selected()
+    let at = 0u64
+    if ids.len() > 0 {
+        for i in 0..order.len() { if s.layers[order[i]].id.value == ids[ids.len() - 1] { at = i } }
+    }
+    let first = std.num.min(at.saturating_sub(DS_ROWS / 2), order.len().saturating_sub(DS_ROWS))
+    p.rows.clear()
+    for j in 0..DS_ROWS {
+        let some = s.loaded && first + j < order.len()
+        OutputKit.hide(p.lines[j].button, !some)
+        if !some {
+            put(mut p.lines[j].name, "")
+            continue
+        }
+        let layer = s.layers[order[first + j]]
+        let id = layer.id.value
+        p.rows.push(id)
+        let chosen = ids.contains(id)
+        let draft = s.drafts.any { d => d.scene == s.scene && d.layer == id }
+        let state = "${if layer.enabled { "" } else { ", hidden" }}${if draft { ", unsaved settings" } else { "" }}"
+        let title = "${if chosen { "▸ " } else { "" }}${first + j + 1}"
+        let spoken = "Select ${layer.name}, ${designer_source_text(data, layer.source)}${state}${if chosen { ", selected" } else { "" }}"
+        if p.lines[j].spoken != "${title} ${spoken}" {
+            p.lines[j].spoken = "${title} ${spoken}"
+            OutputKit.title(p.lines[j].button, words(title))
+            OutputKit.speak(p.lines[j].button, words(spoken))
+        }
+        tool_line(mut p.lines[j].name, "${if draft { "• " } else { "" }}${layer.name}${if layer.enabled { "" } else { "  (hidden)" }}")
+    }
+}
+
+priv fn paint_designer(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, picture: Option<freemix.desktop.CanvasImage>)
+    needs { OutputKit, freemix.desktop.AppKit } {
+    tool_line(mut p.summary, designer_header(s, data))
+    let titles: Vec<(u64, str)> = []
+    for row in data.scenes { titles.push((row.scene.value, "${row.name}  (${row.scene.value})")) }
+    // The open scene stays listed while its row is missing.
+    if s.scene != 0 && designer_summary_of(data, s.scene).is_none() { titles.push((s.scene, "Scene ${s.scene}")) }
+    fill_picker(mut p.scenes, titles)
+    pick_value(p.scenes, s.scene)
+    OutputKit.enable(p.scenes.view, data.view.online && !titles.is_empty())
+    let editable = designer_refusal(s, data).is_empty() && s.loaded && !s.stale
+    let flat = s.layout is .Some(layout) && layout.flatten == .Precompose
+    OutputKit.set_state(p.flatten, if flat { 1 } else { 0 })
+    OutputKit.enable(p.flatten, designer_plan(s, data, DS_FLATTEN).is_ok())
+    paint_designer_list(mut p, s, data)
+    tool_line(mut p.detail, if s.loaded { s.canvas.describe() } else { s.lock })
+    paint_designer_fields(mut p, s, data, editable)
+    let draft = designer_draft_at(s, s.section, designer_chosen(s))
+    let clash = draft is .Some(i) && s.drafts[i].conflict
+    let hidden = designer_layer(s) is .Some(layer) && !layer.enabled
+    for row in p.buttons {
+        let tag = row.0
+        let on = match tag {
+            DS_ZOOM_OUT | DS_ZOOM_FIT | DS_ZOOM_IN | DS_KEYS => s.loaded,
+            DS_KEEP => editable && clash,
+            DS_RELOAD => if s.section == .Snap { s.snapping != designer_snap_values(s.snap) } else if s.section == .Add { s.adding != ["", ""].to_vec() }
+                else { draft.is_some() },
+            DS_APPLY => (draft.is_some() || s.section == .Add) && designer_plan(s, data, tag).is_ok(),
+            _ => designer_plan(s, data, tag).is_ok(),
+        }
+        OutputKit.enable(row.1, on)
+        if tag == DS_REMOVE { OutputKit.title(row.1, words(if s.confirm > 0 { "Confirm" } else { "Remove" })) }
+        if tag == DS_SHOW { OutputKit.title(row.1, words(if hidden { "Show" } else { "Hide" })) }
+        if tag == DS_APPLY { OutputKit.title(row.1, words(if s.section == .Add { "Add layer" } else { "Save" })) }
+        if tag == DS_KEYS {
+            let title = if p.focus { "Canvas keys: on" } else { "Canvas keys: off" }
+            if p.keys_title != title {
+                p.keys_title = title.clone()
+                OutputKit.title(row.1, words(title))
+            }
+        }
+    }
+    put(mut p.unsaved, designer_unsaved(s))
+    tool_line(mut p.hint, designer_hint(s, data))
+    if s.redraw || !p.drawn {
+        s.redraw = false
+        p.drawn = true
+        if s.loaded {
+            try { p.canvas.show(s.canvas, DS_SCALE, picture)? } catch { _ => designer_say(mut s, "The canvas could not be drawn.") }
+        }
+    }
+}
+
+/// One pass of the page: takes what was typed, follows the server, repaints
+/// and returns the next request. `now` is in nanoseconds. `picture` is drawn
+/// behind the layers; set `state.redraw` when it changes.
+priv fn designer_frame(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, now: u64,
+    picture: Option<freemix.desktop.CanvasImage> = .None) -> Option<DesignerOperation> needs { OutputKit, freemix.desktop.AppKit } {
+    designer_collect(mut p, mut s)
+    designer_sync(mut s, data, now)
+    if !s.loaded { p.focus = false }
+    let next = designer_next(mut s, data, now / 1_000_000)
+    paint_designer(mut p, mut s, data, picture)
+    next
+}
+
+/// Handles the tag of a pressed control or menu item from DS_FIRST to DS_LAST.
+priv fn designer_button(mut p: DesignerPane, mut s: DesignerState, data: DesignerData, tag: i64, now: u64) needs { OutputKit } {
+    designer_collect(mut p, mut s)
+    if tag == DS_KEYS {
+        p.focus = s.loaded && !p.focus
+        // Start from a layer, so that the arrows have something to move.
+        if p.focus && s.canvas.selected().is_empty() { let _ = designer_input(mut s, .Key(.SelectNext)) }
+        return
+    }
+    if tag >= DS_ROW {
+        if p.rows.get_cloned((tag - DS_ROW).to_u64()) is .Some(id) && s.canvas.select([id]) {
+            s.confirm = 0
+            s.redraw = true
+            designer_say(mut s, "")
+        }
+        return
+    }
+    designer_press(mut s, data, tag, now)
+}
+
+/// Offers a window event to the canvas before AppKit sees it. True: it was
+/// used and must not be sent on. Call only while this page is showing.
+priv fn designer_event(mut p: DesignerPane, mut s: DesignerState, win: Ref, app: Ref, event: Ref) -> bool
+    needs { OutputKit, freemix.desktop.AppKit } {
+    let input = p.canvas.input(event.raw, p.focus)
+    let ours = OutputKit.owner(event) is .Some(owner) && owner.raw == win.raw
+    match input {
+        .Ignored => {
+            // A press on any other control gives the keyboard back to it.
+            if ours && OutputKit.kind(event) == 1 { p.focus = false }
+            return false
+        }
+        .Down { .. } => {
+            if !s.loaded { return false }
+            designer_collect(mut p, mut s)
+            p.focus = true
+            p.held = true
+            let _ = designer_input(mut s, input)
+            OutputKit.show(win, .None)
+            OutputKit.activate(app, true)
+        }
+        .Drag { .. } | .Up { .. } => {
+            if !p.held { return false }
+            if input is .Up { .. } { p.held = false }
+            if s.canvas.is_dragging() { let _ = designer_input(mut s, input) }
+        }
+        .Key(key) => {
+            designer_collect(mut p, mut s)
+            // Escape with nothing left to cancel leaves the canvas.
+            if key == .Escape && !s.canvas.is_dragging() && s.canvas.selected().is_empty() { p.focus = false }
+            let _ = designer_input(mut s, input)
+        }
+    }
+    true
+}
+
+/// The page is no longer shown, or a release was lost: end a drag where it is.
+priv fn designer_release(mut p: DesignerPane, mut s: DesignerState) {
+    p.held = false
+    designer_let_go(mut s)
+}
