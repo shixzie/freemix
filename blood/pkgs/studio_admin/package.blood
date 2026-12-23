@@ -1,0 +1,15 @@
+Package {
+    name: "freemix.studio_admin"
+    deps: [
+        Dep { name: "freemix.protocol" }
+        Dep { name: "freemix.transport" }
+    ]
+    test_deps: [
+        Dep { name: "freemix.api", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.control" }
+        Dep { name: "freemix.ingress" }
+        Dep { name: "freemix.server" }
+        Dep { name: "freemix.session_io", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "freemix.web_access", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

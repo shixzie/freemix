@@ -1,0 +1,114 @@
+namespace freemix.studio_admin
+
+// Codes and tokens are compared only inside boolean expressions, so a failed
+// assertion never prints one.
+
+priv const ADMIN: str = "test-admin-0123456789abcdef0123456789"
+priv const OPERATOR: str = "test-operator-0123456789abcdef012345"
+
+priv fn bindings() -> Vec<freemix.api.TokenBinding> {
+    [
+        freemix.api.TokenBinding { token: ADMIN.clone(), caller: freemix.ingress.CallerContext { principal_id: 4, session_id: 4, role: .Admin } },
+        freemix.api.TokenBinding { token: OPERATOR.clone(), caller: freemix.ingress.CallerContext { principal_id: 1, session_id: 1, role: .Operator } },
+    ].to_vec()
+}
+
+priv fn failure(result: Result<freemix.protocol.WebGatewayStatus, AdminError>) -> AdminError {
+    match result {
+        .Ok(_) => AdminError { message: "unexpected success" },
+        .Err(error) => error.clone(),
+    }
+}
+
+test "the credential only goes to an explicit loopback endpoint" {
+    for good in ["127.0.0.1:9100", "tcp://localhost:9100", "[::1]:9100"] {
+        assert (try AdminTarget.open(good, ADMIN)).is_ok()
+    }
+    for bad in ["", "9100", "127.0.0.1", "127.0.0.1:0", "192.168.1.20:9100", "0.0.0.0:9100",
+        "studio.local:9100", "http://127.0.0.1:9100", "127.0.0.1.example.com:9100"] {
+        assert (try AdminTarget.open(bad, ADMIN)).is_err()
+    }
+    for token in ["", "short", "test admin 0123456789abcdef0123456789", "test-admin-0123456789abcdef0123456789\n"] {
+        assert (try AdminTarget.open("127.0.0.1:9100", token)).is_err()
+    }
+}
+
+test "without a credential nothing is sent" {
+    provide { AdminLink.Off } {
+        assert !AdminLink.enabled()
+        assert !failure(try AdminLink.manage(.Status)).sent
+    }
+}
+
+priv fn run_as(port: u16, token: str, action: freemix.protocol.WebAccessAction) -> Result<freemix.protocol.WebGatewayStatus, AdminError>
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let target = AdminTarget.open("127.0.0.1:${port}", token) catch { error => return .Err(error) }
+    provide { AdminLink.Live(move target) } { try AdminLink.manage(action) }
+}
+
+test "pair, redeem, list and revoke over the real control socket" {
+    let config = freemix.session_io.Config { ports: freemix.session_io.Ports { control: .Some(0) } }
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let seed = freemix.web_access.open_web_access(.Some("state"))?
+        provide {
+            freemix.control.ControlMemoryRig, freemix.web_access.WebAccess.Live(seed),
+            freemix.api.TokenAuthenticator.Memory(bindings()), freemix.web_access.DeviceTokens,
+            freemix.web_access.DeviceManager, freemix.session_io.BearerRoles,
+            freemix.server.SessionServer.Managed(freemix.server.ServerCore.default()),
+            freemix.session_io.SessionIo.Live(config),
+        } {
+            let _ = freemix.server.SessionServer.mark_ready()?
+            let ports = freemix.session_io.SessionIo.open()?
+            defer freemix.session_io.SessionIo.close()
+            let port = ports.control ?? 0
+            let stop = std.sync.Atomic.new(false)
+            scope {
+                let server = fork {
+                    while !stop.load(.Acquire) {
+                        let _ = freemix.session_io.SessionIo.poll_once(std.sys.Clock.now() / 1_000_000)
+                        std.tasks.sleep(std.time.millis(1)) ?? ()
+                    }
+                }
+                defer server.join_ok()
+                defer stop.store(true, .Release)
+                let off = failure(run_as(port, ADMIN, .Status))
+                assert off.refusal == .Some(.Unavailable)
+                freemix.web_access.WebAccess.publish(.Some(freemix.web_access.WebReach { url: "http://localhost" }))?
+
+                let denied = failure(run_as(port, OPERATOR, .Pair { role: .Viewer }))
+                assert denied.refusal == .Some(.PermissionDenied) && !denied.sent
+                let unknown = failure(run_as(port, "wrong-0123456789abcdef0123456789abcdef", .Status))
+                assert !unknown.sent && unknown.message.contains("credential")
+
+                let .Ok(offer) = run_as(port, ADMIN, .Pair { role: .Replay }) else { return assert false }
+                let .Some(codes) = offer.pairing else { return assert false }
+                assert codes.role == .Replay && codes.code.len() == 6
+                let phone = freemix.web_access.WebAccess.redeem(codes.code, "Floor phone", "10.0.0.2")?
+                let .Ok(listed) = run_as(port, ADMIN, .Status) else { return assert false }
+                assert listed.pairing is .None && listed.devices.len() == 1
+                assert listed.devices[0].name == "Floor phone" && listed.devices[0].id == phone.id
+
+                let .Ok(open) = run_as(port, ADMIN, .Pair { role: .Viewer }) else { return assert false }
+                assert open.pairing is .Some(_)
+                let .Ok(closed) = run_as(port, ADMIN, .CancelPairing) else { return assert false }
+                assert closed.pairing is .None
+
+                let .Ok(left) = run_as(port, ADMIN, .Revoke { device: phone.id.clone() }) else { return assert false }
+                assert left.devices.len() == 0
+                assert freemix.web_access.WebAccess.authenticate(phone.token) is .None
+                assert failure(run_as(port, ADMIN, .Revoke { device: phone.id.clone() })).refusal == .Some(.UnknownDevice)
+            }
+        }
+        // The listener is closed now.
+    }
+}
+
+test "an unreachable daemon is reported as not sent" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        let port = std.sys.Net.local_port(listener) ?? 1
+        std.sys.Net.close_quiet(move listener)
+        let error = failure(run_as(port, ADMIN, .CancelPairing))
+        assert !error.sent && error.message.contains("unreachable")
+    }
+}

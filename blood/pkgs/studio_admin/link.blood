@@ -1,0 +1,184 @@
+namespace freemix.studio_admin
+
+pub const MIN_ADMIN_TOKEN_BYTES: u64 = 32
+pub const MAX_ADMIN_TOKEN_BYTES: u64 = 256
+
+priv const REPLY_NS: u64 = 3_000_000_000
+priv const REQUEST_ID: str = "studio-devices"
+
+/// Why a management action gave no gateway status. `sent` is true once the
+/// request may have reached the daemon, so its effect is then uncertain unless
+/// `refusal` says otherwise. Messages never contain credentials, pairing codes
+/// or text received from the peer.
+@derive(Eq, Show)
+pub struct AdminError {
+    pub message: str
+    pub sent: bool = false
+    pub refusal: Option<freemix.protocol.WebAccessRefusal> = .None
+}
+
+/// Where the administrator credential may be sent. Not `Show`: it holds the
+/// credential.
+pub struct AdminTarget {
+    priv addr: std.sys.SocketAddr
+    priv token: str
+}
+
+/// Accepts only a numeric loopback address or `localhost`, with a port. The
+/// control protocol is plaintext, so the credential must not leave this Mac.
+pub fn AdminTarget.open(endpoint: str, token: str) -> AdminTarget fails { AdminError } {
+    let (host, port) = freemix.transport.parse_tcp_connect_endpoint(endpoint) catch {
+        _ => fail AdminError { message: "control endpoint must be 127.0.0.1:PORT" }
+    }
+    if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+        fail AdminError { message: "device administration works only over loopback (127.0.0.1:PORT)" }
+    }
+    let addr = freemix.transport.tcp_socket_addr(host, port) catch {
+        _ => fail AdminError { message: "control endpoint must be 127.0.0.1:PORT" }
+    }
+    if token.len() < MIN_ADMIN_TOKEN_BYTES || token.len() > MAX_ADMIN_TOKEN_BYTES {
+        fail AdminError { message: "FREEMIX_ADMIN_TOKEN must be 32 to 256 visible ASCII bytes" }
+    }
+    for b in std.bytes.of_str(token) {
+        if b < 33 || b > 126 {
+            fail AdminError { message: "FREEMIX_ADMIN_TOKEN must be 32 to 256 visible ASCII bytes" }
+        }
+    }
+    AdminTarget { addr, token: token.clone() }
+}
+
+/// Pairing and device management on one daemon.
+pub service AdminLink default AdminLink.Off {
+    fn enabled() -> bool
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus fails { AdminError }
+}
+
+/// Studio was started without an administrator credential.
+pub layer AdminLink.Off: AdminLink {
+    fn enabled() -> bool { false }
+
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus fails { AdminError } {
+        let _ = action
+        fail AdminError { message: "Set FREEMIX_ADMIN_TOKEN and --admin-control 127.0.0.1:PORT to manage devices" }
+    }
+}
+
+/// One short authenticated control session per action, so no administrator
+/// session stays open between them.
+pub layer AdminLink.Live(move target: AdminTarget): AdminLink needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    fn enabled() -> bool { true }
+
+    fn manage(action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus fails { AdminError } {
+        exchange(target, action)?
+    }
+}
+
+pub fn refusal_text(refusal: freemix.protocol.WebAccessRefusal) -> str {
+    match refusal {
+        .PermissionDenied => "This credential is not an administrator",
+        .WebSession => "Devices can be managed only over local control TCP",
+        .Unavailable => "The daemon has no paired-device web gateway",
+        .UnknownDevice => "That device is no longer paired",
+        .TooManyDevices => "The device list is full; revoke one first",
+        .StorageFailed => "The daemon could not save the device list; a restart may undo this change",
+    }
+}
+
+
+priv fn exchange(target: AdminTarget, action: freemix.protocol.WebAccessAction) -> freemix.protocol.WebGatewayStatus
+    needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AdminError } {
+    let ask = freemix.protocol.encode_client_line(.WebAccessRequest(freemix.protocol.WebAccessRequest {
+        request_id: REQUEST_ID.clone(), action: action.clone(),
+    })) catch { _ => fail AdminError { message: "Invalid device request" } }
+    let hello = freemix.protocol.encode_client_line(.Handshake(freemix.protocol.HandshakeRequest {
+        protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, build: "0.1.0",
+        client_type: .Studio, desired_role: .Admin, resume_cursor: .None,
+    })) catch { _ => fail AdminError { message: "Invalid handshake" } }
+    let fd = std.sys.Net.connect(target.addr, .Some(std.os.Timespec { sec: 1, nsec: 0 })) catch {
+        _ => fail AdminError { message: "Control TCP is unreachable; check --admin-control and the daemon's --control-listen" }
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = freemix.transport.TcpLineSplitter.new()
+    let lines: Vec<str> = []
+    let until = std.sys.Clock.now() + REPLY_NS
+    write(fd, "Bearer ${target.token}\n${hello}", false)?
+    // The request goes out only after the daemon has granted Admin.
+    loop {
+        let line = next_line(fd, mut rx, mut lines, until, false)?
+        let message = freemix.protocol.decode_server_line(line) catch { _ => continue }
+        match message {
+            .HandshakeResponse(response) => {
+                if response.outcome is .Rejected { .. } {
+                    fail AdminError { message: "The daemon rejected this Studio version" }
+                }
+                if response.granted_role != .Admin {
+                    fail AdminError { message: refusal_text(.PermissionDenied), refusal: .Some(.PermissionDenied) }
+                }
+                break
+            }
+            .Error(_) => fail AdminError { message: "The daemon refused the control session" },
+            _ => (),
+        }
+    }
+    write(fd, ask, true)?
+    loop {
+        let line = next_line(fd, mut rx, mut lines, until, true)?
+        let message = freemix.protocol.decode_server_line(line) catch {
+            _ => {
+                if std.text.contains(line, REQUEST_ID) {
+                    fail AdminError { message: "The daemon sent an invalid device status", sent: true }
+                }
+                continue
+            }
+        }
+        match message {
+            .WebAccess(answer) if answer.request_id == REQUEST_ID => {
+                if answer.refusal is .Some(refusal) {
+                    fail AdminError { message: refusal_text(refusal), sent: true, refusal: .Some(refusal) }
+                }
+                let .Some(gateway) = answer.gateway.clone() else {
+                    fail AdminError { message: "The daemon sent no device status", sent: true }
+                }
+                return gateway
+            }
+            .Error(error) if error.request_id == .Some(REQUEST_ID.clone()) =>
+                fail AdminError { message: "The daemon could not process the device request", sent: true },
+            _ => (),
+        }
+    }
+}
+
+priv fn write(fd: std.os.Fd, text: str, sent: bool) needs { std.sys.Net } fails { AdminError } {
+    std.sys.Net.set_nonblocking(fd, false) catch { _ => fail AdminError { message: "Control connection failed", sent } }
+    let bytes = std.bytes.of_str(text)
+    std.sys.Net.send(fd, bytes.view_of()) catch { _ => fail AdminError { message: "Control connection was closed", sent } }
+    std.sys.Net.set_nonblocking(fd, true) catch { _ => fail AdminError { message: "Control connection failed", sent } }
+}
+
+priv fn next_line(
+    fd: std.os.Fd, mut rx: freemix.transport.TcpLineSplitter, mut lines: Vec<str>, until: u64, sent: bool,
+) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AdminError } {
+    while std.sys.Clock.now() < until {
+        if lines.try_remove(0) is .Some(line) { return line }
+        let room = rx.remaining_room()
+        let limit = if room > 4096 { 4096u64 } else { room }
+        match (try std.sys.Net.recv_upto(fd, mut rx.buffer, limit)) {
+            .Ok(0) => fail AdminError {
+                message: if sent { "The daemon closed the control session" } else { "The daemon refused the administrator credential" },
+                sent,
+            },
+            .Ok(_) => {
+                lines = rx.extract_lines() catch {
+                    _ => fail AdminError { message: "The daemon sent an invalid control record", sent }
+                }
+            }
+            .Err(error) => {
+                if error.kind != .WouldBlock {
+                    fail AdminError { message: "Control connection was lost", sent }
+                }
+                std.tasks.sleep(std.time.millis(2)) catch { _ => fail AdminError { message: "Cancelled", sent } }
+            }
+        }
+    }
+    fail AdminError { message: "The daemon did not answer in time", sent }
+}
