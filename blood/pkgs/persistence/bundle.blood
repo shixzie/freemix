@@ -34,10 +34,18 @@ pub fn validate_persistable_project(project: freemix.model.Project) fails { Pers
     }
 }
 
-/// Encodes the exact `project.json` document: `{"schema_version":118,"project":{...}}`.
+/// Encodes a standalone project without a journal.
 pub fn encode_project_document(project: freemix.model.Project) -> str fails { PersistenceError } {
+    encode_project_at(project, 0)?
+}
+
+priv fn encode_project_at(project: freemix.model.Project, sequence: u64) -> str fails { PersistenceError } {
     validate_persistable_project(project)?
-    let doc = freemix.model.ProjectDocument { schema_version: PROJECT_SCHEMA_VERSION, project: project.clone() }
+    let doc = freemix.model.ProjectDocument {
+        schema_version: PROJECT_SCHEMA_VERSION
+        applied_sequence: sequence
+        project: project.clone()
+    }
     std.json.encode(doc)
 }
 
@@ -45,6 +53,11 @@ pub fn encode_project_document(project: freemix.model.Project) -> str fails { Pe
 /// other than 118, malformed JSON, or an invalid project is refused; there
 /// are no legacy migration paths.
 pub fn decode_project_document(source: str) -> freemix.model.Project fails { PersistenceError } {
+    let doc = decode_manifest(source)?
+    doc.project
+}
+
+priv fn decode_manifest(source: str) -> freemix.model.ProjectDocument fails { PersistenceError } {
     let bytes = source.len()
     if bytes > MAX_MANIFEST_BYTES {
         fail PersistenceError.ManifestTooLarge { bytes, maximum: MAX_MANIFEST_BYTES }
@@ -61,7 +74,7 @@ pub fn decode_project_document(source: str) -> freemix.model.Project fails { Per
         fail PersistenceError.UnsupportedSchema { found: doc.project.schema_version, expected: PROJECT_SCHEMA_VERSION }
     }
     validate_persistable_project(doc.project)?
-    doc.project
+    doc
 }
 
 /// Atomically saves `project` to `<root>/project.json`, creating the bundle
@@ -70,8 +83,14 @@ pub fn decode_project_document(source: str) -> freemix.model.Project fails { Per
 /// the new valid JSON, never a partial write. A clean save clears any
 /// pending autosave generations.
 pub fn save_project_bundle(root: str, project: freemix.model.Project) needs { std.sys.Fs } fails { PersistenceError } {
+    save_project_at(root, project, 0)?
+}
+
+/// Publish the new manifest before compacting its journal. If interrupted between
+/// the two renames, recovery skips the prefix already included in the manifest.
+pub fn save_project_at(root: str, project: freemix.model.Project, sequence: u64) needs { std.sys.Fs } fails { PersistenceError } {
     require_bundle_root(root)?
-    let manifest = encode_project_document(project)?
+    let manifest = encode_project_at(project, sequence)?
     let bytes = std.bytes.of_str(manifest)
     if bytes.len() > MAX_MANIFEST_BYTES {
         fail PersistenceError.ManifestTooLarge { bytes: bytes.len(), maximum: MAX_MANIFEST_BYTES }
@@ -103,6 +122,11 @@ pub fn save_project_bundle(root: str, project: freemix.model.Project) needs { st
 /// A missing bundle fails `NotFound`; a regular file or directory without a
 /// manifest fails `NotABundle`.
 pub fn load_project_bundle(root: str) -> freemix.model.Project needs { std.sys.Fs } fails { PersistenceError } {
+    let manifest = load_manifest(root)?
+    manifest.project
+}
+
+priv fn load_manifest(root: str) -> freemix.model.ProjectDocument needs { std.sys.Fs } fails { PersistenceError } {
     let root_stat = try {
         std.sys.Fs.stat(root)?
     } catch {
@@ -128,7 +152,7 @@ pub fn load_project_bundle(root: str) -> freemix.model.Project needs { std.sys.F
         fail PersistenceError.ManifestTooLarge { bytes: manifest_stat.len, maximum: MAX_MANIFEST_BYTES }
     }
     let manifest = read_text_bounded(path, MAX_MANIFEST_BYTES, "project manifest")?
-    decode_project_document(manifest)?
+    decode_manifest(manifest)?
 }
 
 /// Like `load_project_bundle`, also returning the root path.

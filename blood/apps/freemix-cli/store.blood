@@ -10,7 +10,7 @@ namespace freemix_cli_main
 //     command, exactly like the Rust CLI's `save_engine`.
 //   * `<bundle>/journal/journal.log` is the append-only mutation journal from
 //     `freemix.persistence`. Every accepted command appends one declarative
-//     record (`append_accepted`) which advances the durable revision by one
+//     record (`append_project`) which advances the durable revision by one
 //     and stores an idempotency receipt; every refused command appends a
 //     rejected receipt (`append_refusal`) that leaves the revision unchanged.
 //     `recover_bundle` therefore returns the project, the monotonic revision
@@ -243,9 +243,8 @@ priv fn tick_authority_show(
 /// Applies one engine command through the single-writer authority:
 ///   1. restore CommandState at the persisted journal revision;
 ///   2. `prepare` validates against an isolated draft;
-///   3. accepted: stage fade ticks, sync `project.json` main_mix from the
-///      committed switcher, append an accepted journal mutation (revision +1,
-///      receipt), then `commit` and advance runtime ticks through
+///   3. accepted: stage fade ticks, journal the new main mix with its receipt
+///      before publishing the manifest, then `commit` and advance through
 ///      `tick_authority`;
 ///   4. refused: append a rejected receipt (revision unchanged), abort the
 ///      prepared draft and surface the typed engine refusal as exit code 1.
@@ -288,18 +287,28 @@ pub fn apply_engine_command(
                     let draft_show = prepared.draft()
                     let staged_show = apply_ticks(draft_show, ticks)
                     let updated_project = project_with_switcher(session.project.clone(), staged_show.clone())?
-                    save_session_manifest(path, updated_project.clone())?
-                    try {
-                        let _ = freemix.persistence.append_accepted(
+                    let mutation = try {
+                        freemix.persistence.append_project(
                             path,
                             base_revision,
                             key.clone(),
                             command_id.clone(),
                             payload.clone(),
                             ticks.to_u64(),
+                            session.project,
+                            updated_project,
                         )?
                     } catch {
                         e => fail CliFailure.domain(freemix.persistence.PersistenceError.message(e))
+                    }
+                    try {
+                        if mutation.sequence % 30 == 0 {
+                            let _ = freemix.persistence.checkpoint_and_compact(path, updated_project, mutation.sequence)?
+                        } else {
+                            freemix.persistence.save_project_at(path, updated_project, mutation.sequence)?
+                        }
+                    } catch {
+                        e => fail CliFailure.domain("revision ${new_revision} committed in the journal; manifest save failed: ${e.message()}")
                     }
                     try {
                         let _ = freemix.engine.commit(mut authority, prepared)?

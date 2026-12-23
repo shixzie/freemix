@@ -1,0 +1,100 @@
+namespace freemix.persistence
+
+/// The write-ahead journal carries the result of the pure reducer. Replaying a
+/// command instead could re-fire outputs or resolve a relative action (Cut,
+/// Next, Undo) against the wrong frame. A splice of the canonical JSON keeps a
+/// normal switch independent of the size of the rest of the show. Both ends
+/// are checked so an unrelated manifest can never accept a positional edit.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ProjectDelta {
+    pub before: str
+    pub after: str
+    pub prefix: u64
+    pub suffix: u64
+    pub insert: str
+}
+
+pub fn project_delta(
+    previous: freemix.model.Project,
+    next: freemix.model.Project,
+) -> ProjectDelta fails { PersistenceError } {
+    let a = encode_project_document(previous)?
+    let b = encode_project_document(next)?
+    // Allow space for the largest applied_sequence in a future checkpoint.
+    if b.len() > MAX_MANIFEST_BYTES - 19 {
+        fail PersistenceError.ManifestTooLarge { bytes: b.len() + 19, maximum: MAX_MANIFEST_BYTES }
+    }
+    let limit = std.num.min<u64>(a.len(), b.len())
+    let prefix = 0u64
+    while prefix < limit && a.byte(prefix) == b.byte(prefix) {
+        prefix += 1
+    }
+    prefix = b.floor_char_boundary(prefix)
+    let suffix = 0u64
+    while suffix < limit - prefix && a.byte(a.len() - suffix - 1) == b.byte(b.len() - suffix - 1) {
+        suffix += 1
+    }
+    while suffix > 0 && b.floor_char_boundary(b.len() - suffix) != b.len() - suffix {
+        suffix -= 1
+    }
+    ProjectDelta {
+        before: sha256_text(a)
+        after: sha256_text(b)
+        prefix
+        suffix
+        insert: b[prefix..b.len() - suffix].clone()
+    }
+}
+
+pub fn apply_project_delta(
+    previous: freemix.model.Project,
+    delta: ProjectDelta,
+) -> freemix.model.Project fails { PersistenceError } {
+    let base = encode_project_document(previous)?
+    if delta.before != sha256_text(base) {
+        fail PersistenceError.InvalidRecord { detail: "journal edit does not match the preceding project" }
+    }
+    if delta.prefix > base.len() || delta.suffix > base.len() - delta.prefix {
+        fail PersistenceError.InvalidRecord { detail: "journal edit range exceeds the project" }
+    }
+    let end = base.len() - delta.suffix
+    if base.floor_char_boundary(delta.prefix) != delta.prefix || base.floor_char_boundary(end) != end {
+        fail PersistenceError.InvalidRecord { detail: "journal edit splits a UTF-8 character" }
+    }
+    if base.len() > MAX_MANIFEST_BYTES || delta.insert.len() > MAX_MANIFEST_BYTES - delta.prefix - delta.suffix {
+        fail PersistenceError.InvalidRecord { detail: "journal edit exceeds the manifest limit" }
+    }
+    let text = "${base[0..delta.prefix]}${delta.insert}${base[end..base.len()]}"
+    if delta.after != sha256_text(text) {
+        fail PersistenceError.InvalidRecord { detail: "journal edit result checksum mismatch" }
+    }
+    decode_project_document(text)?
+}
+
+/// Validate the resulting state before publishing the receipt. The initial
+/// manifest is also required when a fresh authority has never checkpointed.
+pub fn append_project(
+    root: str,
+    base_revision: u64,
+    key: str,
+    command_id: str,
+    payload: str,
+    target_frame: u64,
+    previous: freemix.model.Project,
+    next: freemix.model.Project,
+) -> JournalMutation needs { std.sys.Fs } fails { PersistenceError } {
+    require_bundle_root(root)?
+    let change = project_delta(previous, next)?
+    let scan = scan_journal(root)?
+    if scan.head_sequence == 0 && !path_exists(manifest_path(root))? {
+        save_project_bundle(root, previous)?
+    }
+    if scan.head_sequence == 0xffffffffffffffffu64 || base_revision == 0xffffffffffffffffu64 {
+        fail PersistenceError.InvalidRecord { detail: "journal sequence or revision exhausted" }
+    }
+    let mutation = accepted_mutation(scan.head_sequence + 1, base_revision, key, command_id, payload, target_frame)
+    mutation.project_delta = .Some(change)
+    append_scanned_record(root, mutation, scan)?
+    mutation
+}

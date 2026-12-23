@@ -357,39 +357,45 @@ pub fn control_submit_at(
                         .Some(root) => {
                             let payload_json = std.json.encode(cmd.payload.clone())
                             let base_revision = new_revision - 1
+                            let draft_project = project_from_show(core.project_template, draft_show)
                             let mutation = try {
-                                freemix.persistence.ProjectPersistence.append_accepted(
+                                freemix.persistence.ProjectPersistence.append_project(
                                     root.clone()
                                     base_revision
                                     cmd.idempotency_key.clone()
                                     cmd.id.clone()
                                     payload_json
                                     target_frame
+                                    core.project_template
+                                    draft_project
                                 )?
                             } catch {
                                 error => fail authority_error_from_persistence(error)
                             }
                             core.journal_sequence = mutation.sequence
+                            core.project_template = draft_project
                             let next_commits = core.commits_since_checkpoint.saturating_add(1)
+                            core.commits_since_checkpoint = next_commits
                             let count_due = core.checkpoint_interval_commits > 0 && next_commits >= core.checkpoint_interval_commits
                             let elapsed = now_ms.saturating_sub(core.last_checkpoint_ms)
                             let time_due = core.checkpoint_interval_ms > 0 && elapsed >= core.checkpoint_interval_ms
-                            if count_due || time_due {
-                                let draft_project = project_from_show(core.project_template.clone(), draft_show.clone())
-                                let _ = try {
-                                    freemix.persistence.ProjectPersistence.checkpoint(
-                                        root.clone()
-                                        draft_project.clone()
-                                        mutation.sequence
+                            if count_due || time_due || core.checkpoint_error.is_some() {
+                                // The durable append is the commit point. A failed
+                                // compaction must not strand the live engine one
+                                // revision behind a receipt already on disk.
+                                let error: Option<str> = try {
+                                    let _ = freemix.persistence.ProjectPersistence.checkpoint(
+                                        root, core.project_template, mutation.sequence,
                                     )?
+                                    Option.None
                                 } catch {
-                                    error => fail authority_error_from_persistence(error)
+                                    failure => Option.Some(failure.message())
                                 }
-                                core.project_template = draft_project
-                                core.commits_since_checkpoint = 0
-                                core.last_checkpoint_ms = now_ms
-                            } else {
-                                core.commits_since_checkpoint = next_commits
+                                core.checkpoint_error = error
+                                if core.checkpoint_error.is_none() {
+                                    core.commits_since_checkpoint = 0
+                                    core.last_checkpoint_ms = now_ms
+                                }
                             }
                         }
                         .None => {}

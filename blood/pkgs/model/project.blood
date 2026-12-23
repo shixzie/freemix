@@ -193,10 +193,12 @@ pub struct Project {
     pub automix: AutomixConfig = default_automix()
 }
 
-/// The top-level `project.json` manifest wrapper (`schema_version` + `project`).
+/// The journal watermark is published atomically with the corresponding project.
+/// A standalone project starts at sequence zero.
 @derive(Eq, Show, std.Json)
 pub struct ProjectDocument {
     pub schema_version: u64 = CURRENT_SCHEMA_VERSION
+    pub applied_sequence: u64 = 0
     pub project: Project = Project {}
 }
 

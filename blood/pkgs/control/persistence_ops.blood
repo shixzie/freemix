@@ -147,7 +147,7 @@ pub fn recover_control_core(
         runtime_events: Vec.new()
         bundle_root: Option.Some(root.clone())
         journal_sequence: recovered.head_sequence
-        commits_since_checkpoint: 0
+        commits_since_checkpoint: recovered.last_revision.saturating_sub(recovered.checkpoint_revision)
         last_checkpoint_ms: config.now_ms
         now_frame: 0
         now_ms: config.now_ms
@@ -188,8 +188,8 @@ pub fn new_control_project(
     config.project_template = project.clone()
     match config.bundle_root.clone() {
         .Some(root) => {
-            let _ = try {
-                freemix.persistence.ProjectPersistence.save_project(root.clone(), project.clone())?
+            try {
+                let _ = freemix.persistence.ProjectPersistence.checkpoint(root, project, core.journal_sequence)?
             } catch {
                 error => fail authority_error_from_persistence(error)
             }
@@ -237,6 +237,7 @@ pub fn save_control_project(
         }
     }
     core.project_template = project
+    core.checkpoint_error = Option.None
     core.commits_since_checkpoint = 0
     core.last_checkpoint_ms = core.now_ms
     core.revision()

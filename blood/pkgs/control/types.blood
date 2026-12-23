@@ -148,6 +148,9 @@ pub struct ControlCore {
     pub bundle_root: Option<str>
     pub journal_sequence: u64
     pub commits_since_checkpoint: u64
+    /// A failed optional compaction leaves the journal authoritative. Retain
+    /// the error for diagnostics and retry on the next commit or manual save.
+    pub checkpoint_error: Option<str> = Option.None
     pub last_checkpoint_ms: u64
     pub now_frame: u64
     pub now_ms: u64

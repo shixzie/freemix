@@ -1,0 +1,53 @@
+namespace freemix.persistence
+
+test "journal edits keep UTF-8 boundaries and reject a foreign or corrupt base" {
+    let base = freemix.model.Project { name: "Café ✨" }
+    let next = freemix.model.Project { name: "Cafè ✨" }
+    let delta = project_delta(base, next)?
+    assert delta.insert == "è"
+    assert apply_project_delta(base, delta)? == next
+    let unchanged = project_delta(next, next)?
+    assert unchanged.insert == ""
+    assert apply_project_delta(next, unchanged)? == next
+    assert (try apply_project_delta(next, delta)).is_err()
+    let bad = delta.clone()
+    bad.prefix += 1
+    assert (try apply_project_delta(base, bad)).is_err()
+    bad.prefix = 0xffffffffffffffffu64
+    assert (try apply_project_delta(base, bad)).is_err()
+    bad = delta.clone()
+    bad.insert = "E"
+    assert (try apply_project_delta(base, bad)).is_err()
+}
+
+test "journal edits restore only the committed suffix across both checkpoint renames" {
+    provide { std.sys.MemFs } {
+        let root = "restore.freemix"
+        let a = freemix.model.Project { name: "A" }
+        let b = freemix.model.Project { name: "B" }
+        let c = freemix.model.Project { name: "C" }
+        let _ = append_project(root, 0, "k1", "c1", "edit", 0, a, b)?
+        let _ = append_irreversible(root, 1, "k2", "c2", "take", 5)?
+        let _ = append_project(root, 1, "k3", "c3", "edit", 0, b, c)?
+        assert load_project_bundle(root)? == a
+        let initial = recover_bundle(root)?
+        assert initial.project == c
+        assert initial.receipts.len() == 3 && initial.last_revision == 2
+        assert initial.irreversible_outcomes.len() == 1
+        // Crash after writing manifest B but before compacting A → B.
+        save_project_at(root, b, 2)?
+        assert recover_bundle(root)?.project == c
+        let _ = checkpoint_and_compact(root, b, 2)?
+        assert recover_bundle(root)?.project == c
+        // Uncommitted time-based work can be included in a later checkpoint.
+        let settled = freemix.model.Project { name: "Settled" }
+        save_project_at(root, settled, 3)?
+        assert recover_bundle(root)?.project == settled
+        let _ = checkpoint_and_compact(root, settled, 3)?
+        let compacted = recover_bundle(root)?
+        assert compacted.project == settled && compacted.last_revision == 2
+        assert compacted.replayed_records == 0 && compacted.receipts.len() == 3
+        save_project_at(root, settled, 4)?
+        assert (try recover_bundle(root)).is_err()
+    }
+}

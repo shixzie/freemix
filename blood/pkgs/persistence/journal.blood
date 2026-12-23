@@ -92,6 +92,7 @@ pub struct JournalMutation {
     pub idempotency_key: str
     pub command_id: str
     pub payload: str
+    pub project_delta: Option<ProjectDelta> = Option.None
     pub receipt: Option<PersistedReceipt> = Option.None
     pub committed: bool = true
 }
@@ -246,7 +247,7 @@ pub fn validate_mutation(mutation: JournalMutation) fails { PersistenceError } {
     }
     match mutation.effect {
         .DeclarativeMutation => {
-            if mutation.revision != mutation.base_revision + 1 {
+            if mutation.base_revision == 0xffffffffffffffffu64 || mutation.revision != mutation.base_revision + 1 {
                 fail PersistenceError.JournalRevisionGap {
                     sequence: mutation.sequence,
                     expected_base: mutation.base_revision,
@@ -256,6 +257,9 @@ pub fn validate_mutation(mutation: JournalMutation) fails { PersistenceError } {
             }
         },
         .IrreversibleActionOutcome | .RejectedCommand => {
+            if mutation.project_delta is .Some(_) {
+                fail PersistenceError.InvalidRecord { detail: "a receipt-only entry cannot modify the project" }
+            }
             if mutation.revision != mutation.base_revision {
                 fail PersistenceError.JournalRevisionGap {
                     sequence: mutation.sequence,
@@ -270,6 +274,13 @@ pub fn validate_mutation(mutation: JournalMutation) fails { PersistenceError } {
         validate_receipt(receipt.clone())?
         if receipt.idempotency_key != mutation.idempotency_key || receipt.command_id != mutation.command_id {
             fail PersistenceError.InvalidReceipt { detail: "receipt key/command id does not match its mutation" }
+        }
+        let aligned = match receipt.outcome {
+            .Accepted { revision, .. } => !(mutation.effect is .RejectedCommand) && revision == mutation.revision,
+            .Rejected { current_revision, .. } => mutation.effect is .RejectedCommand && current_revision == mutation.revision,
+        }
+        if !aligned {
+            fail PersistenceError.InvalidReceipt { detail: "receipt outcome does not match the journal revision" }
         }
     }
 }
@@ -362,10 +373,10 @@ pub fn decode_journal_line(line: str, line_number: u64) -> JournalEntry fails { 
     if line.len() < JOURNAL_CHECKSUM_HEX_BYTES + 1 {
         fail PersistenceError.JournalCorrupt { line: line_number, detail: "record line is too short" }
     }
-    let checksum_text = line[0..JOURNAL_CHECKSUM_HEX_BYTES].clone()
     if line.byte(JOURNAL_CHECKSUM_HEX_BYTES) != ' ' {
         fail PersistenceError.JournalCorrupt { line: line_number, detail: "record line is missing checksum separator" }
     }
+    let checksum_text = line[0..JOURNAL_CHECKSUM_HEX_BYTES].clone()
     let payload = line[JOURNAL_CHECKSUM_HEX_BYTES + 1..line.len()].clone()
     if payload.len() + JOURNAL_CHECKSUM_HEX_BYTES + 2 > MAX_JOURNAL_CHECKPOINT_BYTES {
         fail PersistenceError.RecordTooLarge { bytes: payload.len(), maximum: MAX_JOURNAL_CHECKPOINT_BYTES }
@@ -535,6 +546,9 @@ pub fn scan_journal_bytes(bytes: [u8]) -> JournalScan fails { PersistenceError }
                         line_index += 1
                         continue
                     }
+                    if scan.head_sequence == 0xffffffffffffffffu64 {
+                        fail PersistenceError.InvalidRecord { detail: "journal sequence exhausted" }
+                    }
                     let expected_sequence = scan.head_sequence + 1
                     if mutation.sequence != expected_sequence {
                         fail PersistenceError.JournalSequenceGap { expected: expected_sequence, found: mutation.sequence }
@@ -696,8 +710,15 @@ pub fn recover_journal(root: str) -> JournalScan needs { std.sys.Fs } fails { Pe
 /// writing; the file is created with a sequence-0 checkpoint when absent.
 pub fn append_record(root: str, mutation: JournalMutation) needs { std.sys.Fs } fails { PersistenceError } {
     require_bundle_root(root)?
-    validate_mutation(mutation.clone())?
     let scan = scan_journal(root)?
+    append_scanned_record(root, mutation, scan)?
+}
+
+priv fn append_scanned_record(root: str, mutation: JournalMutation, scan: JournalScan) needs { std.sys.Fs } fails { PersistenceError } {
+    validate_mutation(mutation)?
+    if scan.head_sequence == 0xffffffffffffffffu64 {
+        fail PersistenceError.InvalidRecord { detail: "journal sequence exhausted" }
+    }
     if scan.truncated_tail_bytes > 0 || scan.skipped_uncommitted_records > 0 {
         let healed = encode_journal_bytes(
             scan.checkpoint_sequence,
@@ -880,9 +901,6 @@ pub fn checkpoint_and_compact(root: str, project: freemix.model.Project, applied
         }
     }
     receipts = trim_receipts(move receipts)
-    // Save the manifest first: if this fails or crashes, the old journal still
-    // holds every acknowledged record.
-    save_project_bundle(root, project)?
     let bytes = encode_journal_bytes(
         applied_through_sequence,
         applied_revision,
@@ -891,6 +909,8 @@ pub fn checkpoint_and_compact(root: str, project: freemix.model.Project, applied
     )?
     let path = journal_path(root)
     ensure_dir(journal_directory(root))?
+    // Stage both encodings before changing either file.
+    save_project_at(root, project, applied_through_sequence)?
     write_bytes_atomic(path, bytes)?
     let removed = applied_records
     CompactionReport {
@@ -918,8 +938,12 @@ priv fn index_of_record(records: [JournalMutation], sequence: u64) -> Option<u64
 /// during recovery; irreversible outcomes are retained for idempotent replay
 /// and listed separately, never fired again.
 pub fn recover_bundle(root: str) -> RecoveredState needs { std.sys.Fs } fails { PersistenceError } {
-    let project = load_project_bundle(root)?
+    let manifest = load_manifest(root)?
     let scan = recover_journal(root)?
+    if manifest.applied_sequence > scan.head_sequence {
+        fail PersistenceError.JournalUnknownCheckpoint { sequence: manifest.applied_sequence }
+    }
+    let project = manifest.project
     let irreversible: Vec<JournalMutation> = Vec.new()
     let warnings: Vec<str> = Vec.new()
     for i in 0..scan.warnings.len() {
@@ -927,6 +951,11 @@ pub fn recover_bundle(root: str) -> RecoveredState needs { std.sys.Fs } fails { 
     }
     for i in 0..scan.records.len() {
         let record = scan.records[i]
+        if record.sequence > manifest.applied_sequence {
+            if record.project_delta is .Some(delta) {
+                project = apply_project_delta(project, delta)?
+            }
+        }
         if record.effect is JournalEffect.IrreversibleActionOutcome {
             irreversible.push(record.clone())
         }

@@ -52,6 +52,63 @@ priv fn pc_new_project() -> freemix.model.Project fails { freemix.model.ModelErr
     base
 }
 
+priv layer RefuseCompaction: freemix.persistence.ProjectPersistence needs { freemix.persistence.ProjectPersistence } {
+    fn checkpoint(root: str, project: freemix.model.Project, applied_through_sequence: u64) -> freemix.persistence.CompactionReport fails { freemix.persistence.PersistenceError } {
+        fail freemix.persistence.PersistenceError.InvalidRecord { detail: "injected compaction failure" }
+    }
+    ..
+}
+
+test "persistence: uncheckpointed accepted edits recover real state and replay receipts exactly once" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "uncheckpointed.freemix"
+            let config = pc_config(root).with_checkpoint_cadence(0, 0)
+            let core = ControlCore.demo(config)
+            let _ = save_control_project(mut core)?
+            let preview = pc_cmd("p1", "preview", .SelectPreview { input: pc_id(4) })
+            let cut = pc_cmd("c1", "cut", .Cut)
+            let rename = pc_cmd("r1", "rename", .RenameInput { input: pc_id(4), name: "Cámara 🎙" })
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), preview, 4)?) == 1
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Operator), cut, 5)?) == 2
+            assert pc_accepted_revision(control_submit_at(mut core, pc_caller(.Admin), rename, 6)?) == 3
+            assert freemix.persistence.scan_journal(root)?.checkpoint_revision == 0
+            let restored = recover_control_core(config, root)?
+            assert restored.revision() == 3
+            assert restored.snapshot().desired_program == pc_id(4)
+            assert restored.snapshot().desired_preview == pc_id(1)
+            assert restored.snapshot().inputs[3].name == "Cámara 🎙"
+            assert pc_accepted_revision(control_submit_at(mut restored, pc_caller(.Operator), cut, 7)?) == 2
+            assert restored.revision() == 3 && restored.journal_sequence == 3
+            assert restored.snapshot().desired_program == pc_id(4)
+        }
+    }
+}
+
+test "persistence: failed compaction after successful append does not split disk and live revisions" {
+    provide { std.sys.MemFs } {
+        provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            let root = "failed-checkpoint.freemix"
+            let config = pc_config(root).with_checkpoint_cadence(1, 0)
+            let core = ControlCore.demo(config)
+            let _ = save_control_project(mut core)?
+            provide { RefuseCompaction } {
+                let result = control_submit_at(mut core, pc_caller(.Operator), pc_cmd("c1", "k1", .Cut), 10)?
+                assert pc_accepted_revision(result) == 1
+                assert core.revision() == 1 && core.checkpoint_error.is_some()
+                assert core.commits_since_checkpoint == 1
+            }
+            let restart = recover_control_core(config, root)?
+            assert restart.snapshot().desired_program == core.snapshot().desired_program
+            assert restart.revision() == core.revision()
+            let result = control_submit_at(mut core, pc_caller(.Operator), pc_cmd("c2", "k2", .Cut), 11)?
+            assert pc_accepted_revision(result) == 2
+            assert core.checkpoint_error.is_none() && core.commits_since_checkpoint == 0
+            assert freemix.persistence.scan_journal(root)?.checkpoint_revision == 2
+        }
+    }
+}
+
 test "persistence: restart preserves state revision and finished idempotency keys" {
     provide { std.sys.MemFs } {
         provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
