@@ -4,11 +4,16 @@ namespace freemix.presenter
 pub const RECONCILE_MS: u64 = 500
 pub const STALE_MS: u64 = 1_000
 
-/// Fullscreen outputs. Call every operation on the process main thread. Nothing is
-/// opened until `start`, which only the host's own command line should reach.
+/// Fullscreen outputs. Call every operation on the process main thread. Only
+/// the host's own command line may initiate `start` or `enable`.
 pub service Presenter default Presenter.Off {
     /// Enable one or two outputs. Also restarts after `shutdown` or a failed start.
     fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { PresenterError }
+    /// Enable the presenter with no initial windows. The first assignment may
+    /// arrive at any time, including for the secondary slot alone.
+    fn enable() fails { PresenterError }
+    /// Apply a complete sparse assignment. Validate before detaching any window.
+    fn replace_slots(slots: DisplaySlots) fails { PresenterError }
     /// Change an output while started. A new source blanks the window until its first picture.
     fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError }
     /// Take an output off its display and drop its picture. It stays off until configured again.
@@ -32,6 +37,8 @@ pub service Presenter default Presenter.Off {
 /// For headless hosts and platforms without a presenter.
 pub layer Presenter.Off: Presenter {
     fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { PresenterError } { fail PresenterError.Unsupported }
+    fn enable() fails { PresenterError } { fail PresenterError.Unsupported }
+    fn replace_slots(slots: DisplaySlots) fails { PresenterError } { fail PresenterError.NotStarted }
     fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError } { fail PresenterError.NotStarted }
     fn revoke(output: u64) fails { PresenterError } { fail PresenterError.NotStarted }
     fn poll(now_ms: u64) -> PollReport { PollReport {} }
@@ -90,6 +97,22 @@ pub layer Presenter.Live: Presenter needs { Stage } {
     fn start(outputs: Vec<freemix.io.DisplayOutputConfig>) fails { PresenterError } {
         state.with_try(|mut c: Core| -> () { core_start(mut c, outputs)? })
     }
+    fn enable() fails { PresenterError } {
+        state.with_try(|mut c: Core| -> () { core_enable(mut c)? })
+    }
+    fn replace_slots(slots: DisplaySlots) fails { PresenterError } {
+        state.with_try(|mut c: Core| -> () {
+            if !c.started { fail PresenterError.NotStarted }
+            let all: Vec<freemix.io.DisplayOutputConfig> = []
+            for slot in slots.entries {
+                if slot is .Some(item) { all.push(item.clone()) }
+            }
+            if !all.is_empty() { let _ = check_outputs(all)? }
+            // Validate the final pair once. Two successive project edits can
+            // swap selectors between polls without an intermediate free slot.
+            for i in 0..2 { apply_slot(mut c, i, slots.entries[i]) }
+        })
+    }
     fn configure(output: u64, config: freemix.io.DisplayOutputConfig) fails { PresenterError } {
         state.with_try(|mut c: Core| -> () { core_configure(mut c, output, .Some(config.clone()))? })
     }
@@ -123,13 +146,18 @@ priv fn close_core(move state: std.sync.Mutex<Core>) needs { Stage } {
     core_stop(mut core)
 }
 
+priv fn core_enable(mut c: Core) needs { Stage } fails { PresenterError } {
+    if c.started { fail PresenterError.AlreadyStarted }
+    Stage.begin()?
+    c = new_core()
+    c.started = true
+}
+
 priv fn core_start(mut c: Core, outputs: Vec<freemix.io.DisplayOutputConfig>) needs { Stage } fails { PresenterError } {
     if c.started { fail PresenterError.AlreadyStarted }
     let set = check_outputs(outputs)?
-    Stage.begin()?
-    c = new_core()
+    core_enable(mut c)?
     c.tracker = freemix.io.DisplayOutputTracker.new(set, false)
-    c.started = true
 }
 
 priv fn core_stop(mut c: Core) needs { Stage } {
@@ -143,24 +171,30 @@ priv fn core_configure(mut c: Core, output: u64, config: Option<freemix.io.Displ
     needs { Stage } fails { PresenterError } {
     if !c.started { fail PresenterError.NotStarted }
     if output >= c.slots.len() { fail PresenterError.UnknownOutput }
-    let before = c.tracker.config(output)
     if config is .Some(next) {
         let all: Vec<freemix.io.DisplayOutputConfig> = [next.clone()]
         if c.tracker.config(1 - output) is .Some(other) { all.push(other) }
         let _ = check_outputs(all)?
     }
+    apply_slot(mut c, output, config)
+}
+
+priv fn apply_slot(mut c: Core, output: u64, config: Option<freemix.io.DisplayOutputConfig>) needs { Stage } {
+    let before = c.tracker.config(output)
     match c.tracker.configure(output, config.clone()) {
         .Unchanged => (),
         .Retargeted => {
             if before is .Some(old) && config is .Some(next) && old.source != next.source {
                 if c.slots[output].attached { Stage.blank(output) }
                 c.slots[output].shown = .None
+                c.slots[output].pts = .None
+                c.slots[output].fault = .None
             }
             // A new mode or HDR request is resolved on the next poll.
             c.due = 0
         },
         .Rebinding | .Cleared => {
-            Stage.detach(output)
+            if c.slots[output].attached { Stage.detach(output) }
             c.slots[output] = Slot {}
             c.due = 0
         },
@@ -171,7 +205,7 @@ priv fn core_poll(mut c: Core, now: u64) -> PollReport needs { Stage } {
     if !c.started { return PollReport {} }
     c.now = now
     let report = PollReport { stop_requested: Stage.pump() }
-    if now >= c.due {
+    if !c.tracker.is_empty() && now >= c.due {
         c.due = now.saturating_add(RECONCILE_MS)
         report.changes = reconcile(mut c)
     }
@@ -212,6 +246,7 @@ priv fn reconcile(mut c: Core) -> Vec<freemix.io.DisplayOutputChange> needs { St
         if c.slots[i].attached || target is .Some(_) { Stage.detach(i) }
         c.slots[i].attached = false
         c.slots[i].shown = .None
+        c.slots[i].pts = .None
     }
     changes
 }

@@ -47,6 +47,11 @@ pub struct PresenterStatus {
     pub outputs: Vec<OutputStatus> = []
 }
 
+@derive(Eq, Show)
+pub struct DisplaySlots {
+    pub entries: [Option<freemix.io.DisplayOutputConfig>; 2] = [.None, .None]
+}
+
 /// One attached window that wants pictures. Sizes are backing pixels of the display.
 @derive(Copy, Eq, Show)
 pub struct Route {
@@ -100,7 +105,27 @@ priv fn output_config(item: freemix.daemon_arguments.DisplayOutputConfig) -> fre
 }
 
 priv fn check_outputs(outputs: Vec<freemix.io.DisplayOutputConfig>) -> freemix.io.DisplayOutputSet fails { PresenterError } {
+    for c in outputs {
+        let selector_ok = match c.display {
+            .Index { index } => index <= 63,
+            .Id { id } => valid_selector_part(id.value),
+            .Name { name } => valid_selector_part(name),
+            .IdOrName { id, name } => valid_selector_part(id.value) && valid_selector_part(name),
+        }
+        let source_ok = match c.source {
+            .Output { id } => id > 0,
+            .Confidence { slot } | .Multiview { slot } => slot == 1 || slot == 2,
+            _ => true,
+        }
+        if !selector_ok || !source_ok || (c.mode is .Exact { mode } && !mode.is_valid()) {
+            fail PresenterError.InvalidOutputs
+        }
+    }
     freemix.io.DisplayOutputSet.make(outputs) catch { _ => { fail PresenterError.InvalidOutputs } }
+}
+
+priv fn valid_selector_part(s: str) -> bool {
+    !s.trim().is_empty() && (try freemix.io.validate_display_text(s)).is_ok()
 }
 
 /// Packed display-referred RGBA8 only. Nothing is converted or tone mapped here.

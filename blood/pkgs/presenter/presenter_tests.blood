@@ -143,6 +143,53 @@ test "nothing opens before start and shutdown can be retried" {
     } } }
 }
 
+test "sparse display changes and swaps retain unrelated windows and reject invalid plans before mutation" {
+    provide { FakeDesk.Memory, Stage.Fake, Presenter.Live } {
+        let slots = DisplaySlots {}
+        slots.entries[1] = .Some(program_on(1))
+        assert error_of(try Presenter.replace_slots(slots)) == .Some(.NotStarted)
+        FakeDesk.edit(.Plug(screen("a", 0)))
+        FakeDesk.edit(.Plug(screen("b", 1920)))
+        Presenter.enable()?
+        assert Presenter.poll(0).changes.is_empty() && Presenter.routes().is_empty()
+        Presenter.replace_slots(slots)?
+        let _ = Presenter.poll(1)
+        assert FakeDesk.log() == ["begin", "attach 1 b"].to_vec()
+        let frame = picture(1, 1, [31, 3, 15, 255])
+        Presenter.present(1, .Program, frame)?
+        let _ = FakeDesk.log()
+        let original = Presenter.status()
+        for bad in [program_on(1), program_on(64), freemix.io.DisplayOutputConfig.program_on(.Name { name: "" })] {
+            slots.entries[0] = .Some(bad.clone())
+            assert error_of(try Presenter.replace_slots(slots)) == .Some(.InvalidOutputs)
+            assert Presenter.status() == original && FakeDesk.log().is_empty()
+        }
+        slots.entries[0] = .Some(program_on(0))
+        Presenter.replace_slots(slots)?
+        let _ = Presenter.poll(2)
+        assert Presenter.status().outputs[1].frames == 1 && Presenter.status().outputs[1].health == .Live
+        let _ = FakeDesk.log()
+        let other = program_on(1)
+        other.source = .Preview
+        slots.entries[1] = .Some(other)
+        Presenter.replace_slots(slots)?
+        assert FakeDesk.log() == ["blank 1"].to_vec()
+        assert Presenter.status().outputs[1].last_pts_ns.is_none()
+        assert error_of(try Presenter.present(1, .Program, frame)) == .Some(.StaleRoute)
+        slots.entries = [.Some(program_on(1)), .Some(program_on(0))]
+        Presenter.replace_slots(slots)?
+        let _ = Presenter.poll(3)
+        assert FakeDesk.log() == ["detach 0", "detach 1", "attach 0 b", "attach 1 a"].to_vec()
+        Presenter.replace_slots(DisplaySlots {})?
+        assert FakeDesk.log() == ["detach 0", "detach 1"].to_vec()
+        assert Presenter.routes().is_empty() && Presenter.status().enabled
+        Presenter.replace_slots(slots)?
+        let _ = Presenter.poll(4)
+        assert Presenter.routes().len() == 2
+        Presenter.shutdown()
+    }
+}
+
 test "outputs follow hot plug, report health and never show a stale route" {
     provide { FakeDesk.Memory } { provide { Stage.Fake } { provide { Presenter.Live } {
         let frame = picture(1, 1, [1, 2, 3, 4])
