@@ -32,14 +32,14 @@ priv enum Feed {
 
 priv struct Lane {
     feed: Feed
-    minus: Option<freemix.types.InputId>
+    minus: Option<Exclusion>
     skip_fade: bool = false
     fade: Ramp = Ramp {}
     gains: Vec<Ramp>
     samples: Vec<f32>
 }
 
-priv fn make_lane(feed: Feed, minus: Option<freemix.types.InputId>, n: u64) -> Lane {
+priv fn make_lane(feed: Feed, minus: Option<Exclusion>, n: u64) -> Lane {
     Lane { feed, minus, gains: Vec.filled(STRIPS, NOTHING), samples: zeros(n) }
 }
 
@@ -205,8 +205,8 @@ priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowStat
             }
         }
     }
-    if lane.minus is .Some(id) {
-        for k in 0..channels.len() { if channels[k].heard == id { lane.gains[k] = NOTHING } }
+    for k in 0..channels.len() {
+        if excludes(lane.minus, channels[k].heard, channels[k].patch.reads) { lane.gains[k] = NOTHING }
     }
 }
 

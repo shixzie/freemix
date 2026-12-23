@@ -1,0 +1,231 @@
+namespace freemix.live_audio
+
+// Every strip is stereo. A source block carries the device's own channels,
+// and each strip reads its two sides out of them before its delay, DSP and
+// fader. The device's block is never altered, so one device can feed several
+// alias strips, each with its own patch.
+//
+// A project has no field for this yet: the owner passes the patches in.
+
+/// The most channels one source block can carry.
+pub const MAX_CHANNELS: u64 = freemix.audio.EMBEDDED_AUDIO_MAX_CHANNELS
+/// Largest crosspoint coefficient, about +12 dB. Negative values invert.
+pub const MAX_PATCH_GAIN: f32 = 4.0
+pub const MAX_PATCHES: u64 = 256
+
+priv const EVERY_CHANNEL: u64 = 0xffff
+priv const MINUS_3_DB: f32 = 0.70710677
+
+/// Which device channels one strip hears. `input` names a concrete input or
+/// an alias; an alias without a patch uses the one of the input it hears.
+/// Route sources are zero-based channels, destination 0 is left and 1 right.
+/// Unrouted channels are dropped, and a side without routes is silent.
+/// A patch for an input that is not in the show waits for it.
+pub struct ChannelPatch {
+    pub input: freemix.types.InputId
+    /// The device's exact channel count. Other blocks are refused.
+    pub channels: u64
+    pub routes: Vec<freemix.audio.EmbeddedChannelRoute>
+}
+
+/// Two zero-based device channels at unity. Name one twice for a mono source.
+pub fn ChannelPatch.pair(input: freemix.types.InputId, channels: u64, left: u64, right: u64) -> ChannelPatch {
+    ChannelPatch { input, channels, routes: [
+        freemix.audio.EmbeddedChannelRoute { source: left, destination: 0, coefficient: 1.0 },
+        freemix.audio.EmbeddedChannelRoute { source: right, destination: 1, coefficient: 1.0 },
+    ].to_vec() }
+}
+
+/// One AES3 pair of a 16-channel embedded SDI or HDMI stream.
+pub fn ChannelPatch.embedded(input: freemix.types.InputId, pair: freemix.audio.EmbeddedAudioPair) -> ChannelPatch {
+    ChannelPatch.pair(input, freemix.audio.EMBEDDED_AUDIO_CHANNELS, pair.left_index(), pair.right_index())
+}
+
+/// The downmix an unpatched block of this layout gets, as an editable patch.
+pub fn ChannelPatch.downmix(input: freemix.types.InputId, layout: freemix.types.ChannelLayout)
+    -> ChannelPatch fails { RenderError } {
+    if layout is .Custom { fail RenderError.Patch { input } }
+    let channels = layout.channels()
+    let gains = layout_gains(layout, channels)
+    let routes: Vec<freemix.audio.EmbeddedChannelRoute> = []
+    for i in 0..32 {
+        if gains[i] == 0.0 { continue }
+        routes.push(freemix.audio.EmbeddedChannelRoute { source: i % 16, destination: i / 16, coefficient: gains[i] })
+    }
+    ChannelPatch { input, channels, routes }
+}
+
+/// A patch prepared for one strip: left coefficients, then right.
+@derive(Copy)
+priv struct Patch {
+    /// Zero without a patch: the block's own layout decides.
+    channels: u64 = 0
+    gains: [f32; 32] = [0.0; 32]
+    /// Bit per device channel this strip can hear.
+    reads: u64 = EVERY_CHANNEL
+}
+
+/// What a mix-minus output must not hear: channels of a physical source.
+@derive(Copy, Eq)
+priv struct Exclusion {
+    input: freemix.types.InputId
+    channels: u64
+}
+
+priv fn excludes(minus: Option<Exclusion>, heard: freemix.types.InputId, reads: u64) -> bool {
+    minus is .Some(x) && x.input == heard && (x.channels & reads) != 0
+}
+
+// Front pair at unity, centre and surrounds at -3 dB, no LFE (BS.775). The
+// sum is not scaled down; the float mixer and its limiters have the headroom.
+// Channel order is L R C LFE then the surround pairs.
+priv fn layout_gains(layout: freemix.types.ChannelLayout, channels: u64) -> [f32; 32] {
+    let g = [0.0f32; 32]
+    g[0] = 1.0
+    if channels < 2 {
+        g[16] = 1.0
+        return g
+    }
+    g[17] = 1.0
+    match layout {
+        .Quad => {
+            g[2] = MINUS_3_DB
+            g[19] = MINUS_3_DB
+        }
+        .FiveOne | .SevenOne => {
+            g[2] = MINUS_3_DB
+            g[18] = MINUS_3_DB
+            let c = 4u64
+            while c < channels {
+                g[c] = MINUS_3_DB
+                g[17 + c] = MINUS_3_DB
+                c += 2
+            }
+        }
+        _ => {}
+    }
+    g
+}
+
+priv fn block_gains(patch: Patch, block: SourceBlock) -> [f32; 32] {
+    if patch.channels != 0 { patch.gains } else { layout_gains(block.layout ?? .Custom, block.channels) }
+}
+
+priv fn check_patches(patches: [ChannelPatch]) fails { RenderError } {
+    if patches.len() > MAX_PATCHES { fail RenderError.Capacity }
+    for i in 0..patches.len() {
+        let input = patches[i].input
+        for j in 0..i { if patches[j].input == input { fail RenderError.Patch { input } } }
+        if patches[i].routes.len() > 2 * MAX_CHANNELS { fail RenderError.Patch { input } }
+        // Rejects bad counts, unknown channels and repeated crosspoints.
+        if (try freemix.audio.EmbeddedChannelMapping.new(patches[i].channels, 2, patches[i].routes)).is_err() {
+            fail RenderError.Patch { input }
+        }
+        for r in patches[i].routes {
+            if std.f32.abs(r.coefficient) > MAX_PATCH_GAIN { fail RenderError.Patch { input } }
+        }
+    }
+}
+
+// Generators have no device channels. Such an input counts as one source, or
+// a patched alias of it would leak its tone into a mix-minus.
+priv fn patch_for(patches: [ChannelPatch], id: freemix.types.InputId, heard: freemix.types.InputId, tone: u64) -> Patch {
+    let at: Option<u64> = .None
+    for i in 0..patches.len() {
+        if patches[i].input == id || (patches[i].input == heard && at.is_none()) { at = .Some(i) }
+    }
+    let .Some(i) = at else { return Patch {} }
+    let result = Patch { channels: patches[i].channels, reads: 0 }
+    for r in patches[i].routes {
+        if r.coefficient == 0.0 { continue }
+        result.gains[r.destination * 16 + r.source] = r.coefficient
+        result.reads = result.reads | (1u64 << r.source)
+    }
+    if tone != 0 { result.reads = EVERY_CHANNEL }
+    result
+}
+
+priv fn same_patches(a: [ChannelPatch], b: [ChannelPatch]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].input != b[i].input || a[i].channels != b[i].channels || a[i].routes.len() != b[i].routes.len() { return false }
+        for j in 0..a[i].routes.len() {
+            let x = a[i].routes[j]
+            let y = b[i].routes[j]
+            if x.source != y.source || x.destination != y.destination || x.coefficient != y.coefficient { return false }
+        }
+    }
+    true
+}
+
+/// Interleaved device channels to one strip's stereo. Sums in channel order,
+/// so the order of a patch's routes cannot change the result.
+@budget(max_heap_allocs: 0)
+priv fn patch_block(gains: [f32; 32], src: [f32], channels: u64, mut dst: [f32]) {
+    for i in 0..dst.len() { dst[i] = 0.0 }
+    for side in 0..2 {
+        for c in 0..channels {
+            let g = gains[side * 16 + c]
+            if g == 0.0 { continue }
+            for f in 0..dst.len() / 2 { dst[2*f + side] += src[f * channels + c] * g }
+        }
+    }
+}
+
+priv fn well_formed(a: LiveAudio, block: SourceBlock, row: u64) -> bool {
+    if block.channels == 0 || block.channels > MAX_CHANNELS ||
+        block.samples.len() != a.next_frames() * block.channels { return false }
+    if block.layout is .Some(layout) && !(layout is .Custom) && layout.channels() != block.channels { return false }
+    for ch in a.channels {
+        if ch.source == row && ch.patch.channels != 0 && ch.patch.channels != block.channels { return false }
+    }
+    true
+}
+
+/// Refuse exactly what `render` would refuse about this block. `render` drops
+/// the whole tick, so check each device's block first and leave a bad one out:
+/// that device falls silent and the rest of the show keeps its sound.
+pub fn LiveAudio.check_block(a: LiveAudio, block: SourceBlock) fails { RenderError } {
+    let _ = block_row(a, block)?
+}
+
+priv fn block_row(a: LiveAudio, block: SourceBlock) -> u64 fails { RenderError } {
+    let input = block.input
+    let k: u64 = 0
+    while k < a.channels.len() && a.channels[k].id != input { k += 1 }
+    // An alias has no provider; its block would be a second acquisition.
+    if k == a.channels.len() || a.channels[k].source != k || !well_formed(a, block, k) { fail RenderError.Source { input } }
+    for v in block.samples {
+        if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE { fail RenderError.Source { input } }
+    }
+    k
+}
+
+/// Call with `reconcile_outputs`, just before `render`. No allocation for
+/// unchanged patches. A gain edit keeps a strip's delay line and filters; a
+/// strip that changes channels restarts them, so none of its old channels
+/// come out later. Refuses with Topology, changing nothing, when the edit
+/// alters what a mix-minus output excludes: use `rebuild_patched`.
+pub fn LiveAudio.reconcile_patches(mut a: LiveAudio, patches: [ChannelPatch]) fails { RenderError } {
+    if same_patches(a.patches, patches) { return }
+    check_patches(patches)?
+    let next: Vec<Patch> = []
+    let fresh: Vec<Option<(freemix.audio.SampleDelay, Processor)>> = []
+    for ch in a.channels {
+        let patch = patch_for(patches, ch.id, ch.heard, ch.tone)
+        if patch.reads == ch.patch.reads { fresh.push(.None) }
+        else {
+            if (a.layout.minus.any { m => m.input == ch.id }) { fail RenderError.Topology }
+            fresh.push(.Some((delay(ch.alignment.delay_frames)?, prepare(effective(ch.dsp, ch.controls), ch.plugins)?)))
+        }
+        next.push(patch)
+    }
+    for k in 0..next.len() {
+        a.channels[k].patch = next[k]
+        if fresh[k].take() is .Some((alignment, processor)) {
+            a.channels[k].alignment = move alignment
+            a.channels[k].processor = move processor
+        }
+    }
+    a.patches = patches.to_vec()
+}

@@ -14,12 +14,17 @@ pub enum RenderError {
     Dsp
     Loudness
     Source { input: freemix.types.InputId }
+    Patch { input: freemix.types.InputId }
 }
 
-/// Exactly next_frames() stereo frames at 48 kHz; no implicit resampling.
+/// Exactly next_frames() interleaved frames at 48 kHz; no implicit resampling.
+/// A strip without a ChannelPatch downmixes a stated layout, plays mono on
+/// both sides, and otherwise takes the first two channels.
 pub struct SourceBlock {
     pub input: freemix.types.InputId
     pub samples: Vec<f32>
+    pub channels: u64 = 2
+    pub layout: Option<freemix.types.ChannelLayout> = .None
 }
 
 @derive(Copy, Show)
@@ -45,6 +50,7 @@ priv struct Channel {
     heard: freemix.types.InputId
     source: u64
     source_generation: u64
+    patch: Patch
     tone: u64
     group_gain: f32
     group_mute: bool
@@ -59,7 +65,7 @@ priv struct Channel {
 }
 
 priv struct Mix {
-    minus: Option<freemix.types.InputId>
+    minus: Option<Exclusion>
     samples: Vec<f32>
     processors: Vec<Processor>
     previous: Vec<BankSound> = []
@@ -108,6 +114,7 @@ pub struct LiveAudio {
     position: u64
     length: u64
     channels: Vec<Channel>
+    patches: Vec<ChannelPatch>
     mixes: Vec<Mix>
     destinations: Vec<Destination>
     layout: OutputLayout
@@ -145,7 +152,7 @@ priv fn linear(db: i64) -> f32 {
     else { freemix.audio.db_to_linear(db) }
 }
 
-priv fn make_mix(p: freemix.model.Project, n: u64, minus: Option<freemix.types.InputId>) -> Mix fails { RenderError } {
+priv fn make_mix(p: freemix.model.Project, n: u64, minus: Option<Exclusion>) -> Mix fails { RenderError } {
     let processors: Vec<Processor> = Vec.with_capacity(8)
     processors.push(prepare(p.master_audio_dsp, p.master_audio_plugins)?)
     for bus in p.aux_buses.buses { processors.push(prepare(bus.dsp, freemix.model.PluginChain {})?) }
@@ -173,7 +180,7 @@ priv fn effective(saved: freemix.model.StripDsp, live: freemix.engine.EngineStri
     d
 }
 
-priv fn make_channel(p: freemix.model.Project, show: freemix.engine.ShowState, i: u64) -> Channel fails { RenderError } {
+priv fn make_channel(p: freemix.model.Project, show: freemix.engine.ShowState, patches: [ChannelPatch], i: u64) -> Channel fails { RenderError } {
     let row = show.inputs[i]
     let .Some(tap) = sound_source(show, i) else { fail RenderError.Source { input: row.id } }
     let heard = show.inputs[tap.row].id
@@ -211,7 +218,8 @@ priv fn make_channel(p: freemix.model.Project, show: freemix.engine.ShowState, i
     let processor = prepare(effective(dsp, controls), plugins)?
     Channel {
         id: row.id, generation: row.generation, heard, source: tap.row,
-        source_generation: show.inputs[tap.row].generation, tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
+        source_generation: show.inputs[tap.row].generation,
+        patch: patch_for(patches, row.id, heard, tone), tone, group_gain, group_mute, group_solo, dsp, plugins, controls, processor,
         alignment: delay(row.strip.delay_samples.to_u64())?, meter: freemix.audio.MeterState.new()
     }
 }
@@ -275,12 +283,19 @@ priv fn video_feed(source: freemix.model.LogicalOutputSource) -> Option<Feed> {
 /// separate DSP histories, so nonlinear stages never hear the excluded strip.
 /// Excluding any strip excludes its physical source: the concrete input, all of
 /// its aliases and its Stinger clip, or a guest would still hear themselves.
+/// Strips patched to entirely different channels of that device are kept.
 ///
 /// An enabled logical output's audio map replaces audio_source. Master and
 /// Bus fade with Program; an explicit aux assignment still replaces Master.
 /// FollowVideo carries Master for Program and mix 1, the post-fader strips a
 /// secondary mix, Preview or input shows, and silence for a multiview.
 pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -> LiveAudio fails { RenderError } {
+    LiveAudio.new_patched(p, show, [])?
+}
+
+pub fn LiveAudio.new_patched(p: freemix.model.Project, show: freemix.engine.ShowState, patches: [ChannelPatch])
+    -> LiveAudio fails { RenderError } {
+    check_patches(patches)?
     let rate = show.frame_rate
     if rate.num == 0 || rate.den == 0 || rate.num > 1_000_000_000 || rate.den > 1_000_000_000
         || RATE * rate.den < rate.num || RATE * rate.den > MAX_FRAMES * rate.num { fail RenderError.Rate }
@@ -295,7 +310,7 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
     let channels: Vec<Channel> = Vec.with_capacity(show.inputs.len())
     for i in 0..show.inputs.len() {
         for ch in channels { if ch.id == show.inputs[i].id { fail RenderError.Topology } }
-        channels.push(make_channel(p, show, i)?)
+        channels.push(make_channel(p, show, patches, i)?)
     }
     let graph = freemix.audio.BusReturnGraph.new()
     let .Some(order) = graph.topological_order() else { fail RenderError.Routing }
@@ -305,7 +320,7 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
     // FollowVideo edit. Reverting to Master must not restart these filters.
     for a in p.output_mix_minus {
         if !(channels.any { ch => ch.id == a.input }) { fail RenderError.Routing }
-        let source = physical(channels, a.input)
+        let source = exclusion(channels, a.input)
         if !(mixes.any { m => m.minus == .Some(source) }) {
             mixes.push(make_mix(p, n, .Some(source))?)
         }
@@ -319,7 +334,7 @@ pub fn LiveAudio.new(p: freemix.model.Project, show: freemix.engine.ShowState) -
     }
     let loudness = try { freemix.audio.LoudnessMeter.new(RATE, .Stereo, 2)? } catch { _ => fail RenderError.Loudness }
     LiveAudio {
-        rate, remainder: 0, position: 0, length: 0, channels, mixes, destinations, lanes, output_lanes,
+        rate, remainder: 0, position: 0, length: 0, channels, patches: patches.to_vec(), mixes, destinations, lanes, output_lanes,
         layout: layout(p), project, bank: make_bank(show), fade: Ramp {}, program: zeros(n), order,
         routes: graph.routes(), gains, meters: [freemix.audio.MeterState.new(); 8], loudness,
         solo: p.audio_solo_mode, afv: p.automix.enabled && p.automix.master_afv,
@@ -368,11 +383,11 @@ priv fn output_plan(p: freemix.model.Project, project: ProjectGraph, mixes: [Mix
                 node = .None
             }
         }
-        let minus: Option<freemix.types.InputId> = .None
+        let minus: Option<Exclusion> = .None
         for a in p.output_mix_minus {
             if a.output == output.id {
                 if minus is .Some(_) { fail RenderError.Routing }
-                minus = .Some(physical(channels, a.input))
+                minus = .Some(exclusion(channels, a.input))
             }
         }
         let excluded = p.fade_to_black_excluded_outputs.contains(output.id)
@@ -432,7 +447,13 @@ pub fn LiveAudio.matches_inputs(a: LiveAudio, show: freemix.engine.ShowState) ->
 /// Encoder queues that straddle the edit retain sample-exact A/V alignment.
 pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState)
     -> LiveAudio fails { RenderError } {
-    let next = LiveAudio.new(p, show)?
+    a.rebuild_patched(p, show, a.patches)?
+}
+
+/// `rebuild` keeps the current channel patches; this replaces them.
+pub fn LiveAudio.rebuild_patched(a: LiveAudio, p: freemix.model.Project, show: freemix.engine.ShowState,
+    patches: [ChannelPatch]) -> LiveAudio fails { RenderError } {
+    let next = LiveAudio.new_patched(p, show, patches)?
     next.order = a.order.clone()
     next.routes = a.routes.clone()
     if a.rate == next.rate {
@@ -447,13 +468,15 @@ pub fn LiveAudio.rebuild(a: LiveAudio, p: freemix.model.Project, show: freemix.e
                 // Queued samples belong to the take that was heard.
                 if ch.heard != old.heard ||
                     ch.source_generation != old.source_generation { continue }
+                ch.meter = old.meter
+                // Nor may a repatched strip play its former channels.
+                if ch.patch.reads != old.patch.reads { break }
                 if ch.alignment.delay_frames == old.alignment.delay_frames {
                     ch.alignment = old.alignment.clone()
                 }
                 if ch.controls == old.controls && ch.dsp == old.dsp && ch.plugins == old.plugins {
                     ch.processor = old.processor.clone()
                 }
-                ch.meter = old.meter
                 break
             }
         }

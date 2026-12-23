@@ -39,7 +39,7 @@ priv fn same_source(ch: Channel, show: freemix.engine.ShowState, i: u64) -> bool
 }
 
 /// Mix-minus works on what is heard, not on the strip that was named.
-priv fn physical(channels: [Channel], id: freemix.types.InputId) -> freemix.types.InputId {
-    for ch in channels { if ch.id == id { return ch.heard } }
-    id
+priv fn exclusion(channels: [Channel], id: freemix.types.InputId) -> Exclusion {
+    for ch in channels { if ch.id == id { return Exclusion { input: ch.heard, channels: ch.patch.reads } } }
+    Exclusion { input: id, channels: EVERY_CHANNEL }
 }

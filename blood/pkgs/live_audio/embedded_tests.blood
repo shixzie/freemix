@@ -1,0 +1,329 @@
+namespace freemix.live_audio
+
+/// Channel c of a device block holds levels[c] throughout.
+priv fn device(id: u64, levels: [f32], frames: u64 = 4) -> SourceBlock {
+    let samples: Vec<f32> = []
+    for _ in 0..frames { for v in levels { samples.push(v) } }
+    SourceBlock { input: iid(id), samples, channels: levels.len() }
+}
+
+/// Sixteen channels, each at a distinct exact level.
+priv fn sixteen() -> SourceBlock {
+    let levels: Vec<f32> = []
+    for c in 1..=16 { levels.push(c.to_f32() / 64.0) }
+    device(1, levels)
+}
+
+priv fn level(channel: u64) -> f32 { (channel + 1).to_f32() / 64.0 }
+
+/// Input 1 with aliases 30 and 31; pre-fader aux 1, 2 and 3 tap one strip each.
+priv fn desk() -> freemix.engine.ShowState {
+    let show = alias_show()
+    let bus = 0u64
+    for id in [1u64, 30, 31] {
+        show.inputs[row_of(show, id)].strip.aux_sends[bus] =
+            freemix.engine.EngineStripSend { enabled: true, pre_fader: true }
+        bus += 1
+    }
+    show
+}
+
+priv fn three_pairs() -> Vec<ChannelPatch> {
+    [ChannelPatch.pair(iid(1), 16, 0, 1), ChannelPatch.pair(iid(30), 16, 14, 15), ChannelPatch.pair(iid(31), 16, 6, 6)].to_vec()
+}
+
+priv fn aux_is(a: LiveAudio, bus: u64, l: f32, r: f32) -> bool {
+    let .Some(xs) = a.aux(bus) else { return false }
+    for f in 0..xs.len() / 2 { if !near(xs[2*f], l) || !near(xs[2*f+1], r) { return false } }
+    !xs.is_empty()
+}
+
+test "embedded live: one 16-channel block fans out to independently patched pre-fader strips" {
+    let show = desk()
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, three_pairs())?
+    for row in mut show.inputs { row.strip.gain_millidb = -96000 }
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 1, level(0), level(1)) && aux_is(a, 2, level(14), level(15)) && aux_is(a, 3, level(6), level(6))
+    // Muting one strip leaves the others of the same device alone.
+    show.inputs[row_of(show, 30)].strip.muted = true
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 1, level(0), level(1)) && aux_is(a, 2, 0.0, 0.0) && aux_is(a, 3, level(6), level(6))
+}
+
+test "embedded live: matrix routes sum, invert and drop, and their order does not matter" {
+    let show = desk()
+    let routes = [
+        freemix.audio.EmbeddedChannelRoute { source: 2, destination: 0, coefficient: 0.5 },
+        freemix.audio.EmbeddedChannelRoute { source: 0, destination: 1, coefficient: -1.0 },
+        freemix.audio.EmbeddedChannelRoute { source: 0, destination: 0, coefficient: 1.0 },
+        freemix.audio.EmbeddedChannelRoute { source: 1, destination: 0, coefficient: 0.1 },
+    ].to_vec()
+    let block = device(1, [0.3, 0.7, 0.9, 0.8])
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, [ChannelPatch { input: iid(1), channels: 4, routes: routes.clone() }])?
+    let _ = a.render(show, [block.clone()])?
+    assert aux_is(a, 1, 0.82, -0.3)
+    // An alias without its own patch follows the device's.
+    assert aux_is(a, 2, 0.82, -0.3)
+    let first = a.master().to_vec()
+    routes.reverse()
+    let b = LiveAudio.new_patched(freemix.model.Project {}, show, [ChannelPatch { input: iid(1), channels: 4, routes }])?
+    let _ = b.render(show, [block.clone()])?
+    assert b.master().to_vec() == first
+}
+
+test "embedded live: unpatched blocks keep stereo, spread mono, downmix stated layouts and else take the first pair" {
+    let show = desk()
+    let a = LiveAudio.new(freemix.model.Project {}, show)?
+    let _ = a.render(show, [device(1, [0.25, 0.5])])?
+    assert aux_is(a, 1, 0.25, 0.5)
+    let _ = a.render(show, [device(1, [0.25])])?
+    assert aux_is(a, 1, 0.25, 0.25)
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 1, level(0), level(1))
+    let h: f32 = 0.70710677
+    let six = device(1, [0.1, 0.2, 0.3, 0.9, 0.4, 0.5])
+    six.layout = .Some(.FiveOne)
+    let _ = a.render(show, [six.clone()])?
+    assert aux_is(a, 1, 0.1 + h * 0.7, 0.2 + h * 0.8)
+    let eight = device(1, [0.1, 0.2, 0.3, 0.9, 0.4, 0.5, 0.05, 0.15])
+    eight.layout = .Some(.SevenOne)
+    let _ = a.render(show, [eight])?
+    assert aux_is(a, 1, 0.1 + h * 0.75, 0.2 + h * 0.95)
+    let quad = device(1, [0.1, 0.2, 0.3, 0.4])
+    quad.layout = .Some(.Quad)
+    let _ = a.render(show, [quad])?
+    assert aux_is(a, 1, 0.1 + h * 0.3, 0.2 + h * 0.4)
+    // The editable form of a downmix is the same matrix.
+    let b = LiveAudio.new_patched(freemix.model.Project {}, show, [ChannelPatch.downmix(iid(1), .FiveOne)?])?
+    six.layout = .None
+    let _ = b.render(show, [six.clone()])?
+    assert aux_is(b, 1, 0.1 + h * 0.7, 0.2 + h * 0.8)
+    assert (try ChannelPatch.downmix(iid(1), .Custom)) is .Err(.Patch { .. })
+}
+
+test "embedded live: an AES pair patch reads its group's slots" {
+    let show = desk()
+    let pair = freemix.audio.EmbeddedAudioPair.new(3, 2)?
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, [ChannelPatch.embedded(iid(1), pair)])?
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 1, level(10), level(11))
+}
+
+test "embedded live: malformed blocks are refused before the clock or any delay moves" {
+    let show = desk()
+    show.inputs[0].strip.delay_samples = 4
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, three_pairs())?
+    let _ = a.render(show, [sixteen()])?
+    let none = SourceBlock { input: iid(1), samples: [], channels: 0 }
+    let wide = SourceBlock { input: iid(1), samples: Vec.filled(17 * 4, 0.0f32), channels: 17 }
+    let huge = SourceBlock { input: iid(1), samples: [], channels: std.u64.MAX }
+    let short = sixteen()
+    let _ = short.samples.pop()?
+    let nan = sixteen()
+    nan.samples[63] = std.f32.from_bits(0x7fc00000)
+    let loud = sixteen()
+    loud.samples[9] = 1025.0
+    let layout = sixteen()
+    layout.layout = .Some(.FiveOne)
+    // Stereo is well formed, but this device is patched as sixteen channels.
+    let bad = [none, wide, huge, short, nan, loud, layout, device(1, [0.5, 0.5]), device(30, [0.5, 0.5]), device(99, [0.5, 0.5])]
+    for block in bad {
+        assert (try a.check_block(block)) is .Err(.Source { .. })
+        assert (try a.render(show, [block.clone()])) is .Err(.Source { .. })
+    }
+    assert (try a.render(show, [sixteen(), sixteen()])) is .Err(.Source { .. })
+    a.check_block(sixteen())?
+    assert a.render(show, [])?.first_sample == 4
+    assert aux_is(a, 1, level(0), level(1))
+}
+
+test "embedded live: bad patches are refused and leave the running mixer alone" {
+    let show = desk()
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, three_pairs())?
+    let _ = a.render(show, [sixteen()])?
+    let loud = ChannelPatch.pair(iid(1), 2, 0, 1)
+    loud.routes[0].coefficient = 4.5
+    let nan = ChannelPatch.pair(iid(1), 2, 0, 1)
+    nan.routes[1].coefficient = std.f32.from_bits(0x7fc00000)
+    let twice = ChannelPatch.pair(iid(1), 2, 0, 1)
+    twice.routes[1].destination = 0
+    twice.routes[1].source = 0
+    let side = ChannelPatch.pair(iid(1), 2, 0, 1)
+    side.routes[0].destination = 2
+    for patch in [loud, nan, twice, side, ChannelPatch.pair(iid(1), 0, 0, 0), ChannelPatch.pair(iid(1), 17, 0, 1), ChannelPatch.pair(iid(1), 2, 0, 2)] {
+        assert (try LiveAudio.new_patched(freemix.model.Project {}, show, [patch.clone()])) is .Err(.Patch { .. })
+        assert (try a.reconcile_patches([patch.clone()])) is .Err(.Patch { .. })
+    }
+    assert (try a.reconcile_patches([ChannelPatch.pair(iid(1), 2, 0, 1), ChannelPatch.pair(iid(1), 2, 1, 0)])) is .Err(.Patch { .. })
+    let many: Vec<ChannelPatch> = []
+    for i in 0..257 { many.push(ChannelPatch.pair(iid(i + 1000), 2, 0, 1)) }
+    assert (try a.reconcile_patches(many)) is .Err(.Capacity)
+    assert a.render(show, [sixteen()])?.first_sample == 4
+    assert aux_is(a, 2, level(14), level(15))
+}
+
+test "embedded live: a multichannel stream follows the fractional block clock" {
+    let show = desk()
+    show.frame_rate = freemix.types.FPS_2997
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, [ChannelPatch.pair(iid(1), 16, 5, 9)])?
+    let position = 0u64
+    for _ in 0..10 {
+        let frames = a.next_frames()
+        // Channels 5 and 9 carry the absolute sample number, up and down.
+        let block = SourceBlock { input: iid(1), samples: Vec.filled(frames * 16, 0.75f32), channels: 16 }
+        for f in 0..frames {
+            block.samples[f * 16 + 5] = (position + f).to_f32() / 65536.0
+            block.samples[f * 16 + 9] = -(position + f).to_f32() / 65536.0
+        }
+        let report = a.render(show, [block.clone()])?
+        assert report.first_sample == position && report.frames == frames
+        assert a.aux(1) is .Some(xs) && xs.len() == 2 * frames
+        if a.aux(1) is .Some(xs) {
+            for f in 0..frames {
+                assert xs[2*f] == (position + f).to_f32() / 65536.0 && xs[2*f+1] == -xs[2*f]
+            }
+        }
+        position += frames
+    }
+    assert position == 16016
+}
+
+test "embedded live: a strip limiter holds a hot downmix and touches no other channel of the device" {
+    let show = desk()
+    let p = freemix.model.Project {}
+    let strip = freemix.model.InputAudioStrip {}
+    strip.dsp.limiter.enabled = true
+    strip.dsp.limiter.ceiling_millidb = -6000
+    p.input_audio_strips.push(strip)
+    let a = LiveAudio.new_patched(p, show, [ChannelPatch.downmix(iid(1), .FiveOne)?, ChannelPatch.pair(iid(30), 6, 4, 5)])?
+    let _ = a.render(show, [device(1, [1.0, 1.0, 1.0, 1.0, 0.9, 0.8])])?
+    let ceiling = freemix.audio.db_to_linear(-6000) + 0.0001
+    assert a.aux(1) is .Some(hot) && stereo_peaks(hot).left <= ceiling && stereo_peaks(hot).right <= ceiling
+    assert a.aux(1) is .Some(held) && stereo_peaks(held).left > 0.3
+    assert aux_is(a, 2, 0.9, 0.8)
+}
+
+test "embedded live: pausing one strip holds only its channels and delay" {
+    let show = desk()
+    show.inputs[row_of(show, 30)].strip.delay_samples = 4
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, three_pairs())?
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 2, 0.0, 0.0)
+    show.inputs[row_of(show, 30)].lifecycle.paused = true
+    let silent = SourceBlock { input: iid(1), samples: Vec.filled(64, 0.0f32), channels: 16 }
+    let _ = a.render(show, [silent])?
+    assert aux_is(a, 1, 0.0, 0.0) && aux_is(a, 2, 0.0, 0.0)
+    show.inputs[row_of(show, 30)].lifecycle.paused = false
+    show.inputs[row_of(show, 1)].lifecycle.paused = true
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 1, 0.0, 0.0) && aux_is(a, 2, level(14), level(15)) && aux_is(a, 3, level(6), level(6))
+}
+
+/// Outputs 1 to 3 carry aux-free Master, each without one named strip.
+priv fn ifb(named: [u64]) -> freemix.model.Project {
+    let p = freemix.model.Project {}
+    for i in 0..named.len() {
+        p.outputs.push(freemix.model.Output { id: oid(i + 1) })
+        p.output_mix_minus.push(freemix.model.OutputMixMinus { output: oid(i + 1), input: iid(named[i]) })
+    }
+    p
+}
+
+test "embedded live: mix-minus removes a guest's channels and keeps the other guests on that device" {
+    let show = desk()
+    let patches = [ChannelPatch.pair(iid(1), 4, 0, 0), ChannelPatch.pair(iid(30), 4, 1, 1), ChannelPatch.pair(iid(31), 4, 1, 2)]
+    let a = LiveAudio.new_patched(ifb([1, 30, 31]), show, patches)?
+    let block = device(1, [0.125, 0.25, 0.5, 0.0])
+    let _ = a.render(show, [block.clone()])?
+    // Every strip is balanced left: 0.125 + 0.25 + 0.25.
+    assert near(a.master()[0], 0.625)
+    assert all_near(left(a, 1), [0.5f32; 4])
+    // 30 and 31 share channel 1, so each removes both.
+    assert all_near(left(a, 2), [0.125f32; 4]) && all_near(left(a, 3), [0.125f32; 4])
+    // Without patches the whole device goes, as before.
+    let b = LiveAudio.new(ifb([1]), show)?
+    let _ = b.render(show, [block.clone()])?
+    assert near(b.master()[0], 0.375) && all_near(left(b, 1), [0.0f32; 4])
+    // A generator is one source however its strips are patched.
+    let c = LiveAudio.new(tone_project(), show)?
+    let tone = tone_project()
+    let q = ifb([1])
+    q.inputs = tone.inputs.clone()
+    c = LiveAudio.new_patched(q, show, patches)?
+    let _ = c.render(show, [])?
+    assert stereo_peaks(c.master()).left > 0.0 && all_near(left(c, 1), [0.0f32; 4])
+}
+
+test "embedded live: followed mixes exclude by channel too" {
+    let show = desk()
+    show.switcher.mixes.push(secondary(2, .Input(iid(30))))
+    let p = routed([(.Mix { number: 2 }, .FollowVideo), (.Mix { number: 2 }, .FollowVideo)])
+    p.output_mix_minus = [freemix.model.OutputMixMinus { output: oid(1), input: iid(1) },
+        freemix.model.OutputMixMinus { output: oid(2), input: iid(31) }]
+    let a = LiveAudio.new_patched(p, show, [ChannelPatch.pair(iid(1), 4, 0, 0), ChannelPatch.pair(iid(30), 4, 1, 1),
+        ChannelPatch.pair(iid(31), 4, 1, 2)])?
+    let _ = a.render(show, [device(1, [0.125, 0.25, 0.5, 0.0])])?
+    assert all_near(left(a, 1), [0.25f32; 4]) && all_near(left(a, 2), [0.0f32; 4])
+}
+
+test "embedded live: repatching drops the old channels' queued sound but a gain edit keeps it" {
+    let show = desk()
+    for id in [1u64, 30] { show.inputs[row_of(show, id)].strip.delay_samples = 4 }
+    let patches = three_pairs()
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, patches)?
+    let _ = a.render(show, [sixteen()])?
+    patches[0].routes[0].coefficient = 0.5
+    patches[1] = ChannelPatch.pair(iid(30), 16, 2, 3)
+    a.reconcile_patches(patches)?
+    assert a.render(show, [sixteen()])?.first_sample == 4
+    assert aux_is(a, 1, level(0), level(1)) && aux_is(a, 2, 0.0, 0.0)
+    let _ = a.render(show, [sixteen()])?
+    assert aux_is(a, 1, level(0) * 0.5, level(1)) && aux_is(a, 2, level(2), level(3))
+    // An ordinary rebuild keeps the patches and the queued sound.
+    show.inputs.reverse()
+    a = a.rebuild(freemix.model.Project {}, show)?
+    let _ = a.render(show, [])?
+    assert aux_is(a, 1, level(0) * 0.5, level(1)) && aux_is(a, 2, level(2), level(3))
+}
+
+test "embedded live: a repatch that changes a mix-minus needs a rebuild and then never leaks" {
+    let show = desk()
+    show.inputs[row_of(show, 1)].strip.delay_samples = 4
+    let p = ifb([1])
+    let patches = [ChannelPatch.pair(iid(1), 4, 0, 0), ChannelPatch.pair(iid(30), 4, 1, 1), ChannelPatch.pair(iid(31), 4, 2, 2)].to_vec()
+    let a = LiveAudio.new_patched(p, show, patches)?
+    let block = device(1, [0.125, 0.25, 0.5, 0.0])
+    let _ = a.render(show, [block.clone()])?
+    assert all_near(left(a, 1), [0.75f32; 4])
+    // Another strip moving onto the guest's channel takes effect in place.
+    patches[1] = ChannelPatch.pair(iid(30), 4, 0, 0)
+    a.reconcile_patches(patches)?
+    let _ = a.render(show, [block.clone()])?
+    assert all_near(left(a, 1), [0.5f32; 4])
+    patches[0] = ChannelPatch.pair(iid(1), 4, 2, 2)
+    assert (try a.reconcile_patches(patches)) is .Err(.Topology)
+    let _ = a.render(show, [block.clone()])?
+    assert all_near(left(a, 1), [0.5f32; 4])
+    a = a.rebuild_patched(p, show, patches)?
+    assert a.render(show, [block.clone()])?.first_sample == 12
+    // The guest is now channel 2, which 31 also carries.
+    assert all_near(left(a, 1), [0.125f32; 4]) && aux_is(a, 1, 0.0, 0.0)
+}
+
+test "embedded live: replay records the strip's own patched channels" {
+    let show = desk()
+    let a = LiveAudio.new_patched(freemix.model.Project {}, show, three_pairs())?
+    let blocks = [sixteen()].to_vec()
+    show.inputs[row_of(show, 30)].strip.muted = true
+    let taken = a.source_samples(show, iid(30), blocks)?
+    assert taken.len() == 8 && taken[0] == level(14) && taken[7] == level(15)
+    assert (try a.source_samples(show, iid(30), [device(1, [0.5, 0.5])])) is .Err(.Source { .. })
+}
+
+test "embedded live: patching a full block allocates nothing" {
+    let gains = [1.0f32; 32]
+    let block = Vec.filled(16 * 16, 0.0625f32)
+    let out = zeros(32)
+    patch_block(gains, block, 16, mut out)
+    for v in out { assert near(v, 1.0) }
+}

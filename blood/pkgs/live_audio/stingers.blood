@@ -71,10 +71,10 @@ priv fn clip_cues(a: LiveAudio, show: freemix.engine.ShowState, tracks: [Stinger
 }
 
 @budget(max_heap_allocs: 0)
-priv fn mix_clip(mut dst: [f32], minus: Option<freemix.types.InputId>, cue: ClipCue,
+priv fn mix_clip(mut dst: [f32], minus: Option<Exclusion>, cue: ClipCue,
     tracks: [StingerSound], mut scratch: [f32]) {
     if cue.solo { for i in 0..dst.len() { dst[i] = 0.0 } }
-    if minus == .Some(cue.input) { return }
+    if minus is .Some(x) && x.input == cue.input { return }
     if cue.track is .Some(j) {
         let start = cue.first * 2
         if start >= tracks[j].samples.len() { return }

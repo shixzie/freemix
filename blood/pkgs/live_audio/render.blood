@@ -18,7 +18,8 @@ priv fn synth(mut block: [f32], tone: u64, first: u64) {
 
 /// Pre-fader stereo for the upcoming video frame. A replay camera records
 /// its own decoder (or the exact generator phase the mixer will use), even
-/// if the director has muted that strip on the master bus.
+/// if the director has muted that strip on the master bus. Always stereo:
+/// a multichannel block arrives through the strip's channel patch.
 pub fn LiveAudio.source_samples(a: LiveAudio, show: freemix.engine.ShowState, input: freemix.types.InputId,
     sources: [SourceBlock]) -> Vec<f32>
     fails { RenderError } {
@@ -29,13 +30,15 @@ pub fn LiveAudio.source_samples(a: LiveAudio, show: freemix.engine.ShowState, in
         !same_source(a.channels[i], show, i) { fail RenderError.Topology }
     if !sounding(show, i) { return zeros(n) }
     let heard = a.channels[i].heard
+    let samples = zeros(n)
     for block in sources {
         if block.input == heard {
-            if block.samples.len() != n { fail RenderError.Source { input } }
-            return block.samples.clone()
+            if !well_formed(a, block, a.channels[i].source) { fail RenderError.Source { input } }
+            if a.channels[i].patch.channels == 0 && block.channels == 2 { return block.samples.clone() }
+            patch_block(block_gains(a.channels[i].patch, block), block.samples, block.channels, mut samples[0..n])
+            return move samples
         }
     }
-    let samples = zeros(n)
     synth(mut samples[0..n], a.channels[i].tone, a.position)
     move samples
 }
@@ -46,22 +49,12 @@ priv fn observe(m: freemix.audio.MeterState, block: [f32]) -> freemix.audio.Mete
     m.observed(peak, rms, 0.9, 15)
 }
 
-priv fn check_sources(a: LiveAudio, sources: [SourceBlock], n: u64) -> [u64; 64] fails { RenderError } {
+priv fn check_sources(a: LiveAudio, sources: [SourceBlock]) -> [u64; 64] fails { RenderError } {
     if sources.len() > 64 { fail RenderError.Capacity }
     let indices = [64u64; 64]
     for i in 0..sources.len() {
-        let input = sources[i].input
-        let k: u64 = 0
-        while k < a.channels.len() && a.channels[k].id != input { k += 1 }
-        // An alias has no provider; its block would be a second acquisition.
-        if k == a.channels.len() || a.channels[k].source != k || indices[k] != 64 || sources[i].samples.len() != n {
-            fail RenderError.Source { input }
-        }
-        for v in sources[i].samples {
-            if !std.f32.is_finite(v) || std.f32.abs(v) > freemix.audio.MAX_INPUT_MAGNITUDE {
-                fail RenderError.Source { input }
-            }
-        }
+        let k = block_row(a, sources[i])?
+        if indices[k] != 64 { fail RenderError.Source { input: sources[i].input } }
         indices[k] = i
     }
     indices
@@ -90,9 +83,9 @@ priv fn sync_controls(mut a: LiveAudio, show: freemix.engine.ShowState) -> bool 
     solo
 }
 
-priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, bus: u64, block: [f32], l: f32, r: f32) {
+priv fn send(mut mixes: Vec<Mix>, heard: freemix.types.InputId, reads: u64, bus: u64, block: [f32], l: f32, r: f32) {
     for mix in mut mixes {
-        if mix.minus == .Some(heard) { continue }
+        if excludes(mix.minus, heard, reads) { continue }
         freemix.audio.mix_accumulate_stereo_at(block, l, r, mut mix.samples, bus * block.len())
     }
 }
@@ -135,14 +128,14 @@ priv fn route_strip(mut ch: Channel, k: u64, strip: freemix.engine.EngineStrip, 
     if audible { ch.stereo = peaks }
     ch.meter = if audible { observe(ch.meter, scratch) } else { ch.meter.observed(0.0, 0.0, 0.9, 15) }
     if strip.master_send && audible {
-        send(mut mixes, ch.heard, 0, scratch, 1.0, 1.0)
+        send(mut mixes, ch.heard, ch.patch.reads, 0, scratch, 1.0, 1.0)
     }
     for j in 0..strip.aux_sends.len() {
         let s = strip.aux_sends[j]
         if !s.enabled { continue }
         let g = linear(s.level_millidb)
-        if s.pre_fader { send(mut mixes, ch.heard, j+1, block, g, g) }
-        else { send(mut mixes, ch.heard, j+1, scratch, g, g) }
+        if s.pre_fader { send(mut mixes, ch.heard, ch.patch.reads, j+1, block, g, g) }
+        else { send(mut mixes, ch.heard, ch.patch.reads, j+1, scratch, g, g) }
     }
 }
 
@@ -185,7 +178,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     if !a.matches_inputs(show) { fail RenderError.Topology }
     let frames = a.next_frames()
     let n = frames * 2
-    let indices = check_sources(a, sources, n)?
+    let indices = check_sources(a, sources)?
     a.bank.cues = clip_cues(a, show, tracks, n, generated)?
     let solo = sync_controls(mut a, show)?
     let gains = a.gains
@@ -211,8 +204,11 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
         let block = indices[a.channels[k].source]
         if block == 64 {
             synth(mut a.block[0..n], a.channels[k].tone, a.position)
-        } else {
+        } else if a.channels[k].patch.channels == 0 && sources[block].channels == 2 {
             for i in 0..n { a.block[i] = sources[block].samples[i] }
+        } else {
+            let points = block_gains(a.channels[k].patch, sources[block])
+            patch_block(points, sources[block].samples, sources[block].channels, mut a.block[0..n])
         }
         let gate = Ramp {}
         if a.afv && show.inputs[k].strip.follow_video {
