@@ -908,6 +908,9 @@ priv fn validate_layer_report(
             }
         }
     }
+    if layer.matte is .Some(matte) {
+        try { matte.validate()? } catch { _ => errors.push(ValidationError { entity, field: "layers.matte", kind: ValidationErrorKind.OutOfRange }) }
+    }
     if layer.effects.len() > MAX_EFFECTS_PER_LAYER {
         errors.push(ValidationError { entity, field: "layers.effects", kind: ValidationErrorKind.OutOfRange })
     } else {

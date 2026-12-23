@@ -77,6 +77,10 @@ priv fn reject_layer_error(error: freemix.model.ModelError, layer: freemix.types
             reject_invalid(if adding { "spec" } else { "mask" }, "invalid_mask", "the mask must be nonempty and inside the cropped source"),
         .OutOfRange { field: "layers.key" } =>
             reject_invalid(if adding { "spec" } else { "key" }, "invalid_key", "the layer key is out of range"),
+        .OutOfRange { field: "layers.matte" } | .Invalid { field: "layers.matte", .. }
+        | .TooFew { what: "layers.matte", .. } | .TooMany { what: "layers.matte", .. } =>
+            reject_invalid(if adding { "spec" } else { "matte" }, "invalid_matte",
+                "a matte needs 3 to 8 points inside the picture, not all on one line, and a feather of at most 64"),
         .OutOfRange { field: "layers.effects" } | .Invalid { field: "layers.effects", .. }
         | .TooMany { what: "layers.effects", .. } =>
             reject_invalid(if adding { "spec" } else { "effects" }, "invalid_effect", "the layer effects are out of range"),
@@ -252,6 +256,7 @@ priv fn layer_edit_inverse(show: ShowState, edit: SceneLayerEdit) -> Option<Engi
             .Mask { .. } => .Mask { mask: old.mask },
             .ZOrder { .. } => .ZOrder { z_order: old.z_order },
             .Key { .. } => .Key { key: old.key },
+            .Matte { .. } => .Matte { matte: old.matte.clone() },
             .Effects { .. } => .Effects { effects: old.effects.clone() },
             .Move { .. } => .Move { index: i },
             .Add { .. } | .Remove => .Add { index: i, layer: old },
@@ -270,6 +275,7 @@ priv fn gesture_property(change: freemix.model.SceneLayerChange) -> u8 {
         .ZOrder { .. } => 5,
         .Key { .. } => 6,
         .Effects { .. } => 7,
+        .Matte { .. } => 8,
         .Move { .. } | .Add { .. } | .Remove => 0,
     }
 }

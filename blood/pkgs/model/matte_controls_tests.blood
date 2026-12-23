@@ -1,0 +1,40 @@
+namespace freemix.model
+
+priv fn mc_project() -> Project {
+    let project = Project {}
+    project.inputs = [color_input(1, "One")]
+    project.scenes = [Scene { id: sid(1), layers: [Layer { id: lid(1), source: .Input { id: iid(1) } }] }]
+    move project
+}
+
+priv fn mc_line() -> LayerMatte {
+    LayerMatte { points: [LayerMattePoint { x: 0, y: 0 }, LayerMattePoint { x: 5, y: 5 }, LayerMattePoint { x: 9, y: 9 }] }
+}
+
+test "matte controls: an offline edit persists, and a bad one leaves the project alone" {
+    let project = mc_project()
+    let matte = LayerMatte { invert: true, feather: 7, ..LayerMatte.inset(120) }
+    project.apply_scene_layer_change(sid(1), lid(1), .Matte { matte: .Some(matte.clone()) })?
+    let back = std.json.decode<Project>(std.json.encode(project))?
+    assert back == project && back.scenes[0].layers[0].matte == .Some(matte.clone())
+    assert !validate_project(back).errors.any { e => e.field == "layers.matte" }
+    let change = SceneLayerChange.Matte { matte: .Some(matte) }
+    assert std.json.decode<SceneLayerChange>(std.json.encode(change))? == change
+    for bad in [mc_line(), LayerMatte { feather: 65, ..LayerMatte.inset(0) }, LayerMatte { points: [] }] {
+        assert (try project.apply_scene_layer_change(sid(1), lid(1), .Matte { matte: .Some(bad.clone()) })).is_err()
+        assert project == back
+    }
+    assert (try project.apply_scene_layer_change(sid(1), lid(9), .Matte { matte: .None })) is .Err(.UnknownLayer { .. })
+    project.apply_scene_layer_change(sid(1), lid(1), .Matte { matte: .None })?
+    assert project.scenes[0].layers[0].matte is .None
+}
+
+test "matte controls: loading a project reports a stored matte no edit would accept" {
+    for bad in [mc_line(), LayerMatte { feather: 65, ..LayerMatte.inset(0) },
+        LayerMatte { points: [LayerMattePoint { x: 0, y: 0 }, LayerMattePoint { x: 4_294_967_295, y: 0 }, LayerMattePoint { x: 0, y: 1 }] }] {
+        let project = mc_project()
+        project.scenes[0].layers[0].matte = .Some(bad.clone())
+        let report = validate_project(project)
+        assert report.errors.any { e => e.field == "layers.matte" && e.kind == .OutOfRange }
+    }
+}

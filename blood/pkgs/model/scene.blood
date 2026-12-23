@@ -586,6 +586,7 @@ pub enum SceneLayerChange {
     Mask { mask: Option<RectMask> = Option.None }
     ZOrder { z_order: i32 = 0 }
     Key { key: Option<LayerKey> = Option.None }
+    Matte { matte: Option<LayerMatte> = Option.None }
     Effects { effects: Vec<LayerEffect> = [] }
     Move { index: u64 = 0 }
     Add { index: u64 = 0, @std.Json(default: true) layer: Layer }
@@ -700,6 +701,13 @@ priv fn change_layer(
             let index = require_layer_index(scene, id)?
             let layer = scene.layers[index].clone()
             layer.key = key
+            check_scene_layer(layer.clone(), canvas.0, canvas.1)?
+            scene.layers[index] = layer
+        },
+        .Matte { matte } => {
+            let index = require_layer_index(scene, id)?
+            let layer = scene.layers[index].clone()
+            layer.matte = matte.clone()
             check_scene_layer(layer.clone(), canvas.0, canvas.1)?
             scene.layers[index] = layer
         },

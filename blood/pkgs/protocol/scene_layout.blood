@@ -56,6 +56,28 @@ pub enum WireLayerKey {
         refinement: WireKeyRefinement }
 }
 
+pub const MIN_SCENE_MATTE_POINTS: u64 = 3
+pub const MAX_SCENE_MATTE_POINTS: u64 = 8
+/// Matte coordinates run from 0 to this value across the cropped picture.
+pub const SCENE_MATTE_UNIT: u16 = 1_000
+/// Widest feather, in project pixels.
+pub const MAX_SCENE_MATTE_FEATHER: u8 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireLayerMattePoint {
+    pub x: u16
+    pub y: u16
+}
+
+/// A closed garbage matte polygon. It keeps its inside, or with `invert` its
+/// outside.
+@derive(Eq, Show, std.Json)
+pub struct WireLayerMatte {
+    pub points: Vec<WireLayerMattePoint>
+    pub invert: bool
+    pub feather: u8
+}
+
 @derive(Eq, Show, std.Json)
 pub struct WireSceneLayer {
     pub id: WireSceneLayerId
@@ -68,6 +90,7 @@ pub struct WireSceneLayer {
     pub crop: Option<WireLayerCrop>
     pub mask: Option<WireLayerMask>
     pub key: Option<WireLayerKey>
+    pub matte: Option<WireLayerMatte> = .None
     pub effects: Vec<WireLayerEffect>
 }
 
@@ -82,6 +105,7 @@ pub enum WireLayerChange {
     Add { index: u32, layer: WireSceneLayer }
     Remove
     Key { key: Option<WireLayerKey> }
+    Matte { matte: Option<WireLayerMatte> }
     Effects { effects: Vec<WireLayerEffect> }
 }
 
@@ -113,6 +137,7 @@ pub fn SceneEdit.token(edit: SceneEdit) -> str {
             .Add { .. } => "scene_layer_add",
             .Remove => "scene_layer_remove",
             .Key { key } => if key.is_some() { "scene_layer_key_set" } else { "scene_layer_key_clear" },
+            .Matte { matte } => if matte.is_some() { "scene_layer_matte_set" } else { "scene_layer_matte_clear" },
             .Effects { .. } => "scene_layer_effects_set",
         },
     }
@@ -146,6 +171,26 @@ priv fn check_scene_key(key: WireLayerKey) fails { WireError } {
     if !band || r.clip_black >= r.clip_white || r.choke < -8 || r.choke > 8 ||
         r.edge_softness > MAX_KEY_EDGE_SOFTNESS || r.light_wrap_width > MAX_KEY_LIGHT_WRAP_WIDTH ||
         (r.light_wrap == 0) != (r.light_wrap_width == 0) { fail bad_scene("key") }
+}
+
+priv fn check_scene_matte(matte: WireLayerMatte) fails { WireError } {
+    let count = matte.points.len()
+    if count < MIN_SCENE_MATTE_POINTS || count > MAX_SCENE_MATTE_POINTS || matte.feather > MAX_SCENE_MATTE_FEATHER {
+        fail bad_scene("matte")
+    }
+    let dx: i64 = 0
+    let dy: i64 = 0
+    let flat = true
+    for p in matte.points {
+        if p.x > SCENE_MATTE_UNIT || p.y > SCENE_MATTE_UNIT { fail bad_scene("matte") }
+        let x = p.x.to_i64() - matte.points[0].x.to_i64()
+        let y = p.y.to_i64() - matte.points[0].y.to_i64()
+        if dx == 0 && dy == 0 {
+            dx = x
+            dy = y
+        } else if x * dy != y * dx { flat = false }
+    }
+    if flat { fail bad_scene("matte") }
 }
 
 /// Kinds in wire order. `None` when the name is unknown.
@@ -201,6 +246,7 @@ priv fn check_wire_layer(layer: WireSceneLayer, width: u32, height: u32) fails {
         fail bad_scene("mask")
     }
     if layer.key is .Some(key) { check_scene_key(key)? }
+    if layer.matte is .Some(matte) { check_scene_matte(matte)? }
     check_scene_effects(layer.effects)?
 }
 
@@ -222,6 +268,7 @@ pub fn SceneEdit.validate(edit: SceneEdit) fails { WireError } {
             check_wire_layer(layer, MAX_SCENE_SIDE, MAX_SCENE_SIDE)?
         },
         .Key { key: .Some(key) } => check_scene_key(key)?,
+        .Matte { matte: .Some(matte) } => check_scene_matte(matte)?,
         .Effects { effects } => check_scene_effects(effects)?,
         _ => {},
     }
@@ -301,6 +348,7 @@ priv fn scene_edit_shows(edit: SceneEdit, layout: SceneLayout, layers: [WireScen
         .Add { index, layer } => at == index.to_u64() && now == layer,
         .Remove => false,
         .Key { key } => now.key == key,
+        .Matte { matte } => now.matte == matte,
         .Effects { effects } => now.effects == effects,
     }
 }

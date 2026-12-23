@@ -1,0 +1,96 @@
+namespace freemix.control
+
+priv fn mc_matte(count: u64, invert: bool, feather: u8) -> freemix.protocol.WireLayerMatte {
+    let points: Vec<freemix.protocol.WireLayerMattePoint> = []
+    for i in 0..count { points.push(freemix.protocol.WireLayerMattePoint { x: 1000 - i.to_u16(), y: if i % 2 == 0 { 1000 } else { 0 } }) }
+    freemix.protocol.WireLayerMatte { points: move points, invert, feather }
+}
+
+test "matte controls: wire edits reach the engine and come back with undo and redo" {
+    let show = sw_show()
+    let scene = freemix.types.SceneId { value: 1 }
+    let edits: Vec<freemix.protocol.SceneEdit> = [
+        sw_edit(1, .Matte { matte: .Some(mc_matte(3, false, 0)) }),
+        sw_edit(1, .Matte { matte: .Some(mc_matte(8, true, 64)) }),
+        sw_edit(1, .Move { index: 1 }),
+        sw_edit(1, .Matte { matte: .None }),
+    ]
+    let states = [scene_layout_from_show(show, scene)].to_vec()
+    for edit in edits {
+        let (next, change) = sw_apply(show, edit)
+        assert change.edit == .Some(edit.clone()) && change.layout == scene_layout_from_show(next, scene)
+        states.push(change.layout.clone())
+        show = next
+    }
+    for i in 0..edits.len() {
+        let (next, change) = sw_step(show, .Undo { expected_edit: .None })
+        assert change.layout == states[edits.len() - 1 - i] && change.edit.is_some()
+        show = next
+    }
+    for i in 0..edits.len() {
+        let (next, change) = sw_step(show, .Redo { expected_edit: .None })
+        assert change.edit == .Some(edits[i].clone()) && change.layout == states[i + 1]
+        show = next
+    }
+    let .Err(why) = scene_plan(sw_edit(1, .Matte { matte: .Some(mc_matte(2, false, 0)) })) else { assert false; return }
+    assert why.field == "matte" && why.issue == "invalid_scene_edit"
+}
+
+test "matte controls: a saved matte the wire cannot carry only invalidates the layout" {
+    let show = sw_show()
+    let broken = freemix.model.LayerMatte.inset(0)
+    broken.points[1].x = 70_000
+    show.scenes[0].layers[0].matte = .Some(broken)
+    assert scene_layout_from_show(show, show.scenes[0].id).is_none()
+}
+
+test "matte controls: the fullest scene fits one record, and crowded revisions shed layouts and then edits" {
+    let show = sw_show()
+    show.canvas = freemix.types.VideoDimensions { width: 8_192, height: 8_192 }
+    let big: u64 = 18_446_744_073_709_551_615
+    show.inputs[0].id = freemix.types.InputId { value: big }
+    let name = ""
+    for _ in 0..80 { name.push("\"") }
+    let effects: Vec<freemix.model.LayerEffect> = []
+    for _ in 0..8 { effects.push(freemix.model.LayerEffect { name: "brightness_contrast", parameters: [-100, 100] }) }
+    let refinement = freemix.model.KeyRefinement { clip_black: 254, choke: -8, edge_softness: 8, despill: .Green { strength: 255 },
+        light_wrap: 255, light_wrap_width: 8 }
+    let full = freemix.model.Layer { name, effects, enabled: false, z_order: -2_147_483_648,
+        source: .Input { id: freemix.types.InputId { value: big } },
+        geometry: freemix.model.LayerGeometry { translation_x: -2_147_483_648, translation_y: -2_147_483_648, width: 8_192, height: 8_192,
+            rotation: .Deg270, tilt_millidegrees: -45_000, anchor: freemix.model.LayerAnchor { x: 10_000, y: 10_000 } },
+        crop: .Some(freemix.model.CropRect { x: 4_096, y: 4_096, width: 4_096, height: 4_096 }),
+        mask: .Some(freemix.model.RectMask { x: 2_048, y: 2_048, width: 2_048, height: 2_048, invert: true }),
+        key: .Some(.Fill(freemix.model.FillLayerKey { key_input: freemix.types.InputId { value: big }, channel: .Alpha, low: 254, high: 255,
+            softness: 255, invert: true, refinement })),
+        matte: saved_scene_matte(.Some(mc_matte(8, true, 64))),
+    }
+    show.scenes[0].layers = []
+    for i in 0..192u64 {
+        let layer = full.clone()
+        layer.id = freemix.types.LayerId { value: 4_294_967_295 - i }
+        show.scenes[0].layers.push(layer)
+    }
+    let scene = show.scenes[0].id
+    let .Some(layout) = show.scene_layout(scene) else { assert false; return }
+    let first = show.scenes[0].layers[0].clone()
+    let event = freemix.engine.EngineEvent.SceneLayerChanged { scene, layer: first.id, layout,
+        edit: .Some(freemix.engine.SceneLayerEdit { scene, layer: first.id, change: .Add { index: 0, layer: first }, gesture: big }) }
+    let one = scene_changes_from_events(show, [event.clone()])
+    let .Some(c) = one[0] else { assert false; return }
+    assert c.edit.is_some() && c.layout is .Some(l) && l.packed.len() == 58_627
+    c.validate()?
+    let busy: Vec<freemix.engine.EngineEvent> = []
+    for _ in 0..40 { busy.push(event.clone()) }
+    let shed = scene_changes_from_events(show, busy)
+    let bytes: u64 = 0
+    let edits: u64 = 0
+    for item in shed {
+        let .Some(change) = item else { assert false; return }
+        change.validate()?
+        assert change.layout.is_none()
+        if change.edit.is_some() { edits += 1 }
+        bytes += std.json.encode(std.json.encode(change)).len()
+    }
+    assert bytes <= freemix.protocol.MAX_LINE_BYTES && edits > 10 && edits < 40
+}

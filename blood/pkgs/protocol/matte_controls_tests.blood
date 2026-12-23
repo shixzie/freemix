@@ -1,0 +1,58 @@
+namespace freemix.protocol
+
+test "matte controls: every point count packs to one spelling and back" {
+    for count in 3..=8u64 {
+        for feather in [0u8, 1, 64] {
+            for invert in [false, true] {
+                let layer = sl_layer(1)
+                let plain = std.enc.base64_decode_vec(std.bytes.of_str(sl_pack([layer.clone()])?.packed), .UrlNoPad)?
+                layer.matte = .Some(WireLayerMatte { invert, feather, ..sl_matte(count) })
+                let layout = sl_pack([layer.clone(), sl_layer(2)])?
+                assert layout.layers()? == [layer.clone(), sl_layer(2)]
+                assert std.json.decode<SceneLayout>(std.json.encode(layout))? == layout
+                let raw = std.enc.base64_decode_vec(std.bytes.of_str(sl_pack([layer.clone()])?.packed), .UrlNoPad)?
+                assert raw.len() == plain.len() + (10 + count * 20 + 7) / 8
+                let edit = sl_edit(1, .Matte { matte: layer.matte.clone() })
+                assert sl_field(edit) == "" && edit.token() == "scene_layer_matte_set"
+                assert std.json.decode<SceneEdit>(std.json.encode(edit))? == edit
+            }
+        }
+    }
+    assert sl_edit(1, .Matte { matte: .None }).token() == "scene_layer_matte_clear"
+}
+
+test "matte controls: bad mattes are refused in an edit, an added layer and a packed layout" {
+    let far = sl_matte(4)
+    far.points[2].y = 1_001
+    let line = WireLayerMatte { feather: 0, invert: false, points: [WireLayerMattePoint { x: 1, y: 1 },
+        WireLayerMattePoint { x: 1, y: 1 }, WireLayerMattePoint { x: 9, y: 9 }] }
+    for bad in [sl_matte(0), sl_matte(2), sl_matte(9), far, line, WireLayerMatte { feather: 65, ..sl_matte(3) }] {
+        assert sl_field(sl_edit(1, .Matte { matte: .Some(bad.clone()) })) == "matte"
+        let layer = WireSceneLayer { matte: .Some(bad.clone()), ..sl_layer(1) }
+        assert sl_field(sl_edit(1, .Add { index: 0, layer: layer.clone() })) == "matte"
+        assert (try sl_pack([layer])).is_err()
+    }
+    // The matte ends just before the last byte, the effect count. Eight
+    // points leave six spare bits, which must stay clear.
+    let layout = sl_pack([WireSceneLayer { matte: .Some(sl_matte(8)), ..sl_layer(1) }])?
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(layout.packed), .UrlNoPad)?
+    let spare = raw.clone()
+    spare[raw.len() - 2] += 128
+    let counted = raw.clone()
+    counted[raw.len() - 23] |= 7
+    for bytes in [spare, counted] {
+        assert (try SceneLayout { packed: std.enc.base64_str(bytes, .UrlNoPad), ..layout.clone() }.validate()).is_err()
+    }
+}
+
+test "matte controls: a change must show its matte, and older layers read as unmatted" {
+    let layer = WireSceneLayer { matte: .Some(sl_matte(5)), ..sl_layer(2) }
+    let layout = sl_pack([sl_layer(1), layer.clone()])?
+    for row in [(layer.matte.clone(), true), (.Some(sl_matte(6)), false), (.None, false)] {
+        let change = SceneLayoutChange { scene: sl_scene(), layer: .Some(layer.id), layout: .Some(layout.clone()),
+            edit: .Some(sl_edit(2, .Matte { matte: row.0.clone() })) }
+        assert (try change.validate()).is_ok() == row.1
+    }
+    let text = std.json.encode(sl_layer(1)).replace(",\"matte\":null", "")
+    assert !text.contains("matte") && std.json.decode<WireSceneLayer>(text)? == sl_layer(1)
+}

@@ -1,0 +1,56 @@
+namespace freemix.engine
+
+priv fn mc_change(margin: u32, feather: u8) -> freemix.model.SceneLayerChange {
+    .Matte { matte: .Some(freemix.model.LayerMatte { feather, ..freemix.model.LayerMatte.inset(margin) }) }
+}
+
+test "matte controls: set, reshape and clear undo and redo exactly" {
+    let show = ld_show()
+    let states: Vec<Vec<freemix.model.Scene>> = [show.scenes.clone()]
+    let edits: Vec<freemix.model.SceneLayerChange> = [mc_change(0, 0), mc_change(250, 64), .Matte { matte: .None }, mc_change(9, 1), .Remove]
+    for change in edits {
+        let out = ok(show, ld_edit(1, change))
+        show = out.show.clone()
+        let .SceneLayerChanged { edit: .Some(edit), layout, .. } = out.events[0] else { assert false; return }
+        assert edit.change == change && layout.layers == show.scenes[0].layers
+        states.push(show.scenes.clone())
+    }
+    for back in 0..edits.len() {
+        show = ld_undo(show)
+        assert show.scenes == states[edits.len() - 1 - back]
+    }
+    for i in 1..=edits.len() {
+        show = ld_redo(show)
+        assert show.scenes == states[i]
+    }
+}
+
+test "matte controls: dragging a corner is one undo step and never folds into another property" {
+    let show = ld_show()
+    let start = show.scenes.clone()
+    for i in 1..=5u32 { show = ok(show, ld_drag(1, mc_change(i * 10, 0), i > 1, 77)).show }
+    assert show.history.undo.len() == 1
+    show = ok(show, ld_drag(1, ld_at(5), true, 77)).show
+    assert show.history.undo.len() == 2
+    show = ld_undo(ld_undo(show))
+    assert show.scenes == start
+}
+
+test "matte controls: refusals name the matte, an added layer its spec, and locks hold" {
+    let show = ld_show()
+    let ring = freemix.model.LayerMatte.inset(10)
+    for i in 0..5u32 { ring.points.push(freemix.model.LayerMattePoint { x: i, y: 500 }) }
+    let far = freemix.model.LayerMatte.inset(10)
+    far.points[0].x = 1_001
+    let line = freemix.model.LayerMatte { points: [freemix.model.LayerMattePoint { x: 1, y: 1 },
+        freemix.model.LayerMattePoint { x: 2, y: 2 }, freemix.model.LayerMattePoint { x: 3, y: 3 }] }
+    let soft = freemix.model.LayerMatte { feather: 65, ..freemix.model.LayerMatte.inset(10) }
+    for bad in [freemix.model.LayerMatte { points: [] }, ring, far, line, soft] {
+        assert ld_issue(show, ld_edit(1, .Matte { matte: .Some(bad.clone()) })) == "invalid_command matte invalid_matte"
+        let layer = freemix.model.Layer { matte: .Some(bad.clone()), ..ld_layer(9, .Input { id: input1() }) }
+        assert ld_issue(show, ld_edit(9, .Add { index: 0, layer })) == "invalid_command spec invalid_matte"
+    }
+    assert ld_issue(show, ld_edit(9, .Matte { matte: .None })) == "not_found layer unknown_layer"
+    show.inputs[1].locked = true
+    let _ = refused(show, ld_edit(1, mc_change(1, 0)))
+}

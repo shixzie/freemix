@@ -171,14 +171,15 @@ test "layer wire: a revision carries each scene's final layout once and only whi
     for s in 0..2u64 {
         show.scenes[s].layers = []
         for i in 1..=192u64 { show.scenes[s].layers.push(freemix.model.Layer { name: name.clone(), enabled: false,
-            crop: .Some(freemix.model.CropRect { x: 200, y: 200, width: 800, height: 800 }), ..sw_layer(i, 1) }) }
+            crop: .Some(freemix.model.CropRect { x: 200, y: 200, width: 800, height: 800 }),
+            matte: .Some(freemix.model.LayerMatte.inset(5)), ..sw_layer(i, 1) }) }
         busy.push(.SceneFlattenChanged { scene: show.scenes[s].id })
         busy.push(.SceneFlattenChanged { scene: show.scenes[s].id })
     }
     let kept = scene_changes_from_events(show, busy)
     let total: u64 = 0
     for item in kept { if item is .Some(c) && c.layout is .Some(l) { total += l.packed.len() } }
-    assert total <= 53_334 && total > 20_000
+    assert total <= freemix.protocol.MAX_LINE_BYTES && total > 20_000
     assert kept[3] is .Some(last) && last.layout.is_some()
 }
 

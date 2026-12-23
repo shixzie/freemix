@@ -15,6 +15,13 @@ priv fn sl_layer(id: u32) -> WireSceneLayer {
     }
 }
 
+/// `count` corners along both sides of the picture, so never on one line.
+priv fn sl_matte(count: u64) -> WireLayerMatte {
+    let points: Vec<WireLayerMattePoint> = []
+    for i in 0..count { points.push(WireLayerMattePoint { x: 1000 - i.to_u16(), y: if i % 2 == 0 { 1000 } else { 0 } }) }
+    WireLayerMatte { points: move points, invert: true, feather: 64 }
+}
+
 /// Every field at its longest encoding.
 priv fn sl_worst(id: u32) -> WireSceneLayer {
     let big: u64 = 18_446_744_073_709_551_615
@@ -32,6 +39,7 @@ priv fn sl_worst(id: u32) -> WireSceneLayer {
         key: .Some(.Fill { input: WireInputId { value: big }, channel: .Alpha, low: 254, high: 255, softness: 255, invert: true,
             refinement: WireKeyRefinement { clip_black: 254, clip_white: 255, choke: -8, edge_softness: 8,
                 despill: .Blue { strength: 255 }, light_wrap: 255, light_wrap_width: 8 } }),
+        matte: .Some(sl_matte(8)),
     }
 }
 
@@ -89,13 +97,13 @@ test "layer wire: the largest layout fits one record as an answer and as an undo
     let layout = SceneLayout.pack(sl_scene(), 8192, 8192, .Precompose, layers)?
     assert layout.layers()? == layers
     let raw = std.enc.base64_decode_vec(std.bytes.of_str(layout.packed), .UrlNoPad)?
-    assert raw.len() == 192 * 207 + 2 && raw.len() <= MAX_SCENE_LAYOUT_BYTES
+    assert raw.len() == 192 * 229 + 2 && raw.len() <= MAX_SCENE_LAYOUT_BYTES
     let request_id = ""
     for _ in 0..128 { request_id.push("r") }
     let answer = SceneLayoutMessage { request_id, server: sl_server(), revision: 18_446_744_073_709_551_615,
         reply: .Layout { layout: layout.clone() } }
     answer.validate()?
-    assert std.json.encode(answer).len() < 56 * 1024
+    assert std.json.encode(answer).len() < 60 * 1024
     let change = SceneLayoutChange { scene: sl_scene(), layer: .Some(layers[0].id), layout: .Some(layout),
         edit: .Some(sl_edit(layers[0].id.value, .Add { index: 0, layer: layers[0].clone() })) }
     change.validate()?
@@ -103,9 +111,9 @@ test "layer wire: the largest layout fits one record as an answer and as an undo
         DurableEvent { sequence: 0, event_type: "scene_layout_changed", payload: std.json.encode(change) },
         DurableEvent { sequence: 1, event_type: "undo", payload: "{\"edit\":8}" },
     ] }
-    // The message envelope around the batch is far below the 4 KiB left over.
+    // The message envelope around the batch is far below the 2 KiB left over.
     let line = std.json.encode(batch)
-    assert line.len() < 60 * 1024 && MAX_LINE_BYTES >= 64 * 1024
+    assert line.len() <= MAX_LINE_BYTES - 2048
     let back = std.json.decode<DurableEventBatch>(line)?
     assert std.json.decode<SceneLayoutChange>(back.events[0].payload)? == change
     layers.push(sl_layer(1))
@@ -122,7 +130,9 @@ test "layer wire: malformed, truncated and alternate packings are refused" {
     let long = raw.clone()
     long.push(0)
     let flags = raw.clone()
-    flags[2] = 32
+    flags[2] = 129
+    let unmatted = raw.clone()
+    unmatted[2] = 65
     let inverted = raw.clone()
     inverted[2] = 9
     // Two bytes spelling the count 2.
@@ -130,14 +140,14 @@ test "layer wire: malformed, truncated and alternate packings are refused" {
     for i in 1..raw.len() { wide.push(raw[i]) }
     let endless: Vec<u8> = []
     for _ in 0..12 { endless.push(255) }
-    for bytes in [long, flags, inverted, wide, endless] {
+    for bytes in [long, flags, unmatted, inverted, wide, endless] {
         assert (try SceneLayout { packed: std.enc.base64_str(bytes, .UrlNoPad), ..layout.clone() }.validate()).is_err()
     }
     for packed in ["", "A", "AB", "AA==", "A A", "\u{e9}"] {
         assert (try SceneLayout { packed: packed.clone(), ..layout.clone() }.validate()).is_err()
     }
     let huge = ""
-    for _ in 0..5400 { huge.push("AAAAAAAAAA") }
+    for _ in 0..5900 { huge.push("AAAAAAAAAA") }
     assert (try SceneLayout { packed: huge, ..layout.clone() }.validate()) is .Err(.FieldValueTooLong { .. })
     assert (try SceneLayout { width: 0, ..layout.clone() }.validate()).is_err()
     assert (try SceneLayout { height: 8193, ..layout.clone() }.validate()).is_err()

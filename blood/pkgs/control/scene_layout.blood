@@ -64,6 +64,12 @@ priv fn saved_scene_key(key: Option<freemix.protocol.WireLayerKey>) -> Option<fr
     })
 }
 
+priv fn saved_scene_matte(matte: Option<freemix.protocol.WireLayerMatte>) -> Option<freemix.model.LayerMatte> {
+    let .Some(m) = matte else { return .None }
+    .Some(freemix.model.LayerMatte { invert: m.invert, feather: m.feather,
+        points: m.points.map { p => freemix.model.LayerMattePoint { x: p.x.to_u32(), y: p.y.to_u32() } } })
+}
+
 priv fn saved_scene_effects(effects: Vec<freemix.protocol.WireLayerEffect>) -> Vec<freemix.model.LayerEffect> {
     effects.map { e => freemix.model.LayerEffect { name: e.name.clone(), parameters: e.parameters.clone() } }
 }
@@ -76,6 +82,7 @@ priv fn saved_scene_layer(l: freemix.protocol.WireSceneLayer) -> freemix.model.L
             .Scene { scene } => .Scene { id: saved_scene_id(scene) },
         },
         geometry: saved_scene_geometry(l.geometry), crop: saved_scene_crop(l.crop), mask: saved_scene_mask(l.mask), key: saved_scene_key(l.key),
+        matte: saved_scene_matte(l.matte),
         effects: saved_scene_effects(l.effects),
     }
 }
@@ -101,6 +108,7 @@ pub fn scene_plan(edit: freemix.protocol.SceneEdit) -> Result<ControlCommandPlan
                 .Add { index, layer: added } => .Add { index: index.to_u64(), layer: saved_scene_layer(added) },
                 .Remove => .Remove,
                 .Key { key } => .Key { key: saved_scene_key(key) },
+                .Matte { matte } => .Matte { matte: saved_scene_matte(matte) },
                 .Effects { effects } => .Effects { effects: saved_scene_effects(effects) },
             }
             .EditSceneLayer { edit: freemix.engine.SceneLayerEdit { scene, layer: saved_scene_layer_id(layer), change, continues, gesture } }
@@ -166,6 +174,16 @@ priv fn public_scene_key(key: Option<freemix.model.LayerKey>) -> Option<freemix.
     })
 }
 
+/// `None` when a saved point is past the wire's unit.
+priv fn public_scene_matte(matte: freemix.model.LayerMatte) -> Option<freemix.protocol.WireLayerMatte> {
+    let points: Vec<freemix.protocol.WireLayerMattePoint> = []
+    for p in matte.points {
+        if p.x > freemix.model.LAYER_MATTE_UNIT || p.y > freemix.model.LAYER_MATTE_UNIT { return .None }
+        points.push(freemix.protocol.WireLayerMattePoint { x: p.x.to_u16(), y: p.y.to_u16() })
+    }
+    .Some(freemix.protocol.WireLayerMatte { points: move points, invert: matte.invert, feather: matte.feather })
+}
+
 priv fn public_scene_effects(effects: Vec<freemix.model.LayerEffect>) -> Vec<freemix.protocol.WireLayerEffect> {
     effects.map { e => freemix.protocol.WireLayerEffect { name: e.name.clone(), parameters: e.parameters.clone() } }
 }
@@ -173,13 +191,16 @@ priv fn public_scene_effects(effects: Vec<freemix.model.LayerEffect>) -> Vec<fre
 priv fn public_scene_layer(l: freemix.model.Layer) -> Option<freemix.protocol.WireSceneLayer> {
     let id = public_scene_layer_id(l.id)?
     let geometry = public_scene_geometry(l.geometry)?
+    let matte: Option<freemix.protocol.WireLayerMatte> = .None
+    if l.matte is .Some(m) { matte = .Some(public_scene_matte(m)?) }
     .Some(freemix.protocol.WireSceneLayer {
         id, name: public_scene_name(l.name, "Layer"), enabled: l.enabled, opacity: l.opacity, z_order: l.z_order,
         source: match l.source {
             .Input { id: input } => .Input { input: snapshot_wire_input(input) },
             .Scene { id: scene } => .Scene { scene: public_scene_id(scene) },
         },
-        geometry, crop: public_scene_crop(l.crop), mask: public_scene_mask(l.mask), key: public_scene_key(l.key), effects: public_scene_effects(l.effects),
+        geometry, crop: public_scene_crop(l.crop), mask: public_scene_mask(l.mask), key: public_scene_key(l.key),
+        matte: move matte, effects: public_scene_effects(l.effects),
     })
 }
 
@@ -219,6 +240,8 @@ pub fn scene_edit_from_engine(edit: freemix.engine.SceneLayerEdit) -> Option<fre
             .Add { index: std.num.min(index, 4_294_967_295).to_u32(), layer: public_scene_layer(added)? },
         .Remove => .Remove,
         .Key { key } => .Key { key: public_scene_key(key) },
+        .Matte { matte: .Some(m) } => .Matte { matte: .Some(public_scene_matte(m)?) },
+        .Matte { matte: .None } => .Matte { matte: .None },
         .Effects { effects } => .Effects { effects: public_scene_effects(effects) },
     }
     let out = freemix.protocol.SceneEdit { scene: public_scene_id(edit.scene),
@@ -254,21 +277,47 @@ pub fn scene_change_from_event(show: freemix.engine.ShowState, event: freemix.en
     }
 }
 
+/// Left in a record for the message around the batch and its other events.
+priv const SCENE_RECORD_RESERVE: u64 = 2_048
+/// A layout's fields besides `packed`, once escaped into an event payload.
+priv const SCENE_LAYOUT_FIELDS: u64 = 192
+
+/// A payload is JSON text inside JSON, so its quotes are escaped once more.
+priv fn scene_change_bytes(change: freemix.protocol.SceneLayoutChange) -> u64 {
+    std.json.encode(std.json.encode(change)).len()
+}
+
 /// One entry per event of a single revision, in order. Only the last change
-/// of each scene carries its layout, and only while all of them still fit one
-/// record; clients query the rest.
+/// of each scene carries its layout, and only while everything still fits one
+/// record; clients query the rest. A revision whose edits alone would not fit
+/// keeps the newest ones named.
 pub fn scene_changes_from_events(show: freemix.engine.ShowState, events: Vec<freemix.engine.EngineEvent>)
     -> Vec<Option<freemix.protocol.SceneLayoutChange>> {
     let out: Vec<Option<freemix.protocol.SceneLayoutChange>> = events.map { e => scene_change_from_event(show, e) }
     let settled: Vec<freemix.protocol.WireSceneId> = []
-    let room = (freemix.protocol.MAX_SCENE_LAYOUT_BYTES * 4 + 2) / 3
+    let room = freemix.protocol.MAX_LINE_BYTES - SCENE_RECORD_RESERVE
     let at = out.len()
+    while at > 0 {
+        at -= 1
+        let .Some(change) = out[at].clone() else { continue }
+        let kept = change.layout.clone()
+        change.layout = .None
+        let size = scene_change_bytes(change)
+        if size > room {
+            change.edit = .None
+            size = std.num.min(scene_change_bytes(change), room)
+        }
+        room -= size
+        change.layout = move kept
+        out[at] = .Some(change)
+    }
+    at = out.len()
     while at > 0 {
         at -= 1
         let .Some(change) = out[at].clone() else { continue }
         let last = !settled.contains(change.scene)
         if last { settled.push(change.scene) }
-        let size = if change.layout is .Some(layout) { layout.packed.len() } else { 0 }
+        let size = if change.layout is .Some(layout) { layout.packed.len() + SCENE_LAYOUT_FIELDS } else { 0 }
         if last && size <= room { room -= size } else {
             change.layout = .None
             out[at] = .Some(change)

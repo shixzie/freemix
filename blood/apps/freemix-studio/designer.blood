@@ -610,6 +610,7 @@ priv fn designer_current(layers: [freemix.protocol.WireSceneLayer], id: u32, cha
         .Mask { .. } => .Mask { mask: l.mask },
         .ZOrder { .. } => .ZOrder { z_order: l.z_order },
         .Key { .. } => .Key { key: l.key },
+        .Matte { .. } => .Matte { matte: l.matte.clone() },
         .Effects { .. } => .Effects { effects: l.effects.clone() },
         .Move { .. } => .Move { index: i.to_u32() },
         .Add { .. } | .Remove => .Add { index: 0, layer: l.clone() },
@@ -633,6 +634,7 @@ priv fn designer_land(mut layers: Vec<freemix.protocol.WireSceneLayer>, id: u32,
         .Mask { mask } => { layers[i].mask = mask }
         .ZOrder { z_order } => { layers[i].z_order = z_order }
         .Key { key } => { layers[i].key = key }
+        .Matte { matte } => { layers[i].matte = matte.clone() }
         .Effects { effects } => { layers[i].effects = effects.clone() }
         .Move { index } => if layers.try_remove(i) is .Some(l) {
             layers.insert(std.num.min(index.to_u64(), layers.len()), l.clone()) catch { _ => () }

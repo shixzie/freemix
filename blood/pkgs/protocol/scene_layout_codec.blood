@@ -3,11 +3,15 @@ namespace freemix.protocol
 // Packed layers: `count layer*` in unpadded base64url. Integers are minimal
 // LEB128 varints and signed ones are zigzag, so a layout has one spelling.
 // layer = id flags turns name source x y width height opacity tilt anchor_x
-//         anchor_y z_order [crop] [mask] [key] effect_count effect*
-// flags = 1 enabled, 2 crop, 4 mask, 8 mask inverted, 16 key
+//         anchor_y z_order [crop] [mask] [key] [matte] effect_count effect*
+// flags = 1 enabled, 2 crop, 4 mask, 8 mask inverted, 16 key, 32 matte,
+//         64 matte inverted
+// matte = bits, lowest first: 3 point count less 3, 7 feather, then 10 for
+//         each x and y, padded with zeros to a byte. Eight points take 22
+//         bytes; as varints they would push the largest layout past a record.
 
-/// Upper bound of a valid layout: 192 layers of at most 207 bytes.
-pub const MAX_SCENE_LAYOUT_BYTES: u64 = 40_000
+/// Upper bound of a valid layout: 192 layers of at most 229 bytes.
+pub const MAX_SCENE_LAYOUT_BYTES: u64 = 44_000
 
 priv struct SceneReader {
     bytes: Vec<u8>
@@ -143,12 +147,60 @@ priv fn take_scene_key(mut r: SceneReader) -> WireLayerKey fails { WireError } {
     .Fill { input, channel: if alpha { .Alpha } else { .Luma }, low, high, softness, invert, refinement }
 }
 
+priv fn put_scene_bits(mut out: std.bytes.Bytes, mut held: (u64, u32), value: u64, count: u32) {
+    held.0 |= value << held.1
+    held.1 += count
+    while held.1 >= 8 {
+        out.push_byte((held.0 % 256).to_u8())
+        held.0 /= 256
+        held.1 -= 8
+    }
+}
+
+priv fn put_scene_matte(mut out: std.bytes.Bytes, matte: WireLayerMatte) {
+    let held: (u64, u32) = (0u64, 0u32)
+    put_scene_bits(mut out, mut held, matte.points.len() - MIN_SCENE_MATTE_POINTS, 3)
+    put_scene_bits(mut out, mut held, matte.feather.to_u64(), 7)
+    for p in matte.points {
+        put_scene_bits(mut out, mut held, p.x.to_u64(), 10)
+        put_scene_bits(mut out, mut held, p.y.to_u64(), 10)
+    }
+    if held.1 > 0 { out.push_byte(held.0.to_u8()) }
+}
+
+priv fn take_scene_bits(mut r: SceneReader, mut held: (u64, u32), count: u32) -> u64 fails { WireError } {
+    while held.1 < count {
+        held.0 |= take_scene_byte(mut r)?.to_u64() << held.1
+        held.1 += 8
+    }
+    let value = held.0 % (1u64 << count)
+    held.0 = held.0 >> count
+    held.1 -= count
+    value
+}
+
+/// The layer check bounds the feather, the coordinates and the count.
+priv fn take_scene_matte(mut r: SceneReader, invert: bool) -> WireLayerMatte fails { WireError } {
+    let held: (u64, u32) = (0u64, 0u32)
+    let count = take_scene_bits(mut r, mut held, 3)? + MIN_SCENE_MATTE_POINTS
+    let feather = take_scene_bits(mut r, mut held, 7)?.to_u8()
+    let points: Vec<WireLayerMattePoint> = []
+    for _ in 0..count {
+        let x = take_scene_bits(mut r, mut held, 10)?.to_u16()
+        points.push(WireLayerMattePoint { x, y: take_scene_bits(mut r, mut held, 10)?.to_u16() })
+    }
+    // Spare bits would give one matte several spellings.
+    if held.0 != 0 { fail bad_scene("matte") }
+    WireLayerMatte { points: move points, invert, feather }
+}
+
 priv fn put_scene_layer(mut out: std.bytes.Bytes, layer: WireSceneLayer) {
     put_scene_uint(mut out, layer.id.value.to_u64())
     let flags: u8 = if layer.enabled { 1 } else { 0 }
     if layer.crop.is_some() { flags += 2 }
     if layer.mask is .Some(m) { flags += if m.invert { 12 } else { 4 } }
     if layer.key.is_some() { flags += 16 }
+    if layer.matte is .Some(m) { flags += if m.invert { 96 } else { 32 } }
     out.push_byte(flags)
     let g = layer.geometry
     out.push_byte(g.quarter_turns)
@@ -170,6 +222,7 @@ priv fn put_scene_layer(mut out: std.bytes.Bytes, layer: WireSceneLayer) {
     if layer.crop is .Some(c) { for v in [c.x, c.y, c.width, c.height] { put_scene_uint(mut out, v.to_u64()) } }
     if layer.mask is .Some(m) { for v in [m.x, m.y, m.width, m.height] { put_scene_uint(mut out, v.to_u64()) } }
     if layer.key is .Some(key) { put_scene_key(mut out, key) }
+    if layer.matte is .Some(m) { put_scene_matte(mut out, m) }
     out.push_byte(layer.effects.len().to_u8())
     for effect in layer.effects {
         out.push_byte(scene_effect_kind(effect.name) ?? 255)
@@ -182,7 +235,7 @@ priv fn take_scene_layer(mut r: SceneReader) -> WireSceneLayer fails { WireError
     let flags = take_scene_byte(mut r)?
     let masked = flags & 4u8 != 0
     let invert = flags & 8u8 != 0
-    if flags > 31 || (invert && !masked) { fail bad_scene("layers") }
+    if flags > 127 || (invert && !masked) || flags & 96u8 == 64 { fail bad_scene("layers") }
     let quarter_turns = take_scene_byte(mut r)?
     let length = take_scene_uint(mut r, MAX_SCENE_LAYER_NAME_BYTES)?
     if length > r.bytes.len() - r.at { fail bad_scene("layers") }
@@ -216,6 +269,8 @@ priv fn take_scene_layer(mut r: SceneReader) -> WireSceneLayer fails { WireError
     }
     let key: Option<WireLayerKey> = .None
     if flags & 16u8 != 0 { key = .Some(take_scene_key(mut r)?) }
+    let matte: Option<WireLayerMatte> = .None
+    if flags & 32u8 != 0 { matte = .Some(take_scene_matte(mut r, flags & 64u8 != 0)?) }
     let effects: Vec<WireLayerEffect> = []
     let count = take_scene_byte(mut r)?
     if count.to_u64() > MAX_SCENE_LAYER_EFFECTS { fail bad_scene("effects") }
@@ -226,7 +281,7 @@ priv fn take_scene_layer(mut r: SceneReader) -> WireSceneLayer fails { WireError
         effects.push(WireLayerEffect { name: shape.0.clone(), parameters: move parameters })
     }
     WireSceneLayer {
-        id, name, enabled: flags & 1u8 != 0, opacity, z_order, crop, mask, key, effects: move effects,
+        id, name, enabled: flags & 1u8 != 0, opacity, z_order, crop, mask, key, matte: move matte, effects: move effects,
         source: if nested { .Scene { scene: WireSceneId { value: target } } } else { .Input { input: WireInputId { value: target } } },
         geometry: WireLayerGeometry { x, y, width, height, quarter_turns, tilt_millidegrees, anchor_x, anchor_y },
     }
