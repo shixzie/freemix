@@ -785,6 +785,9 @@ priv fn validate_references_report(project: Project, mut errors: Vec<ValidationE
         if !scene.background.is_premultiplied() {
             errors.push(ValidationError { entity, field: "background", kind: ValidationErrorKind.OutOfRange })
         }
+        if scene.layers.len() > MAX_SCENE_LAYERS {
+            errors.push(ValidationError { entity, field: "layers", kind: ValidationErrorKind.OutOfRange })
+        }
         let l = 0
         while l < scene.layers.len() {
             let layer = scene.layers[l]
@@ -893,12 +896,12 @@ priv fn validate_layer_report(
     if layer.crop is .Some(crop) {
         crop_w = crop.width
         crop_h = crop.height
-        if crop.width == 0 || crop.height == 0 || crop.x > dims_w || crop.y > dims_h || crop.width > dims_w || crop.height > dims_h || crop.x + crop.width > dims_w || crop.y + crop.height > dims_h {
+        if !rect_fits(crop.x, crop.y, crop.width, crop.height, dims_w, dims_h) {
             errors.push(ValidationError { entity, field: "layers.crop", kind: ValidationErrorKind.OutOfRange })
         }
     }
     if layer.mask is .Some(mask) {
-        if mask.width == 0 || mask.height == 0 || mask.x > crop_w || mask.y > crop_h || mask.width > crop_w || mask.height > crop_h || mask.x + mask.width > crop_w || mask.y + mask.height > crop_h {
+        if !rect_fits(mask.x, mask.y, mask.width, mask.height, crop_w, crop_h) {
             errors.push(ValidationError { entity, field: "layers.mask", kind: ValidationErrorKind.OutOfRange })
         }
     }

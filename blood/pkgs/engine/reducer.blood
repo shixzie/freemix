@@ -92,6 +92,8 @@ pub fn reduce_command(
     if record_history && class == .ProjectEdit {
         if command is .Catalogue { edit } && show.inputs.len() > old_count {
             record_appended(mut show, edit, old_count)
+        } else if command is .EditSceneLayer { edit } {
+            record_layer_edit(mut show, edit, inverse)
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
         }
@@ -106,6 +108,9 @@ pub fn reduce_command(
 fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), freemix.command.Rejection> {
     for input in show.inputs {
         if !input.locked { continue }
+        if input.source is .Scene { scene } && command_edits_scene(show, command, scene) {
+            return .Err(reject_input_locked(input.id))
+        }
         match command {
             .RenameInput { input: target, .. }
             | .RemoveInput { input: target }
@@ -949,16 +954,20 @@ fn apply_command_body(
         }
 
         // ------------------------- scenes and grading -------------------------
+        .EditSceneLayer { edit } => {
+            apply_layer_edit(mut show, edit, false, mut events)?
+            .Ok(.None)
+        }
         .AddSceneLayer { scene, index, layer } => {
-            apply_scene_layer_add(mut show, scene, index, layer, mut events)?
+            apply_layer_edit(mut show, added_layer(scene, index, layer), false, mut events)?
             .Ok(.None)
         }
         .UpdateSceneLayer { scene, layer } => {
-            apply_scene_layer_update(mut show, scene, layer, mut events)?
+            replace_layer(mut show, scene, layer, false, mut events)?
             .Ok(.None)
         }
         .RemoveSceneLayer { scene, layer } => {
-            apply_scene_layer_remove(mut show, scene, layer, mut events)?
+            apply_layer_edit(mut show, SceneLayerEdit { scene, layer, change: .Remove }, false, mut events)?
             .Ok(.None)
         }
         .ActivateScene { scene, to_program } => {
@@ -1528,86 +1537,6 @@ fn require_bus_index(show: ShowState, bus: freemix.types.BusId) -> Result<u64, f
 }
 
 // ---------------------------------------------------------------------------
-// Scenes.
-// ---------------------------------------------------------------------------
-
-const SCENE_CANVAS_WIDTH: u32 = 1920
-const SCENE_CANVAS_HEIGHT: u32 = 1080
-
-fn apply_scene_layer_add(
-    mut show: ShowState,
-    scene: freemix.types.SceneId,
-    index: u64,
-    layer: freemix.model.Layer,
-    mut events: Vec<EngineEvent>,
-) -> Result<(), freemix.command.Rejection> {
-    let scene_index = match show.scene_index(scene) {
-        .Some(i) => i,
-        .None => return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
-    }
-    let updated = show.scenes[scene_index].clone()
-    try {
-        updated.apply_layer_change(
-            layer.id,
-            .Add { index, layer: layer.clone() },
-            SCENE_CANVAS_WIDTH,
-            SCENE_CANVAS_HEIGHT,
-        )?
-    } catch {
-        _ => return .Err(reject_invalid("layer", "invalid_layer", "scene layer is invalid or out of bounds"))
-    }
-    show.scenes[scene_index] = updated
-    check_layer_air(show)?
-    events.push(EngineEvent.SceneLayerChanged { scene, layer: layer.id })
-    .Ok(())
-}
-
-fn apply_scene_layer_update(
-    mut show: ShowState,
-    scene: freemix.types.SceneId,
-    layer: freemix.model.Layer,
-    mut events: Vec<EngineEvent>,
-) -> Result<(), freemix.command.Rejection> {
-    let scene_index = match show.scene_index(scene) {
-        .Some(i) => i,
-        .None => return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
-    }
-    let existing = scene_index
-    match show.scenes[existing].layer_index(layer.id) {
-        .Some(index) => {
-            try {
-                freemix.model.check_scene_layer(layer.clone(), SCENE_CANVAS_WIDTH, SCENE_CANVAS_HEIGHT)?
-            } catch {
-                _ => return .Err(reject_invalid("layer", "invalid_layer", "scene layer is invalid or out of bounds"))
-            }
-            show.scenes[existing].layers[index] = layer.clone()
-        }
-        .None => return .Err(reject_not_found("layer", "unknown_layer", "scene has no such layer"))
-    }
-    check_layer_air(show)?
-    events.push(EngineEvent.SceneLayerChanged { scene, layer: layer.id })
-    .Ok(())
-}
-
-fn apply_scene_layer_remove(
-    mut show: ShowState,
-    scene: freemix.types.SceneId,
-    layer: freemix.types.LayerId,
-    mut events: Vec<EngineEvent>,
-) -> Result<(), freemix.command.Rejection> {
-    let scene_index = match show.scene_index(scene) {
-        .Some(i) => i,
-        .None => return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
-    }
-    match show.scenes[scene_index].layer_index(layer) {
-        .Some(index) => { let _ = show.scenes[scene_index].layers.try_remove(index) }
-        .None => return .Err(reject_not_found("layer", "unknown_layer", "scene has no such layer"))
-    }
-    events.push(EngineEvent.SceneLayerChanged { scene, layer })
-    .Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Grading.
 // ---------------------------------------------------------------------------
 
@@ -1693,10 +1622,8 @@ fn assign_grade_source(
             }
         }
         .Layer { scene, layer } => {
-            let scene_found = show.scene_index(scene) is .Some(_)
-            if !scene_found {
-                return .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show"))
-            }
+            let at = require_scene_index(show, scene)?
+            if show.scenes[at].layer_index(layer) is .None { return .Err(reject_unknown_layer(layer)) }
             match source {
                 .Some(value) => {
                     let found = false
@@ -2629,8 +2556,8 @@ fn apply_history(
                 .None => {}
             }
             let _ = show.history.undo.try_remove(count - 1)
-            let _ = reduce_command(mut show, entry.inverse.clone(), mut events, false)?
-            show.history.redo.push(entry.clone())
+            replay_history(mut show, settled(entry.inverse), mut events)?
+            show.history.redo.push(HistoryEntry { forward: settled(entry.forward), ..entry.clone() })
             events.push(EngineEvent.Undo { edit: entry.edit })
             .Ok(())
         }
@@ -2647,8 +2574,8 @@ fn apply_history(
                 .None => {}
             }
             let _ = show.history.redo.try_remove(count - 1)
-            let _ = reduce_command(mut show, entry.forward.clone(), mut events, false)?
-            show.history.undo.push(entry.clone())
+            replay_history(mut show, settled(entry.forward), mut events)?
+            show.history.undo.push(HistoryEntry { forward: settled(entry.forward), ..entry.clone() })
             events.push(EngineEvent.Redo { edit: entry.edit })
             .Ok(())
         }

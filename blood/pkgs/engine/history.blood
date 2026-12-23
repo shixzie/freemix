@@ -29,6 +29,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetMultiview { .. }
         | .SetDisplayOutput { .. }
         | .SetReplaySettings { .. }
+        | .EditSceneLayer { .. }
         | .AddSceneLayer { .. }
         | .UpdateSceneLayer { .. }
         | .RemoveSceneLayer { .. }
@@ -70,6 +71,11 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         .SetInputLifecycle { edit } => edit.names_input(input),
         .Catalogue { edit } => edit.names_input(input),
         .AddSceneLayer { layer, .. } | .UpdateSceneLayer { layer, .. } => layer_names_input(layer, input),
+        .EditSceneLayer { edit } => match edit.change {
+            .Add { layer, .. } => layer_names_input(layer, input),
+            .Key { key: .Some(key) } => key.key_input() == .Some(input),
+            _ => false,
+        },
         .SetShortcut { shortcut } => shortcut_names_input(shortcut, input),
         .AddTitle { input: id, .. } => id == input,
         .SetMultiview { definition: .Some(d), .. } => d.uses_input(input),
@@ -225,6 +231,7 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             },
             .None => .None,
         },
+        .EditSceneLayer { edit } => layer_edit_inverse(show, edit),
         .AddSceneLayer { scene, layer, .. } => .Some(EngineCommand.RemoveSceneLayer { scene, layer: layer.id }),
         .UpdateSceneLayer { scene, layer } => match show.scene_by_id(scene) {
             .Some(existing) => match existing.layer_by_id(layer.id) {
@@ -362,19 +369,9 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
 
 /// Removes every undo/redo entry naming `input` (input removal forgets it).
 pub fn forget_input_entries(mut show: ShowState, input: freemix.types.InputId) {
-    let kept_undo: Vec<HistoryEntry> = []
-    for entry in show.history.undo {
-        if !command_names_input(entry.forward.clone(), input) && !command_names_input(entry.inverse.clone(), input) {
-            kept_undo.push(entry.clone())
-        }
+    show.history = ShowHistory {
+        undo: without_input(show.history.undo, input), redo: without_input(show.history.redo, input),
     }
-    let kept_redo: Vec<HistoryEntry> = []
-    for entry in show.history.redo {
-        if !command_names_input(entry.forward.clone(), input) && !command_names_input(entry.inverse.clone(), input) {
-            kept_redo.push(entry.clone())
-        }
-    }
-    show.history = ShowHistory { undo: kept_undo, redo: kept_redo }
 }
 
 /// Records one accepted project edit. Returns true when an entry was pushed.

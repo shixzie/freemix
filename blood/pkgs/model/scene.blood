@@ -492,12 +492,19 @@ pub fn Scene.can_enable_another_layer(scene: Scene) -> bool {
     scene.enabled_layer_count() < MAX_RENDERED_LAYERS
 }
 
+/// Layer ids are nonzero 32-bit values on the wire.
+pub const MAX_LAYER_ID: u64 = 4_294_967_295
+
 pub fn Scene.next_layer_id(scene: Scene) -> u64 {
     let max: u64 = 0
     for layer in scene.layers {
         if layer.id.value > max { max = layer.id.value }
     }
-    max + 1
+    if max < MAX_LAYER_ID { return max + 1 }
+    // The highest id is taken: use the first gap instead of overflowing.
+    let next: u64 = 1
+    while scene.layer_index(freemix.types.LayerId { value: next }) is .Some(_) { next += 1 }
+    next
 }
 
 pub fn Scene.check_animation(scene: Scene) -> () fails { ModelError } {
@@ -551,9 +558,9 @@ pub fn check_scene_layer(layer: Layer, canvas_width: u32, canvas_height: u32) ->
 }
 
 priv fn rect_fits(x: u32, y: u32, width: u32, height: u32, limit_width: u32, limit_height: u32) -> bool {
-    width != 0 && height != 0 && x <= limit_width && y <= limit_height
-        && width <= limit_width && height <= limit_height
-        && x + width <= limit_width && y + height <= limit_height
+    // Subtract from the checked limit: a hostile origin plus size overflows.
+    width != 0 && height != 0 && width <= limit_width && height <= limit_height
+        && x <= limit_width - width && y <= limit_height - height
 }
 
 pub fn check_effects(effects: [LayerEffect]) -> () fails { ModelError } {
@@ -593,11 +600,39 @@ pub fn Scene.apply_layer_change(
     canvas_width: u32,
     canvas_height: u32,
 ) -> () fails { ModelError } {
-    let canvas = (canvas_width, canvas_height)
+    change_layer(mut scene, id, change, (canvas_width, canvas_height), true)?
+}
+
+/// Applies the inverse or forward half of an edit this scene already
+/// accepted. Every shape check still holds, but the layer limits do not: a
+/// project loaded above them must return to exactly where it was.
+pub fn Scene.restore_layer_change(
+    mut scene: Scene,
+    id: freemix.types.LayerId,
+    change: SceneLayerChange,
+    canvas_width: u32,
+    canvas_height: u32,
+) -> () fails { ModelError } {
+    change_layer(mut scene, id, change, (canvas_width, canvas_height), false)?
+}
+
+priv fn change_layer(
+    mut scene: Scene,
+    id: freemix.types.LayerId,
+    change: SceneLayerChange,
+    canvas: (u32, u32),
+    limited: bool,
+) -> () fails { ModelError } {
     match change {
         .Add { index, layer } => {
             if layer.id != id {
                 fail ModelError.Invalid { field: "layer.id", detail: "added layer id must match edited id" }
+            }
+            if id.value == 0 || (limited && id.value > MAX_LAYER_ID) {
+                fail ModelError.InvalidId { value: id.value }
+            }
+            if limited && scene.layers.len() >= MAX_SCENE_LAYERS {
+                fail ModelError.TooMany { what: "layers", count: scene.layers.len() + 1, maximum: MAX_SCENE_LAYERS }
             }
             if scene.layer_index(id) is Option.Some(_) {
                 fail ModelError.DuplicateId { what: "layers.id", id: id.value }
@@ -606,7 +641,7 @@ pub fn Scene.apply_layer_change(
                 fail ModelError.OutOfRange { field: "layer.index" }
             }
             check_scene_layer(layer.clone(), canvas.0, canvas.1)?
-            if layer.enabled && !scene.can_enable_another_layer() {
+            if limited && layer.enabled && !scene.can_enable_another_layer() {
                 fail ModelError.Locked { what: "too_many_enabled_layers" }
             }
             try { scene.layers.insert(index, layer.clone())? } catch { std.NotFound { .. } => fail ModelError.OutOfRange { field: "layer.index" } }
@@ -621,7 +656,7 @@ pub fn Scene.apply_layer_change(
         .Appearance { enabled, opacity } => {
             let index = require_layer_index(scene, id)?
             let layer = scene.layers[index].clone()
-            if enabled && !layer.enabled && !scene.can_enable_another_layer() {
+            if limited && enabled && !layer.enabled && !scene.can_enable_another_layer() {
                 fail ModelError.Locked { what: "too_many_enabled_layers" }
             }
             layer.enabled = enabled

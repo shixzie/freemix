@@ -1,0 +1,347 @@
+namespace freemix.engine
+
+priv fn ld_scene(id: u64) -> freemix.types.SceneId { freemix.types.SceneId { value: id } }
+priv fn ld_id(id: u64) -> freemix.types.LayerId { freemix.types.LayerId { value: id } }
+
+priv fn ld_layer(id: u64, source: freemix.model.SourceRef) -> freemix.model.Layer {
+    freemix.model.Layer { id: ld_id(id), name: "L${id}", source }
+}
+
+/// Scene 1 (Input 2) has three layers; scene 2 is not shown by an input.
+priv fn ld_show() -> ShowState {
+    let show = ShowState.demo()
+    show.inputs[1].source = .Scene { scene: ld_scene(1) }
+    show.scenes = [
+        freemix.model.Scene { id: ld_scene(1), name: "Main", layers: [
+            ld_layer(1, .Input { id: input1() }), ld_layer(2, .Input { id: input3() }), ld_layer(3, .Input { id: input1() }),
+        ] },
+        freemix.model.Scene { id: ld_scene(2), name: "Inner", layers: [ld_layer(1, .Input { id: input3() })] },
+    ]
+    move show
+}
+
+priv fn ld_edit(layer: u64, change: freemix.model.SceneLayerChange) -> EngineCommand {
+    .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(1), layer: ld_id(layer), change: change.clone() } }
+}
+
+priv fn ld_drag(layer: u64, change: freemix.model.SceneLayerChange, continues: bool, gesture: u64) -> EngineCommand {
+    .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(1), layer: ld_id(layer), change: change.clone(), continues, gesture } }
+}
+
+priv fn ld_at(x: i32) -> freemix.model.SceneLayerChange {
+    .Geometry { geometry: freemix.model.LayerGeometry { translation_x: x } }
+}
+
+priv fn ld_add(source: freemix.model.SourceRef) -> EngineCommand {
+    ld_edit(9, .Add { index: 0, layer: ld_layer(9, source) })
+}
+
+priv fn ld_look(enabled: bool, opacity: u8) -> freemix.model.SceneLayerChange { .Appearance { enabled, opacity } }
+
+priv fn ld_fill(input: freemix.types.InputId) -> freemix.model.SceneLayerChange {
+    .Key { key: .Some(.Fill(freemix.model.FillLayerKey { key_input: input })) }
+}
+
+/// The refusal's code, field and issue; the show must not have changed.
+priv fn ld_issue(show: ShowState, cmd: EngineCommand) -> str {
+    let out = refused(show, cmd)
+    assert out.show == show
+    let .Some(why) = out.rejection else { return "" }
+    "${why.code.as_str()} ${why.fields[0].field} ${why.fields[0].code}"
+}
+
+priv fn ld_undo(show: ShowState) -> ShowState { ok(show, .Undo { expected_edit: .None }).show }
+priv fn ld_redo(show: ShowState) -> ShowState { ok(show, .Redo { expected_edit: .None }).show }
+
+test "layer designer: every property edit announces the layout and undoes and redoes exactly" {
+    let show = ld_show()
+    let geometry = freemix.model.LayerGeometry {
+        translation_x: -40, translation_y: 25, width: 640, height: 360, rotation: .Deg90,
+        tilt_millidegrees: -45_000, anchor: freemix.model.LayerAnchor { x: 0, y: 10_000 },
+    }
+    let added = freemix.model.Layer { opacity: 9, z_order: -5, ..ld_layer(8, .Scene { id: ld_scene(2) }) }
+    let edits: Vec<(u64, freemix.model.SceneLayerChange)> = [
+        (1, .Geometry { geometry }),
+        (1, .Appearance { enabled: false, opacity: 77 }),
+        (1, .Crop { crop: .Some(freemix.model.CropRect { x: 10, y: 10, width: 200, height: 100 }) }),
+        (1, .Mask { mask: .Some(freemix.model.RectMask { x: 150, y: 0, width: 50, height: 100, invert: true }) }),
+        (1, .ZOrder { z_order: -2_147_483_648 }),
+        (1, ld_fill(input4())),
+        (1, .Effects { effects: [freemix.model.LayerEffect { name: "blur", parameters: [16] }] }),
+        (1, .Move { index: 2 }),
+        (8, .Add { index: 1, layer: added }),
+        (2, .Remove),
+        (1, .Mask { mask: .None }),
+        (1, .Crop { crop: .None }),
+        (1, .Key { key: .None }),
+    ]
+    let states: Vec<Vec<freemix.model.Scene>> = [show.scenes.clone()]
+    for row in edits {
+        let out = ok(show, ld_edit(row.0, row.1))
+        show = out.show.clone()
+        let .SceneLayerChanged { scene, layer, edit: .Some(edit), layout } = out.events[0] else { assert false; return }
+        assert scene == ld_scene(1) && layer == ld_id(row.0) && edit.change == row.1
+        assert layout.width == 1920 && layout.height == 1080 && layout.layers == show.scenes[0].layers
+        states.push(show.scenes.clone())
+    }
+    assert show.scenes[0].layers.map { l => l.id.value } == [8, 3, 1]
+    assert show.history.undo.len() == edits.len()
+    for back in 0..edits.len() {
+        show = ld_undo(show)
+        assert show.scenes == states[edits.len() - 1 - back]
+    }
+    for i in 1..=edits.len() {
+        show = ld_redo(show)
+        assert show.scenes == states[i]
+    }
+}
+
+test "layer designer: invalid edits name the field and change nothing" {
+    let show = ld_show()
+    let big: u32 = 4_294_967_295
+    assert ld_issue(show, ld_edit(9, ld_at(1))) == "not_found layer unknown_layer"
+    assert ld_issue(show, .EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(7), layer: ld_id(1), change: ld_at(1) } })
+        == "not_found scene unknown_scene"
+    for geometry in [
+        freemix.model.LayerGeometry { width: 0 }, freemix.model.LayerGeometry { height: 8_193 },
+        freemix.model.LayerGeometry { tilt_millidegrees: 45_000 },
+        freemix.model.LayerGeometry { anchor: freemix.model.LayerAnchor { x: 10_001, y: 0 } },
+    ] { assert ld_issue(show, ld_edit(1, .Geometry { geometry })) == "invalid_command geometry invalid_geometry" }
+    for crop in [
+        freemix.model.CropRect { x: 0, y: 0, width: 0, height: 5 }, freemix.model.CropRect { x: 1, y: 0, width: 1920, height: 5 },
+        freemix.model.CropRect { x: big, y: big, width: big, height: big },
+    ] { assert ld_issue(show, ld_edit(1, .Crop { crop: .Some(crop) })) == "invalid_command crop invalid_crop" }
+    let masked = ok(show, ld_edit(1, .Mask { mask: .Some(freemix.model.RectMask { x: 100, y: 0, width: 100, height: 9 }) })).show
+    let tight = freemix.model.SceneLayerChange.Crop { crop: .Some(freemix.model.CropRect { width: 199, height: 9 }) }
+    assert ld_issue(masked, ld_edit(1, tight)) == "invalid_command mask invalid_mask"
+    let _ = ok(show, ld_edit(1, tight))
+    assert ld_issue(show, ld_edit(1, .Mask { mask: .Some(freemix.model.RectMask { x: 1, y: 0, width: big, height: 9 }) }))
+        == "invalid_command mask invalid_mask"
+    assert ld_issue(show, ld_edit(1, .Key { key: .Some(.Luma(freemix.model.LumaLayerKey { low: 9, high: 9 })) }))
+        == "invalid_command key invalid_key"
+    for effect in [freemix.model.LayerEffect { name: "sepia", parameters: [1] }, freemix.model.LayerEffect { name: "blur", parameters: [17] }] {
+        assert ld_issue(show, ld_edit(1, .Effects { effects: [effect.clone()] })) == "invalid_command effects invalid_effect"
+    }
+    assert ld_issue(show, ld_edit(1, .Move { index: 3 })) == "invalid_command index out_of_range"
+    let input = freemix.model.SourceRef.Input { id: input1() }
+    assert ld_issue(show, ld_edit(9, .Add { index: 4, layer: ld_layer(9, input) })) == "invalid_command index out_of_range"
+    assert ld_issue(show, ld_edit(1, .Add { index: 0, layer: ld_layer(1, input) })) == "invalid_command layer duplicate_layer"
+    assert ld_issue(show, ld_edit(0, .Add { index: 0, layer: ld_layer(0, input) })) == "invalid_command layer invalid_id"
+    assert ld_issue(show, ld_edit(9, .Add { index: 0, layer: ld_layer(8, input) })) == "invalid_command spec layer_mismatch"
+    assert ld_issue(show, ld_edit(9, .Add { index: 0, layer: freemix.model.Layer { name: "  ", ..ld_layer(9, input) } }))
+        == "invalid_command spec blank_name"
+}
+
+test "layer designer: bounds follow the project canvas instead of a fixed HD frame" {
+    let show = ld_show()
+    show.canvas = freemix.types.VideoDimensions { width: 3840, height: 2160 }
+    let uhd = freemix.model.SceneLayerChange.Crop { crop: .Some(freemix.model.CropRect { x: 1920, y: 1080, width: 1920, height: 1080 }) }
+    let _ = ok(show, ld_edit(1, uhd))
+    show.canvas = freemix.types.VideoDimensions { width: 1280, height: 720 }
+    let hd = freemix.model.SceneLayerChange.Crop { crop: .Some(freemix.model.CropRect { width: 1281, height: 720 }) }
+    assert ld_issue(show, ld_edit(1, hd)) == "invalid_command crop invalid_crop"
+}
+
+test "layer designer: sources must exist and cycles are found through aliases, keys and disabled layers" {
+    let show = ld_show()
+    assert ld_issue(show, ld_add(.Input { id: input6() })) == "not_found spec unknown_input"
+    assert ld_issue(show, ld_add(.Scene { id: ld_scene(5) })) == "not_found spec unknown_scene"
+    assert ld_issue(show, ld_add(.Scene { id: ld_scene(1) })) == "invalid_command spec source_cycle"
+    assert ld_issue(show, ld_add(.Input { id: input2() })) == "invalid_command spec source_cycle"
+    assert ld_issue(show, ld_edit(1, ld_fill(input6()))) == "not_found key unknown_input"
+    assert ld_issue(show, ld_edit(1, ld_fill(input2()))) == "invalid_command key source_cycle"
+    let _ = ok(show, ld_add(.Scene { id: ld_scene(2) }))
+    // Input 4 is an alias of the input that shows scene 1.
+    show.inputs[3].saved_kind = .Some(.Alias { target: input2() })
+    assert ld_issue(show, ld_add(.Input { id: input4() })) == "invalid_command spec source_cycle"
+    assert ld_issue(show, ld_edit(1, ld_fill(input4()))) == "invalid_command key source_cycle"
+    show.scenes[1].layers[0].enabled = false
+    show.scenes[1].layers[0].key = .Some(.Fill(freemix.model.FillLayerKey { key_input: input4() }))
+    assert ld_issue(show, ld_add(.Scene { id: ld_scene(2) })) == "invalid_command spec source_cycle"
+    let changed = freemix.model.Layer { source: .Scene { id: ld_scene(2) }, ..show.scenes[0].layers[0].clone() }
+    assert ld_issue(show, .UpdateSceneLayer { scene: ld_scene(1), layer: changed }) == "invalid_command source source_cycle"
+}
+
+test "layer designer: animated or graded layers cannot be removed and grades need a layer" {
+    let show = ld_show()
+    show.scenes[0].animation.tracks = [freemix.model.LayerAnimationTrack { layer: ld_id(1) }]
+    assert ld_issue(show, ld_edit(1, .Remove)) == "conflict layer layer_animated"
+    assert ld_issue(show, .RemoveSceneLayer { scene: ld_scene(1), layer: ld_id(1) }) == "conflict layer layer_animated"
+    let warm = GradeEdit.ApplyPreset { preset: "warm" }
+    assert ld_issue(show, .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(9) }, edit: warm.clone() })
+        == "not_found layer unknown_layer"
+    let graded = ok(show, .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(2) }, edit: warm }).show
+    assert ld_issue(graded, ld_edit(2, .Remove)) == "conflict layer layer_graded"
+    let removed = ok(ld_undo(graded), ld_edit(2, .Remove)).show
+    assert ld_undo(removed).scenes == show.scenes
+}
+
+test "layer designer: the project padlock and every Scene input showing the scene refuse edits, undo and redo" {
+    let show = ok(ld_show(), ld_edit(1, ld_at(5))).show
+    let library = freemix.model.ProjectGrade { id: 4, name: "Look" }
+    show.grading.grades = [library.clone()]
+    show.grading.layers = [freemix.model.LayerGradeAssignment {
+        target: freemix.model.SceneLayerRef { scene: ld_scene(1), layer: ld_id(3) }, source: .Library { id: 4 },
+    }]
+    show.inputs[3].source = .Scene { scene: ld_scene(1) }
+    show.inputs[3].locked = true
+    let locked = "conflict input input_locked"
+    for cmd in [ld_edit(1, ld_at(9)), .Undo { expected_edit: .None }, .RemoveSceneLayer { scene: ld_scene(1), layer: ld_id(1) },
+        .SetSceneFlatten { scene: ld_scene(1), mode: .Precompose },
+        .Grade { target: .Layer { scene: ld_scene(1), layer: ld_id(1) }, edit: .ApplyPreset { preset: "warm" } },
+        .Grade { target: .Program, edit: .SetLibrary { grade: library } }] { assert ld_issue(show, cmd) == locked }
+    let other = EngineCommand.EditSceneLayer { edit: SceneLayerEdit { scene: ld_scene(2), layer: ld_id(1), change: ld_at(9) } }
+    let _ = ok(show, other)
+    show.inputs[3].locked = false
+    let undone = ld_undo(show)
+    undone.inputs[1].locked = true
+    assert ld_issue(undone, .Redo { expected_edit: .None }) == locked
+    show.project_locked = true
+    assert ld_issue(show, other) == "conflict lock project_locked"
+}
+
+test "layer designer: an on-air scene cannot expose a closed source, directly, by key or through a nested scene" {
+    let show = ld_show()
+    show.scenes[1].layers[0].source = .Input { id: input4() }
+    show.scenes[1].layers[0].enabled = false
+    show.scenes[0].layers[0].source = .Scene { id: ld_scene(2) }
+    let air = ok(show, .Cut).show
+    let closed = ok(air, .SetInputLifecycle { edit: .SetClosed { input: input4(), closed: true } }).show
+    let inner = EngineCommand.EditSceneLayer { edit: SceneLayerEdit {
+        scene: ld_scene(2), layer: ld_id(1), change: .Appearance { enabled: true, opacity: 255 } } }
+    assert ld_issue(closed, inner) == "conflict layer input_closed"
+    assert ld_issue(closed, ld_edit(2, ld_fill(input4()))) == "conflict layer input_closed"
+    let layer = ld_layer(9, .Input { id: input4() })
+    assert ld_issue(closed, ld_edit(9, .Add { index: 0, layer: layer.clone() })) == "conflict layer input_closed"
+    let hidden = ok(closed, ld_edit(9, .Add { index: 0, layer: freemix.model.Layer { enabled: false, ..layer } })).show
+    assert ld_issue(hidden, ld_edit(9, .Appearance { enabled: true, opacity: 1 })) == "conflict layer input_closed"
+    let _ = ok(hidden, ld_edit(9, ld_at(4)))
+    let reopened = ok(hidden, .SetInputLifecycle { edit: .SetClosed { input: input4(), closed: false } }).show
+    let _ = ok(reopened, inner)
+}
+
+test "layer designer: 64 enabled and 192 total layers are the limits, but history may restore a loaded excess" {
+    let show = ld_show()
+    let input = freemix.model.SourceRef.Input { id: input1() }
+    show.scenes[0].layers = []
+    for i in 1..=64u64 { show.scenes[0].layers.push(ld_layer(i, input)) }
+    let off = freemix.model.Layer { enabled: false, ..ld_layer(70, input) }
+    assert ld_issue(show, ld_edit(65, .Add { index: 0, layer: ld_layer(65, input) })) == "conflict enabled too_many_enabled_layers"
+    let idle = ok(show, ld_edit(70, .Add { index: 0, layer: off.clone() })).show
+    assert ld_issue(idle, ld_edit(70, .Appearance { enabled: true, opacity: 255 })) == "conflict enabled too_many_enabled_layers"
+    assert ld_issue(idle, .UpdateSceneLayer { scene: ld_scene(1), layer: ld_layer(70, input) }) == "conflict enabled too_many_enabled_layers"
+    for i in 65..=192u64 { show.scenes[0].layers.push(freemix.model.Layer { id: ld_id(i), ..off.clone() }) }
+    assert ld_issue(show, ld_edit(200, .Add { index: 0, layer: freemix.model.Layer { id: ld_id(200), ..off.clone() } }))
+        == "conflict layer too_many_layers"
+    show.scenes[0].layers[100].enabled = true
+    show.scenes[0].layers.push(freemix.model.Layer { id: ld_id(200), ..off })
+    let dark = ok(show, ld_edit(1, .Appearance { enabled: false, opacity: 3 })).show
+    assert ld_undo(dark).scenes == show.scenes
+    let fewer = ok(show, ld_edit(200, .Remove)).show
+    assert ld_undo(fewer).scenes == show.scenes
+}
+
+test "layer designer: a gesture is one undo step per layer and ends at undo, redo or another property" {
+    let show = ld_show()
+    let a = ok(show, ld_drag(1, ld_at(1), false, 7)).show
+    let b = ok(a, ld_drag(2, ld_at(1), false, 7)).show
+    let c = ok(ok(b, ld_drag(1, ld_at(2), true, 7)).show, ld_drag(2, ld_at(3), true, 7)).show
+    assert c.history.undo.len() == 2 && c.history.undo[0].edit == 1 && c.history.undo[1].edit == 2
+    let one = ld_undo(c)
+    assert one.scenes[0].layers[1].geometry.translation_x == 0 && one.scenes[0].layers[0].geometry.translation_x == 2
+    assert ld_undo(one).scenes == show.scenes
+    let again = ld_redo(ld_redo(ld_undo(one)))
+    assert again.scenes == c.scenes
+    // The replayed step is closed; the same token opens a new one.
+    let after = ok(again, ld_drag(2, ld_at(4), true, 7)).show
+    assert after.history.undo.len() == 3
+    // An edit made while redo is available never folds.
+    let forked = ok(one, ld_drag(1, ld_at(5), true, 7)).show
+    assert forked.history.undo.len() == 2 && forked.history.redo.is_empty()
+    assert ok(c, ld_drag(1, ld_at(5), true, 8)).show.history.undo.len() == 3
+    assert ok(c, ld_drag(1, ld_at(5), true, 0)).show.history.undo.len() == 3
+    assert ok(c, ld_drag(1, ld_at(5), false, 7)).show.history.undo.len() == 3
+    let mixed = ok(c, ld_drag(1, .ZOrder { z_order: 2 }, true, 7)).show
+    assert ok(mixed, ld_drag(1, ld_at(5), true, 7)).show.history.undo.len() == 4
+    let renamed = ok(c, .RenameInput { input: input4(), name: "Wide" }).show
+    assert ok(renamed, ld_drag(1, ld_at(5), true, 7)).show.history.undo.len() == 4
+    let undone = ok(c, .Undo { expected_edit: .None })
+    assert undone.events[0] is .SceneLayerChanged { edit: .Some(edit), .. } && !edit.continues && edit.gesture == 0
+}
+
+test "layer designer: a gesture that returns to its start leaves no undo step" {
+    let show = ld_show()
+    let start = freemix.model.SceneLayerChange.Geometry { geometry: show.scenes[0].layers[0].geometry }
+    let still = ok(show, ld_drag(1, start, false, 5)).show
+    assert still.history.undo.is_empty()
+    let moved = ok(still, ld_drag(1, ld_at(30), true, 5)).show
+    let other = ok(moved, ld_drag(2, ld_at(30), false, 5)).show
+    let back = ok(other, ld_drag(1, start, true, 5)).show
+    assert back.history.undo.len() == 1 && back.history.undo[0].edit == 2
+    assert ld_undo(back).scenes == show.scenes
+    let further = ok(back, ld_drag(1, ld_at(31), true, 5)).show
+    assert further.history.undo.len() == 2 && ld_undo(ld_undo(further)).scenes == show.scenes
+}
+
+test "layer designer: visibility does not fold across another layer, so the enabled limit cannot strand undo" {
+    let show = ld_show()
+    let input = freemix.model.SourceRef.Input { id: input1() }
+    for i in 4..=65u64 { show.scenes[0].layers.push(ld_layer(i, input)) }
+    show.scenes[0].layers[0].enabled = false
+    assert show.scenes[0].enabled_layer_count() == 64
+    let a = ok(show, ld_drag(1, ld_look(false, 9), false, 3)).show
+    let b = ok(a, ld_drag(2, ld_look(false, 255), false, 3)).show
+    let c = ok(b, ld_drag(1, ld_look(false, 8), true, 3)).show
+    assert c.history.undo.len() == 2
+    let d = ok(c, ld_drag(1, ld_look(true, 8), true, 3)).show
+    assert d.history.undo.len() == 3
+    assert ld_undo(ld_undo(ld_undo(d))).scenes == show.scenes
+}
+
+test "layer designer: folding looks back at most 32 entries" {
+    for others in [31u64, 32u64] {
+        let show = ld_show()
+        for i in 4..=40u64 { show.scenes[0].layers.push(ld_layer(i, .Input { id: input1() })) }
+        show = ok(show, ld_drag(1, ld_at(1), false, 6)).show
+        for i in 0..others { show = ok(show, ld_edit(i + 4, ld_at(1))).show }
+        show = ok(show, ld_drag(1, ld_at(2), true, 6)).show
+        assert show.history.undo.len() == (if others == 31 { 32 } else { 34 })
+    }
+}
+
+test "layer designer: forgetting a removed input never leaves an undo step that cannot run" {
+    let show = ld_show()
+    let base = ok(show, .RenameInput { input: input3(), name: "Wide" }).show
+    let out = ok(base, ld_edit(9, .Add { index: 0, layer: ld_layer(9, .Input { id: input4() }) })).show
+    out = ok(out, ld_edit(9, ld_at(6))).show
+    out = ok(out, ld_edit(1, .Move { index: 3 })).show
+    out = ok(out, ld_edit(9, .Remove)).show
+    out = ok(out, ld_edit(2, .ZOrder { z_order: 4 })).show
+    out = ok(out, ld_edit(2, ld_fill(input4()))).show
+    out = ok(out, ld_edit(2, .Key { key: .None })).show
+    let removed = ok(out, .RemoveInput { input: input4() }).show
+    assert removed.history.undo.map { e => e.edit } == [1, 6]
+    let first = ld_undo(removed)
+    assert first.scenes[0].layers.any { l => l.id == ld_id(2) && l.z_order == 0 }
+    assert ld_undo(first).inputs[2].name == "Camera 3"
+}
+
+test "layer designer: whole-layer commands share the checks, announcements and exact history" {
+    let show = ld_show()
+    let add = ok(show, .AddSceneLayer { scene: ld_scene(1), index: 1, layer: ld_layer(9, .Input { id: input4() }) })
+    let .SceneLayerChanged { edit, layout, .. } = add.events[0] else { assert false; return }
+    assert edit is .Some(e) && e.change is .Add { index: 1, .. }
+    assert layout.layers[1].id == ld_id(9)
+    let other = freemix.model.Layer { source: .Scene { id: ld_scene(2) }, ..ld_layer(9, .Input { id: input4() }) }
+    let changed = ok(add.show, .UpdateSceneLayer { scene: ld_scene(1), layer: other })
+    assert changed.events[0] is .SceneLayerChanged { edit: .None, .. }
+    let gone = ok(changed.show, .RemoveSceneLayer { scene: ld_scene(1), layer: ld_id(9) }).show
+    assert gone.scenes == show.scenes
+    let back = ld_undo(gone)
+    assert back.scenes == changed.show.scenes && ld_undo(back).scenes == add.show.scenes
+    assert ld_undo(ld_undo(back)).scenes == show.scenes
+    assert ld_redo(ld_redo(ld_redo(ld_undo(ld_undo(back))))).scenes == gone.scenes
+    let .Some(typed) = edit else { assert false; return }
+    assert std.json.decode<SceneLayerEdit>(std.json.encode(typed))? == typed
+    assert std.json.decode<SceneLayout>(std.json.encode(layout))? == layout
+}

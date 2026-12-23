@@ -1,0 +1,45 @@
+namespace freemix.model
+
+priv fn ld_project() -> Project {
+    let project = Project {}
+    project.inputs = [color_input(1, "One"), color_input(2, "Two")]
+    project.inputs[1].kind = .Scene { scene_id: sid(1), audio_source: .None }
+    project.scenes = [Scene { id: sid(1), layers: [Layer { id: lid(1), source: .Input { id: iid(1) } }] }, Scene { id: sid(2) }]
+    move project
+}
+
+priv fn ld_add(source: SourceRef) -> SceneLayerChange { .Add { index: 0, layer: Layer { id: lid(5), source } } }
+
+priv fn ld_refusal(project: Project, layer: u64, change: SceneLayerChange) -> Option<ModelError> {
+    let draft = project.clone()
+    let error: Option<ModelError> = try { draft.apply_scene_layer_change(sid(1), lid(layer), change)?; .None } catch { e => .Some(e) }
+    assert draft == project || error is .None
+    move error
+}
+
+test "layer designer: offline edits check references, cycles and grades and leave a refused project alone" {
+    let project = ld_project()
+    assert ld_refusal(project, 5, ld_add(.Input { id: iid(9) })) == .Some(ModelError.UnknownInput { id: 9 })
+    assert ld_refusal(project, 5, ld_add(.Scene { id: sid(9) })) == .Some(ModelError.UnknownScene { id: 9 })
+    assert ld_refusal(project, 5, ld_add(.Input { id: iid(2) })) is .Some(.Cycle { .. })
+    assert ld_refusal(project, 5, ld_add(.Scene { id: sid(2) })) is .None
+    let key = SceneLayerChange.Key { key: .Some(.Fill(FillLayerKey { key_input: iid(2) })) }
+    assert ld_refusal(project, 1, key) is .Some(.Cycle { .. })
+    project.grading.layers.push(LayerGradeAssignment { target: SceneLayerRef { scene: sid(1), layer: lid(1) }, source: .Inline { values: GradeValues {} } })
+    assert ld_refusal(project, 1, .Remove) == .Some(ModelError.Locked { what: "layer_graded" })
+}
+
+test "layer designer: hostile rectangles and ids are refused without overflowing" {
+    let big: u32 = 4_294_967_295
+    let project = ld_project()
+    project.scenes[0].layers[0].crop = .Some(CropRect { x: big, y: 1, width: big, height: big })
+    project.scenes[0].layers[0].mask = .Some(RectMask { x: big, y: big, width: big, height: big })
+    let report = validate_project(project)
+    assert report.errors.any { e => e.field == "layers.crop" }
+    assert report.errors.any { e => e.field == "layers.mask" }
+    let scene = Scene { layers: [Layer { id: lid(MAX_LAYER_ID) }, Layer { id: lid(1) }] }
+    assert scene.next_layer_id() == 2
+    let crowded = ld_project()
+    for i in 2..=193u64 { crowded.scenes[0].layers.push(Layer { id: lid(i), enabled: false, source: .Input { id: iid(1) } }) }
+    assert validate_project(crowded).errors.any { e => e.field == "layers" }
+}

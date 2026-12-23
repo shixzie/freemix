@@ -614,6 +614,9 @@ pub fn Project.set_scene_layers(mut project: Project, scene_id: freemix.types.Sc
     let scene = candidate
     let seen: Vec<freemix.types.LayerId> = []
     let enabled: u64 = 0
+    if layers.len() > MAX_SCENE_LAYERS {
+        fail ModelError.TooMany { what: "layers", count: layers.len(), maximum: MAX_SCENE_LAYERS }
+    }
     for layer in layers {
         if layer.id.value == 0 {
             fail ModelError.InvalidId { value: 0 }
@@ -660,6 +663,9 @@ pub fn Project.add_scene_layer(
     let canvas_w = project.settings.video.dims.width.to_u32()
     let canvas_h = project.settings.video.dims.height.to_u32()
     let candidate = project.scenes[index].clone()
+    if candidate.layers.len() >= MAX_SCENE_LAYERS {
+        fail ModelError.TooMany { what: "layers", count: candidate.layers.len() + 1, maximum: MAX_SCENE_LAYERS }
+    }
     if candidate.layer_index(layer.id) is .Some(_) {
         fail ModelError.DuplicateId { what: "layers.id", id: layer.id.value }
     }
@@ -683,7 +689,40 @@ pub fn Project.apply_scene_layer_change(
     let canvas_h = project.settings.video.dims.height.to_u32()
     let scene = project.scenes[index].clone()
     scene.apply_layer_change(layer_id, change, canvas_w, canvas_h)?
+    match change {
+        .Add { layer, .. } => {
+            check_layer_source(project, layer.source)?
+            if layer.key is .Some(key) { check_layer_key(project, key)? }
+        },
+        .Key { key: .Some(key) } => check_layer_key(project, key)?,
+        .Remove => {
+            for row in project.grading.layers {
+                if row.target.scene == scene_id && row.target.layer == layer_id {
+                    fail ModelError.Locked { what: "layer_graded" }
+                }
+            }
+        },
+        _ => {},
+    }
+    let previous = project.scenes[index].clone()
     project.scenes[index] = scene
+    if change is .Add { .. } | .Key { .. } && scene_reaches_itself(project, scene_id) {
+        project.scenes[index] = previous
+        fail ModelError.Cycle { what: "layers.source" }
+    }
+}
+
+priv fn check_layer_source(project: Project, source: SourceRef) -> () fails { ModelError } {
+    match source {
+        .Input { id } => if !has_input(project, id) { fail ModelError.UnknownInput { id: id.value } },
+        .Scene { id } => if !has_scene(project, id) { fail ModelError.UnknownScene { id: id.value } },
+    }
+}
+
+priv fn check_layer_key(project: Project, key: LayerKey) -> () fails { ModelError } {
+    if key.key_input() is .Some(id) && !has_input(project, id) {
+        fail ModelError.UnknownInput { id: id.value }
+    }
 }
 
 pub fn Project.set_scene_background(mut project: Project, scene_id: freemix.types.SceneId, background: Rgba8) -> () fails { ModelError } {

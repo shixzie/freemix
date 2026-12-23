@@ -635,6 +635,7 @@ pub enum EngineCommand {
     SetMasterMute { muted: bool }
 
     // --- scenes and grading ---
+    EditSceneLayer { edit: SceneLayerEdit }
     AddSceneLayer { scene: freemix.types.SceneId, index: u64, layer: freemix.model.Layer }
     UpdateSceneLayer { scene: freemix.types.SceneId, layer: freemix.model.Layer }
     RemoveSceneLayer { scene: freemix.types.SceneId, layer: freemix.types.LayerId }
@@ -717,7 +718,13 @@ pub enum EngineEvent {
     StripChanged { input: freemix.types.InputId }
     BusChanged { bus: freemix.types.BusId }
     MasterChanged
-    SceneLayerChanged { scene: freemix.types.SceneId, layer: freemix.types.LayerId }
+    /// `edit` is absent only for a whole-layer replacement.
+    SceneLayerChanged {
+        scene: freemix.types.SceneId
+        layer: freemix.types.LayerId
+        edit: Option<SceneLayerEdit>
+        layout: SceneLayout
+    }
     SceneFlattenChanged { scene: freemix.types.SceneId }
     GradeChanged { target: GradeTarget }
     TitleAdded { input: freemix.types.InputId }

@@ -13,6 +13,8 @@ pub const MAX_AUDIO_SAMPLE_RATE_HZ: u64 = 384_000
 pub const MAX_AUDIO_CHANNELS: u64 = 16
 
 pub const MAX_RENDERED_LAYERS: u64 = 64
+/// Layers one scene may hold, enabled or not.
+pub const MAX_SCENE_LAYERS: u64 = 192
 pub const MAX_EFFECTS_PER_LAYER: u64 = 8
 pub const MAX_OVERLAY_CHANNELS: u64 = 8
 pub const MAX_MIX_NUMBER: u64 = 16

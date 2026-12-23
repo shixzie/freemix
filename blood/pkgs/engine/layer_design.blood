@@ -1,0 +1,394 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Live scene-layer edits (SW-006, IN-020). Each edit is checked as a whole,
+// announced with the resulting layout, and undone by its exact inverse.
+// ---------------------------------------------------------------------------
+
+/// How far back a gesture looks for the undo step it opened.
+pub const MAX_GESTURE_LOOKBACK: u64 = 32
+
+/// One edit of one layer. `gesture` is a nonzero token the client picks once
+/// per drag; `continues` folds the edit into the undo step that gesture opened.
+@derive(Eq, Show, std.Json)
+pub struct SceneLayerEdit {
+    pub scene: freemix.types.SceneId
+    pub layer: freemix.types.LayerId
+    pub change: freemix.model.SceneLayerChange
+    pub continues: bool = false
+    pub gesture: u64 = 0
+}
+
+/// A scene's whole layout right after an edit, in scene order.
+@derive(Eq, Show, std.Json)
+pub struct SceneLayout {
+    pub width: u64
+    pub height: u64
+    pub flatten: freemix.model.SceneFlattenMode
+    pub layers: Vec<freemix.model.Layer>
+}
+
+pub fn ShowState.scene_layout(show: ShowState, scene: freemix.types.SceneId) -> Option<SceneLayout> {
+    let .Some(i) = show.scene_index(scene) else { return .None }
+    let flatten: freemix.model.SceneFlattenMode = .Auto
+    for row in show.scene_flatten { if row.scene == scene { flatten = row.mode } }
+    .Some(SceneLayout {
+        width: show.canvas.width, height: show.canvas.height, flatten,
+        layers: show.scenes[i].layers.clone(),
+    })
+}
+
+priv fn require_scene_index(show: ShowState, scene: freemix.types.SceneId) -> Result<u64, freemix.command.Rejection> {
+    match show.scene_index(scene) {
+        .Some(i) => .Ok(i),
+        .None => .Err(reject_not_found("scene", "unknown_scene", "scene ${scene.value} is not part of this show")
+            .with_reason(.UnknownId { kind: .Scene, id: freemix.command.WideId.from_u64(scene.value) })),
+    }
+}
+
+priv fn reject_unknown_layer(layer: freemix.types.LayerId) -> freemix.command.Rejection {
+    reject_not_found("layer", "unknown_layer", "scene has no layer ${layer.value}")
+        .with_reason(.UnknownId { kind: .Layer, id: freemix.command.WideId.from_u64(layer.value) })
+}
+
+/// `spec` names the whole added layer; an edited property names itself.
+priv fn reject_layer_error(error: freemix.model.ModelError, layer: freemix.types.LayerId, adding: bool)
+    -> freemix.command.Rejection {
+    match error {
+        .UnknownLayer { .. } => reject_unknown_layer(layer),
+        .InvalidId { .. } => reject_invalid("layer", "invalid_id", "a layer id must be a nonzero 32-bit number"),
+        .DuplicateId { .. } => reject_invalid("layer", "duplicate_layer", "the scene already has layer ${layer.value}"),
+        .EmptyName { .. } => reject_invalid(if adding { "spec" } else { "name" }, "blank_name", "a layer name must not be blank"),
+        .TooMany { what: "layers", maximum, .. } =>
+            reject_conflict("layer", "too_many_layers", "a scene holds at most ${maximum} layers"),
+        .Locked { what: "too_many_enabled_layers" } =>
+            reject_conflict("enabled", "too_many_enabled_layers", "a scene draws at most ${freemix.model.MAX_RENDERED_LAYERS} enabled layers"),
+        .Locked { what: "layer_animated" } =>
+            reject_conflict("layer", "layer_animated", "remove the layer's animation tracks first"),
+        .OutOfRange { field: "layer.index" } =>
+            reject_invalid("index", "out_of_range", "the layer index is outside the scene"),
+        .Invalid { field: "layer.id", .. } =>
+            reject_invalid("spec", "layer_mismatch", "the added layer must carry the edited layer id"),
+        .OutOfRange { field: "layers.geometry" } =>
+            reject_invalid(if adding { "spec" } else { "geometry" }, "invalid_geometry", "the layer size, tilt or anchor is out of range"),
+        .OutOfRange { field: "layers.crop" } =>
+            reject_invalid(if adding { "spec" } else { "crop" }, "invalid_crop", "the crop must be nonempty and inside the canvas"),
+        .OutOfRange { field: "layers.mask" } =>
+            reject_invalid(if adding { "spec" } else { "mask" }, "invalid_mask", "the mask must be nonempty and inside the cropped source"),
+        .OutOfRange { field: "layers.key" } =>
+            reject_invalid(if adding { "spec" } else { "key" }, "invalid_key", "the layer key is out of range"),
+        .OutOfRange { field: "layers.effects" } | .Invalid { field: "layers.effects", .. }
+        | .TooMany { what: "layers.effects", .. } =>
+            reject_invalid(if adding { "spec" } else { "effects" }, "invalid_effect", "the layer effects are out of range"),
+        _ => reject_invalid("layer", "invalid_layer", "scene layer is invalid or out of bounds"),
+    }
+}
+
+/// Whether drawing `source` draws `scene`, through nested scenes, alias
+/// inputs and key inputs. Disabled layers count: enabling one must never
+/// close a loop. Scene audio is not a picture and is not followed.
+priv fn source_draws_scene(show: ShowState, source: freemix.model.SourceRef, scene: freemix.types.SceneId) -> bool {
+    let work = [source].to_vec()
+    let at = 0
+    while at < work.len() {
+        let next = work[at]
+        at += 1
+        match next {
+            .Input { id } => {
+                let .Some(i) = show.input_index(id) else { continue }
+                if show.inputs[i].source is .Scene { scene: inner } { visit_source(mut work, .Scene { id: inner }) }
+                if show.inputs[i].saved_kind is .Some(.Alias { target, .. }) { visit_source(mut work, .Input { id: target }) }
+            },
+            .Scene { id } => {
+                if id == scene { return true }
+                let .Some(i) = show.scene_index(id) else { continue }
+                for layer in show.scenes[i].layers {
+                    visit_source(mut work, layer.source)
+                    if layer.key is .Some(key) && key.key_input() is .Some(matte) {
+                        visit_source(mut work, .Input { id: matte })
+                    }
+                }
+            },
+        }
+    }
+    false
+}
+
+priv fn check_layer_reference(show: ShowState, scene: freemix.types.SceneId, source: freemix.model.SourceRef, field: str)
+    -> Result<(), freemix.command.Rejection> {
+    match source {
+        .Input { id } => if !show.has_input(id) {
+            return .Err(reject_not_found(field, "unknown_input", "input ${id.value} is not part of this show")
+                .with_reason(.UnknownId { kind: .Input, id: freemix.command.WideId.from_u64(id.value) }))
+        },
+        .Scene { id } => if show.scene_index(id) is .None {
+            return .Err(reject_not_found(field, "unknown_scene", "scene ${id.value} is not part of this show")
+                .with_reason(.UnknownId { kind: .Scene, id: freemix.command.WideId.from_u64(id.value) }))
+        },
+    }
+    if source_draws_scene(show, source, scene) {
+        return .Err(reject_invalid(field, "source_cycle", "the layer would make scene ${scene.value} draw itself"))
+    }
+    .Ok(())
+}
+
+priv fn check_layer_references(show: ShowState, scene: freemix.types.SceneId, layer: freemix.model.Layer,
+    source_field: str, key_field: str) -> Result<(), freemix.command.Rejection> {
+    check_layer_reference(show, scene, layer.source, source_field)?
+    if layer.key is .Some(key) && key.key_input() is .Some(id) {
+        check_layer_reference(show, scene, .Input { id }, key_field)?
+    }
+    .Ok(())
+}
+
+priv fn layer_graded(show: ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId) -> bool {
+    show.grading.layers.any { row => row.target.scene == scene && row.target.layer == layer }
+}
+
+/// `restoring` replays history: limits a loaded project may already exceed
+/// must not strand an undo step.
+priv fn apply_layer_edit(mut show: ShowState, edit: SceneLayerEdit, restoring: bool, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let at = require_scene_index(show, edit.scene)?
+    let updated = show.scenes[at].clone()
+    let width = show.canvas.width.to_u32()
+    let height = show.canvas.height.to_u32()
+    let error: Option<freemix.model.ModelError> = try {
+        if restoring {
+            updated.restore_layer_change(edit.layer, edit.change, width, height)?
+        } else {
+            updated.apply_layer_change(edit.layer, edit.change, width, height)?
+        }
+        .None
+    } catch { e => .Some(e) }
+    if error is .Some(e) { return .Err(reject_layer_error(e, edit.layer, edit.change is .Add { .. })) }
+    // Only these edits can put another source on air.
+    let exposes = match edit.change {
+        .Add { layer, .. } => {
+            check_layer_references(show, edit.scene, layer, "spec", "spec")?
+            true
+        },
+        .Key { key } => {
+            if key is .Some(k) && k.key_input() is .Some(id) {
+                check_layer_reference(show, edit.scene, .Input { id }, "key")?
+            }
+            true
+        },
+        .Appearance { .. } => true,
+        .Remove => {
+            if layer_graded(show, edit.scene, edit.layer) {
+                return .Err(reject_conflict("layer", "layer_graded", "clear the layer's grade first"))
+            }
+            false
+        },
+        _ => false,
+    }
+    show.scenes[at] = move updated
+    if exposes { check_layer_air(show)? }
+    announce_layer(show, edit.scene, edit.layer, .Some(edit.clone()), mut events)
+    .Ok(())
+}
+
+priv fn announce_layer(show: ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId,
+    move edit: Option<SceneLayerEdit>, mut events: Vec<EngineEvent>) {
+    if show.scene_layout(scene) is .Some(layout) {
+        events.push(.SceneLayerChanged { scene, layer, edit, layout: layout.clone() })
+    }
+}
+
+/// Whole-layer replacement, kept for in-process callers. It may also change
+/// the source, so it repeats every reference check.
+priv fn replace_layer(mut show: ShowState, scene: freemix.types.SceneId, layer: freemix.model.Layer, restoring: bool,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let at = require_scene_index(show, scene)?
+    let .Some(index) = show.scenes[at].layer_index(layer.id) else { return .Err(reject_unknown_layer(layer.id)) }
+    let error: Option<freemix.model.ModelError> = try {
+        freemix.model.check_scene_layer(layer.clone(), show.canvas.width.to_u32(), show.canvas.height.to_u32())?
+        .None
+    } catch { e => .Some(e) }
+    if error is .Some(e) { return .Err(reject_layer_error(e, layer.id, false)) }
+    if !restoring && layer.enabled && !show.scenes[at].layers[index].enabled && !show.scenes[at].can_enable_another_layer() {
+        return .Err(reject_layer_error(.Locked { what: "too_many_enabled_layers" }, layer.id, false))
+    }
+    check_layer_references(show, scene, layer, "source", "key")?
+    show.scenes[at].layers[index] = layer.clone()
+    check_layer_air(show)?
+    announce_layer(show, scene, layer.id, .None, mut events)
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Padlocks.
+// ---------------------------------------------------------------------------
+
+/// Whether a project edit changes what `scene` draws. Every Scene input
+/// showing the scene then answers with its own padlock.
+priv fn command_edits_scene(show: ShowState, command: EngineCommand, scene: freemix.types.SceneId) -> bool {
+    match command {
+        .EditSceneLayer { edit } => edit.scene == scene,
+        .AddSceneLayer { scene: id, .. } | .UpdateSceneLayer { scene: id, .. }
+        | .RemoveSceneLayer { scene: id, .. } | .SetSceneFlatten { scene: id, .. } => id == scene,
+        .Grade { edit: .SetLibrary { grade }, .. } => show.grading.layers.any { row =>
+            row.target.scene == scene && row.source == .Library { id: grade.id }
+        },
+        .Grade { target: .Layer { scene: id, .. }, .. } => id == scene,
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// History.
+// ---------------------------------------------------------------------------
+
+priv fn layer_edit_inverse(show: ShowState, edit: SceneLayerEdit) -> Option<EngineCommand> {
+    let .Some(at) = show.scene_index(edit.scene) else { return .None }
+    let change: freemix.model.SceneLayerChange = if edit.change is .Add { .. } { .Remove } else {
+        let .Some(i) = show.scenes[at].layer_index(edit.layer) else { return .None }
+        let old = show.scenes[at].layers[i].clone()
+        match edit.change {
+            .Geometry { .. } => .Geometry { geometry: old.geometry },
+            .Appearance { .. } => .Appearance { enabled: old.enabled, opacity: old.opacity },
+            .Crop { .. } => .Crop { crop: old.crop },
+            .Mask { .. } => .Mask { mask: old.mask },
+            .ZOrder { .. } => .ZOrder { z_order: old.z_order },
+            .Key { .. } => .Key { key: old.key },
+            .Effects { .. } => .Effects { effects: old.effects.clone() },
+            .Move { .. } => .Move { index: i },
+            .Add { .. } | .Remove => .Add { index: i, layer: old },
+        }
+    }
+    .Some(.EditSceneLayer { edit: SceneLayerEdit { scene: edit.scene, layer: edit.layer, change } })
+}
+
+/// Properties a gesture scrubs. Structural edits always stand alone.
+priv fn gesture_property(change: freemix.model.SceneLayerChange) -> u8 {
+    match change {
+        .Geometry { .. } => 1,
+        .Appearance { .. } => 2,
+        .Crop { .. } => 3,
+        .Mask { .. } => 4,
+        .ZOrder { .. } => 5,
+        .Key { .. } => 6,
+        .Effects { .. } => 7,
+        .Move { .. } | .Add { .. } | .Remove => 0,
+    }
+}
+
+/// The undo step this gesture opened for the same property. Only edits of
+/// the scene's other layers may lie above it, because those commute with it.
+priv fn gesture_entry(show: ShowState, edit: SceneLayerEdit) -> Option<u64> {
+    if !edit.continues || edit.gesture == 0 || !show.history.redo.is_empty() { return .None }
+    let count = show.history.undo.len()
+    let back = 1
+    while back <= count && back <= MAX_GESTURE_LOOKBACK {
+        let at = count - back
+        let .EditSceneLayer { edit: old } = show.history.undo[at].forward else { return .None }
+        if old.scene != edit.scene { return .None }
+        if old.layer == edit.layer {
+            if old.gesture != edit.gesture || gesture_property(old.change) != gesture_property(edit.change) { return .None }
+            // Visibility shares the scene's enabled-layer limit, so it does
+            // not commute with a later edit of another layer.
+            if back > 1 && old.change is .Appearance { enabled: before, .. } &&
+                edit.change is .Appearance { enabled, .. } && before != enabled { return .None }
+            return .Some(at)
+        }
+        back += 1
+    }
+    .None
+}
+
+priv fn record_layer_edit(mut show: ShowState, edit: SceneLayerEdit, move inverse: Option<EngineCommand>) {
+    let opened = SceneLayerEdit { continues: false, ..edit.clone() }
+    if edit.gesture != 0 && gesture_property(edit.change) != 0 {
+        if gesture_entry(show, edit) is .Some(at) {
+            let returned = show.history.undo[at].inverse is .EditSceneLayer { edit: start } && start.change == edit.change
+            if returned {
+                let _ = show.history.undo.try_remove(at)
+            } else {
+                show.history.undo[at].forward = .EditSceneLayer { edit: move opened }
+            }
+            return
+        }
+        // A gesture that has not moved anything yet leaves no undo step.
+        if inverse is .Some(.EditSceneLayer { edit: start }) && start.change == edit.change { return }
+    }
+    let _ = record_edit(mut show, .EditSceneLayer { edit: move opened }, inverse)
+}
+
+/// Undo and redo end a gesture, so nothing folds into a replayed step.
+priv fn settled(command: EngineCommand) -> EngineCommand {
+    match command {
+        .EditSceneLayer { edit } => .EditSceneLayer { edit: SceneLayerEdit { continues: false, gesture: 0, ..edit.clone() } },
+        _ => command.clone(),
+    }
+}
+
+priv fn replay_history(mut show: ShowState, command: EngineCommand, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    match command {
+        .EditSceneLayer { edit } => {
+            check_locked_inputs(show, command.clone())?
+            apply_layer_edit(mut show, edit, true, mut events)?
+        },
+        .AddSceneLayer { scene, index, layer } => {
+            check_locked_inputs(show, command.clone())?
+            apply_layer_edit(mut show, added_layer(scene, index, layer), true, mut events)?
+        },
+        .UpdateSceneLayer { scene, layer } => {
+            check_locked_inputs(show, command.clone())?
+            replace_layer(mut show, scene, layer, true, mut events)?
+        },
+        _ => { let _ = reduce_command(mut show, command, mut events, false)? },
+    }
+    .Ok(())
+}
+
+priv fn added_layer(scene: freemix.types.SceneId, index: u64, layer: freemix.model.Layer) -> SceneLayerEdit {
+    SceneLayerEdit { scene, layer: layer.id, change: .Add { index, layer: layer.clone() } }
+}
+
+/// The scene whose layers an entry addresses by id or position.
+priv fn layer_history_scene(command: EngineCommand) -> Option<freemix.types.SceneId> {
+    match command {
+        .EditSceneLayer { edit } => .Some(edit.scene),
+        .AddSceneLayer { scene, .. } | .UpdateSceneLayer { scene, .. } | .RemoveSceneLayer { scene, .. }
+        | .Grade { target: .Layer { scene, .. }, .. } => .Some(scene),
+        _ => .None,
+    }
+}
+
+/// Forgetting this entry leaves older ones without their layer or position.
+priv fn reshapes_layers(command: EngineCommand) -> bool {
+    match command {
+        .EditSceneLayer { edit } => edit.change is .Add { .. } | .Remove,
+        .AddSceneLayer { .. } | .UpdateSceneLayer { .. } | .RemoveSceneLayer { .. } => true,
+        _ => false,
+    }
+}
+
+/// Drops entries naming a removed input. When that drops a layer's add or
+/// remove, older edits of the scene no longer line up with it: keeping them
+/// would leave an undo step that can only be refused, blocking all below it.
+priv fn without_input(entries: [HistoryEntry], input: freemix.types.InputId) -> Vec<HistoryEntry> {
+    let stale: Vec<freemix.types.SceneId> = []
+    let newest: Vec<u64> = []
+    let at = entries.len()
+    while at > 0 {
+        at -= 1
+        let entry = entries[at].clone()
+        let scene = layer_history_scene(entry.forward)
+        if command_names_input(entry.forward, input) || command_names_input(entry.inverse, input) {
+            if scene is .Some(id) && reshapes_layers(entry.forward) && !stale.contains(id) { stale.push(id) }
+            continue
+        }
+        if scene is .Some(id) && stale.contains(id) { continue }
+        newest.push(at)
+    }
+    let kept: Vec<HistoryEntry> = []
+    let left = newest.len()
+    while left > 0 {
+        left -= 1
+        kept.push(entries[newest[left]].clone())
+    }
+    move kept
+}
