@@ -1,0 +1,153 @@
+namespace freemix.io
+
+priv fn virtual_test_config(rate: freemix.types.FrameRate, sound: bool) -> BridgeConfig fails { BridgeFault } {
+    virtual_config(freemix.types.VideoDimensions { width: 16, height: 8 }, rate, sound)?
+}
+
+priv fn virtual_component(slot: u64, c: BridgeConfig, sound: bool) -> BridgeSim {
+    let ports: Vec<BridgeCaps> = []
+    if virtual_caps(slot, "simulated component", [c.mode], sound) is .Some(caps) { ports.push(caps) }
+    BridgeSim { ports: move ports }
+}
+
+/// Moves everything both ways in memory.
+priv fn virtual_settle(mut f: VirtualFeed, mut s: BridgeSim, now: u64) fails { BridgeFault } {
+    for _ in 0..10_000 {
+        let bytes = f.host.outbox.next().to_vec()
+        f.host.outbox.sent(bytes.len())
+        s.feed(bytes)
+        let start = f.host.reader.filled
+        let back = s.take(f.host.reader.buffer.len() - start)
+        if back.is_empty() && bytes.is_empty() { return }
+        if back.is_empty() { continue }
+        for i in 0..back.len() { f.host.reader.buffer[start + i] = back[i] }
+        f.received(back.len(), now)?
+    }
+}
+
+priv fn virtual_level(samples: u64, v: f32) -> Vec<f32> { Vec.filled(samples * 2, v) }
+
+test "virtual device: four fixed keys and only settings the show can really send" {
+    assert virtual_key(1) == .Some("freemix-virtual-1") && virtual_key(4) == .Some("freemix-virtual-4")
+    assert virtual_key(0).is_none() && virtual_key(5).is_none()
+    let c = virtual_config(freemix.types.VideoDimensions { width: 1920, height: 1080 }, freemix.types.FPS_5994, true)?
+    assert c.pixel == .Rgba8 && c.channels == 2 && c.queue == VIRTUAL_QUEUE && !c.timecode
+    assert (try virtual_config(freemix.types.VideoDimensions { width: 8192, height: 8 }, freemix.types.FPS_30, true)).is_err()
+    assert (try VirtualFeed.open(5, 1, c, 0)) is .Err(.Refused(.Identity))
+    assert (try VirtualFeed.open(1, 0, c, 0)) is .Err(.Session)
+    let caps = virtual_caps(2, "component", [c.mode], false)
+    assert caps is .Some(row) && bridge_unsupported(row, c) == .Some(.Channels)
+}
+
+test "virtual device: every fractional frame carries its exact share of an unaligned mixer" {
+    let c = virtual_test_config(freemix.types.FPS_2997, true)?
+    // The mixer started at another phase of the 1601 and 1602 sample frames.
+    for start in [0u64, 1, 3, 1799] {
+        let f = VirtualFeed.open(1, 7, c, 0)?
+        let s = virtual_component(1, c, true)
+        virtual_settle(mut f, mut s, 0)?
+        assert f.host.phase == .Running && f.status().audio
+        let picture: Vec<u8> = Vec.filled(512, 90u8)
+        let given = 0u64
+        for n in 0..200 {
+            let due = (n + 1) * 48_000 * 1001 / 30_000 - given
+            given += due
+            assert f.offer(start + n, picture, virtual_level(due, 0.25), 0)? == .Queued
+            virtual_settle(mut f, mut s, 0)?
+            s.tick()?
+            virtual_settle(mut f, mut s, 0)?
+        }
+        let r = f.status()
+        assert r.sent == 200 && r.dropped == 0 && r.repaired <= 2 && r.presented == 200 && r.published
+        assert f.sound.left.len() <= VIRTUAL_SLACK
+        let last = s.shown[s.shown.len() - 1]
+        assert last.frame == start + 199 && last.picture == picture && last.sound[0] == 0.25
+    }
+}
+
+test "virtual device: wrong sound becomes counted silence and bad samples never leave" {
+    let s = VirtualSound {}
+    let (first, a) = virtual_take(mut s, virtual_level(1600, 0.5), 1600)
+    // Two samples of silence lead, as the queue starts with them.
+    assert first.len() == 3200 && first[3] == 0.0 && first[4] == 0.5 && a == 0
+    let (_, b) = virtual_take(mut s, [], 1600)
+    assert b == 1598 && s.left.is_empty()
+    let (odd, c) = virtual_take(mut s, virtual_level(400, 0.5), 1600)
+    assert c == 1600 && odd[0] == 0.0
+    let wild = virtual_level(1600, 9.0)
+    wild[0] = std.f32.from_bits(0x7fc00000)
+    let (clean, d) = virtual_take(mut s, wild, 1600)
+    assert d == 0 && clean[0] == 0.0 && clean[1] == 1.0
+    for _ in 0..20 { let _ = virtual_take(mut s, virtual_level(1601, 0.1), 1600) }
+    assert s.left.len() <= VIRTUAL_SLACK && s.left.len() == s.right.len()
+}
+
+test "virtual device: a slow component costs whole frames and holds a fixed number" {
+    let c = virtual_test_config(freemix.types.FPS_30, true)?
+    let f = VirtualFeed.open(3, 7, c, 0)?
+    let s = virtual_component(3, c, true)
+    let picture: Vec<u8> = Vec.filled(512, 1u8)
+    assert f.offer(1, picture, [], 0)? == .Closed
+    virtual_settle(mut f, mut s, 0)?
+    assert f.offer(1, picture, virtual_level(1600, 0.5), 0)? == .Queued
+    // The pipe still has the picture, so the next one is not even copied.
+    assert f.offer(2, picture, virtual_level(1600, 0.5), 0)? == .Dropped && f.host.lost == 0
+    virtual_settle(mut f, mut s, 0)?
+    for n in 3..5 {
+        assert f.offer(n, picture, virtual_level(1600, 0.5), 0)? == .Queued
+        virtual_settle(mut f, mut s, 0)?
+    }
+    for n in 5..50 { assert f.offer(n, picture, virtual_level(1600, 0.5), 0)? == .Dropped }
+    assert f.status().in_flight == 3 && f.host.outbox.is_empty() && f.status().dropped == 46
+    s.tick()?
+    virtual_settle(mut f, mut s, 10)?
+    assert f.offer(50, picture, virtual_level(1600, 0.75), 10)? == .Queued
+    assert f.offer(50, picture, [], 10)? == .Refused && f.offer(49, picture, [], 10)? == .Refused
+    assert f.offer(51, picture[0..508], [], 10)? == .Refused && f.status().refused == 3
+    virtual_settle(mut f, mut s, 10)?
+    for _ in 0..3 { s.tick()? }
+    let last = s.shown[s.shown.len() - 1]
+    // Its own sound, not the sound of a frame that was dropped before it.
+    assert last.frame == 50 && last.sound[8] == 0.75
+}
+
+test "virtual device: timeouts name what the component failed to do" {
+    let c = virtual_test_config(freemix.types.FPS_30, false)?
+    let f = VirtualFeed.open(1, 7, c, 100)?
+    assert f.overdue(100 + VIRTUAL_OPEN_MS - 1).is_none() && f.overdue(100 + VIRTUAL_OPEN_MS) == .Some(.OpenTimeout)
+    let s = virtual_component(1, c, false)
+    virtual_settle(mut f, mut s, 100)?
+    assert !f.status().audio && f.overdue(3099).is_none() && f.overdue(3100) == .Some(.Silent)
+    s.stuck = true
+    let picture: Vec<u8> = Vec.filled(512, 1u8)
+    for n in 1..=3 {
+        let _ = f.offer(n, picture, [], 200)?
+        virtual_settle(mut f, mut s, 200)?
+    }
+    s.tick()?
+    virtual_settle(mut f, mut s, 5100)?
+    assert f.overdue(5199).is_none() && f.overdue(5200) == .Some(.Stuck)
+    f.stop(6000)
+    f.stop(9000)
+    assert !f.finished(7999) && f.finished(8000) && f.offer(9, picture, [], 6000)? == .Closed
+    virtual_settle(mut f, mut s, 6001)?
+    assert f.finished(6001) && f.host.phase == .Ended
+    assert virtual_transient(.Stuck) && virtual_transient(.Bridge(.Refused(.Driver)))
+    assert !virtual_transient(.Bridge(.Refused(.Permission))) && !virtual_transient(.Bridge(.Echo))
+}
+
+test "virtual device: a record of another session ends the feed" {
+    let c = virtual_test_config(freemix.types.FPS_30, true)?
+    let old = VirtualFeed.open(1, 7, c, 0)?
+    let next = VirtualFeed.open(1, 8, c, 0)?
+    let s = virtual_component(1, c, true)
+    s.feed(old.host.outbox.next().to_vec())
+    old.host.outbox.sent(BRIDGE_HEADER_BYTES)
+    s.feed(old.host.outbox.next().to_vec())
+    let header = s.take(BRIDGE_HEADER_BYTES)
+    for i in 0..header.len() { next.host.reader.buffer[i] = header[i] }
+    next.received(header.len(), 0)?
+    let body = s.take(next.host.reader.buffer.len())
+    for i in 0..body.len() { next.host.reader.buffer[i] = body[i] }
+    assert (try next.received(body.len(), 0)) is .Err(.Session)
+}

@@ -1,0 +1,401 @@
+namespace freemixd_main
+
+// The component and its devices are simulated in memory by the bridge's own
+// reference adapter. Nothing here can start a process or open a device.
+
+priv struct VdChild {
+    program: str
+    args: Vec<str>
+    env: u64
+    sim: freemix.io.BridgeSim
+    exited: bool = false
+    released: bool = false
+    /// Reads nothing more from its stdin.
+    deaf: bool = false
+}
+
+priv service VdRoom {
+    /// What components started from now on publish.
+    fn install(ports: Vec<freemix.io.BridgeCaps>)
+    fn count() -> u64
+    fn live() -> u64
+    fn child(id: u64) -> (str, Vec<str>, u64)
+    /// Every running device shows one frame.
+    fn tick()
+    fn crash(id: u64)
+    fn deafen(id: u64)
+    fn refuse(id: u64, why: freemix.io.BridgeRefusal)
+    fn shown(id: u64) -> u64
+    /// Number, first pixel and a sample from the middle of the last frame.
+    fn last(id: u64) -> (u64, u8, f32)
+}
+
+priv layer VdPipes: freemix.process.Processes, VdRoom {
+    let children: std.sync.Mutex<Vec<VdChild>> = std.sync.Mutex.new([])
+    let ports: std.sync.Mutex<Vec<freemix.io.BridgeCaps>> = std.sync.Mutex.new([])
+    fn install(next: Vec<freemix.io.BridgeCaps>) {
+        let rows = next.clone()
+        ports.with { mut p => { p = rows.clone() } }
+    }
+    fn count() -> u64 { children.with { list => list.len() } }
+    fn live() -> u64 {
+        children.with { list =>
+            let n = 0u64
+            for c in list { if !c.released { n += 1 } }
+            n
+        }
+    }
+    fn child(id: u64) -> (str, Vec<str>, u64) {
+        children.with { list => (list[id - 1].program.clone(), list[id - 1].args.clone(), list[id - 1].env) }
+    }
+    fn tick() {
+        children.with { mut list =>
+            for i in 0..list.len() { if !list[i].exited { let _ = try list[i].sim.tick() } }
+        }
+    }
+    fn crash(id: u64) { children.with { mut list => list[id - 1].exited = true } }
+    fn deafen(id: u64) { children.with { mut list => list[id - 1].deaf = true } }
+    fn refuse(id: u64, why: freemix.io.BridgeRefusal) {
+        children.with { mut list =>
+            list[id - 1].sim.peer.refuse(why)
+            list[id - 1].exited = true
+        }
+    }
+    fn shown(id: u64) -> u64 { children.with { list => list[id - 1].sim.status.presented } }
+    fn last(id: u64) -> (u64, u8, f32) {
+        children.with { list =>
+            let n = list[id - 1].sim.shown.len()
+            if n == 0 { return (0, 0, 0.0) }
+            let sound = list[id - 1].sim.shown[n - 1].sound.len()
+            (list[id - 1].sim.shown[n - 1].frame, list[id - 1].sim.shown[n - 1].picture[0],
+                if sound == 0 { 0.0 } else { list[id - 1].sim.shown[n - 1].sound[sound / 2] })
+        }
+    }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        let have = ports.with { p => p.clone() }
+        let env = if spec.env is .Some(rows) { rows.len() } else { 99 }
+        children.with { mut list =>
+            list.push(VdChild { program: spec.program.clone(), args: spec.args.clone(), env, sim: freemix.io.BridgeSim { ports: have.clone() } })
+            list.len()
+        }
+    }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer {
+        let data = bytes[0..std.num.min<u64>(bytes.len(), 997)].to_vec()
+        children.with { mut list =>
+            if list[id - 1].exited { return freemix.process.Transfer.Closed }
+            if list[id - 1].deaf { return freemix.process.Transfer.Blocked }
+            list[id - 1].sim.feed(data)
+            freemix.process.Transfer.Moved { bytes: data.len() }
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let most = std.num.min<u64>(into.len(), 13)
+        let (data, exited) = children.with { mut list => (list[id - 1].sim.take(most), list[id - 1].exited) }
+        if data.is_empty() { return if exited { .Closed } else { .Blocked } }
+        for i in 0..data.len() { into[i] = data[i] }
+        .Moved { bytes: data.len() }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let exited = children.with { list => list[id - 1].exited }
+        freemix.process.ProcStatus {
+            id, pid: 77, phase: if exited { .Exited { exit: .Code { code: 1 } } } else { .Running },
+            stdin_open: !exited, stdout_open: !exited, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stderr(id: u64) -> freemix.process.StderrTail { freemix.process.StderrTail { bytes: [], dropped: 0 } }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) { children.with { mut list => list[id - 1].exited = true } }
+    fn release(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn abort(id: u64) { children.with { mut list => list[id - 1].released = true } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+}
+
+priv fn vd_project() -> freemix.model.Project fails { BootError } {
+    let p = default_demo_project()?
+    p.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+    p.settings.frame_rate = freemix.types.FPS_30
+    move p
+}
+
+/// All four devices; the audio device only where `sound` says so.
+priv fn vd_ports(width: u64, sound: bool) -> Vec<freemix.io.BridgeCaps> {
+    let rows: Vec<freemix.io.BridgeCaps> = []
+    let mode = freemix.io.BridgeMode { width, height: 16, rate: freemix.types.FPS_30 }
+    for slot in 1..=4 {
+        if freemix.io.virtual_caps(slot, "/private/driver 9", [mode], sound) is .Some(caps) { rows.push(caps) }
+    }
+    move rows
+}
+
+priv fn vd_desk(p: freemix.model.Project, grants: [str]) -> VirtualDesk
+    needs { std.sys.Fs } fails { MediaError, std.sys.IoError, freemix.daemon_arguments.ArgError } {
+    let launch = VirtualLaunch {}
+    for text in grants { virtual_device_option(mut launch, "--virtual-camera", text)? }
+    std.sys.Fs.write_atomic("/component", b"fixture")?
+    let desk = VirtualDesk { program: .Some(HelperProgram { path: "/component", stamp: std.sys.Fs.lstat("/component")? }) }
+    for grant in launch.grants { desk.lanes.push(VirtualLane { grant, route: vd_route(p, grant.source)? }) }
+    sync_virtual(mut desk, p.settings.video.dims, p.settings.frame_rate, 0)
+    move desk
+}
+
+priv fn vd_pumps(mut desk: VirtualDesk, from: u64, passes: u64)
+    needs { std.sys.Fs, freemix.process.Processes, std.sys.Clock } {
+    for n in 0..passes { pump_virtual(mut desk, from + n) }
+}
+
+/// Time to open, and the first status, without which no device counts as live.
+priv fn vd_open(mut desk: VirtualDesk, from: u64)
+    needs { std.sys.Fs, freemix.process.Processes, std.sys.Clock, VdRoom } {
+    vd_pumps(mut desk, from, 40)
+    VdRoom.tick()
+    vd_pumps(mut desk, from + 40, 10)
+}
+
+/// One show frame of flat colour on `route`, moved to the devices and shown.
+priv fn vd_frame(mut desk: VirtualDesk, route: PictureRoute, red: u8, frame: u64, now: u64)
+    needs { std.sys.Fs, freemix.process.Processes, std.sys.Clock, VdRoom } {
+    feed_virtual(mut desk, route, .Some(iso_picture(16, red)), .None, frame, now)
+    vd_pumps(mut desk, now, 4)
+    VdRoom.tick()
+    vd_pumps(mut desk, now + 4, 8)
+}
+
+priv fn vd_row(desk: VirtualDesk, i: u64) -> VirtualCameraReport { describe_virtual(desk)[i].clone() }
+
+test "virtual device: the launch grant names each camera once and repeats no value" {
+    let launch = VirtualLaunch {}
+    check_virtual_launch(launch, false)?
+    for text in ["1=program", "2=preview", "3=output:7,audio=optional", "4=program,audio=off"] {
+        virtual_device_option(mut launch, "--virtual-camera", text)?
+    }
+    assert launch.grants[0] == VirtualGrant { slot: 1, source: .Program, audio: .Required }
+    assert launch.grants[1].audio == .Off && launch.grants[2].source == .Output(7) && launch.grants[2].audio == .Optional
+    assert (try check_virtual_launch(launch, true)).is_err()
+    assert (try virtual_device_option(mut launch, "--virtual-camera-component", "component")).is_err()
+    virtual_device_option(mut launch, "--virtual-camera-component", "/opt/component")?
+    check_virtual_launch(launch, true)?
+    assert (try check_virtual_launch(launch, false)).is_err()
+    assert (try virtual_device_option(mut launch, "--virtual-camera", "1=preview")).is_err()
+    for bad in ["", "0=program", "5=program", "01=program", "1", "1=output:0", "1=output:x", "1=aux", "1=program,audio=5.1",
+        "2=preview,audio=required", "1=program,audio=off,audio=off", "1=/private/file"] {
+        let result = try virtual_device_option(mut VirtualLaunch {}, "--virtual-camera", bad)
+        assert result is .Err(e) && !e.message.contains("private")
+    }
+    assert is_virtual_device_option("--virtual-camera") && !is_virtual_device_option("--virtual-cameras")
+}
+
+test "virtual device: no grant starts nothing, and only a trusted file is accepted" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        let p = vd_project()?
+        let none = prepare_virtual(VirtualLaunch {}, p)?
+        vd_pumps(mut none, 0, 5)
+        assert VdRoom.count() == 0 && describe_virtual(none).is_empty() && stop_virtual(mut none)
+        let launch = VirtualLaunch { component: .Some("/nowhere/component"), grants: [VirtualGrant { slot: 1, source: .Program, audio: .Off }] }
+        let missing = try prepare_virtual(launch, p)
+        assert missing is .Err(e) && !e.message.contains("nowhere")
+        // Not executable.
+        std.sys.Fs.write_atomic("/component", b"fixture")?
+        launch.component = .Some("/component")
+        assert (try prepare_virtual(launch, p)).is_err()
+        assert (try vd_route(p, .Output(9999))).is_err()
+    }
+}
+
+test "virtual device: four cameras run as four children, each with its own picture and negotiated sound" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        let p = vd_project()?
+        VdRoom.install(vd_ports(16, true))
+        let desk = vd_desk(p, ["1=program", "2=preview", "3=program,audio=optional", "4=program,audio=off"])?
+        assert vd_row(desk, 0).state == "waiting" && VdRoom.count() == 0
+        let routes: Vec<PictureRoute> = []
+        virtual_routes(desk, mut routes)
+        assert routes.is_empty()
+        vd_open(mut desk, 0)
+        assert VdRoom.count() == 4 && VdRoom.child(1) == ("/component", ["freemix-device-bridge", "1"].to_vec(), 2)
+        virtual_routes(desk, mut routes)
+        assert routes == [PictureRoute.Bus(.Program), PictureRoute.Bus(.Preview)].to_vec()
+        for (i, audio) in [(0u64, "live"), (1, "off"), (2, "live"), (3, "off")] {
+            let row = vd_row(desk, i)
+            assert row.state == "live" && row.audio == audio && row.session == i + 1 && row.fault.is_none()
+        }
+        let show = freemix.engine.from_project(p)?
+        let mixer: Option<freemix.live_audio.LiveAudio> = .Some(freemix.live_audio.LiveAudio.new_patched(p, show, sound_patches(show, []))?)
+        assert vd_sound(mixer, .Preview).is_empty() && vd_sound(mixer, .Output(9999)).is_empty() && vd_sound(.None, .Program).is_empty()
+        for n in 1..=5 {
+            feed_virtual(mut desk, .Bus(.Program), .Some(iso_picture(16, 200)), mixer, n, 100 + n * 33)
+            feed_virtual(mut desk, .Bus(.Preview), .Some(iso_picture(16, 90)), mixer, n, 100 + n * 33)
+            vd_pumps(mut desk, 100 + n * 33, 4)
+            VdRoom.tick()
+            vd_pumps(mut desk, 104 + n * 33, 8)
+        }
+        for (id, red) in [(1u64, 200u8), (2, 90), (3, 200), (4, 200)] {
+            let (frame, pixel, _) = VdRoom.last(id)
+            assert frame == 5 && pixel == red && VdRoom.shown(id) == 5
+        }
+        assert vd_row(desk, 3).sent == 5 && vd_row(desk, 3).in_flight == 0
+        let text = std.json.encode(describe_virtual(desk))
+        assert !text.contains("/") && !text.contains("private") && !text.contains("driver 9")
+        assert stop_virtual(mut desk) && VdRoom.live() == 0
+        assert vd_row(desk, 0).state == "off"
+        // Shutdown is final.
+        vd_pumps(mut desk, 60_000, 5)
+        assert VdRoom.count() == 4
+    }
+}
+
+test "virtual device: a component without an audio device is refused, or runs without sound if allowed" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        let p = vd_project()?
+        VdRoom.install(vd_ports(16, false))
+        let desk = vd_desk(p, ["1=program", "2=program,audio=optional"])?
+        vd_open(mut desk, 0)
+        let strict = vd_row(desk, 0)
+        assert strict.state == "failed" && strict.fault == .Some("audio_unsupported") && strict.audio == "waiting"
+        let relaxed = vd_row(desk, 1)
+        assert relaxed.state == "live" && relaxed.audio == "unavailable" && relaxed.fault.is_none() && relaxed.retries == 0
+        // One child for the refused camera, two for the one that gave up sound.
+        assert VdRoom.count() == 3 && VdRoom.live() == 1
+        vd_frame(mut desk, .Bus(.Program), 7, 1, 100)
+        assert vd_row(desk, 1).presented == 1
+        // The refused camera waits for the operator.
+        vd_pumps(mut desk, 90_000, 3)
+        assert vd_row(desk, 0).retries == 0
+    }
+}
+
+test "virtual device: a picture that cannot be drawn turns the camera black" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        let p = vd_project()?
+        VdRoom.install(vd_ports(16, true))
+        let desk = vd_desk(p, ["1=program"])?
+        vd_open(mut desk, 0)
+        vd_frame(mut desk, .Bus(.Program), 200, 1, 50)
+        assert !vd_row(desk, 0).source_missing
+        feed_virtual(mut desk, .Bus(.Program), .None, .None, 2, 100)
+        vd_pumps(mut desk, 100, 4)
+        VdRoom.tick()
+        let (frame, pixel, sound) = VdRoom.last(1)
+        assert frame == 2 && pixel == 0 && sound == 0.0 && vd_row(desk, 0).source_missing
+        // The same show frame again is not another one.
+        feed_virtual(mut desk, .Bus(.Program), .Some(iso_picture(16, 9)), .None, 2, 101)
+        assert vd_row(desk, 0).sent == 2
+    }
+}
+
+test "virtual device: a crashed child is replaced alone, in a new session, after a delay" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        let p = vd_project()?
+        VdRoom.install(vd_ports(16, true))
+        let desk = vd_desk(p, ["1=program", "2=program"])?
+        vd_open(mut desk, 0)
+        vd_frame(mut desk, .Bus(.Program), 200, 1, 50)
+        VdRoom.crash(1)
+        pump_virtual(mut desk, 100)
+        let lost = vd_row(desk, 0)
+        assert lost.state == "waiting" && lost.fault == .Some("component_lost") && lost.retries == 1
+        // Nothing is kept for the next child.
+        vd_frame(mut desk, .Bus(.Program), 210, 2, 110)
+        assert vd_row(desk, 1).presented == 2 && VdRoom.count() == 2
+        pump_virtual(mut desk, 599)
+        assert VdRoom.count() == 2
+        vd_open(mut desk, 600)
+        let back = vd_row(desk, 0)
+        assert VdRoom.count() == 3 && back.state == "live" && back.session == 3 && back.fault.is_none() && back.sent == 0
+        vd_frame(mut desk, .Bus(.Program), 220, 3, 700)
+        let (frame, pixel, _) = VdRoom.last(3)
+        assert frame == 3 && pixel == 220 && VdRoom.shown(3) == 1 && vd_row(desk, 1).session == 2
+    }
+}
+
+test "virtual device: refusals decide between trying again and waiting for the operator" {
+    for (why, token, state) in [(freemix.io.BridgeRefusal.Permission, "permission_denied", "failed"), (.Driver, "driver_missing", "waiting"),
+        (.Busy, "device_busy", "waiting"), (.Device, "device_failed", "waiting")] {
+        provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+            VdRoom.install(vd_ports(16, true))
+            let desk = vd_desk(vd_project()?, ["1=program"])?
+            vd_open(mut desk, 0)
+            // The last words of a child that has already exited are still read.
+            VdRoom.refuse(1, why)
+            vd_pumps(mut desk, 50, 5)
+            let row = vd_row(desk, 0)
+            assert row.fault == .Some(token.clone()) && row.state == state
+            vd_pumps(mut desk, 1000, 5)
+            assert (VdRoom.count() == 2) == (state == "waiting")
+        }
+    }
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        VdRoom.install([])
+        let desk = vd_desk(vd_project()?, ["1=program"])?
+        let now = 0u64
+        while now < 60_000 {
+            pump_virtual(mut desk, now)
+            now += 20
+        }
+        assert vd_row(desk, 0).fault == .Some("device_missing") && VdRoom.count() >= 7 && VdRoom.count() <= 11 && VdRoom.live() <= 1
+    }
+}
+
+test "virtual device: a component that stops reading loses whole frames, then its child, never the show's time" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        VdRoom.install(vd_ports(16, true))
+        let desk = vd_desk(vd_project()?, ["1=program", "2=program"])?
+        vd_open(mut desk, 0)
+        VdRoom.deafen(1)
+        let before = std.sys.Clock.now()
+        for n in 1..=20 { vd_frame(mut desk, .Bus(.Program), 5, n, 100 + n * 33) }
+        // 240 pumps, each at most 150 us of waiting.
+        assert std.sys.Clock.now() - before <= 240 * 150_000
+        let slow = vd_row(desk, 0)
+        assert slow.sent == 1 && slow.dropped == 19 && slow.in_flight == 1 && slow.state == "live"
+        assert vd_row(desk, 1).presented == 20 && vd_row(desk, 1).dropped == 0
+        let now = 1000u64
+        while vd_row(desk, 0).session == 1 && now < 9000 {
+            VdRoom.tick()
+            pump_virtual(mut desk, now)
+            now += 100
+        }
+        assert now >= 5100 && now < 5400 && vd_row(desk, 0).fault == .Some("device_stuck") && vd_row(desk, 1).state == "live"
+    }
+}
+
+test "virtual device: a new show format closes the device before it opens again" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        let p = vd_project()?
+        VdRoom.install(vd_ports(16, true))
+        let desk = vd_desk(p, ["1=program"])?
+        vd_open(mut desk, 0)
+        VdRoom.install(vd_ports(32, true))
+        let wide = freemix.types.VideoDimensions { width: 32, height: 16 }
+        sync_virtual(mut desk, wide, freemix.types.FPS_30, 100)
+        sync_virtual(mut desk, wide, freemix.types.FPS_30, 100)
+        assert vd_row(desk, 0).state == "closing"
+        feed_virtual(mut desk, .Bus(.Program), .Some(iso_picture(16, 5)), .None, 1, 100)
+        assert VdRoom.count() == 1
+        vd_open(mut desk, 101)
+        assert VdRoom.shown(1) == 0 && VdRoom.count() == 2 && VdRoom.live() == 1
+        assert vd_row(desk, 0).state == "live" && vd_row(desk, 0).session == 2 && vd_row(desk, 0).retries == 0
+        sync_virtual(mut desk, freemix.types.VideoDimensions { width: 8192, height: 16 }, freemix.types.FPS_30, 200)
+        vd_open(mut desk, 200)
+        assert vd_row(desk, 0).state == "failed" && vd_row(desk, 0).fault == .Some("format_unsupported") && VdRoom.live() == 0
+    }
+}
+
+test "virtual device: a replaced component is never started, and a deaf one is killed at shutdown" {
+    provide { std.sys.MemFs, VdPipes, std.sys.Clock.Test } {
+        VdRoom.install(vd_ports(16, true))
+        let desk = vd_desk(vd_project()?, ["1=program"])?
+        vd_open(mut desk, 0)
+        std.sys.Fs.write_atomic("/component", b"something else entirely")?
+        VdRoom.crash(1)
+        vd_pumps(mut desk, 100, 3)
+        vd_pumps(mut desk, 5000, 3)
+        assert VdRoom.count() == 1 && vd_row(desk, 0).fault == .Some("component_changed") && vd_row(desk, 0).state == "failed"
+        let other = vd_desk(vd_project()?, ["1=program"])?
+        vd_open(mut other, 0)
+        VdRoom.deafen(2)
+        let before = std.sys.Clock.now() / 1_000_000
+        assert stop_virtual(mut other) && VdRoom.live() == 0
+        let took = std.sys.Clock.now() / 1_000_000 - before
+        assert took >= freemix.io.VIRTUAL_STOP_MS && took <= freemix.io.VIRTUAL_STOP_MS + 50
+    }
+}

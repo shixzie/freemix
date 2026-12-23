@@ -1,0 +1,264 @@
+namespace freemix.io
+
+// Virtual cameras and their microphones (OR-010), carried by the device
+// bridge. FreeMix installs no driver and contains none. A separate component,
+// trusted and installed by the operator, publishes the devices; FreeMix sends
+// it one feed per device over the bridge's records.
+//
+// The component is told only a key, `freemix-virtual-1` to `-4`. It must answer
+// with Output capabilities for that key. A nonzero channel count there means
+// that it also publishes an audio device beside that camera. Without a
+// component, or without its driver, a feed reports a fault and nothing else.
+//
+// This file does no I/O. The owner moves bytes and passes the time.
+
+pub const VIRTUAL_DEVICES: u64 = 4
+pub const VIRTUAL_CHANNELS: u64 = 2
+pub const VIRTUAL_QUEUE: u64 = 3
+/// Opening includes the component's connection to its driver.
+pub const VIRTUAL_OPEN_MS: u64 = 10_000
+/// The bridge asks for a status every second.
+pub const VIRTUAL_SILENT_MS: u64 = 3_000
+/// A full queue of which nothing is finished for this long.
+pub const VIRTUAL_STUCK_MS: u64 = 5_000
+pub const VIRTUAL_STOP_MS: u64 = 2_000
+
+@derive(Copy, Eq, Show)
+pub enum VirtualAudio {
+    Off
+    /// No audio device, no feed.
+    Required
+    /// Without an audio device the camera runs alone, and its status says so.
+    Optional
+}
+
+@derive(Copy, Eq, Show)
+pub enum VirtualFault {
+    Bridge(BridgeFault)
+    /// The component did not open the device in time.
+    OpenTimeout
+    /// The component stopped reporting.
+    Silent
+    /// The component reports, but finishes no frame.
+    Stuck
+}
+
+@derive(Copy, Eq, Show)
+pub enum VirtualOffer {
+    Queued
+    /// The component is behind. Picture and sound of this frame are both lost.
+    Dropped
+    /// Not running, so nothing was taken.
+    Closed
+    /// Not later than the last frame, or not one picture of the agreed size.
+    Refused
+}
+
+pub fn virtual_key(slot: u64) -> Option<str> {
+    if slot < 1 || slot > VIRTUAL_DEVICES { return .None }
+    .Some("freemix-virtual-${slot}")
+}
+
+/// What a show can send. The picture is the renderer's own RGBA, so nothing is
+/// converted in this process.
+pub fn virtual_config(dims: freemix.types.VideoDimensions, rate: freemix.types.FrameRate, sound: bool) -> BridgeConfig
+    fails { BridgeFault } {
+    let c = BridgeConfig {
+        mode: BridgeMode { width: dims.width, height: dims.height, rate }, pixel: .Rgba8,
+        channels: if sound { VIRTUAL_CHANNELS } else { 0 }, queue: VIRTUAL_QUEUE,
+    }
+    bridge_check(c)?
+    c
+}
+
+/// Capabilities for a component written in Blood, to give to
+/// `BridgePeer.describe`. `sound` only if an audio device is really published.
+pub fn virtual_caps(slot: u64, adapter: str, modes: Vec<BridgeMode>, sound: bool) -> Option<BridgeCaps> {
+    let .Some(key) = virtual_key(slot) else { return .None }
+    .Some(BridgeCaps {
+        direction: .Output, key, adapter: adapter.clone(), model: "Virtual camera ${slot}", modes: modes.clone(),
+        pixels: [.Rgba8], channels: if sound { [VIRTUAL_CHANNELS] } else { [] }, references: [.Internal],
+        alphas: [.Opaque], queue: VIRTUAL_QUEUE,
+    })
+}
+
+/// Whether trying again by itself can help. Otherwise the operator has to
+/// change something first, and restarting the component would only disturb.
+pub fn virtual_transient(f: VirtualFault) -> bool {
+    match f {
+        .OpenTimeout | .Silent | .Stuck => true,
+        .Bridge(.Refused(why)) => why is .Busy | .Driver | .Missing | .Device | .Signal,
+        .Bridge(_) => false,
+    }
+}
+
+// ---- Sound ----
+
+/// The mixer and the bridge both spread 48 kHz over the frames, but start at
+/// different phases. The two samples of difference wait here. A frame that is
+/// not sent still uses up its sound, so sound never slips behind picture.
+priv struct VirtualSound {
+    left: Vec<f32> = [0.0f32, 0.0]
+    right: Vec<f32> = [0.0f32, 0.0]
+}
+
+priv const VIRTUAL_SLACK: u64 = 4
+
+priv fn virtual_sample(v: f32) -> f32 {
+    if !std.f32.is_finite(v) { 0.0 } else if v > 1.0 { 1.0 } else if v < -1.0 { -1.0 } else { v }
+}
+
+/// Exactly `count` stereo samples, and how many had to be invented or cut.
+/// A block that is no stereo block of about this length counts as absent.
+priv fn virtual_take(mut s: VirtualSound, block: [f32], count: u64) -> (Vec<f32>, u64) {
+    let repaired = 0u64
+    let given = block.len() / 2
+    if block.len() % 2 == 0 && given <= count + 1 && given + 1 >= count {
+        for i in 0..given {
+            s.left.push(virtual_sample(block[i * 2]))
+            s.right.push(virtual_sample(block[i * 2 + 1]))
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(count * 2)
+    let have = std.num.min<u64>(s.left.len(), count)
+    for i in 0..count {
+        if i < have {
+            out.push(s.left[i])
+            out.push(s.right[i])
+        } else {
+            out.push(0.0)
+            out.push(0.0)
+            repaired += 1
+        }
+    }
+    let from = have
+    if s.left.len() - have > VIRTUAL_SLACK {
+        from = s.left.len() - VIRTUAL_SLACK / 2
+        repaired += from - have
+    }
+    s.left = s.left[from..].to_vec()
+    s.right = s.right[from..].to_vec()
+    (move out, repaired)
+}
+
+// ---- One feed ----
+
+@derive(Copy, Eq, Show)
+pub struct VirtualStatus {
+    pub phase: BridgePhase
+    /// Whether an audio device takes this feed's sound.
+    pub audio: bool
+    pub published: bool
+    pub sent: u64
+    pub dropped: u64
+    pub refused: u64
+    pub repaired: u64
+    pub in_flight: u64
+    pub presented: u64
+    pub device_dropped: u64
+}
+
+/// One session with one child. It is never reused: a new child gets a new
+/// feed with a new session number, and a record of any other session is a
+/// fault. So nothing queued for one child can reach the next.
+pub struct VirtualFeed {
+    pub host: BridgeHost
+    pub session: u64
+    sound: VirtualSound = VirtualSound {}
+    opened_ms: u64
+    heard_ms: u64
+    moved_ms: u64
+    stop_ms: u64 = 0
+    completed: Option<u64> = .None
+    last: Option<u64> = .None
+    sent: u64 = 0
+    dropped: u64 = 0
+    refused: u64 = 0
+    repaired: u64 = 0
+}
+
+pub fn VirtualFeed.open(slot: u64, session: u64, config: BridgeConfig, now_ms: u64) -> VirtualFeed fails { BridgeFault } {
+    let .Some(key) = virtual_key(slot) else { fail BridgeFault.Refused(.Identity) }
+    VirtualFeed {
+        host: BridgeHost.new(session, .Output, key, config)?, session, opened_ms: now_ms, heard_ms: now_ms, moved_ms: now_ms,
+    }
+}
+
+/// Copies the frame only if it will be sent. At most one picture waits for the
+/// pipe and `VIRTUAL_QUEUE` for the device. `block` is the mixer's stereo for
+/// this frame, or empty for silence.
+pub fn VirtualFeed.offer(mut f: VirtualFeed, frame: u64, rgba: [u8], block: [f32], now_ms: u64) -> VirtualOffer
+    fails { BridgeFault } {
+    if f.host.phase != .Running { return .Closed }
+    let config = f.host.config
+    if rgba.len() != bridge_picture_bytes(config) || (f.last is .Some(old) && frame <= old) {
+        f.refused += 1
+        return .Refused
+    }
+    f.last = .Some(frame)
+    let (_, count) = bridge_samples(config.mode.rate, frame)?
+    let sound: Vec<f32> = []
+    if config.channels > 0 {
+        let (samples, repaired) = virtual_take(mut f.sound, block, count)
+        f.repaired += repaired
+        sound = move samples
+    }
+    if !f.host.outbox.is_empty() || f.host.in_flight() >= config.queue {
+        f.dropped += 1
+        return .Dropped
+    }
+    // An idle device is not a stuck one.
+    if f.host.in_flight() == 0 { f.moved_ms = now_ms }
+    if f.host.offer(BridgeMedia { frame, picture: rgba.to_vec(), sound: move sound })? == .Dropped {
+        f.dropped += 1
+        return .Dropped
+    }
+    f.sent += 1
+    .Queued
+}
+
+/// Report bytes read into `host.reader.buffer[filled..]`.
+pub fn VirtualFeed.received(mut f: VirtualFeed, n: u64, now_ms: u64) fails { BridgeFault } {
+    if f.host.reader.advance(n)? is .Some(record) {
+        let _ = f.host.receive(record.clone())?
+        f.heard_ms = now_ms
+        if f.host.status.completed != f.completed {
+            f.completed = f.host.status.completed
+            f.moved_ms = now_ms
+        }
+    }
+}
+
+/// Lets the component take its device down. `finished` ends the wait.
+pub fn VirtualFeed.stop(mut f: VirtualFeed, now_ms: u64) {
+    if f.host.phase is .Stopping | .Ended { return }
+    f.host.stop()
+    f.stop_ms = now_ms
+}
+
+/// The device is down, or the component had its time.
+pub fn VirtualFeed.finished(f: VirtualFeed, now_ms: u64) -> bool {
+    f.host.phase == .Ended || (f.host.phase == .Stopping && now_ms.saturating_sub(f.stop_ms) >= VIRTUAL_STOP_MS)
+}
+
+pub fn VirtualFeed.overdue(f: VirtualFeed, now_ms: u64) -> Option<VirtualFault> {
+    match f.host.phase {
+        .Greeting | .Opening => if now_ms.saturating_sub(f.opened_ms) >= VIRTUAL_OPEN_MS { return .Some(.OpenTimeout) },
+        .Running => {
+            if now_ms.saturating_sub(f.heard_ms) >= VIRTUAL_SILENT_MS { return .Some(.Silent) }
+            let waiting = f.host.in_flight() >= f.host.config.queue || !f.host.outbox.is_empty()
+            if waiting && now_ms.saturating_sub(f.moved_ms) >= VIRTUAL_STUCK_MS { return .Some(.Stuck) }
+        },
+        _ => (),
+    }
+    .None
+}
+
+pub fn VirtualFeed.status(f: VirtualFeed) -> VirtualStatus {
+    let running = f.host.phase == .Running
+    VirtualStatus {
+        phase: f.host.phase, audio: running && f.host.config.channels > 0, published: running && f.host.status.signal,
+        sent: f.sent, dropped: f.dropped, refused: f.refused, repaired: f.repaired, in_flight: f.host.in_flight(),
+        presented: f.host.status.presented, device_dropped: f.host.status.dropped,
+    }
+}

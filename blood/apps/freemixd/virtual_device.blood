@@ -1,0 +1,430 @@
+namespace freemixd_main
+
+// Virtual cameras 1 to 4 with their sound (OR-010). FreeMix has no driver: it
+// sends finished pictures to a component the operator installed and granted,
+// one supervised child per camera, over the device bridge on stdin and stdout.
+//
+//   output_tick -> feed_virtual -> one waiting record -> pump -> child -> device
+//
+// Nothing here waits for a child while the show runs. A slow one loses whole
+// frames, a failed one is replaced after a growing delay, and neither touches
+// another camera. The next child starts only when the previous one is gone,
+// so two never compete for a device.
+
+priv const VIRTUAL_READS: u64 = 64
+priv const VIRTUAL_WRITE: u64 = 1_048_576
+priv const VIRTUAL_STEADY_MS: u64 = 10_000
+
+/// Why a camera's child ended.
+@derive(Copy, Eq, Show)
+priv enum VirtualTrouble {
+    Feed(freemix.io.VirtualFault)
+    /// The executable is not the one approved at launch.
+    Changed
+    Launch
+    Transport
+    Lost
+}
+
+priv struct VirtualLane {
+    grant: VirtualGrant
+    route: PictureRoute
+    /// What the show sends now, or None if the bridge cannot carry it.
+    config: Option<freemix.io.BridgeConfig> = .None
+    feed: Option<freemix.io.VirtualFeed> = .None
+    child: Option<u64> = .None
+    retiring: Vec<u64> = []
+    closing: bool = false
+    /// The component said that it has no audio device for this camera.
+    video_only: bool = false
+    fault: Option<VirtualTrouble> = .None
+    /// Needs the operator; no retry by itself.
+    latched: bool = false
+    attempts: u64 = 0
+    retries: u64 = 0
+    retry_ms: u64 = 0
+    live_ms: Option<u64> = .None
+    /// Black is being sent because the source cannot be drawn.
+    dark: bool = false
+}
+
+priv struct VirtualDesk {
+    program: Option<HelperProgram> = .None
+    lanes: Vec<VirtualLane> = []
+    /// Numbers every child of this process. No two share one.
+    session: u64 = 0
+    turn: u64 = 0
+    black: Vec<u8> = []
+    closed: bool = false
+}
+
+/// Safe to show remotely: numbers and fixed tokens, no path and no name that
+/// came from the component.
+@derive(Eq, Show, std.Json)
+pub struct VirtualCameraReport {
+    pub slot: u64
+    pub source: str
+    pub output: Option<u64> = .None
+    /// off, waiting, opening, live, unpublished, closing or failed.
+    pub state: str
+    pub fault: Option<str> = .None
+    /// off, waiting, live, or unavailable when the camera runs without it.
+    pub audio: str
+    pub source_missing: bool = false
+    pub session: u64 = 0
+    pub retries: u64 = 0
+    /// Of the current session.
+    pub sent: u64 = 0
+    pub dropped: u64 = 0
+    pub in_flight: u64 = 0
+    pub presented: u64 = 0
+    pub device_dropped: u64 = 0
+    pub repaired_samples: u64 = 0
+}
+
+priv fn vd_route(p: freemix.model.Project, source: VirtualSource) -> PictureRoute fails { MediaError } {
+    match source {
+        .Program => .Bus(.Program),
+        .Preview => .Bus(.Preview),
+        .Output(id) => picture_route(p, .Some(id))?,
+    }
+}
+
+/// Checks the grant and starts nothing. Without a grant the desk is empty.
+priv fn prepare_virtual(launch: VirtualLaunch, p: freemix.model.Project) -> VirtualDesk needs { std.sys.Fs } fails { MediaError } {
+    let desk = VirtualDesk {}
+    if launch.grants.is_empty() { return move desk }
+    let path = launch.component ?? ""
+    let .Ok(program) = (try camera_program(path)) else {
+        fail MediaError { message: "expected a trusted, executable, non-symlink virtual camera component" }
+    }
+    desk.program = .Some(program)
+    for grant in launch.grants { desk.lanes.push(VirtualLane { grant, route: vd_route(p, grant.source)? }) }
+    sync_virtual(mut desk, p.settings.video.dims, p.settings.frame_rate, 0)
+    if (desk.lanes.any { lane => lane.config.is_none() }) {
+        fail MediaError { message: "virtual cameras cannot carry this picture size or frame rate" }
+    }
+    move desk
+}
+
+/// Before the pictures of a tick. A changed show format closes each device
+/// and opens a new session; the old one never gets a picture of the new size.
+priv fn sync_virtual(mut desk: VirtualDesk, dims: freemix.types.VideoDimensions, rate: freemix.types.FrameRate, now_ms: u64) {
+    for lane in mut desk.lanes {
+        let next: Option<freemix.io.BridgeConfig> = .None
+        if (try freemix.io.virtual_config(dims, rate, lane.grant.audio != .Off)) is .Ok(config) { next = .Some(config) }
+        if next == lane.config { continue }
+        lane.config = next
+        lane.latched = false
+        lane.attempts = 0
+        lane.retry_ms = 0
+        vd_close(mut lane, now_ms)
+    }
+}
+
+priv fn vd_running(lane: VirtualLane) -> bool {
+    !lane.closing && lane.feed is .Some(feed) && feed.host.phase == .Running
+}
+
+/// Adds the pictures that open cameras need, so each is rendered once.
+priv fn virtual_routes(desk: VirtualDesk, mut routes: Vec<PictureRoute>) {
+    for lane in desk.lanes { if vd_running(lane) && !routes.contains(lane.route) { routes.push(lane.route) } }
+}
+
+/// Preview has no mix. An output that is gone is silent.
+priv fn vd_sound(mixer: Option<freemix.live_audio.LiveAudio>, source: VirtualSource) -> Vec<f32> {
+    let .Some(mix) = mixer else { return [] }
+    match source {
+        .Program => mix.program().to_vec(),
+        .Preview => [],
+        .Output(id) => if mix.output(freemix.types.OutputId { value: id }) is .Some(block) { block.to_vec() } else { [] },
+    }
+}
+
+/// One rendered route for every camera that shows it. `picture` is None when
+/// it could not be drawn: the camera then turns black and keeps its sound,
+/// instead of holding a picture that is no longer on air.
+priv fn feed_virtual(
+    mut desk: VirtualDesk, route: PictureRoute, picture: Option<freemix.types.RawVideo>,
+    mixer: Option<freemix.live_audio.LiveAudio>, frame: u64, now_ms: u64,
+) needs { freemix.process.Processes } {
+    for lane in mut desk.lanes {
+        if lane.route != route || !vd_running(lane) { continue }
+        let sound: Vec<f32> = if lane.grant.audio == .Off { [] } else { vd_sound(mixer, lane.grant.source) }
+        vd_offer(mut lane, mut desk.black, picture, sound, frame, now_ms)
+    }
+}
+
+priv fn vd_offer(mut lane: VirtualLane, mut black: Vec<u8>, picture: Option<freemix.types.RawVideo>, sound: [f32],
+    frame: u64, now_ms: u64) needs { freemix.process.Processes } {
+    let .Some(feed) = lane.feed.take() else { return }
+    let bytes = freemix.io.bridge_picture_bytes(feed.host.config)
+    lane.dark = true
+    let result: Result<freemix.io.VirtualOffer, freemix.io.BridgeFault> = .Ok(.Closed)
+    if picture is .Some(p) && p.format.pixel == .Rgba8 && p.data.len() == bytes {
+        lane.dark = false
+        result = try feed.offer(frame, p.data, sound, now_ms)
+    } else {
+        if black.len() != bytes {
+            black.clear()
+            for _ in 0..bytes / 4 { black.push_bytes([0u8, 0, 0, 255]) }
+        }
+        result = try feed.offer(frame, black, sound, now_ms)
+    }
+    lane.feed = .Some(move feed)
+    if result is .Err(fault) { vd_failed(mut lane, .Feed(.Bridge(fault)), now_ms) }
+}
+
+// ---- Children ----
+
+priv fn vd_close(mut lane: VirtualLane, now_ms: u64) {
+    if lane.feed.take() is .Some(feed) {
+        feed.stop(now_ms)
+        lane.feed = .Some(move feed)
+        lane.closing = true
+    }
+}
+
+/// Forgets the session with everything queued for it.
+priv fn vd_drop(mut lane: VirtualLane) needs { freemix.process.Processes } {
+    lane.feed = .None
+    lane.closing = false
+    lane.dark = false
+    lane.live_ms = .None
+    if lane.child.take() is .Some(child) { retire_camera(mut lane.retiring, child) }
+}
+
+priv fn vd_failed(mut lane: VirtualLane, trouble: VirtualTrouble, now_ms: u64) needs { freemix.process.Processes } {
+    let closing = lane.closing
+    vd_drop(mut lane)
+    // It was going down anyway.
+    if closing { return }
+    if trouble == .Feed(.Bridge(.Refused(.Channels))) && lane.grant.audio == .Optional && !lane.video_only {
+        lane.video_only = true
+        lane.retry_ms = now_ms
+        return
+    }
+    lane.fault = .Some(trouble)
+    // An audio device may have been installed by the next attempt.
+    lane.video_only = false
+    let again = match trouble {
+        .Feed(fault) => freemix.io.virtual_transient(fault),
+        .Changed => false,
+        .Launch | .Transport | .Lost => true,
+    }
+    if !again {
+        lane.latched = true
+        return
+    }
+    lane.attempts += 1
+    lane.retries += 1
+    lane.retry_ms = now_ms.saturating_add(output_backoff(lane.attempts))
+}
+
+priv fn vd_start(mut lane: VirtualLane, program: HelperProgram, session: u64, now_ms: u64)
+    needs { std.sys.Fs, freemix.process.Processes } fails { VirtualTrouble } {
+    let .Some(granted) = lane.config else { return }
+    let config = granted
+    if lane.video_only { config.channels = 0 }
+    let feed = freemix.io.VirtualFeed.open(lane.grant.slot, session, config, now_ms) catch {
+        fault => fail VirtualTrouble.Feed(.Bridge(fault))
+    }
+    // Checked for every child, also hours after launch.
+    if (try std.sys.Fs.lstat(program.path)) != .Ok(program.stamp) { fail VirtualTrouble.Changed }
+    let child = freemix.process.Processes.start(freemix.process.ProcSpec {
+        program: program.path.clone(), args: ["freemix-device-bridge", "${freemix.io.BRIDGE_VERSION}"], stdin: true, stdout: true, stderr_limit: 4096,
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"]),
+    }) catch { _ => fail VirtualTrouble.Launch }
+    lane.child = .Some(child)
+    lane.feed = .Some(move feed)
+}
+
+/// True once the component has closed its end.
+priv fn vd_read(mut feed: freemix.io.VirtualFeed, child: u64, now_ms: u64) -> bool
+    needs { freemix.process.Processes } fails { VirtualTrouble } {
+    for _ in 0..VIRTUAL_READS {
+        let start = feed.host.reader.filled
+        let got = freemix.process.Processes.read(child, .Stdout, mut feed.host.reader.buffer[start..]) catch {
+            _ => fail VirtualTrouble.Transport
+        }
+        match got {
+            .Moved { bytes } => feed.received(bytes, now_ms) catch { fault => fail VirtualTrouble.Feed(.Bridge(fault)) },
+            .Blocked => return false,
+            .Closed => return true,
+        }
+        if feed.host.phase == .Ended { return false }
+    }
+    false
+}
+
+priv fn vd_service(mut feed: freemix.io.VirtualFeed, child: u64, now_ms: u64)
+    needs { freemix.process.Processes } fails { VirtualTrouble } {
+    let status = freemix.process.Processes.poll_once(child) catch { _ => fail VirtualTrouble.Transport }
+    // Read first: a refusal can be the last thing a child says.
+    let ended = vd_read(mut feed, child, now_ms)?
+    if feed.host.phase == .Ended { return }
+    if ended || status.phase is .Exited { .. } { fail VirtualTrouble.Lost }
+    if feed.overdue(now_ms) is .Some(fault) { fail VirtualTrouble.Feed(fault) }
+}
+
+priv fn vd_step(mut lane: VirtualLane, now_ms: u64) needs { freemix.process.Processes } {
+    let .Some(child) = lane.child else { return }
+    let .Some(feed) = lane.feed.take() else { return }
+    let result = try vd_service(mut feed, child, now_ms)
+    let finished = lane.closing && feed.finished(now_ms)
+    let running = feed.host.phase == .Running
+    lane.feed = .Some(move feed)
+    if result is .Err(trouble) {
+        vd_failed(mut lane, trouble, now_ms)
+    } else if finished {
+        vd_drop(mut lane)
+    } else if running {
+        let since = lane.live_ms ?? now_ms
+        lane.live_ms = .Some(since)
+        lane.fault = .None
+        if now_ms.saturating_sub(since) >= VIRTUAL_STEADY_MS { lane.attempts = 0 }
+    }
+}
+
+/// One write. Answers the bytes taken, and whether more are waiting.
+priv fn vd_write(mut lane: VirtualLane, now_ms: u64) -> (u64, bool) needs { freemix.process.Processes } {
+    let .Some(child) = lane.child else { return (0, false) }
+    let .Some(feed) = lane.feed.take() else { return (0, false) }
+    let size = std.num.min<u64>(feed.host.outbox.next().len(), VIRTUAL_WRITE)
+    let sent: Result<freemix.process.Transfer, freemix.process.ProcError> = .Ok(.Closed)
+    if size > 0 { sent = try freemix.process.Processes.write(child, .Stdin, feed.host.outbox.next()[0..size]) }
+    let taken = 0u64
+    let more = false
+    match sent {
+        .Ok(.Moved { bytes }) => {
+            feed.host.outbox.sent(bytes)
+            taken = bytes
+            more = !feed.host.outbox.is_empty()
+        },
+        .Ok(.Blocked) => more = true,
+        // Its exit, its last words or a timeout says why.
+        _ => (),
+    }
+    lane.feed = .Some(move feed)
+    if sent is .Err(_) { vd_failed(mut lane, .Transport, now_ms) }
+    (taken, more)
+}
+
+/// Call on every reactor pass, not only per frame: a picture is far larger
+/// than a pipe. Takes at most 1 ms for each camera that has bytes waiting.
+priv fn pump_virtual(mut desk: VirtualDesk, now_ms: u64) needs { std.sys.Fs, freemix.process.Processes, std.sys.Clock } {
+    let .Some(program) = desk.program.clone() else { return }
+    for lane in mut desk.lanes {
+        reap_cameras(mut lane.retiring)
+        vd_step(mut lane, now_ms)
+        if desk.closed || lane.child.is_some() || lane.config.is_none() || lane.latched || now_ms < lane.retry_ms ||
+            !lane.retiring.is_empty() { continue }
+        desk.session += 1
+        if (try vd_start(mut lane, program, desk.session, now_ms)) is .Err(trouble) { vd_failed(mut lane, trouble, now_ms) }
+    }
+    let count = desk.lanes.len()
+    let start = std.sys.Clock.now()
+    let idle = 0u64
+    loop {
+        let moved = 0u64
+        let waiting = 0u64
+        for j in 0..count {
+            let i = (desk.turn + j) % count
+            let (n, more) = vd_write(mut desk.lanes[i], now_ms)
+            moved += n
+            if more { waiting += 1 }
+        }
+        idle = if moved == 0 { idle + 1 } else { 0 }
+        // A child that does not read must not cost the show its time.
+        if waiting == 0 || idle >= 4 || std.sys.Clock.now().saturating_sub(start) >= waiting * 1_000_000 { break }
+        if moved == 0 { std.sys.Clock.sleep(std.time.Duration { ns: 50_000 }) }
+        continue
+    }
+    desk.turn = (desk.turn + 1) % count
+}
+
+/// Shutdown only, and final. Waits for the devices to go dark, at most for the
+/// bridge's own stop time, then kills what is left. False if a child survived.
+priv fn stop_virtual(mut desk: VirtualDesk) -> bool needs { std.sys.Fs, freemix.process.Processes, std.sys.Clock } {
+    desk.closed = true
+    let start = std.sys.Clock.now() / 1_000_000
+    let now = start
+    for lane in mut desk.lanes { vd_close(mut lane, start) }
+    while (desk.lanes.any { lane => lane.child.is_some() }) && now.saturating_sub(start) <= freemix.io.VIRTUAL_STOP_MS {
+        pump_virtual(mut desk, now)
+        std.sys.Clock.sleep(std.time.millis(1))
+        now = std.sys.Clock.now() / 1_000_000
+    }
+    let ok = true
+    for lane in mut desk.lanes {
+        vd_drop(mut lane)
+        for child in lane.retiring { if (try freemix.process.Processes.abort(child)).is_err() { ok = false } }
+        lane.retiring.clear()
+    }
+    desk.black = []
+    ok
+}
+
+// ---- Status ----
+
+priv fn vd_refusal(why: freemix.io.BridgeRefusal) -> str {
+    match why {
+        .Version => "component_version", .Direction | .Identity => "device_unknown", .Mode => "format_unsupported",
+        .Pixel => "pixels_unsupported", .Channels => "audio_unsupported",
+        .Reference | .Alpha | .Timecode | .Queue => "settings_unsupported",
+        .Busy => "device_busy", .Permission => "permission_denied", .Driver => "driver_missing",
+        .Missing => "device_missing", .Signal | .Device => "device_failed",
+    }
+}
+
+priv fn vd_token(trouble: VirtualTrouble) -> str {
+    match trouble {
+        .Changed => "component_changed", .Launch => "launch", .Transport => "transport", .Lost => "component_lost",
+        .Feed(.OpenTimeout) => "open_timeout", .Feed(.Silent) => "component_silent", .Feed(.Stuck) => "device_stuck",
+        .Feed(.Bridge(.Refused(why))) => vd_refusal(why), .Feed(.Bridge(_)) => "protocol",
+    }
+}
+
+priv fn vd_state(lane: VirtualLane, closed: bool) -> str {
+    if lane.feed is .Some(feed) {
+        if lane.closing { return "closing" }
+        if feed.host.phase != .Running { return "opening" }
+        return if feed.host.status.signal { "live" } else { "unpublished" }
+    }
+    if lane.latched || lane.config.is_none() { "failed" } else if closed { "off" } else { "waiting" }
+}
+
+/// Empty without a grant.
+priv fn describe_virtual(desk: VirtualDesk) -> Vec<VirtualCameraReport> {
+    let rows: Vec<VirtualCameraReport> = []
+    for lane in desk.lanes {
+        let row = VirtualCameraReport {
+            slot: lane.grant.slot, source: "program", state: vd_state(lane, desk.closed), audio: "off",
+            source_missing: lane.dark, retries: lane.retries,
+        }
+        match lane.grant.source {
+            .Program => (),
+            .Preview => row.source = "preview",
+            .Output(id) => {
+                row.source = "output"
+                row.output = .Some(id)
+            },
+        }
+        if lane.config.is_none() { row.fault = .Some("format_unsupported") }
+        else if lane.fault is .Some(trouble) { row.fault = .Some(vd_token(trouble)) }
+        if lane.grant.audio != .Off { row.audio = if lane.video_only { "unavailable" } else { "waiting" } }
+        if lane.feed is .Some(feed) {
+            let s = feed.status()
+            if s.audio { row.audio = "live" }
+            row.session = feed.session
+            row.sent = s.sent
+            row.dropped = s.dropped
+            row.in_flight = s.in_flight
+            row.presented = s.presented
+            row.device_dropped = s.device_dropped
+            row.repaired_samples = s.repaired
+        }
+        rows.push(move row)
+    }
+    move rows
+}

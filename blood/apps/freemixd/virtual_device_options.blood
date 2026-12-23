@@ -1,0 +1,79 @@
+namespace freemixd_main
+
+@derive(Copy, Eq, Show)
+priv enum VirtualSource { Program, Preview, Output(u64) }
+
+@derive(Copy, Eq, Show)
+priv struct VirtualGrant {
+    slot: u64
+    source: VirtualSource
+    audio: freemix.io.VirtualAudio
+}
+
+/// Launch grant of the virtual cameras. It holds a path, so there is no Show
+/// and nothing here may be persisted, advertised or put in an error.
+@derive(Eq)
+priv struct VirtualLaunch {
+    component: Option<str> = .None
+    grants: Vec<VirtualGrant> = []
+}
+
+priv const VIRTUAL_DEVICE_HELP: str = "  --virtual-camera N=SOURCE[,audio=MODE]\n                                send program, preview or output:ID to virtual camera N (1 to 4,\n                                repeat for more). MODE is required (default), optional or off;\n                                preview has no sound. Needs --native-media and\n                                --virtual-camera-component. FreeMix itself installs no driver.\n  --virtual-camera-component FILE\n                                absolute path of the separately installed, trusted program that\n                                publishes the devices, not a link\n"
+
+priv fn is_virtual_device_option(name: str) -> bool {
+    name == "--virtual-camera" || name == "--virtual-camera-component"
+}
+
+priv fn vd_refused(message: str) fails { freemix.daemon_arguments.ArgError } {
+    fail freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn vd_grant(text: str) -> Option<VirtualGrant> {
+    let comma = std.text.split(text, ",")
+    let pair = std.text.split(comma[0], "=")
+    if comma.len() > 2 || pair.len() != 2 { return .None }
+    let slot = std.num.parse_u64(pair[0]) ?? 0
+    if slot < 1 || slot > freemix.io.VIRTUAL_DEVICES || pair[0] != "${slot}" { return .None }
+    let source: VirtualSource = .Program
+    if pair[1] == "preview" { source = .Preview }
+    else if pair[1].starts_with("output:") {
+        let id = std.num.parse_u64(pair[1][7..]) ?? 0
+        if id == 0 || pair[1] != "output:${id}" { return .None }
+        source = .Output(id)
+    } else if pair[1] != "program" { return .None }
+    let audio: freemix.io.VirtualAudio = if source == .Preview { .Off } else { .Required }
+    if comma.len() == 2 {
+        audio = match comma[1] {
+            "audio=required" => .Required, "audio=optional" => .Optional, "audio=off" => .Off, _ => return .None,
+        }
+        if source == .Preview && audio != .Off { return .None }
+    }
+    .Some(VirtualGrant { slot, source, audio })
+}
+
+/// One `is_virtual_device_option` with its value, which no error repeats.
+priv fn virtual_device_option(mut launch: VirtualLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--virtual-camera-component" {
+        if launch.component.is_some() { vd_refused("duplicate option `--virtual-camera-component`")? }
+        if !value.starts_with("/") || value.ends_with("/") || value.len() > 1024 {
+            vd_refused("--virtual-camera-component needs an absolute file path")?
+        }
+        launch.component = .Some(value.clone())
+        return
+    }
+    let .Some(grant) = vd_grant(value) else {
+        fail freemix.daemon_arguments.ArgError {
+            message: "--virtual-camera needs N=program, N=preview or N=output:ID with N from 1 to 4, and optionally ,audio=required, optional or off"
+        }
+    }
+    if (launch.grants.any { g => g.slot == grant.slot }) { vd_refused("virtual camera ${grant.slot} is given twice")? }
+    launch.grants.push(grant)
+}
+
+/// After the last option.
+priv fn check_virtual_launch(launch: VirtualLaunch, native: bool) fails { freemix.daemon_arguments.ArgError } {
+    if launch.component.is_some() != !launch.grants.is_empty() {
+        vd_refused("--virtual-camera and --virtual-camera-component belong together")?
+    }
+    if !launch.grants.is_empty() && !native { vd_refused("--virtual-camera requires --native-media")? }
+}
