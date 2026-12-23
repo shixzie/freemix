@@ -1,0 +1,568 @@
+namespace freemix.desktop
+
+priv fn cv_box(x: i32, y: i32, width: u32, height: u32) -> CanvasGeometry { CanvasGeometry { x, y, width, height } }
+
+priv fn cv_layer(id: u32, geometry: CanvasGeometry) -> CanvasLayer { CanvasLayer { id, name: "Layer ${id}", geometry } }
+
+priv fn cv_scene(revision: u64, layers: Vec<CanvasLayer>) -> CanvasScene {
+    CanvasScene { scene: 7, revision, width: 1920, height: 1080, layers: layers.clone() }
+}
+
+priv fn cv_plain() -> CanvasSnap { CanvasSnap { enabled: false } }
+
+priv fn cv_open(layers: Vec<CanvasLayer>, move snap: CanvasSnap) -> CanvasSession fails { CanvasError } {
+    // Margin 24 on each side leaves exactly 0.5 points per pixel.
+    CanvasSession.open(cv_scene(1, layers), 1008.0, 588.0, 100, move snap)?
+}
+
+priv fn cv_view(s: CanvasSession, x: f64, y: f64) -> CanvasPoint { s.viewport().to_view(CanvasPoint { x, y }) }
+
+priv fn cv_drag(mut s: CanvasSession, from: CanvasPoint, to: CanvasPoint, m: CanvasModifiers) {
+    let a = cv_view(s, from.x, from.y)
+    let b = cv_view(s, to.x, to.y)
+    let _ = s.pointer_down(a, m)
+    let _ = s.pointer_drag(b, m)
+}
+
+priv fn cv_click(mut s: CanvasSession, x: f64, y: f64, m: CanvasModifiers) {
+    let p = cv_view(s, x, y)
+    let _ = s.pointer_down(p, m)
+    let _ = s.pointer_up(p, m)
+}
+
+priv fn cv_pt(x: f64, y: f64) -> CanvasPoint { CanvasPoint { x, y } }
+
+priv fn cv_near(a: CanvasPoint, b: CanvasPoint, by: f64) -> bool { (a.x - b.x).abs() <= by && (a.y - b.y).abs() <= by }
+
+priv fn cv_geometry(mut t: std.Tape) -> CanvasGeometry {
+    CanvasGeometry {
+        x: t.int_span(-20_000, 20_000).to_i32(), y: t.int_span(-20_000, 20_000).to_i32(),
+        width: t.uint_span(1, 8_192).to_u32(), height: t.uint_span(1, 8_192).to_u32(),
+        quarter_turns: t.uint_span(0, 3).to_u8(), tilt_millidegrees: t.int_span(-45_000, 44_999).to_i32(),
+        anchor_x: t.uint_span(0, 10_000).to_u16(), anchor_y: t.uint_span(0, 10_000).to_u16(),
+    }
+}
+
+priv fn cv_refuses(scene: CanvasScene) -> Option<CanvasError> {
+    match (try scene.check()) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "scene canvas: malformed scenes and views are refused" {
+    let good = cv_layer(1, cv_box(0, 0, 100, 100))
+    assert cv_refuses(cv_scene(1, [good.clone()])) is .None
+    assert cv_refuses(cv_scene(1, [good.clone(), good.clone()])) == .Some(.DuplicateLayer(1))
+    assert cv_refuses(cv_scene(1, [cv_layer(0, good.geometry)])) == .Some(.InvalidLayer(0))
+    for bad in [
+        CanvasGeometry { width: 0, ..good.geometry }, CanvasGeometry { height: 8_193, ..good.geometry },
+        CanvasGeometry { quarter_turns: 4, ..good.geometry }, CanvasGeometry { tilt_millidegrees: 45_000, ..good.geometry },
+        CanvasGeometry { tilt_millidegrees: -45_001, ..good.geometry }, CanvasGeometry { anchor_x: 10_001, ..good.geometry },
+    ] { assert cv_refuses(cv_scene(1, [cv_layer(2, bad)])) == .Some(.InvalidLayer(2)) }
+    let most = std.u32.MAX
+    let crop = good.clone()
+    crop.crop = .Some(CanvasCrop { x: most, y: 0, width: 2, height: 2 })
+    assert cv_refuses(cv_scene(1, [crop])) == .Some(.InvalidLayer(1))
+    let mask = good.clone()
+    mask.crop = .Some(CanvasCrop { x: 0, y: 0, width: 50, height: 50 })
+    mask.mask = .Some(CanvasMask { x: 40, y: 0, width: 11, height: 5 })
+    assert cv_refuses(cv_scene(1, [mask])) == .Some(.InvalidLayer(1))
+    let many: Vec<CanvasLayer> = []
+    for i in 1..=193 { many.push(cv_layer(i.to_u32(), good.geometry)) }
+    assert cv_refuses(cv_scene(1, many)) == .Some(.TooManyLayers)
+    for size in [0.0f64, -1.0, std.f64.NAN, std.f64.INFINITY, 20_000.0] {
+        assert (try CanvasViewport.fit(1920, 1080, size, 500.0)).is_err()
+    }
+    assert !(CanvasSnap { tolerance: std.f64.NAN }).is_valid()
+    assert !(CanvasSnap { guides: [CanvasLine { vertical: true, position: std.f64.NAN }] }).is_valid()
+}
+
+test "scene canvas: letterbox, pillarbox and pixel bounds" {
+    let v = CanvasViewport.fit(1920, 1080, 1008.0, 588.0)?
+    assert v.scale() == 0.5 && v.origin() == cv_pt(24.0, 24.0)
+    assert v.to_pixel(cv_pt(24.0, 24.0)) == .Some((0, 0))
+    assert v.to_pixel(cv_pt(983.9, 563.9)) == .Some((1919, 1079))
+    assert v.to_pixel(cv_pt(984.0, 100.0)) is .None && v.to_pixel(cv_pt(23.9, 100.0)) is .None
+    assert v.to_canvas(cv_pt(0.0, 0.0)) == .Some(cv_pt(-48.0, -48.0))
+    assert v.to_canvas(cv_pt(std.f64.NAN, 0.0)) is .None && v.to_canvas(cv_pt(0.0, std.f64.INFINITY)) is .None
+    // A vertical canvas in a wide view gets bars at its sides.
+    let tall = CanvasViewport.fit(1080, 1920, 1200.0, 1008.0)?
+    assert tall.scale() == 0.5 && tall.origin() == cv_pt(330.0, 24.0)
+    assert tall.to_pixel(cv_pt(329.0, 500.0)) is .None && tall.to_pixel(cv_pt(330.0, 500.0)) == .Some((0, 952))
+    assert v.zoomed(std.f64.NAN, cv_pt(0.0, 0.0)).scale() == 0.5 && v.zoomed(-1.0, cv_pt(0.0, 0.0)).scale() == 0.5
+}
+
+test "scene canvas: view and canvas points round trip under zoom and pan" (seed: u64, mut t: std.Tape) {
+    for _ in 0..200 {
+        let w = t.uint_span(1, 8_192).to_u32()
+        let h = t.uint_span(1, 8_192).to_u32()
+        let v = CanvasViewport.fit(w, h, t.uint_span(1, 4_000).to_f64(), t.uint_span(1, 4_000).to_f64())?
+        let (vw, vh) = v.view_size()
+        let at = cv_pt(t.int_span(-50, 4_050).to_f64(), t.int_span(-50, 4_050).to_f64())
+        for _ in 0..4 {
+            v = v.zoomed(t.uint_span(1, 400).to_f64() / 100.0, at)
+            v = v.panned(t.int_span(-9_000, 9_000).to_f64(), t.int_span(-9_000, 9_000).to_f64())
+        }
+        assert v.scale() > 0.0 && v.zoom_level() >= 0.1 && v.zoom_level() <= 32.0
+        let .Some(p) = v.to_canvas(at) else { return assert false }
+        if p.x.abs() < 1_999_999.0 && p.y.abs() < 1_999_999.0 { assert cv_near(v.to_view(p), at, 0.001) }
+        // Some of the canvas is always left in reach.
+        let o = v.origin()
+        let end = v.to_view(cv_pt(w.to_f64(), h.to_f64()))
+        assert o.x <= vw && o.y <= vh && end.x >= 0.0 && end.y >= 0.0
+    }
+}
+
+test "scene canvas: hits follow quarter turns, tilt and the anchor" {
+    // Stored as 200 x 100, turned once: it covers 100 x 200 from (300, 400).
+    let g = CanvasGeometry { quarter_turns: 1, ..cv_box(300, 400, 200, 100) }
+    assert g.contains(cv_pt(301.0, 599.0)) && !g.contains(cv_pt(450.0, 450.0))
+    // Clockwise: the picture's own top left is now at the top right.
+    assert g.corners()[0] == cv_pt(400.0, 400.0) && g.corners()[1] == cv_pt(400.0, 600.0)
+    // Tilted about its top left corner, which therefore stays put.
+    let t = CanvasGeometry { tilt_millidegrees: 30_000, anchor_x: 0, anchor_y: 0, ..cv_box(100, 100, 400, 20) }
+    assert cv_near(t.corners()[0], cv_pt(100.0, 100.0), 0.000001)
+    assert cv_near(t.corners()[1], cv_pt(446.41, 300.0), 0.01)
+    assert t.contains(cv_pt(360.0, 260.0)) && !t.contains(cv_pt(450.0, 110.0))
+    // A quarter turn moves the anchor with the picture.
+    let q = CanvasGeometry { anchor_x: 0, anchor_y: 0, ..g }
+    assert q.anchor() == cv_pt(400.0, 400.0)
+}
+
+test "scene canvas: the topmost visible layer wins, by z order then scene order" {
+    let back = cv_layer(1, cv_box(0, 0, 400, 400))
+    back.z_order = 5
+    let front = cv_layer(2, cv_box(100, 100, 400, 400))
+    let last = cv_layer(3, cv_box(200, 200, 400, 400))
+    let off = cv_layer(4, cv_box(0, 0, 1920, 1080))
+    off.z_order = 9
+    off.enabled = false
+    let clear = cv_layer(5, cv_box(0, 0, 1920, 1080))
+    clear.z_order = 9
+    clear.opacity = 0
+    let s = cv_open([back, front, last, off, clear], cv_plain())?
+    assert s.layer_at(cv_pt(300.0, 300.0)) == .Some(1)
+    assert s.layer_at(cv_pt(450.0, 450.0)) == .Some(3)
+    assert s.layer_at(cv_pt(450.0, 150.0)) == .Some(2)
+    assert s.layer_at(cv_pt(900.0, 900.0)) is .None
+    // Slack reaches a near miss but never outranks an exact hit.
+    assert s.layer_at(cv_pt(403.0, 50.0), 5.0) == .Some(1) && s.layer_at(cv_pt(403.0, 150.0), 5.0) == .Some(2)
+    assert s.target(cv_view(s, 450.0, 150.0)) == .Layer(2) && s.target(cv_pt(std.f64.NAN, 0.0)) == .Empty
+}
+
+test "scene canvas: scaling keeps the pivot still and stays valid" (seed: u64, mut t: std.Tape) {
+    for _ in 0..300 {
+        let g = cv_geometry(mut t)
+        let handle = CANVAS_HANDLES[t.pick(8)]
+        let to = cv_pt(t.int_span(-30_000, 30_000).to_f64(), t.int_span(-30_000, 30_000).to_f64())
+        let keep = t.bool()
+        let next = g.resized(handle, to, keep)
+        assert next.is_valid()
+        assert next.quarter_turns == g.quarter_turns && next.tilt_millidegrees == g.tilt_millidegrees
+        let (fx, fy) = canvas_pivots(g, handle)
+        assert cv_near(canvas_at(canvas_pose(next), fx, fy), canvas_at(canvas_pose(g), fx, fy), 0.501)
+        if keep {
+            // Both sides round from one factor.
+            let k = std.f64.max(next.width.to_f64() / g.width.to_f64(), next.height.to_f64() / g.height.to_f64())
+            let slack = std.f64.max(1.0, std.f64.max(g.width.to_f64() / g.height.to_f64(), g.height.to_f64() / g.width.to_f64())) + 1.0
+            assert (next.width.to_f64() - g.width.to_f64() * k).abs() <= slack
+            assert (next.height.to_f64() - g.height.to_f64() * k).abs() <= slack
+        }
+        // Dragging a handle to where it already is changes nothing.
+        let (hx, hy) = canvas_fraction(handle)
+        assert g.resized(handle, canvas_at(canvas_pose(g), hx, hy), keep) == g
+    }
+}
+
+test "scene canvas: turning keeps the anchor still and moving it keeps the picture still" (seed: u64, mut t: std.Tape) {
+    for _ in 0..300 {
+        let g = cv_geometry(mut t)
+        let angle = t.int_span(-1_000_000, 1_000_000)
+        let next = g.rotated(angle)
+        assert next.is_valid() && std.i64.rem_floor(canvas_angle(next) - angle, 360_000) == 0
+        assert cv_near(next.anchor(), g.anchor(), 0.501)
+        assert g.rotated(canvas_angle(g)) == g
+        let to = cv_pt(t.int_span(-30_000, 30_000).to_f64(), t.int_span(-30_000, 30_000).to_f64())
+        let moved = g.anchored(to)
+        assert moved.is_valid()
+        let was = g.corners()
+        let now = moved.corners()
+        for i in 0..4 { assert cv_near(was[i], now[i], 0.501) }
+    }
+    let g = cv_box(0, 0, 100, 100)
+    assert g.rotated(std.i64.MAX).is_valid() && g.rotated(std.i64.MIN).is_valid()
+    assert g.anchored(cv_pt(48.0, 99.0), 3.0).anchor_x == 5_000 && g.anchored(cv_pt(48.0, 99.0), 3.0).anchor_y == 10_000
+    assert g.anchored(cv_pt(std.f64.NAN, 0.0)) == g && g.resized(.Left, cv_pt(0.0, std.f64.INFINITY), false) == g
+}
+
+test "scene canvas: a drag sends throttled edits that fold into one step" {
+    let s = cv_open([cv_layer(1, cv_box(100, 100, 400, 300))], cv_plain())?
+    let none = CanvasModifiers {}
+    assert s.pointer_down(cv_view(s, 200.0, 200.0), none) && s.selected() == [1u32].to_vec()
+    // A tremble is not a drag.
+    assert !s.pointer_drag(cv_view(s, 203.0, 200.0), none) && s.poll(1_000).len() == 0 && s.drafts.len() == 0
+    assert s.pointer_drag(cv_view(s, 180.0, 90.0), none)
+    let first = s.poll(1_000)
+    assert first.len() == 1 && first[0].geometry == cv_box(80, -10, 400, 300)
+    assert !first[0].continues && first[0].gesture != 0 && first[0].base_revision == 1 && first[0].scene == 7
+    let _ = s.pointer_drag(cv_view(s, 0.0, 0.0), none)
+    assert s.poll(1_079).len() == 0
+    let second = s.poll(1_080)
+    assert second.len() == 1 && second[0].continues && second[0].gesture == first[0].gesture
+    assert second[0].geometry == cv_box(-100, -100, 400, 300)
+    // The release always sends the final place, without waiting.
+    let _ = s.pointer_up(cv_view(s, 10.0, 0.0), none)
+    let last = s.poll(1_081)
+    assert last.len() == 1 && last[0].geometry.x == -90 && last[0].continues
+    assert !s.is_dragging() && s.is_dirty()
+    // Another drag is another undo step.
+    cv_drag(mut s, cv_pt(0.0, 0.0), cv_pt(50.0, 0.0), none)
+    let next = s.poll(2_000)
+    assert next.len() == 1 && !next[0].continues && next[0].gesture != first[0].gesture && next[0].geometry.x == -40
+}
+
+test "scene canvas: drafts outlive stale layouts and settle on their own revision" {
+    let layers = [cv_layer(1, cv_box(100, 100, 400, 300))].to_vec()
+    let s = cv_open(layers, cv_plain())?
+    assert s.select([1, 1, 9]) && s.selected() == [1u32].to_vec()
+    assert s.nudge(5, 0)
+    let edit = s.poll(0)[0]
+    // A layout from before the edit must not pull the layer back.
+    assert s.update(cv_scene(2, layers))? == .Applied && s.geometry(1) == .Some(cv_box(105, 100, 400, 300))
+    assert s.accepted(edit.sequence, 3) && !s.accepted(edit.sequence, 3) && s.is_dirty()
+    assert s.update(cv_scene(1, layers))? == .Stale && s.revision() == 2
+    assert s.update(cv_scene(3, [cv_layer(1, edit.geometry)]))? == .Applied && !s.is_dirty()
+    // Idle and clean: the server decides.
+    assert s.update(cv_scene(4, layers))? == .Applied && s.geometry(1) == .Some(layers[0].geometry)
+    // Another scene waits for unsettled work unless the host insists.
+    let other = cv_scene(1, layers)
+    other.scene = 8
+    let _ = s.nudge(1, 0)
+    assert (try s.update(other.clone())) == .Err(.Dirty) && s.scene_id() == 7
+    s.resync(other)?
+    assert s.scene_id() == 8 && !s.is_dirty() && s.poll(9).len() == 0 && s.selected().len() == 0
+}
+
+test "scene canvas: a refusal or a foreign edit ends the drag" {
+    let a = cv_layer(1, cv_box(0, 0, 200, 200))
+    let b = cv_layer(2, cv_box(400, 0, 200, 200))
+    let s = cv_open([a.clone(), b.clone()], cv_plain())?
+    let none = CanvasModifiers {}
+    let _ = s.select([1, 2])
+    cv_drag(mut s, cv_pt(50.0, 50.0), cv_pt(150.0, 90.0), none)
+    let sent = s.poll(0)
+    assert sent.len() == 2 && sent[0].gesture == sent[1].gesture && sent[1].geometry == cv_box(500, 40, 200, 200)
+    assert s.refused(sent[0].sequence) && !s.is_dragging()
+    assert s.geometry(1) == .Some(a.geometry) && s.geometry(2) == .Some(b.geometry)
+    // The layer whose edit may have landed is sent back.
+    let back = s.poll(1)
+    assert back.len() == 1 && back[0].layer == 2 && back[0].geometry == b.geometry && back[0].continues
+    assert s.accepted(sent[1].sequence, 2) && s.accepted(back[0].sequence, 3)
+    assert s.update(cv_scene(3, [a.clone(), b.clone()]))? == .Applied && !s.is_dirty()
+    // Someone else moves the dragged layer before anything was sent.
+    let _ = s.select([1])
+    cv_drag(mut s, cv_pt(50.0, 50.0), cv_pt(150.0, 90.0), none)
+    let theirs = cv_layer(1, cv_box(7, 7, 200, 200))
+    assert s.update(cv_scene(4, [theirs.clone(), b.clone()]))? == .Conflict
+    assert !s.is_dragging() && s.geometry(1) == .Some(theirs.geometry) && s.poll(500).len() == 0
+    // Or removes it.
+    cv_drag(mut s, cv_pt(50.0, 50.0), cv_pt(150.0, 90.0), none)
+    assert s.update(cv_scene(5, [b]))? == .Conflict && s.geometry(1) is .None && s.selected().len() == 0 && !s.is_dirty()
+}
+
+test "scene canvas: cancelling restores layers, selection and the server" {
+    let s = cv_open([cv_layer(1, cv_box(100, 100, 400, 300)), cv_layer(2, cv_box(900, 500, 100, 100))], cv_plain())?
+    let none = CanvasModifiers {}
+    let _ = s.select([2])
+    // Nothing was sent, so nothing needs undoing.
+    cv_drag(mut s, cv_pt(200.0, 200.0), cv_pt(300.0, 200.0), none)
+    assert s.key(.Escape) && s.selected() == [2u32].to_vec() && s.poll(0).len() == 0 && !s.is_dirty()
+    cv_drag(mut s, cv_pt(200.0, 200.0), cv_pt(300.0, 200.0), none)
+    let sent = s.poll(100)
+    assert s.key(.Escape)
+    let undo = s.poll(101)
+    assert undo.len() == 1 && undo[0].geometry == cv_box(100, 100, 400, 300)
+    assert undo[0].continues && undo[0].gesture == sent[0].gesture
+    assert !s.cancel()
+    // With no drag, Escape clears the selection.
+    assert s.key(.Escape) && s.selected().len() == 0 && !s.key(.Escape)
+    // Locking ends a drag quietly and refuses new ones, but still selects.
+    cv_drag(mut s, cv_pt(950.0, 550.0), cv_pt(800.0, 550.0), none)
+    s.set_locked(true)
+    assert !s.is_dragging() && s.geometry(2) == .Some(cv_box(900, 500, 100, 100)) && s.poll(900).len() == 0
+    assert !s.nudge(1, 1) && s.pointer_down(cv_view(s, 200.0, 200.0), none) && s.selected() == [1u32].to_vec() && !s.is_dragging()
+}
+
+test "scene canvas: clicks, shift and the marquee choose layers" {
+    let tilted = cv_layer(3, CanvasGeometry { tilt_millidegrees: 44_000, ..cv_box(1000, 500, 400, 400) })
+    let s = cv_open([cv_layer(1, cv_box(100, 100, 200, 200)), cv_layer(2, cv_box(400, 100, 200, 200)), tilted], cv_plain())?
+    let none = CanvasModifiers {}
+    let shift = CanvasModifiers { shift: true }
+    cv_click(mut s, 200.0, 200.0, none)
+    cv_click(mut s, 500.0, 200.0, shift)
+    assert s.selected() == [1u32, 2].to_vec()
+    // A plain click on a selected layer keeps only that one.
+    cv_click(mut s, 500.0, 200.0, none)
+    assert s.selected() == [2u32].to_vec()
+    cv_click(mut s, 500.0, 200.0, shift)
+    assert s.selected().len() == 0
+    cv_drag(mut s, cv_pt(50.0, 50.0), cv_pt(420.0, 120.0), none)
+    assert s.selected() == [1u32, 2].to_vec() && s.poll(0).len() == 0
+    // Live: it follows the pointer back, and a missed corner of a tilted box does not count.
+    let _ = s.pointer_drag(cv_view(s, 320.0, 120.0), none)
+    assert s.selected() == [1u32].to_vec()
+    let _ = s.pointer_up(cv_view(s, 320.0, 120.0), none)
+    cv_drag(mut s, cv_pt(930.0, 430.0), cv_pt(990.0, 490.0), shift)
+    assert s.selected() == [1u32].to_vec()
+    let _ = s.pointer_drag(cv_view(s, 1200.0, 700.0), shift)
+    assert s.selected() == [1u32, 3].to_vec()
+    assert s.cancel() && s.selected() == [1u32].to_vec()
+    cv_click(mut s, 1800.0, 50.0, none)
+    assert s.selected().len() == 0 && s.key(.SelectAll) && s.selected().len() == 3
+    assert s.key(.SelectNext) && s.selected() == [1u32].to_vec() && s.key(.SelectPrevious) && s.selected() == [3u32].to_vec()
+}
+
+test "scene canvas: moves snap to canvas, layers, guides and grid" {
+    let snap = CanvasSnap { safe_areas: false, guides: [CanvasLine { vertical: false, position: 333.0 }] }
+    let s = cv_open([cv_layer(1, cv_box(100, 100, 400, 300)), cv_layer(2, cv_box(1200, 700, 200, 200))], move snap)?
+    let none = CanvasModifiers {}
+    // 6 points are 12 pixels at this scale.
+    cv_drag(mut s, cv_pt(200.0, 200.0), cv_pt(110.0, 200.0), none)
+    assert s.geometry(1) == .Some(cv_box(0, 100, 400, 300))
+    assert s.snapped() == [CanvasLine { vertical: true, position: 0.0 }].to_vec()
+    // Command moves freely.
+    let _ = s.pointer_drag(cv_view(s, 110.0, 200.0), CanvasModifiers { command: true })
+    assert s.geometry(1) == .Some(cv_box(10, 100, 400, 300)) && s.snapped().len() == 0
+    // Centre on the canvas, top on the guide.
+    let _ = s.pointer_drag(cv_view(s, 865.0, 430.0), none)
+    assert s.geometry(1) == .Some(cv_box(760, 333, 400, 300)) && s.snapped().len() == 2
+    // Right edge against the other layer, bottom on its middle.
+    let _ = s.pointer_drag(cv_view(s, 895.0, 600.0), none)
+    assert s.geometry(1) == .Some(cv_box(800, 500, 400, 300))
+    let _ = s.cancel()
+    s.set_snap(CanvasSnap { edges: false, center: false, safe_areas: false, layers: false, grid: 50 })?
+    cv_drag(mut s, cv_pt(200.0, 200.0), cv_pt(256.0, 230.0), none)
+    assert s.geometry(1) == .Some(cv_box(150, 130, 400, 300))
+    // Shift keeps the longer axis only.
+    let _ = s.pointer_drag(cv_view(s, 210.0, 300.0), CanvasModifiers { shift: true })
+    assert s.geometry(1) == .Some(cv_box(100, 200, 400, 300))
+}
+
+test "scene canvas: handles scale about the anchor and snap" {
+    let corner = CanvasGeometry { anchor_x: 0, anchor_y: 0, ..cv_box(200, 200, 400, 200) }
+    let s = cv_open([cv_layer(1, corner)], CanvasSnap { safe_areas: false })?
+    let none = CanvasModifiers {}
+    let _ = s.select([1])
+    assert s.target(cv_view(s, 600.0, 400.0)) == .Resize(.BottomRight) && s.target(cv_view(s, 600.0, 300.0)) == .Resize(.Right)
+    // Option prefers the anchor over the corner it shares.
+    assert s.target(cv_view(s, 200.0, 200.0)) == .Resize(.TopLeft) && s.target(cv_view(s, 200.0, 200.0), true) == .Anchor
+    assert s.target(cv_view(s, 400.0, 156.0)) == .Rotate
+    // The right edge comes to rest on the canvas centre.
+    cv_drag(mut s, cv_pt(600.0, 300.0), cv_pt(953.0, 350.0), none)
+    assert s.geometry(1) == .Some(CanvasGeometry { width: 760, ..corner })
+    assert s.snapped() == [CanvasLine { vertical: true, position: 960.0 }].to_vec()
+    // With the ratio kept the height follows.
+    let _ = s.pointer_drag(cv_view(s, 953.0, 350.0), CanvasModifiers { shift: true })
+    assert s.geometry(1) == .Some(CanvasGeometry { width: 760, height: 380, ..corner })
+    let _ = s.cancel()
+    // The edge on the anchor scales against the opposite edge.
+    cv_drag(mut s, cv_pt(200.0, 300.0), cv_pt(100.0, 300.0), CanvasModifiers { command: true })
+    assert s.geometry(1) == .Some(CanvasGeometry { x: 100, width: 500, ..corner })
+    // Past the pivot a layer stops at one pixel rather than flipping.
+    let _ = s.pointer_drag(cv_view(s, 1500.0, 300.0), CanvasModifiers { command: true })
+    assert s.geometry(1) == .Some(CanvasGeometry { x: 599, width: 1, ..corner })
+}
+
+test "scene canvas: a turned layer resizes along its own axes" {
+    // 200 x 100 turned once covers (300..400, 400..600); its right edge faces down.
+    let g = CanvasGeometry { quarter_turns: 1, ..cv_box(300, 400, 200, 100) }
+    assert g.resized(.Right, cv_pt(0.0, 650.0), false) == CanvasGeometry { y: 350, width: 300, ..g }
+    let s = cv_open([cv_layer(1, g)], CanvasSnap { safe_areas: false, guides: [CanvasLine { vertical: false, position: 700.0 }] })?
+    let _ = s.select([1])
+    assert s.target(cv_view(s, 350.0, 600.0)) == .Resize(.Right)
+    cv_drag(mut s, cv_pt(350.0, 600.0), cv_pt(350.0, 695.0), CanvasModifiers {})
+    assert s.geometry(1) == .Some(CanvasGeometry { y: 300, width: 400, ..g })
+    // The knob sits outside the box's own top edge, which faces right. Shift turns by 15 degrees.
+    let _ = s.cancel()
+    assert s.target(cv_view(s, 444.0, 500.0)) == .Rotate
+    cv_drag(mut s, cv_pt(444.0, 500.0), cv_pt(440.0, 560.0), CanvasModifiers { shift: true })
+    let .Some(turned) = s.geometry(1) else { return assert false }
+    assert turned.quarter_turns == 1 && turned.tilt_millidegrees == 30_000 && turned.anchor() == g.anchor()
+}
+
+test "scene canvas: a small layer keeps a body to drag" {
+    let s = cv_open([cv_layer(1, cv_box(500, 500, 4, 4))], cv_plain())?
+    let _ = s.select([1])
+    assert s.target(cv_view(s, 502.0, 502.0)) == .Layer(1)
+    assert s.target(cv_view(s, 530.0, 530.0)) == .Resize(.BottomRight)
+    // The offset between a spread handle and the real corner is kept.
+    cv_drag(mut s, cv_pt(530.0, 530.0), cv_pt(540.0, 540.0), CanvasModifiers {})
+    assert s.geometry(1) == .Some(cv_box(490, 490, 24, 24))
+}
+
+test "scene canvas: held arrows are one step and a group keeps its shape at the limit" {
+    let far = cv_layer(2, cv_box(999_995, 0, 100, 100))
+    let lost = cv_layer(3, cv_box(std.i32.MAX, std.i32.MIN, 100, 100))
+    let s = cv_open([cv_layer(1, cv_box(0, 0, 100, 100)), far, lost], cv_plain())?
+    let _ = s.select([1])
+    assert s.key(.Nudge { dx: 1, dy: 0, repeated: false })
+    let first = s.poll(0)[0]
+    assert s.key(.Nudge { dx: 1, dy: 0, repeated: true }) && s.key(.Nudge { dx: 1, dy: 0, repeated: true })
+    let held = s.poll(0)
+    assert held.len() == 1 && held[0].continues && held[0].gesture == first.gesture && held[0].geometry.x == 3
+    assert s.nudge(0, -10)
+    let next = s.poll(0)[0]
+    assert !next.continues && next.gesture != first.gesture && next.geometry.y == -10
+    let _ = s.select([1, 2])
+    assert s.nudge(std.i32.MAX, 0) && s.geometry(1) == .Some(cv_box(8, -10, 100, 100))
+    assert s.geometry(2) == .Some(cv_box(1_000_000, 0, 100, 100)) && !s.nudge(1, 0)
+    // A layer stored past the limit moves only inward.
+    let _ = s.select([3])
+    assert !s.nudge(1, -1) && s.nudge(-7, 7)
+    assert s.geometry(3) == .Some(cv_box(std.i32.MAX - 7, std.i32.MIN + 7, 100, 100))
+}
+
+test "scene canvas: any input sequence leaves a valid, bounded session" (seed: u64, mut t: std.Tape) {
+    let layers: Vec<CanvasLayer> = []
+    for i in 1..=6 {
+        let layer = cv_layer(i.to_u32(), CanvasGeometry { x: t.int_span(-900, 1_900).to_i32(), y: t.int_span(-900, 1_900).to_i32(), ..cv_geometry(mut t) })
+        layer.z_order = t.int_span(-3, 3).to_i32()
+        layers.push(layer)
+    }
+    let s = CanvasSession.open(CanvasScene { scene: 7, revision: 1, width: 1080, height: 1920, layers: layers.clone() },
+        700.0, 500.0, t.uint_span(0, std.u64.MAX), CanvasSnap { grid: t.uint_span(0, 64).to_u32() })?
+    let revision: u64 = 1
+    let pending: Vec<CanvasEdit> = []
+    let server = layers
+    let coords = [std.f64.NAN, std.f64.INFINITY, -1.0e300, 1.0e300]
+    for step in 0..250 {
+        let at = if t.pick(12) == 0 { cv_pt(coords[t.pick(4)], 10.0) } else { cv_pt(t.int_span(-200, 900).to_f64(), t.int_span(-200, 700).to_f64()) }
+        let m = CanvasModifiers { shift: t.bool(), option: t.bool(), command: t.bool() }
+        let _ = match t.pick(9) {
+            0 | 1 => s.pointer_down(at, m),
+            2 | 3 => s.pointer_drag(at, m),
+            4 => s.pointer_up(at, m),
+            5 => s.nudge(t.int_span(-2_000_000, 2_000_000).to_i32(), t.int_span(-20, 20).to_i32(), t.bool()),
+            6 => s.key([CanvasKey.Escape, .SelectAll, .SelectNext, .ZoomIn, .ZoomOut, .ZoomFit][t.pick(6)]),
+            7 => {
+                s.pan(at.x, at.y)
+                true
+            },
+            _ => {
+                for edit in s.poll(step * 30) { pending.push(edit) }
+                true
+            },
+        }
+        if pending.len() > 0 && t.pick(3) == 0 {
+            // An in-order server that sometimes refuses.
+            let edit = pending[0]
+            let _ = pending.try_remove(0)
+            assert edit.geometry.is_valid() && edit.gesture != 0
+            if t.pick(6) == 0 { assert s.refused(edit.sequence) } else {
+                revision += 1
+                for layer in mut server { if layer.id == edit.layer { layer.geometry = edit.geometry } }
+                assert s.accepted(edit.sequence, revision)
+            }
+        }
+        if t.pick(5) == 0 {
+            let _ = s.update(CanvasScene { scene: 7, revision, width: 1080, height: 1920, layers: server.clone() })?
+        }
+        for layer in server {
+            let .Some(g) = s.geometry(layer.id) else { return assert false }
+            assert g.is_valid()
+        }
+        assert s.flights.len() <= CANVAS_MAX_IN_FLIGHT && s.draw().len() < 3_000
+    }
+    // Once everything is answered, both sides agree.
+    if s.is_dragging() { let _ = s.cancel() }
+    for edit in s.poll(1_000_000) { pending.push(edit) }
+    for edit in pending {
+        revision += 1
+        for layer in mut server { if layer.id == edit.layer { layer.geometry = edit.geometry } }
+        assert s.accepted(edit.sequence, revision)
+    }
+    let _ = s.update(CanvasScene { scene: 7, revision, width: 1080, height: 1920, layers: server.clone() })?
+    assert !s.is_dirty()
+    for layer in server { assert s.geometry(layer.id) == .Some(layer.geometry) }
+}
+
+priv fn cv_pixel(image: CanvasImage, x: u64, y: u64) -> [u8; 4] {
+    let i = (y * image.width.to_u64() + x) * 4
+    [image.rgba[i], image.rgba[i + 1], image.rgba[i + 2], image.rgba[i + 3]]
+}
+
+test "scene canvas: shapes blend, clip and skip what is not finite" {
+    let shapes = [
+        CanvasDraw.Fill { x: -5.0, y: 0.0, width: 7.0, height: 2.0, color: 0xff000080 },
+        .Fill { x: std.f64.NAN, y: 0.0, width: 9.0, height: 9.0, color: 0xffffffff },
+        .Line { from: cv_pt(-1.0e7, 5.5), to: cv_pt(1.0e7, 5.5), thickness: 1.0, color: 0x00ff00ff },
+        .Line { from: cv_pt(0.0, std.f64.INFINITY), to: cv_pt(9.0, 9.0), thickness: 1.0, color: 0xffffffff },
+        .Disc { center: cv_pt(8.0, 8.0), radius: 1.5, color: 0x0000ffff },
+    ]
+    let image = canvas_raster(shapes, 10.0, 10.0, 1.0)?
+    assert image.is_valid()
+    assert cv_pixel(image, 1, 1) == [255, 0, 0, 128] && cv_pixel(image, 2, 1) == [0, 0, 0, 0]
+    assert cv_pixel(image, 9, 5) == [0, 255, 0, 255] && cv_pixel(image, 3, 7) == [0, 0, 0, 0]
+    assert cv_pixel(image, 7, 7) == [0, 0, 255, 255]
+    for bad in [0.0f64, std.f64.NAN, 5.0] { assert (try canvas_raster(shapes, 10.0, 10.0, bad)).is_err() }
+    assert (try canvas_raster(shapes, 5_000.0, 10.0, 1.0)).is_err() && (try canvas_raster(shapes, 4_000.0, 4_000.0, 1.0)).is_err()
+}
+
+test "scene canvas: the view shows picture, bars, handles and guides" {
+    let s = cv_open([cv_layer(1, cv_box(400, 400, 800, 400))], CanvasSnap { safe_areas: false })?
+    let red = CanvasImage { width: 1, height: 1, rgba: [200, 0, 0, 255] }
+    let plain = s.render(1.0, .Some(red))?
+    assert plain.width == 1008 && cv_pixel(plain, 500, 100) == [200, 0, 0, 255]
+    let bar = cv_pixel(plain, 5, 5)
+    assert bar[0] < 0x20 && bar[3] == 255
+    let _ = s.select([1])
+    let drawn = s.render(1.0)?
+    // The bottom right handle, at (1200, 800) on the canvas.
+    assert cv_pixel(drawn, 624, 424) == [255, 255, 255, 255] && cv_pixel(plain, 624, 424) != [255, 255, 255, 255]
+    cv_drag(mut s, cv_pt(500.0, 500.0), cv_pt(105.0, 500.0), CanvasModifiers {})
+    assert s.draw().any { d => d is .Line { color, .. } && color == CANVAS_HELD }
+    // Hostile pictures count as none.
+    let broken = CanvasImage { width: 4_000, height: 2, rgba: [1] }
+    assert cv_pixel(s.render(1.0, .Some(broken))?, 700, 40) == [0, 0, 0, 255]
+    assert s.describe() == "Layer 1, x 0, y 400, 800 by 400, turned 0.0 degrees"
+}
+
+test "scene canvas: the PNG passes the AppKit gate and holds every row" {
+    // More than one stored block.
+    let image = canvas_raster([CanvasDraw.Fill { x: 0.0, y: 0.0, width: 200.0, height: 100.0, color: 0x11223344 }], 200.0, 100.0, 1.0)?
+    let png = image.to_png()?
+    assert valid_png(png.view_of())
+    assert dimension(png.view_of(), 16) == 200 && dimension(png.view_of(), 20) == 100
+    let size = dimension(png.view_of(), 33)
+    assert png.len() == 8 + 25 + 12 + size + 12
+    let kind_and_data = png.view_of()[37..41 + size]
+    assert std.hash.crc32(kind_and_data).to_u64() == dimension(png.view_of(), 41 + size)
+    let at: u64 = 41 + 2
+    let raw: Vec<u8> = []
+    let last = false
+    while !last {
+        last = png[at] == 1
+        let n = png[at + 1].to_u64() + png[at + 2].to_u64() * 256
+        assert n + png[at + 3].to_u64() + png[at + 4].to_u64() * 256 == 65_535
+        for i in at + 5..at + 5 + n { raw.push(png[i]) }
+        at += 5 + n
+    }
+    assert raw.len() == 801 * 100 && raw[0] == 0 && raw[801] == 0
+    assert raw[1..5].to_vec() == [0x11u8, 0x22, 0x33, 0x44].to_vec()
+    assert std.compress.deflate.adler32(raw.view_of()).to_u64() == dimension(png.view_of(), at)
+    assert (try (CanvasImage { width: 2, height: 2, rgba: [] }).to_png()).is_err()
+}
+
+test "scene canvas: window events become canvas input" {
+    // A frame at (100, 50), 400 by 300: its top left is window point (100, 350).
+    assert canvas_pointer(1, 110.0, 340.0, 0x20000, 100.0, 50.0, 400.0, 300.0)
+        == .Down { at: cv_pt(10.0, 10.0), modifiers: CanvasModifiers { shift: true } }
+    assert canvas_pointer(1, 90.0, 340.0, 0, 100.0, 50.0, 400.0, 300.0) == .Ignored
+    assert canvas_pointer(6, 90.0, 360.0, 0x180000, 100.0, 50.0, 400.0, 300.0)
+        == .Drag { at: cv_pt(-10.0, -10.0), modifiers: CanvasModifiers { option: true, command: true } }
+    assert canvas_pointer(3, 110.0, 340.0, 0, 100.0, 50.0, 400.0, 300.0) == .Ignored
+    assert canvas_pointer(2, std.f64.NAN, 340.0, 0, 100.0, 50.0, 400.0, 300.0) == .Ignored
+    assert canvas_key(126, 0x20000, true) == .Some(.Nudge { dx: 0, dy: -10, repeated: true })
+    assert canvas_key(123, 0, false) == .Some(.Nudge { dx: -1, dy: 0, repeated: false })
+    assert canvas_key(53, 0, false) == .Some(.Escape) && canvas_key(48, 0x20000, false) == .Some(.SelectPrevious)
+    assert canvas_key(29, 0x100000, false) == .Some(.ZoomFit) && canvas_key(0, 0x100000, false) == .Some(.SelectAll)
+    assert canvas_key(123, 0x100000, false) is .None && canvas_key(124, 0x80000, false) is .None && canvas_key(49, 0, false) is .None
+}

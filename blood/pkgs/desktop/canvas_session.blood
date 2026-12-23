@@ -1,0 +1,739 @@
+namespace freemix.desktop
+
+// Direct manipulation of one scene. The session shows drafts over the last
+// server layout, hands out throttled edits, and drops a draft only once a
+// layout at least as new as its last accepted edit has arrived.
+
+@derive(Copy, Eq, Show)
+priv enum CanvasDrag { Move, Resize(CanvasHandle), Rotate, Anchor, Marquee }
+
+priv struct CanvasGesture {
+    priv kind: CanvasDrag
+    // Pointer positions in canvas pixels, so a zoom or window resize is harmless.
+    priv from: CanvasPoint
+    priv at: CanvasPoint
+    // From the pointer to the handle it grabbed.
+    priv grab: CanvasPoint = CanvasPoint { x: 0.0, y: 0.0 }
+    priv moved: bool = false
+    priv layers: Vec<u32> = []
+    priv before: Vec<u32> = []
+    priv add: bool = false
+    // A press on one of several selected layers picks only that one if nothing moves.
+    priv collapse: Option<u32> = .None
+}
+
+@derive(Copy)
+priv struct CanvasDraft {
+    priv layer: u32
+    priv start: CanvasGeometry
+    priv now: CanvasGeometry
+    // What the server holds once every queued edit has landed.
+    priv expected: CanvasGeometry
+    priv gesture: u64
+    priv opened: bool
+    // Revision of the last accepted edit.
+    priv landed: u64
+}
+
+@derive(Copy)
+priv struct CanvasFlight { priv sequence: u64, priv layer: u32 }
+
+pub struct CanvasSession {
+    priv scene: CanvasScene
+    priv view: CanvasViewport
+    priv snap: CanvasSnap
+    priv selection: Vec<u32> = []
+    priv drafts: Vec<CanvasDraft> = []
+    priv gesture: Option<CanvasGesture> = .None
+    priv lines: Vec<CanvasLine> = []
+    priv queue: Vec<CanvasEdit> = []
+    priv flights: Vec<CanvasFlight> = []
+    priv sequence: u64 = 0
+    priv token: u64
+    // Gesture of the held arrow key, 0 when none can continue.
+    priv nudging: u64 = 0
+    priv locked: bool = false
+    priv sent_ms: u64 = 0
+    priv sent_any: bool = false
+}
+
+/// `token` starts this window's gesture tokens. Pass a fresh random number:
+/// tokens must be unique across sessions.
+pub fn CanvasSession.open(move scene: CanvasScene, view_width: f64, view_height: f64, token: u64, move snap: CanvasSnap)
+    -> CanvasSession fails { CanvasError } {
+    scene.check()?
+    if !snap.is_valid() { fail CanvasError.InvalidSize }
+    let view = CanvasViewport.fit(scene.width, scene.height, view_width, view_height)?
+    CanvasSession { scene: move scene, view, snap: move snap, token }
+}
+
+// ---- Reading -------------------------------------------------------------
+
+pub fn CanvasSession.viewport(s: CanvasSession) -> CanvasViewport { s.view }
+pub fn CanvasSession.scene_id(s: CanvasSession) -> u64 { s.scene.scene }
+pub fn CanvasSession.revision(s: CanvasSession) -> u64 { s.scene.revision }
+/// Selected layer ids in the order they were picked.
+pub fn CanvasSession.selected(s: CanvasSession) -> Vec<u32> { s.selection.clone() }
+pub fn CanvasSession.is_dragging(s: CanvasSession) -> bool { s.gesture is .Some(_) }
+/// Snap lines the drag currently holds to.
+pub fn CanvasSession.snapped(s: CanvasSession) -> Vec<CanvasLine> { s.lines.clone() }
+
+/// Whether local work could still be lost: a drag, or edits unsent, unanswered
+/// or not yet part of the server's layout.
+pub fn CanvasSession.is_dirty(s: CanvasSession) -> bool {
+    s.gesture is .Some(_) || s.drafts.len() > 0 || s.queue.len() > 0 || s.flights.len() > 0
+}
+
+priv fn canvas_index(scene: CanvasScene, id: u32) -> Option<u64> { scene.layers.find_index { l => l.id == id } }
+
+priv fn canvas_draft(s: CanvasSession, id: u32) -> Option<u64> { s.drafts.find_index { d => d.layer == id } }
+
+/// A layer's geometry as shown, drafts included.
+pub fn CanvasSession.geometry(s: CanvasSession, layer: u32) -> Option<CanvasGeometry> {
+    if canvas_draft(s, layer) is .Some(i) { return .Some(s.drafts[i].now) }
+    match canvas_index(s.scene, layer) { .Some(i) => .Some(s.scene.layers[i].geometry), .None => .None }
+}
+
+// Layer positions bottom to top: z order, then scene order.
+priv fn canvas_order(scene: CanvasScene) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..scene.layers.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if scene.layers[a].z_order == scene.layers[b].z_order { a.cmp(b) }
+        else { scene.layers[a].z_order.cmp(scene.layers[b].z_order) }
+    }
+    order
+}
+
+priv fn canvas_shows(layer: CanvasLayer) -> bool { layer.enabled && layer.opacity > 0 }
+
+/// Topmost visible layer under a canvas position. Boxes grown by `slack`
+/// count only when nothing is hit exactly, so hairline layers stay reachable.
+pub fn CanvasSession.layer_at(s: CanvasSession, at: CanvasPoint, slack: f64 = 0.0) -> Option<u32> {
+    let order = canvas_order(s.scene)
+    for reach in [0.0f64, slack] {
+        for k in 0..order.len() {
+            let layer = s.scene.layers[order[order.len() - 1 - k]]
+            if !canvas_shows(layer) { continue }
+            if s.geometry(layer.id) is .Some(g) && g.contains(at, reach) { return .Some(layer.id) }
+        }
+    }
+    .None
+}
+
+// A small layer gets its handles on a wider frame, so its middle can still be dragged.
+priv fn canvas_handle_at(g: CanvasGeometry, scale: f64, fx: f64, fy: f64, lift: f64) -> CanvasPoint {
+    let p = canvas_pose(g)
+    let w = std.f64.max(p.w, 28.0 / scale)
+    let h = std.f64.max(p.h, 28.0 / scale)
+    canvas_out(p, (fx - 0.5) * w, (fy - 0.5) * h - lift / scale)
+}
+
+// Edge handles need room between the corners.
+priv fn canvas_handle_fits(g: CanvasGeometry, scale: f64, handle: CanvasHandle) -> bool {
+    match handle {
+        .Top | .Bottom => g.width.to_f64() * scale >= 44.0,
+        .Left | .Right => g.height.to_f64() * scale >= 44.0,
+        _ => true,
+    }
+}
+
+priv fn canvas_close(a: CanvasPoint, b: CanvasPoint, reach: f64) -> bool { std.f64.hypot(a.x - b.x, a.y - b.y) <= reach }
+
+priv const CANVAS_ROTATE_LIFT: f64 = 22.0
+priv const CANVAS_GRAB: f64 = 7.0
+
+// Handles exist only for a single selected layer of an unlocked scene.
+priv fn canvas_handled(s: CanvasSession) -> Option<(u32, CanvasGeometry)> {
+    if s.locked || s.selection.len() != 1 { return .None }
+    let id = s.selection[0]
+    match s.geometry(id) { .Some(g) => .Some((id, g)), .None => .None }
+}
+
+/// What a press at a view point would grab: handles of the selected layer,
+/// then the topmost layer. With `option` the anchor comes first.
+pub fn CanvasSession.target(s: CanvasSession, at: CanvasPoint, option: bool = false) -> CanvasTarget {
+    let .Some(p) = s.view.to_canvas(at) else { return .Empty }
+    let scale = s.view.scale()
+    if canvas_handled(s) is .Some(found) {
+        let g = found.1
+        let reach = CANVAS_GRAB / scale
+        if option && canvas_close(p, g.anchor(), reach) { return .Anchor }
+        for handle in CANVAS_HANDLES {
+            let (fx, fy) = canvas_fraction(handle)
+            if canvas_handle_fits(g, scale, handle) && canvas_close(p, canvas_handle_at(g, scale, fx, fy, 0.0), reach) { return .Resize(handle) }
+        }
+        if canvas_close(p, canvas_handle_at(g, scale, 0.5, 0.0, CANVAS_ROTATE_LIFT), reach) { return .Rotate }
+    }
+    match s.layer_at(p, 3.0 / scale) { .Some(id) => .Layer(id), .None => .Empty }
+}
+
+/// The canvas in words, for assistive technology.
+pub fn CanvasSession.describe(s: CanvasSession) -> str {
+    let count = s.selection.len()
+    if count == 0 { return "Layer canvas, ${s.scene.layers.len()} layers, none selected" }
+    if count > 1 { return "Layer canvas, ${count} layers selected" }
+    let id = s.selection[0]
+    let .Some(i) = canvas_index(s.scene, id) else { return "Layer canvas" }
+    let .Some(g) = s.geometry(id) else { return "Layer canvas" }
+    let layer = s.scene.layers[i]
+    let name = if layer.name.len > 0 { layer.name.clone() } else { "Layer ${id}" }
+    let turn = std.i64.rem_floor(canvas_angle(g), 360_000)
+    let tenths = (turn + 50) / 100 % 3_600
+    let hidden = if canvas_shows(layer) { "" } else { ", hidden" }
+    let lock = if s.locked { ", locked" } else { "" }
+    "${name}, x ${g.x}, y ${g.y}, ${g.width} by ${g.height}, turned ${tenths / 10}.${tenths % 10} degrees${hidden}${lock}"
+}
+
+// ---- View and settings ---------------------------------------------------
+
+pub fn CanvasSession.resize_view(mut s: CanvasSession, width: f64, height: f64) fails { CanvasError } {
+    let next = CanvasViewport.fit(s.scene.width, s.scene.height, width, height, s.view.margin)?
+    let k = next.scale() * s.view.zoom / s.view.scale()
+    s.view = canvas_settle_pan(CanvasViewport {
+        zoom: s.view.zoom, pan_x: s.view.pan_x * k, pan_y: s.view.pan_y * k, ..next
+    })
+}
+
+pub fn CanvasSession.zoom(mut s: CanvasSession, factor: f64, at: CanvasPoint) { s.view = s.view.zoomed(factor, at) }
+pub fn CanvasSession.pan(mut s: CanvasSession, dx: f64, dy: f64) { s.view = s.view.panned(dx, dy) }
+pub fn CanvasSession.zoom_fit(mut s: CanvasSession) { s.view = CanvasViewport { zoom: 1.0, pan_x: 0.0, pan_y: 0.0, ..s.view } }
+
+pub fn CanvasSession.set_snap(mut s: CanvasSession, move snap: CanvasSnap) fails { CanvasError } {
+    if !snap.is_valid() { fail CanvasError.InvalidSize }
+    s.snap = move snap
+}
+
+/// The project padlock, or a role that may not edit. Locking ends a drag and
+/// shows what the server holds; nothing more is sent for that drag.
+pub fn CanvasSession.set_locked(mut s: CanvasSession, locked: bool) {
+    if locked && s.gesture is .Some(_) {
+        for id in canvas_dragged(s) {
+            if canvas_draft(s, id) is .Some(i) { s.drafts[i].now = s.drafts[i].expected }
+        }
+        canvas_end(mut s)
+    }
+    s.locked = locked
+    s.nudging = 0
+}
+
+/// Replaces the selection, as a layer list would. Unknown and repeated ids are
+/// skipped. Refused during a drag.
+pub fn CanvasSession.select(mut s: CanvasSession, layers: [u32]) -> bool {
+    if s.gesture is .Some(_) { return false }
+    let next: Vec<u32> = []
+    for id in layers { if canvas_index(s.scene, id) is .Some(_) && !next.contains(id) { next.push(id) } }
+    canvas_choose(mut s, move next)
+    true
+}
+
+priv fn canvas_choose(mut s: CanvasSession, move next: Vec<u32>) {
+    if s.selection != next { s.nudging = 0 }
+    s.selection = move next
+}
+
+// ---- Edits out, answers in -----------------------------------------------
+
+priv fn canvas_dragged(s: CanvasSession) -> Vec<u32> {
+    match s.gesture { .Some(g) => g.layers.clone(), .None => [] }
+}
+
+// A new gesture token, never 0.
+priv fn canvas_token(mut s: CanvasSession) -> u64 {
+    s.token = if s.token == std.u64.MAX { 1 } else { s.token + 1 }
+    s.token
+}
+
+// `continuing` keeps the undo step a held arrow key opened.
+priv fn canvas_begin(mut s: CanvasSession, layers: [u32], token: u64, continuing: bool) {
+    for id in layers {
+        let .Some(g) = s.geometry(id) else { continue }
+        match canvas_draft(s, id) {
+            .Some(i) => if !continuing || s.drafts[i].gesture != token {
+                s.drafts[i].start = g
+                s.drafts[i].gesture = token
+                s.drafts[i].opened = false
+            },
+            .None => s.drafts.push(CanvasDraft {
+                layer: id, start: g, now: g, expected: g, gesture: token, opened: continuing, landed: 0,
+            }),
+        }
+    }
+}
+
+// Queue the draft's current geometry. An unsent edit of the same gesture is replaced.
+priv fn canvas_push(mut s: CanvasSession, id: u32) {
+    let .Some(i) = canvas_draft(s, id) else { return }
+    let draft = s.drafts[i]
+    if draft.now == draft.expected { return }
+    s.drafts[i].expected = draft.now
+    s.drafts[i].opened = true
+    for k in 0..s.queue.len() {
+        if s.queue[k].layer == id && s.queue[k].gesture == draft.gesture {
+            s.queue[k].geometry = draft.now
+            return
+        }
+    }
+    s.sequence += 1
+    s.queue.push(CanvasEdit {
+        sequence: s.sequence, scene: s.scene.scene, layer: id, geometry: draft.now,
+        continues: draft.opened, gesture: draft.gesture, base_revision: s.scene.revision,
+    })
+}
+
+/// Edits to send now, in order. Call it every frame with a millisecond clock:
+/// a drag yields at most one round every CANVAS_SEND_MS, its end always one more.
+pub fn CanvasSession.poll(mut s: CanvasSession, now_ms: u64) -> Vec<CanvasEdit> {
+    let moved = match s.gesture { .Some(g) => g.moved, .None => false }
+    let due = !s.sent_any || now_ms < s.sent_ms || now_ms - s.sent_ms >= CANVAS_SEND_MS
+    if moved && due && s.queue.len() == 0 {
+        for id in canvas_dragged(s) { canvas_push(mut s, id) }
+        if s.queue.len() > 0 {
+            s.sent_ms = now_ms
+            s.sent_any = true
+        }
+    }
+    let count = std.num.min(s.queue.len(), CANVAS_MAX_IN_FLIGHT - s.flights.len())
+    let out: Vec<CanvasEdit> = []
+    let rest: Vec<CanvasEdit> = []
+    for i in 0..s.queue.len() {
+        let edit = s.queue[i]
+        edit.base_revision = s.scene.revision
+        if i < count {
+            s.flights.push(CanvasFlight { sequence: edit.sequence, layer: edit.layer })
+            out.push(edit)
+        } else { rest.push(edit) }
+    }
+    s.queue = move rest
+    out
+}
+
+priv fn canvas_landed(mut s: CanvasSession, sequence: u64) -> Option<u32> {
+    let .Some(i) = s.flights.find_index { f => f.sequence == sequence } else { return .None }
+    let layer = s.flights[i].layer
+    let _ = s.flights.try_remove(i)
+    .Some(layer)
+}
+
+/// The server accepted an edit as `revision`. False for an unknown sequence.
+pub fn CanvasSession.accepted(mut s: CanvasSession, sequence: u64, revision: u64) -> bool {
+    let .Some(id) = canvas_landed(mut s, sequence) else { return false }
+    if canvas_draft(s, id) is .Some(i) && revision > s.drafts[i].landed { s.drafts[i].landed = revision }
+    canvas_prune(mut s)
+    true
+}
+
+/// The server refused an edit, or it was never delivered. The layer returns to
+/// the server's layout, and a drag holding it ends. False for an unknown sequence.
+pub fn CanvasSession.refused(mut s: CanvasSession, sequence: u64) -> bool {
+    let .Some(id) = canvas_landed(mut s, sequence) else { return false }
+    canvas_drop(mut s, id)
+    if canvas_dragged(s).contains(id) { canvas_abort(mut s) }
+    s.nudging = 0
+    canvas_prune(mut s)
+    true
+}
+
+priv fn canvas_drop(mut s: CanvasSession, id: u32) {
+    if canvas_draft(s, id) is .Some(i) { let _ = s.drafts.try_remove(i) }
+    let rest: Vec<CanvasEdit> = []
+    for edit in s.queue { if edit.layer != id { rest.push(edit) } }
+    s.queue = move rest
+}
+
+// No edit of the layer is waiting to be sent or answered.
+priv fn canvas_quiet(s: CanvasSession, id: u32) -> bool {
+    !s.queue.any { e => e.layer == id } && !s.flights.any { f => f.layer == id }
+}
+
+// Drop drafts the server's layout already includes.
+priv fn canvas_prune(mut s: CanvasSession) {
+    let held = canvas_dragged(s)
+    let kept: Vec<CanvasDraft> = []
+    for draft in s.drafts {
+        if held.contains(draft.layer) || !canvas_quiet(s, draft.layer) || s.scene.revision < draft.landed { kept.push(draft) }
+    }
+    s.drafts = move kept
+}
+
+/// Takes a newer server layout. Drafts stay on top of it until their edits are
+/// part of it. A layout of another scene fails `Dirty` while work is unsettled.
+pub fn CanvasSession.update(mut s: CanvasSession, move scene: CanvasScene) -> CanvasUpdate fails { CanvasError } {
+    scene.check()?
+    if scene.scene != s.scene.scene {
+        if s.is_dirty() { fail CanvasError.Dirty }
+        s.resync(move scene)?
+        return .Applied
+    }
+    if scene.revision < s.scene.revision { return .Stale }
+    let resized = scene.width != s.scene.width || scene.height != s.scene.height
+    let view = s.view
+    if resized {
+        let (w, h) = s.view.view_size()
+        view = CanvasViewport.fit(scene.width, scene.height, w, h, s.view.margin)?
+    }
+    let held = canvas_dragged(s)
+    let lost: Vec<u32> = []
+    let conflict = false
+    for draft in s.drafts {
+        let id = draft.layer
+        let gone = match canvas_index(scene, id) {
+            .None => true,
+            // Only a layout that must include our last edit can show someone else's.
+            .Some(i) => canvas_quiet(s, id) && scene.revision >= draft.landed && scene.layers[i].geometry != draft.expected,
+        }
+        if gone {
+            lost.push(id)
+            if held.contains(id) || !canvas_quiet(s, id) { conflict = true }
+        }
+    }
+    // A pressed layer may vanish before the drag has made a draft of it.
+    for id in held { if canvas_index(scene, id) is .None { conflict = true } }
+    s.scene = move scene
+    s.view = view
+    for id in lost { canvas_drop(mut s, id) }
+    let chosen: Vec<u32> = []
+    for id in s.selection { if canvas_index(s.scene, id) is .Some(_) { chosen.push(id) } }
+    canvas_choose(mut s, move chosen)
+    let ended = s.gesture is .Some(_) && (resized || held.any { id => lost.contains(id) || canvas_index(s.scene, id) is .None })
+    if ended {
+        canvas_abort(mut s)
+        conflict = true
+    }
+    if lost.len() > 0 { s.nudging = 0 }
+    canvas_prune(mut s)
+    if conflict { .Conflict } else { .Applied }
+}
+
+/// Starts over from `scene`, dropping every draft and unanswered edit. Use it
+/// after a reconnect, when outstanding answers will never arrive.
+pub fn CanvasSession.resync(mut s: CanvasSession, move scene: CanvasScene) fails { CanvasError } {
+    scene.check()?
+    let same = scene.scene == s.scene.scene
+    if !same || scene.width != s.scene.width || scene.height != s.scene.height {
+        let (w, h) = s.view.view_size()
+        s.view = CanvasViewport.fit(scene.width, scene.height, w, h, s.view.margin)?
+    }
+    s.gesture = .None
+    s.lines = []
+    s.drafts = []
+    s.queue = []
+    s.flights = []
+    s.nudging = 0
+    let chosen: Vec<u32> = []
+    if same { for id in s.selection { if canvas_index(scene, id) is .Some(_) { chosen.push(id) } } }
+    s.selection = move chosen
+    s.scene = move scene
+}
+
+// ---- Gestures ------------------------------------------------------------
+
+/// Applies a translated event. True when the picture or the selection may have changed.
+pub fn CanvasSession.handle(mut s: CanvasSession, input: CanvasInput) -> bool {
+    match input {
+        .Ignored => false,
+        .Down { at, modifiers } => s.pointer_down(at, modifiers),
+        .Drag { at, modifiers } => s.pointer_drag(at, modifiers),
+        .Up { at, modifiers } => s.pointer_up(at, modifiers),
+        .Key(key) => s.key(key),
+    }
+}
+
+pub fn CanvasSession.pointer_down(mut s: CanvasSession, at: CanvasPoint, modifiers: CanvasModifiers) -> bool {
+    if s.gesture is .Some(_) { return false }
+    let .Some(from) = s.view.to_canvas(at) else { return false }
+    let before = s.selection.clone()
+    s.nudging = 0
+    let gesture = CanvasGesture { kind: .Move, from, at: from, before: move before, add: modifiers.shift }
+    match s.target(at, modifiers.option) {
+        .Empty => {
+            gesture.kind = .Marquee
+            s.gesture = .Some(move gesture)
+            return true
+        }
+        .Layer(id) => {
+            if modifiers.shift {
+                if s.selection.contains(id) {
+                    let rest: Vec<u32> = []
+                    for other in s.selection { if other != id { rest.push(other) } }
+                    s.selection = move rest
+                    return true
+                }
+                s.selection.push(id)
+            } else if s.selection.contains(id) {
+                if s.selection.len() > 1 { gesture.collapse = .Some(id) }
+            } else { s.selection = [id] }
+        }
+        .Resize(handle) => {
+            gesture.kind = .Resize(handle)
+            if canvas_handled(s) is .Some(found) {
+                let (fx, fy) = canvas_fraction(handle)
+                let p = canvas_at(canvas_pose(found.1), fx, fy)
+                gesture.grab = CanvasPoint { x: p.x - from.x, y: p.y - from.y }
+            }
+        }
+        .Rotate => { gesture.kind = .Rotate }
+        .Anchor => {
+            gesture.kind = .Anchor
+            if canvas_handled(s) is .Some(found) {
+                let p = found.1.anchor()
+                gesture.grab = CanvasPoint { x: p.x - from.x, y: p.y - from.y }
+            }
+        }
+    }
+    // A locked scene can still be selected from.
+    if s.locked || s.queue.len() >= CANVAS_MAX_QUEUE { return true }
+    gesture.layers = s.selection.clone()
+    s.gesture = .Some(move gesture)
+    true
+}
+
+pub fn CanvasSession.pointer_drag(mut s: CanvasSession, at: CanvasPoint, modifiers: CanvasModifiers) -> bool {
+    let .Some(to) = s.view.to_canvas(at) else { return false }
+    let scale = s.view.scale()
+    let layers: Vec<u32> = []
+    let opening = false
+    let kind = CanvasDrag.Move
+    if s.gesture is .Some(g) {
+        kind = g.kind
+        opening = !g.moved
+        // A press that trembles is still a click.
+        if opening && std.f64.hypot(to.x - g.from.x, to.y - g.from.y) * scale < 3.0 { return false }
+        layers = g.layers.clone()
+    } else { return false }
+    if opening && kind != .Marquee {
+        let token = canvas_token(mut s)
+        canvas_begin(mut s, layers.view_of(), token, false)
+    }
+    let taken = std.mem.replace(mut s.gesture, .None)
+    let .Some(g) = move taken else { return false }
+    g.moved = true
+    g.at = to
+    s.gesture = .Some(move g)
+    canvas_apply(mut s, modifiers)
+    true
+}
+
+pub fn CanvasSession.pointer_up(mut s: CanvasSession, at: CanvasPoint, modifiers: CanvasModifiers) -> bool {
+    let _ = s.pointer_drag(at, modifiers)
+    let taken = std.mem.replace(mut s.gesture, .None)
+    let .Some(g) = move taken else { return false }
+    s.lines = []
+    if g.moved {
+        for id in g.layers { canvas_push(mut s, id) }
+    } else if g.kind == .Marquee {
+        if !g.add { canvas_choose(mut s, []) }
+    } else if g.collapse is .Some(id) { canvas_choose(mut s, [id].to_vec()) }
+    canvas_prune(mut s)
+    true
+}
+
+priv fn canvas_end(mut s: CanvasSession) {
+    s.gesture = .None
+    s.lines = []
+    canvas_prune(mut s)
+}
+
+// Return every dragged layer to where the drag began. Edits already handed out
+// are answered by one that undoes them, so the server drops the undo step.
+priv fn canvas_abort(mut s: CanvasSession) {
+    for id in canvas_dragged(s) {
+        if canvas_draft(s, id) is .Some(i) && canvas_moved(s) {
+            s.drafts[i].now = s.drafts[i].start
+            canvas_push(mut s, id)
+        }
+    }
+    canvas_end(mut s)
+}
+
+priv fn canvas_moved(s: CanvasSession) -> bool { match s.gesture { .Some(g) => g.moved, .None => false } }
+
+/// Abandons the drag: layers return to where it began, a marquee restores the
+/// selection. False when nothing was being dragged.
+pub fn CanvasSession.cancel(mut s: CanvasSession) -> bool {
+    let before: Vec<u32> = []
+    if s.gesture is .Some(g) { before = g.before.clone() } else { return false }
+    canvas_abort(mut s)
+    let kept: Vec<u32> = []
+    for id in before { if canvas_index(s.scene, id) is .Some(_) { kept.push(id) } }
+    canvas_choose(mut s, move kept)
+    true
+}
+
+pub fn CanvasSession.key(mut s: CanvasSession, key: CanvasKey) -> bool {
+    match key {
+        .Escape => if s.gesture is .Some(_) { s.cancel() } else {
+            let any = s.selection.len() > 0
+            canvas_choose(mut s, [])
+            any
+        },
+        .Nudge { dx, dy, repeated } => s.nudge(dx, dy, repeated),
+        .SelectAll => {
+            let all: Vec<u32> = []
+            for i in canvas_order(s.scene) { if canvas_shows(s.scene.layers[i]) { all.push(s.scene.layers[i].id) } }
+            s.select(all.view_of())
+        }
+        .SelectNext => canvas_step(mut s, true),
+        .SelectPrevious => canvas_step(mut s, false),
+        .ZoomIn | .ZoomOut => {
+            let (w, h) = s.view.view_size()
+            s.zoom(if key == .ZoomIn { 1.25 } else { 0.8 }, CanvasPoint { x: w / 2.0, y: h / 2.0 })
+            true
+        }
+        .ZoomFit => {
+            s.zoom_fit()
+            true
+        }
+    }
+}
+
+// Every layer in scene order, hidden ones too: the keyboard is the only way
+// the canvas itself reaches those.
+priv fn canvas_step(mut s: CanvasSession, forward: bool) -> bool {
+    let count = s.scene.layers.len()
+    if count == 0 || s.gesture is .Some(_) { return false }
+    let next = if forward { 0 } else { count - 1 }
+    if s.selection.len() > 0 && canvas_index(s.scene, s.selection[s.selection.len() - 1]) is .Some(i) {
+        next = if forward { (i + 1) % count } else { (i + count - 1) % count }
+    }
+    let id = s.scene.layers[next].id
+    s.select([id])
+}
+
+/// Moves the selection by whole canvas pixels without snapping. Repeats of a
+/// held key stay one undo step per layer.
+pub fn CanvasSession.nudge(mut s: CanvasSession, dx: i32, dy: i32, repeated: bool = false) -> bool {
+    if s.locked || s.gesture is .Some(_) || s.selection.len() == 0 || s.queue.len() >= CANVAS_MAX_QUEUE { return false }
+    let continuing = repeated && s.nudging != 0
+    if !continuing { s.nudging = canvas_token(mut s) }
+    let layers = s.selection.clone()
+    canvas_begin(mut s, layers.view_of(), s.nudging, continuing)
+    let starts: Vec<CanvasGeometry> = []
+    for id in layers { if s.geometry(id) is .Some(g) { starts.push(g) } }
+    let (x, y) = canvas_group_limit(starts.view_of(), dx.to_f64(), dy.to_f64())
+    for i in 0..layers.len() {
+        canvas_set(mut s, layers[i], canvas_shift(starts[i], x, y))
+        canvas_push(mut s, layers[i])
+    }
+    canvas_prune(mut s)
+    x != 0.0 || y != 0.0
+}
+
+priv fn canvas_set(mut s: CanvasSession, id: u32, g: CanvasGeometry) {
+    if canvas_draft(s, id) is .Some(i) { s.drafts[i].now = g }
+}
+
+// `dx` and `dy` are whole numbers that canvas_group_limit has allowed.
+priv fn canvas_shift(g: CanvasGeometry, dx: f64, dy: f64) -> CanvasGeometry {
+    CanvasGeometry { x: (g.x.to_f64() + dx).to_i32(), y: (g.y.to_f64() + dy).to_i32(), ..g }
+}
+
+// One shift for the whole group keeps its arrangement at the position limits.
+priv fn canvas_group_limit(starts: [CanvasGeometry], dx: f64, dy: f64) -> (f64, f64) {
+    let most = CANVAS_MAX_POSITION.to_f64()
+    let x = dx
+    let y = dy
+    for g in starts {
+        x = canvas_within(x, std.f64.min(0.0, -most - g.x.to_f64()), std.f64.max(0.0, most - g.x.to_f64()))
+        y = canvas_within(y, std.f64.min(0.0, -most - g.y.to_f64()), std.f64.max(0.0, most - g.y.to_f64()))
+    }
+    (x, y)
+}
+
+priv fn canvas_apply(mut s: CanvasSession, modifiers: CanvasModifiers) {
+    let kind = CanvasDrag.Move
+    let from = CanvasPoint { x: 0.0, y: 0.0 }
+    let at = from
+    let grab = from
+    if s.gesture is .Some(g) {
+        kind = g.kind
+        from = g.from
+        at = g.at
+        grab = g.grab
+    }
+    s.lines = []
+    let layers = canvas_dragged(s)
+    let snapping = s.snap.enabled && !modifiers.command
+    let to = CanvasPoint { x: at.x + grab.x, y: at.y + grab.y }
+    if kind == .Marquee {
+        canvas_marquee(mut s, from, at)
+        return
+    }
+    let starts: Vec<CanvasGeometry> = []
+    for id in layers {
+        let .Some(i) = canvas_draft(s, id) else { return }
+        starts.push(s.drafts[i].start)
+    }
+    if starts.len() == 0 { return }
+    let start = starts[0]
+    match kind {
+        .Move => {
+            let dx = at.x - from.x
+            let dy = at.y - from.y
+            let only_x = modifiers.shift && dx.abs() >= dy.abs()
+            let only_y = modifiers.shift && !only_x
+            if only_x { dy = 0.0 }
+            if only_y { dx = 0.0 }
+            let box = canvas_bounds(start)
+            for g in starts {
+                let b = canvas_bounds(g)
+                box = CanvasBox {
+                    left: std.f64.min(box.left, b.left), top: std.f64.min(box.top, b.top),
+                    right: std.f64.max(box.right, b.right), bottom: std.f64.max(box.bottom, b.bottom),
+                }
+            }
+            let hold_x: Option<CanvasHold> = .None
+            let hold_y: Option<CanvasHold> = .None
+            if snapping && !only_y {
+                hold_x = canvas_hold(s, true, [box.left + dx, (box.left + box.right) / 2.0 + dx, box.right + dx], layers)
+            }
+            if snapping && !only_x {
+                hold_y = canvas_hold(s, false, [box.top + dy, (box.top + box.bottom) / 2.0 + dy, box.bottom + dy], layers)
+            }
+            let goal_x = canvas_round(dx + (match hold_x { .Some(h) => h.shift, .None => 0.0 }))
+            let goal_y = canvas_round(dy + (match hold_y { .Some(h) => h.shift, .None => 0.0 }))
+            let (x, y) = canvas_group_limit(starts.view_of(), goal_x, goal_y)
+            for i in 0..layers.len() { canvas_set(mut s, layers[i], canvas_shift(starts[i], x, y)) }
+            if hold_x is .Some(h) && x == goal_x { s.lines.push(CanvasLine { vertical: true, position: h.line }) }
+            if hold_y is .Some(h) && y == goal_y { s.lines.push(CanvasLine { vertical: false, position: h.line }) }
+        }
+        .Resize(handle) => {
+            // A tilted layer has no edge parallel to a guide.
+            let straight = start.tilt_millidegrees == 0
+            let next = start.resized(handle, to, modifiers.shift)
+            if snapping && straight { next = canvas_resize_held(mut s, start, handle, to, modifiers.shift, layers) }
+            canvas_set(mut s, layers[0], next)
+        }
+        .Rotate => {
+            let a = start.anchor()
+            // No direction to read right on the pivot.
+            if std.f64.hypot(at.x - a.x, at.y - a.y) * s.view.scale() < 2.0 { return }
+            let turned = std.f64.atan2(at.y - a.y, at.x - a.x) - std.f64.atan2(from.y - a.y, from.x - a.x)
+            let angle = canvas_angle(start) + canvas_round(turned * 180_000.0 / std.f64.PI).to_i64()
+            if modifiers.shift { angle = std.i64.div_floor(angle + 7_500, 15_000) * 15_000 }
+            canvas_set(mut s, layers[0], start.rotated(angle))
+        }
+        .Anchor => {
+            let reach = if snapping { s.snap.tolerance / s.view.scale() } else { 0.0 }
+            canvas_set(mut s, layers[0], start.anchored(to, reach))
+        }
+        .Marquee => (),
+    }
+}
+
+priv fn canvas_marquee(mut s: CanvasSession, from: CanvasPoint, at: CanvasPoint) {
+    let area = CanvasBox {
+        left: std.f64.min(from.x, at.x), top: std.f64.min(from.y, at.y),
+        right: std.f64.max(from.x, at.x), bottom: std.f64.max(from.y, at.y),
+    }
+    let next: Vec<u32> = []
+    if s.gesture is .Some(g) && g.add {
+        for id in g.before { if canvas_index(s.scene, id) is .Some(_) { next.push(id) } }
+    }
+    for i in canvas_order(s.scene) {
+        let layer = s.scene.layers[i]
+        if !canvas_shows(layer) || next.contains(layer.id) { continue }
+        if s.geometry(layer.id) is .Some(g) && canvas_touches(g, area) { next.push(layer.id) }
+    }
+    canvas_choose(mut s, move next)
+}

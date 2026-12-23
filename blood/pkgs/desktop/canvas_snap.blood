@@ -1,0 +1,95 @@
+namespace freemix.desktop
+
+// Move by `shift` to rest on `line`, both in canvas pixels.
+@derive(Copy)
+priv struct CanvasHold { priv shift: f64, priv line: f64 }
+
+// Every line to snap to on one axis, strongest kind first.
+priv fn canvas_stops(s: CanvasSession, vertical: bool, moving: Vec<u32>) -> Vec<f64> {
+    let side = if vertical { s.scene.width.to_f64() } else { s.scene.height.to_f64() }
+    let out: Vec<f64> = []
+    if s.snap.edges {
+        out.push(0.0)
+        out.push(side)
+    }
+    if s.snap.center { out.push(side / 2.0) }
+    for guide in s.snap.guides { if guide.vertical == vertical { out.push(guide.position) } }
+    if s.snap.safe_areas {
+        // Action safe is 93 % of the canvas, title safe 90 %.
+        for inset in [0.035f64, 0.05] {
+            out.push(side * inset)
+            out.push(side * (1.0 - inset))
+        }
+    }
+    if s.snap.layers {
+        for layer in s.scene.layers {
+            if !canvas_shows(layer) || moving.contains(layer.id) { continue }
+            let .Some(g) = s.geometry(layer.id) else { continue }
+            let b = canvas_bounds(g)
+            let (lo, hi) = if vertical { (b.left, b.right) } else { (b.top, b.bottom) }
+            out.push(lo)
+            out.push(hi)
+            out.push((lo + hi) / 2.0)
+        }
+    }
+    out
+}
+
+// The smallest move that puts one of `edges` on a stop within reach. The grid
+// holds only the first edge, and only when no stop does: it is everywhere.
+priv fn canvas_hold(s: CanvasSession, vertical: bool, edges: [f64], moving: Vec<u32>) -> Option<CanvasHold> {
+    let reach = s.snap.tolerance / s.view.scale()
+    let best: Option<CanvasHold> = .None
+    for line in canvas_stops(s, vertical, moving) {
+        for edge in edges {
+            let shift = line - edge
+            if shift.abs() > reach { continue }
+            let closer = match best { .Some(b) => shift.abs() < b.shift.abs(), .None => true }
+            if closer { best = .Some(CanvasHold { shift, line }) }
+        }
+    }
+    if best is .None && s.snap.grid > 0 {
+        let step = s.snap.grid.to_f64()
+        let line = canvas_round(edges[0] / step) * step
+        if (line - edges[0]).abs() <= reach { return .Some(CanvasHold { shift: line - edges[0], line }) }
+    }
+    best
+}
+
+// Scale an untilted layer with the dragged edges held to nearby stops.
+priv fn canvas_resize_held(mut s: CanvasSession, start: CanvasGeometry, handle: CanvasHandle, to: CanvasPoint,
+    keep: bool, moving: Vec<u32>) -> CanvasGeometry {
+    let (hx, hy) = canvas_fraction(handle)
+    let (fx, fy) = canvas_pivots(start, handle)
+    let side = canvas_side(start)
+    // Which canvas axes the handle moves along.
+    let along_x = if side { hy != 0.5 } else { hx != 0.5 }
+    let along_y = if side { hx != 0.5 } else { hy != 0.5 }
+    let free = start.resized(handle, to, keep)
+    let reached = if keep { canvas_at(canvas_pose(free), hx, hy) } else { to }
+    let hold_x = if along_x { canvas_hold(s, true, [reached.x], moving) } else { Option<CanvasHold>.None }
+    let hold_y = if along_y { canvas_hold(s, false, [reached.y], moving) } else { Option<CanvasHold>.None }
+    let goal = to
+    if keep {
+        // One ratio cannot serve two lines: the nearer one wins.
+        if hold_x is .Some(a) && hold_y is .Some(b) {
+            if a.shift.abs() <= b.shift.abs() { hold_y = .None } else { hold_x = .None }
+        }
+        let fixed = canvas_at(canvas_pose(start), fx, fy)
+        let corner = canvas_at(canvas_pose(start), hx, hy)
+        let k = 1.0
+        if hold_x is .Some(a) { k = (a.line - fixed.x) / (corner.x - fixed.x) }
+        else if hold_y is .Some(b) { k = (b.line - fixed.y) / (corner.y - fixed.y) }
+        else { return free }
+        goal = CanvasPoint { x: fixed.x + (corner.x - fixed.x) * k, y: fixed.y + (corner.y - fixed.y) * k }
+    } else {
+        if hold_x is .Some(a) { goal.x = a.line }
+        if hold_y is .Some(b) { goal.y = b.line }
+    }
+    let next = start.resized(handle, goal, keep)
+    // Sizes are whole pixels and bounded, so a line may turn out to be missed.
+    let at = canvas_at(canvas_pose(next), hx, hy)
+    if hold_x is .Some(a) && (at.x - a.line).abs() <= 1.0 { s.lines.push(CanvasLine { vertical: true, position: a.line }) }
+    if hold_y is .Some(b) && (at.y - b.line).abs() <= 1.0 { s.lines.push(CanvasLine { vertical: false, position: b.line }) }
+    next
+}

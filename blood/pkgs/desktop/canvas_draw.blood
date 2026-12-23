@@ -1,0 +1,368 @@
+namespace freemix.desktop
+
+/// One overlay shape in view points, y down. Colours are 0xRRGGBBAA, straight alpha.
+@derive(Copy, Eq, Show)
+pub enum CanvasDraw {
+    Fill { x: f64, y: f64, width: f64, height: f64, color: u32 }
+    Line { from: CanvasPoint, to: CanvasPoint, thickness: f64, color: u32 }
+    Disc { center: CanvasPoint, radius: f64, color: u32 }
+}
+
+/// Straight-alpha RGBA8, rows top down without padding.
+@derive(Eq)
+pub struct CanvasImage { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
+
+// The limits of the PNG gate in front of AppKit.
+priv const CANVAS_IMAGE_SIDE: u64 = 4_096
+priv const CANVAS_IMAGE_PIXELS: u64 = 9_000_000
+
+priv const CANVAS_SHADE: u32 = 0x000000a0
+priv const CANVAS_FRAME: u32 = 0xf3f6fcb0
+priv const CANVAS_FAINT: u32 = 0xffffff38
+priv const CANVAS_SAFE: u32 = 0xffc56270
+priv const CANVAS_GUIDE: u32 = 0x4fd8ffc0
+priv const CANVAS_SELECT: u32 = 0x87b8ffff
+priv const CANVAS_HELD: u32 = 0xff4fd8ff
+priv const CANVAS_MASKED: u32 = 0x45e3a1ff
+priv const CANVAS_DARK: u32 = 0x0e1117ff
+priv const CANVAS_LIGHT: u32 = 0xffffffff
+
+pub fn CanvasImage.is_valid(image: CanvasImage) -> bool {
+    let w = image.width.to_u64()
+    let h = image.height.to_u64()
+    w > 0 && h > 0 && w <= CANVAS_IMAGE_SIDE && h <= CANVAS_IMAGE_SIDE && w * h <= CANVAS_IMAGE_PIXELS
+        && image.rgba.len() == w * h * 4
+}
+
+priv fn canvas_ring(mut out: Vec<CanvasDraw>, corners: [CanvasPoint], thickness: f64, color: u32) {
+    for i in 0..corners.len() {
+        out.push(.Line { from: corners[i], to: corners[(i + 1) % corners.len()], thickness, color })
+    }
+}
+
+priv fn canvas_ring_box(mut out: Vec<CanvasDraw>, v: CanvasViewport, box: CanvasBox, thickness: f64, color: u32) {
+    canvas_ring(mut out, [
+        v.to_view(CanvasPoint { x: box.left, y: box.top }), v.to_view(CanvasPoint { x: box.right, y: box.top }),
+        v.to_view(CanvasPoint { x: box.right, y: box.bottom }), v.to_view(CanvasPoint { x: box.left, y: box.bottom }),
+    ], thickness, color)
+}
+
+priv fn canvas_rule(mut out: Vec<CanvasDraw>, v: CanvasViewport, line: CanvasLine, thickness: f64, color: u32) {
+    let p = v.to_view(CanvasPoint { x: line.position, y: line.position })
+    let (w, h) = v.view_size()
+    if line.vertical {
+        if p.x < -2.0 || p.x > w + 2.0 { return }
+        out.push(.Line { from: CanvasPoint { x: p.x, y: 0.0 }, to: CanvasPoint { x: p.x, y: h }, thickness, color })
+    } else {
+        if p.y < -2.0 || p.y > h + 2.0 { return }
+        out.push(.Line { from: CanvasPoint { x: 0.0, y: p.y }, to: CanvasPoint { x: w, y: p.y }, thickness, color })
+    }
+}
+
+priv fn canvas_square(mut out: Vec<CanvasDraw>, p: CanvasPoint, half: f64, color: u32) {
+    out.push(.Fill { x: p.x - half, y: p.y - half, width: half * 2.0, height: half * 2.0, color })
+}
+
+/// The overlay, back to front: letterbox shade, grid, safe areas, guides, layer
+/// outlines, the selection with its handles, held snap lines and the marquee.
+pub fn CanvasSession.draw(s: CanvasSession) -> Vec<CanvasDraw> {
+    let out: Vec<CanvasDraw> = []
+    let v = s.view
+    let (vw, vh) = v.view_size()
+    let scale = v.scale()
+    let cw = s.scene.width.to_f64()
+    let ch = s.scene.height.to_f64()
+    let a = v.origin()
+    let b = v.to_view(CanvasPoint { x: cw, y: ch })
+    let left = canvas_within(a.x, 0.0, vw)
+    let top = canvas_within(a.y, 0.0, vh)
+    let right = canvas_within(b.x, 0.0, vw)
+    let bottom = canvas_within(b.y, 0.0, vh)
+    for r in [
+        CanvasBox { left: 0.0, top: 0.0, right: vw, bottom: top }, CanvasBox { left: 0.0, top: bottom, right: vw, bottom: vh },
+        CanvasBox { left: 0.0, top, right: left, bottom }, CanvasBox { left: right, top, right: vw, bottom },
+    ] {
+        if r.right > r.left && r.bottom > r.top {
+            out.push(.Fill { x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top, color: CANVAS_SHADE })
+        }
+    }
+    // Closer than 6 points a grid is only noise.
+    let step = s.snap.grid.to_f64()
+    if s.snap.enabled && step * scale >= 6.0 {
+        let n = std.f64.max(1.0, ((left - a.x) / scale / step).ceil())
+        while n * step < cw && a.x + n * step * scale <= right {
+            let x = a.x + n * step * scale
+            out.push(.Line { from: CanvasPoint { x, y: top }, to: CanvasPoint { x, y: bottom }, thickness: 1.0, color: CANVAS_FAINT })
+            n += 1.0
+        }
+        n = std.f64.max(1.0, ((top - a.y) / scale / step).ceil())
+        while n * step < ch && a.y + n * step * scale <= bottom {
+            let y = a.y + n * step * scale
+            out.push(.Line { from: CanvasPoint { x: left, y }, to: CanvasPoint { x: right, y }, thickness: 1.0, color: CANVAS_FAINT })
+            n += 1.0
+        }
+    }
+    if s.snap.safe_areas {
+        for inset in [0.035f64, 0.05] {
+            canvas_ring_box(mut out, v, CanvasBox {
+                left: cw * inset, top: ch * inset, right: cw * (1.0 - inset), bottom: ch * (1.0 - inset),
+            }, 1.0, CANVAS_SAFE)
+        }
+    }
+    canvas_ring_box(mut out, v, CanvasBox { left: 0.0, top: 0.0, right: cw, bottom: ch }, 1.0, CANVAS_FRAME)
+    for guide in s.snap.guides { canvas_rule(mut out, v, guide, 1.0, CANVAS_GUIDE) }
+    for i in canvas_order(s.scene) {
+        let layer = s.scene.layers[i]
+        if canvas_shows(layer) && !s.selection.contains(layer.id) && s.geometry(layer.id) is .Some(g) {
+            canvas_outline(mut out, v, g, 1.0, CANVAS_FAINT)
+        }
+    }
+    for id in s.selection {
+        let .Some(i) = canvas_index(s.scene, id) else { continue }
+        let .Some(g) = s.geometry(id) else { continue }
+        canvas_outline(mut out, v, g, 2.0, CANVAS_SELECT)
+        let layer = s.scene.layers[i]
+        if layer.mask is .Some(m) {
+            // Mask pixels stretch with the cropped source they belong to.
+            let (sw, sh) = match layer.crop { .Some(c) => (c.width.to_f64(), c.height.to_f64()), .None => (cw, ch) }
+            let p = canvas_pose(g)
+            let x0 = m.x.to_f64() / sw
+            let y0 = m.y.to_f64() / sh
+            let x1 = (m.x + m.width).to_f64() / sw
+            let y1 = (m.y + m.height).to_f64() / sh
+            canvas_ring(mut out, [v.to_view(canvas_at(p, x0, y0)), v.to_view(canvas_at(p, x1, y0)),
+                v.to_view(canvas_at(p, x1, y1)), v.to_view(canvas_at(p, x0, y1))], 1.0, CANVAS_MASKED)
+        }
+    }
+    if canvas_handled(s) is .Some(found) {
+        let g = found.1
+        let stem = v.to_view(canvas_handle_at(g, scale, 0.5, 0.0, 0.0))
+        let knob = v.to_view(canvas_handle_at(g, scale, 0.5, 0.0, CANVAS_ROTATE_LIFT))
+        out.push(.Line { from: stem, to: knob, thickness: 1.0, color: CANVAS_SELECT })
+        out.push(.Disc { center: knob, radius: 5.0, color: CANVAS_DARK })
+        out.push(.Disc { center: knob, radius: 4.0, color: CANVAS_LIGHT })
+        for handle in CANVAS_HANDLES {
+            if !canvas_handle_fits(g, scale, handle) { continue }
+            let (fx, fy) = canvas_fraction(handle)
+            let p = v.to_view(canvas_handle_at(g, scale, fx, fy, 0.0))
+            canvas_square(mut out, p, 5.0, CANVAS_DARK)
+            canvas_square(mut out, p, 4.0, CANVAS_LIGHT)
+        }
+        let p = v.to_view(g.anchor())
+        for arm in [CanvasPoint { x: 7.0, y: 0.0 }, CanvasPoint { x: 0.0, y: 7.0 }] {
+            let from = CanvasPoint { x: p.x - arm.x, y: p.y - arm.y }
+            let to = CanvasPoint { x: p.x + arm.x, y: p.y + arm.y }
+            out.push(.Line { from, to, thickness: 3.0, color: CANVAS_DARK })
+            out.push(.Line { from, to, thickness: 1.0, color: CANVAS_LIGHT })
+        }
+    }
+    for line in s.lines { canvas_rule(mut out, v, line, 1.0, CANVAS_HELD) }
+    if s.gesture is .Some(g) && g.kind == .Marquee && g.moved {
+        let p = v.to_view(g.from)
+        let q = v.to_view(g.at)
+        let x = std.f64.min(p.x, q.x)
+        let y = std.f64.min(p.y, q.y)
+        out.push(.Fill { x, y, width: (p.x - q.x).abs(), height: (p.y - q.y).abs(), color: 0x87b8ff30 })
+        canvas_ring(mut out, [p, CanvasPoint { x: q.x, y: p.y }, q, CanvasPoint { x: p.x, y: q.y }], 1.0, CANVAS_SELECT)
+    }
+    out
+}
+
+priv fn canvas_outline(mut out: Vec<CanvasDraw>, v: CanvasViewport, g: CanvasGeometry, thickness: f64, color: u32) {
+    let c = g.corners()
+    canvas_ring(mut out, [v.to_view(c[0]), v.to_view(c[1]), v.to_view(c[2]), v.to_view(c[3])], thickness, color)
+}
+
+// ---- Raster --------------------------------------------------------------
+
+// Source over destination, both straight alpha. `cover` is 0..=255.
+priv fn canvas_blend(mut px: Vec<u8>, at: u64, color: u32, cover: u32) {
+    let sa = (color & 255) * cover
+    if sa == 0 { return }
+    let da = px[at + 3].to_u32() * 255
+    // Weights out of 255 * 255.
+    let under = (da.to_u64() * (65_025 - sa).to_u64() / 65_025).to_u32()
+    let total = sa + under
+    for k in 0..3 {
+        let c = (color >> (24 - k.to_u32() * 8)) & 255
+        let mixed = (c.to_u64() * sa.to_u64() + px[at + k].to_u64() * under.to_u64() + total.to_u64() / 2) / total.to_u64()
+        px[at + k] = mixed.to_u8()
+    }
+    px[at + 3] = ((total + 127) / 255).to_u8()
+}
+
+// First and past-the-last pixel whose centre may lie in lo..hi.
+priv fn canvas_span(lo: f64, hi: f64, limit: u64) -> (u64, u64) {
+    let most = limit.to_f64()
+    if !(hi >= lo) { return (0, 0) }
+    (canvas_within(lo.floor(), 0.0, most).to_u64(), canvas_within(hi.ceil(), 0.0, most).to_u64())
+}
+
+// Points within `radius` of the segment, softened over one pixel. A disc is a
+// segment without length.
+priv fn canvas_stroke(mut image: CanvasImage, a: CanvasPoint, b: CanvasPoint, radius: f64, color: u32) {
+    let w = image.width.to_u64()
+    let h = image.height.to_u64()
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    let reach = radius + 0.5
+    let left = std.f64.min(a.x, b.x) - reach
+    let right = std.f64.max(a.x, b.x) + reach
+    let (y0, y1) = canvas_span(std.f64.min(a.y, b.y) - reach, std.f64.max(a.y, b.y) + reach, h)
+    for y in y0..y1 {
+        let py = y.to_f64() + 0.5
+        let lo = left
+        let hi = right
+        if dy.abs() > 0.000001 {
+            // Only this row's slice of the stroke, or a diagonal costs the whole view.
+            let mid = a.x + (py - a.y) * dx / dy
+            let half = reach * len2.sqrt() / dy.abs()
+            lo = std.f64.max(left, mid - half)
+            hi = std.f64.min(right, mid + half)
+        }
+        let (x0, x1) = canvas_span(lo, hi, w)
+        for x in x0..x1 {
+            let px = x.to_f64() + 0.5
+            let t = if len2 > 0.0 { canvas_within(((px - a.x) * dx + (py - a.y) * dy) / len2, 0.0, 1.0) } else { 0.0 }
+            let away = std.f64.hypot(px - a.x - t * dx, py - a.y - t * dy)
+            let cover = canvas_within(reach - away, 0.0, 1.0)
+            canvas_blend(mut image.rgba, (y * w + x) * 4, color, (cover * 255.0 + 0.5).to_u32())
+        }
+    }
+}
+
+// Shapes with coordinates that are not finite are skipped.
+priv fn canvas_paint(mut image: CanvasImage, shapes: [CanvasDraw], scale: f64) {
+    let w = image.width.to_u64()
+    let h = image.height.to_u64()
+    for shape in shapes {
+        match shape {
+            .Fill { x, y, width, height, color } => {
+                let right = x + width
+                let bottom = y + height
+                if !(std.f64.is_finite(x) && std.f64.is_finite(y) && std.f64.is_finite(right) && std.f64.is_finite(bottom)) { continue }
+                let (x0, x1) = canvas_span(canvas_round(x * scale), canvas_round(right * scale), w)
+                let (y0, y1) = canvas_span(canvas_round(y * scale), canvas_round(bottom * scale), h)
+                for py in y0..y1 { for px in x0..x1 { canvas_blend(mut image.rgba, (py * w + px) * 4, color, 255) } }
+            }
+            .Line { from, to, thickness, color } => {
+                if !canvas_finite(from) || !canvas_finite(to) || !(thickness > 0.0 && thickness <= 1_000.0) { continue }
+                canvas_stroke(mut image, CanvasPoint { x: from.x * scale, y: from.y * scale },
+                    CanvasPoint { x: to.x * scale, y: to.y * scale }, thickness * scale / 2.0, color)
+            }
+            .Disc { center, radius, color } => {
+                if !canvas_finite(center) || !(radius > 0.0 && radius <= 1_000.0) { continue }
+                let p = CanvasPoint { x: center.x * scale, y: center.y * scale }
+                canvas_stroke(mut image, p, p, radius * scale, color)
+            }
+        }
+    }
+}
+
+priv fn canvas_blank(width: f64, height: f64, scale: f64) -> CanvasImage fails { CanvasError } {
+    if !(scale >= 0.25 && scale <= 4.0) { fail CanvasError.InvalidSize }
+    let w = canvas_round(width * scale)
+    let h = canvas_round(height * scale)
+    let side = CANVAS_IMAGE_SIDE.to_f64()
+    if !(w >= 1.0 && h >= 1.0 && w <= side && h <= side && w * h <= CANVAS_IMAGE_PIXELS.to_f64()) { fail CanvasError.InvalidSize }
+    CanvasImage { width: w.to_u32(), height: h.to_u32(), rgba: Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8) }
+}
+
+/// Shapes on a transparent image of `width` by `height` view points with
+/// `scale` pixels per point, to lay over a picture the host draws itself.
+pub fn canvas_raster(shapes: [CanvasDraw], width: f64, height: f64, scale: f64) -> CanvasImage fails { CanvasError } {
+    let image = canvas_blank(width, height, scale)?
+    canvas_paint(mut image, shapes, scale)
+    image
+}
+
+/// The whole view, opaque: `picture` stretched over the canvas (black without
+/// one or if it is malformed), the letterbox around it, and the overlay.
+pub fn CanvasSession.render(s: CanvasSession, scale: f64, picture: Option<CanvasImage> = .None)
+    -> CanvasImage fails { CanvasError } {
+    let (vw, vh) = s.view.view_size()
+    let image = canvas_blank(vw, vh, scale)?
+    let w = image.width.to_u64()
+    let h = image.height.to_u64()
+    let o = s.view.origin()
+    let k = s.view.scale() * scale
+    let xs = canvas_columns(w, o.x * scale, s.view.canvas_w * k)
+    let ys = canvas_columns(h, o.y * scale, s.view.canvas_h * k)
+    let shown = if picture is .Some(p) { p.is_valid() } else { false }
+    for y in 0..h {
+        for x in 0..w {
+            let to = (y * w + x) * 4
+            image.rgba[to + 3] = 255
+            if xs[x] < 0.0 || ys[y] < 0.0 {
+                image.rgba[to] = 0x20
+                image.rgba[to + 1] = 0x27
+                image.rgba[to + 2] = 0x33
+            } else if shown && picture is .Some(p) {
+                let pw = p.width.to_u64()
+                let px = std.num.min((xs[x] * p.width.to_f64()).to_u64(), pw - 1)
+                let py = std.num.min((ys[y] * p.height.to_f64()).to_u64(), p.height.to_u64() - 1)
+                let from = (py * pw + px) * 4
+                let alpha = p.rgba[from + 3].to_u32()
+                for c in 0..3 { image.rgba[to + c] = (p.rgba[from + c].to_u32() * alpha / 255).to_u8() }
+            }
+        }
+    }
+    canvas_paint(mut image, s.draw().view_of(), scale)
+    image
+}
+
+// How far along the canvas each pixel centre lies, 0 to 1, or -1 outside it.
+priv fn canvas_columns(count: u64, start: f64, length: f64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..count {
+        let t = (i.to_f64() + 0.5 - start) / length
+        out.push(if t >= 0.0 && t < 1.0 { t } else { -1.0 })
+    }
+    out
+}
+
+/// An uncompressed PNG: larger than usual, but it costs no more than a copy.
+pub fn CanvasImage.to_png(image: CanvasImage) -> Vec<u8> fails { CanvasError } {
+    if !image.is_valid() { fail CanvasError.InvalidSize }
+    let row = image.width.to_u64() * 4
+    let rows = image.height.to_u64()
+    let raw = std.bytes.Bytes.with_capacity((row + 1) * rows)
+    for y in 0..rows {
+        raw.push_byte(0)
+        raw.push_bytes(image.rgba.view_of()[y * row..(y + 1) * row])
+    }
+    let data = std.bytes.Bytes.into_vec(move raw)
+    let body = std.bytes.Bytes.with_capacity(data.len() + data.len() / 65_535 * 5 + 16)
+    body.push_byte(0x78)
+    body.push_byte(0x01)
+    let at: u64 = 0
+    while at < data.len() {
+        let size = std.num.min(data.len() - at, 65_535u64)
+        body.push_byte(if at + size == data.len() { 1 } else { 0 })
+        body.push_u16_le(size.to_u16())
+        body.push_u16_le((65_535 - size).to_u16())
+        body.push_bytes(data.view_of()[at..at + size])
+        at += size
+    }
+    body.push_u32_be(std.compress.deflate.adler32(data.view_of()))
+    let out = std.bytes.Bytes.with_capacity(body.len() + 64)
+    out.push_bytes([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+    let head = std.bytes.Bytes.with_capacity(13)
+    head.push_u32_be(image.width)
+    head.push_u32_be(image.height)
+    // Eight bits, RGBA, no interlace.
+    head.push_bytes([8, 6, 0, 0, 0])
+    canvas_chunk(mut out, "IHDR", std.bytes.Bytes.into_vec(move head).view_of())
+    canvas_chunk(mut out, "IDAT", std.bytes.Bytes.into_vec(move body).view_of())
+    canvas_chunk(mut out, "IEND", [])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn canvas_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_str(kind)
+    out.push_bytes(data)
+    let crc = std.hash.crc32_from(std.hash.crc32(std.bytes.of_str(kind).view_of()), data)
+    out.push_u32_be(crc)
+}

@@ -1,0 +1,296 @@
+namespace freemix.desktop
+
+// Exact layer frames, as the renderer draws them: a box turned clockwise by
+// quarter turns plus a tilt about the anchor. Angles are in millidegrees.
+
+@derive(Copy)
+priv struct CanvasPose {
+    // Centre of the drawn box.
+    priv cx: f64
+    priv cy: f64
+    priv sin: f64
+    priv cos: f64
+    priv w: f64
+    priv h: f64
+}
+
+@derive(Copy)
+priv struct CanvasBox { priv left: f64, priv top: f64, priv right: f64, priv bottom: f64 }
+
+priv fn canvas_finite(p: CanvasPoint) -> bool { std.f64.is_finite(p.x) && std.f64.is_finite(p.y) }
+
+priv fn canvas_within(v: f64, lo: f64, hi: f64) -> f64 { if v > lo { if v < hi { v } else { hi } } else { lo } }
+
+// Half rounds up everywhere, so a shift by whole pixels never changes a result.
+priv fn canvas_round(v: f64) -> f64 { (v + 0.5).floor() }
+
+// Quarter turns stay exact.
+priv fn canvas_turn(angle: i64) -> (f64, f64) {
+    match std.i64.rem_floor(angle, 360_000) {
+        0 => (0.0, 1.0),
+        90_000 => (1.0, 0.0),
+        180_000 => (0.0, -1.0),
+        270_000 => (-1.0, 0.0),
+        other => std.f64.sin_cos(other.to_f64() * std.f64.PI / 180_000.0),
+    }
+}
+
+priv fn canvas_angle(g: CanvasGeometry) -> i64 { g.quarter_turns.to_i64() * 90_000 + g.tilt_millidegrees.to_i64() }
+
+priv fn canvas_side(g: CanvasGeometry) -> bool { g.quarter_turns % 2 == 1 }
+
+// The anchor as an offset from the centre of the unturned box.
+priv fn canvas_anchor_offset(g: CanvasGeometry) -> (f64, f64) {
+    ((g.anchor_x.to_f64() / 10_000.0 - 0.5) * g.width.to_f64(), (g.anchor_y.to_f64() / 10_000.0 - 0.5) * g.height.to_f64())
+}
+
+/// Where the anchor sits on the canvas.
+pub fn CanvasGeometry.anchor(g: CanvasGeometry) -> CanvasPoint {
+    let (w, h) = if canvas_side(g) { (g.height, g.width) } else { (g.width, g.height) }
+    let (vx, vy) = canvas_anchor_offset(g)
+    let (s, c) = canvas_turn(g.quarter_turns.to_i64() * 90_000)
+    CanvasPoint {
+        x: g.x.to_f64() + w.to_f64() / 2.0 + c * vx - s * vy,
+        y: g.y.to_f64() + h.to_f64() / 2.0 + s * vx + c * vy,
+    }
+}
+
+priv fn canvas_pose(g: CanvasGeometry) -> CanvasPose {
+    let a = g.anchor()
+    let (vx, vy) = canvas_anchor_offset(g)
+    let (sin, cos) = canvas_turn(canvas_angle(g))
+    CanvasPose {
+        cx: a.x - (cos * vx - sin * vy), cy: a.y - (sin * vx + cos * vy),
+        sin, cos, w: g.width.to_f64(), h: g.height.to_f64(),
+    }
+}
+
+// Canvas position of an offset from the box centre along the box's own axes.
+priv fn canvas_out(p: CanvasPose, x: f64, y: f64) -> CanvasPoint {
+    CanvasPoint { x: p.cx + p.cos * x - p.sin * y, y: p.cy + p.sin * x + p.cos * y }
+}
+
+priv fn canvas_in(p: CanvasPose, at: CanvasPoint) -> (f64, f64) {
+    let dx = at.x - p.cx
+    let dy = at.y - p.cy
+    (p.cos * dx + p.sin * dy, p.cos * dy - p.sin * dx)
+}
+
+// (0, 0) is the box's own top left, (1, 1) its bottom right.
+priv fn canvas_at(p: CanvasPose, fx: f64, fy: f64) -> CanvasPoint { canvas_out(p, (fx - 0.5) * p.w, (fy - 0.5) * p.h) }
+
+/// The drawn corners, clockwise from the picture's own top left.
+pub fn CanvasGeometry.corners(g: CanvasGeometry) -> [CanvasPoint; 4] {
+    let p = canvas_pose(g)
+    [canvas_at(p, 0.0, 0.0), canvas_at(p, 1.0, 0.0), canvas_at(p, 1.0, 1.0), canvas_at(p, 0.0, 1.0)]
+}
+
+/// Whether the drawn, turned box covers `at`, grown by `slack` canvas pixels.
+pub fn CanvasGeometry.contains(g: CanvasGeometry, at: CanvasPoint, slack: f64 = 0.0) -> bool {
+    let p = canvas_pose(g)
+    let (x, y) = canvas_in(p, at)
+    x.abs() <= p.w / 2.0 + slack && y.abs() <= p.h / 2.0 + slack
+}
+
+priv fn canvas_bounds(g: CanvasGeometry) -> CanvasBox {
+    let p = canvas_pose(g)
+    let w = (p.cos.abs() * p.w + p.sin.abs() * p.h) / 2.0
+    let h = (p.sin.abs() * p.w + p.cos.abs() * p.h) / 2.0
+    CanvasBox { left: p.cx - w, top: p.cy - h, right: p.cx + w, bottom: p.cy + h }
+}
+
+// Separating axes: the box's bounds and, for a tilted box, its own two axes.
+priv fn canvas_touches(g: CanvasGeometry, area: CanvasBox) -> bool {
+    let b = canvas_bounds(g)
+    if b.right < area.left || b.left > area.right || b.bottom < area.top || b.top > area.bottom { return false }
+    let p = canvas_pose(g)
+    let (x, y) = canvas_in(p, CanvasPoint { x: (area.left + area.right) / 2.0, y: (area.top + area.bottom) / 2.0 })
+    let w = (area.right - area.left) / 2.0
+    let h = (area.bottom - area.top) / 2.0
+    x.abs() <= p.w / 2.0 + p.cos.abs() * w + p.sin.abs() * h && y.abs() <= p.h / 2.0 + p.sin.abs() * w + p.cos.abs() * h
+}
+
+// `g` moved so that its anchor sits at `at`, to the nearest pixel.
+priv fn canvas_place(g: CanvasGeometry, at: CanvasPoint) -> CanvasGeometry {
+    let (w, h) = if canvas_side(g) { (g.height, g.width) } else { (g.width, g.height) }
+    let (vx, vy) = canvas_anchor_offset(g)
+    let (s, c) = canvas_turn(g.quarter_turns.to_i64() * 90_000)
+    let limit = CANVAS_MAX_POSITION.to_f64()
+    CanvasGeometry {
+        x: canvas_within(canvas_round(at.x - (c * vx - s * vy) - w.to_f64() / 2.0), -limit, limit).to_i32(),
+        y: canvas_within(canvas_round(at.y - (s * vx + c * vy) - h.to_f64() / 2.0), -limit, limit).to_i32(),
+        ..g
+    }
+}
+
+priv fn canvas_fraction(handle: CanvasHandle) -> (f64, f64) {
+    match handle {
+        .TopLeft => (0.0, 0.0), .Top => (0.5, 0.0), .TopRight => (1.0, 0.0), .Right => (1.0, 0.5),
+        .BottomRight => (1.0, 1.0), .Bottom => (0.5, 1.0), .BottomLeft => (0.0, 1.0), .Left => (0.0, 0.5),
+    }
+}
+
+// Scaling pivots on the anchor. An edge on or next to the anchor could not
+// scale about it, so that edge pivots on the opposite one.
+priv fn canvas_pivot(handle: f64, anchor: u16) -> f64 {
+    let a = anchor.to_f64() / 10_000.0
+    if handle == 0.5 || (handle - a).abs() >= 0.05 { a } else { 1.0 - handle }
+}
+
+priv fn canvas_pivots(g: CanvasGeometry, handle: CanvasHandle) -> (f64, f64) {
+    let (hx, hy) = canvas_fraction(handle)
+    (canvas_pivot(hx, g.anchor_x), canvas_pivot(hy, g.anchor_y))
+}
+
+/// `g` scaled about its anchor so that `handle` reaches `to`. Sides stay within
+/// 1 and CANVAS_MAX_SIDE, and a layer never flips. `keep` keeps the aspect ratio.
+pub fn CanvasGeometry.resized(g: CanvasGeometry, handle: CanvasHandle, to: CanvasPoint, keep: bool) -> CanvasGeometry {
+    if !g.is_valid() || !canvas_finite(to) { return g }
+    let (hx, hy) = canvas_fraction(handle)
+    let (fx, fy) = canvas_pivots(g, handle)
+    let p = canvas_pose(g)
+    let fixed = canvas_at(p, fx, fy)
+    let (tx, ty) = canvas_in(p, to)
+    let ux = tx - (fx - 0.5) * p.w
+    let uy = ty - (fy - 0.5) * p.h
+    let w = if hx == 0.5 { p.w } else { ux / (hx - fx) }
+    let h = if hy == 0.5 { p.h } else { uy / (hy - fy) }
+    let most = CANVAS_MAX_SIDE.to_f64()
+    if keep {
+        let k = if hx == 0.5 { h / p.h } else if hy == 0.5 { w / p.w } else {
+            // Nearest point of the diagonal through the pivot.
+            let dx = (hx - fx) * p.w
+            let dy = (hy - fy) * p.h
+            (ux * dx + uy * dy) / (dx * dx + dy * dy)
+        }
+        k = canvas_within(k, std.f64.max(1.0 / p.w, 1.0 / p.h), std.f64.min(most / p.w, most / p.h))
+        w = p.w * k
+        h = p.h * k
+    }
+    w = canvas_within(canvas_round(w), 1.0, most)
+    h = canvas_within(canvas_round(h), 1.0, most)
+    let ax = (g.anchor_x.to_f64() / 10_000.0 - fx) * w
+    let ay = (g.anchor_y.to_f64() / 10_000.0 - fy) * h
+    canvas_place(CanvasGeometry { width: w.to_u32(), height: h.to_u32(), ..g }, CanvasPoint {
+        x: fixed.x + p.cos * ax - p.sin * ay, y: fixed.y + p.sin * ax + p.cos * ay,
+    })
+}
+
+/// `g` turned about its anchor to `angle` millidegrees clockwise, any value.
+pub fn CanvasGeometry.rotated(g: CanvasGeometry, angle: i64) -> CanvasGeometry {
+    if !g.is_valid() { return g }
+    let turn = std.i64.rem_floor(angle, 360_000)
+    let quarters = (turn + 45_000) / 90_000
+    canvas_place(CanvasGeometry {
+        quarter_turns: (quarters % 4).to_u8(), tilt_millidegrees: (turn - quarters * 90_000).to_i32(), ..g
+    }, g.anchor())
+}
+
+/// `g` with its anchor moved to `to`, kept inside the box, without moving the
+/// picture. Within `snap` canvas pixels the anchor sticks to edges and centre.
+pub fn CanvasGeometry.anchored(g: CanvasGeometry, to: CanvasPoint, snap: f64 = 0.0) -> CanvasGeometry {
+    if !g.is_valid() || !canvas_finite(to) { return g }
+    let p = canvas_pose(g)
+    let (ux, uy) = canvas_in(p, to)
+    let ax = canvas_anchor_step(ux / p.w + 0.5, p.w, snap)
+    let ay = canvas_anchor_step(uy / p.h + 0.5, p.h, snap)
+    canvas_place(CanvasGeometry { anchor_x: ax, anchor_y: ay, ..g },
+        canvas_at(p, ax.to_f64() / 10_000.0, ay.to_f64() / 10_000.0))
+}
+
+priv fn canvas_anchor_step(at: f64, side: f64, snap: f64) -> u16 {
+    let v = canvas_within(at, 0.0, 1.0)
+    for stop in [0.5f64, 0.0, 1.0] { if (v - stop).abs() * side <= snap { return canvas_round(stop * 10_000.0).to_u16() } }
+    canvas_round(v * 10_000.0).to_u16()
+}
+
+/// Maps view points to canvas pixels: the canvas fitted and centred with
+/// letterbox bars, then zoomed and panned. Some of the canvas always stays in view.
+@derive(Copy)
+pub struct CanvasViewport {
+    priv canvas_w: f64
+    priv canvas_h: f64
+    priv view_w: f64
+    priv view_h: f64
+    priv margin: f64
+    priv zoom: f64 = 1.0
+    priv pan_x: f64 = 0.0
+    priv pan_y: f64 = 0.0
+}
+
+priv const CANVAS_REACH: f64 = 2_000_000.0
+
+/// `margin` is the least space around the fitted canvas, in view points.
+pub fn CanvasViewport.fit(width: u32, height: u32, view_width: f64, view_height: f64, margin: f64 = 24.0)
+    -> CanvasViewport fails { CanvasError } {
+    if width == 0 || height == 0 || width > CANVAS_MAX_SIDE || height > CANVAS_MAX_SIDE { fail CanvasError.InvalidScene }
+    // Written so that NaN fails.
+    if !(view_width >= 1.0 && view_width <= 16_384.0 && view_height >= 1.0 && view_height <= 16_384.0
+        && margin >= 0.0 && margin <= 16_384.0) { fail CanvasError.InvalidSize }
+    CanvasViewport {
+        canvas_w: width.to_f64(), canvas_h: height.to_f64(), view_w: view_width, view_h: view_height, margin,
+    }
+}
+
+/// View points per canvas pixel.
+pub fn CanvasViewport.scale(v: CanvasViewport) -> f64 {
+    let m = std.f64.min(v.margin, std.f64.min(v.view_w, v.view_h) / 4.0) * 2.0
+    std.f64.min((v.view_w - m) / v.canvas_w, (v.view_h - m) / v.canvas_h) * v.zoom
+}
+
+/// 1 when the whole canvas fits.
+pub fn CanvasViewport.zoom_level(v: CanvasViewport) -> f64 { v.zoom }
+
+pub fn CanvasViewport.view_size(v: CanvasViewport) -> (f64, f64) { (v.view_w, v.view_h) }
+
+/// Where the canvas's top left is drawn, in view points.
+pub fn CanvasViewport.origin(v: CanvasViewport) -> CanvasPoint {
+    let s = v.scale()
+    CanvasPoint { x: (v.view_w - v.canvas_w * s) / 2.0 + v.pan_x, y: (v.view_h - v.canvas_h * s) / 2.0 + v.pan_y }
+}
+
+/// Canvas position under a view point; it may be negative or past the canvas.
+/// `None` for a point that is not finite. Far positions stop at 2,000,000 pixels.
+pub fn CanvasViewport.to_canvas(v: CanvasViewport, at: CanvasPoint) -> Option<CanvasPoint> {
+    if !canvas_finite(at) { return .None }
+    let s = v.scale()
+    let o = v.origin()
+    .Some(CanvasPoint {
+        x: canvas_within((at.x - o.x) / s, -CANVAS_REACH, CANVAS_REACH),
+        y: canvas_within((at.y - o.y) / s, -CANVAS_REACH, CANVAS_REACH),
+    })
+}
+
+/// The canvas pixel under a view point, or `None` outside the canvas.
+pub fn CanvasViewport.to_pixel(v: CanvasViewport, at: CanvasPoint) -> Option<(u32, u32)> {
+    let .Some(p) = v.to_canvas(at) else { return .None }
+    if p.x < 0.0 || p.y < 0.0 || p.x >= v.canvas_w || p.y >= v.canvas_h { return .None }
+    .Some((p.x.floor().to_u32(), p.y.floor().to_u32()))
+}
+
+pub fn CanvasViewport.to_view(v: CanvasViewport, at: CanvasPoint) -> CanvasPoint {
+    let s = v.scale()
+    let o = v.origin()
+    CanvasPoint { x: o.x + at.x * s, y: o.y + at.y * s }
+}
+
+priv fn canvas_settle_pan(v: CanvasViewport) -> CanvasViewport {
+    let s = v.scale()
+    let x = std.f64.max(0.0, (v.canvas_w * s + v.view_w) / 2.0 - 32.0)
+    let y = std.f64.max(0.0, (v.canvas_h * s + v.view_h) / 2.0 - 32.0)
+    CanvasViewport { pan_x: canvas_within(v.pan_x, -x, x), pan_y: canvas_within(v.pan_y, -y, y), ..v }
+}
+
+/// Zooms by `factor`, keeping the canvas position under `at` in place.
+pub fn CanvasViewport.zoomed(v: CanvasViewport, factor: f64, at: CanvasPoint) -> CanvasViewport {
+    if !std.f64.is_finite(factor) || factor <= 0.0 { return v }
+    let .Some(held) = v.to_canvas(at) else { return v }
+    let next = CanvasViewport { zoom: canvas_within(v.zoom * factor, 0.1, 32.0), ..v }
+    let now = next.to_view(held)
+    canvas_settle_pan(CanvasViewport { pan_x: next.pan_x + at.x - now.x, pan_y: next.pan_y + at.y - now.y, ..next })
+}
+
+pub fn CanvasViewport.panned(v: CanvasViewport, dx: f64, dy: f64) -> CanvasViewport {
+    if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) { return v }
+    canvas_settle_pan(CanvasViewport { pan_x: v.pan_x + dx, pan_y: v.pan_y + dy, ..v })
+}

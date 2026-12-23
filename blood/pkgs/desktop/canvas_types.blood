@@ -1,0 +1,195 @@
+namespace freemix.desktop
+
+// The layer canvas (SW-006): pure state, geometry and drawing for moving scene
+// layers with a pointer or the keyboard. View points have their origin at the
+// top left with y down; canvas pixels are the scene's own. Nothing here knows
+// about the engine: the host copies a scene in and carries edits out.
+
+pub const CANVAS_MAX_LAYERS: u64 = 192
+pub const CANVAS_MAX_SIDE: u32 = 8_192
+/// Farthest a gesture may put a layer. Layers stored farther out can only move back.
+pub const CANVAS_MAX_POSITION: i32 = 1_000_000
+pub const CANVAS_MAX_GUIDES: u64 = 64
+/// Shortest time between the live edits of one drag.
+pub const CANVAS_SEND_MS: u64 = 80
+/// Edits that may wait for an answer. Past it a drag stays local until one arrives.
+pub const CANVAS_MAX_IN_FLIGHT: u64 = 384
+priv const CANVAS_MAX_QUEUE: u64 = 1_024
+
+@derive(Copy, Eq, Show)
+pub struct CanvasPoint { pub x: f64, pub y: f64 }
+
+/// The fields of `scene_layer_geometry_set`. `x` and `y` are the top left of the
+/// quarter-turned, untilted footprint; `width` and `height` are before the turns.
+@derive(Copy, Eq, Show)
+pub struct CanvasGeometry {
+    pub x: i32
+    pub y: i32
+    pub width: u32
+    pub height: u32
+    pub quarter_turns: u8 = 0
+    pub tilt_millidegrees: i32 = 0
+    pub anchor_x: u16 = 5_000
+    pub anchor_y: u16 = 5_000
+}
+
+@derive(Copy, Eq, Show)
+pub struct CanvasCrop { pub x: u32, pub y: u32, pub width: u32, pub height: u32 }
+
+/// In post-crop source pixels.
+@derive(Copy, Eq, Show)
+pub struct CanvasMask { pub x: u32, pub y: u32, pub width: u32, pub height: u32, pub invert: bool = false }
+
+@derive(Eq, Show)
+pub struct CanvasLayer {
+    pub id: u32
+    pub name: str = ""
+    pub geometry: CanvasGeometry
+    pub enabled: bool = true
+    pub opacity: u8 = 255
+    pub crop: Option<CanvasCrop> = .None
+    pub mask: Option<CanvasMask> = .None
+    pub z_order: i32 = 0
+}
+
+/// One scene as the server last described it, layers in scene order.
+@derive(Eq, Show)
+pub struct CanvasScene {
+    pub scene: u64
+    pub revision: u64
+    pub width: u32
+    pub height: u32
+    pub layers: Vec<CanvasLayer> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum CanvasError {
+    /// The scene id or canvas size is out of range.
+    InvalidScene
+    TooManyLayers
+    InvalidLayer(u32)
+    DuplicateLayer(u32)
+    /// The view, raster or snap setting is not finite or out of range.
+    InvalidSize
+    /// Another scene was offered while edits of this one are unsettled.
+    Dirty
+}
+
+pub fn CanvasGeometry.is_valid(g: CanvasGeometry) -> bool {
+    g.width > 0 && g.height > 0 && g.width <= CANVAS_MAX_SIDE && g.height <= CANVAS_MAX_SIDE
+        && g.quarter_turns <= 3 && g.tilt_millidegrees >= -45_000 && g.tilt_millidegrees < 45_000
+        && g.anchor_x <= 10_000 && g.anchor_y <= 10_000
+}
+
+// Subtract from the checked limit: a hostile origin plus size overflows.
+priv fn canvas_fits(x: u32, y: u32, w: u32, h: u32, limit_w: u32, limit_h: u32) -> bool {
+    w > 0 && h > 0 && w <= limit_w && h <= limit_h && x <= limit_w - w && y <= limit_h - h
+}
+
+pub fn CanvasScene.check(scene: CanvasScene) fails { CanvasError } {
+    if scene.scene == 0 || scene.width == 0 || scene.height == 0
+        || scene.width > CANVAS_MAX_SIDE || scene.height > CANVAS_MAX_SIDE { fail CanvasError.InvalidScene }
+    if scene.layers.len() > CANVAS_MAX_LAYERS { fail CanvasError.TooManyLayers }
+    for i in 0..scene.layers.len() {
+        let layer = scene.layers[i]
+        let id = layer.id
+        if id == 0 || !layer.geometry.is_valid() { fail CanvasError.InvalidLayer(id) }
+        for j in 0..i { if scene.layers[j].id == id { fail CanvasError.DuplicateLayer(id) } }
+        let source_w = scene.width
+        let source_h = scene.height
+        if layer.crop is .Some(c) {
+            if !canvas_fits(c.x, c.y, c.width, c.height, source_w, source_h) { fail CanvasError.InvalidLayer(id) }
+            source_w = c.width
+            source_h = c.height
+        }
+        if layer.mask is .Some(m) {
+            if !canvas_fits(m.x, m.y, m.width, m.height, source_w, source_h) { fail CanvasError.InvalidLayer(id) }
+        }
+    }
+}
+
+/// Handles name edges of the layer's own box, so `Top` turns with the picture.
+@derive(Copy, Eq, Show)
+pub enum CanvasHandle { TopLeft, Top, TopRight, Right, BottomRight, Bottom, BottomLeft, Left }
+
+priv const CANVAS_HANDLES: [CanvasHandle; 8] =
+    [.TopLeft, .TopRight, .BottomRight, .BottomLeft, .Top, .Right, .Bottom, .Left]
+
+/// What a pointer would grab.
+@derive(Copy, Eq, Show)
+pub enum CanvasTarget { Empty, Layer(u32), Resize(CanvasHandle), Rotate, Anchor }
+
+/// `shift`: add to the selection, keep a move on one axis, keep the aspect
+/// ratio, turn in 15 degree steps. `option`: grab the anchor. `command`: no snapping.
+@derive(Copy, Eq, Show)
+pub struct CanvasModifiers { pub shift: bool = false, pub option: bool = false, pub command: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum CanvasKey {
+    Nudge { dx: i32, dy: i32, repeated: bool }
+    Escape
+    SelectAll
+    SelectNext
+    SelectPrevious
+    ZoomIn
+    ZoomOut
+    ZoomFit
+}
+
+@derive(Copy, Eq, Show)
+pub enum CanvasInput {
+    Ignored
+    Down { at: CanvasPoint, modifiers: CanvasModifiers }
+    Drag { at: CanvasPoint, modifiers: CanvasModifiers }
+    Up { at: CanvasPoint, modifiers: CanvasModifiers }
+    Key(CanvasKey)
+}
+
+/// A vertical line at x, or a horizontal line at y, in canvas pixels.
+@derive(Copy, Eq, Show)
+pub struct CanvasLine { pub vertical: bool, pub position: f64 }
+
+/// What a drag snaps to. `tolerance` is in view points; `grid` in canvas pixels, 0 for none.
+@derive(Eq, Show)
+pub struct CanvasSnap {
+    pub enabled: bool = true
+    pub edges: bool = true
+    pub center: bool = true
+    pub safe_areas: bool = true
+    pub layers: bool = true
+    pub grid: u32 = 0
+    pub guides: Vec<CanvasLine> = []
+    pub tolerance: f64 = 6.0
+}
+
+pub fn CanvasSnap.is_valid(snap: CanvasSnap) -> bool {
+    if snap.grid > CANVAS_MAX_SIDE || snap.guides.len() > CANVAS_MAX_GUIDES { return false }
+    // Written so that NaN fails.
+    if !(snap.tolerance >= 0.0 && snap.tolerance <= 64.0) { return false }
+    for guide in snap.guides {
+        if !(guide.position >= -1_000_000.0 && guide.position <= 1_000_000.0) { return false }
+    }
+    true
+}
+
+/// One `scene_layer_geometry_set`. Report its answer with `accepted` or `refused`.
+@derive(Copy, Eq, Show)
+pub struct CanvasEdit {
+    pub sequence: u64
+    pub scene: u64
+    pub layer: u32
+    pub geometry: CanvasGeometry
+    pub continues: bool
+    pub gesture: u64
+    /// Newest revision this window had seen when it made the edit.
+    pub base_revision: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum CanvasUpdate {
+    Applied
+    /// Older than what is shown; ignored.
+    Stale
+    /// Someone else changed or removed a layer being edited. The gesture ended.
+    Conflict
+}

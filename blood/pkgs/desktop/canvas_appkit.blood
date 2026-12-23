@@ -1,0 +1,120 @@
+namespace freemix.desktop
+
+// The canvas in a real window. It shares the package's AppKit effect; only
+// `attach`, `place`, `show` and `input` touch AppKit, on the main thread.
+
+/// An image view inside a host window. `parent` must be the window's content
+/// view, because AppKit reports pointer positions in its coordinates.
+@derive(Copy)
+pub struct CanvasView { priv view: Obj, priv window: u64, priv frame: Rect }
+
+priv fn canvas_frame(x: f64, y: f64, width: f64, height: f64) -> Rect fails { DesktopError } {
+    if !(x.abs() <= 100_000.0 && y.abs() <= 100_000.0 && width >= 1.0 && height >= 1.0
+        && width <= 16_384.0 && height <= 16_384.0) { fail DesktopError.WindowUnavailable }
+    box_at(x, y, width, height)
+}
+
+/// Adds the canvas to a content view. `window` and `parent` are the live NSWindow
+/// and its content view; the frame is in AppKit points from the lower left.
+pub fn CanvasView.attach(window: u64, parent: u64, x: f64, y: f64, width: f64, height: f64) -> CanvasView
+    needs { AppKit } fails { DesktopError } {
+    if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
+    if window == 0 || parent == 0 { fail DesktopError.WindowUnavailable }
+    let frame = canvas_frame(x, y, width, height)?
+    let pool = AppKit.pool()
+    defer AppKit.drain(pool)
+    let view = image_view(Obj { raw: parent })
+    // Fill the frame: the raster already has its shape, at the display's scale.
+    AppKit.scale(view, 1)
+    AppKit.frame(view, frame)
+    AppKit.ax_label(view, ns("Layer canvas"))
+    CanvasView { view, window, frame }
+}
+
+/// Follows a window layout. Call `CanvasSession.resize_view` with the same size.
+pub fn CanvasView.place(mut v: CanvasView, x: f64, y: f64, width: f64, height: f64) needs { AppKit } fails { DesktopError } {
+    if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
+    v.frame = canvas_frame(x, y, width, height)?
+    AppKit.frame(v.view, v.frame)
+}
+
+/// Draws the session. `scale` is the window's pixels per point. A view too
+/// large for one image at that scale is drawn at one pixel per point.
+pub fn CanvasView.show(v: CanvasView, s: CanvasSession, scale: f64, picture: Option<CanvasImage> = .None)
+    needs { AppKit } fails { DesktopError } {
+    if AppKit.main_thread() == 0 { fail DesktopError.MainThreadRequired }
+    let png = try { canvas_picture(s, scale, picture)? } catch { _ => fail DesktopError.WindowUnavailable }
+    let pool = AppKit.pool()
+    defer AppKit.drain(pool)
+    if !install(v.view, png.view_of()) { fail DesktopError.WindowUnavailable }
+    AppKit.ax_label(v.view, ns(s.describe()))
+}
+
+priv fn canvas_picture(s: CanvasSession, scale: f64, picture: Option<CanvasImage>) -> Vec<u8> fails { CanvasError } {
+    let image = try { s.render(scale, picture)? } catch { _ => s.render(1.0, picture)? }
+    image.to_png()?
+}
+
+/// Translates an NSEvent of this window; every other event is `Ignored`. Pass
+/// `keys: false` while a text field or another control has the keyboard.
+pub fn CanvasView.input(v: CanvasView, event: u64, keys: bool = true) -> CanvasInput needs { AppKit } {
+    if event == 0 { return .Ignored }
+    let e = Obj { raw: event }
+    let ours = match AppKit.owner(e) { .Some(owner) => owner.raw == v.window, .None => false }
+    if !ours { return .Ignored }
+    let kind = AppKit.kind(e)
+    // AppKit raises if a mouse event is asked for its key.
+    if kind == 10 {
+        if !keys { return .Ignored }
+        return match canvas_key(AppKit.key(e), AppKit.modifiers(e), AppKit.repeating(e)) {
+            .Some(key) => .Key(key),
+            .None => .Ignored,
+        }
+    }
+    if kind != 1 && kind != 2 && kind != 6 { return .Ignored }
+    let p = AppKit.point(e)
+    canvas_pointer(kind, p.x, p.y, AppKit.modifiers(e), v.frame.x, v.frame.y, v.frame.w, v.frame.h)
+}
+
+/// A left button event (NSEvent types 1, 2 and 6) in window points from the
+/// lower left. A press counts only inside the frame; a drag may leave it.
+pub fn canvas_pointer(kind: u64, x: f64, y: f64, flags: u64, left: f64, bottom: f64, width: f64, height: f64) -> CanvasInput {
+    let at = CanvasPoint { x: x - left, y: bottom + height - y }
+    if !canvas_finite(at) { return .Ignored }
+    let modifiers = CanvasModifiers {
+        shift: flags & 0x20000 != 0, option: flags & 0x80000 != 0, command: flags & 0x100000 != 0,
+    }
+    match kind {
+        1 => if at.x >= 0.0 && at.y >= 0.0 && at.x < width && at.y < height { .Down { at, modifiers } } else { .Ignored },
+        2 => .Up { at, modifiers },
+        6 => .Drag { at, modifiers },
+        _ => .Ignored,
+    }
+}
+
+/// Arrows move 1 pixel, with Shift 10. Tab and Shift Tab step through layers,
+/// Escape cancels, Command A selects all, Command + - 0 zoom. Codes are virtual keys.
+pub fn canvas_key(code: u16, flags: u64, repeated: bool) -> Option<CanvasKey> {
+    let shift = flags & 0x20000 != 0
+    // Control and Option belong to the system and to the host.
+    if flags & 0xc0000 != 0 { return .None }
+    if flags & 0x100000 != 0 {
+        return match code {
+            24 | 69 => .Some(.ZoomIn),
+            27 | 78 => .Some(.ZoomOut),
+            29 | 82 => .Some(.ZoomFit),
+            0 if !shift && !repeated => .Some(.SelectAll),
+            _ => .None,
+        }
+    }
+    let step: i32 = if shift { 10 } else { 1 }
+    match code {
+        123 => .Some(.Nudge { dx: -step, dy: 0, repeated }),
+        124 => .Some(.Nudge { dx: step, dy: 0, repeated }),
+        125 => .Some(.Nudge { dx: 0, dy: step, repeated }),
+        126 => .Some(.Nudge { dx: 0, dy: -step, repeated }),
+        48 => .Some(if shift { .SelectPrevious } else { .SelectNext }),
+        53 if !repeated => .Some(.Escape),
+        _ => .None,
+    }
+}
