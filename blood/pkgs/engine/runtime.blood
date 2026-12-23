@@ -297,16 +297,40 @@ fn title_state_token(state: freemix.titles.RuntimeState) -> str {
     }
 }
 
+/// Runs one saved list's due step, whole or not at all.
+priv fn tick_cue_sheet(mut draft: ShowState, index: u64, frame: u64, mut events: Vec<EngineEvent>,
+    mut diagnostics: Vec<EngineDiagnostic>) {
+    let list = draft.cues[index].list
+    let .Some(pair) = freemix.automation.CueStack.due(draft.cues[index].state) else { return }
+    if pair.0 > frame { return }
+    let used = draft.action_budget_used
+    match plan_cue(draft, list, .Advance, frame, .None, used) {
+        .Ok(plan) => {
+            for event in plan.events { events.push(event.clone()) }
+            if plan.refusal is .Some(why) { diagnostics.push(.RefusedWork { frame, detail: why.message.clone() }) }
+            draft = plan.show.clone()
+            draft.action_budget_used = used + plan.actions
+        },
+        .Err(_) => {
+            // Other lists used this frame's budget. The step stays due.
+            diagnostics.push(.RunawayBudget { frame, used, budget: MAX_AUTOMATION_ACTIONS_PER_TICK })
+            events.push(.CueBudgetExhausted { list })
+        },
+    }
+}
+
 /// Advances every frame-driven subsystem by one output frame. The tick is a
 /// pure function: frame and now_ms are provided by the outer authority; the
 /// durable revision does not move (runtime_update), and volatile observations
-/// are returned separately.
+/// are returned separately. With `local_cues` false no cue timer fires here:
+/// the authority plans each due list with `plan_cue` and records it first.
 pub fn tick_frame(
     show: ShowState,
     runtime: EngineRuntime,
     frame: u64,
     now_ms: u64,
     local_playlist: bool = true,
+    local_cues: bool = true,
 ) -> TickResult {
     let draft = show.clone()
     let next_runtime = runtime.clone()
@@ -418,8 +442,13 @@ pub fn tick_frame(
 
     // 5. Cue pre/post-wait timers and armed GOs.
     let c = 0
-    while c < draft.cues.len() {
+    while local_cues && c < draft.cues.len() {
         let list = draft.cues[c].list
+        if draft.cues[c].saved is .Some(_) {
+            tick_cue_sheet(mut draft, c, frame, mut events, mut diagnostics)
+            c += 1
+            continue
+        }
         let stack = draft.cues[c].stack.clone()
         let state = draft.cues[c].state.clone()
         match freemix.automation.CueStack.due(state.clone()) {

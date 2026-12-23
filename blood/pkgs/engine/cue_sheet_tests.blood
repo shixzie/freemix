@@ -1,0 +1,307 @@
+namespace freemix.engine
+
+priv fn cs_in(id: u64) -> freemix.types.InputId { freemix.types.InputId { value: id } }
+priv fn cs_fix(id: u64) -> freemix.model.InputTarget { .Fixed { input: cs_in(id) } }
+
+priv fn cs_cue(id: u64, actions: Vec<freemix.model.CueAction>, follow: bool = false) -> freemix.model.Cue {
+    freemix.model.Cue { id, name: "Cue 入 ${id}", actions: actions.clone(), auto_follow: follow }
+}
+
+priv fn cs_list(id: u64, cues: Vec<freemix.model.Cue>) -> freemix.model.CueList {
+    freemix.model.CueList { id, name: "List ${id}", cues: cues.clone() }
+}
+
+priv fn cs_show(lists: Vec<freemix.model.CueList>, cursors: Vec<freemix.model.CueCursor> = []) -> ShowState {
+    let show = ShowState.demo()
+    show.cues = restore_cue_sheets(show, lists, cursors)
+    show
+}
+
+priv fn cs_one(actions: Vec<freemix.model.CueAction>) -> ShowState { cs_show([cs_list(1, [cs_cue(1, actions)])]) }
+
+priv fn cs_go(show: ShowState, list: u64 = 1, frame: u64 = 10) -> CuePlan fails { freemix.command.Rejection } {
+    match plan_cue(show, list, .Go { cue: .None }, frame) { .Ok(plan) => plan, .Err(why) => fail why }
+}
+
+/// The issue token of a refusal, or "" when the plan was accepted.
+priv fn cs_issue(result: Result<CuePlan, freemix.command.Rejection>) -> str {
+    match result {
+        .Ok(_) => "",
+        .Err(why) => if why.fields.is_empty() { "none" } else { why.fields[0].code.clone() },
+    }
+}
+
+test "cue sheet: a project restores its lists word for word and saves them back" {
+    let project = freemix.model.Project {}
+    for i in 1..=3u64 {
+        project.inputs.push(freemix.model.Input { id: cs_in(i), name: "In ${i}", kind: .Color, required_capabilities: [] })
+        project.input_audio_strips.push(freemix.model.InputAudioStrip { input: cs_in(i) })
+    }
+    project.add_starter_outputs()
+    project.stream_targets.push(freemix.model.StreamTarget { id: 5, name: "Main", endpoint: "rtmp://example.test/live", key: .Some("test") })
+    assert freemix.model.validate_project(project).errors.is_empty()
+    project.cue_lists = [
+        cs_list(9, [
+            cs_cue(4, [.Take { input: .Preview }, .Delay { millis: 1001 }, .AudioGain { input: cs_fix(2), gain_millidb: -6000 },
+                .Stream { target: 5, on: true }], true),
+            cs_cue(2, [.Overlay { channel: 3, input: cs_fix(3) }, .Cue { list: 1, cue: 7 }]),
+        ]),
+        cs_list(1, [cs_cue(7, [.Wait { frames: 3 }, .Cut])]),
+    ]
+    let before = std.json.encode(project)
+    assert !before.contains("cue_cursors")
+    let show = from_project(project)?
+    assert show.cues.len() == 2 && show.cues.all { row => row.unavailable.is_none() && row.held.is_none() }
+    assert show.cues[0].stack.cues[0].label == "Cue 入 4" && show.cues[0].state.standby == .Some(4)
+    let .Ok(sheets) = saved_cue_sheets(show, 0) else { assert false; return }
+    assert sheets.lists == project.cue_lists && sheets.cursors.is_empty()
+    project.cue_cursors = [freemix.model.CueCursor { list: 1, frame: 8, live: .Some(7), played: [7], disabled: [],
+        waiting: .Some(freemix.model.CueCursorWait { cue: 7, action: 1, due_frame: 10 }) }]
+    let again = std.json.decode<freemix.model.Project>(std.json.encode(project))?
+    assert again == project
+    let held = from_project(again)?
+    assert held.cues[1].state.pending.is_none() && held.cues[1].held.is_some() && next_cue_frame(held).is_none()
+    let .Ok(resaved) = saved_cue_sheets(held, 8) else { assert false; return }
+    assert resaved.cursors == project.cue_cursors
+}
+
+test "cue sheet: delays round up to whole frames at any rate" {
+    let rows: Vec<(u32, freemix.types.FrameRate, u32)> = [
+        (1001, freemix.types.FPS_2997, 30), (1002, freemix.types.FPS_2997, 31), (0, freemix.types.FPS_30, 1),
+        (1, freemix.types.FPS_25, 1), (41, freemix.types.FPS_25, 2), (3_600_000, freemix.types.FPS_5994, 215_785),
+    ]
+    for row in rows { assert freemix.model.cue_delay_frames(row.0, row.1) == .Some(row.2) }
+    assert freemix.model.cue_delay_frames(1, freemix.types.FrameRate { num: 0, den: 1 }).is_none()
+    assert freemix.model.cue_delay_frames(1, freemix.types.FrameRate { num: 30, den: 18_446_744_073_709_551_615 }).is_none()
+    assert freemix.model.cue_day_frames(freemix.types.FPS_25) == .Some(2_160_000)
+    let show = ShowState.demo()
+    show.frame_rate = freemix.types.FPS_2997
+    show.cues = restore_cue_sheets(show, [cs_list(1, [cs_cue(1, [.Delay { millis: 1002 }, .Cut])])], [])
+    let plan = cs_go(show)?
+    assert next_cue_frame(plan.show) == .Some(41)
+    // Long delays are not cut to the transition limit.
+    show.cues = restore_cue_sheets(show, [cs_list(1, [cs_cue(1, [.Delay { millis: 3_600_000 }, .Cut])])], [])
+    assert next_cue_frame(cs_go(show)?.show) == .Some(107_893 + 10)
+}
+
+test "cue sheet: a GO runs to its wait, then the due step finishes it" {
+    let show = cs_show([cs_list(1, [
+        cs_cue(1, [.AudioMute { input: cs_fix(3), muted: true }, .Take { input: cs_fix(3) }, .Wait { frames: 5 }], true),
+        cs_cue(2, [.Overlay { channel: 2, input: cs_fix(4) }]),
+        cs_cue(3, [.Cut]),
+    ])])
+    let plan = cs_go(show)?
+    assert show.current_program() == .Some(cs_in(1)) && plan.show.current_program() == .Some(cs_in(3))
+    assert plan.actions == 2 && plan.commands == [.SetStripMute { input: cs_in(3), muted: true }, .TakeInput { input: cs_in(3) }]
+    assert plan.show.inputs[2].strip.muted && plan.events.contains(.CueFired { list: 1, cue: 1 })
+    assert due_cue_lists(plan.show, 14).is_empty() && due_cue_lists(plan.show, 15) == [1]
+    assert cs_issue(plan_cue(plan.show, 1, .Advance, 14)) == "nothing_due"
+    let .Ok(end) = plan_cue(plan.show, 1, .Advance, 15) else { assert false; return }
+    assert end.refusal.is_none() && end.show.overlay_channel_of(cs_in(4)) == .Some(2)
+    assert end.show.cues[0].state.standby == .Some(3) && end.show.cues[0].state.played == [1, 2]
+    // The same plan from the same show is the same result.
+    let .Ok(twin) = plan_cue(plan.show, 1, .Advance, 15) else { assert false; return }
+    assert twin.show == end.show && twin.events == end.events && twin.commands == end.commands
+}
+
+test "cue sheet: a refused action undoes its whole step" {
+    let show = cs_one([.AudioMute { input: cs_fix(3), muted: true }, .Take { input: cs_fix(4) }])
+    show.inputs[3].lifecycle.closed = true
+    let original = show.clone()
+    assert cs_issue(plan_cue(show, 1, .Go { cue: .None }, 1)) == "input_closed" && show == original
+    // After a wait there is no command to refuse, so the list keeps a fault.
+    let late = cs_one([.Wait { frames: 2 }, .AudioMute { input: cs_fix(3), muted: true }, .Take { input: cs_fix(4) }])
+    let waiting = cs_go(late)?.show
+    waiting.inputs[3].lifecycle.closed = true
+    let .Ok(plan) = plan_cue(waiting, 1, .Advance, 12) else { assert false; return }
+    assert plan.refusal.is_some() && plan.commands.is_empty() && !plan.show.inputs[2].strip.muted
+    assert plan.show.cues[0].state.fault == .Some(freemix.automation.CueFault { cue: 1, step: 2 })
+    assert next_cue_frame(plan.show).is_none() && plan.show.switcher == waiting.switcher
+}
+
+test "cue sheet: running transitions, double takes and unarmed streams refuse the GO" {
+    let show = cs_one([.Cut])
+    let .Ok(_) = plan_cue(show, 1, .Go { cue: .None }, 1) else { assert false; return }
+    let busy = step(show, .Fade { duration_frames: 20 }).show
+    assert cs_issue(plan_cue(busy, 1, .Go { cue: .None }, 1)) == "transition_in_progress"
+    assert cs_issue(plan_cue(cs_one([.Cut, .Take { input: cs_fix(4) }]), 1, .Go { cue: .None }, 1)) == "conflicting_takes"
+    let streams = step(ShowState.demo(), .AddStream { target: 7, name: "Web" }).show
+    streams.cues = restore_cue_sheets(streams, [cs_list(1, [cs_cue(1, [.Stream { target: 7, on: true }])])], [])
+    assert cs_issue(plan_cue(streams, 1, .Go { cue: .None }, 1)) == "stream_not_armed"
+    let full = cs_one([.TitleOn { input: cs_fix(3) }])
+    for n in 0..full.switcher.overlays.len() { full.switcher.overlays[n].active = true }
+    assert cs_issue(plan_cue(full, 1, .Go { cue: .None }, 1)) == "no_free_overlay"
+}
+
+test "cue sheet: the action budget refuses whole and never cuts a cue short" {
+    let mute: Vec<freemix.model.CueAction> = []
+    for _ in 0..16 { mute.push(.AudioMute { input: cs_fix(3), muted: true }) }
+    let fits = cs_show([cs_list(1, [cs_cue(1, mute, true), cs_cue(2, mute)])])
+    assert cs_go(fits)?.actions == 32
+    let over = cs_show([cs_list(1, [cs_cue(1, mute, true), cs_cue(2, mute, true), cs_cue(3, [.AudioMute { input: cs_fix(4), muted: true }])])])
+    assert cs_issue(plan_cue(over, 1, .Go { cue: .None }, 1)) == "cue_budget"
+    // A frame that others filled leaves the step due; its own excess faults.
+    let .Ok(armed) = plan_cue(fits, 1, .Arm { cue: .None, due_frame: 5 }, 1) else { assert false; return }
+    assert cs_issue(plan_cue(armed.show, 1, .Advance, 5, .None, 1)) == "cue_budget"
+    let .Ok(big) = plan_cue(over, 1, .Arm { cue: .None, due_frame: 5 }, 1) else { assert false; return }
+    let .Ok(fault) = plan_cue(big.show, 1, .Advance, 5) else { assert false; return }
+    assert fault.refusal.is_some() && fault.events.contains(.CueBudgetExhausted { list: 1 }) && next_cue_frame(fault.show).is_none()
+}
+
+test "cue sheet: unsupported, dangling and looping lists stay closed with a reason" {
+    let lists: Vec<freemix.model.CueList> = [
+        cs_list(1, [cs_cue(1, [.Cut]), cs_cue(2, [.Script { script: 3 }])]),
+        cs_list(2, [cs_cue(1, [.Page { input: cs_fix(1), page: 2 }])]),
+        cs_list(3, [cs_cue(1, [.Take { input: cs_fix(99) }])]),
+        cs_list(4, [cs_cue(1, [.Wait { frames: 1 }, .Cue { list: 5, cue: 1 }])]),
+        cs_list(5, [cs_cue(1, [], true), cs_cue(2, [.Cue { list: 4, cue: 1 }])]),
+        cs_list(6, [cs_cue(1, [.Cue { list: 6, cue: 2 }]), cs_cue(2, [.Cut])]),
+        cs_list(7, [cs_cue(1, [.Stream { target: 8, on: false }])]),
+        cs_list(8, [cs_cue(1, [.Cue { list: 1, cue: 40 }])]),
+    ]
+    let show = cs_show(lists)
+    assert show.cues.map { row => if row.unavailable is .Some(why) { why.token() } else { "" } } ==
+        ["script_unsupported", "page_unsupported", "missing_input", "cue_loop", "cue_loop", "", "missing_stream", "missing_cue"]
+    for row in show.cues {
+        if row.unavailable.is_none() { continue }
+        assert plan_cue(show, row.list, .Go { cue: .Some(1) }, 1).is_err() && plan_cue(show, row.list, .Reset, 1).is_err()
+        assert !step(show, .CueControl { list: row.list, operation: .Go { cue: .Some(1) }, frame: 1 }).accepted()
+        assert !step(show, .CueControl { list: row.list, operation: .Arm { cue: .Some(1), due_frame: 2 }, frame: 1 }).accepted()
+    }
+    let nested = cs_go(show, 6)?
+    assert nested.show.current_program() == .Some(cs_in(2)) && nested.commands == [.Cut]
+    // The plain reducer cannot run saved actions either.
+    assert !step(show, .CueControl { list: 6, operation: .Go { cue: .Some(2) }, frame: 1 }).accepted()
+    let .Ok(saved) = saved_cue_sheets(show, 1) else { assert false; return }
+    assert saved.lists == lists
+}
+
+test "cue sheet: long chains across lists end, and deep nesting is refused" {
+    let lists: Vec<freemix.model.CueList> = []
+    for l in 1..=8u64 {
+        let cues: Vec<freemix.model.Cue> = []
+        for c in 1..=64u64 {
+            let actions: Vec<freemix.model.CueAction> = []
+            if c == 64 && l < 8 { actions.push(.Cue { list: l + 1, cue: 1 }) }
+            cues.push(cs_cue(c, actions, c < 64))
+        }
+        lists.push(cs_list(l, cues))
+    }
+    let show = cs_show(lists)
+    assert show.cues.all { row => row.unavailable.is_none() }
+    assert cs_go(show)?.show.cues[7].state.played.len() == 64
+    lists[7].cues[63].actions = [.Cue { list: 1, cue: 1 }]
+    assert cs_show(lists).cues.all { row => row.unavailable is .Some(.Loop { .. }) }
+    let ladder: Vec<freemix.model.Cue> = []
+    for c in 1..=10u64 { ladder.push(cs_cue(c, if c < 10 { [.Cue { list: 1, cue: c + 1 }] } else { [.Cut] })) }
+    assert cs_issue(plan_cue(cs_show([cs_list(1, ladder)]), 1, .Go { cue: .Some(1) }, 1)) == "cue_nesting"
+}
+
+test "cue sheet: dynamic inputs bind once at GO and keep across waits" {
+    let show = cs_one([.Take { input: .Preview }, .Wait { frames: 2 }, .Overlay { channel: 1, input: .Preview }])
+    let plan = cs_go(show)?
+    let moved = step(plan.show, .SelectPreview { input: cs_in(4) }).show
+    let .Ok(end) = plan_cue(moved, 1, .Advance, 12) else { assert false; return }
+    assert end.show.overlay_channel_of(cs_in(2)) == .Some(1)
+    let picks = cs_one([.Wait { frames: 1 }, .Take { input: .Selected }])
+    assert cs_issue(plan_cue(picks, 1, .Go { cue: .None }, 1)) == "unbound"
+    assert cs_issue(plan_cue(picks, 1, .Arm { cue: .None, due_frame: 9 }, 1)) == "unbound"
+    assert cs_issue(plan_cue(picks, 1, .Go { cue: .None }, 1, .Some(cs_in(77)))) == "unknown_input"
+    let .Ok(armed) = plan_cue(picks, 1, .Arm { cue: .None, due_frame: 9 }, 1, .Some(cs_in(4))) else { assert false; return }
+    let .Ok(fired) = plan_cue(armed.show, 1, .Advance, 9) else { assert false; return }
+    let .Ok(taken) = plan_cue(fired.show, 1, .Advance, 10) else { assert false; return }
+    assert taken.show.current_program() == .Some(cs_in(4))
+}
+
+test "cue sheet: timers of an earlier run wait for an operator" {
+    let lists: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Wait { frames: 30 }, .Cut]), cs_cue(2, [.Take { input: cs_fix(3) }])])]
+    let running = cs_go(cs_show(lists))?.show
+    let .Ok(armed) = plan_cue(running, 1, .Arm { cue: .Some(2), due_frame: 100 }, 20) else { assert false; return }
+    let .Ok(saved) = saved_cue_sheets(armed.show, 25) else { assert false; return }
+    let show = cs_show(saved.lists, saved.cursors)
+    assert show.cues[0].state.live == .Some(1) && show.cues[0].state.standby == .Some(2)
+    for frame in [26u64, 40, 100, 5000] { assert tick_frame(show, EngineRuntime.new(), frame, frame * 33).show.current_program() == .Some(cs_in(1)) }
+    assert plan_cue(show, 1, .Advance, 5000).is_err()
+    // Saving again before anyone confirms keeps the time left.
+    let .Ok(twice) = saved_cue_sheets(show, 1000) else { assert false; return }
+    let .Ok(on) = plan_cue_confirm(cs_show(twice.lists, twice.cursors), 1, 2000) else { assert false; return }
+    assert next_cue_frame(on.show) == .Some(2015) && on.show.cues[0].state.armed.map { move a => a.due_frame } == .Some(2075)
+    assert plan_cue_confirm(on.show, 1, 2000).is_err()
+    // Confirming at the saved frame restores the exact timers, for a replay.
+    let .Ok(exact) = plan_cue_confirm(show, 1, 25) else { assert false; return }
+    assert exact.show.cues[0].state == armed.show.cues[0].state
+    let again = exact.show.clone()
+    hold_cue_timers(mut again, 25)
+    assert again.cues == show.cues
+    assert plan_cue_confirm(show, 1, 18_446_744_073_709_551_600).is_err()
+    let .Ok(stopped) = plan_cue(show, 1, .Stop, 30) else { assert false; return }
+    assert stopped.show.cues[0].held.is_none()
+    let .Ok(newer) = plan_cue(show, 1, .Go { cue: .Some(2) }, 30) else { assert false; return }
+    assert newer.show.cues[0].held.is_none()
+}
+
+test "cue sheet: a run state that does not fit closes the list until a reset" {
+    let lists: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Wait { frames: 3 }, .Cut]), cs_cue(2, [.Cut])])]
+    let good = freemix.model.CueCursor { list: 1, frame: 5, standby: .Some(2) }
+    let wait = freemix.model.CueCursorWait { cue: 1, action: 1, due_frame: 6 }
+    assert cs_show(lists, [freemix.model.CueCursor { waiting: .Some(wait), ..good.clone() }]).cues[0].unavailable.is_none()
+    let bad: Vec<freemix.model.CueCursor> = [
+        freemix.model.CueCursor { standby: .Some(9), ..good.clone() },
+        freemix.model.CueCursor { played: [2, 1], ..good.clone() },
+        freemix.model.CueCursor { disabled: [2], ..good.clone() },
+        freemix.model.CueCursor { waiting: .Some(freemix.model.CueCursorWait { action: 2, ..wait }), ..good.clone() },
+        freemix.model.CueCursor { waiting: .Some(freemix.model.CueCursorWait { due_frame: 4, ..wait }), ..good.clone() },
+        freemix.model.CueCursor { armed: .Some(freemix.model.CueCursorArmed { cue: 2, due_frame: 18_446_744_073_709_551_615 }), ..good.clone() },
+        freemix.model.CueCursor { fault: .Some(freemix.model.CueCursorFault { cue: 2, action: 7 }), ..good.clone() },
+    ]
+    for cursor in bad {
+        let show = cs_show(lists, [cursor.clone()])
+        assert show.cues[0].unavailable == .Some(.InvalidCursor) && plan_cue(show, 1, .Go { cue: .Some(2) }, 9).is_err()
+        let .Ok(saved) = saved_cue_sheets(show, 50) else { assert false; return }
+        assert saved.cursors == [cursor.clone()]
+        let .Ok(fresh) = plan_cue(show, 1, .Reset, 9) else { assert false; return }
+        assert fresh.show.cues[0].unavailable.is_none() && fresh.show.cues[0].held.is_none()
+        assert plan_cue(fresh.show, 1, .Go { cue: .Some(1) }, 9).is_ok()
+    }
+    let off = cs_show(lists, [freemix.model.CueCursor { disabled: [1], ..good }])
+    assert cs_issue(plan_cue(off, 1, .Go { cue: .Some(1) }, 9)) == "cue_disabled"
+    let .Ok(kept) = saved_cue_sheets(off, 9) else { assert false; return }
+    assert kept.cursors[0].disabled == [1]
+}
+
+test "cue sheet: the tick runs restored lists, or leaves them to the authority" {
+    let lists: Vec<freemix.model.CueList> = [cs_list(1, [cs_cue(1, [.Cut])]), cs_list(2, [cs_cue(1, [.Overlay { channel: 1, input: cs_fix(4) }])])]
+    let show = cs_show(lists)
+    let .Ok(a) = plan_cue(show, 1, .Arm { cue: .None, due_frame: 3 }, 1) else { assert false; return }
+    let .Ok(b) = plan_cue(a.show, 2, .Arm { cue: .None, due_frame: 2 }, 1) else { assert false; return }
+    assert due_cue_lists(b.show, 3) == [2, 1]
+    b.show.clocks = [ShowClock { name: "Show", running: true }]
+    let left = tick_frame(b.show, EngineRuntime.new(), 3, 99, true, false)
+    assert left.show.cues == b.show.cues && left.show.current_program() == .Some(cs_in(1)) && left.show.clocks[0].value_ms > 0
+    let ran = tick_frame(b.show, EngineRuntime.new(), 3, 99)
+    assert ran.diagnostics.is_empty() && ran.show.current_program() == .Some(cs_in(2)) && ran.show.action_budget_used == 2
+    assert ran.show.overlay_channel_of(cs_in(4)) == .Some(1) && next_cue_frame(ran.show).is_none()
+    assert cs_issue(plan_cue(show, 1, .Arm { cue: .None, due_frame: 1 }, 1)) == "out_of_range"
+    assert cs_issue(plan_cue(show, 1, .Arm { cue: .None, due_frame: 2_592_002 }, 1)) == "out_of_range"
+}
+
+test "cue sheet: reachable actions include waits, follows and fired cues" {
+    let show = cs_show([
+        cs_list(1, [cs_cue(1, [.Wait { frames: 2 }, .Cue { list: 2, cue: 1 }], true), cs_cue(2, [.Cut]), cs_cue(3, [.Take { input: cs_fix(4) }])]),
+        cs_list(2, [cs_cue(1, [.AudioMute { input: cs_fix(1), muted: true }])]),
+    ])
+    let .Ok(found) = cue_reachable_actions(show, 1, .Some(1)) else { assert false; return }
+    assert found == [.Wait { frames: 2 }, .Cue { list: 2, cue: 1 }, .Cut, .AudioMute { input: cs_fix(1), muted: true }]
+}
+
+test "cue sheet: lists set by command save only when nothing would change" {
+    let steps: Vec<freemix.automation.CueStep> = [.Action(.Program { input: cs_in(3) }), .Wait(4), .Action(.CueGo { cue: freemix.types.CueId { value: 2 } })]
+    let cues: Vec<freemix.automation.StackCue> = [freemix.automation.StackCue.new(1, "Open", steps, false), freemix.automation.StackCue.new(2, "", [], false)]
+    let show = step(ShowState.demo(), .SetCueList { list: 1, cues }).show
+    let .Ok(saved) = saved_cue_sheets(show, 0) else { assert false; return }
+    assert saved.lists[0].cues[0].actions == [.Take { input: cs_fix(3) }, .Wait { frames: 4 }, .Cue { list: 1, cue: 2 }]
+    assert saved.lists[0].cues[1].name == "Cue 2" && cs_show(saved.lists).cues[0].unavailable.is_none()
+    let preview: Vec<freemix.automation.StackCue> = [freemix.automation.StackCue.new(1, "P", [.Action(.Preview { input: cs_in(3) })], false)]
+    let other = step(ShowState.demo(), .SetCueList { list: 4, cues: preview }).show
+    assert saved_cue_sheets(other, 0) == .Err(CueSaveIssue { list: 4, cue: 1, step: 0 })
+}

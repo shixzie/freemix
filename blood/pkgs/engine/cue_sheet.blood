@@ -1,0 +1,726 @@
+namespace freemix.engine
+
+// Saved cue lists (RC-017). The project's typed actions are richer than the
+// stack's, so a restored row keeps the saved list and its stack only counts
+// steps. Every step runs on a copy of the show: it lands whole or not at all.
+
+/// Marks a stack step whose real action is in the saved list.
+pub const CUE_SHEET_ACTION: u64 = 0x4355_4553
+pub const MAX_CUE_NESTING: u64 = 8
+
+/// Why a saved list cannot run. It stays in the project unchanged.
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueUnavailable {
+    InvalidList
+    /// The saved run state does not fit the list. Reset starts it afresh.
+    InvalidCursor
+    MissingInput { cue: u64, action: u64, input: freemix.types.InputId }
+    MissingStream { cue: u64, action: u64, target: u64 }
+    MissingCue { cue: u64, action: u64, list: u64, target: u64 }
+    /// This cue leads back to itself, at once or after waits.
+    Loop { cue: u64 }
+    /// No host runs a cue's script inside the cue's own frame yet.
+    Script { cue: u64, action: u64 }
+    Page { cue: u64, action: u64 }
+    Delay { cue: u64, action: u64 }
+}
+
+pub fn CueUnavailable.token(why: CueUnavailable) -> str {
+    match why {
+        .InvalidList => "invalid_list", .InvalidCursor => "invalid_cursor", .MissingInput { .. } => "missing_input",
+        .MissingStream { .. } => "missing_stream", .MissingCue { .. } => "missing_cue", .Loop { .. } => "cue_loop",
+        .Script { .. } => "script_unsupported", .Page { .. } => "page_unsupported", .Delay { .. } => "invalid_delay",
+    }
+}
+
+/// One planned cue operation. Commit `show` and `events` together, or
+/// neither. A replay plans the same operation again; `commands` only lists
+/// what ran, in order.
+pub struct CuePlan {
+    pub list: u64
+    pub frame: u64
+    pub show: ShowState
+    pub commands: Vec<EngineCommand>
+    pub events: Vec<EngineEvent>
+    pub actions: u64
+    /// A due step that could not run. The plan then only records the fault.
+    pub refusal: Option<freemix.command.Rejection>
+}
+
+// ------------------------------- restoring -------------------------------
+
+priv struct CueGraph {
+    edges: Vec<Vec<u64>>
+    /// 0 unseen, 1 open, 2 ends, 3 loops
+    marks: Vec<u8>
+}
+
+priv fn cue_graph_loops(mut graph: CueGraph, node: u64) -> bool {
+    if graph.marks[node] != 0 { return graph.marks[node] != 2 }
+    graph.marks[node] = 1
+    let loops = false
+    for next in graph.edges[node].clone() { if cue_graph_loops(mut graph, next) { loops = true } }
+    graph.marks[node] = if loops { 3 } else { 2 }
+    loops
+}
+
+priv fn cue_cursor_of(cursors: Vec<freemix.model.CueCursor>, list: u64) -> Option<freemix.model.CueCursor> {
+    for cursor in cursors { if cursor.list == list { return .Some(cursor.clone()) } }
+    .None
+}
+
+/// Nodes are cues in saved order; an edge is a follow or a fired cue.
+priv fn cue_graph(lists: Vec<freemix.model.CueList>, cursors: Vec<freemix.model.CueCursor>) -> CueGraph {
+    let graph = CueGraph { edges: [], marks: [] }
+    let base: u64 = 0
+    for list in lists {
+        let disabled: Vec<u64> = if cue_cursor_of(cursors, list.id) is .Some(c) { c.disabled.clone() } else { [] }
+        for i in 0..list.cues.len() {
+            let edges: Vec<u64> = []
+            if list.cues[i].auto_follow {
+                for k in i + 1..list.cues.len() {
+                    if !disabled.contains(list.cues[k].id) { edges.push(base + k); break }
+                }
+            }
+            for action in list.cues[i].actions {
+                if action is .Cue { list: to, cue } {
+                    let first: u64 = 0
+                    for other in lists {
+                        if other.id == to && other.position(cue) is .Some(at) { edges.push(first + at) }
+                        first += other.cues.len()
+                    }
+                }
+            }
+            graph.edges.push(edges)
+            graph.marks.push(0)
+        }
+        base += list.cues.len()
+    }
+    graph
+}
+
+priv fn cue_action_problem(show: ShowState, lists: Vec<freemix.model.CueList>, cue: u64, action: u64,
+    saved: freemix.model.CueAction) -> Option<CueUnavailable> {
+    if saved.input() is .Some(input) && !show.has_input(input) { return .Some(.MissingInput { cue, action, input }) }
+    match saved {
+        .Script { .. } => .Some(.Script { cue, action }),
+        .Page { .. } => .Some(.Page { cue, action }),
+        .Delay { millis } =>
+            if freemix.model.cue_delay_frames(millis, show.frame_rate).is_none() { .Some(.Delay { cue, action }) } else { .None },
+        .Stream { target, .. } =>
+            if (show.switcher.streams.any { row => row.target == target }) { .None } else { .Some(.MissingStream { cue, action, target }) },
+        .Cue { list, cue: target } => {
+            for other in lists { if other.id == list && other.position(target).is_some() { return .None } }
+            .Some(.MissingCue { cue, action, list, target })
+        },
+        _ => .None,
+    }
+}
+
+priv fn cue_list_problem(show: ShowState, lists: Vec<freemix.model.CueList>, list: freemix.model.CueList) -> Option<CueUnavailable> {
+    if (try freemix.model.validate_cue_lists([list.clone()])).is_err() { return .Some(.InvalidList) }
+    for cue in list.cues {
+        for i in 0..cue.actions.len() {
+            if cue_action_problem(show, lists, cue.id, i, cue.actions[i]) is .Some(why) { return .Some(why) }
+        }
+    }
+    .None
+}
+
+/// Step `i` of a cue is its action `i`, so saved positions stay valid.
+priv fn cue_sheet_stack(list: freemix.model.CueList, rate: freemix.types.FrameRate, disabled: Vec<u64>, runs: bool)
+    -> freemix.automation.CueStack {
+    let cues: Vec<freemix.automation.StackCue> = []
+    for cue in list.cues {
+        let steps: Vec<freemix.automation.CueStep> = []
+        for i in 0..cue.actions.len() {
+            let wait: Option<u32> = match cue.actions[i] {
+                .Wait { frames } => .Some(std.num.max(frames, 1)),
+                .Delay { millis } => freemix.model.cue_delay_frames(millis, rate),
+                _ => .None,
+            }
+            steps.push(match wait {
+                .Some(frames) => .Wait(frames),
+                .None => .Action(.Custom { id: CUE_SHEET_ACTION, value: i.to_i64() }),
+            })
+        }
+        let row = freemix.automation.StackCue.new(cue.id, cue.name, steps, cue.auto_follow)
+        // Disabled cues also stop the plain reducer from firing this list.
+        row.enabled = runs && !disabled.contains(cue.id)
+        cues.push(row)
+    }
+    try { freemix.automation.CueStack.new(cues)? } catch { _ => freemix.automation.CueStack { cues: [] } }
+}
+
+/// Builds the rows of saved lists against `show`'s inputs, streams and rate.
+/// Nothing is armed: saved timers come back in `held`.
+pub fn restore_cue_sheets(show: ShowState, lists: Vec<freemix.model.CueList>, cursors: Vec<freemix.model.CueCursor>)
+    -> Vec<ShowCueList> {
+    let graph = cue_graph(lists, cursors)
+    let base: u64 = 0
+    let rows: Vec<ShowCueList> = []
+    for list in lists {
+        let why = cue_list_problem(show, lists, list)
+        for i in 0..list.cues.len() {
+            if cue_graph_loops(mut graph, base + i) && why.is_none() { why = .Some(.Loop { cue: list.cues[i].id }) }
+        }
+        base += list.cues.len()
+        let cursor = cue_cursor_of(cursors, list.id)
+        let copies: u64 = 0
+        for c in cursors { if c.list == list.id { copies += 1 } }
+        if why.is_none() && cursor is .Some(c) && (copies > 1 || !c.fits(list, show.frame_rate)) { why = .Some(.InvalidCursor) }
+        let disabled: Vec<u64> = if cursor is .Some(c) { c.disabled.clone() } else { [] }
+        let stack = cue_sheet_stack(list, show.frame_rate, disabled, why.is_none())
+        let row = ShowCueList { list: list.id, state: stack.initial_state(), stack, saved: .Some(list.clone()), unavailable: why }
+        if cursor is .Some(c) {
+            if why.is_none() {
+                row.state.standby = c.standby
+                row.state.live = c.live
+                row.state.played = c.played.clone()
+                if c.fault is .Some(f) { row.state.fault = .Some(freemix.automation.CueFault { cue: f.cue, step: f.action }) }
+                row.targets = c.targets
+            }
+            // An unavailable list keeps its whole cursor for the next save.
+            if why.is_some() || c.waiting.is_some() || c.armed.is_some() { row.held = .Some(c.clone()) }
+        }
+        rows.push(row)
+    }
+    rows
+}
+
+// ------------------------------- planning -------------------------------
+
+priv struct CueRun {
+    show: ShowState
+    commands: Vec<EngineCommand>
+    events: Vec<EngineEvent>
+    frame: u64
+    selected: Option<freemix.types.InputId>
+    budget: u64
+    used: u64
+    takes: u64 = 0
+    depth: u64 = 0
+}
+
+priv struct CueStop {
+    why: freemix.command.Rejection
+    cue: u64
+    step: u64
+    over_budget: bool = false
+}
+
+priv fn cue_unavailable(why: CueUnavailable) -> freemix.command.Rejection {
+    reject_unavailable("list", why.token(), "this cue list cannot run: ${why.token()}")
+}
+
+priv fn cue_stack_refusal(why: freemix.automation.CueStackError) -> freemix.command.Rejection {
+    match why {
+        .NothingOnStandby => reject_conflict("cue", "no_cue_on_standby", "no cue is on standby"),
+        .UnknownCue { cue } => reject_not_found("cue", "unknown_cue", "cue ${cue} does not exist"),
+        .DisabledCue { cue } => reject_conflict("cue", "cue_disabled", "cue ${cue} is disabled"),
+        .NothingDue { .. } => reject_conflict("cue", "nothing_due", "no cue step is due on this frame"),
+        .FrameOverflow => reject_invalid("frame", "out_of_range", "the cue would end past the last frame"),
+        _ => reject_conflict("cue", "cue_refused", "the cue list refused this operation"),
+    }
+}
+
+priv fn cue_row(show: ShowState, list: u64) -> Result<u64, freemix.command.Rejection> {
+    let .Some(index) = show.cue_list_index(list) else {
+        return .Err(reject_not_found("list", "unknown_cue_list", "cue list ${list} does not exist"))
+    }
+    if show.cues[index].unavailable is .Some(why) { return .Err(cue_unavailable(why)) }
+    .Ok(index)
+}
+
+/// Positions of `cue` and every cue it follows on into.
+priv fn cue_follow_chain(row: ShowCueList, cue: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(id) = (if cue.is_some() { cue } else { row.state.standby }) else { return out }
+    let cues = row.stack.cues.view_of()
+    let started = false
+    let follow = false
+    for i in 0..cues.len() {
+        if !started {
+            if cues[i].id != id { continue }
+            started = true
+        } else {
+            if !cues[i].enabled { continue }
+            if !follow { break }
+        }
+        out.push(i)
+        follow = cues[i].auto_follow
+    }
+    out
+}
+
+/// What a run of `cue` binds its dynamic targets to, or none without any.
+priv fn cue_bind(show: ShowState, row: ShowCueList, cue: Option<u64>, selected: Option<freemix.types.InputId>)
+    -> Result<Option<freemix.model.TargetBindings>, freemix.command.Rejection> {
+    let .Some(saved) = row.saved.clone() else { return .Ok(.None) }
+    let dynamic = false
+    for at in cue_follow_chain(row, cue) {
+        for action in saved.cues[at].actions {
+            let .Some(target) = action.target() else { continue }
+            if target.is_dynamic() { dynamic = true }
+            if target is .Selected && selected.is_none() {
+                return .Err(reject_invalid("selected", "unbound", "cue ${saved.cues[at].id} needs a selected input"))
+            }
+        }
+    }
+    if !dynamic { return .Ok(.None) }
+    if selected is .Some(input) && !show.has_input(input) { return .Err(reject_unknown_input(input)) }
+    .Ok(.Some(freemix.model.TargetBindings { preview: show.current_preview(), program: show.current_program(), selected }))
+}
+
+/// Keeps a held timer only while nothing newer replaced it.
+priv fn cue_drop_held(mut row: ShowCueList, wait: bool, armed: bool) {
+    let .Some(held) = row.held.clone() else { return }
+    if wait { held.waiting = .None }
+    if armed { held.armed = .None }
+    row.held = if held.waiting.is_none() && held.armed.is_none() { .None } else { .Some(held) }
+}
+
+priv fn cue_bound(target: freemix.model.InputTarget, targets: Option<freemix.model.TargetBindings>)
+    -> Result<freemix.types.InputId, freemix.command.Rejection> {
+    if target.resolve(targets ?? freemix.model.TargetBindings {}) is .Some(input) { return .Ok(input) }
+    .Err(reject_invalid("input", "unbound_target", "this cue's dynamic input was not bound"))
+}
+
+priv fn cue_free_channel(show: ShowState) -> Result<u8, freemix.command.Rejection> {
+    let channel = show.free_overlay_channel()
+    if show.switcher.overlays[channel.to_u64() - 1].active {
+        return .Err(reject_conflict("channel", "no_free_overlay", "every overlay channel is in use"))
+    }
+    .Ok(channel)
+}
+
+/// Maps one saved action to its engine command, or refuses it.
+priv fn cue_saved_command(show: ShowState, action: freemix.model.CueAction, targets: Option<freemix.model.TargetBindings>,
+    frame: u64) -> Result<EngineCommand, freemix.command.Rejection> {
+    match action {
+        .Take { input } => .Ok(.TakeInput { input: cue_bound(input, targets)? }),
+        .Cut => .Ok(.Cut),
+        .Fade { input, duration_frames } =>
+            .Ok(.TakeWithTransition { input: cue_bound(input, targets)?, kind: .Fade, duration_frames }),
+        .TitleOn { input } => {
+            let id = cue_bound(input, targets)?
+            let shown: Option<u8> = if show.title_by_input(id) is .Some(title) { title.on_air_channel } else { .None }
+            .Ok(.TitleTake { input: id, channel: if shown is .Some(channel) { channel } else { cue_free_channel(show)? } })
+        },
+        .TitleOff { input } => .Ok(.TitleOffAir { input: cue_bound(input, targets)? }),
+        .TitleText { input, field, text } => .Ok(.SetTitleField {
+            input: cue_bound(input, targets)?, field: freemix.titles.FieldId.new(field), value: .Text(text.clone()),
+        }),
+        .TitleNumber { input, field, update } => {
+            let id = cue_bound(input, targets)?
+            let field = freemix.titles.FieldId.new(field)
+            match update {
+                .Set { value } => .Ok(.SetTitleField { input: id, field, value: .Number(value) }),
+                .Delta { delta } => {
+                    if show.title_by_input(id) is .Some(title) && title.runtime.value(field) is .Some(.Number(now)) {
+                        let limit: i64 = 999_999_999_999
+                        if (delta >= 0 && now > limit - delta) || (delta < 0 && now < -limit - delta) {
+                            return .Err(reject_invalid("field", "out_of_range", "the title number would leave its range"))
+                        }
+                    }
+                    .Ok(.TitleAdjustNumber { input: id, field, add: true, value: delta })
+                },
+            }
+        },
+        .Media { input, operation } => .Ok(.MediaControl { input: cue_bound(input, targets)?, operation: match operation {
+            .Play => .Play, .Pause => .Pause, .Stop => .Stop, .Restart => .Restart, .Next => .Next, .Previous => .Previous,
+            .Seek { frame: to } => .Seek { frame: to },
+        } }),
+        .Stream { target, on } => if on { .Ok(.StreamStart { target }) } else { .Ok(.StreamStop { target }) },
+        .Overlay { channel, input } => .Ok(.TakeOverlay { channel: channel.to_u8(), source: cue_bound(input, targets)? }),
+        .AudioMute { input, muted } => .Ok(.SetStripMute { input: cue_bound(input, targets)?, muted }),
+        .AudioGain { input, gain_millidb } => .Ok(.SetStripGain { input: cue_bound(input, targets)?, gain_millidb }),
+        .Cue { list, cue } => .Ok(.CueControl { list, operation: .Go { cue: .Some(cue) }, frame }),
+        .Page { .. } | .Script { .. } | .Wait { .. } | .Delay { .. } =>
+            .Err(reject_unavailable("action", "action_unsupported", "this cue action has no engine command")),
+    }
+}
+
+priv fn cue_step_command(show: ShowState, list: u64, fired: freemix.automation.FiredCueAction, frame: u64)
+    -> Result<EngineCommand, freemix.command.Rejection> {
+    let index = cue_row(show, list)?
+    let row = show.cues[index].clone()
+    if row.saved is .Some(saved) {
+        if saved.cue(fired.cue) is .Some(cue) && fired.step < cue.actions.len() {
+            return cue_saved_command(show, cue.actions[fired.step], row.targets, frame)
+        }
+        return .Err(reject_conflict("cue", "cue_changed", "the cue no longer has this action"))
+    }
+    if fired.action is .Overlay { input, active } {
+        if active { return .Ok(.TakeOverlay { channel: cue_free_channel(show)?, source: input }) }
+        let .Some(channel) = show.overlay_channel_of(input) else {
+            return .Err(reject_conflict("input", "overlay_not_on", "input ${input.value} is not on an overlay"))
+        }
+        return .Ok(.OverlayOff { channel })
+    }
+    automation_action_to_command(show, fired.action, frame)
+}
+
+priv fn cue_takes_program(command: EngineCommand) -> bool {
+    match command {
+        .Cut | .Fade { .. } | .Transition { .. } | .TakeInput { .. } | .TakeWithTransition { .. } | .FireStinger { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn cue_run_action(mut run: CueRun, list: u64, fired: freemix.automation.FiredCueAction) -> Result<(), freemix.command.Rejection> {
+    let command = cue_step_command(run.show, list, fired, run.frame)?
+    if command is .CueControl { list: to, operation: .Go { cue }, .. } { return cue_run_go(mut run, to, cue) }
+    if cue_takes_program(command) {
+        run.takes += 1
+        if run.takes > 1 {
+            return .Err(reject_conflict("cue", "conflicting_takes", "one frame can take Program only once"))
+        }
+    }
+    let _ = reduce_command(mut run.show, command.clone(), mut run.events, false)?
+    run.commands.push(command)
+    .Ok(())
+}
+
+priv fn cue_run_firing(mut run: CueRun, list: u64, firing: freemix.automation.CueFiring) -> Result<(), CueStop> {
+    for fired in firing.actions {
+        if run.used >= run.budget {
+            return .Err(CueStop { cue: fired.cue, step: fired.step, over_budget: true,
+                why: reject_conflict("cue", "cue_budget", "the cue runs too many actions on one frame") })
+        }
+        run.used += 1
+        if cue_run_action(mut run, list, fired) is .Err(why) { return .Err(CueStop { why, cue: fired.cue, step: fired.step }) }
+    }
+    for cue in firing.fired { run.events.push(.CueFired { list, cue }) }
+    run.events.push(.CueStateChanged { list })
+    .Ok(())
+}
+
+priv fn cue_run_go(mut run: CueRun, list: u64, cue: Option<u64>) -> Result<(), freemix.command.Rejection> {
+    if run.depth >= MAX_CUE_NESTING { return .Err(reject_conflict("cue", "cue_nesting", "cues fire each other too deeply")) }
+    let index = cue_row(run.show, list)?
+    let row = run.show.cues[index].clone()
+    let targets = cue_bind(run.show, row, cue, run.selected)?
+    let firing = match (try row.stack.go(row.state, cue, run.frame)) { .Ok(f) => f, .Err(why) => return .Err(cue_stack_refusal(why)) }
+    row.state = firing.state.clone()
+    row.targets = targets
+    if row.state.armed.is_none() { row.armed_targets = .None }
+    let held_armed = row.held is .Some(h) && h.armed is .Some(a) && firing.fired.contains(a.cue)
+    cue_drop_held(mut row, true, held_armed)
+    run.show.cues[index] = row
+    run.depth += 1
+    if cue_run_firing(mut run, list, firing) is .Err(stop) { return .Err(stop.why) }
+    run.depth -= 1
+    .Ok(())
+}
+
+priv fn cue_plan_of(run: CueRun, list: u64, before: u64) -> CuePlan {
+    CuePlan { list, frame: run.frame, show: run.show.clone(), commands: run.commands.clone(), events: run.events.clone(),
+        actions: run.used - before, refusal: .None }
+}
+
+priv fn cue_state_plan(show: ShowState, index: u64, row: ShowCueList, frame: u64) -> CuePlan {
+    let next = show.clone()
+    next.cues[index] = row.clone()
+    CuePlan { list: row.list, frame, show: next, commands: [], events: [.CueStateChanged { list: row.list }], actions: 0,
+        refusal: .None }
+}
+
+priv fn plan_cue_advance(run: CueRun, index: u64) -> Result<CuePlan, freemix.command.Rejection> {
+    let run = run.clone()
+    let original = run.show.clone()
+    let before = run.used
+    let row = original.cues[index].clone()
+    let .Some(due) = freemix.automation.CueStack.due(row.state) else { return .Err(cue_stack_refusal(.NothingDue { frame: run.frame })) }
+    if due.0 > run.frame { return .Err(cue_stack_refusal(.NothingDue { frame: run.frame })) }
+    let armed = due.1 == .Armed
+    let at_cue = if armed { row.state.armed.map { move a => a.cue } } else { row.state.pending.map { move p => p.cue } }
+    let at_step = if !armed && row.state.pending is .Some(p) { p.step } else { 0 }
+    let stop = CueStop { why: cue_stack_refusal(.NothingDue { frame: run.frame }), cue: at_cue ?? 0, step: at_step }
+    match (try row.stack.advance(row.state, run.frame)) {
+        .Err(why) => stop.why = cue_stack_refusal(why),
+        .Ok(firing) => {
+            let next = row.clone()
+            next.state = firing.state.clone()
+            if armed { next.targets = row.armed_targets }
+            if next.state.armed.is_none() { next.armed_targets = .None }
+            run.show.cues[index] = next
+            match cue_run_firing(mut run, row.list, firing) {
+                .Ok(_) => return .Ok(cue_plan_of(run, row.list, before)),
+                .Err(failed) => stop = failed,
+            }
+        },
+    }
+    // Leave the step due when other lists used up the frame.
+    if stop.over_budget && before > 0 { return .Err(stop.why) }
+    row.state = row.stack.fail(row.state, due.1, stop.cue, stop.step)
+    if armed { row.armed_targets = .None }
+    let plan = cue_state_plan(original, index, row, run.frame)
+    if stop.over_budget { plan.events.push(.CueBudgetExhausted { list: row.list }) }
+    plan.refusal = .Some(stop.why)
+    .Ok(plan)
+}
+
+/// Plans one cue operation on `frame`; `show` is never changed. A refused GO
+/// is `Err`. A due step that cannot run is `Ok` with `refusal` set: commit
+/// it, so the fault is recorded and the step does not come back.
+/// `selected` is the firing console's input. `used` counts the actions other
+/// lists already ran on this frame.
+pub fn plan_cue(show: ShowState, list: u64, operation: CueOperation, frame: u64,
+    selected: Option<freemix.types.InputId> = .None, used: u64 = 0) -> Result<CuePlan, freemix.command.Rejection> {
+    let run = CueRun { show: show.clone(), commands: [], events: [], frame, selected, used, budget: MAX_AUTOMATION_ACTIONS_PER_TICK }
+    let index = match cue_row(show, list) {
+        .Ok(index) => index,
+        .Err(why) => {
+            if operation is .Reset && show.cue_list_index(list) is .Some(at) && show.cues[at].unavailable == .Some(.InvalidCursor) {
+                return .Ok(cue_state_plan(show, at, cue_fresh_row(show.cues[at], show.frame_rate), frame))
+            }
+            return .Err(why)
+        },
+    }
+    let row = show.cues[index].clone()
+    match operation {
+        .Go { cue } => {
+            cue_run_go(mut run, list, cue)?
+            return .Ok(cue_plan_of(run, list, used))
+        },
+        .Advance => return plan_cue_advance(run, index),
+        .Standby { cue } => match (try row.stack.standby(row.state, cue)) {
+            .Ok(state) => row.state = state,
+            .Err(why) => return .Err(cue_stack_refusal(why)),
+        },
+        .Back => row.state = row.stack.back(row.state),
+        .Skip => row.state = row.stack.skip(row.state),
+        .Stop => {
+            row.state = row.stack.stop(row.state)
+            row.armed_targets = .None
+            cue_drop_held(mut row, true, true)
+        },
+        .Reset => {
+            row.state = row.stack.reset()
+            row.targets = .None
+            row.armed_targets = .None
+            row.held = .None
+        },
+        .Arm { cue, due_frame } => {
+            let .Some(day) = freemix.model.cue_day_frames(show.frame_rate) else {
+                return .Err(reject_invalid("due_frame", "invalid_rate", "the show rate cannot time a cue"))
+            }
+            if due_frame <= frame || due_frame - frame > day {
+                return .Err(reject_invalid("due_frame", "out_of_range", "a GO can be armed from the next frame to 24 hours ahead"))
+            }
+            let targets = cue_bind(show, row, cue, selected)?
+            match (try row.stack.arm(row.state, cue, due_frame)) {
+                .Ok(state) => row.state = state,
+                .Err(why) => return .Err(cue_stack_refusal(why)),
+            }
+            row.armed_targets = targets
+            cue_drop_held(mut row, false, true)
+        },
+    }
+    .Ok(cue_state_plan(show, index, row, frame))
+}
+
+priv fn cue_fresh_row(row: ShowCueList, rate: freemix.types.FrameRate) -> ShowCueList {
+    let .Some(saved) = row.saved.clone() else { return row.clone() }
+    let disabled: Vec<u64> = if row.held is .Some(held) { held.disabled.clone() } else { [] }
+    let stack = cue_sheet_stack(saved, rate, disabled, true)
+    ShowCueList { list: row.list, state: stack.initial_state(), stack, saved: .Some(saved) }
+}
+
+/// Lists with a step due by `frame`, earliest first and each once. A second
+/// timer of the same list waits for the next frame.
+pub fn due_cue_lists(show: ShowState, frame: u64) -> Vec<u64> {
+    let found: Vec<(u64, u64)> = []
+    for row in show.cues {
+        if row.unavailable.is_some() { continue }
+        let .Some(due) = freemix.automation.CueStack.due(row.state) else { continue }
+        if due.0 > frame { continue }
+        found.push((due.0, row.list))
+        let at = found.len() - 1
+        while at > 0 && found[at - 1].0 > found[at].0 {
+            let earlier = found[at]
+            found[at] = found[at - 1]
+            found[at - 1] = earlier
+            at -= 1
+        }
+    }
+    found.map { pair => pair.1 }
+}
+
+/// The next frame any live cue timer needs, for the authority's scheduler.
+pub fn next_cue_frame(show: ShowState) -> Option<u64> {
+    let next: Option<u64> = .None
+    for row in show.cues {
+        if row.unavailable.is_some() { continue }
+        let .Some(due) = freemix.automation.CueStack.due(row.state) else { continue }
+        next = .Some(if next is .Some(n) { std.num.min(n, due.0) } else { due.0 })
+    }
+    next
+}
+
+/// Every action a GO of `cue` could run: its waits, follows and fired cues.
+/// Check permissions against this before a GO, an arm or a confirm.
+pub fn cue_reachable_actions(show: ShowState, list: u64, cue: Option<u64>)
+    -> Result<Vec<freemix.model.CueAction>, freemix.command.Rejection> {
+    let out: Vec<freemix.model.CueAction> = []
+    let seen: Vec<(u64, u64)> = []
+    let open: Vec<(u64, Option<u64>)> = [(list, cue)]
+    let at: u64 = 0
+    while at < open.len() {
+        let next = open[at]
+        at += 1
+        let row = show.cues[cue_row(show, next.0)?].clone()
+        for i in cue_follow_chain(row, next.1) {
+            let id = row.stack.cues[i].id
+            if seen.contains((row.list, id)) { continue }
+            seen.push((row.list, id))
+            let actions = if row.saved is .Some(saved) { saved.cues[i].actions.clone() } else {
+                match cue_model_actions(row.stack.cues[i]) {
+                    .Ok(actions) => actions,
+                    .Err(_) => return .Err(reject_unavailable("cue", "unclassified_action", "cue ${id} has an action without a saved form")),
+                }
+            }
+            for action in actions {
+                if action is .Cue { list: to, cue: fired } { open.push((to, .Some(fired))) }
+                out.push(action.clone())
+            }
+        }
+    }
+    .Ok(out)
+}
+
+// ------------------------------- timers across a restart -------------------------------
+
+/// Starts the timers an earlier run left, with the time they had left
+/// counted from `frame`. Only an operator may ask for this.
+pub fn plan_cue_confirm(show: ShowState, list: u64, frame: u64) -> Result<CuePlan, freemix.command.Rejection> {
+    let index = cue_row(show, list)?
+    let row = show.cues[index].clone()
+    let .Some(held) = row.held.clone() else {
+        return .Err(reject_conflict("list", "nothing_held", "this cue list has no timer to confirm"))
+    }
+    let left = std.num.max(cue_time_left(held.waiting.map { move w => w.due_frame }, held.frame),
+        cue_time_left(held.armed.map { move a => a.due_frame }, held.frame))
+    if left > 18_446_744_073_709_551_615 - frame { return .Err(cue_stack_refusal(.FrameOverflow)) }
+    if held.waiting is .Some(w) {
+        row.state.pending = .Some(freemix.automation.CuePendingStep { cue: w.cue, step: w.action,
+            due_frame: frame + (w.due_frame - held.frame) })
+    }
+    if held.armed is .Some(a) {
+        row.state.armed = .Some(freemix.automation.CueArmedGo { cue: a.cue, due_frame: frame + (a.due_frame - held.frame) })
+        row.armed_targets = a.targets
+    }
+    row.held = .None
+    .Ok(cue_state_plan(show, index, row, frame))
+}
+
+priv fn cue_time_left(due: Option<u64>, frame: u64) -> u64 {
+    if due is .Some(at) && at > frame { at - frame } else { 0 }
+}
+
+/// Puts every live timer on hold, for a host that replayed a journal.
+pub fn hold_cue_timers(mut show: ShowState, frame: u64) {
+    for i in 0..show.cues.len() {
+        let row = show.cues[i].clone()
+        if row.unavailable.is_some() || (row.state.pending.is_none() && row.state.armed.is_none()) { continue }
+        row.held = .Some(cue_row_cursor(row, frame))
+        row.state.pending = .None
+        row.state.armed = .None
+        row.armed_targets = .None
+        show.cues[i] = row
+    }
+}
+
+// ------------------------------- saving -------------------------------
+
+@derive(Eq, Show)
+pub struct CueSheets {
+    pub lists: Vec<freemix.model.CueList>
+    pub cursors: Vec<freemix.model.CueCursor>
+}
+
+/// The project cannot express this list. `cue` is 0 for the list as a whole.
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueSaveIssue {
+    pub list: u64
+    pub cue: u64
+    pub step: u64
+}
+
+/// Only actions with an exact saved equivalent; otherwise the step's index.
+priv fn cue_model_actions(cue: freemix.automation.StackCue) -> Result<Vec<freemix.model.CueAction>, u64> {
+    let out: Vec<freemix.model.CueAction> = []
+    for i in 0..cue.steps.len() {
+        let action: freemix.model.CueAction = match cue.steps[i] {
+            .Wait(frames) => .Wait { frames },
+            .Action(.Program { input }) => .Take { input: .Fixed { input } },
+            .Action(.Transition { kind: .Cut, .. }) => .Cut,
+            // The stack's cue verb always means list 1.
+            .Action(.CueGo { cue: fired }) => .Cue { list: 1, cue: fired.value },
+            _ => return .Err(i),
+        }
+        out.push(action)
+    }
+    .Ok(out)
+}
+
+priv fn cue_row_cursor(row: ShowCueList, frame: u64) -> freemix.model.CueCursor {
+    let waiting: Option<freemix.model.CueCursorWait> = .None
+    let armed: Option<freemix.model.CueCursorArmed> = .None
+    if row.held is .Some(held) {
+        if held.waiting is .Some(w) {
+            waiting = .Some(freemix.model.CueCursorWait { due_frame: frame.saturating_add(cue_time_left(.Some(w.due_frame), held.frame)), ..w })
+        }
+        if held.armed is .Some(a) {
+            armed = .Some(freemix.model.CueCursorArmed { due_frame: frame.saturating_add(cue_time_left(.Some(a.due_frame), held.frame)), ..a })
+        }
+    }
+    if row.state.pending is .Some(p) {
+        waiting = .Some(freemix.model.CueCursorWait { cue: p.cue, action: p.step, due_frame: std.num.max(p.due_frame, frame) })
+    }
+    if row.state.armed is .Some(a) {
+        armed = .Some(freemix.model.CueCursorArmed { cue: a.cue, due_frame: std.num.max(a.due_frame, frame), targets: row.armed_targets })
+    }
+    let disabled: Vec<u64> = []
+    for cue in row.stack.cues { if !cue.enabled { disabled.push(cue.id) } }
+    disabled.sort()
+    freemix.model.CueCursor {
+        list: row.list, frame, standby: row.state.standby, live: row.state.live, played: row.state.played.clone(), disabled,
+        waiting, armed, targets: row.targets,
+        fault: if row.state.fault is .Some(f) { .Some(freemix.model.CueCursorFault { cue: f.cue, action: f.step }) } else { .None },
+    }
+}
+
+/// The saved form of every list and where it stands at `frame`. Restored
+/// lists come back word for word, unavailable ones with their old cursor.
+/// Fails rather than drop or change an action the project cannot hold.
+pub fn saved_cue_sheets(show: ShowState, frame: u64) -> Result<CueSheets, CueSaveIssue> {
+    let out = CueSheets { lists: [], cursors: [] }
+    for row in show.cues {
+        if row.saved is .Some(saved) { out.lists.push(saved.clone()) } else {
+            let list = freemix.model.CueList { id: row.list, name: "Cue List ${row.list}", cues: [] }
+            for cue in row.stack.cues {
+                let name = if freemix.model.cue_name_is_valid(cue.label) { cue.label.clone() } else { "Cue ${cue.id}" }
+                match cue_model_actions(cue) {
+                    .Ok(actions) => list.cues.push(freemix.model.Cue { id: cue.id, name, actions, auto_follow: cue.auto_follow }),
+                    .Err(step) => return .Err(CueSaveIssue { list: row.list, cue: cue.id, step }),
+                }
+            }
+            out.lists.push(list)
+        }
+        if row.unavailable.is_some() {
+            if row.held is .Some(cursor) { out.cursors.push(cursor.clone()) }
+            continue
+        }
+        let cursor = cue_row_cursor(row, frame)
+        let idle = freemix.model.CueCursor { list: row.list, frame, standby: row.stack.initial_state().standby }
+        if cursor != idle { out.cursors.push(cursor) }
+    }
+    for i in 0..out.lists.len() {
+        if show.cues[i].unavailable != .Some(.InvalidList) && (try freemix.model.validate_cue_lists([out.lists[i].clone()])).is_err() {
+            return .Err(CueSaveIssue { list: out.lists[i].id, cue: 0, step: 0 })
+        }
+    }
+    .Ok(out)
+}

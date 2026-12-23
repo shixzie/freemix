@@ -1,0 +1,94 @@
+namespace freemix.model
+
+// Where each cue list stood when the project was saved (RC-017). The list
+// itself stays in `Project.cue_lists`; a list at its start has no cursor.
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueCursorWait {
+    pub cue: u64
+    /// First action that still has to run.
+    pub action: u64
+    pub due_frame: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueCursorArmed {
+    pub cue: u64
+    pub due_frame: u64
+    pub targets: Option<TargetBindings> = .None
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueCursorFault {
+    pub cue: u64
+    pub action: u64
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueCursor {
+    pub list: u64
+    /// Engine frame the due frames are counted from.
+    pub frame: u64 = 0
+    pub standby: Option<u64> = .None
+    pub live: Option<u64> = .None
+    pub played: Vec<u64> = []
+    @std.Json(omit_empty: true) pub disabled: Vec<u64> = []
+    pub waiting: Option<CueCursorWait> = .None
+    pub armed: Option<CueCursorArmed> = .None
+    pub fault: Option<CueCursorFault> = .None
+    /// Inputs the current run bound at GO.
+    pub targets: Option<TargetBindings> = .None
+}
+
+/// Rates far outside video stay out of the frame arithmetic below.
+priv fn cue_rate_fits(rate: freemix.types.FrameRate) -> bool {
+    rate.num != 0 && rate.den != 0 && rate.num <= 1_000_000_000 && rate.den <= 1_000_000_000
+}
+
+/// Whole frames that last at least `millis`, and never fewer than one.
+pub fn cue_delay_frames(millis: u32, rate: freemix.types.FrameRate) -> Option<u32> {
+    if !cue_rate_fits(rate) { return .None }
+    let ticks = millis.to_u64() * rate.num
+    let unit = rate.den * 1_000
+    let frames = ticks / unit + (if ticks % unit == 0 { 0u64 } else { 1u64 })
+    if frames > 4_294_967_295 { return .None }
+    .Some(std.num.max(frames, 1).to_u32())
+}
+
+/// Frames in 24 hours, the furthest ahead a cue may be due.
+pub fn cue_day_frames(rate: freemix.types.FrameRate) -> Option<u64> {
+    if !cue_rate_fits(rate) { return .None }
+    .Some((86_400 * rate.num + rate.den - 1) / rate.den)
+}
+
+/// Whether this cursor can belong to `list` at `rate`.
+pub fn CueCursor.fits(cursor: CueCursor, list: CueList, rate: freemix.types.FrameRate) -> bool {
+    let .Some(day) = cue_day_frames(rate) else { return false }
+    if cursor.list != list.id { return false }
+    for id in [cursor.standby, cursor.live] {
+        if id is .Some(cue) && list.position(cue).is_none() { return false }
+    }
+    if cursor.played.len() > list.cues.len() || cursor.disabled.len() > list.cues.len() { return false }
+    for i in 0..cursor.played.len() {
+        if list.position(cursor.played[i]).is_none() || (i > 0 && cursor.played[i - 1] >= cursor.played[i]) { return false }
+    }
+    for i in 0..cursor.disabled.len() {
+        if list.position(cursor.disabled[i]).is_none() || (i > 0 && cursor.disabled[i - 1] >= cursor.disabled[i]) { return false }
+    }
+    if cursor.standby is .Some(cue) && cursor.disabled.contains(cue) { return false }
+    if cursor.waiting is .Some(wait) {
+        let .Some(cue) = list.cue(wait.cue) else { return false }
+        if wait.action == 0 || wait.action > cue.actions.len() { return false }
+        let timed = match cue.actions[wait.action - 1] { .Wait { .. } | .Delay { .. } => true, _ => false }
+        if !timed || wait.due_frame < cursor.frame || wait.due_frame - cursor.frame > day { return false }
+    }
+    if cursor.armed is .Some(armed) {
+        if list.position(armed.cue).is_none() || cursor.disabled.contains(armed.cue) { return false }
+        if armed.due_frame < cursor.frame || armed.due_frame - cursor.frame > day { return false }
+    }
+    if cursor.fault is .Some(fault) {
+        let .Some(cue) = list.cue(fault.cue) else { return false }
+        if fault.action > cue.actions.len() { return false }
+    }
+    true
+}

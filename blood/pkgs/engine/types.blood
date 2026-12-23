@@ -350,6 +350,16 @@ pub struct ShowCueList {
     pub list: u64
     pub stack: freemix.automation.CueStack
     pub state: freemix.automation.CueStackState
+    /// The project's own definition. Its actions run only through `plan_cue`;
+    /// the stack holds placeholders for them. Lists set by command have none.
+    pub saved: Option<freemix.model.CueList> = .None
+    /// Why nothing in this list may run.
+    pub unavailable: Option<CueUnavailable> = .None
+    /// Timers of an earlier run. They start only when an operator confirms.
+    pub held: Option<freemix.model.CueCursor> = .None
+    /// Inputs bound by the last GO, and by the armed GO.
+    pub targets: Option<freemix.model.TargetBindings> = .None
+    pub armed_targets: Option<freemix.model.TargetBindings> = .None
 }
 
 /// A user script definition.

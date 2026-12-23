@@ -172,6 +172,8 @@ pub struct Project {
     pub locked_inputs: Vec<freemix.types.InputId> = []
     pub playlist: Playlist = default_playlist()
     pub cue_lists: Vec<CueList> = []
+    /// Run state of lists that are not at their start.
+    @std.Json(omit_empty: true) pub cue_cursors: Vec<CueCursor> = []
     pub scripts: Vec<Script> = []
     pub script_run: ScriptRunState = default_script_run_state()
     pub shortcuts: Vec<Shortcut> = []

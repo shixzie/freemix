@@ -460,6 +460,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         next_edit: 1
         action_budget_used: 0
     }
+    show.cues = restore_cue_sheets(show, project.cue_lists, project.cue_cursors)
     if !air_sources_open(show) { fail EngineLoadError.SwitcherRefused { token: "input_closed" } }
     move show
 }
