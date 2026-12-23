@@ -14,6 +14,7 @@ pub struct Config {
     pub ports: Ports = Ports {}
     /// All local processes can act as this caller over vMix TCP. HTTP
     /// instead authenticates each request using Authorization: Bearer.
+    /// Never an Admin, which no unauthenticated connection may be.
     pub trusted_vmix: Option<freemix.ingress.CallerContext> = .None
     pub max_connections: u64 = 32
     pub max_pending_bytes: u64 = 4_194_304
@@ -195,12 +196,29 @@ priv fn mount(mut s: LoopState, kind: Kind, requested: Option<u16>) -> Option<u1
     .Some(actual)
 }
 
+priv fn vmix_trust(config: Config) -> bool {
+    match config.trusted_vmix {
+        .Some(caller) => caller.role != .Admin,
+        .None => false,
+    }
+}
+
+/// vMix clients prove no identity and may stay subscribed forever, so beside
+/// other listeners they can take only half of the connections.
+priv fn admits(s: LoopState, kind: Kind, config: Config) -> bool {
+    if s.peers.len() >= config.max_connections { return false }
+    if kind != .Vmix || s.listeners.len() == 1 { return true }
+    let open: u64 = 0
+    for peer in s.peers { if peer.kind == .Vmix { open += 1 } }
+    open < std.num.max(config.max_connections / 2, 1u64)
+}
+
 priv fn open_all(mut s: LoopState, config: Config) -> Ports needs { std.sys.Net } fails { OpenError } {
     if s.listeners.len() > 0 { return s.ports }
     let p = config.ports
     if p == (Ports {}) || config.max_connections == 0 || config.max_connections > 256
         || config.max_pending_bytes == 0 || config.max_pending_bytes > 16_777_216
-        || (p.vmix_tcp is .Some(_) && config.trusted_vmix is .None) {
+        || (p.vmix_tcp is .Some(_) && !vmix_trust(config)) {
         fail OpenError.InvalidConfig
     }
     try {
@@ -235,10 +253,10 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     for listener in s.listeners {
         for _ in 0..4 {
             let .Some(raw) = accept_socket(listener.raw) else { break }
-            if s.peers.len() >= config.max_connections {
-                close_socket(raw)
-            } else {
+            if admits(s, listener.kind, config) {
                 s.peers.push(new_peer(raw, listener.kind, config.max_pending_bytes, now))
+            } else {
+                close_socket(raw)
             }
         }
     }
@@ -255,8 +273,9 @@ priv fn poll_all(mut s: LoopState, config: Config, now: u64) -> u64 needs {
     for web in mut s.webs { receive_web(mut web, now) }
     let kept: Vec<Peer> = []
     let cache = PageCache { after: 0, page: .None }
+    let shared = VmixShared { state: .None }
     while s.peers.try_remove(0) is .Some(peer) {
-        if !peer.drop_now && publish(mut peer, now, mut cache) && flush(mut peer, now) {
+        if !peer.drop_now && publish(mut peer, now, mut cache, mut shared) && flush(mut peer, now) {
             kept.push(peer)
         } else {
             release(peer, peer.reason)

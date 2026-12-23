@@ -45,13 +45,34 @@ priv fn vmix_input(
     }
 }
 
-priv fn vmix_events(mut peer: Peer, now: u64) -> bool needs { freemix.ingress.Authority } {
+/// The state every subscriber sees in one poll, read once for all of them.
+priv struct VmixShared {
+    state: Option<freemix.api.VmixCompatState>
+}
+
+/// At most one batch of events waits for a client. Until it is sent, later
+/// changes merge into the next one, so a slow client skips intermediate
+/// states but never ends on an old one.
+priv fn vmix_events(mut peer: Peer, now: u64, mut shared: VmixShared) -> bool needs { freemix.ingress.Authority } {
     if !peer.vmix.is_subscribed(.Tally) && !peer.vmix.is_subscribed(.Acts) { return true }
-    let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return false }
-    let events = peer.vmix.events(freemix.api.snapshot_compat_state(snapshot))
+    if peer.tx.sent_bytes_total < peer.events_end { return true }
+    if shared.state is .None {
+        let .Ok(snapshot) = (try freemix.ingress.Authority.snapshot()) else { return false }
+        shared.state = .Some(freemix.api.snapshot_compat_state(snapshot))
+    }
+    let .Some(state) = shared.state else { return false }
+    let next = peer.vmix.clone()
+    let events = next.events(state)
+    if events.len() == 0 { return true }
+    let size: u64 = 0
+    for line in events { size += line.len() }
+    // Replies go first. The changes stay due while these leave no room.
+    if !peer.tx.is_empty() && size > peer.limit.saturating_sub(peer.tx.pending_len()) { return true }
+    peer.vmix = next
     for line in events {
         if !queue(mut peer, line, now) { return false }
     }
+    peer.events_end = peer.tx.queued_bytes_total
     true
 }
 

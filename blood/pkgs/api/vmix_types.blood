@@ -107,6 +107,15 @@ pub fn VmixStateError.text(error: VmixStateError) -> str {
     }
 }
 
+/// The buses of one mix after the main one, numbered 2 to 16 as in the vMix
+/// document. A bus that shows another mix instead of an input is empty here.
+@derive(Copy, Eq, Show)
+pub struct VmixCompatMix {
+    pub number: u8,
+    pub program: Option<freemix.protocol.WireInputId>,
+    pub preview: Option<freemix.protocol.WireInputId>,
+}
+
 /// Point-in-time state used for command resolution, XML, and tally rendering.
 @derive(Eq, Show)
 pub struct VmixCompatState {
@@ -121,6 +130,11 @@ pub struct VmixCompatState {
     pub streaming: bool,
     pub transition_millis: u32,
     pub transition_effect: freemix.protocol.TransitionFavoriteEffect,
+    pub fade_to_black: bool = false,
+    pub mixes: Vec<VmixCompatMix> = [],
+    /// Inputs visible in Program besides `active` and the overlays: both
+    /// sides of a running transition, and overlays still fading out.
+    pub on_air: Vec<freemix.protocol.WireInputId> = [],
 }
 
 pub fn VmixCompatState.empty_channels() -> Vec<Option<freemix.protocol.WireInputId>> {
@@ -271,7 +285,7 @@ pub fn VmixCompatState.set_output(
 pub fn VmixCompatState.tally(this: VmixCompatState) -> str {
     let out = ""
     for input in this.inputs {
-        let on_program = input.id == this.active
+        let on_program = input.id == this.active || this.on_air.contains(input.id)
         if !on_program {
             for overlay in this.overlays {
                 if overlay is .Some(id) && id == input.id {

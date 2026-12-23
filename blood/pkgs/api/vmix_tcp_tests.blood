@@ -215,9 +215,10 @@ test "vMix TCP function errors answer immediately" {
     assert response.len() == "FUNCTION ER ".len() + MAX_TCP_MESSAGE_BYTES + 2
 }
 
-test "vMix TCP ACTS queries resolve inputs and report values" {
+test "vmix subscriptions: ACTS queries resolve inputs and report values" {
     let state = tcp_fixture_state()?
     state.recording = true
+    state.mixes = [VmixCompatMix { number: 3, program: .Some(tcp_id(4)), preview: .None }].to_vec()
     let session = VmixTcpSession.new()
     for (request, expected) in [
         ("ACTS Input 1", "ACTS OK Input 1 1\r\n"),
@@ -230,7 +231,17 @@ test "vMix TCP ACTS queries resolve inputs and report values" {
         ("ACTS Overlay8 00000000-0000-0000-0000-000000000004", "ACTS OK Overlay8 4 0\r\n"),
         ("ACTS Recording", "ACTS OK Recording 1\r\n"),
         ("ACTS Streaming", "ACTS OK Streaming 0\r\n"),
-        ("ACTS Input", "ACTS ER Missing input\r\n"),
+        ("ACTS FadeToBlack", "ACTS OK FadeToBlack 0\r\n"),
+        ("ACTS Input", "ACTS OK Input 1 1\r\n"),
+        ("ACTS InputPreview", "ACTS OK InputPreview 2 1\r\n"),
+        ("ACTS Overlay1", "ACTS OK Overlay1 3 1\r\n"),
+        ("ACTS Overlay2", "ACTS ER No Input\r\n"),
+        ("ACTS InputMix3", "ACTS OK InputMix3 4 1\r\n"),
+        ("ACTS InputMix3 1", "ACTS OK InputMix3 1 0\r\n"),
+        ("ACTS InputPreviewMix3", "ACTS ER No Input\r\n"),
+        ("ACTS InputMix2", "ACTS ER No Input\r\n"),
+        ("ACTS InputMix1", "ACTS ER Unknown activator\r\n"),
+        ("ACTS InputMix17", "ACTS ER Unknown activator\r\n"),
         ("ACTS Input 9", "ACTS ER input not found: 9\r\n"),
         ("ACTS Recording 1", "ACTS ER Activator takes no input\r\n"),
         ("ACTS Overlay9 1", "ACTS ER Unknown activator\r\n"),
@@ -240,26 +251,86 @@ test "vMix TCP ACTS queries resolve inputs and report values" {
     }
 }
 
-test "vMix TCP subscriptions are idempotent and emit only changes" {
+test "vmix subscriptions: tally opens with the current state, merges changes and stops" {
     let state = tcp_fixture_state()?
     let session = VmixTcpSession.new()
     assert session.events(state).len() == 0
     assert tcp_line(mut session, "SUBSCRIBE TALLY", state) == "SUBSCRIBE OK TALLY\r\n"
     assert session.is_subscribed(VmixSubscriptionTopic.Tally)
     assert !session.is_subscribed(VmixSubscriptionTopic.Acts)
+    assert session.events(state) == ["TALLY OK 1210\r\n"].to_vec()
     assert session.events(state).len() == 0
     state.active = tcp_id(2)
     state.preview = tcp_id(4)
     assert tcp_line(mut session, "subscribe tally", state) == "SUBSCRIBE OK TALLY\r\n"
     assert session.events(state) == ["TALLY OK 0112\r\n"].to_vec()
+    // There and back between two calls is no change at all.
+    state.active = tcp_id(1)
+    state.active = tcp_id(2)
     assert session.events(state).len() == 0
     assert tcp_line(mut session, "UNSUBSCRIBE TALLY", state) == "UNSUBSCRIBE OK TALLY\r\n"
     assert tcp_line(mut session, "UNSUBSCRIBE TALLY", state) == "UNSUBSCRIBE OK TALLY\r\n"
     state.active = tcp_id(1)
     assert session.events(state).len() == 0
+    let _ = tcp_line(mut session, "SUBSCRIBE TALLY", state)
+    assert session.events(state) == ["TALLY OK 1012\r\n"].to_vec()
 }
 
-test "vMix TCP ACTS events have deterministic order" {
+test "vmix subscriptions: other mixes and fade to black have activators of their own" {
+    let state = tcp_fixture_state()?
+    let session = VmixTcpSession.new()
+    state.mixes = [VmixCompatMix { number: 2, program: .Some(tcp_id(1)), preview: .Some(tcp_id(3)) }].to_vec()
+    let _ = tcp_line(mut session, "SUBSCRIBE ACTS", state)
+    let _ = tcp_line(mut session, "SUBSCRIBE TALLY", state)
+    let _ = session.events(state)
+    state.mixes[0] = VmixCompatMix { number: 2, program: .Some(tcp_id(3)), preview: .Some(tcp_id(1)) }
+    state.fade_to_black = true
+    // The tally belongs to the main mix alone.
+    assert session.events(state) == [
+        "ACTS OK InputMix2 1 0\r\n",
+        "ACTS OK InputMix2 3 1\r\n",
+        "ACTS OK InputPreviewMix2 3 0\r\n",
+        "ACTS OK InputPreviewMix2 1 1\r\n",
+        "ACTS OK FadeToBlack 1\r\n",
+    ].to_vec()
+    state.mixes = []
+    assert session.events(state) == [
+        "ACTS OK InputMix2 3 0\r\n",
+        "ACTS OK InputPreviewMix2 1 0\r\n",
+    ].to_vec()
+}
+
+test "vmix subscriptions: a snapshot maps every input that is still or already on air" {
+    let snapshot = api_snapshot(1)
+    assert snapshot_compat_state(snapshot).tally() == "120"
+    snapshot.desired_program = api_id(3)
+    snapshot.transition_duration_frames = 10
+    assert snapshot_compat_state(snapshot).tally() == "121"
+    snapshot.transition_elapsed_frames = 10
+    assert snapshot_compat_state(snapshot).tally() == "120"
+    snapshot.overlays = freemix.protocol.OverlayStatus.empty_channels()
+    snapshot.overlays[1].source = .Some(api_id(3))
+    assert snapshot_compat_state(snapshot).tally() == "120"
+    snapshot.overlays[1].opacity = 40
+    let fading = snapshot_compat_state(snapshot)
+    assert fading.tally() == "121" && fading.overlays[1] is .None
+    snapshot.overlays[1].opacity = 0
+    snapshot.realized_manual_transition = .Active { state: freemix.protocol.ManualTransitionState {
+        kind: .Fade, from: api_id(1), to: api_id(2),
+        interval_start: freemix.protocol.ManualTransitionPosition.start(),
+        position: freemix.protocol.ManualTransitionPosition.start(),
+    } }
+    snapshot.realized_fade_to_black.target_active = true
+    let two = freemix.protocol.WireMixNumber { number: 2 }
+    snapshot.secondary_mix_states = [freemix.protocol.WireSecondaryMixState {
+        number: two, program: .Some(.Input(api_id(3))), preview: .Some(.Mix(two)),
+    }].to_vec()
+    let state = snapshot_compat_state(snapshot)
+    assert state.tally() == "110" && state.fade_to_black
+    assert state.mixes == [VmixCompatMix { number: 2, program: .Some(api_id(3)), preview: .None }].to_vec()
+}
+
+test "vmix subscriptions: ACTS events have deterministic order" {
     let state = tcp_fixture_state()?
     let session = VmixTcpSession.new()
     assert tcp_line(mut session, "SUBSCRIBE ACTS", state) == "SUBSCRIBE OK ACTS\r\n"
@@ -325,7 +396,7 @@ test "vMix TCP XMLTEXT responses stay single line" {
     assert tcp_line(mut session, "XMLTEXT //input[1]/@title", state) == "XMLTEXT OK Camera 1\r\n"
 }
 
-test "vMix TCP hub bounds sessions and fans out in id order" {
+test "vmix subscriptions: hub bounds sessions and fans out in id order" {
     let state = tcp_fixture_state()?
     let hub = VmixTcpHub.new()
     assert hub.is_empty()
@@ -356,6 +427,11 @@ test "vMix TCP hub bounds sessions and fans out in id order" {
     match hub.session(b) {
         .Some(session) => assert !session.is_subscribed(VmixSubscriptionTopic.Tally) && !session.is_subscribed(VmixSubscriptionTopic.Acts),
         .None => assert false,
+    }
+    let opening = hub.publish(state)
+    assert opening.len() == 3u64
+    for (i, id) in [(0u64, a), (1, c), (2, late)] {
+        assert opening[i] == VmixTcpEvent { session: id, payload: "TALLY OK 1210\r\n" }
     }
     assert hub.publish(state).len() == 0
     state.recording = true

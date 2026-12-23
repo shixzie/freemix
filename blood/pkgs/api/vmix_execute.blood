@@ -24,6 +24,14 @@ pub fn snapshot_compat_state(snapshot: freemix.protocol.SnapshotMessage) -> Vmix
             if overlay.active { overlays[channel - 1] = overlay.source }
         }
     }
+    let mixes: Vec<VmixCompatMix> = []
+    for bank in snapshot.secondary_mix_states {
+        mixes.push(VmixCompatMix {
+            number: bank.number.number,
+            program: vmix_mix_input(bank.program),
+            preview: vmix_mix_input(bank.preview),
+        })
+    }
     VmixCompatState {
         version: VMIX_COMPAT_VERSION.clone(),
         inputs,
@@ -36,7 +44,37 @@ pub fn snapshot_compat_state(snapshot: freemix.protocol.SnapshotMessage) -> Vmix
         streaming,
         transition_millis: DEFAULT_TRANSITION_MILLIS,
         transition_effect: freemix.protocol.TransitionFavoriteEffect.Mix(freemix.protocol.AutoTransitionKind.Fade),
+        fade_to_black: snapshot.realized_fade_to_black.target_active,
+        mixes,
+        on_air: snapshot_blended_inputs(snapshot),
     }
+}
+
+priv fn vmix_mix_input(source: Option<freemix.protocol.WireSecondaryMixSource>) -> Option<freemix.protocol.WireInputId> {
+    match source {
+        .Some(.Input(id)) => .Some(id),
+        _ => .None,
+    }
+}
+
+/// A camera is live from the first frame of the transition that brings it
+/// in, and until its overlay has completely faded out.
+priv fn snapshot_blended_inputs(snapshot: freemix.protocol.SnapshotMessage) -> Vec<freemix.protocol.WireInputId> {
+    let out: Vec<freemix.protocol.WireInputId> = []
+    if snapshot.transition_elapsed_frames < snapshot.transition_duration_frames {
+        out.push(snapshot.desired_program)
+    }
+    match snapshot.realized_manual_transition {
+        .Active { state } => {
+            out.push(state.from)
+            out.push(state.to)
+        }
+        .Inactive => (),
+    }
+    for overlay in snapshot.overlays {
+        if !overlay.active && overlay.opacity > 0u8 && overlay.source is .Some(id) { out.push(id) }
+    }
+    out
 }
 
 priv fn snapshot_any_recording(snapshot: freemix.protocol.SnapshotMessage) -> bool {

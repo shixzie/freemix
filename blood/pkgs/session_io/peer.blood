@@ -15,6 +15,8 @@ priv struct Peer {
     tx: freemix.transport.TcpOutboundBuffer
     link: Option<ControlLink>
     vmix: freemix.api.VmixTcpSession
+    /// Position in `tx` behind the last subscription events.
+    events_end: u64 = 0
     closing: bool
     drop_now: bool
     reason: freemix.server.CloseReason
@@ -97,10 +99,10 @@ priv fn receive(mut peer: Peer, config: Config, mut sequence: u64, now: u64) -> 
     true
 }
 
-priv fn publish(mut peer: Peer, now: u64, mut cache: PageCache) -> bool
+priv fn publish(mut peer: Peer, now: u64, mut cache: PageCache, mut shared: VmixShared) -> bool
     needs { freemix.server.SessionServer, freemix.ingress.Authority } {
     if peer.closing { return true }
-    if peer.kind == .Vmix { return vmix_events(mut peer, now) }
+    if peer.kind == .Vmix { return vmix_events(mut peer, now, mut shared) }
     let lines: Vec<str> = []
     let .Some(link) = std.mem.replace<Option<ControlLink>>(mut peer.link, .None) else { return true }
     let live = pull(mut link, mut lines, now, mut cache)

@@ -1,0 +1,305 @@
+namespace freemix.session_io
+
+// Listeners are numbered from here in the order they open, connections from
+// VW_FIRST in the order they dial.
+priv const VW_LISTENER: i32 = 10
+priv const VW_FIRST: i32 = 100
+
+priv struct VwLine {
+    listener: i32
+    accepted: bool = false
+    closed: bool = false
+    inbound: std.bytes.Bytes
+    outbound: std.bytes.Bytes
+    /// Bytes the client still takes. None is no limit.
+    window: Option<u64> = .None
+}
+
+priv struct VwState {
+    listeners: i32
+    lines: Vec<VwLine>
+}
+
+/// Loopback connections in memory. Tests act as the clients.
+priv shareable service VwWire {
+    fn listen() -> i32
+    fn accept(listener: i32) -> Option<i32>
+    fn read(raw: i32, max: u64) -> Vec<u8>
+    fn write(raw: i32, bytes: [u8]) -> u64
+    fn close(raw: i32)
+    fn dial(listener: i32) -> i32
+    fn say(raw: i32, text: str)
+    fn taken(raw: i32) -> Vec<u8>
+    fn window(raw: i32, bytes: Option<u64>)
+    fn closed(raw: i32) -> bool
+}
+
+priv fn vw_index(raw: i32) -> u64 { (raw - VW_FIRST).to_u64() }
+
+priv fn vw_empty() -> VwState { VwState { listeners: 0, lines: [] } }
+
+priv fn vw_listen(mut s: VwState) -> i32 {
+    s.listeners += 1
+    VW_LISTENER + s.listeners - 1
+}
+
+priv fn vw_accept(mut s: VwState, listener: i32) -> Option<i32> {
+    for i in 0..s.lines.len() {
+        if s.lines[i].listener == listener && !s.lines[i].accepted {
+            s.lines[i].accepted = true
+            return .Some(VW_FIRST + i.to_i32())
+        }
+    }
+    .None
+}
+
+priv fn vw_read(mut s: VwState, raw: i32, max: u64) -> Vec<u8> {
+    let i = vw_index(raw)
+    let n = std.num.min(max, s.lines[i].inbound.len())
+    let out = s.lines[i].inbound.view_range(0, n).to_vec()
+    s.lines[i].inbound.consume(n)
+    out
+}
+
+priv fn vw_write(mut s: VwState, raw: i32, bytes: [u8]) -> u64 {
+    let i = vw_index(raw)
+    let n = bytes.len()
+    if s.lines[i].window is .Some(room) {
+        n = std.num.min(n, room)
+        s.lines[i].window = .Some(room - n)
+    }
+    s.lines[i].outbound.push_bytes(bytes[0..n])
+    n
+}
+
+priv fn vw_close(mut s: VwState, raw: i32) {
+    if raw >= VW_FIRST { s.lines[vw_index(raw)].closed = true }
+}
+
+priv fn vw_dial(mut s: VwState, listener: i32) -> i32 {
+    s.lines.push(VwLine { listener, inbound: std.bytes.Bytes.new(), outbound: std.bytes.Bytes.new() })
+    VW_FIRST + s.lines.len().to_i32() - 1
+}
+
+priv fn vw_say(mut s: VwState, raw: i32, text: str) { s.lines[vw_index(raw)].inbound.push_str(text) }
+
+priv fn vw_taken(mut s: VwState, raw: i32) -> Vec<u8> {
+    let i = vw_index(raw)
+    let out = s.lines[i].outbound.view_of().to_vec()
+    s.lines[i].outbound.clear()
+    out
+}
+
+/// Everything the client received since the last call.
+priv fn vw_text(raw: i32) -> str needs { VwWire } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(VwWire.taken(raw))
+    let text: str = match (try bytes.to_str()) {
+        .Ok(value) => value,
+        .Err(_) => "not UTF-8",
+    }
+    text
+}
+
+priv fn vw_window(mut s: VwState, raw: i32, bytes: Option<u64>) { s.lines[vw_index(raw)].window = bytes }
+
+priv fn vw_closed(s: VwState, raw: i32) -> bool { s.lines[vw_index(raw)].closed }
+
+priv layer VwMemory: VwWire {
+    let state: std.sync.Mutex<VwState> = std.sync.Mutex.new(vw_empty())
+    fn listen() -> i32 { state.with { mut s => vw_listen(mut s) } }
+    fn accept(listener: i32) -> Option<i32> { state.with { mut s => vw_accept(mut s, listener) } }
+    fn read(raw: i32, max: u64) -> Vec<u8> { state.with { mut s => vw_read(mut s, raw, max) } }
+    fn write(raw: i32, bytes: [u8]) -> u64 { state.with { mut s => vw_write(mut s, raw, bytes) } }
+    fn close(raw: i32) { state.with { mut s => vw_close(mut s, raw) } }
+    fn dial(listener: i32) -> i32 { state.with { mut s => vw_dial(mut s, listener) } }
+    fn say(raw: i32, text: str) { state.with { mut s => vw_say(mut s, raw, text) } }
+    fn taken(raw: i32) -> Vec<u8> { state.with { mut s => vw_taken(mut s, raw) } }
+    fn window(raw: i32, bytes: Option<u64>) { state.with { mut s => vw_window(mut s, raw, bytes) } }
+    fn closed(raw: i32) -> bool { state.with { mut s => vw_closed(s, raw) } }
+}
+
+priv layer VwNet: std.sys.Net needs { VwWire } {
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(VwWire.listen()) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let .Some(raw) = VwWire.accept(listener.borrow().raw_fd()) else { fail blocked() }
+        std.os.from_raw(raw)
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail refused() }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } { fail refused() }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } { fail refused() }
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } { () }
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 8099 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail refused() }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let n = VwWire.write(fd.borrow().raw_fd(), tx.view_range(from, tx.len()))
+        if n == 0 { fail blocked() }
+        n
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail refused() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 fails { std.sys.IoError } {
+        let got = VwWire.read(fd.borrow().raw_fd(), max)
+        if got.len() == 0 { fail blocked() }
+        into.push_bytes(got)
+        got.len()
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } { () }
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } { fail refused() }
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, _bytes: [u8]) -> u64 fails { std.sys.IoError } { fail refused() }
+    fn recv_from(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } { fail refused() }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { VwWire.close(std.os.into_raw(move fd)) }
+}
+
+/// The demo show has four inputs, 1 on Program and 2 on Preview.
+priv bundle VmixRig = { VwMemory, VwNet, std.sys.MemFs, freemix.control.ControlMemoryRig }
+
+priv fn vmix_config(role: freemix.protocol.Role) -> Config {
+    Config { ports: Ports { vmix_tcp: .Some(0) }, trusted_vmix: .Some(caller(role)) }
+}
+
+priv fn take_cut(id: str) needs { freemix.ingress.Authority } fails { freemix.api.ApiError } {
+    let _ = freemix.api.submit_api_command(caller(.Operator), .Cut, id, .None)?
+}
+
+test "vmix subscriptions: one connection keeps receiving its own topics until it unsubscribes" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+        let _ = SessionIo.open()?
+        let desk = VwWire.dial(VW_LISTENER)
+        let panel = VwWire.dial(VW_LISTENER)
+        VwWire.say(desk, "SUBSCRIBE TALLY\r\nSUBSCRIBE ACTS\r\n")
+        assert SessionIo.poll_once(0) == 2
+        assert vw_text(desk) == "SUBSCRIBE OK TALLY\r\nSUBSCRIBE OK ACTS\r\nTALLY OK 1200\r\n"
+        // Neither silence nor an unchanged show ends or repeats anything.
+        assert SessionIo.poll_once(3_600_000) == 2 && vw_text(desk) == ""
+
+        let now: u64 = 3_600_001
+        VwWire.say(panel, "FUNCTION Cut\r\n")
+        let _ = SessionIo.poll_once(now)
+        assert vw_text(panel) == "FUNCTION OK Completed\r\n"
+        assert vw_text(desk) == "TALLY OK 2100\r\nACTS OK Input 1 0\r\nACTS OK Input 2 1\r\nACTS OK InputPreview 2 0\r\nACTS OK InputPreview 1 1\r\n"
+
+        // Two cuts in one poll end where they began.
+        VwWire.say(panel, "FUNCTION Cut\r\nFUNCTION Cut\r\n")
+        let _ = SessionIo.poll_once(now)
+        assert vw_text(desk) == ""
+
+        // A request may arrive in pieces.
+        VwWire.say(desk, "UNSUBSCRIBE TA")
+        let _ = SessionIo.poll_once(now)
+        VwWire.say(desk, "LLY\r\n")
+        VwWire.say(panel, "FUNCTION Cut\r\n")
+        let _ = SessionIo.poll_once(now)
+        assert vw_text(desk) == "UNSUBSCRIBE OK TALLY\r\nACTS OK Input 2 0\r\nACTS OK Input 1 1\r\nACTS OK InputPreview 1 0\r\nACTS OK InputPreview 2 1\r\n"
+        VwWire.say(desk, "UNSUBSCRIBE ACTS\r\n")
+        VwWire.say(panel, "FUNCTION Cut\r\n")
+        let _ = SessionIo.poll_once(now)
+        assert vw_text(desk) == "UNSUBSCRIBE OK ACTS\r\n"
+
+        VwWire.say(desk, "SUBSCRIBE TALLY\r\nQUIT\r\nFUNCTION Cut\r\n")
+        assert SessionIo.poll_once(now) == 1
+        assert vw_text(desk) == "SUBSCRIBE OK TALLY\r\nQUIT OK Bye\r\n" && VwWire.closed(desk)
+        assert freemix.ingress.Authority.snapshot()?.revision == 5 && !VwWire.closed(panel)
+        SessionIo.close()
+        assert VwWire.closed(panel)
+    }
+}
+
+test "vmix subscriptions: a slow client gets whole lines, the latest state, and is dropped once stuck" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+        let _ = SessionIo.open()?
+        let slow = VwWire.dial(VW_LISTENER)
+        let quick = VwWire.dial(VW_LISTENER)
+        for raw in [slow, quick] { VwWire.say(raw, "SUBSCRIBE TALLY\r\n") }
+        let _ = SessionIo.poll_once(0)
+        for raw in [slow, quick] { assert vw_text(raw) == "SUBSCRIBE OK TALLY\r\nTALLY OK 1200\r\n" }
+        VwWire.window(slow, .Some(5))
+        for i in 0..4 {
+            take_cut("slow-${i}")?
+            let _ = SessionIo.poll_once(i + 1)
+        }
+        assert vw_text(quick) == "TALLY OK 2100\r\nTALLY OK 1200\r\nTALLY OK 2100\r\nTALLY OK 1200\r\n"
+        // A reply still lands between lines, never inside one.
+        VwWire.say(slow, "VERSION\r\n")
+        let _ = SessionIo.poll_once(5)
+        VwWire.window(slow, .None)
+        for _ in 0..3 { let _ = SessionIo.poll_once(6) }
+        assert vw_text(slow) == "TALLY OK 2100\r\nVERSION OK ${freemix.api.VMIX_COMPAT_VERSION}\r\nTALLY OK 1200\r\n"
+
+        VwWire.window(slow, .Some(0))
+        take_cut("stuck")?
+        assert SessionIo.poll_once(100) == 2
+        assert SessionIo.poll_once(5_099) == 2
+        assert SessionIo.poll_once(5_100) == 1
+        assert VwWire.closed(slow) && !VwWire.closed(quick)
+        SessionIo.close()
+    }
+}
+
+test "vmix subscriptions: both sides of a running transition are on air" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(vmix_config(.Operator)) } {
+        let _ = SessionIo.open()?
+        let desk = VwWire.dial(VW_LISTENER)
+        VwWire.say(desk, "SUBSCRIBE TALLY\r\nFUNCTION Fade Duration=500\r\n")
+        let _ = SessionIo.poll_once(0)
+        assert vw_text(desk) == "SUBSCRIBE OK TALLY\r\nFUNCTION OK Completed\r\nTALLY OK 1100\r\n"
+        SessionIo.close()
+    }
+}
+
+test "vmix subscriptions: a viewer may watch but not act, and nobody is trusted as admin" {
+    provide { VmixRig, freemix.api.TokenAuthenticator.DenyAll, BearerRoles, freemix.server.SessionServer.Memory } {
+        provide { SessionIo.Live(vmix_config(.Admin)) } {
+            assert (try SessionIo.open()) is .Err(.InvalidConfig)
+        }
+        provide { SessionIo.Live(vmix_config(.Viewer)) } {
+            let _ = SessionIo.open()?
+            let watcher = VwWire.dial(VW_LISTENER)
+            VwWire.say(watcher, "SUBSCRIBE TALLY\r\nFUNCTION Cut\r\n")
+            let _ = SessionIo.poll_once(0)
+            assert vw_text(watcher) == "SUBSCRIBE OK TALLY\r\nFUNCTION ER Command refused\r\nTALLY OK 1200\r\n"
+            assert freemix.ingress.Authority.snapshot()?.revision == 0
+            SessionIo.close()
+        }
+    }
+}
+
+test "vmix subscriptions: vMix clients leave room for control and never cross into it" {
+    let config = Config {
+        ports: Ports { control: .Some(0), vmix_tcp: .Some(0) },
+        trusted_vmix: .Some(caller(.Operator)), max_connections: 4,
+    }
+    provide { VmixRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(config) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let _ = SessionIo.open()?
+        let control = VW_LISTENER
+        let vmix = VW_LISTENER + 1
+        let clients = [VwWire.dial(vmix), VwWire.dial(vmix), VwWire.dial(vmix)]
+        assert SessionIo.poll_once(0) == 2
+        assert !VwWire.closed(clients[0]) && !VwWire.closed(clients[1]) && VwWire.closed(clients[2])
+        let stranger = VwWire.dial(control)
+        let viewer = VwWire.dial(control)
+        assert SessionIo.poll_once(1) == 4
+        // Trust belongs to the vMix listener, not to its commands.
+        VwWire.say(stranger, "SUBSCRIBE TALLY\r\n")
+        VwWire.say(viewer, "Bearer viewer\n")
+        assert SessionIo.poll_once(2) == 3
+        assert VwWire.closed(stranger) && vw_text(stranger) == ""
+        assert freemix.server.SessionServer.session_count() == 1
+        // Another client's subscription reaches nobody else.
+        VwWire.say(clients[0], "SUBSCRIBE TALLY\r\n")
+        take_cut("cut")?
+        let _ = SessionIo.poll_once(3)
+        assert vw_text(clients[0]) == "SUBSCRIBE OK TALLY\r\nTALLY OK 2100\r\n"
+        assert vw_text(clients[1]) == "" && !vw_text(viewer).contains("TALLY")
+        SessionIo.close()
+    }
+}
