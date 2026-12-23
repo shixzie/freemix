@@ -136,6 +136,7 @@ fn authorize_submit(
     // This gate is shared with receipt lookups. A reconnect with reduced
     // privileges cannot use a known key to read a private desk's answer.
     if payload is .Animation { .. } { animation_access(caller)? }
+    if payload is .VirtualSet { operation } { virtual_desk_access(caller, operation)? }
     if payload is .Plugins { .. } && !plugin_desk_allowed(caller) { return .Err(plugin_forbidden()) }
     authorize_action(caller, payload_required_action(payload))
 }
@@ -433,6 +434,7 @@ priv fn peer_plan(core: ControlCore, caller: freemix.ingress.CallerContext,
             }
             .Ok(ControlCommandPlan { commands: [move command] })
         },
+        .VirtualSet { operation } => virtual_desk_plan(show, caller, core.revision(), cmd.expected_revision, operation),
         .Plugins { operation } => {
             if cmd.expected_revision != .Some(core.revision()) {
                 return .Err(plugin_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
@@ -560,6 +562,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .Peer(.Scene { edit }) => "{\"operation\":\"${edit.token()}\",\"scene\":${edit.scene.value}}",
                                 .Peer(.MicAutomix { operation }) => "{\"operation\":\"${operation.token()}\"}",
                                 .Peer(.Plugins { operation }) => plugin_desk_audit(operation),
+                                .Peer(.VirtualSet { operation }) => virtual_desk_audit(operation),
                                 .Peer(.Animation { change }) =>
                                     "{\"operation\":\"animation_edit\",\"owner\":${std.json.encode(change.owner)}}",
                                 .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",

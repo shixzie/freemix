@@ -1,0 +1,41 @@
+namespace freemix.studio_admin
+
+test "production batch: a virtual set edit invalidates the designer with its actual history" {
+    let payload = freemix.protocol.EventPayload.VirtualSetChanged {
+        change: freemix.protocol.VirtualDeskChange { scene: 7 }, history: es_history(3),
+    }
+    assert audit_effect(payload.kind()).is_none()
+    let work = EditorBatch {}
+    note_payload(mut work, payload)
+    assert work.scenes == [DesignerImpact.Scenes].to_vec() && work.history == .Some(es_history(3))
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Admin)?
+        inject(es_batch(6, [es_public(payload)]))?
+        s.step(target()?, 100)
+        assert !s.resync && s.model.revision == 6 && s.model.edit_history == es_history(3)
+    }
+}
+
+test "production batch: animation invalidates only its own title preview even with unchanged field revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = es_start(.Graphics)?
+        s.show_title_preview(tv_wish(2, "Guest"))
+        let .Some(first) = vs_request(mut s, 100)? else { return assert false }
+        vs_draw(first, 0)?
+        s.step(target()?, 120)
+        assert s.title_preview_current()
+        inject(es_batch(6, [es_public(.AnimationChanged { owner: .Title { input: 1 }, history: es_history(2) })]))?
+        assert vs_request(mut s, 500)?.is_none() && s.title_preview_current()
+        let change = es_public(.AnimationChanged { owner: .Title { input: 2 }, history: es_history(3) })
+        inject(es_batch(7, [change.clone()]))?
+        let .Some(outdated) = vs_request(mut s, 900)? else { return assert false }
+        assert !s.title_preview_current() && s.title_preview().is_some()
+        inject(es_batch(8, [change]))?
+        vs_draw(outdated, 0)?
+        let .Some(fresh) = vs_request(mut s, 1_500)? else { return assert false }
+        assert fresh.request_id != outdated.request_id && !s.title_preview_current()
+        vs_draw(fresh, 0)?
+        s.step(target()?, 1_520)
+        assert s.title_preview_current() && !s.resync
+    }
+}

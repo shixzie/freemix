@@ -177,6 +177,39 @@ priv fn dispatch_animation(mut core: ServerCore, index: u64, session: u64,
     dispatch_report(core, session, .Handled, true)
 }
 
+priv fn dispatch_virtual_sets(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.VirtualDeskRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = desk_caller(core, index) else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    if !request.query.part.allowed(caller.role, caller.web) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "virtual set desk denied", now_ms)
+    }
+    let .Some(answer) = ProductionHost.virtual_desk(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no virtual set service", now_ms)
+    }
+    match answer {
+        .Ok(page) => {
+            if !page.answers(request) || core.sessions[index].server != .Some(page.server.clone()) ||
+                !page.safe_for(caller.role, caller.web) ||
+                enqueue_server_message_at(mut core, index, .VirtualDesk(page), now_ms) is .InvalidMessage {
+                return media_refusal(mut core, index, session, id, "internal", "invalid virtual set page", now_ms)
+            }
+        },
+        .Err(result) => {
+            if !result_answers(result, id) {
+                return media_refusal(mut core, index, session, id, "internal", "invalid virtual set refusal", now_ms)
+            }
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+        },
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
 priv fn plugin_answer_fits(query: freemix.protocol.PluginDeskQuery, reply: freemix.protocol.PluginDeskReply) -> bool {
     match reply {
         .Chains { offset, total, .. } => match query {

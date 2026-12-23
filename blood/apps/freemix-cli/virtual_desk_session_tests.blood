@@ -1,0 +1,480 @@
+namespace freemix_cli_main
+
+// `remote ... vset` against a daemon in memory. It answers with the real
+// projections, plans with the real rules and applies to the real engine.
+// `DtNet` of `desk_tests.blood` carries the bytes. No socket is opened.
+
+priv struct VsState {
+    show: freemix.engine.ShowState
+    max_role: freemix.protocol.Role = .Admin
+    role: freemix.protocol.Role = .Viewer
+    revision: u64 = 5
+    rx: freemix.transport.TcpLineSplitter
+    out: std.bytes.Bytes
+    lines: u64 = 0
+    dials: u64 = 0
+    closed: u64 = 0
+    ended: bool = false
+    /// Of the present session.
+    queries: Vec<freemix.protocol.VirtualDeskQuery> = []
+    commands: Vec<freemix.protocol.CommandMessage> = []
+    /// Keys carried out, with their command ID and revision.
+    done: Vec<(str, str, u64)> = []
+    /// Somebody else edits the set just before these queries of a session.
+    slips: Vec<u64> = []
+    /// The same before every query.
+    restless: bool = false
+    /// The same just before the next command.
+    race: bool = false
+    /// Carry the next command out but lose the answer.
+    lose: bool = false
+    /// Lose the next command itself.
+    drop: bool = false
+    foreign: bool = false
+}
+
+priv enum VsSet { Max(freemix.protocol.Role), Slips(Vec<u64>), Restless(bool), Race, Lose, Drop, Foreign(bool), Lock { project: bool, input: bool } }
+
+priv struct VsSeen {
+    show: freemix.engine.ShowState
+    role: freemix.protocol.Role
+    revision: u64
+    dials: u64
+    closed: u64
+    queries: Vec<freemix.protocol.VirtualDeskQuery>
+    commands: Vec<freemix.protocol.CommandMessage>
+}
+
+priv shareable service VsDesk {
+    fn dial()
+    fn hear(bytes: [u8])
+    fn take(max: u64) -> Option<Vec<u8>>
+    fn close()
+    fn set(change: VsSet)
+    fn seen() -> VsSeen
+}
+
+/// Scene 5 with three layers, two of them placed, and `presets` presets that
+/// all have a long easing curve. The third input shows it. Scene 6 has no set.
+priv fn vs_show(presets: u32) -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    for id in [5u64, 6] {
+        let scene = freemix.model.Scene { id: freemix.types.SceneId { value: id }, name: "Studio ${id}" }
+        for i in 1..=3u64 { scene.layers.push(freemix.model.Layer { id: freemix.types.LayerId { value: i }, name: "Layer ${i}" }) }
+        show.scenes.push(scene)
+    }
+    let points: Vec<freemix.model.VirtualSetEase> = []
+    for i in 0..15u32 { points.push(freemix.model.VirtualSetEase { time: i * 60, value: i * 60 }) }
+    points.push(freemix.model.VirtualSetEase { time: 1_000, value: 1_000 })
+    let set = freemix.model.VirtualSet.for_scene(freemix.types.SceneId { value: 5 })
+    set.layers = [freemix.model.VirtualSetLayer { layer: freemix.types.LayerId { value: 1 }, role: .Background },
+        freemix.model.VirtualSetLayer { layer: freemix.types.LayerId { value: 2 }, role: .Talent }]
+    for i in 2..=presets {
+        set.presets.push(freemix.model.VirtualSetPreset { id: i, name: "Preset ${i}", move_frames: 10, easing: .Curve { points: points.clone() },
+            pose: freemix.model.VirtualSetPose { x: 400, y: 600, zoom: 2_000 } })
+    }
+    show.virtual_sets.push(set)
+    show.inputs[2].source = .Scene { scene: freemix.types.SceneId { value: 5 } }
+    show
+}
+
+/// Another operator's edit. It shows in the first preset.
+priv fn vs_slip(mut s: VsState) {
+    s.revision += 1
+    if s.show.virtual_sets.len() > 0 { s.show.virtual_sets[0].presets[0].name = "Edit ${s.revision}" }
+}
+
+priv fn vs_server(s: VsState) -> freemix.protocol.ServerIdentity {
+    let server = freemix.control.ControlConfig.default_server()
+    if s.foreign { server.log_id = "another-log" }
+    server
+}
+
+priv fn vs_caller(s: VsState) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role: s.role, web: false }
+}
+
+priv fn vs_read(mut s: VsState, req: freemix.protocol.VirtualDeskRequest) -> str {
+    let place = s.queries.len()
+    s.queries.push(req.query)
+    if s.restless || s.slips.contains(place) { vs_slip(mut s) }
+    if !req.query.part.allowed(s.role, false) { return dt_error(req.request_id, "permission_denied") }
+    match freemix.control.virtual_desk_query_reply(s.show, vs_caller(s), vs_server(s), s.revision, req) {
+        .Ok(msg) => dt_line(.VirtualDesk(msg)),
+        .Err(why) => pt_result(dt_refused(req.request_id, s.revision, why.code, why.message)),
+    }
+}
+
+priv fn vs_command(mut s: VsState, c: freemix.protocol.CommandMessage) -> str {
+    s.commands.push(c.clone())
+    if s.drop {
+        s.drop = false
+        s.ended = true
+        return ""
+    }
+    for row in s.done { if row.0 == c.idempotency_key { return pt_result(.Accepted { id: row.1.clone(), revision: row.2, scheduled_frame: .None }) } }
+    if s.race {
+        s.race = false
+        vs_slip(mut s)
+    }
+    let .VirtualSet { operation } = c.payload else { return pt_result(dt_refused(c.id, s.revision, "invalid", "unexpected")) }
+    let plan = match freemix.control.virtual_desk_plan(s.show, vs_caller(s), s.revision, c.expected_revision, operation) {
+        .Ok(steps) => steps.clone(),
+        .Err(why) => return pt_result(dt_refused(c.id, s.revision, why.code, why.message)),
+    }
+    for step in plan.commands {
+        let next = freemix.engine.step(s.show, step)
+        if next.rejection is .Some(why) { return pt_result(dt_refused(c.id, s.revision, "conflict", why.message)) }
+        s.show = move next.show
+    }
+    s.revision += 1
+    s.done.push((c.idempotency_key.clone(), c.id.clone(), s.revision))
+    if s.lose {
+        s.lose = false
+        s.ended = true
+        return ""
+    }
+    pt_result(.Accepted { id: c.id.clone(), revision: s.revision, scheduled_frame: .None })
+}
+
+priv fn vs_answer(mut s: VsState, line: str) -> str {
+    let .Ok(message) = (try freemix.protocol.decode_client_line(line)) else { return "" }
+    match message {
+        .Handshake(hello) => {
+            s.role = freemix.server.clamp_role(hello.desired_role, s.max_role)
+            let server = freemix.control.ControlConfig.default_server()
+            let hi = dt_line(.HandshakeResponse(freemix.protocol.HandshakeResponse {
+                protocol: freemix.protocol.CURRENT_PROTOCOL_VERSION, granted_role: s.role, permissions: [],
+                capabilities: freemix.protocol.CapabilityReportSummary { digest: "d", total: 0, available: 0, degraded: 0, unavailable: 0 },
+                server: server.clone(), current_revision: s.revision, outcome: .Snapshot { reason: .NoCursor },
+            }))
+            "${hi}${dt_line(.Snapshot(freemix.control.snapshot_from_show(s.show, s.revision, server.engine_identity())))}"
+        }
+        .VirtualDeskRequest(req) => vs_read(mut s, req),
+        .Command(c) => vs_command(mut s, c),
+        _ => "",
+    }
+}
+
+priv fn vs_state(show: freemix.engine.ShowState) -> std.sync.Mutex<VsState> {
+    std.sync.Mutex.new(VsState { show: show.clone(), rx: freemix.transport.TcpLineSplitter.new(), out: std.bytes.Bytes.new() })
+}
+
+priv layer VsMemory(show: freemix.engine.ShowState): VsDesk {
+    let state: std.sync.Mutex<VsState> = vs_state(show)
+    fn dial() {
+        state.with { mut s =>
+            s.dials += 1
+            s.lines = 0
+            s.ended = false
+            s.queries = []
+            s.commands = []
+            s.rx = freemix.transport.TcpLineSplitter.new()
+            s.out = std.bytes.Bytes.new()
+        }
+    }
+    fn hear(bytes: [u8]) {
+        state.with { mut s =>
+            let lines = s.rx.feed(bytes) ?? []
+            for line in lines {
+                s.lines += 1
+                // The first line is the credential.
+                if s.lines == 1 { continue }
+                let reply = vs_answer(mut s, line)
+                s.out.push_str(reply)
+            }
+        }
+    }
+    fn take(max: u64) -> Option<Vec<u8>> {
+        state.with { mut s =>
+            let n = std.num.min(max, s.out.len())
+            if n == 0 { return if s.ended { .Some([]) } else { .None } }
+            let got = s.out.view_range(0, n).to_vec()
+            s.out.consume(n)
+            .Some(got)
+        }
+    }
+    fn close() { state.with { mut s => s.closed += 1 } }
+    fn set(change: VsSet) {
+        state.with { mut s =>
+            match change {
+                .Max(role) => s.max_role = role,
+                .Slips(places) => s.slips = places.clone(),
+                .Restless(on) => s.restless = on,
+                .Race => s.race = true,
+                .Lose => s.lose = true,
+                .Drop => s.drop = true,
+                .Foreign(on) => s.foreign = on,
+                .Lock { project, input } => {
+                    s.show.project_locked = project
+                    s.show.inputs[2].locked = input
+                    s.revision += 1
+                }
+            }
+        }
+    }
+    fn seen() -> VsSeen {
+        state.with { s => VsSeen { show: s.show.clone(), role: s.role, revision: s.revision, dials: s.dials, closed: s.closed,
+            queries: s.queries.clone(), commands: s.commands.clone() } }
+    }
+}
+
+/// Gives `DtNet` this daemon. The rest of `DtDaemon` is about other desks.
+priv layer VsLink: DtDaemon needs { VsDesk } {
+    fn dial() { VsDesk.dial() }
+    fn hear(bytes: [u8]) { VsDesk.hear(bytes) }
+    fn take(max: u64) -> Option<Vec<u8>> { VsDesk.take(max) }
+    fn close() { VsDesk.close() }
+    fn set(_change: DtSet) { () }
+    fn commands() -> Vec<freemix.protocol.CommandMessage> { VsDesk.seen().commands }
+    fn role() -> freemix.protocol.Role { VsDesk.seen().role }
+    fn revision() -> u64 { VsDesk.seen().revision }
+    fn counts() -> (u64, u64) { (VsDesk.seen().dials, VsDesk.seen().closed) }
+    fn iso_requests() -> Vec<freemix.protocol.IsoControlRequest> { [] }
+    fn iso_take() -> (u64, freemix.protocol.IsoTakeState) { (0, .Off) }
+    fn feed_orders() -> Vec<freemix.protocol.FeedDeskOrder> { [] }
+    fn ptz() -> ZtState { ZtState {} }
+    fn delay() -> LtState { LtState {} }
+    fn restarts() -> Vec<freemix.protocol.PluginRestartRequest> { [] }
+    fn guests() -> GtState { GtState {} }
+}
+
+priv fn vs_set() -> freemix.model.VirtualSet needs { VsDesk } { VsDesk.seen().show.virtual_sets[0].clone() }
+
+/// The only command of the last session.
+priv fn vs_sent() -> freemix.protocol.VirtualDeskOperation needs { VsDesk } {
+    let sent = VsDesk.seen().commands
+    if sent.len() == 1 && sent[0].payload is .VirtualSet { operation } && operation.scene == 5 { return operation.operation.clone() }
+    .Edit { change: freemix.protocol.VirtualDeskChangeSet {} }
+}
+
+test "virtual desk: cli session makes each change from the set just read" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, VsMemory(vs_show(2)) } {
+        provide { VsLink } {
+            provide { DtNet } {
+                let look = std.json.decode<VirtualDeskCameras>(dt_run("vset cameras 5 --json")?.stdout)?
+                assert look.revision == 5 && look.sets.len() == 1 && look.cameras.len() == 2 && look.cameras[1].preset == 2
+                assert VsDesk.seen().role == .Operator && VsDesk.seen().commands.is_empty()
+                assert dt_run("vset")?.stdout.contains("scene 5 \"Studio 5\" on camera=1 resting") && VsDesk.seen().role == .Graphics
+
+                let moved = dt_run("vset camera 5 2 cut")?
+                assert moved.exit_code == 0 && moved.stdout == "virtual_camera_recall accepted scene=5 revision=6\n"
+                assert vs_sent() == .Recall { preset: 2, cut: true } && VsDesk.seen().commands[0].expected_revision == .Some(5)
+                assert VsDesk.seen().role == .Operator && vs_set().camera == 2
+                let edited = std.json.decode<VirtualDeskReceipt>(dt_run("vset layer 5 2 parallax=800 --expect 6 --json")?.stdout)?
+                assert edited == VirtualDeskReceipt { command: "virtual_set_edit", scene: 5, revision: 7 } && VsDesk.seen().role == .Graphics
+                let row = freemix.protocol.VirtualDeskLayer { layer: 2, role: .Talent, parallax: 800 }
+                assert vs_sent() == .Edit { change: freemix.protocol.VirtualDeskChangeSet { layers: [row] } }
+                assert dt_run("vset show 5")?.stdout.contains("role=talent parallax=800")
+
+                // Refused before anything is sent.
+                let refusals: Vec<(str, str)> = [("camera 5 9", "no preset 9"), ("camera 6 1", "no virtual set"), ("hold 6", "no virtual set"),
+                    ("hold 5 --expect 5", "not 5"), ("unpreset 5 2", "camera is at that preset"), ("unlayer 5 3", "does not place layer 3"),
+                    ("create 5", "already has"), ("off 6", "no virtual set"), ("off 9", "no scene 9"), ("show 9", "no scene 9")]
+                for refusal in refusals {
+                    let out = dt_run("vset ${refusal.0}")?
+                    assert out.exit_code == 1 && out.stderr.contains(refusal.1) && VsDesk.seen().commands.is_empty()
+                }
+                VsDesk.set(.Foreign(true))
+                assert dt_run("vset hold 5")?.stderr.contains("another virtual set query") && VsDesk.seen().commands.is_empty()
+                VsDesk.set(.Foreign(false))
+                VsDesk.set(.Max(.Operator))
+                assert dt_run("vset off 5")?.stderr.contains("needs graphics access") && VsDesk.seen().queries.is_empty()
+                assert dt_run("vset cameras")?.exit_code == 0
+                VsDesk.set(.Max(.Graphics))
+                assert dt_run("vset hold 5")?.stderr.contains("needs operator access") && VsDesk.seen().queries.is_empty()
+                let end = VsDesk.seen()
+                assert end.revision == 7 && end.dials == end.closed
+            }
+        }
+    }
+}
+
+test "virtual desk: cli session lists sets for graphics, operator and admin tokens only" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, VsMemory(vs_show(2)) } {
+        provide { VsLink } {
+            provide { DtNet } {
+                // An operator's first session ends at its handshake.
+                let tokens: Vec<(freemix.protocol.Role, freemix.protocol.Role, u64)> = [(.Admin, .Graphics, 1), (.Graphics, .Graphics, 1), (.Operator, .Operator, 2)]
+                for token in tokens {
+                    VsDesk.set(.Max(token.0))
+                    for line in ["vset", "vset list"] {
+                        let dials = VsDesk.seen().dials
+                        let out = dt_run(line)?
+                        let seen = VsDesk.seen()
+                        assert out.exit_code == 0 && out.stdout.contains("revision=5") && out.stdout.contains("scene 5 \"Studio 5\" on camera=1")
+                        assert seen.role == token.1 && seen.dials == dials + token.2 && seen.dials == seen.closed
+                        assert seen.queries.len() == 1 && seen.queries[0].part == .Sets && seen.commands.is_empty()
+                    }
+                    assert std.json.decode<VirtualDeskCameras>(dt_run("vset list --json")?.stdout)?.sets.len() == 1
+                }
+                for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+                    VsDesk.set(.Max(role))
+                    let out = dt_run("vset list")?
+                    assert out.exit_code == 1 && out.stdout.is_empty() && out.stderr.contains("graphics or operator access; the token grants neither")
+                    assert VsDesk.seen().queries.is_empty() && VsDesk.seen().dials == VsDesk.seen().closed
+                }
+                // The design stays with those who may edit it.
+                VsDesk.set(.Max(.Operator))
+                let dials = VsDesk.seen().dials
+                for line in ["show 5", "off 5"] { assert dt_run("vset ${line}")?.stderr.contains("needs graphics access") && VsDesk.seen().queries.is_empty() }
+                assert VsDesk.seen().dials == dials + 2 && VsDesk.seen().revision == 5
+            }
+        }
+    }
+}
+
+test "virtual desk: cli session reports padlocks, which stop edits and never the camera" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, VsMemory(vs_show(2)) } {
+        provide { VsLink } {
+            provide { DtNet } {
+                let locks: Vec<(VsSet, str)> = [(.Lock { project: true, input: false }, "project padlock is engaged"),
+                    (.Lock { project: false, input: true }, "input 3's padlock is engaged")]
+                for lock in locks {
+                    VsDesk.set(lock.0)
+                    let before = VsDesk.seen()
+                    for line in ["off 5", "layer 5 3 parallax=5", "unlayer 5 2", "preset 5 2 zoom=4000", "unpreset 5 2", "remove 5"] {
+                        let out = dt_run("vset ${line}")?
+                        assert out.exit_code == 1 && out.stderr.contains(lock.1) && !out.stderr.contains("--repeat")
+                        let seen = VsDesk.seen()
+                        assert seen.commands.len() == 1 && seen.revision == before.revision && seen.show.virtual_sets == before.show.virtual_sets
+                    }
+                    assert dt_run("vset show 5")?.exit_code == 0 && dt_run("vset list")?.exit_code == 0
+                    assert dt_run("vset camera 5 2 cut")?.exit_code == 0 && vs_set().camera == 2
+                    assert dt_run("vset hold 5")?.exit_code == 0 && dt_run("vset camera 5 1 cut")?.exit_code == 0 && vs_set().camera == 1
+                }
+                // The input's padlock holds only the scene that it shows.
+                assert dt_run("vset create 6")?.exit_code == 0
+                VsDesk.set(.Lock { project: true, input: false })
+                assert dt_run("vset remove 6")?.stderr.contains("project padlock is engaged")
+                VsDesk.set(.Lock { project: false, input: false })
+
+                // An edit that was made before the padlock is still answered. One that was not is refused.
+                VsDesk.set(.Lose)
+                let made = pt_repeat(dt_run("vset off 5")?)
+                VsDesk.set(.Drop)
+                let gone = pt_repeat(dt_run("vset on 5")?)
+                VsDesk.set(.Lock { project: true, input: false })
+                let locked = VsDesk.seen().revision
+                assert !made.is_empty() && dt_run("vset off 5 ${made}")?.exit_code == 0
+                let late = dt_run("vset on 5 ${gone}")?
+                assert !gone.is_empty() && late.exit_code == 1 && !vs_set().enabled && VsDesk.seen().revision == locked
+            }
+        }
+    }
+}
+
+test "virtual desk: cli session is refused when another change came first" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, VsMemory(vs_show(2)) } {
+        provide { VsLink } {
+            provide { DtNet } {
+                for line in ["camera 5 2", "hold 5", "off 5", "layer 5 3 parallax=5", "preset 5 2 zoom=4000", "unpreset 5 2", "remove 5"] {
+                    let before = VsDesk.seen()
+                    VsDesk.set(.Race)
+                    let late = dt_run("vset ${line}")?
+                    assert late.exit_code == 1 && late.stderr.contains("nothing was applied") && !late.stderr.contains("--repeat")
+                    let after = VsDesk.seen()
+                    assert after.commands.len() == 1 && after.dials == before.dials + 1 && after.revision == before.revision + 1
+                    assert after.commands[0].expected_revision == .Some(before.revision)
+                    let set = vs_set()
+                    assert set.enabled && set.camera == 1 && set.layers.len() == 2 && set.presets.len() == 2 && set.presets[1].pose.zoom == 2_000
+                }
+                // A repeat that the daemon never saw is bound to its old revision too.
+                let old = dt_run("vset hold 5 --repeat 5 --key fresh")?
+                assert old.exit_code == 1 && old.stderr.contains("nothing was applied") && VsDesk.seen().queries.is_empty()
+                assert dt_run("vset camera 5 2")?.exit_code == 0 && vs_set().camera == 2
+            }
+        }
+    }
+}
+
+test "virtual desk: cli session joins pages of one revision only" {
+    let show = vs_show(64)
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, VsMemory(show) } {
+        provide { VsLink } {
+            provide { DtNet } {
+                let whole = std.json.decode<VirtualSetList>(dt_run("vset show 5 --json")?.stdout)?
+                assert whole.revision == 5 && whole.sets == show.virtual_sets
+                let asked = VsDesk.seen().queries
+                assert asked.len() > 3 && asked[2].offset == 0 && asked[2].at.is_none()
+                assert asked[3].part == .Presets { scene: 5 } && asked[3].offset > 0 && asked[3].at == .Some(5)
+
+                // The set changes between two pages of presets, once.
+                VsDesk.set(.Slips([3]))
+                let again = std.json.decode<VirtualSetList>(dt_run("vset show 5 --json")?.stdout)?
+                assert again.revision == 6 && again.sets == VsDesk.seen().show.virtual_sets && again.sets[0].presets[0].name == "Edit 6"
+                assert VsDesk.seen().queries.len() > asked.len()
+                // Between the parts of one scene, then between the two of a recall.
+                VsDesk.set(.Slips([1, 2]))
+                assert dt_run("vset preset 5 64 zoom=4000")?.exit_code == 0
+                assert VsDesk.seen().commands[0].expected_revision == .Some(8) && vs_set().presets[63].pose.zoom == 4_000 && vs_set().presets.len() == 64
+                VsDesk.set(.Slips([1]))
+                assert dt_run("vset camera 5 64")?.exit_code == 0 && VsDesk.seen().commands[0].expected_revision == .Some(10) && vs_set().camera == 64
+                VsDesk.set(.Slips([]))
+
+                // It never holds still: nothing is sent.
+                VsDesk.set(.Restless(true))
+                for line in ["vset off 5", "vset camera 5 1", "vset show 5"] {
+                    let out = dt_run("${line} --timeout-ms 100")?
+                    assert out.exit_code == 1 && out.stderr.contains("nothing was changed") && VsDesk.seen().commands.is_empty()
+                }
+                assert vs_set().enabled && vs_set().camera == 64
+            }
+        }
+    }
+}
+
+test "virtual desk: cli session repeats a lost change exactly and applies it once" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, VsMemory(vs_show(2)) } {
+        provide { VsLink } {
+            provide { DtNet } {
+                // Each builds on the one before. The last ones find their target gone or made.
+                for line in ["off 5", "layer 5 3 role=foreground parallax=5", "preset 5 3 name=Desk zoom=4000", "camera 5 3", "hold 5", "camera 5 1 cut",
+                    "unpreset 5 3", "unlayer 5 3", "remove 5", "create 5"] {
+                    let before = VsDesk.seen()
+                    VsDesk.set(.Lose)
+                    let lost = dt_run("vset ${line}")?
+                    let sent = VsDesk.seen()
+                    assert lost.exit_code == 3 && sent.commands.len() == 1 && sent.dials == before.dials + 1 && sent.revision == before.revision + 1
+                    let repeat = pt_repeat(lost)
+                    assert repeat.starts_with("--repeat ${before.revision} --key ")
+                    let again = dt_run("vset ${line} ${repeat}")?
+                    let after = VsDesk.seen()
+                    assert again.exit_code == 0 && again.stdout.contains("accepted scene=5 revision=${before.revision + 1}")
+                    assert after.revision == before.revision + 1 && after.commands.len() == 1 && after.commands[0] == sent.commands[0]
+                    assert after.show.virtual_sets == sent.show.virtual_sets
+                    // The key belongs to that change only.
+                    assert dt_run("vset on 5 ${repeat}")?.stderr.contains("different change") && VsDesk.seen().revision == after.revision
+                }
+                assert dt_run("vset preset 5 2 name=Close")?.exit_code == 0
+            }
+        }
+    }
+}
+
+test "virtual desk: cli session retries follow later changes and commands that never arrived" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.sys.Stdio.Capture, VsMemory(vs_show(2)) } {
+        provide { VsLink } {
+            provide { DtNet } {
+                // The camera went to 2, then back. The repeat does not send it out again.
+                VsDesk.set(.Lose)
+                let recall = pt_repeat(dt_run("vset camera 5 2 cut")?)
+                assert vs_set().camera == 2 && dt_run("vset camera 5 1 cut")?.exit_code == 0
+                let done = dt_run("vset camera 5 2 cut ${recall}")?
+                assert done.exit_code == 0 && done.stdout.contains("revision=6") && VsDesk.seen().revision == 7 && vs_set().camera == 1
+
+                // This one never arrived, so the repeat applies it.
+                VsDesk.set(.Drop)
+                let gone = dt_run("vset off 5")?
+                assert gone.exit_code == 3 && VsDesk.seen().revision == 7 && vs_set().enabled
+                let off = pt_repeat(gone)
+                assert dt_run("vset off 5 ${off}")?.stdout.contains("revision=8") && !vs_set().enabled
+                // Here somebody else was faster, so it is refused instead.
+                VsDesk.set(.Drop)
+                let late = pt_repeat(dt_run("vset on 5")?)
+                assert dt_run("vset layer 5 2 parallax=700")?.exit_code == 0
+                assert dt_run("vset on 5 ${late}")?.stderr.contains("nothing was applied") && !vs_set().enabled && VsDesk.seen().revision == 9
+            }
+        }
+    }
+}

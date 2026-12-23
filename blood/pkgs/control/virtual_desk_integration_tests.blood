@@ -1,0 +1,125 @@
+namespace freemix.control
+
+// Virtual set commands on the daemon's own path: the wire, the peer's retry
+// key, the authority, the journal and the durable batch. Storage is MemFs.
+
+/// A preset name that must stay out of events, audit text and refusals.
+priv const VDI_NAME: str = "Private angle"
+
+priv fn vdi_cmd(key: str, base: u64, operation: freemix.protocol.VirtualDeskOperation) -> freemix.protocol.CommandMessage
+    fails { freemix.protocol.WireError, std.NotFound } {
+    let cmd = pc_cmd(key, key, .VirtualSet { operation: vdc_command(operation) })
+    cmd.expected_revision = .Some(base)
+    let line = freemix.protocol.encode_client_line(.Command(cmd))?
+    let .Command(read) = freemix.protocol.decode_client_line(line)? else { fail std.NotFound {} }
+    move read
+}
+
+/// The backdrop, a presenter and the preset 2.
+priv fn vdi_create() -> freemix.protocol.VirtualDeskOperation {
+    let wall = vdc_row(1)
+    wall.role = .Background
+    .Create { change: freemix.protocol.VirtualDeskChangeSet { layers: [wall, vdc_row(2)], presets: [vdc_preset(2, VDI_NAME)] } }
+}
+
+/// The scene that the newest batch announces, as a session reads it.
+priv fn vdi_event(core: ControlCore) -> (u64, freemix.protocol.EditHistoryStatus)
+    needs { std.test.Asserts } fails { freemix.protocol.WireError, std.json.Bad, std.NotFound } {
+    let batch = core.batches[core.batches.len() - 1].clone()
+    assert batch.cursor.revision == core.revision()
+    let line = freemix.protocol.encode_server_line(.DurableEventBatch(batch))?
+    let .DurableEventBatch(read) = freemix.protocol.decode_server_line(line)? else { fail std.NotFound {} }
+    let found = read.events.filter { e => e.event_type == "virtual_set_changed" }
+    if found.len() != 1 { fail std.NotFound {} }
+    let payload = std.json.decode<freemix.protocol.EventPayload>(found[0].payload)?
+    let .VirtualSetChanged { change, history } = payload else { fail std.NotFound {} }
+    (change.scene, history)
+}
+
+test "virtual desk: authority saves edits and moves once, announces the scene and recovers at the recalled preset" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = aia_core()?
+        let graphics = pc_caller(.Graphics)
+        let operator = pc_caller(.Operator)
+        let off = freemix.protocol.VirtualDeskChangeSet { enabled: .Some(false) }
+        let steps: Vec<(freemix.ingress.CallerContext, freemix.protocol.VirtualDeskOperation)> = [(graphics, vdi_create()),
+            (operator, .Recall { preset: 2, cut: false }), (operator, .Hold), (graphics, .Edit { change: off })]
+        let depths: Vec<u64> = [1, 1, 1, 2]
+        for i in 0..steps.len() {
+            let caller = steps[i].0
+            let cmd = vdi_cmd("step-${i}", i, steps[i].1)?
+            assert read_peer_receipt(core, caller, cmd).is_none()
+            assert pc_accepted_revision(recovery_submit(mut core, caller, cmd)?) == i + 1
+            let (scene, history) = vdi_event(core)?
+            assert scene == 5 && history.undo_depth.to_u64() == depths[i]
+            // The answer was lost: the retry reports the first one.
+            assert pc_accepted_revision(recovery_submit(mut core, caller, cmd)?) == i + 1
+            assert core.revision() == i + 1 && core.journal_sequence == i + 1
+        }
+        assert !std.json.encode(core.batches).contains(VDI_NAME)
+        let records = freemix.persistence.scan_journal(AIA_ROOT)?.records
+        assert records.len() == 4 && records[0].payload.contains("virtual_set_create") && records[2].payload.contains("virtual_camera_hold")
+        for record in records { assert !record.payload.contains(VDI_NAME) }
+
+        let back = recover_control_core(aia_config(), AIA_ROOT)?
+        assert back.revision() == 4 && back.show().virtual_sets == core.show().virtual_sets
+        assert back.show().virtual_sets[0].camera == 2 && !back.show().virtual_sets[0].enabled && back.show().virtual_cameras.is_empty()
+        let request = freemix.protocol.VirtualDeskRequest { request_id: "q1", query: freemix.protocol.VirtualDeskQuery { part: .Sets, offset: 0 } }
+        let .Ok(msg) = editor_virtual_desk(back, operator, request) else { assert false; return }
+        assert msg.revision == 4 && msg.reply is .Sets { sets, .. } && sets[0].live is .Some(live) && live.motion == .Resting && live.pose.zoom == 3_000
+    }
+}
+
+test "virtual desk: authority refuses other roles, browsers and old revisions without using up the key" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = aia_core()?
+        let create = vdi_cmd("make", 0, vdi_create())?
+        assert pc_accepted_revision(recovery_submit(mut core, pc_caller(.Admin), create)?) == 1
+        let edit = vdi_cmd("edit", 1, .Remove)?
+        let recall = vdi_cmd("move", 1, .Recall { preset: 2, cut: true })?
+        let show = core.show()
+        let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+        for role in roles {
+            for web in [false, true] {
+                let caller = pc_caller(role)
+                caller.web = web
+                if web || !(role is .Graphics | .Admin) {
+                    assert aia_reason(recovery_submit(mut core, caller, edit)?).0 == .Some(.PermissionDenied)
+                    // The key has a receipt, which these sessions may not read.
+                    assert read_peer_receipt(core, caller, create).is_none()
+                }
+                if web || !(role is .Operator | .Admin) {
+                    assert aia_reason(recovery_submit(mut core, caller, recall)?).0 == .Some(.PermissionDenied)
+                }
+            }
+        }
+        let admin = pc_caller(.Admin)
+        for base in [0u64, 2] {
+            recall.expected_revision = .Some(base)
+            assert aia_reason(recovery_submit(mut core, admin, recall)?).0 == .Some(.RevisionConflict)
+        }
+        recall.expected_revision = .None
+        assert aia_reason(recovery_submit(mut core, admin, recall)?).0 == .Some(.InvalidCommand)
+        assert core.show() == show && core.revision() == 1 && core.journal_sequence == 1
+        recall.expected_revision = .Some(1)
+        assert pc_accepted_revision(recovery_submit(mut core, admin, recall)?) == 2 && core.show().virtual_sets[0].camera == 2
+    }
+}
+
+test "virtual desk: authority undoes an edit, not a recall, and a failed append leaves no trace" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = aia_core()?
+        let admin = pc_caller(.Admin)
+        let create = vdi_cmd("make", 0, vdi_create())?
+        let blank = core.show()
+        provide { NoReturnWrites } { assert (try recovery_submit(mut core, admin, create)).is_err() }
+        assert core.show() == blank && core.revision() == 0 && core.batches.is_empty()
+        assert pc_accepted_revision(recovery_submit(mut core, admin, create)?) == 1
+        assert pc_accepted_revision(recovery_submit(mut core, admin, vdi_cmd("move", 1, .Recall { preset: 2, cut: true })?)?) == 2
+        let (_, history) = vdi_event(core)?
+        let .Some(edit) = history.next_undo else { assert false; return }
+        assert pc_accepted_revision(recovery_submit(mut core, admin, pc_cmd("undo", "undo", .Undo { expected_edit: edit }))?) == 3
+        let (scene, after) = vdi_event(core)?
+        assert scene == 5 && after.undo_depth == 0 && after.redo_depth == 1 && core.show().virtual_sets.is_empty()
+    }
+}

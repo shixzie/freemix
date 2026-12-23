@@ -290,9 +290,9 @@ pub fn dispatch_managed_line(
                         let _ = enqueue_command_result_at(mut core, index, result, now_ms)
                         return dispatch_report(core, session_id, .Refused { code: "permission_denied" }, false)
                     }
-                    if caller.web && command.payload is .Animation { .. } | .Plugins { .. } {
+                    if caller.web && command.payload is .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } {
                         let result = rejected_command_result(command.id, "permission_denied",
-                            "keyframes and audio plugins require a native session", core.sessions[index].current_revision,
+                            "keyframes, audio plugins and virtual sets require a native session", core.sessions[index].current_revision,
                             false, .Some(.PermissionDenied))
                         let _ = enqueue_command_result_at(mut core, index, result, now_ms)
                         return dispatch_report(core, session_id, .Refused { code: "permission_denied" }, false)
@@ -421,6 +421,7 @@ pub fn dispatch_managed_line(
         .GuestLobby(request) => dispatch_guest_lobby(mut core, index, session_id, request, now_ms),
         .Talkback(request) => dispatch_talkback(mut core, index, session_id, request, now_ms),
         .AnimationRequest(request) => dispatch_animation(mut core, index, session_id, request, now_ms),
+        .VirtualDeskRequest(request) => dispatch_virtual_sets(mut core, index, session_id, request, now_ms),
         .PluginDeskRequest(request) => dispatch_plugins(mut core, index, session_id, request, now_ms),
         .PluginRestartRequest(request) => dispatch_plugin_restart(mut core, index, session_id, request, now_ms),
         .PtzDeskRequest(request) => dispatch_ptz_read(mut core, index, session_id, request, now_ms),

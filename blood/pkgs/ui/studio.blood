@@ -527,7 +527,8 @@ fn studio_apply_event(
     let notices: Vec<str> = []
     let payload = event.payload.clone()
     if payload is .SceneLayoutChanged { .. } | .TitleChanged { .. } | .MixerChanged { .. } |
-        .MicAutomixChanged { .. } | .CueChanged { .. } | .AnimationChanged { .. } | .PluginDeskChanged { .. } {
+        .MicAutomixChanged { .. } | .CueChanged { .. } | .AnimationChanged { .. } | .PluginDeskChanged { .. } |
+        .VirtualSetChanged { .. } {
         if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision ||
             revision - model.revision != 1 || (try freemix.protocol.validate_event_message(event)).is_err() {
             return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid editor update"] }

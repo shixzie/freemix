@@ -47,6 +47,7 @@ pub enum RemoteAction {
     /// `guest` is who must be in the slot.
     Talk { action: freemix.routing.TalkBoardAction, guest: Option<u64> }
     Page { action: PageAction }
+    VirtualDesk { action: VirtualDeskAction, repeat: Option<ProductionRepeat> }
 }
 
 @derive(Eq, Show)
@@ -175,7 +176,7 @@ priv fn remote_options(args: Vec<str>, guests: bool = false) -> RemoteOptions fa
 /// The first words that also have a `remote-VERB` form, besides the routing words.
 priv fn is_board_word(word: str) -> bool {
     is_desk_word(word) || is_production_word(word) || word is "mic" | "ptz" | "live-delay"
-        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc"
+        | "plugins" | "plugin" | "guests" | "guest" | "talk" | "page" | "disc" | "vset"
 }
 
 /// The command words of `remote-VERB`: `cues` stays one word, and `cue-go`
@@ -220,6 +221,7 @@ pub fn parse_remote(args: Vec<str>) -> RemoteInvocation fails { CliUsageError } 
     if command == "guests" || command == "guest" { return parse_guest(endpoint, args)? }
     if command == "talk" { return parse_talk(endpoint, args)? }
     if command == "page" || command == "disc" { return parse_page(endpoint, args)? }
+    if command == "vset" { return parse_virtual_desk_remote(endpoint, args)? }
     if command == "route" || command == "display" || command == "mix" || command == "stinger" || routing_words(command).is_some() {
         let words = if command == "stinger" && remote_word(args, 2) is "list" | "configure" | "remove" | "fire" {
             [command.clone()].to_vec()
@@ -376,8 +378,9 @@ pub fn remote_help() -> str {
     out.push(plugin_remote_help())
     out.push(guest_remote_help())
     out.push(page_remote_help())
+    out.push(virtual_desk_remote_help())
     out.push("  remote-VERB <127.0.0.1:PORT> is short for the cue, patch, mixer, iso, script, feed, clock, mic, ptz,\n")
-    out.push("  live-delay, plugin, guest, talk, page and disc commands too, such as remote-cues, remote-cue-go, remote-ptz-stop or remote-live-delay.\n")
+    out.push("  live-delay, plugin, guest, talk, page, disc and vset commands too, such as remote-cues, remote-cue-go, remote-ptz-stop or remote-live-delay.\n")
     out.push(remote_deck_help())
     out
 }

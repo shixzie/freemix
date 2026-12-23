@@ -25,8 +25,15 @@ test "private desks: a keyframe change moves the replica and its undo history, l
     assert s.replica.revision == 9 && s.replica.last_event_kind == .Some("animation_changed")
 }
 
-test "private desks: a virtual set change without a projection only advances the revision" {
+test "private desks: a virtual set change moves the replica and its undo history, live or in a batch" {
+    let history = freemix.protocol.EditHistoryStatus.empty()
+    let payload: freemix.protocol.EventPayload = .VirtualSetChanged { change: freemix.protocol.VirtualDeskChange { scene: 5 }, history }
     let s = ts_ready_session(7)?
-    s.replica.apply_durable_batch(ts_batch(8, "virtual_set_changed"))?
-    assert s.replica.revision == 8 && s.replica.last_event_kind == .Some("virtual_set_changed")
+    s.replica.apply_event(ts_event(8, payload))?
+    let batch = ts_batch(9, "virtual_set_changed")
+    assert (try s.replica.apply_durable_batch(batch)).is_err() && s.replica.revision == 8
+    batch.events[0].payload = std.json.encode(payload)
+    s.replica.apply_durable_batch(batch)?
+    assert s.replica.revision == 9 && s.replica.last_event_kind == .Some("virtual_set_changed")
+    assert s.replica.last_edit_history == .Some(history)
 }

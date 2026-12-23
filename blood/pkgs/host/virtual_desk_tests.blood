@@ -1,0 +1,17 @@
+namespace freemix.host
+
+priv fn vdh_action(operation: freemix.protocol.VirtualDeskOperation) -> freemix.auth.Action {
+    command_required_action(.VirtualSet { operation: freemix.protocol.VirtualDeskCommand { scene: 5, operation: operation.clone() } })
+}
+
+test "virtual desk: host policy keeps camera moves apart from edits" {
+    let live: Vec<freemix.protocol.VirtualDeskOperation> = [.Recall { preset: 2, cut: true }, .Hold]
+    for operation in live {
+        assert vdh_action(operation) == .AutoTransition
+    }
+    let edits: Vec<freemix.protocol.VirtualDeskOperation> = [.Create { change: freemix.protocol.VirtualDeskChangeSet {} }, .Remove,
+        .Edit { change: freemix.protocol.VirtualDeskChangeSet { enabled: .Some(true) } }]
+    for operation in edits {
+        assert vdh_action(operation) == .EditProject
+    }
+}

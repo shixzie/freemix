@@ -1,0 +1,95 @@
+namespace freemix.server
+
+/// Answers like the authority. Some request ids ask for a faulty answer.
+priv layer VirtualDesks: ProductionHost needs { ProductionHost } {
+    fn virtual_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.VirtualDeskRequest)
+        -> Option<Result<freemix.protocol.VirtualDeskMessage, freemix.protocol.CommandResult>> {
+        assert request.query.part.allowed(caller.role, caller.web)
+        let id = request.request_id.clone()
+        if id == "gone" { return .None }
+        if id == "refused" || id == "misaddressed" {
+            return .Some(.Err(.Rejected { id: if id == "refused" { id.clone() } else { "other" }, code: "invalid_argument",
+                message: "the page starts past the end", fields: [], current_revision: 20, retryable: false, reason: .Some(.InvalidCommand) }))
+        }
+        let server = test_server_identity()
+        if id == "server" { server.log_id = "another" }
+        let reply: freemix.protocol.VirtualDeskReply = match request.query.part {
+            .Sets => .Sets { offset: 0, total: 0, sets: [] },
+            .Layers { scene } => .Layers { scene, offset: 0, total: 0, layers: [] },
+            .Cameras { scene } | .Presets { scene } => .NoSet { scene },
+        }
+        if id == "part" { reply = .UnknownScene { scene: 99 } }
+        .Some(.Ok(freemix.protocol.VirtualDeskMessage { request_id: if id == "echo" { "other" } else { id }, server, revision: 20, reply }))
+    }
+    ..
+}
+
+priv fn vds_ask(id: str, part: freemix.protocol.VirtualDeskPart) -> str {
+    encode_client_or_fail(.VirtualDeskRequest(freemix.protocol.VirtualDeskRequest { request_id: id.clone(),
+        query: freemix.protocol.VirtualDeskQuery { part, offset: 0 } }))
+}
+
+test "virtual desk: server lets only the right native roles read each part and keeps the cursor" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { VirtualDesks } {
+            let parts: Vec<freemix.protocol.VirtualDeskPart> = [.Sets, .Cameras { scene: 5 }, .Layers { scene: 5 }, .Presets { scene: 5 }]
+            for web in [false, true] {
+                for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Audio, .Replay, .Viewer] {
+                    let core = ready_core(test_config())?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    core.sessions[0].web = web
+                    let _ = take_outbound(mut core, id)
+                    for part in parts {
+                        let allowed = !web && (role is .Admin | .Graphics || (role == .Operator && part is .Sets | .Cameras { .. }))
+                        let report = dispatch_managed_line(mut core, id, vds_ask("read", part), 1)
+                        assert report.outcome == (if allowed { .Handled } else { .Refused { code: "permission_denied" } })
+                        let reply = freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])?
+                        assert (reply is .VirtualDesk(_)) == allowed
+                        assert core.sessions[0].current_revision == 7
+                    }
+                    // Also if a host sent a page without being asked.
+                    let page = freemix.protocol.VirtualDeskMessage { request_id: "x", server: test_server_identity(), revision: 20,
+                        reply: .Presets { scene: 5, offset: 0, total: 0, presets: [] } }
+                    assert (try session_record(.VirtualDesk(page), role, web)).is_ok() == (!web && role is .Admin | .Graphics)
+                }
+            }
+        }
+    }
+}
+
+test "virtual desk: server drops answers to another question and passes refusals on" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let ids: Vec<str> = ["server", "echo", "part", "misaddressed", "gone"]
+        provide { VirtualDesks } {
+            for name in ids {
+                let core = ready_core(test_config())?
+                let id = admit_and_activate(mut core, .Admin, .Admin, 0)?
+                let _ = take_outbound(mut core, id)
+                let code = if name == "gone" { "unavailable" } else { "internal" }
+                assert dispatch_managed_line(mut core, id, vds_ask(name, .Layers { scene: 5 }), 1).outcome == .Refused { code }
+                assert freemix.protocol.decode_server_line(take_outbound(mut core, id).lines[0])? is .Error(_)
+            }
+            let core = ready_core(test_config())?
+            let id = admit_and_activate(mut core, .Admin, .Admin, 0)?
+            let _ = take_outbound(mut core, id)
+            assert dispatch_managed_line(mut core, id, vds_ask("refused", .Sets), 1).outcome == .Handled
+            assert decode_command_result_line(take_outbound(mut core, id).lines[0]) is .Rejected { id: "refused", code: "invalid_argument", .. }
+        }
+    }
+}
+
+test "virtual desk: server stops browser commands before the authority" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        let core = ready_core(test_config())?
+        let id = admit_and_activate(mut core, .Admin, .Admin, 0)?
+        core.sessions[0].web = true
+        let operations: Vec<freemix.protocol.VirtualDeskOperation> = [.Hold, .Remove]
+        for operation in operations {
+            let command = test_command("edit")
+            command.expected_revision = .Some(7)
+            command.payload = .VirtualSet { operation: freemix.protocol.VirtualDeskCommand { scene: 5, operation: operation.clone() } }
+            let report = dispatch_managed_line(mut core, id, encode_client_or_fail(.Command(command)), 1)
+            assert report.outcome == .Refused { code: "permission_denied" } && !report.authority_invoked
+        }
+    }
+}

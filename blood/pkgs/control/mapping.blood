@@ -295,7 +295,7 @@ pub fn command_payload_to_engine_plan(
     match payload.clone() {
         .Inputs { operation } => catalogue_plan(operation),
         .Scene { edit } => scene_plan(edit),
-        .Animation { .. } | .Plugins { .. } => .Err(ControlRefusal.unsupported(
+        .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } => .Err(ControlRefusal.unsupported(
             "operation", "authority_required", "this edit needs an authorized session and a current revision")),
         .Title { operation } => title_plan(show, operation, web),
         .Mixer { operation } => mixer_plan(operation, show),
@@ -670,6 +670,7 @@ pub fn payload_required_action(
             .Title { .. } => .SetTitleAnimation,
         },
         .Plugins { operation } => plugin_desk_action(operation),
+        .VirtualSet { operation } => virtual_desk_action(operation),
         .Title { operation: .Fields { .. } } => .SetTitleFields,
         .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
         .Title { operation: .OffAir { .. } } => .TitleOffAir,

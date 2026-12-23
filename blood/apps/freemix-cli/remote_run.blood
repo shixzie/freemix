@@ -117,6 +117,7 @@ priv fn remote_role(action: RemoteAction) -> freemix.protocol.Role {
         .Guest { action, admin, .. } => guest_role(action, admin),
         .Talk { action, .. } => action.role(),
         .Page { .. } => .Operator,
+        .VirtualDesk { action, .. } => action.role(),
         .Record { .. } | .Stream { .. } => .Operator,
         // The least role that may edit the project; admin tokens cover it.
         .LiveLanSet { .. } | .History { .. } | .ReplaySet { .. } => .Graphics,
@@ -151,10 +152,14 @@ priv fn remote_pin(action: RemoteAction) -> Option<str> needs { std.sys.Env } fa
     .None
 }
 
-/// Another role that may do the same. Neither Audio nor Graphics covers the
-/// other, but both may read a channel patch.
+/// Another role that may do the same, where neither covers the other.
 priv fn remote_other_role(action: RemoteAction) -> Option<freemix.protocol.Role> {
-    if action is .Desk { action: .Patch(.Show(_)), .. } { .Some(.Graphics) } else { .None }
+    match action {
+        .Desk { action: .Patch(.Show(_)), .. } => .Some(.Graphics),
+        // Whoever edits the virtual sets or moves their cameras may list them.
+        .VirtualDesk { action: .List, .. } => .Some(.Operator),
+        _ => .None,
+    }
 }
 
 /// One session, or a second one when the token has only the other role. The
@@ -227,6 +232,7 @@ priv fn remote_session_as(call: RemoteInvocation, role: freemix.protocol.Role) -
         .Guest { action, details, .. } => guest_session(fd, mut w, call, action, details, until)?,
         .Talk { action, guest } => talk_session(fd, mut w, call, action, guest, until)?,
         .Page { action } => page_session(fd, mut w, call, action, snapshot, until)?,
+        .VirtualDesk { action, repeat } => virtual_desk_session(fd, mut w, call, action, repeat, until)?,
         .ReplayStatus => deck_status(fd, mut w, snapshot, false, call.json, until)?,
         .ReelStatus => deck_status(fd, mut w, snapshot, true, call.json, until)?,
         .ReplaySet { .. } | .Replay { .. } | .Reel { .. } => deck_change(fd, mut w, call, snapshot, until)?,

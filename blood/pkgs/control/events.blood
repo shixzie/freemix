@@ -165,6 +165,9 @@ pub fn engine_event_to_payload_in(
         .SceneAnimationChanged { scene } => .Some(.AnimationChanged {
             owner: .Scene { scene: scene.value }, history: edit_history_from_show(show, revision),
         }),
+        .VirtualSetChanged { scene } => .Some(.VirtualSetChanged {
+            change: virtual_desk_change(scene), history: edit_history_from_show(show, revision),
+        }),
         .TitleAnimationChanged { input } => .Some(.AnimationChanged {
             owner: .Title { input: input.value }, history: edit_history_from_show(show, revision),
         }),

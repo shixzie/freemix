@@ -508,6 +508,7 @@ priv fn ks_touch(owner: Option<freemix.protocol.AnimationOwner>, event: freemix.
     }
     match payload {
         .AnimationChanged { owner: changed, .. } => KsTouch { keys: owner == .Some(changed) }
+        .VirtualSetChanged { change, .. } => KsTouch { keys: owner == .Some(.Scene { scene: change.scene }) }
         .SceneLayoutChanged { change, .. } => KsTouch { keys: owner == .Some(.Scene { scene: change.scene.value }) }
         .TitleChanged { change, .. } => KsTouch { keys: change.state.is_none() && owner == .Some(.Title { input: change.input.value }) }
         .InputLifecycleChanged { change, .. } => match change {

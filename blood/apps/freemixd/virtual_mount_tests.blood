@@ -1,0 +1,28 @@
+namespace freemixd_main
+
+test "production routing: virtual sets use the session identity, role and current authority revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory,
+        DetachedWorkers, freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated } {
+        let p = default_demo_project()?
+        let core = freemix.control.ControlCore.from_project(freemix.control.ControlConfig.demo(), p)?
+        let req = freemix.protocol.VirtualDeskRequest { request_id: "sets",
+            query: freemix.protocol.VirtualDeskQuery { part: .Sets, offset: 0 } }
+        let op = page_caller(.Operator)
+        provide { DaemonControlLayer(core, new_media()) } {
+            let .Some(.Ok(reply)) = freemix.server.ProductionHost.virtual_desk(op, req) else { return assert false }
+            assert reply.request_id == "sets" && reply.server == core.server && reply.revision == DaemonMaintenance.revision()
+            assert reply.reply is .Sets { .. }
+            let web = freemix.ingress.CallerContext { web: true, ..op }
+            for caller in [web, page_caller(.Viewer), page_caller(.Audio)] {
+                let .Some(.Err(result)) = freemix.server.ProductionHost.virtual_desk(caller, req) else { return assert false }
+                assert refused_as(result, .PermissionDenied)
+            }
+            req.query.part = .Layers { scene: 999 }
+            let .Some(.Err(no)) = freemix.server.ProductionHost.virtual_desk(op, req) else { return assert false }
+            assert refused_as(no, .PermissionDenied)
+            assert freemix.server.ProductionHost.virtual_desk(page_caller(.Graphics), req) is .Some(.Ok(page)) &&
+                page.reply is .UnknownScene { scene: 999 }
+            assert DaemonMaintenance.revision() == reply.revision
+        }
+    }
+}

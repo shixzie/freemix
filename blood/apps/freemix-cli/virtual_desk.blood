@@ -1,0 +1,299 @@
+namespace freemix_cli_main
+
+// `remote ... vset`: the virtual sets of a running daemon (IN-021). Words,
+// checks and text are those of the local `vset`. A change is made from the set
+// just read, names its revision and is sent once.
+
+@derive(Eq, Show)
+pub enum VirtualDeskAction {
+    List
+    Show { scene: u64 }
+    /// What an operator needs for a recall.
+    Cameras { scene: Option<u64> }
+    Edit(VirtualSetAction)
+    Recall { scene: u64, preset: u32, cut: bool }
+    Hold { scene: u64 }
+}
+
+/// The sets and their cameras, as the daemon reports them.
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskCameras {
+    pub revision: u64
+    pub sets: Vec<freemix.protocol.VirtualDeskSet>
+    /// Only when one scene was named.
+    pub cameras: Vec<freemix.protocol.VirtualDeskCamera> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskReceipt {
+    pub command: str
+    pub scene: u64
+    pub revision: u64
+}
+
+/// One scene at one revision.
+priv struct VirtualDeskDesign {
+    revision: u64
+    sets: Vec<freemix.model.VirtualSet>
+    scenes: Vec<freemix.model.Scene>
+}
+
+pub fn VirtualDeskAction.changes(action: VirtualDeskAction) -> bool { action is .Edit(_) | .Recall { .. } | .Hold { .. } }
+
+/// The least role that may do it. Admin tokens cover both. An operator may
+/// list the sets too, see `remote_other_role`.
+pub fn VirtualDeskAction.role(action: VirtualDeskAction) -> freemix.protocol.Role {
+    match action {
+        .List | .Show { .. } | .Edit(_) => .Graphics,
+        .Cameras { .. } | .Recall { .. } | .Hold { .. } => .Operator,
+    }
+}
+
+// ---- Arguments -----------------------------------------------------------
+
+/// `words` follow `vset`.
+pub fn parse_virtual_desk(words: [str]) -> VirtualDeskAction fails { CliUsageError } {
+    let count = words.len()
+    if count > 0 {
+        match words[0] {
+            "cameras" if count <= 2 => {
+                let scene: Option<u64> = .None
+                if count == 2 { scene = .Some(vset_number(words[1], "a scene", 1, MAX_ID)?) }
+                return .Cameras { scene }
+            }
+            "camera" if count == 3 || (count == 4 && words[3] == "cut") => return .Recall {
+                scene: vset_number(words[1], "a scene", 1, MAX_ID)?, preset: vset_number(words[2], "a preset", 1, 4_294_967_295)?.to_u32(),
+                cut: count == 4,
+            },
+            "hold" if count == 2 => return .Hold { scene: vset_number(words[1], "a scene", 1, MAX_ID)? },
+            _ => {}
+        }
+    }
+    match parse_virtual_set(words)? {
+        .List => .List,
+        .Show { scene } => .Show { scene },
+        .Camera { .. } => fail vset_usage("camera takes a scene, a preset and optionally cut"),
+        edit => .Edit(edit.clone()),
+    }
+}
+
+/// The first word is `vset`.
+priv fn parse_virtual_desk_options(o: RemoteOptions) -> (VirtualDeskAction, Option<ProductionRepeat>) fails { CliUsageError } {
+    if o.words.is_empty() { fail vset_usage("unknown command") }
+    let action = parse_virtual_desk(o.words[1..])?
+    if !action.changes() && (o.expected.is_some() || o.key.is_some() || o.repeat.is_some()) {
+        fail remote_usage("only changes take --expect, --key or --repeat")
+    }
+    let .Some(text) = o.repeat else { return (action, .None) }
+    let earlier = production_repeat(text)?
+    if earlier.bind.is_some() { fail remote_usage("--repeat does not belong to this command") }
+    if o.key.is_none() || o.expected.is_some() { fail remote_usage("--repeat needs the --key of the earlier command and takes no --expect") }
+    (action, .Some(earlier))
+}
+
+priv fn parse_virtual_desk_remote(endpoint: str, args: Vec<str>) -> RemoteInvocation fails { CliUsageError } {
+    let o = remote_options(args)?
+    let (action, repeat) = parse_virtual_desk_options(o)?
+    RemoteInvocation {
+        endpoint: endpoint.clone(), action: .VirtualDesk { action, repeat }, json: o.json, timeout_ms: o.timeout_ms,
+        expect_revision: o.expected, retry_key: o.key.clone(),
+    }
+}
+
+// ---- Building a command --------------------------------------------------
+
+/// The scene and its set as the local editor has them. Sources stay unknown;
+/// a keyed layer only gets some key, for the text.
+priv fn virtual_desk_design(revision: u64, scene: u64, header: Option<freemix.protocol.VirtualDeskSet>, name: str,
+    layers: [freemix.protocol.VirtualDeskSceneLayer], presets: [freemix.protocol.VirtualDeskPreset]) -> VirtualDeskDesign {
+    let id = freemix.types.SceneId { value: scene }
+    let shown = freemix.model.Scene { id, name: name.clone() }
+    let placed: Vec<freemix.model.VirtualSetLayer> = []
+    for row in layers {
+        let layer = freemix.model.Layer { id: freemix.types.LayerId { value: row.layer }, name: row.name.clone() }
+        if row.keyed { layer.key = .Some(.Chroma(freemix.model.ChromaLayerKey {})) }
+        shown.layers.push(layer)
+        if row.placed is .Some(wire) { placed.push(freemix.control.virtual_desk_model_layer(wire)) }
+    }
+    let out = VirtualDeskDesign { revision, sets: [], scenes: [shown] }
+    if header is .Some(set) {
+        let rows: Vec<freemix.model.VirtualSetPreset> = []
+        for row in presets { rows.push(freemix.control.virtual_desk_model_preset(row)) }
+        out.sets.push(freemix.model.VirtualSet { scene: id, enabled: set.enabled, camera: set.camera, layers: placed, presets: rows })
+    }
+    out
+}
+
+/// The operation of an edit. A repeat has to say the same whether or not the
+/// earlier attempt was applied, so only a layer or preset looks at the set,
+/// for the settings that were not typed.
+priv fn virtual_desk_edit(design: VirtualDeskDesign, action: VirtualSetAction, repeated: bool)
+    -> freemix.protocol.VirtualDeskOperation fails { CliFailure } {
+    let change = freemix.protocol.VirtualDeskChangeSet {}
+    let after: Option<freemix.model.VirtualSet> = .None
+    if !repeated || action is .Layer { .. } | .Preset { .. } { after = change_virtual_set(design.sets, design.scenes, action)? }
+    match action {
+        .Create { .. } => return .Create { change },
+        .Remove { .. } => return .Remove,
+        .Enable { on, .. } => change.enabled = .Some(on),
+        .Unlayer { layer, .. } => change.remove_layers.push(layer),
+        .Unpreset { preset, .. } => change.remove_presets.push(preset),
+        .Layer { layer, .. } => {
+            if after is .Some(set) && set.layer(freemix.types.LayerId { value: layer }) is .Some(row) {
+                change.layers.push(freemix.control.virtual_desk_layer(row))
+            }
+        }
+        .Preset { preset, .. } => {
+            if after is .Some(set) && set.preset(preset) is .Some(row) { change.presets.push(freemix.control.virtual_desk_preset(row)) }
+        }
+        _ => {}
+    }
+    if change.is_empty() { fail CliFailure.domain("this command changes nothing") }
+    .Edit { change }
+}
+
+// ---- Output --------------------------------------------------------------
+
+priv fn virtual_desk_set_line(set: freemix.protocol.VirtualDeskSet) -> str {
+    let out = "scene ${set.scene} \"${remote_clean(set.name)}\" ${if set.enabled { "on" } else { "off" }} camera=${set.camera}"
+    if set.live is .Some(live) {
+        let motion = match live.motion { .Moving => "moving", .Resting => "resting", .Held => "held" }
+        out.push(" ${motion} x=${live.pose.x} y=${live.pose.y} zoom=${live.pose.zoom}")
+    }
+    out.push(" layers=${set.layers} presets=${set.presets}\n")
+    out
+}
+
+pub fn virtual_desk_cameras_text(report: VirtualDeskCameras, json: bool) -> str {
+    if json { return "${std.json.encode(report)}\n" }
+    let out = "revision=${report.revision}\n"
+    if report.sets.is_empty() { out.push("No virtual sets.\n") }
+    for set in report.sets { out.push(virtual_desk_set_line(set)) }
+    for row in report.cameras { out.push("  preset ${row.preset} \"${remote_clean(row.name)}\" frames=${row.move_frames}\n") }
+    out
+}
+
+priv fn virtual_desk_remote_help() -> str {
+    let out: str = "\nVirtual sets of a running daemon (R = freemix-cli remote <127.0.0.1:PORT>):\n"
+    out.push("  R vset cameras [SCENE]                Sets, where their cameras are, and the presets of one.\n")
+    out.push("  R vset camera SCENE ID [cut]          Moves the camera to a preset; cut arrives at once.\n")
+    out.push("  R vset hold SCENE                     Stops the camera where it is.\n")
+    out.push("  R vset [list | show SCENE]\n")
+    out.push("  R vset create|remove|on|off SCENE | layer ... | unlayer ... | preset ... | unpreset ...   As in the local vset.\n")
+    out.push("  cameras, camera and hold need operator access, list operator or graphics, the rest graphics; admin has both.\n")
+    out.push("  A padlock on the project or on an input that shows the scene stops edits, but not camera and hold.\n")
+    out.push("  A change applies only to the revision it was made from. After exit code 3 it prints the --repeat and --key\n")
+    out.push("  that repeat exactly it, which the daemon applies only once.\n")
+    out
+}
+
+// ---- Session -------------------------------------------------------------
+
+priv fn virtual_desk_ask(fd: std.os.Fd, mut w: RemoteWire, query: freemix.protocol.VirtualDeskQuery, until: u64)
+    -> freemix.protocol.VirtualDeskMessage needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let request = freemix.protocol.VirtualDeskRequest { request_id: remote_id()?, query }
+    let line = freemix.protocol.encode_client_line(.VirtualDeskRequest(request.clone())) catch {
+        _ => fail CliFailure.domain("invalid virtual set query")
+    }
+    remote_write(fd, w, line)?
+    while remote_next(fd, mut w, until)? is .Some(frame) {
+        if frame is .Server(.VirtualDesk(msg)) && msg.request_id == request.request_id {
+            if !msg.answers(request) || w.server != .Some(msg.server.clone()) {
+                fail CliFailure.domain("the daemon answered another virtual set query")
+            }
+            return msg.clone()
+        }
+        if frame is .CommandResult(.Rejected { id, code, .. }) && id == request.request_id {
+            fail CliFailure.domain("the daemon refused to report its virtual sets (${remote_text(w, code)})")
+        }
+        desk_refusal(w, frame, request.request_id)?
+    }
+    fail CliFailure.domain("the daemon did not report its virtual sets in time; nothing was changed")
+}
+
+/// Every page of one part at one revision.
+priv fn virtual_desk_read(fd: std.os.Fd, mut w: RemoteWire, part: freemix.protocol.VirtualDeskPart, until: u64)
+    -> freemix.protocol.VirtualDeskView needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let .Some(server) = w.server.clone() else { fail CliFailure.domain("the daemon skipped the handshake") }
+    let view = freemix.protocol.VirtualDeskView.new(server, part)
+    while view.next_query() is .Some(query) {
+        if remote_now() >= until { fail CliFailure.domain("the show is changing too quickly to read; nothing was changed") }
+        let msg = virtual_desk_ask(fd, mut w, query, until)?
+        let _ = view.install(msg) catch { _ => fail CliFailure.domain("the daemon sent virtual set pages that do not fit") }
+    }
+    view
+}
+
+priv fn virtual_desk_read_design(fd: std.os.Fd, mut w: RemoteWire, scene: u64, until: u64) -> VirtualDeskDesign
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    while remote_now() < until {
+        let layers = virtual_desk_read(fd, mut w, .Layers { scene }, until)?
+        if layers.missing { fail CliFailure.domain("the show has no scene ${scene}; nothing was changed") }
+        let sets = virtual_desk_read(fd, mut w, .Sets, until)?
+        let presets = virtual_desk_read(fd, mut w, .Presets { scene }, until)?
+        // Parts of two revisions do not belong together.
+        if layers.revision != sets.revision || layers.revision != presets.revision { continue }
+        let header: Option<freemix.protocol.VirtualDeskSet> = .None
+        for row in sets.sets { if row.scene == scene { header = .Some(row.clone()) } }
+        let name = if header is .Some(row) { row.name.clone() } else { "Scene ${scene}" }
+        return virtual_desk_design(layers.revision ?? 0, scene, header, name, layers.layers, presets.presets)
+    }
+    fail CliFailure.domain("the show is changing too quickly to read; nothing was changed")
+}
+
+priv fn virtual_desk_read_cameras(fd: std.os.Fd, mut w: RemoteWire, scene: Option<u64>, until: u64) -> VirtualDeskCameras
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    while remote_now() < until {
+        let sets = virtual_desk_read(fd, mut w, .Sets, until)?
+        let out = VirtualDeskCameras { revision: sets.revision ?? 0, sets: sets.sets.clone() }
+        let .Some(id) = scene else { return out }
+        let cameras = virtual_desk_read(fd, mut w, .Cameras { scene: id }, until)?
+        if cameras.missing { fail CliFailure.domain("scene ${id} has no virtual set") }
+        if cameras.revision != sets.revision { continue }
+        out.sets.retain { row => row.scene == id }
+        out.cameras = cameras.cameras.clone()
+        return out
+    }
+    fail CliFailure.domain("the show is changing too quickly to read; nothing was changed")
+}
+
+priv fn virtual_desk_session(
+    fd: std.os.Fd, mut w: RemoteWire, call: RemoteInvocation, action: VirtualDeskAction, repeat: Option<ProductionRepeat>, until: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { CliFailure } {
+    let command = freemix.protocol.VirtualDeskCommand { scene: 0, operation: .Hold }
+    let expected: u64 = 0
+    match action {
+        .List => return virtual_desk_cameras_text(virtual_desk_read_cameras(fd, mut w, .None, until)?, call.json),
+        .Cameras { scene } => return virtual_desk_cameras_text(virtual_desk_read_cameras(fd, mut w, scene, until)?, call.json),
+        .Show { scene } => {
+            let design = virtual_desk_read_design(fd, mut w, scene, until)?
+            return virtual_set_text(design.sets, design.scenes, .Some(scene), design.revision, call.json)?
+        }
+        .Edit(edit) => {
+            command.scene = edit.scene() ?? 0
+            let design = virtual_desk_read_design(fd, mut w, command.scene, until)?
+            if repeat.is_none() { expected = desk_guard(call, design.revision)? }
+            command.operation = virtual_desk_edit(design, edit, repeat.is_some())?
+        }
+        .Recall { scene, preset, cut } => {
+            command.scene = scene
+            command.operation = .Recall { preset, cut }
+            if repeat.is_none() {
+                let seen = virtual_desk_read_cameras(fd, mut w, .Some(scene), until)?
+                expected = desk_guard(call, seen.revision)?
+                if !(seen.cameras.any { row => row.preset == preset }) {
+                    fail CliFailure.domain("the set has no preset ${preset}; nothing was changed")
+                }
+            }
+        }
+        .Hold { scene } => {
+            command.scene = scene
+            if repeat.is_none() { expected = desk_guard(call, virtual_desk_read_cameras(fd, mut w, .Some(scene), until)?.revision)? }
+        }
+    }
+    if repeat is .Some(earlier) { expected = earlier.revision }
+    let revision = production_submit(fd, mut w, call, .VirtualSet { operation: command.clone() }, expected, until)?
+    let receipt = VirtualDeskReceipt { command: command.token(), scene: command.scene, revision }
+    if call.json { return "${std.json.encode(receipt)}\n" }
+    "${receipt.command} accepted scene=${receipt.scene} revision=${revision}\n"
+}

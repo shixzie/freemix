@@ -26,6 +26,8 @@ pub service ProductionHost default ProductionHost.Unavailable {
     fn talkback_disconnect(session_id: u64)
     fn animation_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.AnimationRequest)
         -> Option<Result<freemix.protocol.AnimationMessage, freemix.protocol.CommandResult>>
+    fn virtual_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.VirtualDeskRequest)
+        -> Option<Result<freemix.protocol.VirtualDeskMessage, freemix.protocol.CommandResult>>
     /// `None` also for a slot that is not there.
     fn plugin_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest)
         -> Option<freemix.protocol.PluginDeskMessage>
@@ -54,6 +56,8 @@ pub layer ProductionHost.Unavailable: ProductionHost {
     fn talkback_disconnect(_session_id: u64) {}
     fn animation_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.AnimationRequest)
         -> Option<Result<freemix.protocol.AnimationMessage, freemix.protocol.CommandResult>> { .None }
+    fn virtual_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.VirtualDeskRequest)
+        -> Option<Result<freemix.protocol.VirtualDeskMessage, freemix.protocol.CommandResult>> { .None }
     fn plugin_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest)
         -> Option<freemix.protocol.PluginDeskMessage> { .None }
     fn plugin_restart(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginRestartRequest, now_ms: u64)

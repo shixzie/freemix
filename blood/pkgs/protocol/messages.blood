@@ -1059,8 +1059,9 @@ pub enum CommandPayload {
     Title { operation: TitleCommand }
     Mixer { operation: MixerCommand }
     MicAutomix { operation: MicDeskCommand }
-    /// These two always name the revision they were planned against.
+    /// These three always name the revision they were planned against.
     Animation { change: AnimationChange }
+    VirtualSet { operation: VirtualDeskCommand }
     Plugins { operation: PluginDeskCommand }
     Cue { operation: CueDeskCommand }
     ProductionClock { operation: ClockDeskCommand }
@@ -1116,6 +1117,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Mixer { operation } => operation.token(),
         .MicAutomix { operation } => operation.token(),
         .Animation { .. } => "animation_edit",
+        .VirtualSet { operation } => operation.token(),
         .Plugins { operation } => operation.token(),
         .Cue { operation } => operation.token(),
         .ProductionClock { operation } => operation.token(),
@@ -1186,7 +1188,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
     {
         fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
     }
-    if command.payload is .Animation { .. } | .Plugins { .. } {
+    if command.payload is .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } {
         if command.expected_revision.is_none() {
             fail WireError.InvalidField { field: "expected_revision", value: "missing" }
         }
@@ -1198,6 +1200,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Mixer { operation } => operation.validate()?,
         .MicAutomix { operation } => operation.validate()?,
         .Animation { change } => change.validate()?,
+        .VirtualSet { operation } => operation.validate()?,
         .Plugins { operation } => operation.validate()?,
         .Cue { operation } => operation.validate()?,
         .ProductionClock { operation } => operation.validate()?,
@@ -1366,6 +1369,8 @@ pub enum EventPayload {
     PluginDeskChanged { change: PluginDeskChange, history: EditHistoryStatus }
     /// Names whose keyframes changed and nothing else, as it reaches every role.
     AnimationChanged { owner: AnimationOwner, history: EditHistoryStatus }
+    /// Names the scene and nothing else, as it reaches every role.
+    VirtualSetChanged { change: VirtualDeskChange, history: EditHistoryStatus }
     /// A missing status invalidates the cue index; re-read at this revision.
     CueChanged { status: Option<CueDeskStatus>, frame: u64 }
     ShortcutChanged { change: ShortcutChange, total: u16, history: EditHistoryStatus }
@@ -1412,6 +1417,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .MicAutomixChanged { .. } => "mic_automix_changed",
         .PluginDeskChanged { .. } => "plugin_desk_changed",
         .AnimationChanged { .. } => "animation_changed",
+        .VirtualSetChanged { .. } => "virtual_set_changed",
         .CueChanged { .. } => "cue_changed",
         .ShortcutChanged { .. } => "shortcut_changed",
         .InputRenamed { .. } => "input_renamed",
@@ -1480,7 +1486,7 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
         let kind = batch.events[i].event_type
         if kind == "scene_layout_changed" || kind == "title_changed" || kind == "mixer_changed" ||
             kind == "mic_automix_changed" || kind == "plugin_desk_changed" ||
-            kind == "animation_changed" || kind == "cue_changed" {
+            kind == "animation_changed" || kind == "virtual_set_changed" || kind == "cue_changed" {
             let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
                 fail WireError.InvalidStructure { detail: "invalid editor event" }
             }
@@ -1828,6 +1834,7 @@ pub enum ClientMessage {
     GuestLobby(GuestLobbyRequest)
     Talkback(TalkbackRequest)
     AnimationRequest(AnimationRequest)
+    VirtualDeskRequest(VirtualDeskRequest)
     PluginDeskRequest(PluginDeskRequest)
     PluginRestartRequest(PluginRestartRequest)
     TitlePreviewRequest(TitlePreviewRequest)
@@ -1883,6 +1890,7 @@ pub enum ServerMessage {
     GuestLobby(GuestLobbyMessage)
     Talkback(TalkbackMessage)
     Animation(AnimationMessage)
+    VirtualDesk(VirtualDeskMessage)
     PluginDesk(PluginDeskMessage)
     TitlePreviewPart(TitlePreviewPart)
     DisplayOutputStatus(DisplayStatusMessage)

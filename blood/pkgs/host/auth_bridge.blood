@@ -118,6 +118,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
             .Title { .. } => .SetTitleAnimation,
         },
         .Plugins { .. } => .AudioMixer,
+        .VirtualSet { operation } => if operation.operation.is_live() { .AutoTransition } else { .EditProject },
         .Title { operation: .Fields { .. } } => .SetTitleFields,
         .Title { operation: .Take { fields, .. } } => if fields.is_empty() { .TakeTitle } else { .TakeTitleWithFields },
         .Title { operation: .OffAir { .. } } => .TitleOffAir,

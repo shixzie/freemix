@@ -1,0 +1,116 @@
+namespace freemix.control
+
+// Reads of the virtual sets. Scene and layer names go out as labels, because
+// an imported name can be a file path. A layer's source, key and effects stay
+// here. Preset names are exact only for those who may save them.
+
+/// How many rows from `offset` fit one page, and at least one if any is left.
+priv fn virtual_desk_fit<T: std.Json>(rows: [T], offset: u64) -> u64 {
+    let bytes: u64 = 0
+    for i in offset..rows.len() {
+        bytes += std.json.encode(rows[i]).len() + 1
+        if bytes > freemix.protocol.MAX_VIRTUAL_DESK_PAGE_BYTES && i > offset { return i }
+    }
+    rows.len()
+}
+
+priv fn virtual_desk_permille(value: freemix.virtualset.Rational) -> u32 fails { freemix.virtualset.PlanError } {
+    value.checked_mul(freemix.virtualset.Rational.integer(1_000))?.round_half_up().to_u32()
+}
+
+/// Where the camera is at the show's frame. `None` if that cannot be told.
+priv fn virtual_desk_live(show: freemix.engine.ShowState, set: freemix.model.VirtualSet) -> Option<freemix.protocol.VirtualDeskLive> {
+    let .Ok(state) = (try freemix.virtualset.set_camera_at(set, show.virtual_cameras, show.current_frame)) else { return .None }
+    let pose: Option<freemix.protocol.VirtualDeskPose> = try {
+        .Some(freemix.protocol.VirtualDeskPose {
+            x: virtual_desk_permille(state.pan_x())?, y: virtual_desk_permille(state.pan_y())?, zoom: virtual_desk_permille(state.zoom())?,
+        })
+    } catch { _ => .None }
+    let motion: freemix.protocol.VirtualDeskMotion = .Held
+    if set.preset(set.camera) is .Some(preset) && (try freemix.virtualset.saved_pose(preset.pose)) is .Ok(goal) && goal.state() == state {
+        motion = .Resting
+    }
+    for c in show.virtual_cameras { if c.scene == set.scene && c.moving_at(show.current_frame) { motion = .Moving } }
+    .Some(freemix.protocol.VirtualDeskLive { pose: pose?, motion })
+}
+
+priv fn virtual_desk_set_row(show: freemix.engine.ShowState, set: freemix.model.VirtualSet) -> freemix.protocol.VirtualDeskSet {
+    let fallback = "Scene ${set.scene.value}"
+    let name = fallback.clone()
+    if show.scene_index(set.scene) is .Some(i) { name = animation_label(show.scenes[i].name, fallback, []) }
+    freemix.protocol.VirtualDeskSet {
+        scene: set.scene.value, name, enabled: set.enabled, camera: set.camera, live: virtual_desk_live(show, set),
+        layers: set.layers.len().to_u32(), presets: set.presets.len().to_u32(),
+    }
+}
+
+priv fn virtual_desk_page(show: freemix.engine.ShowState, part: freemix.protocol.VirtualDeskPart, offset: u64)
+    -> Option<freemix.protocol.VirtualDeskReply> {
+    let from = offset.to_u32()
+    let .Some(scene) = part.scene() else {
+        let rows = show.virtual_sets.map { set => virtual_desk_set_row(show, set) }
+        if offset > rows.len() { return .None }
+        let end = virtual_desk_fit(rows.view_of(), offset)
+        return .Some(.Sets { offset: from, total: rows.len().to_u32(), sets: rows.view_of()[offset..end].to_vec() })
+    }
+    let id = freemix.types.SceneId { value: scene }
+    let .Some(place) = show.scene_index(id) else { return .Some(.UnknownScene { scene }) }
+    let at = freemix.model.virtual_set_index(show.virtual_sets, id)
+    if part is .Layers { .. } {
+        let rows: Vec<freemix.protocol.VirtualDeskSceneLayer> = []
+        for layer in show.scenes[place].layers {
+            let placed: Option<freemix.protocol.VirtualDeskLayer> = .None
+            if at is .Some(i) && show.virtual_sets[i].layer(layer.id) is .Some(row) { placed = .Some(virtual_desk_layer(row)) }
+            rows.push(freemix.protocol.VirtualDeskSceneLayer {
+                layer: layer.id.value, name: animation_label(layer.name, "Layer ${layer.id.value}", []),
+                keyed: layer.key.is_some() || layer.matte.is_some(), placed,
+            })
+        }
+        if offset > rows.len() { return .None }
+        let end = virtual_desk_fit(rows.view_of(), offset)
+        return .Some(.Layers { scene, offset: from, total: rows.len().to_u32(), layers: rows.view_of()[offset..end].to_vec() })
+    }
+    let .Some(i) = at else { return .Some(.NoSet { scene }) }
+    let set = show.virtual_sets[i].clone()
+    if offset > set.presets.len() { return .None }
+    let total = set.presets.len().to_u32()
+    if part is .Presets { .. } {
+        let rows = set.presets.map { row => virtual_desk_preset(row) }
+        let end = virtual_desk_fit(rows.view_of(), offset)
+        return .Some(.Presets { scene, offset: from, total, presets: rows.view_of()[offset..end].to_vec() })
+    }
+    let rows = set.presets.map { row => freemix.protocol.VirtualDeskCamera {
+        preset: row.id, name: animation_label(row.name, "Preset ${row.id}", []), move_frames: row.move_frames,
+    } }
+    let end = virtual_desk_fit(rows.view_of(), offset)
+    .Some(.Cameras { scene, offset: from, total, camera: set.camera, cameras: rows.view_of()[offset..end].to_vec() })
+}
+
+/// Answers one page. `show` and `revision` must be of one authority state. A
+/// page asked for at another revision is answered with the first of this one.
+pub fn virtual_desk_query_reply(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext,
+    server: freemix.protocol.ServerIdentity, revision: u64, request: freemix.protocol.VirtualDeskRequest)
+    -> Result<freemix.protocol.VirtualDeskMessage, ControlRefusal> {
+    if !request.query.part.allowed(caller.role, caller.web) {
+        return .Err(title_refusal(.PermissionDenied, "role", "permission_denied",
+            "virtual sets need a native Graphics or Admin session, or Operator for their cameras"))
+    }
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("query", "invalid_virtual_desk_query", "the virtual set query is invalid"))
+    }
+    let offset = if request.query.at == .Some(revision) { request.query.offset.to_u64() } else { 0 }
+    let .Some(reply) = virtual_desk_page(show, request.query.part, offset) else {
+        return .Err(ControlRefusal.invalid("offset", "out_of_range", "the page starts past the end"))
+    }
+    let message = freemix.protocol.VirtualDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply }
+    if (try message.validate()).is_err() {
+        return .Err(title_refusal(.Internal, "query", "unreadable_virtual_set", "the virtual set cannot be sent"))
+    }
+    .Ok(move message)
+}
+
+/// `virtual_desk_query_reply` while holding the authority lock.
+pub fn editor_virtual_desk(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.VirtualDeskRequest)
+    -> Result<freemix.protocol.VirtualDeskMessage, ControlRefusal> {
+    virtual_desk_query_reply(freemix.engine.authority_show_view(core.engine), caller, core.server, core.revision(), request)
+}

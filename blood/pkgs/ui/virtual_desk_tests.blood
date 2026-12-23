@@ -1,0 +1,14 @@
+namespace freemix.ui
+
+test "virtual desk: Studio commands name the revision seen and only the next change moves it" {
+    let model = t_studio_ready()
+    let operation = freemix.protocol.VirtualDeskCommand { scene: 5, operation: .Hold }
+    let .Ok((_, command)) = model.tracker.queue(.VirtualSet { operation }, .None) else { assert false; return }
+    assert command.expected_revision == .Some(3)
+    let change = freemix.protocol.VirtualDeskChange { scene: 5 }
+    let payload: freemix.protocol.EventPayload = .VirtualSetChanged { change, history: freemix.protocol.EditHistoryStatus.empty() }
+    let skipped = apply_server_message(model, .Event(t_event(5, payload)), 1000)
+    assert !skipped.handled && skipped.model == model
+    let next = apply_server_message(model, .Event(t_event(4, payload)), 1000)
+    assert next.model.revision == 4 && !apply_server_message(next.model, .Event(t_event(4, payload)), 1001).handled
+}

@@ -1,0 +1,254 @@
+namespace freemix.protocol
+
+// Virtual sets over the wire (IN-021): commands. An edit sends whole rows and
+// leaves the others, so nobody has to send back what they did not change.
+// Moving the camera is a live operation and has its own operations. Every
+// command names the revision that it was planned against.
+
+pub const MAX_VIRTUAL_DESK_SETS: u64 = 16
+/// Rows of one set. A scene may have more layers, which the camera leaves alone.
+pub const MAX_VIRTUAL_DESK_LAYERS: u64 = 31
+pub const MAX_VIRTUAL_DESK_PRESETS: u64 = 64
+pub const MAX_VIRTUAL_DESK_NAME_BYTES: u64 = 64
+pub const MAX_VIRTUAL_DESK_EASING_POINTS: u64 = 16
+pub const MAX_VIRTUAL_DESK_MOVE_FRAMES: u32 = 36_000
+pub const MIN_VIRTUAL_DESK_ZOOM: u32 = 1_000
+pub const MAX_VIRTUAL_DESK_ZOOM: u32 = 8_000
+pub const MAX_VIRTUAL_DESK_SHADOW_OFFSET: i32 = 250
+pub const MAX_VIRTUAL_DESK_SHADOW_BLUR: u32 = 64
+/// Corners run from 0 to this value across the set.
+pub const VIRTUAL_DESK_CORNER_UNIT: u32 = 10_000
+/// Most JSON bytes of one change. A larger edit goes in several.
+pub const MAX_VIRTUAL_DESK_CHANGE_BYTES: u64 = 48 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VirtualDeskRole { Background, Talent, Foreground }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskCorner {
+    pub x: u32
+    pub y: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskCorners {
+    pub top_left: VirtualDeskCorner
+    pub top_right: VirtualDeskCorner
+    pub bottom_right: VirtualDeskCorner
+    pub bottom_left: VirtualDeskCorner
+}
+
+/// All values are in thousandths.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskReflection {
+    pub floor: u32
+    pub opacity: u32
+    pub fade: u32
+}
+
+/// `blur` is in project pixels, the rest in thousandths.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskShadow {
+    pub x: i32
+    pub y: i32
+    pub blur: u32
+    pub opacity: u32
+}
+
+/// How the set treats one layer of its scene.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskLayer {
+    pub layer: u64
+    pub role: VirtualDeskRole
+    pub parallax: u32
+    pub corners: Option<VirtualDeskCorners> = .None
+    pub reflection: Option<VirtualDeskReflection> = .None
+    pub shadow: Option<VirtualDeskShadow> = .None
+}
+
+/// Centre and zoom of the camera in thousandths.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskPose {
+    pub x: u32
+    pub y: u32
+    pub zoom: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskEase {
+    pub time: u32
+    pub value: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub enum VirtualDeskEasing { Linear, Smooth, Curve { points: Vec<VirtualDeskEase> } }
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskPreset {
+    pub preset: u32
+    pub name: str
+    pub pose: VirtualDeskPose
+    /// 0 cuts.
+    pub move_frames: u32
+    pub easing: VirtualDeskEasing
+}
+
+/// Rows named here are replaced whole or added; the others stay. All of it is
+/// applied or none, as one undo step. Removals go first.
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskChangeSet {
+    pub enabled: Option<bool> = .None
+    pub layers: Vec<VirtualDeskLayer> = []
+    pub remove_layers: Vec<u64> = []
+    pub presets: Vec<VirtualDeskPreset> = []
+    /// Never the preset that the camera is at or travelling to.
+    pub remove_presets: Vec<u32> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub enum VirtualDeskOperation {
+    /// Starts with one preset, 1 "Wide", where the camera rests, and applies
+    /// `change` to that. The scene must not have a set yet.
+    Create { change: VirtualDeskChangeSet }
+    Edit { change: VirtualDeskChangeSet }
+    Remove
+    /// Sends the camera to a preset from wherever it is. `cut` arrives at once.
+    Recall { preset: u32, cut: bool }
+    /// Stops the camera where it is.
+    Hold
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskCommand {
+    pub scene: u64
+    pub operation: VirtualDeskOperation
+}
+
+/// What a durable event says. Whoever may see more reads it again.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskChange { pub scene: u64 }
+
+priv fn bad_virtual_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid virtual set" }
+}
+
+priv fn too_many_virtual_desk(field: str, count: u64, maximum: u64) -> WireError {
+    .TooManyItems { field: field.clone(), count, maximum }
+}
+
+/// Whether it moves the camera instead of editing the project.
+pub fn VirtualDeskOperation.is_live(operation: VirtualDeskOperation) -> bool { operation is .Recall { .. } | .Hold }
+
+pub fn VirtualDeskCommand.token(command: VirtualDeskCommand) -> str {
+    match command.operation {
+        .Create { .. } => "virtual_set_create",
+        .Edit { .. } => "virtual_set_edit",
+        .Remove => "virtual_set_remove",
+        .Recall { .. } => "virtual_camera_recall",
+        .Hold => "virtual_camera_hold",
+    }
+}
+
+pub fn VirtualDeskChangeSet.is_empty(change: VirtualDeskChangeSet) -> bool {
+    change.enabled.is_none() && change.layers.is_empty() && change.remove_layers.is_empty() &&
+        change.presets.is_empty() && change.remove_presets.is_empty()
+}
+
+pub fn VirtualDeskPose.validate(pose: VirtualDeskPose) fails { WireError } {
+    if pose.x > 1_000 || pose.y > 1_000 || pose.zoom < MIN_VIRTUAL_DESK_ZOOM || pose.zoom > MAX_VIRTUAL_DESK_ZOOM {
+        fail bad_virtual_desk("pose")
+    }
+}
+
+/// Whether four corners make a usable shape is the show's to say.
+pub fn VirtualDeskLayer.validate(row: VirtualDeskLayer) fails { WireError } {
+    if row.layer == 0 { fail bad_virtual_desk("layer") }
+    if row.parallax > 1_000 { fail bad_virtual_desk("parallax") }
+    if row.corners is .Some(c) {
+        let corners: [VirtualDeskCorner; 4] = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+        for p in corners {
+            if p.x > VIRTUAL_DESK_CORNER_UNIT || p.y > VIRTUAL_DESK_CORNER_UNIT { fail bad_virtual_desk("corners") }
+        }
+    }
+    if row.role is .Background && (row.reflection.is_some() || row.shadow.is_some()) { fail bad_virtual_desk("role") }
+    if row.reflection is .Some(r) {
+        if r.floor > 1_000 || r.opacity > 1_000 || r.fade == 0 || r.fade > 1_000 { fail bad_virtual_desk("reflection") }
+    }
+    if row.shadow is .Some(s) {
+        let reach = MAX_VIRTUAL_DESK_SHADOW_OFFSET
+        if s.x < -reach || s.x > reach || s.y < -reach || s.y > reach || s.opacity > 1_000 || s.blur > MAX_VIRTUAL_DESK_SHADOW_BLUR {
+            fail bad_virtual_desk("shadow")
+        }
+    }
+}
+
+pub fn VirtualDeskEasing.validate(easing: VirtualDeskEasing) fails { WireError } {
+    let .Curve { points } = easing else { return }
+    let count = points.len()
+    if count > MAX_VIRTUAL_DESK_EASING_POINTS { fail too_many_virtual_desk("easing", count, MAX_VIRTUAL_DESK_EASING_POINTS) }
+    if count < 2 { fail bad_virtual_desk("easing") }
+    let last = points[count - 1]
+    if points[0].time != 0 || points[0].value != 0 || last.time != 1_000 || last.value != 1_000 { fail bad_virtual_desk("easing") }
+    for i in 1..count {
+        if points[i].time <= points[i - 1].time || points[i].value > 1_000 { fail bad_virtual_desk("easing") }
+    }
+}
+
+pub fn VirtualDeskPreset.validate(row: VirtualDeskPreset) fails { WireError } {
+    if row.preset == 0 { fail bad_virtual_desk("preset") }
+    if !valid_label(row.name, MAX_VIRTUAL_DESK_NAME_BYTES) || row.name.trim() != row.name { fail bad_virtual_desk("name") }
+    row.pose.validate()?
+    if row.move_frames > MAX_VIRTUAL_DESK_MOVE_FRAMES { fail bad_virtual_desk("move_frames") }
+    row.easing.validate()?
+}
+
+pub fn VirtualDeskChangeSet.validate(change: VirtualDeskChangeSet) fails { WireError } {
+    let most = MAX_VIRTUAL_DESK_LAYERS
+    if change.layers.len() > most { fail too_many_virtual_desk("layers", change.layers.len(), most) }
+    if change.remove_layers.len() > most { fail too_many_virtual_desk("remove_layers", change.remove_layers.len(), most) }
+    let many = MAX_VIRTUAL_DESK_PRESETS
+    if change.presets.len() > many { fail too_many_virtual_desk("presets", change.presets.len(), many) }
+    if change.remove_presets.len() > many { fail too_many_virtual_desk("remove_presets", change.remove_presets.len(), many) }
+    // No row is named twice, also not once to go and once to stay.
+    let layers: Vec<u64> = []
+    for id in change.remove_layers {
+        if id == 0 || layers.contains(id) { fail bad_virtual_desk("remove_layers") }
+        layers.push(id)
+    }
+    for row in change.layers {
+        row.validate()?
+        if layers.contains(row.layer) { fail bad_virtual_desk("layers") }
+        layers.push(row.layer)
+    }
+    let presets: Vec<u32> = []
+    for id in change.remove_presets {
+        if id == 0 || presets.contains(id) { fail bad_virtual_desk("remove_presets") }
+        presets.push(id)
+    }
+    for row in change.presets {
+        row.validate()?
+        if presets.contains(row.preset) { fail bad_virtual_desk("presets") }
+        presets.push(row.preset)
+    }
+    let bytes = std.json.encode(change).len()
+    if bytes > MAX_VIRTUAL_DESK_CHANGE_BYTES {
+        fail WireError.FieldValueTooLong { field: "change", bytes, maximum: MAX_VIRTUAL_DESK_CHANGE_BYTES }
+    }
+}
+
+pub fn VirtualDeskCommand.validate(command: VirtualDeskCommand) fails { WireError } {
+    if command.scene == 0 { fail bad_virtual_desk("scene") }
+    match command.operation {
+        .Create { change } => change.validate()?,
+        .Edit { change } => {
+            if change.is_empty() { fail bad_virtual_desk("change") }
+            change.validate()?
+        },
+        .Recall { preset, .. } => if preset == 0 { fail bad_virtual_desk("preset") },
+        .Remove | .Hold => {},
+    }
+}
+
+pub fn VirtualDeskChange.validate(change: VirtualDeskChange) fails { WireError } {
+    if change.scene == 0 { fail bad_virtual_desk("scene") }
+}

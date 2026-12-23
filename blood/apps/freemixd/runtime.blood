@@ -150,6 +150,16 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         }
     }
 
+    fn virtual_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.VirtualDeskRequest)
+        -> Option<Result<freemix.protocol.VirtualDeskMessage, freemix.protocol.CommandResult>> {
+        state.with { core =>
+            match freemix.control.editor_virtual_desk(core, caller, request) {
+                .Ok(page) => .Some(.Ok(move page)),
+                .Err(why) => .Some(.Err(freemix.control.refused_result(request.request_id, why, core.revision()))),
+            }
+        }
+    }
+
     fn plugin_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.PluginDeskRequest)
         -> Option<freemix.protocol.PluginDeskMessage> {
         if !freemix.control.plugin_desk_allowed(caller) { return .None }

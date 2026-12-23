@@ -124,6 +124,7 @@ pub fn validate_client_message(message: ClientMessage) -> () fails { WireError }
         .GuestLobby(req) => req.validate()?,
         .Talkback(req) => req.validate()?,
         .AnimationRequest(req) => req.validate()?,
+        .VirtualDeskRequest(req) => req.validate()?,
         .PluginDeskRequest(req) => req.validate()?,
         .PluginRestartRequest(req) => req.validate()?,
         .TitlePreviewRequest(req) => req.validate()?,
@@ -148,7 +149,8 @@ pub fn EventPayload.history(payload: EventPayload) -> Option<EditHistoryStatus> 
         .InputLifecycleChanged { history, .. } | .ShortcutChanged { history, .. } |
         .SceneLayoutChanged { history, .. } | .TitleChanged { history, .. } |
         .MixerChanged { history, .. } | .MicAutomixChanged { history, .. } |
-        .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } => .Some(history),
+        .PluginDeskChanged { history, .. } | .AnimationChanged { history, .. } |
+        .VirtualSetChanged { history, .. } => .Some(history),
         _ => .None,
     }
 }
@@ -161,6 +163,7 @@ priv fn validate_editor_event(payload: EventPayload, revision: u64) fails { Wire
         .MicAutomixChanged { .. } => (),
         .PluginDeskChanged { change, .. } => change.validate()?,
         .AnimationChanged { owner, .. } => owner.validate()?,
+        .VirtualSetChanged { change, .. } => change.validate()?,
         .CueChanged { status: .Some(row), .. } => row.validate()?,
         _ => return,
     }
@@ -223,6 +226,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .GuestLobby(msg) => msg.validate()?,
         .Talkback(msg) => msg.validate()?,
         .Animation(msg) => msg.validate()?,
+        .VirtualDesk(msg) => msg.validate()?,
         .PluginDesk(msg) => msg.validate()?,
         .TitlePreviewPart(msg) => msg.validate()?,
         .DisplayOutputStatus(msg) => validate_display_signals(msg.slots)?,

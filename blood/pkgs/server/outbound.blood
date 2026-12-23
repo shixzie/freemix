@@ -284,6 +284,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         | .GuestLobby(_)
         | .Talkback(_)
         | .Animation(_)
+        | .VirtualDesk(_)
         | .PluginDesk(_)
         | .TitlePreviewPart(_)
         | .SceneLayout(_)

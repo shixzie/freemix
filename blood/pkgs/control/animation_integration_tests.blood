@@ -7,10 +7,14 @@ priv const AIA_ROOT: str = "keys.freemix"
 /// A key value that must stay out of events, audit text and refusals.
 priv const AIA_SECRET: str = "654321"
 
-priv fn aia_config() -> ControlConfig { pc_config(AIA_ROOT).with_checkpoint_cadence(0, 0) }
+priv fn aia_config(root: str = AIA_ROOT) -> ControlConfig { pc_config(root).with_checkpoint_cadence(0, 0) }
+
+/// A layer provided in a loop keeps its state between passes, so every pass
+/// needs a project of its own.
+priv fn aia_root(owner: freemix.protocol.AnimationOwner) -> str { if owner.is_title() { "title.freemix" } else { "scene.freemix" } }
 
 /// Input 2 is a loaded title and input 3 shows scene 5, which has two layers.
-priv fn aia_core() -> ControlCore needs { std.test.Asserts, freemix.persistence.ProjectPersistence }
+priv fn aia_core(root: str = AIA_ROOT) -> ControlCore needs { std.test.Asserts, freemix.persistence.ProjectPersistence }
     fails { freemix.model.ModelError, freemix.engine.EngineLoadError, freemix.ingress.AuthorityError } {
     let project = pc_new_project()?
     project.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 5 }, name: "Interview", layers: [
@@ -20,7 +24,7 @@ priv fn aia_core() -> ControlCore needs { std.test.Asserts, freemix.persistence.
     project.inputs[2].kind = .Scene { scene_id: freemix.types.SceneId { value: 5 } }
     let show = freemix.engine.from_project(project)?
     show.titles.push(kfd_show(2).titles[0].clone())
-    let core = ControlCore.new(show, project, aia_config())
+    let core = ControlCore.new(show, project, aia_config(root))
     let _ = save_control_project(mut core)?
     move core
 }
@@ -129,7 +133,7 @@ test "animation authority: only native graphics and admin sessions save, retry o
     for owner in aia_owners() {
         // Each scenario starts at revision zero with its own empty journal.
         provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            let core = aia_core()?
+            let core = aia_core(aia_root(owner))?
             let before = core.show()
             let cmd = aia_cmd("save", 0, aia_change(owner))?
             for committed in [false, true] {
@@ -160,7 +164,7 @@ test "animation authority: only native graphics and admin sessions save, retry o
 test "animation authority: a save needs the exact revision and a refused one may be corrected under its key" {
     for owner in aia_owners() {
         provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            let core = aia_core()?
+            let core = aia_core(aia_root(owner))?
             let one = pc_caller(.Graphics)
             let two = freemix.ingress.CallerContext { principal_id: 9, session_id: 10, role: .Admin }
             let late = aia_cmd("mine", 0, aia_change(owner, 77))?
@@ -187,7 +191,7 @@ test "animation authority: a save needs the exact revision and a refused one may
 test "animation authority: a missed deadline does nothing and a late retry returns the first answer" {
     for owner in aia_owners() {
         provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            let core = aia_core()?
+            let core = aia_core(aia_root(owner))?
             core.now_ms = 100
             let peer = pc_caller(.Graphics)
             let before = core.show()
@@ -260,7 +264,7 @@ test "animation authority: undo and redo step through a scene and a title save a
 test "animation authority: a failed append leaves no trace and the same save or undo then succeeds" {
     for owner in aia_owners() {
         provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            let core = aia_core()?
+            let core = aia_core(aia_root(owner))?
             let peer = pc_caller(.Admin)
             let blank = aia_state(core)
             let cmd = aia_cmd("save", 0, aia_change(owner))?
@@ -279,12 +283,12 @@ test "animation authority: a failed append leaves no trace and the same save or 
                 assert core.revision() == base && core.event_sequence() == events
                 assert core.journal_sequence == base && core.batches.len() == base
                 assert read_peer_receipt(core, peer, cmd).is_none()
-                assert recover_control_core(aia_config(), AIA_ROOT)?.revision() == base
+                assert recover_control_core(aia_config(aia_root(owner)), aia_root(owner))?.revision() == base
                 assert pc_accepted_revision(recovery_submit(mut core, peer, cmd)?) == base + 1
                 let (named, _) = aia_event(core)?
                 assert named == owner && (aia_state(core) == blank) == undoing
             }
-            assert recover_control_core(aia_config(), AIA_ROOT)?.show().scenes == core.show().scenes
+            assert recover_control_core(aia_config(aia_root(owner)), aia_root(owner))?.show().scenes == core.show().scenes
         }
     }
 }
@@ -293,7 +297,7 @@ test "animation authority: padlocks, a loading title and bad targets refuse with
     let peer = pc_caller(.Graphics)
     for owner in aia_owners() {
         provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            let core = aia_core()?
+            let core = aia_core(aia_root(owner))?
             let row = if owner.is_title() { 1u64 } else { 2 }
             let cmd = aia_cmd("save", 0, aia_change(owner))?
             core.engine.runtime_update { mut s => s.inputs[row].locked = true }
@@ -333,7 +337,7 @@ test "animation authority: padlocks, a loading title and bad targets refuse with
 test "animation authority: saving what is already there adds no undo step and no animation event" {
     for owner in aia_owners() {
         provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
-            let core = aia_core()?
+            let core = aia_core(aia_root(owner))?
             let peer = pc_caller(.Graphics)
             assert pc_accepted_revision(recovery_submit(mut core, peer, aia_cmd("one", 0, aia_change(owner))?)?) == 1
             let show = core.show()
@@ -341,7 +345,7 @@ test "animation authority: saving what is already there adds no undo step and no
             assert core.show().history == show.history
             assert core.show().scenes == show.scenes && core.show().titles == show.titles
             assert !(core.batches[1].events.any { e => e.event_type == "animation_changed" })
-            assert recover_control_core(aia_config(), AIA_ROOT)?.revision() == 2
+            assert recover_control_core(aia_config(aia_root(owner)), aia_root(owner))?.revision() == 2
         }
     }
 }

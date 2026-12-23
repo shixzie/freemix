@@ -1,0 +1,104 @@
+namespace freemix_cli_main
+
+priv fn vk_parse(line: str) -> VirtualDeskAction fails { CliUsageError } {
+    let words: Vec<str> = []
+    if !line.is_empty() { for word in line.split(" ") { words.push(word.clone()) } }
+    parse_virtual_desk(words)?
+}
+
+priv fn vk_edit(line: str) -> VirtualSetAction fails { CliUsageError } {
+    let .Edit(action) = vk_parse(line)? else { fail vset_usage("not an edit") }
+    action.clone()
+}
+
+/// Scene 5 with the backdrop 1, the keyed host 2 and the unplaced logo 3.
+priv fn vk_design(made: bool = true) -> VirtualDeskDesign {
+    let layers: Vec<freemix.protocol.VirtualDeskSceneLayer> = []
+    for i in 1..=3u64 { layers.push(freemix.protocol.VirtualDeskSceneLayer { layer: i, name: "Layer ${i}", keyed: i == 2 }) }
+    if !made { return virtual_desk_design(7, 5, .None, "Studio", layers, []) }
+    layers[0].placed = .Some(freemix.protocol.VirtualDeskLayer { layer: 1, role: .Background, parallax: 600 })
+    layers[1].placed = .Some(freemix.protocol.VirtualDeskLayer { layer: 2, role: .Talent, parallax: 1_000 })
+    let presets: Vec<freemix.protocol.VirtualDeskPreset> = []
+    for i in 1..=2u32 {
+        presets.push(freemix.protocol.VirtualDeskPreset { preset: i, name: "P${i}", move_frames: 30, easing: .Smooth,
+            pose: freemix.protocol.VirtualDeskPose { x: 500, y: 500, zoom: i * 1_000 } })
+    }
+    let header = freemix.protocol.VirtualDeskSet { scene: 5, name: "Studio", enabled: true, camera: 1, layers: 2, presets: 2 }
+    virtual_desk_design(7, 5, .Some(header), "Studio", layers, presets)
+}
+
+test "virtual desk: cli words name live moves and edits with their role" {
+    assert vk_parse("")? == .List && vk_parse("show 5")? == .Show { scene: 5 }
+    assert vk_parse("cameras")? == .Cameras { scene: .None } && vk_parse("cameras 5")? == .Cameras { scene: .Some(5) }
+    assert vk_parse("camera 5 2")? == .Recall { scene: 5, preset: 2, cut: false }
+    assert vk_parse("camera 5 2 cut")? == .Recall { scene: 5, preset: 2, cut: true }
+    for line in ["cameras 5", "camera 5 2", "hold 5"] { assert vk_parse(line)?.role() == .Operator }
+    for line in ["list", "show 5", "create 5", "layer 5 1 parallax=5", "unpreset 5 2"] { assert vk_parse(line)?.role() == .Graphics }
+    for bad in ["hold", "hold 0", "hold 5 1", "camera 5", "camera 5 2 fast", "camera 5 0", "cameras 5 1", "fly 5"] { assert (try vk_parse(bad)).is_err() }
+}
+
+test "virtual desk: cli retries need the earlier key and reads take none" {
+    let change = RemoteOptions { words: ["vset", "hold", "5"], key: .Some("a"), repeat: .Some("7") }
+    let (action, repeat) = parse_virtual_desk_options(change)?
+    assert action == .Hold { scene: 5 } && repeat == .Some(ProductionRepeat { revision: 7 })
+    let refused: Vec<RemoteOptions> = [RemoteOptions { words: ["vset", "hold", "5"], repeat: .Some("7") },
+        RemoteOptions { words: ["vset", "hold", "5"], key: .Some("a"), repeat: .Some("7:1") },
+        RemoteOptions { words: ["vset", "hold", "5"], key: .Some("a"), repeat: .Some("7"), expected: .Some(7) },
+        RemoteOptions { words: ["vset", "cameras"], key: .Some("a") }, RemoteOptions { words: ["vset", "show", "5"], expected: .Some(7) }]
+    for o in refused { assert (try parse_virtual_desk_options(o)).is_err() }
+}
+
+test "virtual desk: cli edits send only their own row and keep what was not typed" {
+    let design = vk_design()
+    let .Edit { change } = virtual_desk_edit(design, vk_edit("layer 5 2 parallax=800")?, false)? else { assert false; return }
+    assert change.layers == [freemix.protocol.VirtualDeskLayer { layer: 2, role: .Talent, parallax: 800 }].to_vec() && change.presets.is_empty()
+    let .Edit { change: preset } = virtual_desk_edit(design, vk_edit("preset 5 2 name=Desk")?, false)? else { assert false; return }
+    assert preset.presets.len() == 1 && preset.presets[0].name == "Desk" && preset.presets[0].pose.zoom == 2_000 && preset.layers.is_empty()
+    assert virtual_desk_edit(vk_design(false), vk_edit("create 5")?, false)? == .Create { change: freemix.protocol.VirtualDeskChangeSet {} }
+    for bad in ["create 5", "layer 5 9", "unlayer 5 3", "unpreset 5 1", "unpreset 5 9", "layer 5 1 shadow=1,1,1,1"] {
+        assert (try virtual_desk_edit(design, vk_edit(bad)?, false)).is_err()
+    }
+}
+
+test "virtual desk: a repeated cli edit is the same after it was applied" {
+    for line in ["create 5", "remove 5", "off 5", "unlayer 5 2", "unpreset 5 2", "layer 5 3 role=foreground parallax=5", "preset 5 2 zoom=4000"] {
+        let action = vk_edit(line)?
+        let before = vk_design(!(action is .Create { .. }))
+        let first = virtual_desk_edit(before, action, false)?
+        let after = VirtualDeskDesign { revision: 8, sets: [], scenes: before.scenes.clone() }
+        if change_virtual_set(before.sets, before.scenes, action)? is .Some(set) { after.sets.push(set.clone()) }
+        assert virtual_desk_edit(after, action, true)? == first
+        freemix.protocol.VirtualDeskCommand { scene: 5, operation: first }.validate()?
+    }
+}
+
+test "virtual desk: cli text shows the camera and the design" {
+    let design = vk_design()
+    let text = virtual_set_text(design.sets, design.scenes, .Some(5), design.revision, false)?
+    assert text.contains("revision=7") && text.contains("layer 2 \"Layer 2\" role=talent") && !text.contains("no key")
+    assert text.contains("layer 3 \"Layer 3\" in front")
+    let live = freemix.protocol.VirtualDeskLive { pose: freemix.protocol.VirtualDeskPose { x: 450, y: 550, zoom: 1_500 }, motion: .Held }
+    let report = VirtualDeskCameras { revision: 9,
+        sets: [freemix.protocol.VirtualDeskSet { scene: 5, name: "Stu\ndio", enabled: true, camera: 2, live: .Some(live), layers: 2, presets: 2 }],
+        cameras: [freemix.protocol.VirtualDeskCamera { preset: 2, name: "Close", move_frames: 30 }] }
+    let shown = virtual_desk_cameras_text(report, false)
+    assert shown.contains("scene 5 \"Stu?dio\" on camera=2 held x=450 y=550 zoom=1500") && shown.contains("preset 2 \"Close\" frames=30")
+    assert std.json.decode<VirtualDeskCameras>(virtual_desk_cameras_text(report, true))? == report
+}
+
+test "virtual desk: cli remote vset is wired with its role, options and short form" {
+    let call = remote_parsed("127.0.0.1:9 vset camera 5 2 cut --expect 7 --key a --json --timeout-ms 900")?
+    assert call.action == .VirtualDesk { action: .Recall { scene: 5, preset: 2, cut: true }, repeat: .None }
+    assert call.expect_revision == .Some(7) && call.retry_key == .Some("a") && call.json && call.timeout_ms == 900 && remote_role(call.action) == .Operator
+    assert remote_role(remote_parsed("127.0.0.1:9 vset off 5")?.action) == .Graphics
+    let again = remote_parsed("127.0.0.1:9 vset hold 5 --repeat 7 --key a")?
+    assert again.action == .VirtualDesk { action: .Hold { scene: 5 }, repeat: .Some(ProductionRepeat { revision: 7 }) }
+    let .Some(short) = remote_command_line(["remote-vset-hold", "127.0.0.1:9", "5"]) else { assert false; return }
+    assert parse_remote(short)?.action == .VirtualDesk { action: .Hold { scene: 5 }, repeat: .None }
+    // The local command keeps its name.
+    assert remote_command_line(["vset", "hold", "5"]).is_none() && remote_help().contains("R vset cameras")
+    for bad in ["vset fly 5", "vset hold 5 --repeat 7", "vset cameras --key a", "vset hold 5 --as-admin", "vset camera 00987654x 1"] {
+        let .Err(e) = (try remote_parsed("127.0.0.1:9 ${bad}")) else { assert false; return }
+        assert !e.message.contains(PIN)
+    }
+}

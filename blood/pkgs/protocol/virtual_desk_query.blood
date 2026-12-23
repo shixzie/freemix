@@ -1,0 +1,308 @@
+namespace freemix.protocol
+
+// Virtual sets over the wire (IN-021): reading. Each part is read in pages of
+// one revision. An operator reads what a recall needs. How a set is built is
+// for whoever may edit it.
+
+/// Most layers of one scene, with or without a place in its set.
+pub const MAX_VIRTUAL_DESK_SCENE_LAYERS: u64 = 192
+pub const MAX_VIRTUAL_DESK_LABEL_BYTES: u64 = 64
+/// Room for the rows of one page. Well under a record, so that reading a large
+/// set does not hold up live messages on the same session.
+pub const MAX_VIRTUAL_DESK_PAGE_BYTES: u64 = 16 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VirtualDeskPart {
+    /// The sets of the show, with their cameras.
+    Sets
+    /// The presets to recall, without their design.
+    Cameras { scene: u64 }
+    /// Every layer of the scene and its place in the set. Also answered for a
+    /// scene without a set, to make one.
+    Layers { scene: u64 }
+    Presets { scene: u64 }
+}
+
+/// `at` is the revision of the first page. If the show has moved on, the
+/// answer is the first page of the newer revision.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskQuery {
+    pub part: VirtualDeskPart
+    pub offset: u32
+    pub at: Option<u64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskRequest {
+    pub request_id: str
+    pub query: VirtualDeskQuery
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum VirtualDeskMotion {
+    Moving
+    /// At the preset the set names.
+    Resting
+    /// Standing somewhere else.
+    Held
+}
+
+/// The camera when the answer was made.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualDeskLive {
+    pub pose: VirtualDeskPose
+    pub motion: VirtualDeskMotion
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskSet {
+    pub scene: u64
+    /// For people. It can differ from the saved name.
+    pub name: str
+    pub enabled: bool
+    /// The preset last recalled, also while the camera is on its way there.
+    pub camera: u32
+    pub live: Option<VirtualDeskLive> = .None
+    pub layers: u32
+    pub presets: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskCamera {
+    pub preset: u32
+    /// For people. It can differ from the saved name.
+    pub name: str
+    pub move_frames: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskSceneLayer {
+    pub layer: u64
+    /// For people. It can differ from the saved name.
+    pub name: str
+    /// It has a key or a matte.
+    pub keyed: bool
+    /// `None` for an ordinary graphic, which the camera does not move.
+    pub placed: Option<VirtualDeskLayer> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub enum VirtualDeskReply {
+    Sets { offset: u32, total: u32, sets: Vec<VirtualDeskSet> }
+    Cameras { scene: u64, offset: u32, total: u32, camera: u32, cameras: Vec<VirtualDeskCamera> }
+    Layers { scene: u64, offset: u32, total: u32, layers: Vec<VirtualDeskSceneLayer> }
+    Presets { scene: u64, offset: u32, total: u32, presets: Vec<VirtualDeskPreset> }
+    NoSet { scene: u64 }
+    UnknownScene { scene: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: VirtualDeskReply
+}
+
+pub fn VirtualDeskPart.scene(part: VirtualDeskPart) -> Option<u64> {
+    match part {
+        .Sets => .None,
+        .Cameras { scene } | .Layers { scene } | .Presets { scene } => .Some(scene),
+    }
+}
+
+/// Never a browser. Graphics and Admin edit; Operator and Admin recall.
+pub fn VirtualDeskPart.allowed(part: VirtualDeskPart, role: Role, web: bool) -> bool {
+    if web { return false }
+    match part {
+        .Sets | .Cameras { .. } => role is .Graphics | .Operator | .Admin,
+        .Layers { .. } | .Presets { .. } => role is .Graphics | .Admin,
+    }
+}
+
+/// Whether a session may be sent this answer.
+pub fn VirtualDeskMessage.safe_for(msg: VirtualDeskMessage, role: Role, web: bool) -> bool {
+    let part: VirtualDeskPart = match msg.reply {
+        .Layers { scene, .. } => .Layers { scene },
+        .Presets { scene, .. } => .Presets { scene },
+        _ => .Sets,
+    }
+    part.allowed(role, web)
+}
+
+pub fn VirtualDeskRequest.validate(req: VirtualDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query.part.scene() == .Some(0) { fail bad_virtual_desk("scene") }
+    let most = match req.query.part {
+        .Sets => MAX_VIRTUAL_DESK_SETS,
+        .Layers { .. } => MAX_VIRTUAL_DESK_SCENE_LAYERS,
+        .Cameras { .. } | .Presets { .. } => MAX_VIRTUAL_DESK_PRESETS,
+    }
+    if req.query.offset.to_u64() > most { fail bad_virtual_desk("offset") }
+    if req.query.offset != 0 && req.query.at.is_none() { fail bad_virtual_desk("at") }
+}
+
+// A page that brings nothing before the end would be asked for forever.
+priv fn check_virtual_desk_page(field: str, offset: u32, count: u64, total: u32, maximum: u64) fails { WireError } {
+    if total.to_u64() > maximum { fail too_many_virtual_desk(field, total.to_u64(), maximum) }
+    if offset > total || count > (total - offset).to_u64() || (count == 0 && offset != total) { fail bad_virtual_desk(field) }
+}
+
+pub fn VirtualDeskMessage.validate(msg: VirtualDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Sets { offset, total, sets } => {
+            check_virtual_desk_page("sets", offset, sets.len(), total, MAX_VIRTUAL_DESK_SETS)?
+            for i in 0..sets.len() {
+                let row = sets[i]
+                if row.scene == 0 || row.camera == 0 || !valid_label(row.name, MAX_VIRTUAL_DESK_LABEL_BYTES) { fail bad_virtual_desk("sets") }
+                if row.layers.to_u64() > MAX_VIRTUAL_DESK_LAYERS || row.presets == 0 || row.presets.to_u64() > MAX_VIRTUAL_DESK_PRESETS {
+                    fail bad_virtual_desk("sets")
+                }
+                if row.live is .Some(live) { live.pose.validate()? }
+                for j in 0..i { if sets[j].scene == row.scene { fail bad_virtual_desk("sets") } }
+            }
+        },
+        .Cameras { scene, offset, total, camera, cameras } => {
+            if scene == 0 || camera == 0 { fail bad_virtual_desk("scene") }
+            check_virtual_desk_page("cameras", offset, cameras.len(), total, MAX_VIRTUAL_DESK_PRESETS)?
+            for i in 0..cameras.len() {
+                let row = cameras[i]
+                if row.preset == 0 || row.move_frames > MAX_VIRTUAL_DESK_MOVE_FRAMES || !valid_label(row.name, MAX_VIRTUAL_DESK_LABEL_BYTES) {
+                    fail bad_virtual_desk("cameras")
+                }
+                for j in 0..i { if cameras[j].preset == row.preset { fail bad_virtual_desk("cameras") } }
+            }
+        },
+        .Layers { scene, offset, total, layers } => {
+            if scene == 0 { fail bad_virtual_desk("scene") }
+            check_virtual_desk_page("layers", offset, layers.len(), total, MAX_VIRTUAL_DESK_SCENE_LAYERS)?
+            for i in 0..layers.len() {
+                let row = layers[i]
+                if row.layer == 0 || !valid_label(row.name, MAX_VIRTUAL_DESK_LABEL_BYTES) { fail bad_virtual_desk("layers") }
+                if row.placed is .Some(placed) {
+                    if placed.layer != row.layer { fail bad_virtual_desk("layers") }
+                    placed.validate()?
+                }
+                for j in 0..i { if layers[j].layer == row.layer { fail bad_virtual_desk("layers") } }
+            }
+        },
+        .Presets { scene, offset, total, presets } => {
+            if scene == 0 { fail bad_virtual_desk("scene") }
+            check_virtual_desk_page("presets", offset, presets.len(), total, MAX_VIRTUAL_DESK_PRESETS)?
+            for i in 0..presets.len() {
+                presets[i].validate()?
+                for j in 0..i { if presets[j].preset == presets[i].preset { fail bad_virtual_desk("presets") } }
+            }
+        },
+        .NoSet { scene } | .UnknownScene { scene } => if scene == 0 { fail bad_virtual_desk("scene") },
+    }
+}
+
+/// Whether the reply is about `part`, and where its page starts.
+priv fn virtual_desk_page_of(part: VirtualDeskPart, reply: VirtualDeskReply) -> Option<u32> {
+    match reply {
+        .Sets { offset, .. } => if part is .Sets { .Some(offset) } else { .None },
+        .Cameras { scene, offset, .. } => if part == (.Cameras { scene }) { .Some(offset) } else { .None },
+        .Layers { scene, offset, .. } => if part == (.Layers { scene }) { .Some(offset) } else { .None },
+        .Presets { scene, offset, .. } => if part == (.Presets { scene }) { .Some(offset) } else { .None },
+        // A scene without a set still has layers to answer with.
+        .NoSet { scene } => if part.scene() == .Some(scene) && !(part is .Layers { .. }) { .Some(0) } else { .None },
+        .UnknownScene { scene } => if part.scene() == .Some(scene) { .Some(0) } else { .None },
+    }
+}
+
+/// Whether this can be the answer to `request`.
+pub fn VirtualDeskMessage.answers(msg: VirtualDeskMessage, request: VirtualDeskRequest) -> bool {
+    if msg.request_id != request.request_id { return false }
+    let .Some(offset) = virtual_desk_page_of(request.query.part, msg.reply) else { return false }
+    if msg.reply is .NoSet { .. } | .UnknownScene { .. } { return true }
+    offset == (if request.query.at == .Some(msg.revision) { request.query.offset } else { 0 })
+}
+
+/// Joins the pages of one part.
+@derive(Eq, Show)
+pub struct VirtualDeskView {
+    pub server: ServerIdentity
+    pub part: VirtualDeskPart
+    pub revision: Option<u64> = .None
+    /// The one that has the rows is the one for `part`.
+    pub sets: Vec<VirtualDeskSet> = []
+    pub cameras: Vec<VirtualDeskCamera> = []
+    pub layers: Vec<VirtualDeskSceneLayer> = []
+    pub presets: Vec<VirtualDeskPreset> = []
+    /// The set's camera. Only with `cameras`.
+    pub camera: u32 = 0
+    /// There is no such scene, or it has no set.
+    pub missing: bool = false
+    priv total: Option<u32> = .None
+}
+
+pub fn VirtualDeskView.new(server: ServerIdentity, part: VirtualDeskPart) -> VirtualDeskView {
+    VirtualDeskView { server: server.clone(), part }
+}
+
+priv fn VirtualDeskView.count(view: VirtualDeskView) -> u32 {
+    (view.sets.len() + view.cameras.len() + view.layers.len() + view.presets.len()).to_u32()
+}
+
+/// What to ask next, or `None` when the view is complete.
+pub fn VirtualDeskView.next_query(view: VirtualDeskView) -> Option<VirtualDeskQuery> {
+    let count = view.count()
+    if view.missing || view.total == .Some(count) { return .None }
+    .Some(VirtualDeskQuery { part: view.part, offset: count, at: if count == 0 { .None } else { view.revision } })
+}
+
+pub fn VirtualDeskView.is_complete(view: VirtualDeskView) -> bool { view.next_query().is_none() }
+
+/// Adds an answer. An older or repeated one is dropped, and a newer one starts
+/// the view over. Returns whether it was used.
+pub fn VirtualDeskView.install(mut view: VirtualDeskView, msg: VirtualDeskMessage) -> bool fails { WireError } {
+    if msg.server != view.server { return false }
+    let .Some(offset) = virtual_desk_page_of(view.part, msg.reply) else { return false }
+    msg.validate()?
+    if view.revision is .Some(known) && msg.revision < known { return false }
+    if view.revision != .Some(msg.revision) {
+        view = VirtualDeskView.new(msg.server, view.part)
+        view.revision = .Some(msg.revision)
+    }
+    if view.is_complete() || offset != view.count() { return false }
+    let pages: u32 = match msg.reply {
+        .Sets { total, .. } | .Cameras { total, .. } | .Layers { total, .. } | .Presets { total, .. } => total,
+        .NoSet { .. } | .UnknownScene { .. } => {
+            view.missing = true
+            return true
+        },
+    }
+    if view.total is .Some(known) && known != pages { fail bad_virtual_desk("total") }
+    match msg.reply {
+        .Sets { sets, .. } => {
+            for row in sets {
+                if view.sets.any({ old => old.scene == row.scene }) { fail bad_virtual_desk("sets") }
+                view.sets.push(row.clone())
+            }
+        },
+        .Cameras { camera, cameras, .. } => {
+            view.camera = camera
+            for row in cameras {
+                if view.cameras.any({ old => old.preset == row.preset }) { fail bad_virtual_desk("cameras") }
+                view.cameras.push(row.clone())
+            }
+        },
+        .Layers { layers, .. } => {
+            for row in layers {
+                if view.layers.any({ old => old.layer == row.layer }) { fail bad_virtual_desk("layers") }
+                view.layers.push(row.clone())
+            }
+        },
+        .Presets { presets, .. } => {
+            for row in presets {
+                if view.presets.any({ old => old.preset == row.preset }) { fail bad_virtual_desk("presets") }
+                view.presets.push(row.clone())
+            }
+        },
+        _ => {},
+    }
+    view.total = .Some(pages)
+    true
+}

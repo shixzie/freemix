@@ -1,0 +1,188 @@
+namespace freemix.protocol
+
+priv fn vdt_layer(layer: u64) -> VirtualDeskLayer { VirtualDeskLayer { layer, role: .Talent, parallax: 1_000 } }
+
+priv fn vdt_preset(preset: u32, name: str = "Close") -> VirtualDeskPreset {
+    VirtualDeskPreset { preset, name: name.clone(), pose: VirtualDeskPose { x: 500, y: 500, zoom: 2_000 }, move_frames: 30, easing: .Smooth }
+}
+
+priv fn vdt_edit(change: VirtualDeskChangeSet) -> VirtualDeskCommand { VirtualDeskCommand { scene: 5, operation: .Edit { change: change.clone() } } }
+
+priv fn vdt_server() -> ServerIdentity { ServerIdentity { engine_id: "e", project_id: "p", state_epoch: 1, log_id: "l" } }
+
+priv fn vdt_message(revision: u64, reply: VirtualDeskReply) -> VirtualDeskMessage {
+    VirtualDeskMessage { request_id: "r-1", server: vdt_server(), revision, reply: reply.clone() }
+}
+
+priv fn vdt_page(revision: u64, offset: u32, total: u32, ids: [u32]) -> VirtualDeskMessage {
+    vdt_message(revision, .Presets { scene: 5, offset, total, presets: ids.to_vec().map { id => vdt_preset(id, "P${id}") } })
+}
+
+test "virtual desk: every operation round trips and says whether it is live" {
+    let row = vdt_layer(2)
+    row.shadow = .Some(VirtualDeskShadow { x: -20, y: 30, blur: 8, opacity: 400 })
+    row.reflection = .Some(VirtualDeskReflection { floor: 900, opacity: 300, fade: 500 })
+    row.corners = .Some(VirtualDeskCorners { top_left: VirtualDeskCorner { x: 0, y: 0 }, top_right: VirtualDeskCorner { x: 10_000, y: 0 },
+        bottom_right: VirtualDeskCorner { x: 10_000, y: 9_000 }, bottom_left: VirtualDeskCorner { x: 0, y: 10_000 } })
+    let curve = vdt_preset(3, "Desk \"A\"")
+    curve.easing = .Curve { points: [VirtualDeskEase { time: 0, value: 0 }, VirtualDeskEase { time: 400, value: 900 },
+        VirtualDeskEase { time: 1_000, value: 1_000 }] }
+    let change = VirtualDeskChangeSet { enabled: .Some(false), layers: [row], remove_layers: [7], presets: [curve], remove_presets: [2] }
+    let operations: Vec<(VirtualDeskOperation, str, bool)> = [
+        (.Create { change: VirtualDeskChangeSet {} }, "virtual_set_create", false), (.Edit { change }, "virtual_set_edit", false),
+        (.Remove, "virtual_set_remove", false), (.Recall { preset: 3, cut: true }, "virtual_camera_recall", true), (.Hold, "virtual_camera_hold", true)]
+    for item in operations {
+        let command = VirtualDeskCommand { scene: 5, operation: item.0.clone() }
+        command.validate()?
+        assert std.json.decode<VirtualDeskCommand>(std.json.encode(command))? == command
+        assert command.token() == item.1 && command.operation.is_live() == item.2
+        command.scene = 0
+        assert (try command.validate()).is_err()
+    }
+}
+
+test "virtual desk: changes are bounded, name each row once and never do nothing" {
+    vdt_edit(VirtualDeskChangeSet { layers: [vdt_layer(1)] }).validate()?
+    let far = vdt_layer(1)
+    far.parallax = 1_001
+    let wall = vdt_layer(1)
+    wall.role = .Background
+    wall.shadow = .Some(VirtualDeskShadow { x: 0, y: 0, blur: 0, opacity: 0 })
+    let refused: Vec<VirtualDeskChangeSet> = [VirtualDeskChangeSet {}, VirtualDeskChangeSet { layers: [vdt_layer(0)] },
+        VirtualDeskChangeSet { layers: [vdt_layer(1), vdt_layer(1)] }, VirtualDeskChangeSet { layers: [vdt_layer(1)], remove_layers: [1] },
+        VirtualDeskChangeSet { layers: [far] }, VirtualDeskChangeSet { layers: [wall] }, VirtualDeskChangeSet { remove_presets: [2, 2] },
+        VirtualDeskChangeSet { presets: [vdt_preset(2)], remove_presets: [2] }, VirtualDeskChangeSet { presets: [vdt_preset(0)] },
+        VirtualDeskChangeSet { presets: [vdt_preset(2, " Close")] }, VirtualDeskChangeSet { presets: [vdt_preset(2, "a\nb")] },
+        VirtualDeskChangeSet { presets: [vdt_preset(2, "n".repeat(65))] }]
+    for change in refused { assert (try vdt_edit(change).validate()).is_err() }
+    let zoomed = vdt_preset(2)
+    zoomed.pose.zoom = 999
+    assert (try zoomed.validate()).is_err()
+    let curves: Vec<Vec<(u32, u32)>> = [[(0, 0)], [(0, 0), (900, 1_000)], [(0, 1), (1_000, 1_000)], [(0, 0), (500, 1_001), (1_000, 1_000)],
+        [(0, 0), (500, 1), (500, 2), (1_000, 1_000)]]
+    for curve in curves {
+        let row = vdt_preset(2)
+        row.easing = .Curve { points: curve.map { p => VirtualDeskEase { time: p.0, value: p.1 } } }
+        assert (try row.validate()).is_err()
+    }
+    let many = VirtualDeskChangeSet {}
+    for i in 0..=MAX_VIRTUAL_DESK_LAYERS { many.layers.push(vdt_layer(i + 1)) }
+    assert (try vdt_edit(many).validate()) is .Err(.TooManyItems { .. })
+    // Quotes take two bytes on the wire, and long curves many.
+    let quotes = "\"".repeat(62)
+    let points: Vec<VirtualDeskEase> = []
+    for i in 0..15u32 { points.push(VirtualDeskEase { time: i * 60, value: i * 60 }) }
+    points.push(VirtualDeskEase { time: 1_000, value: 1_000 })
+    let large = VirtualDeskChangeSet {}
+    for i in 0..64u32 {
+        let row = vdt_preset(4_294_967_000 + i, "${quotes}${10 + i}")
+        row.pose = VirtualDeskPose { x: 1_000, y: 1_000, zoom: 8_000 }
+        row.easing = .Curve { points: points.clone() }
+        large.presets.push(row)
+    }
+    vdt_edit(large).validate()?
+    let corner = VirtualDeskCorner { x: 10_000, y: 10_000 }
+    for i in 0..31u64 {
+        let row = vdt_layer(18_446_744_073_709_551_000 + i)
+        row.corners = .Some(VirtualDeskCorners { top_left: corner, top_right: corner, bottom_right: corner, bottom_left: corner })
+        row.reflection = .Some(VirtualDeskReflection { floor: 1_000, opacity: 1_000, fade: 1_000 })
+        row.shadow = .Some(VirtualDeskShadow { x: -250, y: -250, blur: 64, opacity: 1_000 })
+        large.layers.push(row)
+    }
+    assert (try vdt_edit(large).validate()) is .Err(.FieldValueTooLong { .. })
+}
+
+test "virtual desk: operators read cameras, only editors read the design and browsers nothing" {
+    let roles: Vec<Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    let sets = vdt_message(1, .Sets { offset: 0, total: 0, sets: [] })
+    let design = [vdt_page(1, 0, 1, [1]), vdt_message(1, .Layers { scene: 5, offset: 0, total: 0, layers: [] })].to_vec()
+    for role in roles {
+        let live = role is .Graphics | .Operator | .Admin
+        assert VirtualDeskPart.Sets.allowed(role, false) == live && VirtualDeskPart.Cameras { scene: 5 }.allowed(role, false) == live
+        assert sets.safe_for(role, false) == live && !sets.safe_for(role, true)
+        for page in design { assert page.safe_for(role, false) == role.allows_edit() && !page.safe_for(role, true) }
+        assert VirtualDeskPart.Layers { scene: 5 }.allowed(role, false) == role.allows_edit()
+        assert VirtualDeskPart.Presets { scene: 5 }.allowed(role, false) == role.allows_edit()
+    }
+}
+
+test "virtual desk: answers fit their request and a page cannot stall a reader" {
+    let request = VirtualDeskRequest { request_id: "r-1", query: VirtualDeskQuery { part: .Presets { scene: 5 }, offset: 2, at: .Some(7) } }
+    request.validate()?
+    assert std.json.decode<VirtualDeskRequest>(std.json.encode(request))? == request
+    assert vdt_page(7, 2, 3, [3]).answers(request) && !vdt_page(7, 0, 3, [1]).answers(request)
+    // The show moved on, so it starts over.
+    assert vdt_page(8, 0, 3, [1]).answers(request) && !vdt_page(8, 2, 3, [3]).answers(request)
+    assert vdt_message(8, .NoSet { scene: 5 }).answers(request) && !vdt_message(8, .NoSet { scene: 6 }).answers(request)
+    assert !vdt_message(7, .Cameras { scene: 5, offset: 2, total: 2, camera: 1, cameras: [] }).answers(request)
+    request.query.at = .None
+    assert (try request.validate()).is_err()
+    request.query = VirtualDeskQuery { part: .Layers { scene: 0 }, offset: 0 }
+    assert (try request.validate()).is_err()
+    for page in [vdt_page(7, 0, 3, []), vdt_page(7, 4, 3, []), vdt_page(7, 2, 3, [3, 4]), vdt_page(7, 0, 65, [1]), vdt_page(7, 0, 2, [1, 1])] {
+        assert (try page.validate()).is_err()
+    }
+    let whole = vdt_page(7, 0, 2, [1, 2])
+    whole.validate()?
+    assert std.json.decode<VirtualDeskMessage>(std.json.encode(whole))? == whole
+}
+
+test "virtual desk: a view joins pages of one revision and starts over on a newer one" {
+    let view = VirtualDeskView.new(vdt_server(), .Presets { scene: 5 })
+    assert view.next_query() == .Some(VirtualDeskQuery { part: .Presets { scene: 5 }, offset: 0 })
+    assert view.install(vdt_page(7, 0, 3, [1, 2]))?
+    assert view.next_query() == .Some(VirtualDeskQuery { part: .Presets { scene: 5 }, offset: 2, at: .Some(7) })
+    assert !view.install(vdt_page(7, 0, 3, [1, 2]))? && !view.install(vdt_page(6, 2, 3, [3]))? && view.presets.len() == 2
+    // Another edit came first.
+    assert view.install(vdt_page(9, 0, 3, [4, 5]))? && view.revision == .Some(9) && view.presets[0].preset == 4
+    assert view.install(vdt_page(9, 2, 3, [6]))? && view.is_complete() && view.presets.len() == 3
+    assert view.install(vdt_message(10, .NoSet { scene: 5 }))? && view.missing && view.presets.is_empty() && view.is_complete()
+
+    let mixed = VirtualDeskView.new(vdt_server(), .Presets { scene: 5 })
+    assert mixed.install(vdt_page(7, 0, 3, [1, 2]))?
+    assert (try mixed.install(vdt_page(7, 2, 3, [2]))).is_err() && (try mixed.install(vdt_page(7, 2, 4, [3]))).is_err()
+    let other = vdt_page(7, 2, 3, [3])
+    other.server.project_id = "other"
+    assert !mixed.install(other)?
+    let empty = VirtualDeskView.new(vdt_server(), .Sets)
+    assert empty.install(vdt_message(7, .Sets { offset: 0, total: 0, sets: [] }))? && empty.is_complete()
+}
+
+test "virtual desk: commands, reads and answers keep one flat tag and commands need a revision" {
+    let operation = VirtualDeskCommand { scene: 5, operation: .Recall { preset: 2, cut: false } }
+    let command = CommandMessage { protocol: CURRENT_PROTOCOL_VERSION, id: "c", idempotency_key: "k", expected_revision: .Some(4),
+        deadline_ms: .None, payload: .VirtualSet { operation } }
+    let line = encode_client_line(.Command(command.clone()))?
+    assert decode_client_line(line)? == .Command(command.clone()) && command.payload.token() == "virtual_camera_recall"
+    let raw = "{\"VirtualSet\":{\"operation\":{\"scene\":5,\"operation\":{\"Recall\":{\"preset\":2,\"cut\":false}}}}}"
+    assert std.json.encode(command.payload) == raw && std.json.decode<CommandPayload>(raw)? == command.payload
+    command.expected_revision = .None
+    assert (try command.validate()) is .Err(.InvalidField { field: "expected_revision", .. })
+    command.expected_revision = .Some(4)
+    command.payload = .VirtualSet { operation: VirtualDeskCommand { scene: 0, operation: .Hold } }
+    assert (try command.validate()).is_err()
+
+    let ask: ClientMessage = .VirtualDeskRequest(VirtualDeskRequest { request_id: "r", query: VirtualDeskQuery { part: .Sets, offset: 0 } })
+    let asked = encode_client_line(ask)?
+    assert asked.starts_with("{\"Client\":{\"0\":{\"VirtualDeskRequest\":{\"0\":{\"request_id\":\"r\"") && decode_client_line(asked)? == ask
+    assert (try decode_client_line(asked.replace("\"request_id\":\"r\"", "\"request_id\":\"\""))).is_err()
+    let answer: ServerMessage = .VirtualDesk(vdt_page(7, 0, 2, [1, 2]))
+    let sent = encode_server_line(answer)?
+    assert sent.starts_with("{\"Server\":{\"0\":{\"VirtualDesk\":{\"0\":{\"request_id\":\"r-1\"") && decode_server_line(sent)? == answer
+    assert (try decode_server_line(sent.replace("\"total\":2", "\"total\":1"))).is_err()
+}
+
+test "virtual desk: the event names only its scene and is checked in a batch" {
+    let history = EditHistoryStatus.empty()
+    let event: EventPayload = .VirtualSetChanged { change: VirtualDeskChange { scene: 5 }, history }
+    let raw = std.json.encode(event)
+    assert raw.starts_with("{\"VirtualSetChanged\":{\"change\":{\"scene\":5},\"history\":") && std.json.decode<EventPayload>(raw)? == event
+    assert event.kind() == "virtual_set_changed" && event.history() == .Some(history)
+    let row = DurableEvent { sequence: 0, event_type: "virtual_set_changed", payload: raw }
+    let batch = DurableEventBatch { cursor: ResumeCursor { server: vdt_server(), revision: 5 }, events: [row] }
+    batch.validate()?
+    for bad in [std.json.encode(EventPayload.VirtualSetChanged { change: VirtualDeskChange { scene: 0 }, history }), "{}"] {
+        batch.events[0].payload = bad.clone()
+        assert (try batch.validate()).is_err()
+    }
+}

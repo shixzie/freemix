@@ -242,7 +242,7 @@ pub fn CommandTracker.queue(
     let command = build_command(payload, id, id)
     if payload is .SetLogicalOutput { .. } | .ClearLogicalOutput { .. } | .SetDisplayOutput { .. } |
         .ClearDisplayOutput { .. } | .Bank { .. } | .Inputs { .. } | .Scene { .. } | .Mixer { .. } | .MicAutomix { .. } |
-        .Animation { .. } | .Plugins { .. } {
+        .Animation { .. } | .Plugins { .. } | .VirtualSet { .. } {
         command.expected_revision = .Some(tracker.known_revision)
     }
     // A key must not fire what it was changed to after the operator last saw

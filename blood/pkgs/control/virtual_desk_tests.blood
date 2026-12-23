@@ -1,0 +1,307 @@
+namespace freemix.control
+
+// Scene 5 is shown by input 3 and has the layers "Camera 1", "Camera 2", ...
+
+priv fn vdc_scene() -> freemix.types.SceneId { freemix.types.SceneId { value: 5 } }
+
+/// Backdrop and talent, with the presets 1 "Wide" and 2 "Close".
+priv fn vdc_show(layers: u64 = 3) -> freemix.engine.ShowState {
+    let show = kfd_show(layers)
+    let set = freemix.model.VirtualSet.for_scene(vdc_scene())
+    set.layers = [freemix.model.VirtualSetLayer { layer: freemix.types.LayerId { value: 1 }, role: .Background },
+        freemix.model.VirtualSetLayer { layer: freemix.types.LayerId { value: 2 }, role: .Talent, shadow: .Some(freemix.model.VirtualSetShadow {}) }]
+    set.presets.push(freemix.model.VirtualSetPreset { id: 2, name: "Close", move_frames: 10, easing: .Linear,
+        pose: freemix.model.VirtualSetPose { x: 400, y: 600, zoom: 2_000 } })
+    show.virtual_sets.push(set)
+    show
+}
+
+priv fn vdc_command(operation: freemix.protocol.VirtualDeskOperation, scene: u64 = 5) -> freemix.protocol.VirtualDeskCommand {
+    freemix.protocol.VirtualDeskCommand { scene, operation: operation.clone() }
+}
+
+priv fn vdc_edit(change: freemix.protocol.VirtualDeskChangeSet) -> freemix.protocol.VirtualDeskCommand {
+    vdc_command(.Edit { change: change.clone() })
+}
+
+priv fn vdc_row(layer: u64) -> freemix.protocol.VirtualDeskLayer {
+    freemix.protocol.VirtualDeskLayer { layer, role: .Foreground, parallax: 700 }
+}
+
+priv fn vdc_preset(preset: u32, name: str) -> freemix.protocol.VirtualDeskPreset {
+    freemix.protocol.VirtualDeskPreset { preset, name: name.clone(), move_frames: 5, easing: .Smooth,
+        pose: freemix.protocol.VirtualDeskPose { x: 500, y: 500, zoom: 3_000 } }
+}
+
+/// Plans at revision 7 as an administrator.
+priv fn vdc_plan(show: freemix.engine.ShowState, command: freemix.protocol.VirtualDeskCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    virtual_desk_plan(show, kfd_caller(.Admin, false), 7, .Some(7), command)
+}
+
+priv fn vdc_issue(show: freemix.engine.ShowState, command: freemix.protocol.VirtualDeskCommand) -> str {
+    match vdc_plan(show, command) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+/// The show after the engine applied the plan.
+priv fn vdc_apply(show: freemix.engine.ShowState, command: freemix.protocol.VirtualDeskCommand) -> freemix.engine.ShowState {
+    let .Ok(plan) = vdc_plan(show, command) else { assert false; return show.clone() }
+    assert plan.commands.len() == 1
+    let out = freemix.engine.step(show, plan.commands[0].clone())
+    assert out.rejection.is_none()
+    out.show
+}
+
+priv fn vdc_ask(show: freemix.engine.ShowState, role: freemix.protocol.Role, part: freemix.protocol.VirtualDeskPart,
+    offset: u32 = 0, at: Option<u64> = .None) -> Result<freemix.protocol.VirtualDeskMessage, ControlRefusal> {
+    virtual_desk_query_reply(show, kfd_caller(role, false), kfd_server(), 7, freemix.protocol.VirtualDeskRequest {
+        request_id: "q1", query: freemix.protocol.VirtualDeskQuery { part, offset, at } })
+}
+
+priv fn vdc_live(show: freemix.engine.ShowState) -> Option<freemix.protocol.VirtualDeskLive> {
+    let .Ok(msg) = vdc_ask(show, .Operator, .Sets) else { return .None }
+    let .Sets { sets, .. } = msg.reply else { return .None }
+    sets[0].live
+}
+
+test "virtual desk: wire limits are the model's" {
+    assert freemix.protocol.MAX_VIRTUAL_DESK_SETS == freemix.model.MAX_VIRTUAL_SETS
+    assert freemix.protocol.MAX_VIRTUAL_DESK_LAYERS == freemix.model.MAX_VIRTUAL_SET_LAYERS
+    assert freemix.protocol.MAX_VIRTUAL_DESK_SCENE_LAYERS == freemix.model.MAX_SCENE_LAYERS
+    assert freemix.protocol.MAX_VIRTUAL_DESK_PRESETS == freemix.model.MAX_VIRTUAL_SET_PRESETS
+    assert freemix.protocol.MAX_VIRTUAL_DESK_NAME_BYTES == freemix.model.MAX_VIRTUAL_SET_NAME_BYTES
+    assert freemix.protocol.MAX_VIRTUAL_DESK_EASING_POINTS == freemix.model.MAX_VIRTUAL_SET_EASING_POINTS
+    assert freemix.protocol.MAX_VIRTUAL_DESK_MOVE_FRAMES == freemix.model.MAX_VIRTUAL_SET_MOVE_FRAMES
+    assert freemix.protocol.MIN_VIRTUAL_DESK_ZOOM == freemix.model.MIN_VIRTUAL_SET_ZOOM
+    assert freemix.protocol.MAX_VIRTUAL_DESK_ZOOM == freemix.model.MAX_VIRTUAL_SET_ZOOM
+    assert freemix.protocol.MAX_VIRTUAL_DESK_SHADOW_OFFSET == freemix.model.MAX_VIRTUAL_SET_SHADOW_OFFSET
+    assert freemix.protocol.MAX_VIRTUAL_DESK_SHADOW_BLUR == freemix.model.MAX_VIRTUAL_SET_SHADOW_BLUR
+    assert freemix.protocol.VIRTUAL_DESK_CORNER_UNIT == freemix.model.VIRTUAL_SET_CORNER_UNIT
+}
+
+test "virtual desk: rows survive the wire unchanged" {
+    let layer = freemix.model.VirtualSetLayer {
+        layer: freemix.types.LayerId { value: 9 }, role: .Talent, parallax: 250,
+        corners: .Some(freemix.model.VirtualSetCorners {
+            top_left: freemix.model.VirtualSetCorner { x: 1, y: 2 }, top_right: freemix.model.VirtualSetCorner { x: 9_000, y: 3 },
+            bottom_right: freemix.model.VirtualSetCorner { x: 9_001, y: 8_000 }, bottom_left: freemix.model.VirtualSetCorner { x: 4, y: 8_001 } }),
+        reflection: .Some(freemix.model.VirtualSetReflection { floor: 900, opacity: 250, fade: 400 }),
+        shadow: .Some(freemix.model.VirtualSetShadow { x: -11, y: 12, blur: 13, opacity: 14 }),
+    }
+    assert virtual_desk_model_layer(virtual_desk_layer(layer)) == layer
+    let easings: Vec<freemix.model.VirtualSetEasing> = [.Linear, .Smooth, .Curve { points: [freemix.model.VirtualSetEase { time: 0, value: 0 },
+        freemix.model.VirtualSetEase { time: 300, value: 800 }, freemix.model.VirtualSetEase { time: 1_000, value: 1_000 }] }]
+    for easing in easings {
+        let preset = freemix.model.VirtualSetPreset { id: 4, name: "Desk", move_frames: 77, easing: easing.clone(),
+            pose: freemix.model.VirtualSetPose { x: 100, y: 200, zoom: 4_000 } }
+        let wire = virtual_desk_preset(preset)
+        wire.validate()?
+        assert virtual_desk_model_preset(wire) == preset
+    }
+}
+
+test "virtual desk: editors edit, operators move the camera and browsers do neither" {
+    let show = vdc_show()
+    let edits: Vec<freemix.protocol.VirtualDeskOperation> = [.Edit { change: freemix.protocol.VirtualDeskChangeSet { enabled: .Some(false) } }, .Remove]
+    let moves: Vec<freemix.protocol.VirtualDeskOperation> = [.Recall { preset: 2, cut: false }, .Hold]
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for web in [false, true] {
+            let caller = kfd_caller(role, web)
+            for operation in edits {
+                let allowed = !web && role is .Graphics | .Admin
+                assert virtual_desk_access(caller, vdc_command(operation)).is_ok() == allowed
+                assert virtual_desk_plan(show, caller, 7, .Some(7), vdc_command(operation)).is_ok() == allowed
+                assert virtual_desk_action(vdc_command(operation)) == .EditProject
+            }
+            for operation in moves {
+                let allowed = !web && role is .Operator | .Admin
+                assert virtual_desk_access(caller, vdc_command(operation)).is_ok() == allowed
+                assert virtual_desk_plan(show, caller, 7, .Some(7), vdc_command(operation)).is_ok() == allowed
+                assert virtual_desk_action(vdc_command(operation)) == .AutoTransition
+            }
+        }
+    }
+}
+
+test "virtual desk: every command needs the present revision" {
+    let show = vdc_show()
+    let admin = kfd_caller(.Admin, false)
+    let operations: Vec<freemix.protocol.VirtualDeskOperation> = [.Edit { change: freemix.protocol.VirtualDeskChangeSet { enabled: .Some(false) } },
+        .Remove, .Recall { preset: 2, cut: false }, .Hold]
+    for operation in operations {
+        let command = vdc_command(operation)
+        assert virtual_desk_plan(show, admin, 7, .None, command) is .Err(why) && why.issue == "missing_revision"
+        for old in [6u64, 8] {
+            assert virtual_desk_plan(show, admin, 7, .Some(old), command) is .Err(why) && why.reason == .Some(.RevisionConflict)
+        }
+        assert virtual_desk_plan(show, admin, 7, .Some(7), command).is_ok()
+    }
+}
+
+test "virtual desk: an edit changes only the rows it names and is one undo step" {
+    let show = vdc_show()
+    let change = freemix.protocol.VirtualDeskChangeSet { enabled: .Some(false), layers: [vdc_row(3), vdc_row(1)], remove_layers: [2],
+        presets: [vdc_preset(1, "Wide"), vdc_preset(6, "Desk")], remove_presets: [2] }
+    let after = vdc_apply(show, vdc_edit(change))
+    let set = after.virtual_sets[0].clone()
+    assert !set.enabled && set.camera == 1 && set.layers.map({ row => row.layer.value }) == [1u64, 3].to_vec()
+    assert set.layers[0].role == .Foreground && set.layers[0].parallax == 700
+    assert set.presets.map({ row => row.id }) == [1u32, 6].to_vec() && set.presets[0].pose.zoom == 3_000
+    assert after.history.undo.len() == show.history.undo.len() + 1 && after.scenes == show.scenes
+    assert edit_history_from_show(after, 8).next_undo.is_some()
+    let back = freemix.engine.step(after, .Undo { expected_edit: .None })
+    assert back.rejection.is_none() && back.show.virtual_sets == show.virtual_sets
+    // What is already so adds no step.
+    let same = vdc_apply(after, vdc_edit(freemix.protocol.VirtualDeskChangeSet { enabled: .Some(false) }))
+    assert same.history == after.history && same.virtual_sets == after.virtual_sets
+    assert vdc_apply(show, vdc_command(.Remove)).virtual_sets.is_empty()
+}
+
+test "virtual desk: a new set starts wide and takes the rows sent with it" {
+    let show = kfd_show(2)
+    let made = vdc_apply(show, vdc_command(.Create { change: freemix.protocol.VirtualDeskChangeSet {} }))
+    assert made.virtual_sets == [freemix.model.VirtualSet.for_scene(vdc_scene())].to_vec()
+    let change = freemix.protocol.VirtualDeskChangeSet { layers: [vdc_row(2)], presets: [vdc_preset(1, "Start"), vdc_preset(2, "Desk")] }
+    let full = vdc_apply(show, vdc_command(.Create { change: change.clone() }))
+    assert full.virtual_sets[0].camera == 1 && full.virtual_sets[0].presets[0].name == "Start" && full.virtual_sets[0].layers.len() == 1
+    assert vdc_issue(made, vdc_command(.Create { change: change.clone() })) == "virtual_set_exists"
+    assert vdc_issue(show, vdc_command(.Create { change: change.clone() }, 6)) == "unknown_scene"
+}
+
+test "virtual desk: refusals name the fault, repeat no saved name and leave the camera its preset" {
+    let show = vdc_show()
+    let thin = vdc_row(1)
+    let origin = freemix.protocol.VirtualDeskCorner { x: 0, y: 0 }
+    thin.corners = .Some(freemix.protocol.VirtualDeskCorners { top_left: origin, top_right: origin, bottom_right: origin, bottom_left: origin })
+    let many = freemix.protocol.VirtualDeskChangeSet {}
+    for i in 0..63u32 { many.presets.push(vdc_preset(10 + i, "P${i}")) }
+    let edits: Vec<(freemix.protocol.VirtualDeskChangeSet, str)> = [
+        (freemix.protocol.VirtualDeskChangeSet {}, "invalid_virtual_desk_command"),
+        (freemix.protocol.VirtualDeskChangeSet { layers: [vdc_row(9)] }, "unknown_layer"),
+        (freemix.protocol.VirtualDeskChangeSet { remove_layers: [3] }, "unknown_layer"),
+        (freemix.protocol.VirtualDeskChangeSet { layers: [thin] }, "invalid_corners"),
+        (freemix.protocol.VirtualDeskChangeSet { remove_presets: [9] }, "unknown_camera_preset"),
+        (freemix.protocol.VirtualDeskChangeSet { remove_presets: [1] }, "camera_at_preset"),
+        (freemix.protocol.VirtualDeskChangeSet { presets: [vdc_preset(3, "Close")] }, "duplicate_preset_name"),
+        (many, "virtual_set_limit"),
+    ]
+    for row in edits {
+        let answer = vdc_plan(show, vdc_edit(row.0))
+        assert answer is .Err(why) && why.issue == row.1 && !why.message.contains("Close")
+    }
+    let recall: freemix.protocol.VirtualDeskOperation = .Recall { preset: 9, cut: true }
+    assert vdc_issue(show, vdc_command(recall)) == "unknown_camera_preset"
+    for operation in [recall.clone(), freemix.protocol.VirtualDeskOperation.Hold, .Remove] {
+        assert vdc_issue(kfd_show(1), vdc_command(operation)) == "no_virtual_set"
+    }
+    // A camera on its way to a preset counts as being there.
+    let going = vdc_apply(show, vdc_command(.Recall { preset: 2, cut: false }))
+    assert vdc_issue(going, vdc_edit(freemix.protocol.VirtualDeskChangeSet { remove_presets: [2] })) == "camera_at_preset"
+}
+
+test "virtual desk: padlocks stop edits and never the camera" {
+    let edit = vdc_edit(freemix.protocol.VirtualDeskChangeSet { enabled: .Some(false) })
+    let shown = vdc_show()
+    shown.inputs[2].locked = true
+    let whole = vdc_show()
+    whole.project_locked = true
+    assert vdc_issue(shown, edit) == "input_locked" && vdc_issue(whole, edit) == "project_locked"
+    for show in [shown, whole] {
+        let moved = vdc_apply(show, vdc_command(.Recall { preset: 2, cut: true }))
+        assert moved.virtual_sets[0].camera == 2 && vdc_apply(moved, vdc_command(.Hold)).virtual_sets[0].camera == 2
+    }
+}
+
+test "virtual desk: recall moves the camera, hold stops it and readback follows" {
+    let show = vdc_show()
+    show.current_frame = 100
+    let wide = freemix.protocol.VirtualDeskPose { x: 500, y: 500, zoom: 1_000 }
+    let close = freemix.protocol.VirtualDeskPose { x: 400, y: 600, zoom: 2_000 }
+    assert vdc_live(show) == .Some(freemix.protocol.VirtualDeskLive { pose: wide, motion: .Resting })
+    let going = vdc_apply(show, vdc_command(.Recall { preset: 2, cut: false }))
+    assert going.history == show.history && going.virtual_sets[0].camera == 2
+    going.current_frame = 105
+    let half = freemix.protocol.VirtualDeskPose { x: 450, y: 550, zoom: 1_500 }
+    assert vdc_live(going) == .Some(freemix.protocol.VirtualDeskLive { pose: half, motion: .Moving })
+    let held = vdc_apply(going, vdc_command(.Hold))
+    held.current_frame = 900
+    assert vdc_live(held) == .Some(freemix.protocol.VirtualDeskLive { pose: half, motion: .Held })
+    going.current_frame = 110
+    assert vdc_live(going) == .Some(freemix.protocol.VirtualDeskLive { pose: close, motion: .Resting })
+    let cut = vdc_apply(show, vdc_command(.Recall { preset: 2, cut: true }))
+    assert vdc_live(cut) == .Some(freemix.protocol.VirtualDeskLive { pose: close, motion: .Resting })
+}
+
+test "virtual desk: reads follow the role and keep paths and sources back" {
+    let show = vdc_show()
+    show.scenes[0].name = "/Users/me/studio.fmscene"
+    show.scenes[0].layers[0].name = "media\\wall.mov"
+    show.scenes[0].layers[0].source = .Input { id: freemix.types.InputId { value: 987_654 } }
+    show.virtual_sets[0].presets[1].name = "/private/close"
+    let parts: Vec<freemix.protocol.VirtualDeskPart> = [.Sets, .Cameras { scene: 5 }, .Layers { scene: 5 }, .Presets { scene: 5 }]
+    let roles: Vec<freemix.protocol.Role> = [.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin]
+    for role in roles {
+        for part in parts {
+            let answer = vdc_ask(show, role, part)
+            assert answer.is_ok() == part.allowed(role, false)
+            let request = freemix.protocol.VirtualDeskRequest { request_id: "q1", query: freemix.protocol.VirtualDeskQuery { part, offset: 0 } }
+            assert virtual_desk_query_reply(show, kfd_caller(role, true), kfd_server(), 7, request).is_err()
+            let .Ok(msg) = answer else { continue }
+            msg.validate()?
+            assert msg.answers(request) && msg.safe_for(role, false) && msg.revision == 7
+            let text = std.json.encode(msg)
+            assert !text.contains("Users") && !text.contains("wall.mov") && !text.contains("987654")
+            // An editor gets the exact name, as saving the row sends it back.
+            assert text.contains("private") == (part is .Presets { .. })
+        }
+    }
+    let .Ok(layers) = vdc_ask(show, .Graphics, .Layers { scene: 5 }) else { assert false; return }
+    let .Layers { layers: rows, .. } = layers.reply else { assert false; return }
+    assert rows.len() == 3 && rows[0].name == "Layer 1" && rows[1].name == "Camera 2" && rows[2].placed.is_none()
+    assert rows[1].placed is .Some(placed) && placed.role == .Talent && placed.shadow.is_some() && !rows[1].keyed
+}
+
+test "virtual desk: scenes without a set answer plainly and pages join to the whole set" {
+    let bare = kfd_show(2)
+    assert vdc_ask(bare, .Graphics, .Presets { scene: 5 }) is .Ok(msg) && msg.reply == .NoSet { scene: 5 }
+    assert vdc_ask(bare, .Graphics, .Layers { scene: 6 }) is .Ok(msg) && msg.reply == .UnknownScene { scene: 6 }
+    assert vdc_ask(bare, .Graphics, .Layers { scene: 5 }) is .Ok(msg) && msg.reply is .Layers { total, .. } && total == 2
+
+    let show = vdc_show(150)
+    let points: Vec<freemix.model.VirtualSetEase> = []
+    for i in 0..15u32 { points.push(freemix.model.VirtualSetEase { time: i * 60, value: i * 60 }) }
+    points.push(freemix.model.VirtualSetEase { time: 1_000, value: 1_000 })
+    let slashes = "\\".repeat(60)
+    for i in 2..64u32 {
+        // Escapes make each name far longer on the wire.
+        show.virtual_sets[0].presets.push(freemix.model.VirtualSetPreset { id: 4_294_967_000 + i, name: "${slashes}${10 + i}",
+            easing: .Curve { points: points.clone() } })
+    }
+    show.virtual_sets[0].validate()?
+    for part in [freemix.protocol.VirtualDeskPart.Layers { scene: 5 }, .Presets { scene: 5 }, .Cameras { scene: 5 }] {
+        let view = freemix.protocol.VirtualDeskView.new(kfd_server(), part)
+        let pages: u64 = 0
+        while view.next_query() is .Some(query) {
+            let .Ok(msg) = vdc_ask(show, .Admin, query.part, query.offset, query.at) else { assert false; return }
+            assert view.install(msg)? && std.json.encode(msg).len() < 20 * 1024 && pages < 9
+            pages += 1
+        }
+        if part is .Layers { .. } { assert view.layers.len() == 150 && view.layers[149].layer == 150 }
+        if part is .Cameras { .. } { assert view.cameras.len() == 64 && view.camera == 1 }
+        if part is .Presets { .. } { assert pages > 1 && view.presets.map({ row => virtual_desk_model_preset(row) }) == show.virtual_sets[0].presets }
+    }
+    // A page of an old revision starts over, and one past the end is refused.
+    assert vdc_ask(show, .Admin, .Presets { scene: 5 }, 9, .Some(6)) is .Ok(msg) && msg.reply is .Presets { offset, .. } && offset == 0
+    assert vdc_ask(vdc_show(), .Admin, .Presets { scene: 5 }, 9, .Some(7)) is .Err(why) && why.issue == "out_of_range"
+    assert vdc_ask(show, .Admin, .Presets { scene: 5 }, 9) is .Err(why) && why.issue == "invalid_virtual_desk_query"
+}
+
+test "virtual desk: audit records and events hold no name and no value" {
+    let change = freemix.protocol.VirtualDeskChangeSet { layers: [vdc_row(3)], remove_layers: [2], presets: [vdc_preset(6, "Secret desk")] }
+    assert virtual_desk_audit(vdc_edit(change)) ==
+        "{\"operation\":\"virtual_set_edit\",\"scene\":5,\"layers\":[3],\"remove_layers\":[2],\"presets\":[6],\"remove_presets\":[]}"
+    assert virtual_desk_audit(vdc_command(.Recall { preset: 2, cut: true })) ==
+        "{\"operation\":\"virtual_camera_recall\",\"scene\":5,\"preset\":2,\"cut\":true}"
+    assert virtual_desk_audit(vdc_command(.Hold)) == "{\"operation\":\"virtual_camera_hold\",\"scene\":5}"
+    assert std.json.encode(virtual_desk_change(vdc_scene())) == "{\"scene\":5}"
+}

@@ -1,0 +1,236 @@
+namespace freemix.control
+
+// Virtual sets between the wire and the engine (IN-021). Everything here is
+// pure: it checks, plans and describes. The engine saves and undoes the edit,
+// and has the last word on padlocks and values.
+
+/// Edits belong to native Graphics and Admin sessions, live moves to native
+/// Operator and Admin sessions. Receipts need the same.
+pub fn virtual_desk_access(caller: freemix.ingress.CallerContext, command: freemix.protocol.VirtualDeskCommand)
+    -> Result<(), ControlRefusal> {
+    if command.operation.is_live() {
+        if !caller.web && caller.role is .Operator | .Admin { return .Ok(()) }
+        return .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "set cameras need a native Operator or Admin session"))
+    }
+    if !caller.web && caller.role is .Graphics | .Admin { return .Ok(()) }
+    .Err(title_refusal(.PermissionDenied, "role", "permission_denied", "virtual sets need a native Graphics or Admin session"))
+}
+
+pub fn virtual_desk_action(command: freemix.protocol.VirtualDeskCommand) -> freemix.auth.Action {
+    if command.operation.is_live() { .AutoTransition } else { .EditProject }
+}
+
+// ------------------------------- records -------------------------------
+
+pub fn virtual_desk_layer(row: freemix.model.VirtualSetLayer) -> freemix.protocol.VirtualDeskLayer {
+    let out = freemix.protocol.VirtualDeskLayer {
+        layer: row.layer.value, parallax: row.parallax,
+        role: match row.role { .Background => .Background, .Talent => .Talent, .Foreground => .Foreground },
+    }
+    if row.corners is .Some(c) {
+        out.corners = .Some(freemix.protocol.VirtualDeskCorners {
+            top_left: freemix.protocol.VirtualDeskCorner { x: c.top_left.x, y: c.top_left.y },
+            top_right: freemix.protocol.VirtualDeskCorner { x: c.top_right.x, y: c.top_right.y },
+            bottom_right: freemix.protocol.VirtualDeskCorner { x: c.bottom_right.x, y: c.bottom_right.y },
+            bottom_left: freemix.protocol.VirtualDeskCorner { x: c.bottom_left.x, y: c.bottom_left.y },
+        })
+    }
+    if row.reflection is .Some(r) {
+        out.reflection = .Some(freemix.protocol.VirtualDeskReflection { floor: r.floor, opacity: r.opacity, fade: r.fade })
+    }
+    if row.shadow is .Some(s) {
+        out.shadow = .Some(freemix.protocol.VirtualDeskShadow { x: s.x, y: s.y, blur: s.blur, opacity: s.opacity })
+    }
+    out
+}
+
+pub fn virtual_desk_model_layer(row: freemix.protocol.VirtualDeskLayer) -> freemix.model.VirtualSetLayer {
+    let out = freemix.model.VirtualSetLayer {
+        layer: freemix.types.LayerId { value: row.layer }, parallax: row.parallax,
+        role: match row.role { .Background => .Background, .Talent => .Talent, .Foreground => .Foreground },
+    }
+    if row.corners is .Some(c) {
+        out.corners = .Some(freemix.model.VirtualSetCorners {
+            top_left: freemix.model.VirtualSetCorner { x: c.top_left.x, y: c.top_left.y },
+            top_right: freemix.model.VirtualSetCorner { x: c.top_right.x, y: c.top_right.y },
+            bottom_right: freemix.model.VirtualSetCorner { x: c.bottom_right.x, y: c.bottom_right.y },
+            bottom_left: freemix.model.VirtualSetCorner { x: c.bottom_left.x, y: c.bottom_left.y },
+        })
+    }
+    if row.reflection is .Some(r) {
+        out.reflection = .Some(freemix.model.VirtualSetReflection { floor: r.floor, opacity: r.opacity, fade: r.fade })
+    }
+    if row.shadow is .Some(s) {
+        out.shadow = .Some(freemix.model.VirtualSetShadow { x: s.x, y: s.y, blur: s.blur, opacity: s.opacity })
+    }
+    out
+}
+
+pub fn virtual_desk_preset(row: freemix.model.VirtualSetPreset) -> freemix.protocol.VirtualDeskPreset {
+    let easing: freemix.protocol.VirtualDeskEasing = match row.easing {
+        .Linear => .Linear,
+        .Smooth => .Smooth,
+        .Curve { points } => .Curve { points: points.map { p => freemix.protocol.VirtualDeskEase { time: p.time, value: p.value } } },
+    }
+    freemix.protocol.VirtualDeskPreset {
+        preset: row.id, name: row.name.clone(), move_frames: row.move_frames, easing,
+        pose: freemix.protocol.VirtualDeskPose { x: row.pose.x, y: row.pose.y, zoom: row.pose.zoom },
+    }
+}
+
+pub fn virtual_desk_model_preset(row: freemix.protocol.VirtualDeskPreset) -> freemix.model.VirtualSetPreset {
+    let easing: freemix.model.VirtualSetEasing = match row.easing {
+        .Linear => .Linear,
+        .Smooth => .Smooth,
+        .Curve { points } => .Curve { points: points.map { p => freemix.model.VirtualSetEase { time: p.time, value: p.value } } },
+    }
+    freemix.model.VirtualSetPreset {
+        id: row.preset, name: row.name.clone(), move_frames: row.move_frames, easing,
+        pose: freemix.model.VirtualSetPose { x: row.pose.x, y: row.pose.y, zoom: row.pose.zoom },
+    }
+}
+
+// ------------------------------- planning -------------------------------
+
+/// Says what is wrong without repeating a saved value.
+priv fn virtual_desk_model_refusal(why: freemix.model.ModelError) -> ControlRefusal {
+    match why {
+        .UnknownLayer { layer, .. } =>
+            title_refusal(.NotFound, "layers", "unknown_layer", "the scene has no layer ${layer}"),
+        .TooMany { what: "virtual_sets", .. } =>
+            title_refusal(.ResourceExhausted, "scene", "virtual_set_limit", "the show already has the most virtual sets it can hold"),
+        .TooMany { .. } =>
+            title_refusal(.ResourceExhausted, "change", "virtual_set_limit", "the virtual set would hold too many layers, effects or presets"),
+        .DuplicateName { .. } =>
+            title_refusal(.Conflict, "presets", "duplicate_preset_name", "two presets of the set would have the same name"),
+        .Invalid { field: "virtual_sets.corners", .. } =>
+            ControlRefusal.invalid("corners", "invalid_corners", "the corners are not a convex shape"),
+        .Invalid { field: "virtual_sets.camera", .. } =>
+            title_refusal(.Conflict, "remove_presets", "camera_at_preset", "the camera is at that preset; recall another one first"),
+        _ => ControlRefusal.invalid("change", "invalid_virtual_set", "a virtual set value is out of range"),
+    }
+}
+
+/// `set` after the change, or why a row to remove is not there.
+priv fn virtual_desk_changed(set: freemix.model.VirtualSet, change: freemix.protocol.VirtualDeskChangeSet)
+    -> Result<freemix.model.VirtualSet, ControlRefusal> {
+    let next = set.clone()
+    if change.enabled is .Some(on) { next.enabled = on }
+    for id in change.remove_layers {
+        let layer = freemix.types.LayerId { value: id }
+        if next.layer(layer).is_none() {
+            return .Err(title_refusal(.NotFound, "remove_layers", "unknown_layer", "the set does not place layer ${id}"))
+        }
+        next.layers.retain { row => row.layer != layer }
+    }
+    for wire in change.layers {
+        let row = virtual_desk_model_layer(wire)
+        let at: Option<u64> = .None
+        for i in 0..next.layers.len() { if next.layers[i].layer == row.layer { at = .Some(i) } }
+        if at is .Some(i) { next.layers[i] = row } else { next.layers.push(row) }
+    }
+    for id in change.remove_presets {
+        if next.preset(id).is_none() {
+            return .Err(title_refusal(.NotFound, "remove_presets", "unknown_camera_preset", "the set has no preset ${id}"))
+        }
+        next.presets.retain { row => row.id != id }
+    }
+    for wire in change.presets {
+        let row = virtual_desk_model_preset(wire)
+        let at: Option<u64> = .None
+        for i in 0..next.presets.len() { if next.presets[i].id == row.id { at = .Some(i) } }
+        if at is .Some(i) { next.presets[i] = move row } else { next.presets.push(move row) }
+    }
+    .Ok(move next)
+}
+
+priv fn checked_virtual_desk(show: freemix.engine.ShowState, move set: freemix.model.VirtualSet)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    let all: Vec<freemix.model.VirtualSet> = []
+    for row in show.virtual_sets { if row.scene != set.scene { all.push(row.clone()) } }
+    all.push(set.clone())
+    if (try freemix.model.validate_virtual_sets(all, show.scenes)) is .Err(why) { return .Err(virtual_desk_model_refusal(why)) }
+    let scene = set.scene
+    .Ok(.SetVirtualSet { scene, set: .Some(move set) })
+}
+
+priv fn virtual_desk_command(show: freemix.engine.ShowState, command: freemix.protocol.VirtualDeskCommand)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    let scene = freemix.types.SceneId { value: command.scene }
+    if show.scene_index(scene).is_none() {
+        return .Err(title_refusal(.NotFound, "scene", "unknown_scene", "scene ${command.scene} is not part of this show"))
+    }
+    let at = freemix.model.virtual_set_index(show.virtual_sets, scene)
+    // As the engine does, so that a padlock does not use up the retry key.
+    if !command.operation.is_live() { animation_locks(show, .Scene { scene: command.scene })? }
+    if command.operation is .Create { change } {
+        if at.is_some() {
+            return .Err(title_refusal(.Conflict, "scene", "virtual_set_exists", "the scene already has a virtual set"))
+        }
+        return checked_virtual_desk(show, virtual_desk_changed(freemix.model.VirtualSet.for_scene(scene), change)?)
+    }
+    let .Some(i) = at else {
+        return .Err(title_refusal(.NotFound, "scene", "no_virtual_set", "scene ${command.scene} has no virtual set"))
+    }
+    match command.operation {
+        .Edit { change } => checked_virtual_desk(show, virtual_desk_changed(show.virtual_sets[i], change)?),
+        .Remove => .Ok(.SetVirtualSet { scene, set: .None }),
+        .Recall { preset, cut } => {
+            if show.virtual_sets[i].preset(preset).is_none() {
+                return .Err(title_refusal(.NotFound, "preset", "unknown_camera_preset", "the set has no preset ${preset}"))
+            }
+            .Ok(.RecallSetCamera { scene, preset, cut })
+        },
+        .Hold => .Ok(.HoldSetCamera { scene }),
+        .Create { .. } => .Err(ControlRefusal.invalid("operation", "invalid_virtual_desk_command", "the virtual set command is invalid")),
+    }
+}
+
+/// The one engine command to apply. `show` and `revision` must be the
+/// authority's now, and the command must name that revision: a row or a preset
+/// read earlier may since have become another.
+pub fn virtual_desk_plan(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, revision: u64,
+    expected_revision: Option<u64>, command: freemix.protocol.VirtualDeskCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    virtual_desk_access(caller, command)?
+    if (try command.validate()) is .Err(why) {
+        let field = match why {
+            .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
+            _ => "virtual_set",
+        }
+        return .Err(ControlRefusal.invalid(field, "invalid_virtual_desk_command", "the virtual set command has an invalid ${field}"))
+    }
+    let .Some(expected) = expected_revision else {
+        return .Err(ControlRefusal.invalid("expected_revision", "missing_revision", "a virtual set command must name its revision"))
+    }
+    if expected != revision {
+        return .Err(title_refusal(.RevisionConflict, "expected_revision", "revision_conflict",
+            "the command is based on revision ${expected}, but the show is at ${revision}"))
+    }
+    let planned = virtual_desk_command(show, command)?
+    .Ok(ControlCommandPlan { commands: [move planned] })
+}
+
+// ------------------------------- records of a change -------------------------------
+
+/// For the durable event. Every session gets it, so it only names the scene.
+pub fn virtual_desk_change(scene: freemix.types.SceneId) -> freemix.protocol.VirtualDeskChange {
+    freemix.protocol.VirtualDeskChange { scene: scene.value }
+}
+
+/// The journal's audit record: which rows, but no name and no value. Recovery
+/// reads the project delta beside it.
+pub fn virtual_desk_audit(command: freemix.protocol.VirtualDeskCommand) -> str {
+    let head = "{\"operation\":\"${command.token()}\",\"scene\":${command.scene}"
+    match command.operation {
+        .Create { change } | .Edit { change } => {
+            let layers = change.layers.map { row => row.layer }
+            let presets = change.presets.map { row => row.preset }
+            head.push(",\"layers\":${std.json.encode(layers)},\"remove_layers\":${std.json.encode(change.remove_layers)}")
+            head.push(",\"presets\":${std.json.encode(presets)},\"remove_presets\":${std.json.encode(change.remove_presets)}")
+        },
+        .Recall { preset, cut } => head.push(",\"preset\":${preset},\"cut\":${cut}"),
+        .Remove | .Hold => {},
+    }
+    head.push("}")
+    head
+}

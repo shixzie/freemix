@@ -316,7 +316,7 @@ priv fn audit_effect(kind: str) -> Option<AuditEffect> {
             | "title_taken" | "title_off_air" | "title_playback_changed" | "input_frozen_changed" | "shortcut_fired"
             | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "outcome" => .Some(.Live),
         "grade_changed" | "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed" => .Some(.Edit),
-        "scene_layer_changed" | "scene_flatten_changed" | "virtual_set_changed" => .Some(.Scenes),
+        "scene_layer_changed" | "scene_flatten_changed" => .Some(.Scenes),
         // The last one of a title in a batch has a public payload, and an
         // added title comes with its input, which has the edit history.
         "title_fields_updated" | "title_added" => .Some(.Titles),
@@ -337,6 +337,7 @@ priv struct EditorBatch {
     shortcuts: bool = false
     scenes: Vec<DesignerImpact> = []
     titles: Vec<TitleImpact> = []
+    animated_titles: Vec<u64> = []
     mixer: MixerBatch = MixerBatch {}
     cues: Vec<CueImpact> = []
 }
@@ -373,6 +374,8 @@ priv fn note_payload(mut b: EditorBatch, payload: freemix.protocol.EventPayload)
             b.titles.push(.Inputs { change: change.clone() })
         }
         .SceneLayoutChanged { change, .. } => b.scenes.push(.Layout { change: change.clone() }),
+        .VirtualSetChanged { .. } | .AnimationChanged { owner: .Scene { .. }, .. } => note_audit(mut b, .Scenes),
+        .AnimationChanged { owner: .Title { input }, .. } => b.animated_titles.push(input),
         .TitleChanged { change, .. } => b.titles.push(.Fields { change: change.clone() }),
         .ShortcutChanged { change, .. } => { if !(change is .Fired { .. }) { b.shortcuts = true } }
         .LiveLanChanged { .. } | .MultiviewChanged { .. } | .LogicalOutputChanged { .. } | .DisplayOutputChanged { .. }
@@ -410,6 +413,14 @@ priv fn commit_editors(mut s: OutputSession, b: EditorBatch, server: freemix.pro
     if b.raw_title && !titles.any({ t => t is .Fields { .. } }) { titles.push(.Titles) }
     let _ = s.editors.scenes.commit(server, revision, b.scenes)
     commit_preview(mut s, titles)
+    if b.animated_titles.contains(wish_input(s.editors.preview.wish)) {
+        // A keyframe edit need not change the field revision. Even a whole
+        // picture already in transit can now describe a different animation.
+        s.editors.preview.shown = .None
+        s.editors.preview.flight = .None
+        s.editors.preview.due = true
+        s.editors.preview.version += 1
+    }
     let _ = s.editors.titles.commit(server, revision, titles)
     commit_mixer(mut s, b.mixer, server, revision)
     let _ = s.editors.cues.commit(server, revision, b.cues, now_ms)

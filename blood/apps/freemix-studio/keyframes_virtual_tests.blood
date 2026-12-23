@@ -1,0 +1,11 @@
+namespace freemix_studio_main
+
+test "keyframe session: a virtual set event only affects keys on its scene" {
+    let event = freemix.protocol.EventPayload.VirtualSetChanged {
+        change: freemix.protocol.VirtualDeskChange { scene: 7 }, history: freemix.protocol.EditHistoryStatus.empty(),
+    }
+    let row = freemix.protocol.DurableEvent { sequence: 0, event_type: event.kind(), payload: std.json.encode(event) }
+    assert ks_touch(.Some(.Scene { scene: 7 }), row).keys
+    assert !ks_touch(.Some(.Scene { scene: 8 }), row).keys
+    assert !ks_touch(.Some(.Title { input: 7 }), row).keys
+}
