@@ -791,9 +791,16 @@ test "studio: workspace, selection, shortcut, playlist, cue, reel, recorder and 
         },
     })
     assert conflict.refused
-    let with_row = update(conflict.model, StudioMsg.PlaylistAddRow { id: 1, name: "Opening".clone(), duration_frames: 100 })
-    assert with_row.model.playlist.rows.len() == 1
-    let started = update(with_row.model, StudioMsg.PlaylistStart { from: .Some(1) })
+    let admin = update(conflict.model, .RoleGranted { role: .Admin }).model
+    let row = freemix.protocol.WirePlaylistEntry { id: 1, input: wire_input(input_from_u64(1)), duration_frames: 100 }
+    let with_row = update(admin, StudioMsg.PlaylistAddRow(row))
+    assert emit(with_row)[0] == .Playlist { operation: .Set { entries: [row], loop_mode: .Off } }
+    assert with_row.model.playlist.rows.is_empty()
+    let saved = apply_server_message(with_row.model, .Event(t_event(admin.revision + 1, .PlaylistChanged {
+        playlist: freemix.protocol.PlaylistStatus { entries: [row] }, program: row.input, preview: wire_input(input_from_u64(2)),
+    })), 1001)
+    assert saved.handled && saved.model.playlist.rows.len() == 1
+    let started = update(saved.model, StudioMsg.PlaylistStart { from: .Some(1) })
     assert emit(started.clone())[0] == freemix.protocol.CommandPayload.Playlist {
         operation: freemix.protocol.PlaylistOperation.Start {
             at: freemix.protocol.PlaylistStart.Now,
@@ -801,7 +808,8 @@ test "studio: workspace, selection, shortcut, playlist, cue, reel, recorder and 
         },
     }
     let looped = update(started.model, StudioMsg.PlaylistLoop)
-    assert looped.model.playlist.loop_mode is .All
+    assert emit(looped)[0] == .Playlist { operation: .Set { loop_mode: .All, entries: [row] } }
+    assert looped.model.playlist.loop_mode is .Off
     let with_cue = update(looped.model, StudioMsg.CueAddRow { id: 1, name: "Open".clone(), duration_frames: 30 })
     let go = update(with_cue.model, StudioMsg.CueGo)
     assert go.model.cues.active == .Some(1)

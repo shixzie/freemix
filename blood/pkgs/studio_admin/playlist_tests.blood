@@ -1,0 +1,77 @@
+namespace freemix.studio_admin
+
+priv fn greeting_sheet() -> OutputSession needs { freemix.client.ClientTransport }
+    fails { AdminError, freemix.protocol.WireError, freemix.client.ClientTransportError } {
+    let s = OutputSession.new("list")
+    s.scrub = false
+    s.step(target()?, 1)
+    inject(hello(.Operator, 5))?
+    let .Snapshot(data) = picture(5, freemix.protocol.LiveLanEntry {}) else { fail AdminError { message: "fixture" } }
+    data.playlist_follows = true
+    data.inputs = [1u64, 2].to_vec().map { n => freemix.protocol.InputStatus {
+        input: freemix.protocol.WireInputId { value: n }, name: "Input ${n}",
+        lifecycle: freemix.protocol.InputLifecycleStatus { category: "", color_label: "", paused: false, closed: false, offline: .None },
+    } }
+    inject(.Snapshot(data))?
+    s.step(target()?, 2)
+    while freemix.client.ClientTransport.outbound_take() is .Some(_) {}
+    s
+}
+
+test "playlist desk: wait for the complete snapshot, guard every take and advance without reconnecting" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = greeting_sheet()?
+        let input = freemix.protocol.WireInputId { value: 2 }
+        let prev = freemix.protocol.WireInputId { value: 1 }
+        let p = freemix.protocol.PlaylistStatus { entries: [
+            freemix.protocol.WirePlaylistEntry { id: 10, input, duration_frames: 35, effect: .Wipe, transition_frames: 3 },
+        ] }
+        let run = freemix.protocol.PlaylistOperation.Start { at: .After { frames: 9 }, from: .Some(10) }
+        assert !s.view().online && !s.settled() && s.view().revision == 0 && s.view().inputs.is_empty()
+        assert !s.act(.Playlist { operation: run.clone(), revision: 5 }, 3)
+        inject(.PlaylistState(freemix.protocol.PlaylistStateMessage { revision: 5, playlist: p.clone() }))?
+        s.step(target()?, 4)
+        assert s.settled() && s.view().online && s.view().playlist == p
+        assert !s.act(.Playlist { operation: .Set { loop_mode: .Off, entries: [] }, revision: 5 }, 5)
+        assert !s.act(.Playlist { operation: run.clone(), revision: 4 }, 5)
+        assert s.act(.Playlist { operation: run.clone(), revision: 5 }, 5)
+        let cmd = last_command()?
+        assert cmd.expected_revision == .Some(5) && cmd.payload == .Playlist { operation: run }
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .Some(10) })?
+        s.step(target()?, 6)
+        assert !s.settled() && s.view().playlist.state == .Stopped
+        p.frame = 1
+        p.state = .Armed { start_frame: 10, from: .Some(10) }
+        inject(batch(6, .PlaylistChanged { playlist: p.clone(), program: prev, preview: input }))?
+        p.frame = 10
+        p.state = .Playing { entry: 10, take: 1, cycle: 0, started_frame: 10 }
+        inject(batch(7, .PlaylistChanged { playlist: p.clone(), program: input, preview: prev }))?
+        inject(.SecondaryMixStatus(freemix.protocol.MixStatusMessage {
+            server: identity(), revision: 7, frame: 25, states: [], stingers: [],
+        }))?
+        s.step(target()?, 1500)
+        assert s.settled() && s.view().mix_frame == 25 && s.view().revision == 7 && s.view().playlist == p
+        assert s.model.program.value == 2 && freemix.client.ClientTransport.outbound_len() == 0
+        p.entries[0].input.value = 900
+        inject(batch(8, .PlaylistChanged { playlist: p, program: prev, preview: input }))?
+        s.step(target()?, 1501)
+        assert !s.settled() && s.view().revision == 7 && s.model.program.value == 2
+    }
+}
+
+test "playlist desk: missing or mismatched follow-up records cannot complete synchronization" {
+    for i in 0..3 {
+        provide { freemix.client.ClientTransport.Memory } {
+            let s = greeting_sheet()?
+            if i == 0 { inject(picture(5, freemix.protocol.LiveLanEntry {}))? }
+            else {
+                let p = freemix.protocol.PlaylistStatus { entries: [freemix.protocol.WirePlaylistEntry {
+                    id: 3, input: freemix.protocol.WireInputId { value: if i == 1 { 1 } else { 3 } }, duration_frames: 1,
+                }] }
+                inject(.PlaylistState(freemix.protocol.PlaylistStateMessage { revision: if i == 1 { 6 } else { 5 }, playlist: p }))?
+            }
+            s.step(target()?, 20)
+            assert !s.view().online && !s.settled() && !freemix.client.ClientTransport.is_connected()
+        }
+    }
+}

@@ -1,0 +1,52 @@
+namespace freemix.ui
+
+test "Studio playlist: stay on the authoritative cursor, respect roles and keep timed and media countdowns separate" {
+    let model = t_studio_ready()
+    let id = wire_input(input_from_u64(2))
+    let entry = freemix.protocol.WirePlaylistEntry { id: 80, input: id, duration_frames: 180 }
+    let second = freemix.protocol.WirePlaylistEntry { id: 41, input: id, duration_frames: 5, follow_media: true }
+    let edit = StudioMsg.Playlist(.Set { loop_mode: .All, entries: [entry, second] })
+    let run = StudioMsg.Playlist(.Start { at: .At { frame: 60 }, from: .Some(80) })
+    assert update(model, edit).refused && update(model, run).refused
+    let admin = update(model, .RoleGranted { role: .Admin }).model
+    let sent = update(admin, edit)
+    assert !sent.refused && sent.commands.len() == 1 && sent.model.playlist.rows.is_empty()
+    admin.edit_locks_project = true
+    assert update(admin, edit).refused
+    let snapshot = t_snapshot(4)
+    snapshot.playlist_follows = true
+    snapshot.frame = 39
+    model = apply_server_message(model, .Snapshot(snapshot), 50).model
+    assert model.playlist_pending && update(model, run).refused
+    let p = freemix.protocol.PlaylistStatus { frame: 40, entries: [entry, second], loop_mode: .All }
+    let msg = freemix.protocol.PlaylistStateMessage { revision: 4, playlist: p.clone() }
+    model = apply_server_message(model, .PlaylistState(msg.clone()), 51).model
+    assert !model.playlist_pending && !apply_server_message(model, .PlaylistState(msg), 52).handled
+    assert model.playlist.rows[0].name == "Cam 2" && model.show_rate == freemix.types.FPS_25
+    assert update(model, edit).refused && !update(model, run).refused
+    let viewer = update(model, .RoleGranted { role: .Viewer }).model
+    assert update(viewer, run).refused
+    let graphic = update(model, .RoleGranted { role: .Graphics }).model
+    assert update(graphic, run).refused && !update(graphic, edit).refused
+    p.state = .Armed { start_frame: 60, from: .Some(80) }
+    model = apply_server_message(model, .Event(t_event(5, .PlaylistChanged {
+        playlist: p.clone(), program: id, preview: wire_input(input_from_u64(1)),
+    })), 53).model
+    assert update(model, run).refused && model.playlist.phase == .Armed
+    assert playlist_countdown(model.playlist, 58) == .Some(.StartsIn(2))
+    p.frame = 67
+    p.state = .Playing { entry: 80, take: 1, cycle: 0, started_frame: 60 }
+    model = apply_server_message(model, .Event(t_event(6, .PlaylistChanged {
+        playlist: p.clone(), program: id, preview: wire_input(input_from_u64(1)),
+    })), 54).model
+    assert playlist_countdown(model.playlist, 68) == .Some(.Remaining { frames: 172, duration: 180 })
+    assert model.playlist.rows[1].status == .Queued && !update(model, .Playlist(.Pause)).refused
+    p.state = .Paused { entry: 41, take: 2, cycle: 0, elapsed_frames: 6 }
+    model = apply_server_message(model, .Event(t_event(7, .PlaylistChanged {
+        playlist: p, program: id, preview: wire_input(input_from_u64(1)),
+    })), 55).model
+    assert model.playlist.phase == .Paused && playlist_countdown(model.playlist, 80).is_none()
+    assert update(model, .Playlist(.Pause)).refused && !update(model, .Playlist(.Resume)).refused
+    assert update(model, .Playlist(.Jump { entry: 42 })).refused
+    assert update(update(model, .RoleGranted { role: .Admin }).model, edit).refused
+}

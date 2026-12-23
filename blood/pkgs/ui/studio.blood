@@ -96,6 +96,9 @@ pub struct StudioModel {
     pub reels: Vec<freemix.protocol.ReelStatus>,
     pub transport: MediaTransportPanel,
     pub playlist: PlaylistPanelState,
+    pub playlist_status: freemix.protocol.PlaylistStatus = freemix.protocol.PlaylistStatus {},
+    pub playlist_pending: bool = false,
+    pub show_rate: freemix.types.FrameRate = freemix.types.FPS_30,
     pub workspace: DockWorkspace,
     pub selection: SelectionSet,
     pub toasts: ToastQueue,
@@ -383,7 +386,7 @@ fn studio_apply_snapshot(
         })
     }
     next.revision = snapshot.revision
-    next.has_view = true
+    next.has_view = !snapshot.playlist_follows
     next.show_name = snapshot.show_name.clone()
     next.engine = .Some(snapshot.engine.clone())
     next.live_lan = snapshot.live_lan.clone()
@@ -398,6 +401,10 @@ fn studio_apply_snapshot(
     next.secondary_mix_states = snapshot.secondary_mix_states.clone()
     next.stingers = snapshot.stingers.clone()
     next.mix_frame = snapshot.frame
+    next.show_rate = snapshot.frame_rate
+    next.playlist_pending = snapshot.playlist_follows
+    next.playlist_status = freemix.protocol.PlaylistStatus {}
+    next.playlist = PlaylistPanelState.new()
     next.main_mix_busy = snapshot.transition_duration_frames > 0 || snapshot.realized_manual_transition is .Active { .. } ||
         snapshot.desired_manual_transition is .Active { .. } || snapshot.realized_program == snapshot.realized_preview
     next.main_stinger = .None
@@ -428,7 +435,8 @@ fn studio_apply_snapshot(
         locked_inputs.push(input_from_wire(wire))
     }
     next.edit_locks_inputs = locked_inputs
-    let (tracker, reconciled) = CommandTracker.reconcile_revision(model.tracker.clone(), snapshot.revision)
+    let (tracker, reconciled) = if snapshot.playlist_follows { (model.tracker.clone(), Vec<str>.new()) }
+        else { CommandTracker.reconcile_revision(model.tracker.clone(), snapshot.revision) }
     next.tracker = tracker
     // A settled snapshot clears the manual pending flag.
     let manual_settled = match (snapshot.desired_manual_transition, snapshot.realized_manual_transition) {
@@ -504,6 +512,16 @@ fn studio_apply_event(
     next.revision = revision
     let notices: Vec<str> = []
     match event.payload {
+        .PlaylistChanged { playlist, program, preview } => {
+            if model.playlist_pending || model.engine != .Some(event.cursor.engine.clone()) ||
+                revision <= model.revision || revision - model.revision != 1 ||
+                !(model.inputs.any { i => i.input.value == program.value }) ||
+                !(model.inputs.any { i => i.input.value == preview.value }) || !install_playlist(mut next, playlist) {
+                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid playlist update"] }
+            }
+            next.program = input_from_wire(program)
+            next.preview = input_from_wire(preview)
+        }
         .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays } => {
             next.program = input_from_wire(program.clone())
             next.preview = input_from_wire(preview.clone())
@@ -705,6 +723,9 @@ pub fn apply_server_message(
     message: freemix.protocol.ServerMessage,
     now_ms: u64,
 ) -> UiApplyResult {
+    if model.playlist_pending && !(message is .PlaylistState(_) | .HandshakeResponse(_) | .Snapshot(_)) {
+        return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Expected the playlist snapshot"] }
+    }
     match message {
         .HandshakeResponse(response) => {
             let next = model.clone()
@@ -713,6 +734,19 @@ pub fn apply_server_message(
             UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
         }
         .Snapshot(snapshot) => studio_apply_snapshot(model, snapshot, now_ms),
+        .PlaylistState(message) => {
+            let next = model.clone()
+            if !model.playlist_pending || message.revision != model.revision ||
+                message.playlist.frame > model.mix_frame.saturating_add(1) || !message.playlist.announced() ||
+                !install_playlist(mut next, message.playlist) {
+                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid playlist snapshot"] }
+            }
+            next.playlist_pending = false
+            next.has_view = true
+            let (tracker, reconciled) = CommandTracker.reconcile_revision(model.tracker.clone(), message.revision)
+            next.tracker = move tracker
+            UiApplyResult { model: next, reconciled, handled: true, notices: [] }
+        }
         .Event(event) => studio_apply_event(model, event, now_ms),
         .SecondaryMixStatus(status) => {
             let next = model.clone()
@@ -893,7 +927,7 @@ pub enum StudioMsg {
     TransportDragRelease
     TransportDragCancel
     TransportSpeed(u32)
-    PlaylistAddRow { id: u64, name: str, duration_frames: u64 }
+    PlaylistAddRow(freemix.protocol.WirePlaylistEntry)
     PlaylistLoop
     PlaylistStart { from: Option<u64> }
     PlaylistStop
@@ -925,6 +959,7 @@ pub enum StudioMsg {
     StreamStop(u64)
     ConfigureLiveLan(freemix.protocol.LiveLanSettings)
     Bank(freemix.protocol.BankCommand)
+    Playlist(freemix.protocol.PlaylistOperation)
     ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     ConfigureDisplayOutput { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     History(HistoryVerb)
@@ -1671,22 +1706,16 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
                 studio_step_ok(next, [], [])
             }
         },
-        .PlaylistAddRow { id, name, duration_frames } => {
-            let next = model.clone()
-            let playlist = model.playlist.clone()
-            let rows = playlist.rows.clone()
-            rows.push(PlaylistRow.new(id, name, duration_frames))
-            next.playlist = playlist_refresh_statuses(PlaylistPanelState { rows, ..playlist })
-            studio_step_ok(next, [], [])
+        .PlaylistAddRow(row) => {
+            let entries = model.playlist_status.entries.clone()
+            entries.push(row)
+            queue_playlist(model, .Set { loop_mode: model.playlist_status.loop_mode, entries })
         }
         .PlaylistLoop => {
-            let next = model.clone()
-            let playlist = model.playlist.clone()
-            next.playlist = playlist_refresh_statuses(PlaylistPanelState {
-                loop_mode: playlist_loop_cycle(playlist.loop_mode),
-                ..playlist
-            })
-            studio_step_ok(next, [], [])
+            let loop_mode: freemix.protocol.PlaylistLoop = match playlist_loop_cycle(model.playlist.loop_mode) {
+                .Off => .Off, .One => .One, .All => .All,
+            }
+            queue_playlist(model, .Set { loop_mode, entries: model.playlist_status.entries.clone() })
         }
         .PlaylistStart { from } => studio_queue_playlist(model, PlaylistPanelIntent.Start { from }),
         .PlaylistStop => studio_queue_playlist(model, PlaylistPanelIntent.Stop),
@@ -1829,6 +1858,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
         .StreamStart(target) => studio_queue_stream(model, target, true),
         .StreamStop(target) => studio_queue_stream(model, target, false),
         .Bank(operation) => queue_bank(model, operation),
+        .Playlist(operation) => queue_playlist(model, operation),
         .ConfigureDisplayOutput { slot, config } => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
                 return studio_step_refused(model, [switching_refusal_text(reason)])
@@ -1964,12 +1994,8 @@ fn studio_finish_overlay(model: StudioModel, result: OverlayRequestResult) -> Ui
 }
 
 fn studio_queue_playlist(model: StudioModel, intent: PlaylistPanelIntent) -> UiStep {
-    let payload = playlist_intent_payload(intent)
-    let (updated, command, notice) = studio_queue(model, payload, .None)
-    match command {
-        .Some(cmd) => studio_step_ok(updated, [cmd], []),
-        .None => studio_step_refused(updated, [notice ?? "refused".clone()]),
-    }
+    let .Playlist { operation } = playlist_intent_payload(intent) else { return studio_step_refused(model, ["Invalid playlist operation"]) }
+    queue_playlist(model, operation)
 }
 
 fn studio_queue_record(model: StudioModel, slot: u8, active: bool) -> UiStep {

@@ -661,6 +661,7 @@ pub struct PlaylistRow {
     pub name: str,
     pub duration_frames: u64,
     pub enabled: bool,
+    pub follow_media: bool = false,
     pub status: PlaylistRowStatus,
     pub error: Option<str>,
 }
@@ -835,6 +836,7 @@ pub fn playlist_countdown(panel: PlaylistPanelState, now_frame: u64) -> Option<P
                 .Some(i) => i,
                 .None => return Option.None,
             }
+            if panel.rows[index].follow_media { return .None }
             let duration = panel.rows[index].duration_frames
             let end = panel.started_frame.saturating_add(duration)
             let remaining = end.saturating_sub(now_frame)
@@ -847,6 +849,7 @@ pub fn playlist_countdown(panel: PlaylistPanelState, now_frame: u64) -> Option<P
                 .Some(i) => i,
                 .None => return Option.None,
             }
+            if panel.rows[index].follow_media { return .None }
             let duration = panel.rows[index].duration_frames
             let remaining = duration.saturating_sub(panel.paused_elapsed_frames)
             Option.Some(PlaylistCountdown.Remaining { frames: remaining, duration })

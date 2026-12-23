@@ -83,6 +83,8 @@ pub struct DeckSession {
     synced_at: u64 = 0
     resync: bool = false
     server: Option<freemix.protocol.ServerIdentity> = .None
+    initial_revision: Option<u64> = .None
+    pending_sheet: Option<freemix.protocol.SnapshotMessage> = .None
     sent: Option<DeckSent> = .None
     asked: Option<DeckAsk> = .None
     asked_reels: Option<DeckAsk> = .None
@@ -129,6 +131,7 @@ priv fn deck_offline(mut s: DeckSession, reason: str, now_ms: u64, slow: bool = 
     s.asked = .None
     s.asked_reels = .None
     s.phase = .Idle
+    s.pending_sheet = .None
     s.denied = slow
     s.resync = false
     s.attempts += 1
@@ -143,6 +146,8 @@ priv fn deck_offline(mut s: DeckSession, reason: str, now_ms: u64, slow: bool = 
 
 priv fn deck_greet(mut s: DeckSession, target: DeckTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
     s.phase = .Greeting
+    s.initial_revision = .None
+    s.pending_sheet = .None
     s.asked = .None
     s.asked_reels = .None
     s.began_at = now_ms
@@ -236,9 +241,13 @@ priv fn deck_answers(asked: Option<DeckAsk>, id: Option<str>) -> bool {
 priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     let frame = freemix.client.decode_inbound_line(line) catch {
         _ => {
+            if s.phase == .Greeting { return deck_offline(mut s, "Invalid initial show state", now_ms) }
             s.resync = true
             return
         }
+    }
+    if s.pending_sheet.is_some() && !(frame is .Server(.PlaylistState(_))) {
+        return deck_offline(mut s, "Missing playlist snapshot", now_ms)
     }
     match move frame {
         .CommandResult(result) => deck_receipt(mut s, result, now_ms),
@@ -247,11 +256,28 @@ priv fn deck_accept(mut s: DeckSession, line: str, now_ms: u64) needs { freemix.
                 if response.outcome is .Rejected { .. } {
                     return deck_offline(mut s, "the daemon rejected this Studio version", now_ms, true)
                 }
+                if s.phase != .Greeting || s.initial_revision.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return deck_offline(mut s, "Unexpected handshake response", now_ms)
+                }
                 s.server = .Some(response.server.clone())
+                s.initial_revision = .Some(response.current_revision)
                 s.role = response.granted_role
                 s.view.role = response.granted_role.token()
             }
-            .Snapshot(snapshot) => deck_install(mut s, snapshot, now_ms),
+            .Snapshot(snapshot) => {
+                if s.phase != .Greeting || s.initial_revision != .Some(snapshot.revision) {
+                    return deck_offline(mut s, "Unexpected snapshot revision", now_ms)
+                }
+                if snapshot.playlist_follows { s.pending_sheet = .Some(move snapshot) }
+                else { deck_install(mut s, snapshot, now_ms) }
+            }
+            .PlaylistState(message) => {
+                let .Some(snapshot) = s.pending_sheet.take() else {
+                    return deck_offline(mut s, "Unexpected playlist snapshot", now_ms)
+                }
+                if !message.matches(snapshot) { return deck_offline(mut s, "Playlist does not match the show", now_ms) }
+                deck_install(mut s, snapshot, now_ms)
+            }
             .DurableEventBatch(batch) => deck_commit(mut s, batch),
             .DurableGap(_) => s.resync = true,
             .Heartbeat(beat) => {
@@ -355,7 +381,7 @@ priv fn deck_commit(mut s: DeckSession, batch: freemix.protocol.DurableEventBatc
         }
         let payload = std.json.decode<freemix.protocol.EventPayload>(event.payload) catch { _ => continue }
         match payload {
-            .DesiredSwitcher { program, .. } => {
+            .DesiredSwitcher { program, .. } | .PlaylistChanged { program, .. } => {
                 s.view.program = program.value
                 deck_note_live(mut s)
             }

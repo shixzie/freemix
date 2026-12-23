@@ -167,7 +167,8 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn mix_sample() -> Option<freemix.protocol.ServerMessage> {
         state.with { core =>
             let show = freemix.engine.authority_show_view(core.engine)
-            if show.secondary_mixes.is_empty() && !(show.switcher.stingers.any { s => s.descriptor.is_some() }) {
+            if show.secondary_mixes.is_empty() && show.playlist.entries.is_empty() &&
+                !(show.switcher.stingers.any { s => s.descriptor.is_some() }) {
                 .None
             } else {
                 let busy = true

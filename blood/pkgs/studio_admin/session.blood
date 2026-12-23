@@ -29,6 +29,7 @@ pub enum OutputAction {
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig>, revision: u64 }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig>, revision: u64 }
     Bank { operation: freemix.protocol.BankCommand, revision: u64 }
+    Playlist { operation: freemix.protocol.PlaylistOperation, revision: u64 }
     Undo
     Redo
 }
@@ -58,6 +59,8 @@ pub struct OutputSession {
     synced_at: u64 = 0
     resync: bool = false
     server: Option<freemix.protocol.ServerIdentity> = .None
+    initial_revision: Option<u64> = .None
+    pending_sheet: Option<freemix.protocol.SnapshotMessage> = .None
     sent: Option<Sent> = .None
     accepted: u64 = 0
     wall: WallFeed = WallFeed {}
@@ -106,6 +109,8 @@ pub struct OutputView {
     pub secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState> = []
     pub stingers: Vec<freemix.protocol.StingerStatus> = []
     pub mix_frame: u64 = 0
+    pub show_rate: freemix.types.FrameRate = freemix.types.FPS_30
+    pub playlist: freemix.protocol.PlaylistStatus = freemix.protocol.PlaylistStatus {}
     pub main_mix_busy: bool = false
     pub main_stinger: Option<freemix.protocol.WireStingerSlotId> = .None
     pub can_take_mix: bool = false
@@ -191,6 +196,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(),
         secondary_mixes: m.secondary_mixes.clone(), secondary_mix_states: m.secondary_mix_states.clone(),
         stingers: m.stingers.clone(), mix_frame: m.mix_frame,
+        show_rate: m.show_rate, playlist: m.playlist_status.clone(),
         main_mix_busy: m.main_mix_busy, main_stinger: m.main_stinger,
         can_take_mix: secondary.transition_available(), can_preview_mix: secondary.preview_available(),
         displays: m.display_outputs.clone(), signals: m.display_output_status.clone(), can_inspect: can_inspect(s),
@@ -224,6 +230,8 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
     reset_screens(mut s.screens)
     reset_wall(mut s.wall, "")
     s.phase = .Idle
+    s.initial_revision = .None
+    s.pending_sheet = .None
     s.denied = slow
     s.resync = false
     s.accepted = 0
@@ -236,6 +244,8 @@ priv fn offline(mut s: OutputSession, reason: str, now_ms: u64, slow: bool = fal
 
 priv fn greet(mut s: OutputSession, target: AdminTarget, now_ms: u64) needs { freemix.client.ClientTransport } {
     s.phase = .Greeting
+    s.initial_revision = .None
+    s.pending_sheet = .None
     reset_screens(mut s.screens)
     let problem = s.wall.problem.clone()
     reset_wall(mut s.wall, problem)
@@ -306,9 +316,13 @@ pub fn OutputSession.close(mut s: OutputSession) needs { freemix.client.ClientTr
 priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.client.ClientTransport } {
     let frame = freemix.client.decode_inbound_line(line) catch {
         _ => {
+            if s.phase == .Greeting { return offline(mut s, "Invalid initial show state", now_ms) }
             s.resync = true
             return
         }
+    }
+    if s.pending_sheet.is_some() && !(frame is .Server(.PlaylistState(_))) {
+        return offline(mut s, "Missing playlist snapshot", now_ms)
     }
     match move frame {
         .CommandResult(result) => receipt(mut s, result),
@@ -317,14 +331,36 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
                 if response.outcome is .Rejected { .. } {
                     return offline(mut s, "the daemon rejected this Studio version", now_ms, true)
                 }
+                if s.phase != .Greeting || s.initial_revision.is_some() || !(response.outcome is .Snapshot { .. }) {
+                    return offline(mut s, "Unexpected handshake response", now_ms)
+                }
                 s.server = .Some(response.server.clone())
+                s.initial_revision = .Some(response.current_revision)
                 s.role = response.granted_role.token()
                 let revision = s.model.revision
                 s.model = freemix.ui.apply_server_message(s.model, .HandshakeResponse(response), now_ms).model
                 s.model.revision = revision
             }
-            .Snapshot(snapshot) => install(mut s, snapshot, now_ms),
+            .Snapshot(snapshot) => {
+                if (s.phase == .Greeting && s.initial_revision != .Some(snapshot.revision)) ||
+                    (s.phase == .Live && snapshot.revision < s.model.revision) {
+                    return offline(mut s, "Unexpected snapshot revision", now_ms)
+                }
+                if snapshot.playlist_follows {
+                    s.phase = .Greeting
+                    s.began_at = now_ms
+                    s.pending_sheet = .Some(move snapshot)
+                } else { install(mut s, snapshot, .None, now_ms) }
+            }
+            .PlaylistState(message) => {
+                let .Some(snapshot) = s.pending_sheet.take() else {
+                    return offline(mut s, "Unexpected playlist snapshot", now_ms)
+                }
+                if !message.matches(snapshot) { return offline(mut s, "Playlist does not match the show", now_ms) }
+                install(mut s, snapshot, .Some(message), now_ms)
+            }
             .DurableEventBatch(batch) => commit(mut s, batch, now_ms),
+            .DurableGap(_) => s.resync = true,
             .Heartbeat(beat) => {
                 let answer = freemix.protocol.encode_client_line(.HeartbeatAcknowledgement(
                     freemix.protocol.HeartbeatAcknowledgementMessage {
@@ -354,15 +390,23 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
     }
 }
 
-priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage, now_ms: u64) needs { freemix.client.ClientTransport } {
+priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage,
+    playlist: Option<freemix.protocol.PlaylistStateMessage>, now_ms: u64) needs { freemix.client.ClientTransport } {
     let known = match s.server { .Some(server) => server.engine_identity() == snapshot.engine, .None => false }
     if !known { return offline(mut s, "the daemon sent a snapshot of another show", now_ms, true) }
     let old = s.model.clone()
     let same = old.has_view && old.engine == .Some(snapshot.engine.clone())
-    let m = freemix.ui.apply_server_message(s.model, .Snapshot(snapshot.clone()), now_ms).model
+    let applied = freemix.ui.apply_server_message(s.model, .Snapshot(snapshot.clone()), now_ms)
+    if !applied.handled { return offline(mut s, "Invalid show snapshot", now_ms) }
+    let m = move applied.model
+    if playlist is .Some(message) {
+        let result = freemix.ui.apply_server_message(m, .PlaylistState(message.clone()), now_ms)
+        if !result.handled { return offline(mut s, "Invalid playlist snapshot", now_ms) }
+        m = move result.model
+    }
     m = freemix.ui.update(m, .ConnectionChanged { status: .Ready, reconnect: .None, error: .None }).model
-    // These surfaces have no Main transport controls. An in-flight Main
-    // take must not block independent output and secondary mix commands.
+    // An in-flight Main take must not block independent output commands
+    // or Stop. Main occupancy is reported separately.
     m.realized_program = m.program
     m.realized_preview = m.preview
     m.desired_manual_transition = .Inactive
@@ -407,7 +451,7 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
         if is_live_event(event.event_type) { continue }
         if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
             if event.event_type != payload.kind() { s.resync = true; return }
-            let live = payload is .RecordingChanged { .. } || payload is .StreamChanged { .. } || payload is .SecondaryMixLive { .. }
+            let live = payload is .RecordingChanged { .. } | .StreamChanged { .. } | .SecondaryMixLive { .. } | .PlaylistChanged { .. }
             if live || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. }
                 || payload is .LogicalOutputChanged { .. } || payload is .DisplayOutputChanged { .. }
                 || payload is .SecondaryMixChanged { .. } || payload is .StingerSlotsChanged { .. } {
@@ -419,8 +463,20 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
                 }), now_ms)
                 if !applied.handled { s.resync = true; return }
                 next = move applied.model
+                if event.event_type == "playlist_changed" {
+                    // Like the initial view, this desk reflects the desired
+                    // routing. Main occupancy comes from the live sample.
+                    next.realized_program = next.program
+                    next.realized_preview = next.preview
+                    // A sheet replacement can clear redo without adding an
+                    // undo record. Refresh if there is history to invalidate.
+                    if next.edit_history.redo_depth > 0 && next.playlist_status.state == .Stopped { s.resync = true }
+                }
             }
             if live { continue }
+        } else if event.event_type == "playlist_changed" {
+            s.resync = true
+            return
         }
         s.resync = true
     }
@@ -464,6 +520,11 @@ priv fn label_of(action: OutputAction) -> str {
         .Display { slot, config, .. } => if config is .Some(_) { "Save display ${slot.number()}" } else { "Clear display ${slot.number()}" },
         .Route { slot, config, .. } => if config is .Some(_) { "Save route ${slot.number}" } else { "Clear route ${slot.number}" },
         .Bank { operation, .. } => operation.token().replace("_", " "),
+        .Playlist { operation, .. } => match operation {
+            .Set { .. } => "Save playlist", .Start { .. } => "Start playlist", .Stop => "Stop playlist",
+            .Pause => "Pause playlist", .Resume => "Resume playlist", .Jump { entry } => "Take entry ${entry}",
+            .Next => "Next entry", .Previous => "Previous entry",
+        },
         .Undo => "Undo",
         .Redo => "Redo",
     }
@@ -489,7 +550,7 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     if action is .Grid { slot, definition, base } { return send_grid(mut s, label, slot, definition, base, now_ms) }
     if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
     let base_revision: Option<u64> = match action {
-        .Display { revision, .. } | .Route { revision, .. } | .Bank { revision, .. } => .Some(revision),
+        .Display { revision, .. } | .Route { revision, .. } | .Bank { revision, .. } | .Playlist { revision, .. } => .Some(revision),
         _ => .None,
     }
     if base_revision is .Some(revision) {
@@ -523,6 +584,10 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         .Bank { operation, .. } => {
             guarded = true
             .Bank(operation.clone())
+        }
+        .Playlist { operation, .. } => {
+            guarded = true
+            .Playlist(operation.clone())
         }
         .Grid { .. } | .Point { .. } => return false,
     }
