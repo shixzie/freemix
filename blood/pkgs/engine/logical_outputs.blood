@@ -79,7 +79,7 @@ priv fn check_output_edit(show: ShowState, command: freemix.switcher.SwitcherCom
     -> Result<(), freemix.command.Rejection> {
     let audio = match command {
         .ConfigureLogicalOutput { config, .. } => {
-            if !show.output_ids.contains(config.output) {
+            if !show.has_output(config.output) {
                 return .Err(reject_invalid("output", "unknown_output", "choose an existing project output"))
             }
             config.audio

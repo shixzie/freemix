@@ -129,7 +129,7 @@ pub fn Replica.install_snapshot(
     replica.snapshot = Option.Some(snapshot.clone())
     replica.optimistic_preview = Option.None
     replica.optimistic_command_id = Option.None
-    replica.overlays = Vec.new()
+    replica.overlays = snapshot.overlays.clone()
     replica.input_audio.clear()
     replica.paged_pages.clear()
     replica.media_frames.clear()
@@ -225,7 +225,19 @@ pub fn Replica.apply_event(
         fail ClientError.ResyncRequired { expected_revision, received_revision }
     }
     let kind = freemix.protocol.EventPayload.kind(event.payload.clone())
-    match event.payload.clone() {
+    apply_payload(mut replica, mut snapshot, event.payload)?
+    snapshot.revision = received_revision
+    snapshot.edit_history = event.edit_history
+    replica.revision = received_revision
+    replica.applied_event_count += 1
+    replica.last_event_kind = Option.Some(kind)
+    replica.last_edit_history = Option.Some(event.edit_history.clone())
+    replica.snapshot = .Some(move snapshot)
+}
+
+priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.SnapshotMessage,
+    payload: freemix.protocol.EventPayload) fails { ClientError } {
+    match payload.clone() {
         .InputOrderChanged { inputs } => {
             if inputs.len() != snapshot.inputs.len() {
                 fail ClientError.InvalidEvent { reason: "input order length does not match inputs" }
@@ -323,6 +335,9 @@ pub fn Replica.apply_event(
                 }
             }
             snapshot.input_video_delays = delays
+            if (try snapshot.validate_routes()).is_err() {
+                fail ClientError.InvalidEvent { reason: "input still in use by an output" }
+            }
             let _ = replica.input_audio.remove(input.value)
         }
         .DesiredSwitcher { program, preview, manual_transition, fade_to_black, overlays } => {
@@ -330,6 +345,7 @@ pub fn Replica.apply_event(
             snapshot.desired_preview = preview
             snapshot.desired_manual_transition = manual_transition
             snapshot.desired_fade_to_black = fade_to_black
+            snapshot.overlays = overlays.clone()
             replica.overlays = overlays
             match replica.optimistic_preview {
                 .Some(optimistic) => {
@@ -358,6 +374,7 @@ pub fn Replica.apply_event(
                 }
                 i += 1
             }
+            snapshot.overlays = replica.overlays.clone()
         }
         .InputAudioChanged { input, gain_millidb, muted, soloed } => {
             replica.input_audio.insert(input.value, InputAudioState {
@@ -422,6 +439,12 @@ pub fn Replica.apply_event(
                 })
             }
         }
+        .LogicalOutputChanged { slots } => {
+            snapshot.logical_outputs = slots.clone()
+            if (try snapshot.validate_routes()).is_err() {
+                fail ClientError.InvalidEvent { reason: "invalid logical output graph" }
+            }
+        }
         .MultiviewChanged { slots } => {
             if (try freemix.protocol.validate_multiview_slots(slots)).is_err() {
                 fail ClientError.InvalidEvent { reason: "invalid multiview slots" }
@@ -467,11 +490,19 @@ pub fn Replica.apply_event(
             replica.script_runs.insert(script, run)
         }
     }
-    replica.revision = received_revision
-    replica.applied_event_count += 1
-    replica.last_event_kind = Option.Some(kind)
-    replica.last_edit_history = Option.Some(event.edit_history.clone())
-    replica.snapshot = Option.Some(snapshot.clone())
+}
+
+/// The journal also carries engine-only audit records such as undo, redo
+/// and cue execution. They consume a sequence number but carry no projection.
+priv fn is_projection(kind: str) -> bool {
+    match kind {
+        "input_order_changed" | "input_renamed" | "input_added" | "input_removed"
+        | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
+        | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
+        | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
+        | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" => true,
+        _ => false,
+    }
 }
 
 /// Applies one validated durable event batch advancing exactly one revision.
@@ -506,8 +537,27 @@ pub fn Replica.apply_durable_batch(
         .Some(event) => Option.Some(event.event_type),
         .None => Option.None,
     }
-    replica.revision = received_revision
-    replica.durable_batches_applied += 1
-    replica.applied_event_count += event_count
-    replica.last_event_kind = last_kind
+    // One revision can carry several mutations. Stage all of them together,
+    // including the auxiliary maps, so a late refusal cannot leak a prefix.
+    let next = replica.clone()
+    let .Some(snapshot) = next.snapshot.take() else {
+        fail ClientError.InvalidSnapshot { reason: "durable batch has no base snapshot" }
+    }
+    for event in batch.events {
+        if !is_projection(event.event_type) { continue }
+        let .Ok(payload) = (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) else {
+            fail ClientError.InvalidBatch { reason: "malformed event payload" }
+        }
+        if payload.kind() != event.event_type {
+            fail ClientError.InvalidBatch { reason: "event kind does not match payload" }
+        }
+        apply_payload(mut next, mut snapshot, payload)?
+    }
+    snapshot.revision = received_revision
+    next.snapshot = .Some(move snapshot)
+    next.revision = received_revision
+    next.durable_batches_applied += 1
+    next.applied_event_count += event_count
+    next.last_event_kind = last_kind
+    replica = move next
 }

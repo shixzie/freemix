@@ -358,7 +358,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.clocks = source.clocks.clone()
     target.recording_desired = source.recording_desired.clone()
     target.deferred_streams = source.deferred_streams.clone()
-    target.output_ids = source.output_ids.clone()
+    target.outputs = source.outputs.clone()
     target.live_lan = source.live_lan.clone()
     target.multiviews = source.multiviews.clone()
     target.project_locked = source.project_locked
@@ -725,6 +725,11 @@ fn apply_command_body(
             let index = require_input_index(show, input)?
             if show.replay_settings.sources.contains(input) {
                 return .Err(reject_invalid("input", "replay_reference", "remove the input from replay recording first"))
+            }
+            for row in show.outputs {
+                if row.mix_minus == .Some(input) {
+                    return .Err(reject_invalid("input", "mix_minus_reference", "input is excluded from output ${row.id.value}"))
+                }
             }
             for entry in show.multiviews {
                 if entry.definition.uses_input(input) {
@@ -1156,7 +1161,7 @@ fn apply_command_body(
             if config.pin is .Some(pin) && !pin.valid() {
                 return .Err(reject_invalid("pin", "invalid_pin", "LiveLAN requires 4 to 12 digits"))
             }
-            if config.source is .Some(id) && !show.output_ids.contains(id) {
+            if config.source is .Some(id) && !show.has_output(id) {
                 return .Err(reject_invalid("source", "unknown_output", "LiveLAN output does not exist"))
             }
             show.live_lan = config.clone()

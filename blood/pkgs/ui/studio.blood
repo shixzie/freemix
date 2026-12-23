@@ -111,6 +111,9 @@ pub struct StudioModel {
     pub recorder_status: Option<freemix.protocol.RecorderStatusMessage> = .None,
     pub live_lan: freemix.protocol.LiveLanEntry = freemix.protocol.LiveLanEntry {},
     pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = [],
+    pub logical_outputs: Vec<freemix.protocol.WireLogicalOutputConfig> = [],
+    pub audio_buses: Vec<freemix.protocol.AudioBusEntry> = [],
+    pub mix_numbers: Vec<u8> = [1],
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None,
     pub last_tick_ms: Option<u64>,
 }
@@ -373,6 +376,9 @@ fn studio_apply_snapshot(
     next.engine = .Some(snapshot.engine.clone())
     next.live_lan = snapshot.live_lan.clone()
     next.multiviews = snapshot.multiviews.clone()
+    next.logical_outputs = snapshot.logical_outputs.clone()
+    next.audio_buses = snapshot.audio_buses.clone()
+    next.mix_numbers = snapshot.mix_numbers.clone()
     next.live_lan_status = .None
     next.stream_status = .None
     next.recorder_status = .None
@@ -581,6 +587,9 @@ fn studio_apply_event(
                 recordings.push(UiRecordingView { slot: recorder.value, desired_active })
             }
             next.recordings = recordings
+        }
+        .LogicalOutputChanged { slots } => {
+            if studio_routes_valid(next, slots) { next.logical_outputs = slots.clone() }
         }
         .MultiviewChanged { slots } => {
             if (try freemix.protocol.validate_multiview_slots(slots)).is_ok() { next.multiviews = slots.clone() }
@@ -857,6 +866,7 @@ pub enum StudioMsg {
     StreamStart(u64)
     StreamStop(u64)
     ConfigureLiveLan(freemix.protocol.LiveLanSettings)
+    ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     History(HistoryVerb)
 }
 
@@ -1758,6 +1768,23 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
         .RecordStop(slot) => studio_queue_record(model, slot, false),
         .StreamStart(target) => studio_queue_stream(model, target, true),
         .StreamStop(target) => studio_queue_stream(model, target, false),
+        .ConfigureLogicalOutput { slot, config } => {
+            if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
+                return studio_step_refused(model, [switching_refusal_text(reason)])
+            }
+            if model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+            let .Ok(next) = (try freemix.protocol.edited_logical_outputs(model.logical_outputs, slot, config)) else {
+                return studio_step_refused(model, ["Check output slots, grid dependencies and overlay channels."])
+            }
+            if !studio_routes_valid(model, next) {
+                return studio_step_refused(model, ["Choose existing outputs, inputs, mixes and buses."])
+            }
+            if next == model.logical_outputs { return studio_step_refused(model, ["The route is unchanged."]) }
+            studio_project_edit(model, match config {
+                .Some(c) => .SetLogicalOutput { config: c.clone() },
+                .None => .ClearLogicalOutput { slot },
+            })
+        }
         .ConfigureLiveLan(settings) => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
                 return studio_step_refused(model, [switching_refusal_text(reason)])
@@ -1780,6 +1807,23 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
             studio_project_edit(model, if verb == .Undo { .Undo { expected_edit } } else { .Redo { expected_edit } })
         }
     }
+}
+
+priv fn studio_routes_valid(model: StudioModel, slots: [freemix.protocol.WireLogicalOutputConfig]) -> bool {
+    if (try freemix.protocol.validate_logical_outputs(slots)).is_err() { return false }
+    for c in slots {
+        if !(model.outputs.any { row => row.output.value == c.output.value }) { return false }
+        if c.audio is .Bus(id) && !(model.audio_buses.any { b => b.id == id }) { return false }
+        if c.source is .Input(id) && !(model.inputs.any { row => row.input.value == id.value }) { return false }
+        if c.source is .Mix(number) && !model.mix_numbers.contains(number) { return false }
+        if c.source is .MultiView(cells) {
+            for cell in cells {
+                if cell is .Input(id) && !(model.inputs.any { row => row.input.value == id.value }) { return false }
+                if cell is .Mix(number) && !model.mix_numbers.contains(number) { return false }
+            }
+        }
+    }
+    true
 }
 
 priv fn studio_project_edit(model: StudioModel, payload: freemix.protocol.CommandPayload) -> UiStep {

@@ -170,6 +170,9 @@ pub fn engine_event_to_payload_in(
     event: freemix.engine.EngineEvent,
 ) -> Option<freemix.protocol.EventPayload> {
     match event.clone() {
+        .Switcher(.LogicalOutputConfigured { .. }) | .Switcher(.LogicalOutputDisabled { .. })
+        | .Switcher(.LogicalOutputSourceChanged { .. }) | .Switcher(.LogicalOutputOverlaysChanged { .. })
+        | .Switcher(.LogicalOutputAudioChanged { .. }) => .Some(.LogicalOutputChanged { slots: public_logical_outputs(show) }),
         .Switcher(inner) => {
             match switcher_event_to_payload(inner.clone()) {
                 .Some(payload) => .Some(payload),

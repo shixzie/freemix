@@ -26,6 +26,13 @@ pub fn WireOutputId.new(value: u64) -> Option<WireOutputId> {
     if value == 0 { .None } else { .Some(WireOutputId { value }) }
 }
 
+/// A project audio bus, distinct from the seven numbered aux sends.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+@std.Json(transparent)
+pub struct WireBusId {
+    pub value: u64,
+}
+
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 @std.Json(transparent)
 pub struct WireStreamTargetId {

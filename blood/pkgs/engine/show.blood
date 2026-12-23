@@ -389,12 +389,18 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         if target.running { deferred_streams.push(target.id) }
     }
     let buses: Vec<ShowBus> = []
-    let bus_ids = project.bus_ids()
-    for bus in bus_ids {
-        buses.push(ShowBus { bus, name: "Bus ${bus.value}", gain_millidb: 0, muted: false })
+    for bus in project.audio_buses {
+        buses.push(ShowBus { bus: bus.id, name: bus.name.clone() })
     }
     if buses.len() == 0 {
         buses.push(ShowBus { bus: freemix.switcher.bus(1), name: "Master", gain_millidb: 0, muted: false })
+    }
+    let outputs: Vec<ShowOutput> = []
+    for out in project.outputs {
+        let row = ShowOutput { id: out.id, name: out.name.clone() }
+        for a in project.output_aux_buses { if a.output == out.id { row.aux_bus = .Some(a.bus.to_u8()) } }
+        for a in project.output_mix_minus { if a.output == out.id { row.mix_minus = .Some(a.input) } }
+        outputs.push(move row)
     }
     let scripts: Vec<ShowScript> = []
     for script in project.scripts {
@@ -429,7 +435,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         clocks: []
         recording_desired: project.recording_desired.clone()
         deferred_streams
-        output_ids: project.output_ids()
+        outputs
         live_lan: project.live_lan.clone()
         multiviews: project.multiviews.clone()
         project_locked: project.locked

@@ -1,0 +1,86 @@
+namespace freemix.protocol
+
+priv fn logical_slot(number: u8) -> WireLogicalOutputSlot { WireLogicalOutputSlot { number } }
+
+priv fn logical_test_route(number: u8, source: WireLogicalOutputSource) -> WireLogicalOutputConfig {
+    WireLogicalOutputConfig {
+        slot: logical_slot(number), output: WireOutputId { value: number.to_u64() }, source: source.clone(),
+        overlays: .Channels([WireOverlayChannelId { number: 1 }, WireOverlayChannelId { number: 8 }]),
+        audio: .Bus(WireBusId { value: 0x1_0000_0001 }),
+    }
+}
+
+test "logical output wire edits validate each slot before dispatch and dependencies as a graph" {
+    let a = logical_test_route(1, .MultiView([.Input(id1()), .Mix(16), .Output(logical_slot(3))]))
+    let b = logical_test_route(3, .MultiView([.Output(logical_slot(4)), .Preview]))
+    let c = logical_test_route(4, .Program)
+    let chain = [a.clone(), b.clone(), c.clone()].to_vec()
+    validate_logical_outputs(chain)?
+    assert (try validate_logical_outputs([b.clone(), a.clone(), c.clone()])).is_err()
+    assert (try validate_logical_outputs([a.clone(), c.clone()])).is_err()
+    assert (try edited_logical_outputs(chain, b.slot, .None)).is_err()
+    let back = logical_test_route(4, .MultiView([.Output(a.slot)]))
+    assert (try edited_logical_outputs(chain, c.slot, .Some(back))).is_err()
+    let same = c.clone()
+    same.output = a.output
+    assert (try edited_logical_outputs(chain, c.slot, .Some(same))).is_err()
+    for payload in [CommandPayload.SetLogicalOutput { config: a.clone() }, .ClearLogicalOutput { slot: c.slot }] {
+        let request = ClientMessage.Command(media_command(payload))
+        assert decode_client_line(encode_client_line(request)?)? == request
+    }
+    for n in [0u8, 5, 255] {
+        assert (try media_command(.ClearLogicalOutput { slot: logical_slot(n) }).validate()).is_err()
+    }
+    for source in [WireLogicalOutputSource.Mix(0), .Mix(17), .Input(WireInputId { value: 0 }), .MultiView([]),
+                   .MultiView([.Program, .Program]), .MultiView([.Output(a.slot)]), .MultiView([.Output(logical_slot(0))])] {
+        assert (try media_command(.SetLogicalOutput { config: logical_test_route(1, source) }).validate()).is_err()
+    }
+    let invalid = c.clone()
+    invalid.audio = .Bus(WireBusId { value: 0 })
+    assert !invalid.is_valid()
+    invalid.audio = .Master
+    invalid.overlays = .Channels([WireOverlayChannelId { number: 7 }, WireOverlayChannelId { number: 7 }])
+    assert !invalid.is_valid()
+    invalid.overlays = .Channels([WireOverlayChannelId { number: 9 }])
+    assert !invalid.is_valid()
+}
+
+test "logical output snapshots check inventory and transport exact bus identifiers" {
+    let snapshot = test_snapshot()
+    let row = logical_test_route(1, .MultiView([.Mix(5), .Input(id1()), .Program]))
+    row.output = out1()
+    snapshot.logical_outputs = [row.clone()]
+    assert (try snapshot.validate()).is_err()
+    snapshot.mix_numbers = [1, 5]
+    assert (try snapshot.validate()).is_err()
+    snapshot.audio_buses = [AudioBusEntry { id: WireBusId { value: 0x1_0000_0001 }, name: "Presenter" }]
+    let message = ServerMessage.Snapshot(snapshot.clone())
+    assert decode_server_line(encode_server_line(message)?)? == message
+    snapshot.inputs.clear()
+    assert (try snapshot.validate()).is_err()
+    snapshot.logical_outputs[0].source = .Program
+    snapshot.outputs.clear()
+    assert (try snapshot.validate()).is_err()
+}
+
+test "logical output graph accepts exactly acyclic references through all four slots" {
+    // Exhaust all 5^4 single-dependency graphs against an independent walk.
+    for code in 0..625 {
+        let x = code
+        let target = [0u8; 5]
+        let rows: Vec<WireLogicalOutputConfig> = []
+        for i in 1..=4 {
+            let n = (x % 5).to_u8()
+            x /= 5
+            target[i] = n
+            rows.push(logical_test_route(i.to_u8(), if n == 0 { .Preview } else { .MultiView([.Output(logical_slot(n))]) }))
+        }
+        let valid = true
+        for i in 1..=4 {
+            let cur = i
+            for _ in 0..4 { cur = target[cur].to_u64() }
+            if cur != 0 { valid = false }
+        }
+        assert (try validate_logical_outputs(rows)).is_ok() == valid
+    }
+}

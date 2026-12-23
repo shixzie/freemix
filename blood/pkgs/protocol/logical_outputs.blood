@@ -1,0 +1,149 @@
+namespace freemix.protocol
+
+@derive(Eq, Show, std.Json)
+pub struct AudioBusEntry {
+    pub id: WireBusId
+    pub name: str
+}
+
+priv fn valid_logical_cell(cell: WireLogicalOutputCell, owner: WireLogicalOutputSlot) -> bool {
+    match cell {
+        .Program | .Preview => true,
+        .Input(id) => id.value != 0,
+        .Mix(n) => n >= 1 && n <= MAX_WIRE_LOGICAL_MIX,
+        .Output(slot) => slot != owner && WireLogicalOutputSlot.new(slot.number).is_some(),
+    }
+}
+
+/// Checks that can be performed without the rest of a show's routes.
+pub fn WireLogicalOutputConfig.is_valid(config: WireLogicalOutputConfig) -> bool {
+    if WireLogicalOutputSlot.new(config.slot.number).is_none() || config.output.value == 0 { return false }
+    if config.audio is .Bus(bus) && bus.value == 0 { return false }
+    if config.overlays is .Channels(channels) {
+        if channels.len() > 8 { return false }
+        for i in 0..channels.len() {
+            if WireOverlayChannelId.new(channels[i].number).is_none() { return false }
+            for j in 0..i { if channels[i] == channels[j] { return false } }
+        }
+    }
+    match config.source {
+        .Program | .Preview => true,
+        .Input(id) => id.value != 0,
+        .Mix(n) => n >= 1 && n <= MAX_WIRE_LOGICAL_MIX,
+        .MultiView(cells) => {
+            if cells.is_empty() || cells.len() > MAX_WIRE_LOGICAL_MULTIVIEW_CELLS { return false }
+            for i in 0..cells.len() {
+                if !valid_logical_cell(cells[i], config.slot) { return false }
+                for j in 0..i { if cells[i] == cells[j] { return false } }
+            }
+            true
+        },
+    }
+}
+
+/// At most four passes. A slot becomes ready only when every referenced
+/// slot is ready. An absent dependency and a cycle both leave slots pending.
+pub fn validate_logical_outputs(slots: [WireLogicalOutputConfig]) fails { WireError } {
+    if slots.len() > MAX_WIRE_LOGICAL_OUTPUTS {
+        fail WireError.TooManyItems { field: "logical_outputs", count: slots.len(), maximum: MAX_WIRE_LOGICAL_OUTPUTS }
+    }
+    let previous = 0u8
+    for i in 0..slots.len() {
+        let c = slots[i]
+        if c.slot.number <= previous || !c.is_valid() {
+            fail WireError.InvalidField { field: "logical_outputs", value: "invalid or unordered slot ${c.slot.number}" }
+        }
+        previous = c.slot.number
+        for j in 0..i {
+            if slots[j].output == c.output {
+                fail WireError.InvalidField { field: "logical_outputs", value: "duplicate output" }
+            }
+        }
+    }
+    let ready = [false; 5]
+    let count = 0u64
+    for _ in 0..slots.len() {
+        let was = count
+        for c in slots {
+            let i = c.slot.number.to_u64()
+            if ready[i] { continue }
+            let waiting = false
+            if c.source is .MultiView(cells) {
+                for cell in cells {
+                    if cell is .Output(other) && !ready[other.number.to_u64()] { waiting = true }
+                }
+            }
+            if !waiting {
+                ready[i] = true
+                count += 1
+            }
+        }
+        if count == slots.len() { return }
+        if count == was { fail WireError.InvalidField { field: "logical_outputs", value: "cyclic or missing slot" } }
+    }
+}
+
+/// Validate an edit against the whole graph before queueing it in a client.
+/// The authority repeats validation using its current project membership.
+pub fn edited_logical_outputs(
+    slots: [WireLogicalOutputConfig], slot: WireLogicalOutputSlot, change: Option<WireLogicalOutputConfig>,
+) -> Vec<WireLogicalOutputConfig> fails { WireError } {
+    if WireLogicalOutputSlot.new(slot.number).is_none() || (change is .Some(c) && c.slot != slot) {
+        fail WireError.InvalidField { field: "slot", value: "${slot.number}" }
+    }
+    validate_logical_outputs(slots)?
+    let next: Vec<WireLogicalOutputConfig> = []
+    for n in 1..=MAX_WIRE_LOGICAL_OUTPUTS {
+        if slot.number.to_u64() == n {
+            if change is .Some(c) { next.push(c.clone()) }
+        } else {
+            for c in slots { if c.slot.number.to_u64() == n { next.push(c.clone()) } }
+        }
+    }
+    validate_logical_outputs(next)?
+    move next
+}
+
+pub fn SnapshotMessage.validate_routes(msg: SnapshotMessage) fails { WireError } {
+    validate_logical_outputs(msg.logical_outputs)?
+    if msg.audio_buses.len() > MAX_LIST_ITEMS || msg.mix_numbers.len() > MAX_WIRE_LOGICAL_MIX.to_u64() {
+        fail WireError.InvalidField { field: "logical_outputs", value: "oversize inventory" }
+    }
+    for i in 0..msg.audio_buses.len() {
+        let id = msg.audio_buses[i].id
+        if id.value == 0 { fail WireError.InvalidField { field: "audio_buses", value: "zero" } }
+        for j in 0..i {
+            if msg.audio_buses[j].id == id { fail WireError.InvalidField { field: "audio_buses", value: "duplicate" } }
+        }
+    }
+    for i in 0..msg.mix_numbers.len() {
+        let n = msg.mix_numbers[i]
+        if n < 1 || n > MAX_WIRE_LOGICAL_MIX { fail WireError.InvalidField { field: "mix_numbers", value: "${n}" } }
+        for j in 0..i {
+            if msg.mix_numbers[j] == n { fail WireError.InvalidField { field: "mix_numbers", value: "duplicate" } }
+        }
+    }
+    for route in msg.logical_outputs {
+        if !(msg.outputs.any { row => row.output == route.output }) {
+            fail WireError.InvalidField { field: "logical_outputs", value: "unknown output" }
+        }
+        if route.audio is .Bus(bus) && !(msg.audio_buses.any { row => row.id == bus }) {
+            fail WireError.InvalidField { field: "logical_outputs", value: "unknown audio bus" }
+        }
+        match route.source {
+            .Input(id) => check_route_source(msg, .Input(id))?,
+            .Mix(n) => check_route_source(msg, .Mix(n))?,
+            .MultiView(cells) => for cell in cells { check_route_source(msg, cell)? },
+            _ => {},
+        }
+    }
+}
+
+priv fn check_route_source(msg: SnapshotMessage, cell: WireLogicalOutputCell) fails { WireError } {
+    if cell is .Input(id) && !(msg.inputs.any { row => row.input == id }) {
+        fail WireError.InvalidField { field: "logical_outputs", value: "unknown input" }
+    }
+    if cell is .Mix(n) && !msg.mix_numbers.contains(n) {
+        fail WireError.InvalidField { field: "logical_outputs", value: "unknown mix" }
+    }
+}

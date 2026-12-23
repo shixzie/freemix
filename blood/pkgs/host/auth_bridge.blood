@@ -126,7 +126,8 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .StreamStart { .. } => .Stream,
         .StreamStop { .. } => .Stream,
         .PageNavigate { .. } | .Media { .. } => .MediaTransport,
-        .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .Undo { .. } | .Redo { .. } => .EditProject,
+        .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .SetLogicalOutput { .. }
+        | .ClearLogicalOutput { .. } | .Undo { .. } | .Redo { .. } => .EditProject,
         .Playlist { .. } => .PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => .ReplayConfigure,

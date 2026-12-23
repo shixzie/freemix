@@ -806,7 +806,7 @@ pub struct ShowState {
     /// Saved requests awaiting a startup policy and an explicit publisher grant.
     /// The switcher must never run an unarmed destination.
     pub deferred_streams: Vec<u64> = []
-    pub output_ids: Vec<freemix.types.OutputId> = []
+    pub outputs: Vec<ShowOutput> = []
     pub live_lan: freemix.model.LiveLanConfig = freemix.model.default_live_lan()
     pub multiviews: Vec<freemix.model.MultiviewSlot> = []
     pub project_locked: bool
@@ -818,6 +818,19 @@ pub struct ShowState {
     pub next_lut_id: u64
     pub next_edit: u64
     pub action_budget_used: u64
+}
+
+/// A project output exists independently of the four switcher routes.
+@derive(Eq, Show)
+pub struct ShowOutput {
+    pub id: freemix.types.OutputId
+    pub name: str = "Output"
+    pub aux_bus: Option<u8> = .None
+    pub mix_minus: Option<freemix.types.InputId> = .None
+}
+
+pub fn ShowState.has_output(show: ShowState, id: freemix.types.OutputId) -> bool {
+    show.outputs.any { row => row.id == id }
 }
 
 /// One audio bus fader/mute pair.

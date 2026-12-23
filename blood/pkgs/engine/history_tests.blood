@@ -54,7 +54,7 @@ test "logical output dependencies, project membership and inverse edits survive 
     let cfg = freemix.switcher.LogicalOutputConfig.program(first)
     let set = EngineCommand.SetLogicalOutput { slot: 4, config: cfg.clone() }
     let _ = h_refused(s, set)
-    s.output_ids = [first, second]
+    s.outputs = [ShowOutput { id: first }, ShowOutput { id: second }]
     s.project_locked = true
     let _ = h_refused(s, set)
     s.project_locked = false
@@ -89,7 +89,7 @@ test "LiveLAN is a locked project edit with exact inverse and an existing output
     }
     let cmd = EngineCommand.SetLiveLan { config: config.clone() }
     let _ = h_refused(s, cmd)
-    s.output_ids = [id]
+    s.outputs = [ShowOutput { id }]
     s.project_locked = true
     let _ = h_refused(s, cmd)
     s.project_locked = false

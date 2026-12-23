@@ -502,13 +502,14 @@ pub fn ClientSession.apply_revision_delta(
             received_revision: delta.to_revision,
         }
     }
+    let next = session.replica.clone()
     for i in 0..delta.events.len() {
         let event = match delta.events.get_cloned(i) {
             .Some(value) => value,
             .None => fail ClientError.InvalidDelta { reason: "delta event disappeared" },
         };
         let event_revision = event.cursor.revision
-        match (try session.replica.apply_event(event)) {
+        match (try next.apply_event(event)) {
             .Ok(()) => (),
             .Err(error) => {
                 session.enter_resync(expected_revision, event_revision)
@@ -516,9 +517,10 @@ pub fn ClientSession.apply_revision_delta(
             }
         }
     }
-    if session.replica.revision != delta.to_revision {
+    if next.revision != delta.to_revision {
         fail ClientError.InvalidDelta { reason: "delta did not reach its target revision" }
     }
+    session.replica = move next
     session.last_server_message_ms = Option.Some(now_ms)
     match target_revision {
         .Some(target) => {

@@ -130,7 +130,10 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
     match message {
         .HandshakeResponse(response) => validate_handshake_response(response)?,
         .Snapshot(snapshot) => SnapshotMessage.validate(snapshot)?,
-        .Event(event) => validate_edit_history(event.edit_history, event.cursor.revision)?,
+        .Event(event) => {
+            validate_edit_history(event.edit_history, event.cursor.revision)?
+            if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
+        },
         .RevisionDelta(delta) => RevisionDelta.validate(delta)?,
         .DurableEventBatch(batch) => DurableEventBatch.validate(batch)?,
         .DurableGap(gap) => DurableGap.validate(gap)?,

@@ -119,6 +119,30 @@ priv fn t_studio_ready() -> StudioModel {
     applied.model
 }
 
+test "studio: logical output edits are revision guarded and await a valid graph" {
+    let model = t_studio_ready()
+    let slot = freemix.protocol.WireLogicalOutputSlot { number: 4 }
+    let config = freemix.protocol.WireLogicalOutputConfig {
+        slot, output: freemix.protocol.WireOutputId { value: 10 }, source: .MultiView([.Program, .Mix(1)]),
+        overlays: .Clean, audio: .FollowVideo,
+    }
+    let edit = StudioMsg.ConfigureLogicalOutput { slot, config: .Some(config.clone()) }
+    assert update(model, edit).refused
+    model = update(model, .RoleGranted { role: .Graphics }).model
+    let sent = update(model, edit)
+    assert !sent.refused && sent.commands[0].expected_revision == .Some(3) && sent.model.logical_outputs.is_empty()
+    assert sent.commands[0].payload == .SetLogicalOutput { config: config.clone() }
+    let event = t_event(4, .LogicalOutputChanged { slots: [config.clone()] })
+    let next = apply_server_message(sent.model, .Event(event), 1001).model
+    assert next.logical_outputs == [config.clone()] && update(next, edit).refused
+    let clear = StudioMsg.ConfigureLogicalOutput { slot, config: .None }
+    assert emit(update(next, clear))[0] == .ClearLogicalOutput { slot }
+    config.source = .Input(freemix.protocol.WireInputId { value: 1000 })
+    assert update(next, .ConfigureLogicalOutput { slot, config: .Some(config) }).refused
+    next.edit_locks_project = true
+    assert update(next, clear).refused
+}
+
 test "studio: LiveLAN requires an editor, a real source and an unlocked project" {
     let viewer = t_studio_ready()
     let settings = freemix.protocol.LiveLanSettings {

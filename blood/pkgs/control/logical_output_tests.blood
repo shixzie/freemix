@@ -1,0 +1,70 @@
+namespace freemix.control
+
+test "logical output control projects named outputs, guarded edits, durable undo and restart" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "routes.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let p = pc_new_project()?
+        p.scenes = [freemix.model.Scene {}]
+        p.audio_buses[0].name = "Show mix"
+        let id = freemix.types.OutputId { value: 0x100000123 }
+        p.outputs = [freemix.model.Output { id, name: "Confidence" }, freemix.model.Output { name: "Studio" }]
+        p.output_aux_buses = [freemix.model.OutputAuxAssignment { output: id, bus: freemix.model.AuxBusNumber(7) }]
+        p.output_mix_minus = [freemix.model.OutputMixMinus { output: id, input: p.inputs[3].id }]
+        let core = ControlCore.from_project(cfg, p)?
+        let _ = save_control_project(mut core)?
+        let orig = core.snapshot()
+        let out = orig.outputs[0]
+        assert out.output.value == id.value && out.name == "Confidence"
+        assert out.aux_bus == .Some(7) && out.mix_minus == .Some(pc_id(4))
+        assert orig.logical_outputs.is_empty() && orig.audio_buses[0].name == "Show mix"
+        assert orig.mix_numbers == [1u8]
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(orig)
+        let editor = pc_caller(.Graphics)
+        let slot = freemix.protocol.WireLogicalOutputSlot { number: 4 }
+        let c = freemix.protocol.WireLogicalOutputConfig {
+            slot, output: out.output, source: .Mix(1), overlays: .Routed, audio: .Bus(orig.audio_buses[0].id),
+        }
+        let add = pc_cmd("a", "a", .SetLogicalOutput { config: c.clone() })
+        let clear = pc_cmd("c", "c", .ClearLogicalOutput { slot })
+        for role in [freemix.protocol.Role.Operator, .Replay, .Audio, .Viewer] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), add, 1)?) == "forbidden"
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), clear, 1)?) == "forbidden"
+        }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, add, 2)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, editor, add, 3)?) == 1
+        let grid = freemix.protocol.WireLogicalOutputConfig {
+            slot: freemix.protocol.WireLogicalOutputSlot { number: 1 },
+            output: orig.outputs[1].output, source: .MultiView([.Output(slot), .Input(pc_id(2)), .Program, .Preview]),
+            overlays: .Channels([freemix.protocol.WireOverlayChannelId { number: 8 }]), audio: .FollowVideo,
+        }
+        let set = pc_cmd("b", "b", .SetLogicalOutput { config: grid.clone() })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, set, 4)?) == 2
+        let both = core.snapshot().logical_outputs
+        assert both == [grid.clone(), c.clone()]
+        assert control_submit_at(mut core, editor, clear, 5)? is .Rejected { .. }
+        let looped = c.clone()
+        looped.source = .MultiView([.Output(grid.slot)])
+        let bad = pc_cmd("d", "d", .SetLogicalOutput { config: looped })
+        assert control_submit_at(mut core, editor, bad, 6)? is .Rejected { .. }
+        let remove = pc_cmd("e", "e", .RemoveInput { input: pc_id(4) })
+        assert control_submit_at(mut core, editor, remove, 7)? is .Rejected { .. }
+        assert core.revision() == 2 && recover_control_core(cfg, root)?.snapshot().logical_outputs == both
+        let clear1 = pc_cmd("f", "f", .ClearLogicalOutput { slot: grid.slot })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, clear1, 8)?) == 3
+        assert core.snapshot().logical_outputs == [c.clone()]
+        let undo = pc_cmd("g", "g", .Undo { expected_edit: 3 })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, undo, 9)?) == 4
+        for batch in core.events_page(0, 16).batches {
+            assert batch.events[0].event_type == "logical_output_changed"
+            let _ = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            replica.apply_durable_batch(batch)?
+        }
+        assert replica.snapshot is .Some(view) && view.logical_outputs == both && view.revision == 4
+        let _ = save_control_project(mut core)?
+        let restored = recover_control_core(cfg, root)?
+        assert restored.snapshot().logical_outputs == both && restored.snapshot().outputs == orig.outputs
+        assert restored.project_template.audio_buses[0].name == "Show mix"
+    }
+}

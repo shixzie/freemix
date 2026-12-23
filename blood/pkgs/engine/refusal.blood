@@ -119,6 +119,13 @@ pub fn switcher_refusal_token(reason: freemix.switcher.Refusal) -> str {
         .RecorderNotArmed { .. } => "recorder_not_armed"
         .InvalidOutputSlot { .. } => "invalid_output_slot"
         .OutputDisabled { .. } => "output_disabled"
+        .DuplicateOutputId { .. } => "duplicate_output"
+        .EmptyMultiView { .. } => "empty_multiview"
+        .MultiViewCellLimit { .. } => "multiview_cell_limit"
+        .DuplicateMultiViewCell { .. } => "duplicate_multiview_cell"
+        .UnknownOutputReference { .. } => "missing_output_slot"
+        .MultiViewRecursion { .. } => "output_cycle"
+        .MixUsedByOutput { .. } => "mix_used_by_output"
         _ => "refused"
     }
 }

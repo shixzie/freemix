@@ -637,6 +637,32 @@ test "unknown result collision marks sent commands uncertain and requires resync
     assert request.resume_cursor is .None
 }
 
+test "logical output replica rejects invalid batch and delta without committing earlier changes" {
+    let session = ts_ready_session(5)?
+    let row = freemix.protocol.WireLogicalOutputConfig {
+        slot: freemix.protocol.WireLogicalOutputSlot { number: 2 },
+        output: freemix.protocol.WireOutputId { value: 1 }, source: .Input(ts_id(2)), overlays: .Clean, audio: .Master,
+    }
+    let valid = freemix.protocol.EventPayload.LogicalOutputChanged { slots: [row.clone()] }
+    session.apply_event(ts_event(6, valid), 10)?
+    let before = session.replica.snapshot.clone()
+    assert before is .Some(s) && s.logical_outputs == [row.clone()] && s.revision == 6
+    row.source = .Input(ts_id(900))
+    let invalid = freemix.protocol.EventPayload.LogicalOutputChanged { slots: [row.clone()] }
+    let first = freemix.protocol.EventPayload.InputRenamed { input: ts_id(1), name: "rejected" }
+    let batch = freemix.protocol.DurableEventBatch { cursor: ts_cursor(7), events: [
+        freemix.protocol.DurableEvent { sequence: 0, event_type: first.kind(), payload: std.json.encode(first) },
+        freemix.protocol.DurableEvent { sequence: 1, event_type: invalid.kind(), payload: std.json.encode(invalid) },
+    ] }
+    assert (try session.replica.apply_durable_batch(batch)).is_err()
+    assert session.replica.snapshot == before && session.replica.revision == 6
+    let delta = freemix.protocol.RevisionDelta {
+        server: ts_server(), from_revision: 6, to_revision: 8, events: [ts_event(7, first), ts_event(8, invalid)],
+    }
+    assert (try session.apply_revision_delta(delta, 11)).is_err()
+    assert session.replica.snapshot == before && session.replica.revision == 6
+}
+
 test "replica accepts public LiveLAN settings only at a valid revision" {
     let session = ts_ready_session(5)?
     let entry = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 7, has_pin: true }

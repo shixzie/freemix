@@ -362,7 +362,8 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
         if is_live_event(event.event_type) { continue }
         if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
             let live = payload is .RecordingChanged { .. } || payload is .StreamChanged { .. }
-            if live || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. } {
+            if live || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. }
+                || payload is .LogicalOutputChanged { .. } {
                 s.model = freemix.ui.apply_server_message(s.model, .Event(freemix.protocol.EventMessage {
                     cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
                     payload, edit_history: s.model.edit_history,

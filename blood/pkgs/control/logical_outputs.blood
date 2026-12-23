@@ -1,0 +1,65 @@
+namespace freemix.control
+
+priv fn switcher_cell(cell: freemix.protocol.WireLogicalOutputCell) -> freemix.switcher.MultiViewCell {
+    match cell {
+        .Program => .Program, .Preview => .Preview,
+        .Mix(n) => .Mix(n),
+        .Input(id) => .Input(freemix.types.InputId { value: id.value }),
+        .Output(slot) => .Output(slot.number),
+    }
+}
+
+priv fn logical_output_config(route: freemix.protocol.WireLogicalOutputConfig) -> freemix.switcher.LogicalOutputConfig {
+    freemix.switcher.LogicalOutputConfig {
+        output: freemix.types.OutputId { value: route.output.value },
+        source: match route.source {
+            .Program => .Program, .Preview => .Preview,
+            .Mix(n) => .Mix(n),
+            .Input(id) => .Input(freemix.types.InputId { value: id.value }),
+            .MultiView(cells) => .MultiView(cells.map { cell => switcher_cell(cell) }),
+        },
+        overlays: match route.overlays {
+            .All => .All, .Routed => .Routed, .Clean => .Clean,
+            .Channels(list) => .Channels(list.map { ch => ch.number }),
+        },
+        audio: match route.audio {
+            .Master => .Master, .FollowVideo => .FollowVideo,
+            .Bus(id) => .Bus(freemix.types.BusId { value: id.value }),
+        },
+    }
+}
+
+priv fn public_output_cell(cell: freemix.switcher.MultiViewCell) -> freemix.protocol.WireLogicalOutputCell {
+    match cell {
+        .Program => .Program, .Preview => .Preview,
+        .Mix(n) => .Mix(n),
+        .Input(id) => .Input(snapshot_wire_input(id)),
+        .Output(number) => .Output(freemix.protocol.WireLogicalOutputSlot { number }),
+    }
+}
+
+priv fn public_logical_outputs(show: freemix.engine.ShowState) -> Vec<freemix.protocol.WireLogicalOutputConfig> {
+    let slots: Vec<freemix.protocol.WireLogicalOutputConfig> = []
+    for i in 0..show.switcher.logical_outputs.len() {
+        let .Some(c) = show.switcher.logical_outputs[i] else { continue }
+        slots.push(freemix.protocol.WireLogicalOutputConfig {
+            slot: freemix.protocol.WireLogicalOutputSlot { number: (i+1).to_u8() },
+            output: snapshot_wire_output(c.output),
+            source: match c.source {
+                .Program => .Program, .Preview => .Preview,
+                .Mix(n) => .Mix(n),
+                .Input(id) => .Input(snapshot_wire_input(id)),
+                .MultiView(cells) => .MultiView(cells.map { cell => public_output_cell(cell) }),
+            },
+            overlays: match c.overlays {
+                .All => .All, .Routed => .Routed, .Clean => .Clean,
+                .Channels(list) => .Channels(list.map { number => freemix.protocol.WireOverlayChannelId { number } }),
+            },
+            audio: match c.audio {
+                .Master => .Master, .FollowVideo => .FollowVideo,
+                .Bus(id) => .Bus(freemix.protocol.WireBusId { value: id.value }),
+            },
+        })
+    }
+    move slots
+}

@@ -220,7 +220,7 @@ test "recorder arm, start, stop and desired flag" {
 
 test "logical output configure, source, overlays, audio and disable" {
     let s = ShowState.demo()
-    s.output_ids = [freemix.switcher.output(1)]
+    s.outputs = [ShowOutput { id: freemix.switcher.output(1) }]
     let config = freemix.switcher.LogicalOutputConfig {
         output: freemix.switcher.output(1)
         source: .Program

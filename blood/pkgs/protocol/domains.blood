@@ -2133,6 +2133,7 @@ pub enum WireLogicalOutputOverlays {
 @derive(Copy, Eq, Show, std.Json)
 pub enum WireLogicalAudioMap {
     Master
+    Bus(WireBusId)
     FollowVideo
 }
 

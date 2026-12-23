@@ -697,11 +697,15 @@ pub struct SnapshotMessage {
     pub media_reload: Vec<WireInputId> = [],
     pub live_lan: LiveLanEntry = LiveLanEntry {},
     pub multiviews: Vec<WireMultiviewSlot> = [],
+    pub logical_outputs: Vec<WireLogicalOutputConfig> = [],
+    pub audio_buses: Vec<AudioBusEntry> = [],
+    pub mix_numbers: Vec<u8> = [1],
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
     validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
     validate_multiview_slots(msg.multiviews)?
+    msg.validate_routes()?
     if msg.transition_elapsed_frames > msg.transition_duration_frames {
         fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
     }
@@ -825,6 +829,7 @@ pub fn RevisionDelta.validate(delta: RevisionDelta) -> () fails { WireError } {
     }
     for i in 0..delta.events.len() {
         let event = delta.events[i]
+        if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
         if event.cursor.revision != delta.from_revision + 1 + i {
             fail WireError.InvalidField { field: "events", value: "revision gap" }
         }
@@ -1062,6 +1067,8 @@ pub enum CommandPayload {
     ConfigureMedia { input: WireInputId, patch: MediaSettingsPatch }
     LiveLanSet { settings: LiveLanSettings }
     MultiviewSet { slot: u8, definition: Option<WireMultiviewDefinition> }
+    SetLogicalOutput { config: WireLogicalOutputConfig }
+    ClearLogicalOutput { slot: WireLogicalOutputSlot }
     Undo { expected_edit: u64 }
     Redo { expected_edit: u64 }
 }
@@ -1094,6 +1101,8 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .ConfigureMedia { .. } => "media_configure",
         .LiveLanSet { .. } => "live_lan_set",
         .MultiviewSet { .. } => "multiview_set",
+        .SetLogicalOutput { .. } => "set_logical_output",
+        .ClearLogicalOutput { .. } => "clear_logical_output",
         .Undo { .. } => "undo",
         .Redo { .. } => "redo",
     }
@@ -1136,6 +1145,12 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Media { operation, .. } => MediaOperation.validate(operation)?,
         .ConfigureMedia { patch, .. } => MediaSettingsPatch.validate(patch)?,
         .LiveLanSet { settings } => settings.validate()?,
+        .SetLogicalOutput { config } => if !config.is_valid() {
+            fail WireError.InvalidField { field: "logical_output", value: "invalid output configuration" }
+        },
+        .ClearLogicalOutput { slot } => if WireLogicalOutputSlot.new(slot.number).is_none() {
+            fail WireError.InvalidField { field: "slot", value: "${slot.number}" }
+        },
         .MultiviewSet { slot, definition } => {
             if slot < 1 || slot > 2 || (definition is .Some(d) && !d.is_valid()) {
                 fail WireError.InvalidField { field: "multiview", value: "invalid slot or definition" }
@@ -1266,6 +1281,7 @@ pub enum EventPayload {
     StreamChanged { target: WireStreamTargetId, desired_running: bool }
     LiveLanChanged { config: LiveLanEntry }
     MultiviewChanged { slots: Vec<WireMultiviewSlot> }
+    LogicalOutputChanged { slots: Vec<WireLogicalOutputConfig> }
     ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
     ReelChanged { reel: u64, name: str, total_frames: Option<u64>, error: Option<str> }
     ReelRemoved { reel: u64 }
@@ -1290,6 +1306,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .StreamChanged { .. } => "stream_changed",
         .LiveLanChanged { .. } => "live_lan_changed",
         .MultiviewChanged { .. } => "multiview_changed",
+        .LogicalOutputChanged { .. } => "logical_output_changed",
         .ReplayChanged { .. } => "replay_changed",
         .ReelChanged { .. } => "reel_changed",
         .ReelRemoved { .. } => "reel_removed",
@@ -1335,6 +1352,12 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
     for i in 0..batch.events.len() {
         if batch.events[i].sequence.to_u64() != i {
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
+        }
+        if batch.events[i].event_type == "logical_output_changed" {
+            let .Ok(.LogicalOutputChanged { slots }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
+                fail WireError.InvalidField { field: "events", value: "invalid logical output event" }
+            }
+            validate_logical_outputs(slots)?
         }
     }
 }
