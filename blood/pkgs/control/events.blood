@@ -94,6 +94,9 @@ pub fn engine_event_to_payload(
         | .MicAutomixChanged
         | .SceneLayerChanged { .. }
         | .SceneFlattenChanged { .. }
+        | .VirtualSetChanged { .. }
+        | .SceneAnimationChanged { .. }
+        | .TitleAnimationChanged { .. }
         | .GradeChanged { .. }
         | .TitleAdded { .. }
         | .TitleFieldsUpdated { .. }
@@ -268,6 +271,8 @@ pub fn engine_event_type_token(event: freemix.engine.EngineEvent) -> str {
         .MicAutomixChanged => "mic_automix_changed".clone(),
         .SceneLayerChanged { .. } => "scene_layer_changed".clone(),
         .SceneFlattenChanged { .. } => "scene_flatten_changed".clone(),
+        .VirtualSetChanged { .. } => "virtual_set_changed".clone(),
+        .SceneAnimationChanged { .. } | .TitleAnimationChanged { .. } => "animation_changed".clone(),
         .GradeChanged { .. } => "grade_changed".clone(),
         .TitleAdded { .. } => "title_added".clone(),
         .TitleFieldsUpdated { .. } => "title_fields_updated".clone(),

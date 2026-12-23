@@ -317,6 +317,8 @@ pub struct ShowTitle {
     pub runtime: freemix.titles.TitleRuntime
     pub template_id: u64
     pub on_air_channel: Option<u8>
+    /// Set while the input plays its own animation: what the template has.
+    pub template_animation: Option<freemix.titles.TitleAnimation> = .None
 }
 
 /// One media input's pure transport state (freemix.playback.MediaPlayback).
@@ -675,6 +677,14 @@ pub enum EngineCommand {
     RemoveSceneLayer { scene: freemix.types.SceneId, layer: freemix.types.LayerId }
     ActivateScene { scene: freemix.types.SceneId, to_program: bool }
     SetSceneFlatten { scene: freemix.types.SceneId, mode: freemix.model.SceneFlattenMode }
+    /// Replaces all keyframes of the scene.
+    SetSceneAnimation { scene: freemix.types.SceneId, animation: freemix.model.SceneAnimation }
+    /// Replaces the scene's whole virtual set. `None` removes it.
+    SetVirtualSet { scene: freemix.types.SceneId, set: Option<freemix.model.VirtualSet> }
+    /// Sends the set's camera to a preset. `cut` skips the preset's move.
+    RecallSetCamera { scene: freemix.types.SceneId, preset: u32, cut: bool }
+    /// Stops the set's camera where it is.
+    HoldSetCamera { scene: freemix.types.SceneId }
     Grade { target: GradeTarget, edit: GradeEdit }
 
     // --- titles ---
@@ -695,6 +705,8 @@ pub enum EngineCommand {
         add: bool
         value: i64
     }
+    /// Replaces all of the input's animation. `None` returns to the template's.
+    SetTitleAnimation { input: freemix.types.InputId, animation: Option<freemix.titles.TitleAnimation> }
     TitleTake { input: freemix.types.InputId, channel: u8 }
     TitleOffAir { input: freemix.types.InputId }
     TitlePlay { input: freemix.types.InputId }
@@ -766,9 +778,13 @@ pub enum EngineEvent {
         layout: SceneLayout
     }
     SceneFlattenChanged { scene: freemix.types.SceneId }
+    SceneAnimationChanged { scene: freemix.types.SceneId }
+    /// The set was edited or its camera was sent somewhere.
+    VirtualSetChanged { scene: freemix.types.SceneId }
     GradeChanged { target: GradeTarget }
     TitleAdded { input: freemix.types.InputId }
     TitleFieldsUpdated { input: freemix.types.InputId, revision: u64 }
+    TitleAnimationChanged { input: freemix.types.InputId }
     TitleTaken { input: freemix.types.InputId, channel: u8 }
     TitleOffAir { input: freemix.types.InputId }
     TitlePlaybackChanged { input: freemix.types.InputId, state: str }
@@ -868,6 +884,10 @@ pub struct ShowState {
     pub mic_automix: Option<freemix.model.MicAutomix> = .None
     pub scenes: Vec<freemix.model.Scene>
     pub scene_flatten: Vec<freemix.model.SceneFlattenEntry>
+    pub virtual_sets: Vec<freemix.model.VirtualSet> = []
+    /// Camera moves of this run, never saved. A set without one rests at the
+    /// preset it names.
+    pub virtual_cameras: Vec<freemix.virtualset.SetCamera> = []
     pub grading: freemix.model.ProjectGrading
     pub titles: Vec<ShowTitle>
     pub media: Vec<ShowMedia>

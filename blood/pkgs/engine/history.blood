@@ -36,6 +36,9 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .UpdateSceneLayer { .. }
         | .RemoveSceneLayer { .. }
         | .SetSceneFlatten { .. }
+        | .SetSceneAnimation { .. }
+        | .SetVirtualSet { .. }
+        | .SetTitleAnimation { .. }
         | .Grade { .. }
         | .AddTitle { .. }
         | .SetPlaylist { .. }
@@ -71,6 +74,7 @@ pub fn command_names_input(command: EngineCommand, input: freemix.types.InputId)
         | .RemoveInput { input: id }
         | .RenameInput { input: id, .. }
         | .SetMediaPlayback { input: id, .. }
+        | .SetTitleAnimation { input: id, .. }
         | .SetInputVideoDelay { input: id, .. }
         | .SetInputChannelMap { input: id, .. } => id == input,
         .SetInputLifecycle { edit } => edit.names_input(input),
@@ -286,6 +290,12 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             }
             .Some(EngineCommand.SetSceneFlatten { scene, mode: old })
         }
+        .SetSceneAnimation { scene, .. } => match show.scene_by_id(scene) {
+            .Some(existing) => .Some(.SetSceneAnimation { scene, animation: existing.animation.clone() }),
+            .None => .None,
+        },
+        .SetVirtualSet { scene, .. } => .Some(virtual_set_inverse(show, scene)),
+        .SetTitleAnimation { input, .. } => .Some(.SetTitleAnimation { input, animation: show.title_animation(input) }),
         .Grade { target, edit } => match edit {
             .Assign { .. } => .Some(EngineCommand.Grade {
                 target,

@@ -95,7 +95,7 @@ pub fn reduce_command(
             record_appended(mut show, edit, old_count)
         } else if command is .EditSceneLayer { edit } {
             record_layer_edit(mut show, edit, inverse)
-        } else if command is .SetMicAutomix { .. } && events.len() == old_events {
+        } else if command is .SetMicAutomix { .. } | .SetSceneAnimation { .. } | .SetTitleAnimation { .. } | .SetVirtualSet { .. } && events.len() == old_events {
             // It said what was already so: keep the redo entries.
         } else {
             let _ = record_edit(mut show, command.clone(), inverse)
@@ -118,6 +118,7 @@ fn check_locked_inputs(show: ShowState, command: EngineCommand) -> Result<(), fr
             .RenameInput { input: target, .. }
             | .RemoveInput { input: target }
             | .SetMediaPlayback { input: target, .. }
+            | .SetTitleAnimation { input: target, .. }
             | .SetInputVideoDelay { input: target, .. }
             | .SetInputChannelMap { input: target, .. } => {
                 if target == input.id { return .Err(reject_input_locked(input.id)) }
@@ -362,6 +363,8 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.mic_automix = source.mic_automix.clone()
     target.scenes = source.scenes.clone()
     target.scene_flatten = source.scene_flatten.clone()
+    target.virtual_sets = source.virtual_sets.clone()
+    target.virtual_cameras = source.virtual_cameras.clone()
     target.grading = source.grading.clone()
     target.titles = source.titles.clone()
     target.media = source.media.clone()
@@ -1039,6 +1042,22 @@ fn apply_command_body(
             events.push(EngineEvent.SceneFlattenChanged { scene })
             .Ok(.None)
         }
+        .SetSceneAnimation { scene, animation } => {
+            apply_scene_animation(mut show, scene, animation, false, mut events)?
+            .Ok(.None)
+        }
+        .SetVirtualSet { scene, set } => {
+            apply_virtual_set(mut show, scene, set, mut events)?
+            .Ok(.None)
+        }
+        .RecallSetCamera { scene, preset, cut } => {
+            apply_set_camera_recall(mut show, scene, preset, cut, mut events)?
+            .Ok(.None)
+        }
+        .HoldSetCamera { scene } => {
+            apply_set_camera_hold(mut show, scene, mut events)?
+            .Ok(.None)
+        }
         .Grade { target, edit } => {
             apply_grade_edit(mut show, target, edit, mut events)?
             .Ok(.None)
@@ -1077,6 +1096,10 @@ fn apply_command_body(
             let updates: Vec<freemix.titles.FieldUpdate> =
                 [freemix.titles.FieldUpdate.new(field, .Number(next))]
             apply_title_fields(mut show, input, base, updates, mut events)?
+            .Ok(.None)
+        }
+        .SetTitleAnimation { input, animation } => {
+            apply_title_animation(mut show, input, animation, false, mut events)?
             .Ok(.None)
         }
         .TitleTake { input, channel } => {

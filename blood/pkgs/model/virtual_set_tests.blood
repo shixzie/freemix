@@ -1,0 +1,137 @@
+namespace freemix.model
+
+priv fn vs_scene(id: u64) -> freemix.types.SceneId { freemix.types.SceneId { value: id } }
+
+priv fn vs_layer(id: u64, role: VirtualSetRole = .Foreground) -> VirtualSetLayer {
+    VirtualSetLayer { layer: freemix.types.LayerId { value: id }, role }
+}
+
+priv fn vs_corners(a: (u32, u32), b: (u32, u32), c: (u32, u32), d: (u32, u32)) -> VirtualSetCorners {
+    VirtualSetCorners {
+        top_left: VirtualSetCorner { x: a.0, y: a.1 }, top_right: VirtualSetCorner { x: b.0, y: b.1 },
+        bottom_right: VirtualSetCorner { x: c.0, y: c.1 }, bottom_left: VirtualSetCorner { x: d.0, y: d.1 },
+    }
+}
+
+priv fn vs_full() -> VirtualSet {
+    let set = VirtualSet.for_scene(vs_scene(3))
+    let wall = VirtualSetLayer { corners: .Some(vs_corners((1000, 1000), (9000, 2000), (8000, 7000), (500, 9000))), ..vs_layer(1, .Background) }
+    let talent = VirtualSetLayer { reflection: .Some(VirtualSetReflection {}), shadow: .Some(VirtualSetShadow {}), ..vs_layer(2, .Talent) }
+    set.layers = [wall, talent]
+    set.presets.push(VirtualSetPreset { id: 7, name: "Close", pose: VirtualSetPose { x: 250, y: 500, zoom: 2_500 }, move_frames: 90,
+        easing: .Curve { points: [VirtualSetEase { time: 0, value: 0 }, VirtualSetEase { time: 400, value: 900 }, VirtualSetEase { time: 1000, value: 1000 }] } })
+    set.camera = 7
+    set
+}
+
+priv fn vs_bad(set: VirtualSet) -> bool { (try set.validate()).is_err() }
+
+priv fn vs_bad_preset(preset: VirtualSetPreset) -> bool { (try preset.validate()).is_err() }
+
+priv fn vs_bad_layer(row: VirtualSetLayer) -> bool { (try row.validate()).is_err() }
+
+test "virtual set live: a saved set round trips and short records take defaults" {
+    let set = vs_full()
+    set.validate()?
+    let text = std.json.encode(set)
+    assert std.json.decode<VirtualSet>(text)? == set
+    // It names no input, file or host.
+    assert !text.contains("input") && !text.contains("path") && !text.contains("asset")
+    let short = std.json.encode(VirtualSet.for_scene(vs_scene(1)))
+    assert std.json.decode<VirtualSet>(short)? == VirtualSet.for_scene(vs_scene(1))
+    VirtualSet.for_scene(vs_scene(1)).validate()?
+}
+
+test "virtual set live: ids refer only to the scene, its layers and the set's presets" {
+    let scene = Scene { id: vs_scene(3), layers: [Layer { id: freemix.types.LayerId { value: 1 } }, Layer { id: freemix.types.LayerId { value: 2 } }] }
+    let set = vs_full()
+    validate_virtual_sets([set.clone()], [scene.clone()])?
+    assert (try validate_virtual_sets([set.clone()], [])) is .Err(.UnknownScene { id: 3 })
+    assert (try validate_virtual_sets([set.clone(), set.clone()], [scene.clone()])) is .Err(.DuplicateId { id: 3, .. })
+    let short = scene.clone()
+    short.layers = [scene.layers[0].clone()]
+    assert (try validate_virtual_sets([set.clone()], [short.clone()])) is .Err(.UnknownLayer { scene: 3, layer: 2 })
+    assert virtual_set_uses_layer([set.clone()], vs_scene(3), freemix.types.LayerId { value: 2 })
+    assert !virtual_set_uses_layer([set.clone()], vs_scene(3), freemix.types.LayerId { value: 3 })
+    assert !virtual_set_uses_layer([set.clone()], vs_scene(4), freemix.types.LayerId { value: 2 })
+    let lost = set.clone()
+    lost.camera = 2
+    assert (try lost.validate()) is .Err(.Invalid { field: "virtual_sets.camera", .. })
+    let twice = set.clone()
+    twice.layers.push(vs_layer(2))
+    assert (try twice.validate()) is .Err(.DuplicateId { id: 2, .. })
+    let named = set.clone()
+    named.presets[1].name = "Wide"
+    assert (try named.validate()) is .Err(.DuplicateName { .. })
+}
+
+test "virtual set live: every setting is bounded" {
+    let set = vs_full()
+    let many = set.clone()
+    many.layers = []
+    for id in 1..=9 { many.layers.push(vs_layer(id, .Talent)) }
+    assert (try many.validate()) is .Err(.TooMany { count: 9, maximum: 8, .. })
+    many.layers = []
+    for id in 1..=9 { many.layers.push(VirtualSetLayer { shadow: .Some(VirtualSetShadow {}), ..vs_layer(id) }) }
+    assert vs_bad(many)
+    many.layers = []
+    for id in 1..=32 { many.layers.push(vs_layer(id)) }
+    assert vs_bad(many)
+    let _ = many.layers.pop()?
+    assert !vs_bad(many)
+    for pose in [VirtualSetPose { x: 1_001 }, VirtualSetPose { y: 1_001 }, VirtualSetPose { zoom: 999 }, VirtualSetPose { zoom: 8_001 }] {
+        assert (try pose.validate()).is_err()
+    }
+    for name in ["", " ", " Wide", "a\nb"] {
+        assert vs_bad_preset(VirtualSetPreset { id: 1, name: name.clone() })
+    }
+    assert vs_bad_preset(VirtualSetPreset { id: 0, name: "A" })
+    assert vs_bad_preset(VirtualSetPreset { id: 1, name: "A", move_frames: 36_001 })
+    let curves: Vec<Vec<VirtualSetEase>> = [
+        [VirtualSetEase { time: 0, value: 0 }],
+        [VirtualSetEase { time: 0, value: 1 }, VirtualSetEase { time: 1000, value: 1000 }],
+        [VirtualSetEase { time: 0, value: 0 }, VirtualSetEase { time: 0, value: 5 }, VirtualSetEase { time: 1000, value: 1000 }],
+        [VirtualSetEase { time: 0, value: 0 }, VirtualSetEase { time: 5, value: 1001 }, VirtualSetEase { time: 1000, value: 1000 }],
+    ]
+    for points in curves { assert vs_bad_preset(VirtualSetPreset { id: 1, name: "A", easing: .Curve { points: points.clone() } }) }
+    let row = vs_layer(1, .Talent)
+    assert vs_bad_layer(VirtualSetLayer { parallax: 1_001, ..row })
+    assert vs_bad_layer(VirtualSetLayer { shadow: .Some(VirtualSetShadow { blur: 65 }), ..row })
+    assert vs_bad_layer(VirtualSetLayer { shadow: .Some(VirtualSetShadow { x: -251 }), ..row })
+    assert vs_bad_layer(VirtualSetLayer { reflection: .Some(VirtualSetReflection { fade: 0 }), ..row })
+    assert vs_bad_layer(VirtualSetLayer { role: .Background, shadow: .Some(VirtualSetShadow {}), ..row })
+}
+
+test "virtual set live: corners must stay a convex shape" {
+    vs_corners((0, 0), (10_000, 0), (10_000, 10_000), (0, 10_000)).validate()?
+    // Mirrored, but still convex.
+    vs_corners((10_000, 0), (0, 0), (0, 10_000), (10_000, 10_000)).validate()?
+    for bad in [
+        vs_corners((0, 0), (10_001, 0), (10_000, 10_000), (0, 10_000)),
+        vs_corners((0, 0), (10_000, 0), (3_000, 3_000), (0, 10_000)),
+        vs_corners((0, 0), (10_000, 10_000), (10_000, 0), (0, 10_000)),
+        vs_corners((0, 0), (5_000, 0), (10_000, 0), (0, 10_000)),
+        vs_corners((0, 0), (10, 0), (10, 10), (0, 10)),
+    ] { assert (try bad.validate()).is_err() }
+}
+
+test "virtual set live: a project saves its sets and keeps the layers they name" {
+    let project = ld_project()
+    let bare = std.json.encode(project)
+    assert !bare.contains("virtual_sets") && std.json.decode<Project>(bare)?.virtual_sets.is_empty()
+    let set = VirtualSet.for_scene(sid(1))
+    set.layers = [vs_layer(1, .Talent)]
+    project.virtual_sets = [set]
+    assert !(validate_project(project).errors.any { e => e.field.starts_with("virtual_sets") })
+    assert std.json.decode<Project>(std.json.encode(project))? == project
+    // Neither way of taking a layer out of a scene may strand the set.
+    let kept = project.clone()
+    assert (try project.apply_scene_layer_change(sid(1), lid(1), .Remove)) is .Err(.Locked { what: "layer_in_virtual_set" })
+    assert (try project.set_scene_layers(sid(1), [])) is .Err(.Locked { what: "layer_in_virtual_set" })
+    assert project == kept
+    let bad = project.clone()
+    bad.virtual_sets[0].camera = 9
+    assert validate_project(bad).errors.any { e => e.field == "virtual_sets.camera" }
+    bad.virtual_sets = [VirtualSet.for_scene(sid(8))]
+    assert validate_project(bad).errors.any { e => e.field == "virtual_sets" }
+}

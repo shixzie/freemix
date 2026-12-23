@@ -1,0 +1,227 @@
+namespace freemix.engine
+
+// Saved keyframes of scenes and title inputs. Each edit replaces one whole
+// animation in one undo step.
+//
+// A title plays its template's animation until its first save. From then on
+// it has its own, also an empty one, which replaces the template's entirely.
+// `ShowInput.saved_kind` holds it for the project, `ShowTitle.runtime` plays
+// it, and `ShowTitle.template_animation` keeps the template's for undo.
+
+priv fn saved_property(property: freemix.titles.AnimationProperty) -> freemix.model.SavedTitleProperty {
+    match property {
+        .Opacity => .Opacity,
+        .OffsetX => .OffsetX,
+        .OffsetY => .OffsetY,
+        .Scale => .Scale,
+        .Rotation => .Rotation,
+    }
+}
+
+priv fn live_property(property: freemix.model.SavedTitleProperty) -> freemix.titles.AnimationProperty {
+    match property {
+        .Opacity => .Opacity,
+        .OffsetX => .OffsetX,
+        .OffsetY => .OffsetY,
+        .Scale => .Scale,
+        .Rotation => .Rotation,
+    }
+}
+
+priv fn saved_easing(easing: freemix.titles.Easing) -> freemix.model.SavedTitleEasing {
+    match easing {
+        .Linear => .Linear,
+        .Smoothstep => .Smoothstep,
+        .QuadIn => .QuadIn,
+        .QuadOut => .QuadOut,
+        .QuadInOut => .QuadInOut,
+        .CubicIn => .CubicIn,
+        .CubicOut => .CubicOut,
+        .CubicInOut => .CubicInOut,
+        .SineIn => .SineIn,
+        .SineOut => .SineOut,
+        .SineInOut => .SineInOut,
+        .ExpoIn => .ExpoIn,
+        .ExpoOut => .ExpoOut,
+        .ExpoInOut => .ExpoInOut,
+        .BackIn => .BackIn,
+        .BackOut => .BackOut,
+        .BackInOut => .BackInOut,
+        .ElasticIn => .ElasticIn,
+        .ElasticOut => .ElasticOut,
+        .ElasticInOut => .ElasticInOut,
+    }
+}
+
+priv fn live_easing(easing: freemix.model.SavedTitleEasing) -> freemix.titles.Easing {
+    match easing {
+        .Linear => .Linear,
+        .Smoothstep => .Smoothstep,
+        .QuadIn => .QuadIn,
+        .QuadOut => .QuadOut,
+        .QuadInOut => .QuadInOut,
+        .CubicIn => .CubicIn,
+        .CubicOut => .CubicOut,
+        .CubicInOut => .CubicInOut,
+        .SineIn => .SineIn,
+        .SineOut => .SineOut,
+        .SineInOut => .SineInOut,
+        .ExpoIn => .ExpoIn,
+        .ExpoOut => .ExpoOut,
+        .ExpoInOut => .ExpoInOut,
+        .BackIn => .BackIn,
+        .BackOut => .BackOut,
+        .BackInOut => .BackInOut,
+        .ElasticIn => .ElasticIn,
+        .ElasticOut => .ElasticOut,
+        .ElasticInOut => .ElasticInOut,
+    }
+}
+
+/// The project's record of a title animation. Fails when a saved project
+/// could not hold it.
+pub fn save_title_animation(animation: freemix.titles.TitleAnimation)
+    -> freemix.model.SavedTitleAnimation fails { freemix.model.ModelError } {
+    let out = freemix.model.SavedTitleAnimation {
+        in_duration_ms: animation.in_duration_ms, out_duration_ms: animation.out_duration_ms,
+        stagger_ms: animation.stagger_ms,
+        tracks: animation.tracks.map { t => freemix.model.SavedTitleTrack {
+            element: freemix.model.SavedTitleElement { value: t.element.value }, property: saved_property(t.property),
+            keyframes: t.keyframes.map { k => freemix.model.SavedTitleKeyframe {
+                time_ms: k.time_ms, value: k.value, easing: saved_easing(k.easing) } },
+        } },
+    }
+    out.validate()?
+    move out
+}
+
+priv fn live_title_animation(saved: freemix.model.SavedTitleAnimation) -> freemix.titles.TitleAnimation {
+    freemix.titles.TitleAnimation {
+        in_duration_ms: saved.in_duration_ms, out_duration_ms: saved.out_duration_ms, stagger_ms: saved.stagger_ms,
+        tracks: saved.tracks.map { t => freemix.titles.AnimationTrack {
+            element: freemix.titles.ElementId.new(t.element.value), property: live_property(t.property),
+            keyframes: t.keyframes.map { k => freemix.titles.Keyframe {
+                time_ms: k.time_ms, value: k.value, easing: live_easing(k.easing) } },
+        } },
+    }
+}
+
+/// `base` with everything the live title holds of its own: field values,
+/// revisions, and its animation if it has one.
+pub fn save_title(base: freemix.model.TitleInput, title: ShowTitle)
+    -> freemix.model.TitleInput fails { freemix.model.ModelError } {
+    let out = save_title_fields(base, title.runtime.scene.fields)?
+    out.animation = .None
+    if title.template_animation.is_some() {
+        out.animation = .Some(save_title_animation(title.runtime.scene.animation)?)
+    }
+    move out
+}
+
+priv fn animates_known_elements(scene: freemix.titles.TitleScene, animation: freemix.titles.TitleAnimation) -> bool {
+    for track in animation.tracks {
+        if !(scene.elements.any { e => e.id == track.element }) { return false }
+    }
+    true
+}
+
+/// Swaps the animation and keeps the playhead. A phase that is now shorter
+/// than the time already played ends on the next tick.
+priv fn put_title_animation(mut title: ShowTitle, own: Option<freemix.titles.TitleAnimation>) {
+    let template = title.template_animation.clone() ?? title.runtime.scene.animation.clone()
+    let next = own.clone() ?? template.clone()
+    title.runtime.playback.set_durations(next.in_duration_ms, next.out_duration_ms)
+    title.runtime.scene.animation = move next
+    title.template_animation = if own.is_some() { .Some(move template) } else { .None }
+}
+
+/// Gives a title loaded from its template what `saved` says it plays. Call it
+/// before `take_air`, or a new intro would be skipped. Calling it again with
+/// newer settings is fine, so a host can repeat it when it installs a title
+/// that took a while to load. False, and nothing changed, when the saved
+/// animation is invalid or does not fit the design.
+pub fn restore_title_animation(mut title: ShowTitle, saved: freemix.model.TitleInput) -> bool {
+    let own: Option<freemix.titles.TitleAnimation> = .None
+    if saved.animation is .Some(animation) {
+        if (try animation.validate()).is_err() { return false }
+        let live = live_title_animation(animation)
+        if !animates_known_elements(title.runtime.scene, live) { return false }
+        own = .Some(move live)
+    }
+    put_title_animation(mut title, own)
+    true
+}
+
+/// The input's own animation; `None` while it plays its template's. This
+/// also answers for a title that is closed or still loading.
+pub fn ShowState.title_animation(show: ShowState, input: freemix.types.InputId) -> Option<freemix.titles.TitleAnimation> {
+    let .Some(row) = show.input_by_id(input) else { return .None }
+    if row.saved_kind is .Some(.Title { title }) {
+        let .Some(own) = title.animation else { return .None }
+        return .Some(live_title_animation(own))
+    }
+    let .Some(i) = show.title_index(input) else { return .None }
+    if show.titles[i].template_animation.is_none() { return .None }
+    .Some(show.titles[i].runtime.scene.animation.clone())
+}
+
+priv fn reject_animation() -> freemix.command.Rejection {
+    reject_invalid("animation", "invalid_animation", "the animation has invalid or too many tracks, keys or times")
+}
+
+/// `restoring` replays history. A title may then be closed or loading: only
+/// its saved settings change, and it plays them once it is loaded.
+priv fn apply_title_animation(mut show: ShowState, input: freemix.types.InputId,
+    next: Option<freemix.titles.TitleAnimation>, restoring: bool, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let row = require_input_index(show, input)?
+    let at = show.title_index(input)
+    let backed = show.inputs[row].saved_kind is .Some(.Title { .. })
+    if at.is_none() && !backed {
+        return .Err(reject_not_found("input", "unknown_title", "input ${input.value} is not a title"))
+    }
+    if at.is_none() && !restoring {
+        return .Err(reject_unavailable("input", "title_not_loaded", "title ${input.value} is not loaded"))
+    }
+    let saved: Option<freemix.model.SavedTitleAnimation> = .None
+    if next is .Some(animation) {
+        let .Ok(record) = (try save_title_animation(animation)) else { return .Err(reject_animation()) }
+        saved = .Some(move record)
+        if at is .Some(i) && !animates_known_elements(show.titles[i].runtime.scene, animation) {
+            return .Err(reject_not_found("animation", "unknown_element", "the animation names an element the title does not have"))
+        }
+    }
+    if show.title_animation(input) == next { return .Ok(()) }
+    if show.inputs[row].saved_kind is .Some(.Title { title }) {
+        let kept = title.clone()
+        kept.animation = move saved
+        show.inputs[row].saved_kind = .Some(.Title { title: move kept })
+    }
+    if at is .Some(i) { put_title_animation(mut show.titles[i], next) }
+    events.push(.TitleAnimationChanged { input })
+    .Ok(())
+}
+
+/// `restoring` replays history: an animation the project was loaded with may
+/// exceed what a save allows and must still come back.
+priv fn apply_scene_animation(mut show: ShowState, scene: freemix.types.SceneId, animation: freemix.model.SceneAnimation,
+    restoring: bool, mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let at = require_scene_index(show, scene)?
+    if show.scenes[at].animation == animation { return .Ok(()) }
+    let updated = show.scenes[at].clone()
+    updated.animation = animation.clone()
+    let error: Option<freemix.model.ModelError> = try {
+        if !restoring { animation.check_limits()? }
+        updated.check_animation()?
+        .None
+    } catch { e => .Some(e) }
+    if error is .Some(e) {
+        return .Err(match e {
+            .UnknownLayer { layer, .. } => reject_unknown_layer(freemix.types.LayerId { value: layer }),
+            _ => reject_animation(),
+        })
+    }
+    show.scenes[at] = move updated
+    events.push(.SceneAnimationChanged { scene })
+    .Ok(())
+}

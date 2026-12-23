@@ -1,0 +1,285 @@
+namespace freemix.live_video
+
+priv const VS_W: u64 = 64
+priv const VS_H: u64 = 32
+
+priv fn vs_id(id: u64) -> freemix.types.LayerId { freemix.types.LayerId { value: id } }
+
+priv fn vs_place(id: u64, input: u64, x: i32, y: i32, width: u32, height: u32) -> freemix.model.Layer {
+    freemix.model.Layer {
+        id: vs_id(id), source: .Input { id: freemix.switcher.input(input) }, z_order: id.to_i32(),
+        geometry: freemix.model.LayerGeometry { translation_x: x, translation_y: y, width, height }
+    }
+}
+
+// Input 1 is a blue wall, input 2 red talent, both plain colours.
+priv fn vs_rig(layers: Vec<freemix.model.Layer>) -> (freemix.engine.ShowState, freemix.model.Project, freemix.model.VirtualSet) {
+    let show = freemix.engine.ShowState.demo()
+    show.inputs[0].source = .Color { r: 0, g: 0, b: 200, a: 255 }
+    show.inputs[1].source = .Color { r: 200, g: 0, b: 0, a: 255 }
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 1 }, layers: layers.clone() })
+    let project = freemix.model.Project {}
+    project.settings.video.dims = freemix.types.VideoDimensions { width: VS_W, height: VS_H }
+    let set = freemix.model.VirtualSet.for_scene(freemix.types.SceneId { value: 1 })
+    set.layers = [freemix.model.VirtualSetLayer { layer: vs_id(1), role: .Background }, freemix.model.VirtualSetLayer { layer: vs_id(2), role: .Talent }]
+    set.presets.push(freemix.model.VirtualSetPreset { id: 2, name: "Close", pose: freemix.model.VirtualSetPose { zoom: 2_000 }, move_frames: 10, easing: .Linear })
+    (show, project, set)
+}
+
+priv fn vs_corner(x: u32, y: u32) -> freemix.model.VirtualSetCorner { freemix.model.VirtualSetCorner { x, y } }
+
+priv fn vs_wall() -> freemix.model.Layer { vs_place(1, 1, 0, 0, 64, 32) }
+
+priv fn vs_draw(show: freemix.engine.ShowState, project: freemix.model.Project, sources: [freemix.render.SourceFrame],
+    set: freemix.model.VirtualSet, cameras: [freemix.virtualset.SetCamera]) -> freemix.types.RawVideo fails { VideoError } {
+    let cache = Cache.new()
+    render_virtual_set(mut cache, show, project, sources, set, cameras, VS_W, VS_H)?
+}
+
+priv fn vs_at(f: freemix.types.RawVideo, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * VS_W + x) * 4
+    (f.data[i], f.data[i + 1], f.data[i + 2])
+}
+
+priv const VS_RED: (u8, u8, u8) = (200, 0, 0)
+priv const VS_BLUE: (u8, u8, u8) = (0, 0, 200)
+
+test "virtual set live: at the wide preset a set is the ordinary scene" {
+    let talent = vs_place(2, 2, 16, 8, 32, 16)
+    talent.opacity = 128
+    let (show, project, set) = vs_rig([vs_wall(), talent])
+    let cache = Cache.new()
+    let plain = render(mut cache, show, project, [], .Scene(set.scene), VS_W, VS_H)?
+    let drawn = vs_draw(show, project, [], set, [])?
+    assert drawn.format == plain.format && drawn.pts_ns == plain.pts_ns && drawn.data.len() == plain.data.len()
+    for i in 0..drawn.data.len() {
+        let a = drawn.data[i].to_i64() - plain.data[i].to_i64()
+        assert a >= -1 && a <= 1
+    }
+}
+
+test "virtual set live: a recalled camera moves, is interrupted without a jump and holds" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 24, 12, 16, 8)])
+    let sets: Vec<freemix.model.VirtualSet> = [set.clone()]
+    let cameras: Vec<freemix.virtualset.SetCamera> = []
+    freemix.virtualset.recall_set_camera(mut sets, mut cameras, set.scene, 2, 100, false)?
+    assert sets[0].camera == 2 && cameras.len() == 1 && cameras[0].moving_at(105)
+    show.current_frame = 100
+    let first = vs_draw(show, project, [], sets[0], cameras)?
+    assert vs_at(first, 20, 16) == VS_BLUE && vs_at(first, 32, 16) == VS_RED
+    show.current_frame = 110
+    let close = vs_draw(show, project, [], sets[0], cameras)?
+    // Twice the size about the centre: 24..40 becomes 16..48.
+    assert vs_at(close, 15, 16) == VS_BLUE && vs_at(close, 16, 16) == VS_RED && vs_at(close, 47, 16) == VS_RED && vs_at(close, 48, 16) == VS_BLUE
+    show.current_frame = 105
+    let half = vs_draw(show, project, [], sets[0], cameras)?
+    assert vs_at(half, 19, 16) == VS_BLUE && vs_at(half, 20, 16) == VS_RED
+    let before = freemix.virtualset.set_camera_at(sets[0], cameras, 105)?
+    freemix.virtualset.recall_set_camera(mut sets, mut cameras, set.scene, 1, 105, false)?
+    assert freemix.virtualset.set_camera_at(sets[0], cameras, 105)? == before && sets[0].camera == 1
+    assert vs_draw(show, project, [], sets[0], cameras)? == half
+    freemix.virtualset.hold_set_camera(sets, mut cameras, set.scene, 105)?
+    show.current_frame = 900
+    assert vs_draw(show, project, [], sets[0], cameras)?.data == half.data
+    // A refused recall changes nothing, and a cut arrives at once.
+    let kept = cameras.clone()
+    assert (try freemix.virtualset.recall_set_camera(mut sets, mut cameras, set.scene, 9, 900, false)) is .Err(.UnknownPreset(9))
+    assert cameras == kept && sets[0].camera == 1
+    freemix.virtualset.recall_set_camera(mut sets, mut cameras, set.scene, 2, 900, true)?
+    assert vs_draw(show, project, [], sets[0], cameras)?.data == close.data
+    // A restart has no moves: the camera rests at the recalled preset.
+    assert vs_draw(show, project, [], sets[0], [])?.data == close.data
+}
+
+test "virtual set live: editing a set keeps its camera and a refused edit keeps the set" {
+    let (show, _, set) = vs_rig([vs_wall(), vs_place(2, 2, 24, 12, 16, 8)])
+    let scene = set.scene
+    let sets: Vec<freemix.model.VirtualSet> = []
+    let cameras: Vec<freemix.virtualset.SetCamera> = []
+    freemix.virtualset.edit_virtual_set(mut sets, mut cameras, show.scenes, scene, .Some(set.clone()), 0)?
+    freemix.virtualset.recall_set_camera(mut sets, mut cameras, scene, 2, 0, false)?
+    let edit = set.clone()
+    edit.presets[1].pose.zoom = 4_000
+    // In a move: the edit waits. At rest: the camera follows its preset.
+    freemix.virtualset.edit_virtual_set(mut sets, mut cameras, show.scenes, scene, .Some(edit.clone()), 5)?
+    assert sets[0].camera == 2 && cameras.len() == 1
+    freemix.virtualset.edit_virtual_set(mut sets, mut cameras, show.scenes, scene, .Some(set.clone()), 6)?
+    freemix.virtualset.edit_virtual_set(mut sets, mut cameras, show.scenes, scene, .Some(edit.clone()), 20)?
+    assert cameras.is_empty() && freemix.virtualset.set_camera_at(sets[0], cameras, 20)?.zoom() == freemix.virtualset.Rational.integer(4)
+    let bad = edit.clone()
+    bad.layers.push(freemix.model.VirtualSetLayer { layer: vs_id(7) })
+    let kept = sets.clone()
+    assert (try freemix.virtualset.edit_virtual_set(mut sets, mut cameras, show.scenes, scene, .Some(bad), 21)) is .Err(.UnknownLayer { layer: 7, .. })
+    assert sets == kept
+    freemix.virtualset.edit_virtual_set(mut sets, mut cameras, show.scenes, scene, .None, 22)?
+    assert sets.is_empty()
+}
+
+test "virtual set live: parallax, and layers without a row, ignore the camera" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 24, 12, 16, 8), vs_place(3, 3, 0, 0, 8, 4)])
+    set.camera = 2
+    set.layers[1].parallax = 0
+    let f = vs_draw(show, project, [], set, [])?
+    assert vs_at(f, 23, 16) == VS_BLUE && vs_at(f, 24, 16) == VS_RED && vs_at(f, 39, 16) == VS_RED && vs_at(f, 40, 16) == VS_BLUE
+    assert vs_at(f, 0, 0) == (40, 200, 40) && vs_at(f, 7, 3) == (40, 200, 40) && vs_at(f, 8, 4) == VS_BLUE
+    set.enabled = false
+    assert active_set([set.clone()], set.scene).is_none()
+}
+
+test "virtual set live: talent uses the layer's key, crop and grade order of a scene" {
+    let talent = vs_place(2, 5, 0, 0, 64, 32)
+    talent.key = .Some(.Chroma(freemix.model.ChromaLayerKey {}))
+    let (show, project, set) = vs_rig([vs_wall(), talent])
+    show.inputs.push(freemix.engine.ShowInput.initial(freemix.switcher.input(5), "Stage", .Device { stable_key: "synthetic" }))
+    let data: Vec<u8> = []
+    for _ in 0..VS_H { for x in 0..VS_W { for v in (if x < 32 { [0u8, 255, 0, 255] } else { [200u8, 0, 0, 255] }) { data.push(v) } } }
+    let stage = freemix.render.SourceFrame.new(5, freemix.types.RawVideo {
+        data, format: freemix.sim.sim_video_format(VS_W, VS_H, freemix.types.FPS_30), pts_ns: 0, duration_ns: 1
+    })
+    let f = vs_draw(show, project, [stage.clone()], set, [])?
+    assert vs_at(f, 5, 16) == VS_BLUE && vs_at(f, 50, 16) == VS_RED
+    // Without its camera, or with an external key that is not there, the
+    // talent is left out and the rest of the set stays up.
+    assert vs_at(vs_draw(show, project, [], set, [])?, 50, 16) == VS_BLUE
+    show.inputs.push(freemix.engine.ShowInput.initial(freemix.switcher.input(6), "Key", .Device { stable_key: "absent" }))
+    show.scenes[0].layers[1].key = .Some(.Fill(freemix.model.FillLayerKey { key_input: freemix.switcher.input(6) }))
+    assert vs_at(vs_draw(show, project, [stage.clone()], set, [])?, 50, 16) == VS_BLUE
+    // A frame that lies about its size is still refused.
+    let broken = stage.clone()
+    broken.frame.data = []
+    assert (try vs_draw(show, project, [broken], set, [])) is .Err(.InvalidFrame(5))
+}
+
+test "virtual set live: shadow and reflection follow the talent" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 24, 4, 16, 12)])
+    set.layers[1].shadow = .Some(freemix.model.VirtualSetShadow { x: 250, y: 0, blur: 0, opacity: 500 })
+    set.layers[1].reflection = .Some(freemix.model.VirtualSetReflection { floor: 500, opacity: 500, fade: 1_000 })
+    let f = vs_draw(show, project, [], set, [])?
+    // 250 thousandths of 64 pixels is 16.
+    assert vs_at(f, 30, 10) == VS_RED && vs_at(f, 45, 10) == (0, 0, 100) && vs_at(f, 57, 10) == VS_BLUE
+    let near = vs_at(f, 30, 17)
+    let far = vs_at(f, 30, 26)
+    assert near.0 > far.0 && far.0 > 0 && near.0 < 110 && vs_at(f, 30, 29) == VS_BLUE
+    // A layer that has moved below the floor is mirrored at its own edge.
+    show.scenes[0].layers[1].geometry.translation_y = 12
+    let low = vs_draw(show, project, [], set, [])?
+    assert vs_at(low, 30, 22) == VS_RED && vs_at(low, 30, 25).0 > 0
+}
+
+test "virtual set live: layers past the edge, turned layers and corners keep their place" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, -8, -4, 16, 8)])
+    let edge = vs_draw(show, project, [], set, [])?
+    assert vs_at(edge, 7, 3) == VS_RED && vs_at(edge, 8, 3) == VS_BLUE && vs_at(edge, 7, 4) == VS_BLUE
+    show.scenes[0].layers[1].geometry.translation_x = 64
+    assert vs_at(vs_draw(show, project, [], set, [])?, 63, 0) == VS_BLUE
+    // A quarter turn: 16 by 8 stands 8 wide and 16 high.
+    show.scenes[0].layers[1].geometry = freemix.model.LayerGeometry { translation_x: 20, translation_y: 8, width: 16, height: 8, rotation: .Deg90 }
+    let turned = vs_draw(show, project, [], set, [])?
+    assert vs_at(turned, 21, 10) == VS_RED && vs_at(turned, 26, 22) == VS_RED && vs_at(turned, 31, 10) == VS_BLUE && vs_at(turned, 21, 26) == VS_BLUE
+    set.layers[1].corners = .Some(freemix.model.VirtualSetCorners {
+        top_left: vs_corner(5000, 0), top_right: vs_corner(10_000, 2500), bottom_right: vs_corner(10_000, 7500), bottom_left: vs_corner(5000, 10_000)
+    })
+    let wall = vs_draw(show, project, [], set, [])?
+    assert vs_at(wall, 34, 5) == VS_RED && vs_at(wall, 60, 2) == VS_BLUE && vs_at(wall, 60, 16) == VS_RED && vs_at(wall, 30, 16) == VS_BLUE
+}
+
+test "virtual set live: a scene track animates a layer inside the set" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 0, 0, 8, 32)])
+    show.scenes[0].animation.tracks.push(freemix.model.LayerAnimationTrack { layer: vs_id(2), property: "x",
+        keyframes: [freemix.model.AnimationKeyframe { frame: 0, value: 0 }, freemix.model.AnimationKeyframe { frame: 10, value: 40 }] })
+    show.current_frame = 5
+    let f = vs_draw(show, project, [], set, [])?
+    assert vs_at(f, 19, 16) == VS_BLUE && vs_at(f, 20, 16) == VS_RED && vs_at(f, 27, 16) == VS_RED && vs_at(f, 28, 16) == VS_BLUE
+}
+
+test "virtual set live: saved limits are limits the compositor accepts" {
+    assert freemix.model.MAX_VIRTUAL_SET_LAYERS + 1 == freemix.virtualset.MAX_STACK_LAYERS
+    assert freemix.model.MAX_VIRTUAL_SET_TALENT == freemix.virtualset.MAX_TALENT_SLOTS
+    assert freemix.model.MAX_VIRTUAL_SET_SHADOW_BLUR.to_u64() == freemix.virtualset.MAX_SHADOW_BLUR_PX
+    assert freemix.model.MAX_VIRTUAL_SET_MOVE_FRAMES.to_u64() == freemix.virtualset.MAX_MOVE_FRAMES
+    assert freemix.model.MAX_VIRTUAL_SET_PRESETS == freemix.virtualset.MAX_PRESETS
+    assert freemix.model.MAX_VIRTUAL_SET_ZOOM.to_u64() == freemix.virtualset.MAX_ZOOM_PERMILLE
+    // An unchecked set is refused by name, not drawn.
+    let (show, project, set) = vs_rig([vs_wall()])
+    set.camera = 9
+    assert (try vs_draw(show, project, [], set, [])) is .Err(.InvalidLayer(0))
+    set.scene.value = 4
+    assert (try vs_draw(show, project, [], set, [])) is .Err(.MissingScene(4))
+}
+
+priv fn vs_scene(show: freemix.engine.ShowState, project: freemix.model.Project, bus: Bus) -> freemix.types.RawVideo fails { VideoError } {
+    let cache = Cache.new()
+    render(mut cache, show, project, [], bus, VS_W, VS_H)?
+}
+
+priv fn vs_step(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand) -> freemix.engine.ShowState {
+    let out = freemix.engine.step(show, command)
+    assert out.rejection.is_none()
+    out.show
+}
+
+test "virtual set live: engine edits, recalls and undo change what scenes and buses show" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 24, 12, 16, 8)])
+    // Input 4 shows the scene, and scene 2 shows it at half size.
+    show.inputs[3].source = .Scene { scene: set.scene }
+    let inner = vs_place(1, 1, 0, 0, 32, 16)
+    inner.source = .Scene { id: set.scene }
+    show.scenes.push(freemix.model.Scene { id: freemix.types.SceneId { value: 2 }, layers: [inner] })
+    let bus: Bus = .Scene(set.scene)
+    let plain = vs_scene(show, project, bus)?
+    let live = vs_step(show, .SetVirtualSet { scene: set.scene, set: .Some(set.clone()) })
+    assert vs_scene(live, project, bus)?.data == vs_draw(live, project, [], set, [])?.data
+    live = vs_step(live, .RecallSetCamera { scene: set.scene, preset: 2, cut: true })
+    let close = vs_scene(live, project, bus)?
+    assert vs_at(close, 16, 16) == VS_RED && vs_at(close, 15, 16) == VS_BLUE && close.data != plain.data
+    assert vs_scene(live, project, .Input(freemix.switcher.input(4)))?.data == close.data
+    let nested = vs_scene(live, project, .Scene(freemix.types.SceneId { value: 2 }))?
+    assert vs_at(nested, 10, 8) == VS_RED && vs_at(nested, 4, 8) == VS_BLUE && vs_at(nested, 40, 8) == (0, 0, 0)
+    let off = live.virtual_sets[0].clone()
+    off.enabled = false
+    let paused = vs_step(live, .SetVirtualSet { scene: set.scene, set: .Some(off) })
+    assert vs_scene(paused, project, bus)?.data == plain.data
+    let back = vs_step(paused, .Undo { expected_edit: .None })
+    assert vs_scene(back, project, bus)?.data == close.data
+    back = vs_step(back, .Undo { expected_edit: .None })
+    assert back.virtual_sets.is_empty() && vs_scene(back, project, bus)?.data == plain.data
+}
+
+test "virtual set live: the linear renderer shows the same set" {
+    let (show, project, set) = vs_rig([vs_wall(), vs_place(2, 2, 24, 12, 16, 8)])
+    set.camera = 2
+    show.virtual_sets = [set.clone()]
+    let a = vs_scene(show, project, .Scene(set.scene))?
+    let cache = Cache.new()
+    let b = render_float(mut cache, show, project, [], .Scene(set.scene), VS_W, VS_H, FloatOptions {})?
+    assert a.data.len() == b.data.len() && vs_at(a, 16, 16) == VS_RED
+    for i in 0..a.data.len() {
+        let d = a.data[i].to_i64() - b.data[i].to_i64()
+        assert d >= -1 && d <= 1
+    }
+}
+
+test "virtual set live: a reloaded project draws the picture that was saved" {
+    let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Set")?
+    for n in 1..=2 {
+        let video: freemix.model.SimulatedVideo = if n == 1 { .Solid { blue: 200 } } else { .Solid { red: 200 } }
+        project.add_input(freemix.model.Input { id: freemix.switcher.input(n), name: "In ${n}",
+            kind: .Simulated { video, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }, required_capabilities: [] })?
+    }
+    let scene = freemix.types.SceneId { value: 1 }
+    project.scenes.push(freemix.model.Scene { id: scene, layers: [vs_place(1, 1, 0, 0, 1920, 1080), vs_place(2, 2, 720, 405, 480, 270)] })
+    let (_, _, set) = vs_rig([])
+    let show = vs_step(freemix.engine.from_project(project)?, .SetVirtualSet { scene, set: .Some(set) })
+    show = vs_step(show, .RecallSetCamera { scene, preset: 2, cut: false })
+    let start = vs_scene(show, project, .Scene(scene))?
+    show.current_frame = 10
+    let landed = vs_scene(show, project, .Scene(scene))?
+    assert landed.data != start.data
+    let saved = project.clone()
+    saved.virtual_sets = show.virtual_sets.clone()
+    let loaded = std.json.decode<freemix.model.Project>(std.json.encode(saved))?
+    let opened = freemix.engine.from_project(loaded)?
+    // No move is saved: the camera is already there on the first frame.
+    assert opened.current_frame == 0 && opened.virtual_cameras.is_empty()
+    assert vs_scene(opened, loaded, .Scene(scene))?.data == landed.data
+}

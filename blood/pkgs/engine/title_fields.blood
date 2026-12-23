@@ -14,7 +14,7 @@ priv fn saved_title_value(value: freemix.titles.FieldValue) -> freemix.model.Tit
 }
 
 /// `base` with the live values and exact revisions, in ascending ID order. The
-/// template reference stays. A field is written once it was edited, or if
+/// template reference and animation stay. A field is written once it was edited, or if
 /// `base` already names it, so untouched fields keep following the template's
 /// defaults. Fails when a saved project could not hold or reopen the result.
 pub fn save_title_fields(base: freemix.model.TitleInput, live: freemix.titles.TitleFieldSet)
@@ -35,7 +35,8 @@ pub fn save_title_fields(base: freemix.model.TitleInput, live: freemix.titles.Ti
     }
     entries.sort_by_key { e => e.id.value }
     freemix.model.validate_title_fields(live.revision, entries)?
-    freemix.model.TitleInput { template_uri: base.template_uri.clone(), field_revision: live.revision, fields: move entries }
+    freemix.model.TitleInput { template_uri: base.template_uri.clone(), field_revision: live.revision, fields: move entries,
+        animation: base.animation.clone() }
 }
 
 /// The inverse of saving: a freshly loaded template's fields with the saved

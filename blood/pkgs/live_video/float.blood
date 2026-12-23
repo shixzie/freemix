@@ -375,6 +375,9 @@ priv fn float_scene(
     mut cache: Cache, mut run: FloatRun, c: Canvas, show: freemix.engine.ShowState, project: freemix.model.Project,
     sources: [freemix.render.SourceFrame], id: freemix.types.SceneId, depth: u64,
 ) -> freemix.compositor.FloatPicture fails { VideoError } {
+    if active_set(show.virtual_sets, id) is .Some(n) {
+        return float_virtual_set(mut cache, run, c, show, project, sources, show.virtual_sets[n], show.virtual_cameras, depth)?
+    }
     visit(mut cache, depth)?
     let .Some(index) = show.scene_index(id) else { fail VideoError.MissingScene(id.value) }
     let bg = show.scenes[index].background

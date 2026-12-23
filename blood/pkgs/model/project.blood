@@ -215,6 +215,8 @@ pub struct Project {
     pub ptz_presets: Option<str> = Option.None
     pub scope_monitor: ScopeMonitorSettings = default_scope_monitor()
     pub scene_flatten: Vec<SceneFlattenEntry> = []
+    /// At most one for each scene, naming only that scene's layers.
+    @std.Json(omit_empty: true) pub virtual_sets: Vec<VirtualSet> = []
     pub automix: AutomixConfig = default_automix()
     pub multiviews: Vec<MultiviewSlot> = []
     /// Live mixer settings that differ from a fresh show. Absent when none do.
@@ -650,6 +652,11 @@ pub fn Project.set_scene_layers(mut project: Project, scene_id: freemix.types.Sc
     }
     scene.layers = layers.to_vec()
     scene.check_animation()?
+    if virtual_set_index(project.virtual_sets, scene_id) is .Some(i) {
+        for row in project.virtual_sets[i].layers {
+            if scene.layer_index(row.layer).is_none() { fail ModelError.Locked { what: "layer_in_virtual_set" } }
+        }
+    }
     project.scenes[index] = scene
 }
 
@@ -716,6 +723,7 @@ pub fn Project.apply_scene_layer_change(
                     fail ModelError.Locked { what: "layer_graded" }
                 }
             }
+            if virtual_set_uses_layer(project.virtual_sets, scene_id, layer_id) { fail ModelError.Locked { what: "layer_in_virtual_set" } }
         },
         _ => {},
     }

@@ -1,0 +1,135 @@
+namespace freemix.model
+
+// Keyframes as a project holds them. A scene's belong to the scene. A title
+// input plays its template's until a save gives it its own, complete set.
+// These records mirror the titles package, which this one cannot depend on,
+// and are written with the same names as a template's animation.
+
+pub const MAX_SAVED_ANIMATION_TRACKS: u64 = 256
+pub const MAX_SAVED_TRACK_KEYS: u64 = 1_024
+/// Over all tracks of one animation.
+pub const MAX_SAVED_ANIMATION_KEYS: u64 = 4_096
+/// Ten hours at 30 frames per second.
+pub const MAX_SAVED_ANIMATION_FRAME: u64 = 1_080_000
+pub const MAX_SAVED_ANIMATION_MS: u64 = 3_600_000
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedTitleProperty { Opacity, OffsetX, OffsetY, Scale, Rotation }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum SavedTitleEasing {
+    Linear
+    Smoothstep
+    QuadIn
+    QuadOut
+    QuadInOut
+    CubicIn
+    CubicOut
+    CubicInOut
+    SineIn
+    SineOut
+    SineInOut
+    ExpoIn
+    ExpoOut
+    ExpoInOut
+    BackIn
+    BackOut
+    BackInOut
+    ElasticIn
+    ElasticOut
+    ElasticInOut
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedTitleKeyframe {
+    pub time_ms: u64
+    pub value: i64
+    pub easing: SavedTitleEasing
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct SavedTitleElement { pub value: u64 }
+
+@derive(Eq, Show, std.Json)
+pub struct SavedTitleTrack {
+    pub element: SavedTitleElement
+    pub property: SavedTitleProperty
+    pub keyframes: Vec<SavedTitleKeyframe>
+}
+
+/// One title input's own animation. Nothing in it falls back to the template:
+/// without tracks the title does not move.
+@derive(Eq, Show, std.Json)
+pub struct SavedTitleAnimation {
+    pub in_duration_ms: u64
+    pub out_duration_ms: u64
+    pub stagger_ms: u64
+    pub tracks: Vec<SavedTitleTrack>
+}
+
+priv fn check_saved_keys(total: u64, keys: u64) -> u64 fails { ModelError } {
+    if keys == 0 { fail ModelError.TooFew { what: "animation.keyframes", got: 0, required: 1 } }
+    if keys > MAX_SAVED_TRACK_KEYS {
+        fail ModelError.TooMany { what: "animation.keyframes", count: keys, maximum: MAX_SAVED_TRACK_KEYS }
+    }
+    if total + keys > MAX_SAVED_ANIMATION_KEYS {
+        fail ModelError.TooMany { what: "animation.keyframes", count: total + keys, maximum: MAX_SAVED_ANIMATION_KEYS }
+    }
+    total + keys
+}
+
+/// Everything that can be checked without the title's design. The engine
+/// checks that the elements exist.
+pub fn SavedTitleAnimation.validate(animation: SavedTitleAnimation) -> () fails { ModelError } {
+    if animation.in_duration_ms > MAX_SAVED_ANIMATION_MS || animation.out_duration_ms > MAX_SAVED_ANIMATION_MS ||
+        animation.stagger_ms > MAX_SAVED_ANIMATION_MS {
+        fail ModelError.OutOfRange { field: "animation.duration" }
+    }
+    let count = animation.tracks.len()
+    if count > MAX_SAVED_ANIMATION_TRACKS {
+        fail ModelError.TooMany { what: "animation.tracks", count, maximum: MAX_SAVED_ANIMATION_TRACKS }
+    }
+    let total: u64 = 0
+    for i in 0..count {
+        let track = animation.tracks[i]
+        if track.element.value == 0 { fail ModelError.OutOfRange { field: "animation.element" } }
+        for j in 0..i {
+            if animation.tracks[j].element == track.element && animation.tracks[j].property == track.property {
+                fail ModelError.DuplicateReference { what: "animation.tracks" }
+            }
+        }
+        total = check_saved_keys(total, track.keyframes.len())?
+        for k in 0..track.keyframes.len() {
+            let key = track.keyframes[k]
+            if key.time_ms > MAX_SAVED_ANIMATION_MS || (k > 0 && key.time_ms <= track.keyframes[k - 1].time_ms) {
+                fail ModelError.OutOfRange { field: "animation.keyframes" }
+            }
+            // Editors carry values in 32 bits.
+            if key.value > 2_147_483_647 || key.value < -2_147_483_648 {
+                fail ModelError.OutOfRange { field: "animation.value" }
+            }
+        }
+    }
+}
+
+/// What a save may hold, besides `Scene.check_animation`. Projects made
+/// elsewhere may hold more, so loading does not check this.
+pub fn SceneAnimation.check_limits(animation: SceneAnimation) -> () fails { ModelError } {
+    let count = animation.tracks.len()
+    if count > MAX_SAVED_ANIMATION_TRACKS {
+        fail ModelError.TooMany { what: "animation.tracks", count, maximum: MAX_SAVED_ANIMATION_TRACKS }
+    }
+    let total: u64 = 0
+    for i in 0..count {
+        let track = animation.tracks[i]
+        for j in 0..i {
+            if animation.tracks[j].layer == track.layer && animation.tracks[j].property == track.property {
+                fail ModelError.DuplicateReference { what: "animation.tracks" }
+            }
+        }
+        total = check_saved_keys(total, track.keyframes.len())?
+        for key in track.keyframes {
+            if key.frame > MAX_SAVED_ANIMATION_FRAME { fail ModelError.OutOfRange { field: "animation.keyframes" } }
+        }
+    }
+}

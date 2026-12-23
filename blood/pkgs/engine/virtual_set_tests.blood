@@ -1,0 +1,142 @@
+namespace freemix.engine
+
+// Scene 1 of `ld_show` has layers 1 to 3 and is shown by Input 2.
+
+priv fn ve_row(layer: u64, role: freemix.model.VirtualSetRole) -> freemix.model.VirtualSetLayer {
+    freemix.model.VirtualSetLayer { layer: ld_id(layer), role }
+}
+
+priv fn ve_set() -> freemix.model.VirtualSet {
+    let set = freemix.model.VirtualSet.for_scene(ld_scene(1))
+    set.layers = [ve_row(1, .Background), ve_row(2, .Talent)]
+    set.presets.push(freemix.model.VirtualSetPreset { id: 2, name: "Close",
+        pose: freemix.model.VirtualSetPose { zoom: 2_000 }, move_frames: 10, easing: .Linear })
+    set
+}
+
+priv fn ve_put(set: Option<freemix.model.VirtualSet>) -> EngineCommand { .SetVirtualSet { scene: ld_scene(1), set: set.clone() } }
+
+priv fn ve_recall(preset: u32, cut: bool = false) -> EngineCommand { .RecallSetCamera { scene: ld_scene(1), preset, cut } }
+
+priv fn ve_changed() -> Vec<EngineEvent> { [EngineEvent.VirtualSetChanged { scene: ld_scene(1) }] }
+
+priv fn ve_zoom(show: ShowState) -> freemix.virtualset.Rational fails { freemix.virtualset.SetCameraError } {
+    freemix.virtualset.set_camera_at(show.virtual_sets[0], show.virtual_cameras, show.current_frame)?.zoom()
+}
+
+test "virtual set live: engine edits install, replace and remove a set with exact undo and redo" {
+    let show = ld_show()
+    let first = ok(show, ve_put(.Some(ve_set())))
+    assert first.events == ve_changed() && first.show.virtual_sets == [ve_set()].to_vec() && first.show.history.undo.len() == 1
+    let next = ve_set()
+    next.enabled = false
+    next.layers.push(ve_row(3, .Foreground))
+    let second = ok(first.show, ve_put(.Some(next.clone()))).show
+    let gone = ok(second, ve_put(.None)).show
+    assert second.virtual_sets == [next.clone()].to_vec() && gone.virtual_sets.is_empty()
+    let back = ld_undo(gone)
+    assert back.virtual_sets == second.virtual_sets
+    back = ld_undo(back)
+    assert back.virtual_sets == first.show.virtual_sets
+    back = ld_undo(back)
+    assert back.virtual_sets.is_empty() && back.scenes == show.scenes
+    back = ld_redo(ld_redo(back))
+    assert back.virtual_sets == second.virtual_sets
+    // What is already so says nothing and keeps the redo step.
+    let same = ok(back, ve_put(.Some(next.clone())))
+    assert same.events.is_empty() && same.show.history == back.history
+    let none = ok(show, ve_put(.None))
+    assert none.events.is_empty() && none.show.history == show.history
+}
+
+test "virtual set live: engine recall moves, holds and is not an undo step" {
+    let show = ok(ld_show(), ve_put(.Some(ve_set()))).show
+    show.current_frame = 100
+    let out = ok(show, ve_recall(2))
+    assert out.events == ve_changed() && out.show.history == show.history && out.show.virtual_sets[0].camera == 2
+    let going = out.show
+    going.current_frame = 105
+    assert ve_zoom(going)? == freemix.virtualset.Rational.new(3, 2)?
+    let held = ok(going, .HoldSetCamera { scene: ld_scene(1) }).show
+    held.current_frame = 500
+    assert ve_zoom(held)? == freemix.virtualset.Rational.new(3, 2)? && held.virtual_sets[0].camera == 2
+    going.current_frame = 110
+    assert ve_zoom(going)? == freemix.virtualset.Rational.integer(2)
+    let cut = ok(going, ve_recall(1, true)).show
+    assert ve_zoom(cut)? == freemix.virtualset.Rational.integer(1)
+    // An edit during a move, and its undo, leave the camera alone.
+    going.current_frame = 105
+    let edit = ve_set()
+    edit.layers.push(ve_row(3, .Foreground))
+    let edited = ok(going, ve_put(.Some(edit))).show
+    assert ve_zoom(edited)? == ve_zoom(going)? && edited.virtual_sets[0].camera == 2 && edited.virtual_sets[0].layers.len() == 3
+    let undone = ld_undo(edited)
+    assert ve_zoom(undone)? == ve_zoom(going)? && undone.virtual_sets == going.virtual_sets
+}
+
+test "virtual set live: engine refusals name the fault and change nothing" {
+    let show = ld_show()
+    assert ld_issue(show, ve_recall(1)) == "not_found scene no_virtual_set"
+    assert ld_issue(show, .HoldSetCamera { scene: ld_scene(1) }) == "not_found scene no_virtual_set"
+    assert ld_issue(show, .SetVirtualSet { scene: ld_scene(9), set: .None }) == "not_found scene unknown_scene"
+    assert ld_issue(show, .SetVirtualSet { scene: ld_scene(2), set: .Some(ve_set()) }) == "invalid_command set scene_mismatch"
+    let bad = ve_set()
+    bad.layers.push(ve_row(8, .Foreground))
+    assert ld_issue(show, ve_put(.Some(bad))) == "not_found layer unknown_layer"
+    bad = ve_set()
+    bad.camera = 7
+    assert ld_issue(show, ve_put(.Some(bad))) == "invalid_command set unknown_camera_preset"
+    bad = ve_set()
+    bad.layers[1].parallax = 1_001
+    assert ld_issue(show, ve_put(.Some(bad))) == "invalid_command set invalid_virtual_set"
+    show = ok(show, ve_put(.Some(ve_set()))).show
+    assert ld_issue(show, ve_recall(7)) == "not_found preset unknown_camera_preset"
+    show.project_locked = true
+    assert ld_issue(show, ve_put(.None)) == "conflict lock project_locked"
+    show.project_locked = false
+    // Input 2 shows the scene: its padlock guards the set, not the live camera.
+    show.inputs[1].locked = true
+    assert ld_issue(show, ve_put(.None)) == "conflict input input_locked"
+    let _ = ok(show, ve_recall(2))
+}
+
+test "virtual set live: a layer leaves the scene only after it left the set" {
+    let show = ok(ld_show(), ve_put(.Some(ve_set()))).show
+    for command in [ld_edit(2, .Remove), EngineCommand.RemoveSceneLayer { scene: ld_scene(1), layer: ld_id(2) }] {
+        assert ld_issue(show, command) == "conflict layer layer_in_virtual_set"
+    }
+    // Layer 3 has no row, and a layer 2 of another scene is not meant.
+    assert ok(show, ld_edit(3, .Remove)).show.scenes[0].layers.len() == 2
+    let less = ve_set()
+    less.layers = [ve_row(1, .Background)]
+    let free = ok(ok(show, ve_put(.Some(less))).show, ld_edit(2, .Remove)).show
+    let back = ld_undo(ld_undo(free))
+    assert back.scenes == show.scenes && back.virtual_sets == show.virtual_sets
+}
+
+test "virtual set live: a saved project opens at the recalled preset" {
+    let project = freemix.model.Project.new(freemix.types.ProjectId { value: 1 }, "Set")?
+    for id in 1..=2 {
+        project.add_input(freemix.model.Input { id: freemix.switcher.input(id), name: "In ${id}",
+            kind: .Simulated { video: .Bars, audio: .Silence, video_format: freemix.model.SimulatedVideoFormat {} }, required_capabilities: [] })?
+    }
+    project.scenes.push(freemix.model.Scene { id: ld_scene(1), name: "Studio",
+        layers: [ld_layer(1, .Input { id: input1() }), ld_layer(2, .Input { id: input1() })] })
+    let show = ok(from_project(project)?, ve_put(.Some(ve_set()))).show
+    show.current_frame = 40
+    show = ok(show, ve_recall(2)).show
+    assert show.virtual_cameras.len() == 1
+    let saved = project.clone()
+    saved.virtual_sets = show.virtual_sets.clone()
+    let text = std.json.encode(saved)
+    let loaded = std.json.decode<freemix.model.Project>(text)?
+    assert loaded == saved && !std.json.encode(project).contains("virtual_sets")
+    let opened = from_project(loaded)?
+    assert opened.virtual_sets == show.virtual_sets && opened.virtual_cameras.is_empty()
+    assert ve_zoom(opened)? == freemix.virtualset.Rational.integer(2)
+    // Replacing the project of a running show forgets its moves.
+    let replaced = ok(show, .ReplaceProject { project: loaded }).show
+    assert replaced.virtual_sets == show.virtual_sets && replaced.virtual_cameras.is_empty()
+    saved.virtual_sets[0].layers[0].layer = ld_id(9)
+    assert (try from_project(saved)).is_err()
+}

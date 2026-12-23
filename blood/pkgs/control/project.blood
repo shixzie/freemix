@@ -222,9 +222,10 @@ pub fn project_from_show(
             kind = .Media { asset_uri: uri, playback: input.playback ?? playback }
         }
         // The engine keeps a loaded title's saved kind current. One that only
-        // exists in memory has none, so its fields come from the live title.
+        // exists in memory has none, so its fields and its own animation come
+        // from the live title.
         if input.saved_kind.is_none() && kind is .Title { title } && show.title_index(input.id) is .Some(i) {
-            if (try freemix.engine.save_title_fields(title, show.titles[i].runtime.scene.fields)) is .Ok(saved) {
+            if (try freemix.engine.save_title(title, show.titles[i])) is .Ok(saved) {
                 kind = .Title { title: saved }
             }
         }
@@ -292,6 +293,7 @@ pub fn project_from_show(
     project.mic_automix = show.mic_automix.clone()
     project.scenes = show.scenes.clone()
     project.scene_flatten = show.scene_flatten.clone()
+    project.virtual_sets = show.virtual_sets.clone()
     project.grading = show.grading.clone()
     project.playlist = show.playlist.clone()
     project.playlist.movie = show.playlist_movie_position()

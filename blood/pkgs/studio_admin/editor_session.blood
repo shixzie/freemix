@@ -316,7 +316,7 @@ priv fn audit_effect(kind: str) -> Option<AuditEffect> {
             | "title_taken" | "title_off_air" | "title_playback_changed" | "input_frozen_changed" | "shortcut_fired"
             | "script_started" | "script_fault" | "script_budget_exhausted" | "script_stopped" | "outcome" => .Some(.Live),
         "grade_changed" | "cue_list_set" | "media_configured" | "media_settings_changed" | "input_video_delay_changed" => .Some(.Edit),
-        "scene_layer_changed" | "scene_flatten_changed" => .Some(.Scenes),
+        "scene_layer_changed" | "scene_flatten_changed" | "virtual_set_changed" => .Some(.Scenes),
         // The last one of a title in a batch has a public payload, and an
         // added title comes with its input, which has the edit history.
         "title_fields_updated" | "title_added" => .Some(.Titles),

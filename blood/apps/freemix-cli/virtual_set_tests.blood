@@ -1,0 +1,121 @@
+namespace freemix_cli_main
+
+priv fn vt_parse(line: str) -> VirtualSetAction fails { CliUsageError } {
+    let words: Vec<str> = []
+    if !line.is_empty() { for word in line.split(" ") { words.push(word.clone()) } }
+    parse_virtual_set(words)?
+}
+
+priv fn vt_scenes() -> Vec<freemix.model.Scene> {
+    let wall = freemix.model.Layer { id: freemix.types.LayerId { value: 1 }, name: "Wall" }
+    let host = freemix.model.Layer { id: freemix.types.LayerId { value: 2 }, name: "Host" }
+    [freemix.model.Scene { id: freemix.types.SceneId { value: 4 }, name: "Studio", layers: [wall, host] }]
+}
+
+priv fn vt_run(mut sets: Vec<freemix.model.VirtualSet>, line: str) fails { CliFailure } {
+    let action = vt_parse(line) catch { _ => fail CliFailure.domain("usage") }
+    let next = change_virtual_set(sets, vt_scenes(), action)?
+    let id = action.scene() ?? 0
+    sets.retain { s => s.scene.value != id }
+    if next is .Some(set) { sets.push(set.clone()) }
+}
+
+test "virtual set live: cli commands are read exactly" {
+    assert vt_parse("")? == .List && vt_parse("list")? == .List && vt_parse("off 4")? == .Enable { scene: 4, on: false }
+    let shadow = freemix.model.VirtualSetShadow { x: -20, y: 30, blur: 8, opacity: 400 }
+    assert vt_parse("layer 4 2 role=talent shadow=-20,30,8,400 reflection=off")? ==
+        .Layer { scene: 4, layer: 2, settings: [.Role(.Talent), .Shadow(.Some(shadow)), .Reflection(.None)] }
+    for bad in ["show", "show 0", "show 04", "show x", "show 4 5", "create", "layer 4", "layer 4 2 role=host", "layer 4 2 zoom=1000", "layer 4 2 role",
+        "layer 4 2 parallax=1 parallax=2", "layer 4 2 corners=1,2,3", "layer 4 2 shadow=251,0,0,0", "layer 4 2 reflection=1,1,0", "preset 4 0",
+        "preset 4 1 zoom=999", "preset 4 1 easing=0", "preset 4 1 role=talent", "unlayer 4 2 3", "camera 4", "fly 4 1"] {
+        assert (try vt_parse(bad)).is_err()
+    }
+}
+
+test "virtual set live: cli edits build a set and refuse what would break it" {
+    let sets: Vec<freemix.model.VirtualSet> = []
+    assert (try vt_run(mut sets, "layer 4 2")).is_err() && (try vt_run(mut sets, "create 5")).is_err() && sets.is_empty()
+    for line in ["create 4", "layer 4 1 role=background parallax=600", "layer 4 2 role=talent shadow=10,10,4,500",
+        "preset 4 2 name=Close x=300 zoom=2500 frames=90 easing=0:0,400:900,1000:1000", "camera 4 2"] { vt_run(mut sets, line)? }
+    // Settings that are not named stay as they were.
+    vt_run(mut sets, "layer 4 2 reflection=900,300,500")?
+    vt_run(mut sets, "preset 4 2 y=400")?
+    let text = virtual_set_text(sets, vt_scenes(), .Some(4), 7, false)?
+    assert text.contains("layer 2 \"Host\" role=talent parallax=1000 reflection=900,300,500 shadow=10,10,4,500 (no key")
+    assert text.contains("preset 2 \"Close\" x=300 y=400 zoom=2500 frames=90 easing=0:0,400:900,1000:1000 (camera)")
+    let kept = sets.clone()
+    for bad in ["create 4", "layer 4 3", "unlayer 4 3", "unpreset 4 2", "unpreset 4 9", "camera 4 9", "layer 4 1 shadow=1,1,1,1",
+        "layer 4 2 corners=0,0,10000,10000,10000,0,0,10000", "preset 4 1 name=Close"] {
+        assert (try vt_run(mut sets, bad)).is_err() && sets == kept
+    }
+    let listed = std.json.decode<VirtualSetList>(virtual_set_text(sets, vt_scenes(), .None, 7, true)?)?
+    assert listed.revision == 7 && listed.sets == sets
+    vt_run(mut sets, "remove 4")?
+    assert sets.is_empty() && virtual_set_text(sets, vt_scenes(), .None, 8, false)?.contains("No virtual sets")
+}
+
+test "virtual set live: cli options are separate from the change" {
+    let call = parse_virtual_set_cli(["vset", "S.freemix", "preset", "4", "2", "name=Close up", "--expect", "7", "--key", "a1", "--json"])?
+    assert call.path == "S.freemix" && call.json && call.expected == .Some(7) && call.key == .Some("a1")
+    assert call.action == .Preset { scene: 4, preset: 2, settings: [.Name("Close up")] } && call.change == "preset\n4\n2\nname=Close up"
+    assert parse_virtual_set_cli(["vset", "S.freemix"])?.action == .List
+    let refused: Vec<Vec<str>> = [["vset"], ["vset", "S.freemix", "--key", "a"], ["vset", "S.freemix", "list", "--expect", "1"],
+        ["vset", "S.freemix", "on", "4", "--key"], ["vset", "S.freemix", "on", "4", "--key", "a b"], ["vset", "S.freemix", "--json", "--json"],
+        ["vset", "S.freemix", "on", "4", "--expect", "1", "--expect", "2"], ["vset", "S.freemix", "on", "4", "--force"]]
+    for args in refused { assert (try parse_virtual_set_cli(args)).is_err() }
+}
+
+// Files live in MemFs. Scene 4 has a wall and a host.
+priv fn vt_project(path: str) needs { std.sys.Fs } fails { CliFailure } {
+    let project = default_project("Studio")?
+    for scene in vt_scenes() { project.scenes.push(scene.clone()) }
+    save_session_manifest(path, project)?
+}
+
+priv fn vt_cli(line: str) -> CliOutcome needs { std.sys.Fs } {
+    let args: Vec<str> = ["vset", "S.freemix"]
+    for word in line.split(" ") { args.push(word.clone()) }
+    run_cli(args)
+}
+
+test "virtual set live: cli changes are saved, reopened and kept by other edits" {
+    provide { std.sys.MemFs } {
+        vt_project("S.freemix")?
+        let before = load_session("S.freemix")?
+        assert vt_cli("list").stdout.contains("No virtual sets")
+        for line in ["create 4", "layer 4 1 role=background", "layer 4 2 role=talent shadow=10,10,4,500", "preset 4 2 name=Close zoom=2500", "camera 4 2"] {
+            let out = vt_cli(line)
+            assert out.stderr == "" && out.exit_code == 0
+        }
+        let saved = load_session("S.freemix")?
+        assert saved.revision == before.revision + 5 && saved.project.virtual_sets.len() == 1
+        assert saved.project.virtual_sets == saved.show.virtual_sets && saved.show.virtual_cameras.is_empty()
+        let set = saved.project.virtual_sets[0].clone()
+        assert set.camera == 2 && set.layers.len() == 2 && set.presets[1].pose.zoom == 2_500
+        // The scenes keep their sources and the switcher its picture.
+        assert saved.project.scenes == before.project.scenes && saved.project.inputs == before.project.inputs
+        assert saved.project.main_mix == before.project.main_mix && saved.project.outputs == before.project.outputs
+        assert run_cli(["preview", "S.freemix", "2"]).exit_code == 0
+        assert load_session("S.freemix")?.project.virtual_sets == [set.clone()].to_vec()
+        assert vt_cli("show 4").stdout.contains("(camera)")
+        let gone = vt_cli("remove 4")
+        assert gone.exit_code == 0 && gone.stdout.contains("No virtual sets")
+        assert load_session("S.freemix")?.project.virtual_sets.is_empty()
+    }
+}
+
+test "virtual set live: cli refusals and retries do not change the project twice" {
+    provide { std.sys.MemFs } {
+        vt_project("S.freemix")?
+        assert vt_cli("create 4 --key one").exit_code == 0
+        let saved = load_session("S.freemix")?
+        assert vt_cli("create 4 --key one").exit_code == 0
+        for line in ["off 4 --key one", "off 4 --expect 99", "create 4", "layer 4 9", "camera 4 7", "remove 5"] {
+            assert vt_cli(line).exit_code == 1
+        }
+        assert vt_cli("layer 4 1 role=host").exit_code == 2
+        let after = load_session("S.freemix")?
+        assert after.revision == saved.revision && after.project == saved.project
+        assert run_cli(["help"]).stdout.contains("freemix-cli vset")
+    }
+}

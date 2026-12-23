@@ -1,0 +1,315 @@
+namespace freemix.model
+
+// Virtual sets (IN-021). A set belongs to one scene and changes how that
+// scene is drawn: its layers become a backdrop, keyed talent and foreground
+// seen by one virtual camera. Sources, keys, crops, effects, opacity and
+// order stay on the scene's layers, so a set names no input and no file, and
+// everything that follows a scene's dependencies already follows a set's.
+
+pub const MAX_VIRTUAL_SETS: u64 = 16
+/// One less than the compositor takes: the scene's background is a layer too.
+pub const MAX_VIRTUAL_SET_LAYERS: u64 = 31
+pub const MAX_VIRTUAL_SET_TALENT: u64 = 8
+/// Each costs a blurred matte of the whole picture.
+pub const MAX_VIRTUAL_SET_SHADOWS: u64 = 8
+pub const MAX_VIRTUAL_SET_REFLECTIONS: u64 = 8
+pub const MAX_VIRTUAL_SET_PRESETS: u64 = 64
+pub const MAX_VIRTUAL_SET_NAME_BYTES: u64 = 64
+pub const MAX_VIRTUAL_SET_EASING_POINTS: u64 = 16
+/// Ten minutes at 60 frames per second.
+pub const MAX_VIRTUAL_SET_MOVE_FRAMES: u32 = 36_000
+pub const MIN_VIRTUAL_SET_ZOOM: u32 = 1_000
+pub const MAX_VIRTUAL_SET_ZOOM: u32 = 8_000
+pub const MAX_VIRTUAL_SET_SHADOW_OFFSET: i32 = 250
+/// In project pixels.
+pub const MAX_VIRTUAL_SET_SHADOW_BLUR: u32 = 64
+/// Corners run from 0 to this value across the set.
+pub const VIRTUAL_SET_CORNER_UNIT: u32 = 10_000
+/// Twice the area of the smallest triangle at a corner, in corner units.
+priv const MIN_CORNER_TURN: i64 = 100_000
+
+/// Bands always draw in this order; `z_order` counts within a band.
+@derive(Copy, Eq, Show, std.Default, std.Json)
+pub enum VirtualSetRole {
+    Background
+    Talent
+    @std.Default(default) Foreground
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualSetCorner {
+    pub x: u32
+    pub y: u32
+}
+
+/// Where the picture's own corners go, such as onto a video wall.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualSetCorners {
+    pub top_left: VirtualSetCorner
+    pub top_right: VirtualSetCorner
+    pub bottom_right: VirtualSetCorner
+    pub bottom_left: VirtualSetCorner
+}
+
+/// The layer mirrored about a floor line. All values are in thousandths.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualSetReflection {
+    /// Height of the floor in the set. A layer reaching below it is mirrored
+    /// at its own lower edge.
+    pub floor: u32 = 1_000
+    pub opacity: u32 = 300
+    /// The share of the reflection over which it fades out.
+    pub fade: u32 = 500
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualSetShadow {
+    /// Thousandths of the set.
+    pub x: i32 = 10
+    pub y: i32 = 15
+    /// Project pixels at 1x zoom.
+    pub blur: u32 = 12
+    pub opacity: u32 = 500
+}
+
+/// How the set treats one layer of its scene. A layer without a row is an
+/// ordinary graphic in front of the set, which the camera does not move.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualSetLayer {
+    pub layer: freemix.types.LayerId
+    pub role: VirtualSetRole = VirtualSetRole.Foreground
+    /// 1000 moves fully with the camera, 0 stays where it is.
+    pub parallax: u32 = 1_000
+    /// Replaces the layer's own geometry.
+    pub corners: Option<VirtualSetCorners> = .None
+    pub reflection: Option<VirtualSetReflection> = .None
+    pub shadow: Option<VirtualSetShadow> = .None
+}
+
+/// The point of the set at the centre of the picture, and the zoom, all in
+/// thousandths. The camera never looks past the edge of the set.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualSetPose {
+    pub x: u32 = 500
+    pub y: u32 = 500
+    pub zoom: u32 = 1_000
+}
+
+/// Thousandths of the move's time and of its way.
+@derive(Copy, Eq, Show, std.Json)
+pub struct VirtualSetEase {
+    pub time: u32
+    pub value: u32
+}
+
+@derive(Eq, Show, std.Default, std.Json)
+pub enum VirtualSetEasing {
+    Linear
+    @std.Default(default) Smooth
+    Curve { points: Vec<VirtualSetEase> }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualSetPreset {
+    pub id: u32
+    pub name: str
+    pub pose: VirtualSetPose = VirtualSetPose {}
+    /// How long the camera travels when this is recalled. 0 cuts.
+    pub move_frames: u32 = 30
+    pub easing: VirtualSetEasing = VirtualSetEasing.Smooth
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualSet {
+    pub scene: freemix.types.SceneId
+    /// While off, the scene draws as an ordinary scene.
+    pub enabled: bool = true
+    /// The preset last recalled. A show opens with the camera resting there,
+    /// never part of the way through a move.
+    pub camera: u32
+    pub layers: Vec<VirtualSetLayer> = []
+    /// At least the one that `camera` names.
+    pub presets: Vec<VirtualSetPreset>
+}
+
+/// A set whose camera sees all of it, so that the scene keeps its framing.
+pub fn VirtualSet.for_scene(scene: freemix.types.SceneId) -> VirtualSet {
+    VirtualSet { scene, camera: 1, presets: [VirtualSetPreset { id: 1, name: "Wide" }] }
+}
+
+pub fn VirtualSet.preset(set: VirtualSet, id: u32) -> Option<VirtualSetPreset> {
+    for row in set.presets { if row.id == id { return .Some(row.clone()) } }
+    .None
+}
+
+pub fn VirtualSet.layer(set: VirtualSet, id: freemix.types.LayerId) -> Option<VirtualSetLayer> {
+    for row in set.layers { if row.layer == id { return .Some(row) } }
+    .None
+}
+
+/// The set of `scene`, also while it is off.
+pub fn virtual_set_index(sets: [VirtualSet], scene: freemix.types.SceneId) -> Option<u64> {
+    for i in 0..sets.len() { if sets[i].scene == scene { return .Some(i) } }
+    .None
+}
+
+/// Whether removing the layer would leave a row without its layer.
+pub fn virtual_set_uses_layer(sets: [VirtualSet], scene: freemix.types.SceneId, layer: freemix.types.LayerId) -> bool {
+    let .Some(i) = virtual_set_index(sets, scene) else { return false }
+    sets[i].layer(layer).is_some()
+}
+
+priv fn bad_set(field: str) -> ModelError { .OutOfRange { field: "virtual_sets.${field}" } }
+
+priv fn set_name_fits(name: str) -> bool {
+    if name.trim() != name { return false }
+    for i in 0..name.len() {
+        let byte = std.text.byte(name, i)
+        if byte < 0x20 || byte == 0x7f { return false }
+    }
+    true
+}
+
+pub fn VirtualSetPose.validate(pose: VirtualSetPose) -> () fails { ModelError } {
+    if pose.x > 1_000 || pose.y > 1_000 { fail bad_set("pose") }
+    if pose.zoom < MIN_VIRTUAL_SET_ZOOM || pose.zoom > MAX_VIRTUAL_SET_ZOOM { fail bad_set("zoom") }
+}
+
+pub fn VirtualSetEasing.validate(easing: VirtualSetEasing) -> () fails { ModelError } {
+    let .Curve { points } = easing else { return }
+    let count = points.len()
+    if count < 2 { fail ModelError.TooFew { what: "virtual_sets.easing", got: count, required: 2 } }
+    if count > MAX_VIRTUAL_SET_EASING_POINTS {
+        fail ModelError.TooMany { what: "virtual_sets.easing", count, maximum: MAX_VIRTUAL_SET_EASING_POINTS }
+    }
+    if points[0] != (VirtualSetEase { time: 0, value: 0 }) || points[count - 1] != (VirtualSetEase { time: 1_000, value: 1_000 }) {
+        fail bad_set("easing")
+    }
+    for i in 1..count {
+        if points[i].time <= points[i - 1].time || points[i].value > 1_000 { fail bad_set("easing") }
+    }
+}
+
+pub fn VirtualSetPreset.validate(preset: VirtualSetPreset) -> () fails { ModelError } {
+    if preset.id == 0 { fail ModelError.InvalidId { value: 0 } }
+    if preset.name.trim().is_empty() { fail ModelError.EmptyName { what: "virtual_sets.presets.name" } }
+    if preset.name.len() > MAX_VIRTUAL_SET_NAME_BYTES {
+        fail ModelError.NameTooLong { what: "virtual_sets.presets.name", bytes: preset.name.len(), maximum: MAX_VIRTUAL_SET_NAME_BYTES }
+    }
+    if !set_name_fits(preset.name) {
+        fail ModelError.Invalid { field: "virtual_sets.presets.name", detail: "control characters or outer spaces" }
+    }
+    preset.pose.validate()?
+    if preset.move_frames > MAX_VIRTUAL_SET_MOVE_FRAMES { fail bad_set("move_frames") }
+    preset.easing.validate()?
+}
+
+/// The picture must keep a finite size at every corner: convex, and not a
+/// sliver. Either direction round is fine; one of them mirrors the picture.
+pub fn VirtualSetCorners.validate(c: VirtualSetCorners) -> () fails { ModelError } {
+    let points: [VirtualSetCorner; 4] = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+    for p in points {
+        if p.x > VIRTUAL_SET_CORNER_UNIT || p.y > VIRTUAL_SET_CORNER_UNIT { fail bad_set("corners") }
+    }
+    let left = 0u64
+    let right = 0u64
+    for i in 0..4 {
+        let a = points[i]
+        let b = points[(i + 1) % 4]
+        let d = points[(i + 2) % 4]
+        // Bounded coordinates, so the products cannot overflow.
+        let turn = (b.x.to_i64() - a.x.to_i64()) * (d.y.to_i64() - b.y.to_i64()) -
+            (b.y.to_i64() - a.y.to_i64()) * (d.x.to_i64() - b.x.to_i64())
+        if turn >= MIN_CORNER_TURN { right += 1 }
+        if turn <= -MIN_CORNER_TURN { left += 1 }
+    }
+    if left != 4 && right != 4 { fail ModelError.Invalid { field: "virtual_sets.corners", detail: "the corners are not a convex shape" } }
+}
+
+pub fn VirtualSetLayer.validate(row: VirtualSetLayer) -> () fails { ModelError } {
+    if row.layer.value == 0 { fail ModelError.InvalidId { value: 0 } }
+    if row.parallax > 1_000 { fail bad_set("parallax") }
+    if row.corners is .Some(corners) { corners.validate()? }
+    if row.role is .Background && (row.reflection.is_some() || row.shadow.is_some()) {
+        fail ModelError.Invalid { field: "virtual_sets.layers", detail: "a background casts no shadow or reflection" }
+    }
+    if row.reflection is .Some(r) {
+        if r.floor > 1_000 || r.opacity > 1_000 || r.fade == 0 || r.fade > 1_000 { fail bad_set("reflection") }
+    }
+    if row.shadow is .Some(s) {
+        let reach = MAX_VIRTUAL_SET_SHADOW_OFFSET
+        if s.x < -reach || s.x > reach || s.y < -reach || s.y > reach || s.opacity > 1_000 || s.blur > MAX_VIRTUAL_SET_SHADOW_BLUR {
+            fail bad_set("shadow")
+        }
+    }
+}
+
+/// Everything but whether the scene and its layers exist.
+pub fn VirtualSet.validate(set: VirtualSet) -> () fails { ModelError } {
+    if set.scene.value == 0 { fail ModelError.InvalidId { value: 0 } }
+    if set.layers.len() > MAX_VIRTUAL_SET_LAYERS {
+        fail ModelError.TooMany { what: "virtual_sets.layers", count: set.layers.len(), maximum: MAX_VIRTUAL_SET_LAYERS }
+    }
+    let talent = 0u64
+    let shadows = 0u64
+    let reflections = 0u64
+    for i in 0..set.layers.len() {
+        let row = set.layers[i]
+        row.validate()?
+        for j in 0..i {
+            if set.layers[j].layer == row.layer { fail ModelError.DuplicateId { what: "virtual_sets.layers", id: row.layer.value } }
+        }
+        if row.role is .Talent { talent += 1 }
+        if row.shadow.is_some() { shadows += 1 }
+        if row.reflection.is_some() { reflections += 1 }
+    }
+    if talent > MAX_VIRTUAL_SET_TALENT {
+        fail ModelError.TooMany { what: "virtual_sets.talent", count: talent, maximum: MAX_VIRTUAL_SET_TALENT }
+    }
+    if shadows > MAX_VIRTUAL_SET_SHADOWS {
+        fail ModelError.TooMany { what: "virtual_sets.shadow", count: shadows, maximum: MAX_VIRTUAL_SET_SHADOWS }
+    }
+    if reflections > MAX_VIRTUAL_SET_REFLECTIONS {
+        fail ModelError.TooMany { what: "virtual_sets.reflection", count: reflections, maximum: MAX_VIRTUAL_SET_REFLECTIONS }
+    }
+    if set.presets.len() > MAX_VIRTUAL_SET_PRESETS {
+        fail ModelError.TooMany { what: "virtual_sets.presets", count: set.presets.len(), maximum: MAX_VIRTUAL_SET_PRESETS }
+    }
+    for i in 0..set.presets.len() {
+        set.presets[i].validate()?
+        for j in 0..i {
+            if set.presets[j].id == set.presets[i].id {
+                fail ModelError.DuplicateId { what: "virtual_sets.presets", id: set.presets[i].id.to_u64() }
+            }
+            if set.presets[j].name == set.presets[i].name {
+                fail ModelError.DuplicateName { what: "virtual_sets.presets.name", name: set.presets[i].name.clone() }
+            }
+        }
+    }
+    if set.preset(set.camera).is_none() {
+        fail ModelError.Invalid { field: "virtual_sets.camera", detail: "no such preset" }
+    }
+}
+
+/// The saved list against the scenes it belongs to.
+pub fn validate_virtual_sets(sets: [VirtualSet], scenes: [Scene]) -> () fails { ModelError } {
+    if sets.len() > MAX_VIRTUAL_SETS {
+        fail ModelError.TooMany { what: "virtual_sets", count: sets.len(), maximum: MAX_VIRTUAL_SETS }
+    }
+    for i in 0..sets.len() {
+        sets[i].validate()?
+        let id = sets[i].scene
+        for j in 0..i {
+            if sets[j].scene == id { fail ModelError.DuplicateId { what: "virtual_sets.scene", id: id.value } }
+        }
+        let known = false
+        for scene in scenes {
+            if scene.id != id { continue }
+            known = true
+            for row in sets[i].layers {
+                if scene.layer_index(row.layer).is_none() { fail ModelError.UnknownLayer { scene: id.value, layer: row.layer.value } }
+            }
+        }
+        if !known { fail ModelError.UnknownScene { id: id.value } }
+    }
+}

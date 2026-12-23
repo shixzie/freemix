@@ -66,6 +66,7 @@ pub struct CliUsageError {
 pub enum CliInvocation {
     Help
     Artwork { call: ArtworkCli }
+    VirtualSet { call: VirtualSetCli }
     New { path: str, name: str }
     Status { path: str, json: bool }
     Routing { path: str, action: freemix.routing.Action, json: bool, expected: Option<u64>, key: Option<str>,

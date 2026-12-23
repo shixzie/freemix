@@ -183,6 +183,7 @@ priv fn apply_layer_edit(mut show: ShowState, edit: SceneLayerEdit, restoring: b
             if layer_graded(show, edit.scene, edit.layer) {
                 return .Err(reject_conflict("layer", "layer_graded", "clear the layer's grade first"))
             }
+            check_virtual_set_layer(show, edit.scene, edit.layer)?
             false
         },
         _ => false,
@@ -231,7 +232,8 @@ priv fn command_edits_scene(show: ShowState, command: EngineCommand, scene: free
     match command {
         .EditSceneLayer { edit } => edit.scene == scene,
         .AddSceneLayer { scene: id, .. } | .UpdateSceneLayer { scene: id, .. }
-        | .RemoveSceneLayer { scene: id, .. } | .SetSceneFlatten { scene: id, .. } => id == scene,
+        | .RemoveSceneLayer { scene: id, .. } | .SetSceneFlatten { scene: id, .. }
+        | .SetSceneAnimation { scene: id, .. } | .SetVirtualSet { scene: id, .. } => id == scene,
         .Grade { edit: .SetLibrary { grade }, .. } => show.grading.layers.any { row =>
             row.target.scene == scene && row.source == .Library { id: grade.id }
         },
@@ -344,6 +346,14 @@ priv fn replay_history(mut show: ShowState, command: EngineCommand, mut events: 
             check_locked_inputs(show, command.clone())?
             replace_layer(mut show, scene, layer, true, mut events)?
         },
+        .SetSceneAnimation { scene, animation } => {
+            check_locked_inputs(show, command.clone())?
+            apply_scene_animation(mut show, scene, animation, true, mut events)?
+        },
+        .SetTitleAnimation { input, animation } => {
+            check_locked_inputs(show, command.clone())?
+            apply_title_animation(mut show, input, animation, true, mut events)?
+        },
         .SetMicAutomix { config } => replay_microphones(mut show, config, mut events)?,
         _ => { let _ = reduce_command(mut show, command, mut events, false)? },
     }
@@ -359,7 +369,7 @@ priv fn layer_history_scene(command: EngineCommand) -> Option<freemix.types.Scen
     match command {
         .EditSceneLayer { edit } => .Some(edit.scene),
         .AddSceneLayer { scene, .. } | .UpdateSceneLayer { scene, .. } | .RemoveSceneLayer { scene, .. }
-        | .Grade { target: .Layer { scene, .. }, .. } => .Some(scene),
+        | .SetSceneAnimation { scene, .. } | .SetVirtualSet { scene, .. } | .Grade { target: .Layer { scene, .. }, .. } => .Some(scene),
         _ => .None,
     }
 }

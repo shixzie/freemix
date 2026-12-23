@@ -197,6 +197,9 @@ priv fn validate_input_kind(
                 errors.push(ValidationError { entity, field: "kind.title.template_uri", kind: ValidationErrorKind.Empty })
             }
             try { validate_title_fields(title.field_revision, title.fields.clone())? } catch { e => errors.push(map_title_fields_error(entity, e)) }
+            if title.animation is .Some(animation) {
+                try { animation.validate()? } catch { e => errors.push(map_model_error(entity, e, "kind.title.animation")) }
+            }
         },
         .Media { asset_uri, playback } => {
             if asset_uri.trim().is_empty() {
@@ -811,6 +814,7 @@ priv fn validate_references_report(project: Project, mut errors: Vec<ValidationE
             errors.push(ValidationError { entity: Option.None, field: "scene_flatten", kind: ValidationErrorKind.MissingReference { target: EntityRef.Scene { id: entry.scene.value } } })
         }
     }
+    try { validate_virtual_sets(project.virtual_sets, project.scenes)? } catch { e => errors.push(map_model_error(Option.None, e, "virtual_sets")) }
     // Buses.
     for bus in project.audio_buses {
         let entity = Option.Some(EntityRef.bus(bus.id))

@@ -62,7 +62,7 @@ pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
         | .SetStripFollowVideo { .. } | .SetStripDelay { .. } | .SetStripMasterSend { .. }
         | .SetStripSend { .. } | .ConfigureStripDsp { .. } | .SetBusGain { .. }
         | .SetBusMute { .. } | .SetAuxBus { .. } | .SetMicAutomix { .. } | .SetMasterGain { .. } | .SetMasterMute { .. } => [EngineDomain.Audio].to_vec(),
-        .AddTitle { .. } | .SetTitleFields { .. } | .SetTitleField { .. }
+        .AddTitle { .. } | .SetTitleFields { .. } | .SetTitleField { .. } | .SetTitleAnimation { .. }
         | .TitleAdjustNumber { .. } | .TitleTake { .. } | .TitleOffAir { .. }
         | .TitlePlay { .. } | .TitlePause { .. } | .TitleSeek { .. }
         | .TitleSetSpeed { .. } | .TitleSetMode { .. } => [EngineDomain.Titles].to_vec(),

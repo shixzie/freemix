@@ -1,0 +1,240 @@
+namespace freemix.engine
+
+priv fn sa_track(element: u64, keys: Vec<(u64, i64)>) -> freemix.titles.AnimationTrack {
+    freemix.titles.AnimationTrack { element: freemix.titles.ElementId.new(element), property: .OffsetX,
+        keyframes: keys.map { k => freemix.titles.Keyframe.new(k.0, k.1, .CubicOut) } }
+}
+
+priv fn sa_motion(length: u64, tracks: Vec<freemix.titles.AnimationTrack>) -> freemix.titles.TitleAnimation {
+    freemix.titles.TitleAnimation { in_duration_ms: length, out_duration_ms: length, stagger_ms: 0, tracks: tracks.clone() }
+}
+
+/// The template slides element 1 in over 400 ms.
+priv fn sa_template() -> freemix.titles.TitleTemplate {
+    let out = score_template()
+    for id in [1u64, 2] {
+        out.elements.push(freemix.titles.Element.new_shape(freemix.titles.ElementId.new(id), "Bar ${id}",
+            freemix.titles.Bounds.new(0, 0, 100u32, 20u32), freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE)))
+    }
+    out.animation = sa_motion(400, [sa_track(1, [(0, -300), (400, 0)])])
+    move out
+}
+
+priv fn sa_mount(input: freemix.types.InputId, saved: freemix.model.TitleInput) -> Option<ShowTitle> {
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(sa_template(), freemix.titles.TitleId.new(input.value))) else { return .None }
+    let .Some(fields) = restore_title_fields(runtime.scene.fields, saved) else { return .None }
+    runtime.scene.fields = fields
+    let title = ShowTitle { input, runtime, template_id: 1, on_air_channel: .None }
+    if !restore_title_animation(mut title, saved) { return .None }
+    .Some(move title)
+}
+
+/// Input 6 as a title from a template asset.
+priv fn sa_show() -> ShowState {
+    let show = ok(ShowState.demo(), .AddTitle { input: input6(), name: "Lower", template: sa_template() }).show
+    show.inputs[4].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://lower.fmtitle" } })
+    show.history = ShowHistory.empty()
+    move show
+}
+
+priv fn sa_saved(show: ShowState, row: u64) -> freemix.model.TitleInput {
+    let .Some(.Title { title }) = show.inputs[row].saved_kind else { assert false; return freemix.model.TitleInput {} }
+    title.clone()
+}
+
+priv fn sa_put(animation: Option<freemix.titles.TitleAnimation>) -> EngineCommand {
+    .SetTitleAnimation { input: input6(), animation: animation.clone() }
+}
+
+priv fn sa_code(out: StepOutcome) -> str { if out.rejection is .Some(why) { why.fields[0].code.clone() } else { "" } }
+
+priv fn sa_undo(show: ShowState) -> StepOutcome { ok(show, .Undo { expected_edit: .None }) }
+priv fn sa_redo(show: ShowState) -> StepOutcome { ok(show, .Redo { expected_edit: .None }) }
+
+priv fn sa_scene(tracks: Vec<(u64, str, i32)>) -> freemix.model.SceneAnimation {
+    freemix.model.SceneAnimation { tracks: tracks.map { t => freemix.model.LayerAnimationTrack {
+        layer: ld_id(t.0), property: t.1.clone(),
+        keyframes: [freemix.model.AnimationKeyframe { frame: 0, value: 0 }, freemix.model.AnimationKeyframe { frame: 30, value: t.2 }],
+    } } }
+}
+
+priv fn sa_move(animation: freemix.model.SceneAnimation) -> EngineCommand {
+    .SetSceneAnimation { scene: ld_scene(1), animation: animation.clone() }
+}
+
+test "saved animation: a title inherits until its first save and undo returns to inheriting" {
+    let show = sa_show()
+    assert show.title_animation(input6()).is_none() && sa_saved(show, 4).animation.is_none()
+    let own = sa_motion(900, [sa_track(2, [(0, 50), (900, 0)])])
+    let out = ok(show, sa_put(.Some(own.clone())))
+    assert out.events == [EngineEvent.TitleAnimationChanged { input: input6() }].to_vec()
+    assert out.show.titles[0].runtime.scene.animation == own && out.show.title_animation(input6()) == .Some(own.clone())
+    assert out.show.titles[0].runtime.playback.in_duration_ms == 900
+    assert out.show.inputs[4].generation == show.inputs[4].generation
+    // Nothing of the template's comes back through an empty animation.
+    let still = ok(out.show, sa_put(.Some(freemix.titles.TitleAnimation.empty()))).show
+    assert still.titles[0].runtime.scene.animation.tracks.is_empty() && sa_saved(still, 4).animation.is_some()
+    let first = sa_undo(still)
+    assert first.show.titles == out.show.titles && first.show.inputs == out.show.inputs
+    assert first.events[0] == EngineEvent.TitleAnimationChanged { input: input6() }
+    let back = sa_undo(first.show).show
+    assert back.titles == show.titles && back.inputs == show.inputs
+    let again = sa_redo(sa_redo(back).show).show
+    assert again.titles == still.titles && again.inputs == still.inputs
+}
+
+test "saved animation: field edits keep it and a reopened title plays it" {
+    let own = sa_motion(700, [sa_track(1, [(0, 10), (700, 20)]), sa_track(2, [(5, 1)])])
+    let show = ok(sa_show(), sa_put(.Some(own.clone()))).show
+    show = ok(show, .SetTitleField { input: input6(), field: tf_id(1), value: .Number(7) }).show
+    let saved = sa_saved(show, 4)
+    assert saved.animation.is_some() && saved.fields.len() == 1
+    let .Some(title) = sa_mount(input6(), saved) else { assert false; return }
+    assert title.runtime.scene.animation == own && title.template_animation == .Some(sa_template().animation)
+    title.runtime.take_air()
+    assert title.runtime.playback.state == .In && title.runtime.playback.in_duration_ms == 700
+    assert (try save_title(saved, title)) == .Ok(saved.clone())
+    // A host may apply newer settings to a title it already prepared.
+    let base = freemix.model.TitleInput { template_uri: "asset://lower.fmtitle" }
+    assert restore_title_animation(mut title, base)
+    assert title.runtime.scene.animation == sa_template().animation && title.template_animation.is_none()
+    let foreign = saved.clone()
+    if foreign.animation is .Some(a) {
+        let changed = a.clone()
+        changed.tracks[0].element.value = 77
+        foreign.animation = .Some(changed)
+    }
+    let before = title.clone()
+    assert !restore_title_animation(mut title, foreign) && title == before
+}
+
+test "saved animation: undo of a closed title changes what it opens with" {
+    let show = ok(sa_show(), sa_put(.Some(sa_motion(700, [])))).show
+    show = ok(show, close_row(input6())).show
+    assert show.titles.is_empty() && show.title_animation(input6()) == .Some(sa_motion(700, []))
+    assert sa_code(refused(show, sa_put(.None))) == "title_not_loaded"
+    show = sa_undo(sa_undo(show).show).show
+    assert show.titles.is_empty() && sa_saved(show, 4).animation.is_none()
+    show = sa_redo(show).show
+    assert sa_saved(show, 4).animation.is_some()
+    let .Some(title) = sa_mount(input6(), sa_saved(show, 4)) else { assert false; return }
+    assert title.runtime.playback.in_duration_ms == 700
+}
+
+test "saved animation: copies go their own way and removal forgets the edits" {
+    let own = sa_motion(100, [sa_track(2, [(0, 3)])])
+    let show = ok(sa_show(), sa_put(.Some(own.clone()))).show
+    show = ok(show, .Catalogue { edit: .Duplicate { source: input6(), input: input5(), name: .None } }).show
+    assert sa_saved(show, 5) == sa_saved(show, 4)
+    show = ok(show, sa_put(.None)).show
+    assert show.title_animation(input6()).is_none() && show.title_animation(input5()) == .Some(own.clone())
+    let gone = ok(show, .RemoveInput { input: input6() }).show
+    assert !(gone.history.undo.any { e => e.forward is .SetTitleAnimation { .. } })
+    // A title without an asset carries both animations in its copy.
+    let memory = sa_show()
+    memory.inputs[4].saved_kind = .None
+    memory = ok(memory, sa_put(.Some(own.clone()))).show
+    memory = ok(memory, .Catalogue { edit: .Duplicate { source: input6(), input: input5(), name: .None } }).show
+    let back = ok(memory, .SetTitleAnimation { input: input5(), animation: .None }).show
+    assert back.titles[1].runtime.scene.animation == sa_template().animation && back.titles[0].runtime.scene.animation == own
+    let base = freemix.model.TitleInput { template_uri: "asset://lower.fmtitle" }
+    assert (try save_title(base, back.titles[1])) == .Ok(base.clone())
+    assert (try save_title(base, back.titles[0])) == .Ok(freemix.model.TitleInput {
+        animation: .Some(save_title_animation(own)?), ..base.clone() })
+}
+
+test "saved animation: an edit on air keeps the playhead and a shorter intro ends" {
+    let show = ok(sa_show(), .TitleTake { input: input6(), channel: 1 }).show
+    show.titles[0].runtime.advance(300)
+    let longer = ok(show, sa_put(.Some(sa_motion(800, [])))).show
+    assert longer.titles[0].runtime.playback.state == .In && longer.titles[0].runtime.playback.phase_elapsed_ms == 300
+    assert longer.titles[0].on_air_channel == .Some(1)
+    let shorter = ok(show, sa_put(.Some(sa_motion(200, [])))).show
+    assert tick_frame(shorter, EngineRuntime.new(), 1, 33).show.titles[0].runtime.playback.state == .OnAir
+}
+
+test "saved animation: refused edits change nothing and a repeated one leaves no undo step" {
+    let show = ok(sa_show(), sa_put(.Some(sa_motion(5, [])))).show
+    let same = ok(show, sa_put(.Some(sa_motion(5, []))))
+    assert same.events.is_empty() && same.show.history == show.history
+    let undone = sa_undo(show).show
+    assert ok(undone, sa_put(.None)).show.history == undone.history
+    let cases: Vec<(freemix.titles.TitleAnimation, str)> = [
+        (sa_motion(5, [sa_track(9, [(0, 1)])]), "unknown_element"),
+        (sa_motion(5, [sa_track(1, [(3, 1), (3, 2)])]), "invalid_animation"),
+        (sa_motion(5, [sa_track(1, [(0, 1)]), sa_track(1, [(0, 1)])]), "invalid_animation"),
+        (sa_motion(3_600_001, []), "invalid_animation"),
+    ]
+    for item in cases {
+        let out = refused(show, sa_put(.Some(item.0.clone())))
+        assert sa_code(out) == item.1 && out.show == show
+    }
+    assert sa_code(refused(show, .SetTitleAnimation { input: input1(), animation: .None })) == "unknown_title"
+}
+
+test "saved animation: padlocks hold title and scene edits, including undo" {
+    let show = ok(sa_show(), sa_put(.Some(sa_motion(5, [])))).show
+    show.inputs[1].source = .Scene { scene: ld_scene(1) }
+    show.scenes = ld_show().scenes.clone()
+    let locked = ok(show, .SetEditLock { scope: .Input(input6()), locked: true }).show
+    assert cm_locked(refused(locked, sa_put(.None))) && cm_locked(refused(locked, .Undo { expected_edit: .None }))
+    let moved = ok(locked, sa_move(sa_scene([(1, "x", 40)]))).show
+    let held = ok(moved, .SetEditLock { scope: .Input(input2()), locked: true }).show
+    assert cm_locked(refused(held, sa_move(sa_scene([])))) && cm_locked(refused(held, .Undo { expected_edit: .None }))
+    let closed = ok(show, .SetEditLock { scope: .Project, locked: true }).show
+    let _ = refused(closed, sa_put(.None))
+    let _ = refused(closed, sa_move(sa_scene([(1, "x", 40)])))
+}
+
+test "saved animation: a scene's keyframes are replaced whole and undone exactly" {
+    let show = ld_show()
+    // Files may hold what a save may not; undo still brings it back.
+    let old = sa_scene([(1, "x", 40), (1, "x", 50)])
+    show.scenes[0].animation = old.clone()
+    let next = sa_scene([(2, "opacity", 255), (3, "tilt", 900)])
+    let out = ok(show, sa_move(next))
+    assert out.events == [EngineEvent.SceneAnimationChanged { scene: ld_scene(1) }].to_vec()
+    assert out.show.scenes[0].animation == next && out.show.scenes[0].layers == show.scenes[0].layers
+    assert out.show.scenes[1] == show.scenes[1]
+    assert ok(out.show, sa_move(next)).show.history == out.show.history
+    let back = sa_undo(out.show).show
+    assert back.scenes == show.scenes && sa_redo(back).show.scenes == out.show.scenes
+    assert ld_issue(show, sa_move(sa_scene([(9, "x", 1)]))) == "not_found layer unknown_layer"
+    assert ld_issue(show, sa_move(sa_scene([(1, "colour", 1)]))) == "invalid_command animation invalid_animation"
+    assert ld_issue(show, sa_move(sa_scene([(2, "x", 1), (2, "x", 1)]))) == "invalid_command animation invalid_animation"
+    assert ld_issue(show, .SetSceneAnimation { scene: ld_scene(8), animation: next }) == "not_found scene unknown_scene"
+}
+
+test "saved animation: history drops a scene's keyframes with the layer they need" {
+    let show = ld_show()
+    show = ok(show, ld_edit(9, .Add { index: 0, layer: ld_layer(9, .Input { id: input4() }) })).show
+    show = ok(show, sa_move(sa_scene([(9, "x", 4)]))).show
+    assert ld_issue(show, ld_edit(9, .Remove)) == "conflict layer layer_animated"
+    show = ok(show, sa_move(sa_scene([]))).show
+    show = ok(show, ld_edit(9, .Remove)).show
+    show = ok(show, .RemoveInput { input: input4() }).show
+    // Undoing to keyframes of layer 9 could only be refused.
+    assert show.history.undo.is_empty()
+}
+
+test "saved animation: a replaced project brings its own and starts a new history" {
+    let p = freemix.model.Project {}
+    p.add_input(freemix.model.Input { id: input1(), name: "One" })?
+    p.add_input(freemix.model.Input { id: input2(), name: "Two" })?
+    let own = save_title_animation(sa_motion(60, [sa_track(1, [(0, 1), (60, 2)])]))?
+    p.add_input(freemix.model.Input { id: input6(), name: "Lower", kind: .Title { title: freemix.model.TitleInput {
+        template_uri: "asset://lower.fmtitle", animation: .Some(own.clone()) } } })?
+    p.scenes = [freemix.model.Scene { layers: [freemix.model.Layer { source: .Input { id: input1() } }],
+        animation: sa_scene([(1, "scale", 5_000)]) }]
+    let text = std.json.encode(p)
+    let old = ok(sa_show(), sa_put(.Some(sa_motion(5, [])))).show
+    let show = ok(old, .ReplaceProject { project: std.json.decode<freemix.model.Project>(text)? }).show
+    assert show.titles.is_empty() && show.history.undo.is_empty() && show.scenes == p.scenes
+    assert sa_saved(show, 2).animation == .Some(own.clone())
+    let .Some(title) = sa_mount(input6(), sa_saved(show, 2)) else { assert false; return }
+    show.titles.push(title.clone())
+    show = ok(show, sa_put(.None)).show
+    assert show.titles[0].runtime.scene.animation == sa_template().animation
+    show = sa_undo(show).show
+    assert show.titles == [title.clone()].to_vec() && sa_saved(show, 2).animation == .Some(own.clone())
+}

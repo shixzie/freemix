@@ -433,6 +433,7 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         mic_automix: mic_automix_inverse(project.mic_automix)
         scenes: project.scenes.clone()
         scene_flatten
+        virtual_sets: project.virtual_sets.clone()
         grading: project.grading.clone()
         titles: []
         media: []

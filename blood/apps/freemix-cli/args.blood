@@ -150,6 +150,7 @@ pub fn parse_cli(args: Vec<str>) -> CliInvocation fails { CliUsageError } {
         fail CliUsageError { message: "missing command" }
     }
     let command = args[0].clone()
+    if command == VIRTUAL_SET_WORD { return .VirtualSet { call: parse_virtual_set_cli(args.view_of())? } }
     if is_artwork(command) { return .Artwork { call: artwork_args(args.view_of())? } }
     if routing_words(command) is .Some(words) {
         let path = require_arg(args, 1, "project path")?
@@ -225,6 +226,7 @@ pub fn help_text() -> str {
     out.push("  A local shortcut-run is a rehearsal and saves nothing. Cues, scripts and media need freemixd.\n")
     out.push(desk_local_help())
     out.push(artwork_help())
+    out.push(virtual_set_help())
     out.push("  freemix-cli help\n\n")
     out.push("Commands:\n")
     out.push("  new      Create a fresh .freemix bundle with a four-input simulated show (schema 118).\n")

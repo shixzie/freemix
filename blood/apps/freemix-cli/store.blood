@@ -298,6 +298,7 @@ pub fn apply_engine_command(
                             }
                             move next
                         }
+                        .SetVirtualSet { .. } | .RecallSetCamera { .. } => virtual_set_project(session.project, staged_show),
                         .SetSecondaryMix { .. } => {
                             let next = session.project.clone()
                             next.secondary_mixes = staged_show.secondary_mixes.clone()

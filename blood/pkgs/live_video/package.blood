@@ -14,10 +14,8 @@ Package {
         Dep { name: "freemix.video" }
         Dep { name: "freemix.color" }
         Dep { name: "freemix.titles" }
+        Dep { name: "freemix.virtualset" }
         Dep { name: "freemix.metal", allow_ffi: true }
         Dep { name: "image", source: .Blood, allow_ffi: true }
-    ]
-    test_deps: [
-        Dep { name: "freemix.virtualset" }
     ]
 }

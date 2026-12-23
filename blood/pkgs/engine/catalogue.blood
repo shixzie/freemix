@@ -176,7 +176,8 @@ priv fn copy_input(show: ShowState, i: u64, input: freemix.types.InputId, name: 
         let scene = show.titles[k].runtime.scene.clone()
         scene.id = freemix.titles.TitleId.new(input.value)
         copy.title = .Some(ShowTitle { input, runtime: freemix.titles.TitleRuntime.from_scene(scene),
-            template_id: show.titles[k].template_id, on_air_channel: .None })
+            template_id: show.titles[k].template_id, on_air_channel: .None,
+            template_animation: show.titles[k].template_animation.clone() })
     }
     move copy
 }

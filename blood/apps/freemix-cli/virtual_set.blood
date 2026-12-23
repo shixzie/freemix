@@ -1,0 +1,459 @@
+namespace freemix_cli_main
+
+// `vset`: the virtual sets of a closed project (IN-021). The grammar, the
+// edits and the text are pure; `run_virtual_set` commits a change through the
+// same engine command, padlocks, journal and retry receipt as other edits.
+
+pub const VIRTUAL_SET_WORD: str = "vset"
+
+@derive(Eq, Show)
+pub enum VirtualSetAction {
+    List
+    Show { scene: u64 }
+    Create { scene: u64 }
+    Remove { scene: u64 }
+    Enable { scene: u64, on: bool }
+    /// `settings` are checked words, applied over the saved row.
+    Layer { scene: u64, layer: u64, settings: Vec<VirtualSetSetting> }
+    Unlayer { scene: u64, layer: u64 }
+    Preset { scene: u64, preset: u32, settings: Vec<VirtualSetSetting> }
+    Unpreset { scene: u64, preset: u32 }
+    /// Without a daemon this only chooses where the show opens.
+    Camera { scene: u64, preset: u32 }
+}
+
+@derive(Eq, Show)
+pub enum VirtualSetSetting {
+    Role(freemix.model.VirtualSetRole)
+    Parallax(u32)
+    Corners(Option<freemix.model.VirtualSetCorners>)
+    Reflection(Option<freemix.model.VirtualSetReflection>)
+    Shadow(Option<freemix.model.VirtualSetShadow>)
+    Name(str)
+    X(u32)
+    Y(u32)
+    Zoom(u32)
+    Frames(u32)
+    Easing(freemix.model.VirtualSetEasing)
+}
+
+pub fn VirtualSetAction.changes(action: VirtualSetAction) -> bool { !(action is .List | .Show { .. }) }
+
+pub fn VirtualSetAction.scene(action: VirtualSetAction) -> Option<u64> {
+    match action {
+        .List => .None,
+        .Show { scene } | .Create { scene } | .Remove { scene } | .Enable { scene, .. } | .Layer { scene, .. }
+        | .Unlayer { scene, .. } | .Preset { scene, .. } | .Unpreset { scene, .. } | .Camera { scene, .. } => .Some(scene),
+    }
+}
+
+// ---- Arguments -----------------------------------------------------------
+
+priv fn vset_usage(detail: str) -> CliUsageError { remote_usage("vset: ${detail}") }
+
+priv fn vset_number(text: str, what: str, low: u64, high: u64) -> u64 fails { CliUsageError } {
+    let value = std.num.parse_u64(text) ?? fail vset_usage("${what} is a number from ${low} to ${high}")
+    if value < low || value > high || "${value}" != text { fail vset_usage("${what} is a number from ${low} to ${high}") }
+    value
+}
+
+priv fn vset_signed(text: str, what: str, reach: u64) -> i32 fails { CliUsageError } {
+    let negative = text.starts_with("-")
+    let digits: str = if negative { text[1..].clone() } else { text.clone() }
+    let value = vset_number(digits, what, 0, reach)?.to_i32()
+    if negative { 0i32 - value } else { value }
+}
+
+priv fn vset_parts(text: str, what: str, count: u64) -> Vec<str> fails { CliUsageError } {
+    let parts = text.split(",")
+    if parts.len() != count { fail vset_usage("${what} needs ${count} numbers with commas between them, or off") }
+    parts
+}
+
+priv fn vset_corners(text: str) -> freemix.model.VirtualSetCorners fails { CliUsageError } {
+    let n: Vec<u32> = []
+    for part in vset_parts(text, "corners", 8)? {
+        n.push(vset_number(part, "a corner", 0, freemix.model.VIRTUAL_SET_CORNER_UNIT.to_u64())?.to_u32())
+    }
+    freemix.model.VirtualSetCorners {
+        top_left: freemix.model.VirtualSetCorner { x: n[0], y: n[1] }, top_right: freemix.model.VirtualSetCorner { x: n[2], y: n[3] },
+        bottom_right: freemix.model.VirtualSetCorner { x: n[4], y: n[5] }, bottom_left: freemix.model.VirtualSetCorner { x: n[6], y: n[7] },
+    }
+}
+
+priv fn vset_easing(text: str) -> freemix.model.VirtualSetEasing fails { CliUsageError } {
+    if text == "linear" { return .Linear }
+    if text == "smooth" { return .Smooth }
+    let points: Vec<freemix.model.VirtualSetEase> = []
+    for part in text.split(",") {
+        let pair = part.split(":")
+        if pair.len() != 2 || points.len() >= freemix.model.MAX_VIRTUAL_SET_EASING_POINTS {
+            fail vset_usage("easing is linear, smooth or TIME:VALUE points such as 0:0,400:900,1000:1000")
+        }
+        points.push(freemix.model.VirtualSetEase {
+            time: vset_number(pair[0], "an easing time", 0, 1_000)?.to_u32(), value: vset_number(pair[1], "an easing value", 0, 1_000)?.to_u32()
+        })
+    }
+    .Curve { points }
+}
+
+priv fn vset_setting(word: str, for_layer: bool) -> VirtualSetSetting fails { CliUsageError } {
+    let split: Option<u64> = .None
+    for i in 0..word.len() { if split.is_none() && word.byte(i) == '=' { split = .Some(i) } }
+    let .Some(at) = split else { fail vset_usage("settings are written NAME=VALUE") }
+    let name: str = word[0..at].clone()
+    let value: str = word[at + 1..].clone()
+    let off = value == "off"
+    if for_layer {
+        match name {
+            "role" => match value {
+                "background" => return .Role(.Background),
+                "talent" => return .Role(.Talent),
+                "foreground" => return .Role(.Foreground),
+                _ => fail vset_usage("role is background, talent or foreground"),
+            },
+            "parallax" => return .Parallax(vset_number(value, "parallax", 0, 1_000)?.to_u32()),
+            "corners" => return .Corners(if off { .None } else { .Some(vset_corners(value)?) }),
+            "reflection" => {
+                if off { return .Reflection(.None) }
+                let p = vset_parts(value, "reflection", 3)?
+                return .Reflection(.Some(freemix.model.VirtualSetReflection {
+                    floor: vset_number(p[0], "the floor", 0, 1_000)?.to_u32(), opacity: vset_number(p[1], "opacity", 0, 1_000)?.to_u32(),
+                    fade: vset_number(p[2], "the fade", 1, 1_000)?.to_u32(),
+                }))
+            }
+            "shadow" => {
+                if off { return .Shadow(.None) }
+                let p = vset_parts(value, "shadow", 4)?
+                let reach = freemix.model.MAX_VIRTUAL_SET_SHADOW_OFFSET.to_u64()
+                return .Shadow(.Some(freemix.model.VirtualSetShadow {
+                    x: vset_signed(p[0], "the shadow offset", reach)?, y: vset_signed(p[1], "the shadow offset", reach)?,
+                    blur: vset_number(p[2], "the blur", 0, freemix.model.MAX_VIRTUAL_SET_SHADOW_BLUR.to_u64())?.to_u32(),
+                    opacity: vset_number(p[3], "opacity", 0, 1_000)?.to_u32(),
+                }))
+            }
+            _ => fail vset_usage("a layer takes role, parallax, corners, reflection and shadow"),
+        }
+    }
+    match name {
+        "name" => .Name(value),
+        "x" => .X(vset_number(value, "x", 0, 1_000)?.to_u32()),
+        "y" => .Y(vset_number(value, "y", 0, 1_000)?.to_u32()),
+        "zoom" => .Zoom(vset_number(value, "zoom", freemix.model.MIN_VIRTUAL_SET_ZOOM.to_u64(), freemix.model.MAX_VIRTUAL_SET_ZOOM.to_u64())?.to_u32()),
+        "frames" => .Frames(vset_number(value, "frames", 0, freemix.model.MAX_VIRTUAL_SET_MOVE_FRAMES.to_u64())?.to_u32()),
+        "easing" => .Easing(vset_easing(value)?),
+        _ => fail vset_usage("a preset takes name, x, y, zoom, frames and easing"),
+    }
+}
+
+priv fn vset_settings(words: [str], for_layer: bool) -> Vec<VirtualSetSetting> fails { CliUsageError } {
+    let out: Vec<VirtualSetSetting> = []
+    for i in 0..words.len() {
+        let name = words[i].split("=")[0].clone()
+        for j in 0..i { if words[j].split("=")[0] == name { fail vset_usage("a setting is given twice") } }
+        out.push(vset_setting(words[i], for_layer)?)
+    }
+    out
+}
+
+/// `words` follow the project path, without options such as `--json`.
+pub fn parse_virtual_set(words: [str]) -> VirtualSetAction fails { CliUsageError } {
+    if words.is_empty() || (words.len() == 1 && words[0] == "list") { return .List }
+    if words.len() < 2 { fail vset_usage("name a scene; see vset in the help") }
+    let scene = vset_number(words[1], "a scene", 1, MAX_ID)?
+    let count = words.len()
+    match words[0] {
+        "show" if count == 2 => return .Show { scene },
+        "create" if count == 2 => return .Create { scene },
+        "remove" if count == 2 => return .Remove { scene },
+        "on" if count == 2 => return .Enable { scene, on: true },
+        "off" if count == 2 => return .Enable { scene, on: false },
+        _ => {}
+    }
+    if count < 3 { fail vset_usage("unknown or incomplete command") }
+    match words[0] {
+        "layer" => .Layer { scene, layer: vset_number(words[2], "a layer", 1, MAX_ID)?, settings: vset_settings(words[3..], true)? },
+        "unlayer" if count == 3 => .Unlayer { scene, layer: vset_number(words[2], "a layer", 1, MAX_ID)? },
+        "preset" => .Preset { scene, preset: vset_number(words[2], "a preset", 1, 4_294_967_295)?.to_u32(), settings: vset_settings(words[3..], false)? },
+        "unpreset" if count == 3 => .Unpreset { scene, preset: vset_number(words[2], "a preset", 1, 4_294_967_295)?.to_u32() },
+        "camera" if count == 3 => .Camera { scene, preset: vset_number(words[2], "a preset", 1, 4_294_967_295)?.to_u32() },
+        _ => fail vset_usage("unknown command or too many words"),
+    }
+}
+
+@derive(Eq, Show)
+pub struct VirtualSetCli {
+    pub path: str
+    pub action: VirtualSetAction
+    pub json: bool = false
+    pub expected: Option<u64> = .None
+    pub key: Option<str> = .None
+    /// The words of the change. A repeated `--key` must bring the same ones.
+    pub change: str = ""
+}
+
+/// `args` follow argv[0], so `args[0]` is `vset` itself.
+pub fn parse_virtual_set_cli(args: [str]) -> VirtualSetCli fails { CliUsageError } {
+    let words: Vec<str> = []
+    let json = false
+    let expected: Option<u64> = .None
+    let key: Option<str> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let word = args[i].clone()
+        i += 1
+        if !word.starts_with("--") {
+            words.push(word)
+            continue
+        }
+        if word == "--json" && !json {
+            json = true
+            continue
+        }
+        if !(word is "--expect" | "--key") || i >= args.len() { fail vset_usage("unknown, repeated or incomplete option") }
+        let value = args[i].clone()
+        i += 1
+        if word == "--expect" && expected.is_none() {
+            expected = .Some(vset_number(value, "the revision", 0, MAX_ID)?)
+        } else if word == "--key" && key.is_none() {
+            if (try freemix.protocol.validate_request_id(value)).is_err() || value.starts_with("--") {
+                fail vset_usage("--key needs 1..128 visible ASCII characters without spaces")
+            }
+            key = .Some(value)
+        } else { fail vset_usage("an option is repeated") }
+    }
+    if words.is_empty() { fail vset_usage("name the project") }
+    let action = parse_virtual_set(words[1..])?
+    if !action.changes() && (key.is_some() || expected.is_some()) { fail vset_usage("--key and --expect belong to a change") }
+    let change: str = ""
+    for n in 1..words.len() {
+        if n > 1 { change.push("\n") }
+        change.push(words[n])
+    }
+    VirtualSetCli { path: words[0].clone(), action, json, expected, key, change }
+}
+
+// ---- Edits ---------------------------------------------------------------
+
+priv fn vset_refused(error: freemix.model.ModelError) -> CliFailure {
+    let why: str = match error {
+        .UnknownScene { id } => "the project has no scene ${id}"
+        .UnknownLayer { scene, layer } => "scene ${scene} has no layer ${layer}"
+        .TooMany { what, maximum, .. } => {
+            let parts = what.split(".")
+            "at most ${maximum} ${parts[parts.len() - 1].replace("_", " ")} are allowed"
+        }
+        .DuplicateName { .. } => "another preset has that name"
+        .Invalid { field: "virtual_sets.camera", .. } => "the camera is at that preset; send it to another one first"
+        .Invalid { detail, .. } => detail.clone()
+        .EmptyName { .. } | .NameTooLong { .. } => "a preset name has 1 to ${freemix.model.MAX_VIRTUAL_SET_NAME_BYTES} bytes"
+        _ => "a setting is out of range"
+    }
+    CliFailure.domain("${why}; nothing was changed")
+}
+
+/// The changed set of the action's scene, or `None` where it was removed. The
+/// whole list has been checked against the scenes.
+pub fn change_virtual_set(sets: [freemix.model.VirtualSet], scenes: [freemix.model.Scene], action: VirtualSetAction)
+    -> Option<freemix.model.VirtualSet> fails { CliFailure } {
+    let .Some(number) = action.scene() else { fail CliFailure.domain("this command changes nothing") }
+    let scene = freemix.types.SceneId { value: number }
+    let at = freemix.model.virtual_set_index(sets, scene)
+    if action is .Create { .. } {
+        if at.is_some() { fail CliFailure.domain("scene ${number} already has a virtual set; nothing was changed") }
+        return vset_checked(sets, scenes, freemix.model.VirtualSet.for_scene(scene))?
+    }
+    let .Some(i) = at else { fail CliFailure.domain("scene ${number} has no virtual set; make one with vset create. Nothing was changed") }
+    let set = sets[i].clone()
+    match action {
+        .Remove { .. } => return .None,
+        .Enable { on, .. } => set.enabled = on,
+        .Camera { preset, .. } => {
+            if set.preset(preset).is_none() { fail CliFailure.domain("the set has no preset ${preset}; nothing was changed") }
+            set.camera = preset
+        }
+        .Layer { layer, settings, .. } => {
+            let id = freemix.types.LayerId { value: layer }
+            let row = set.layer(id) ?? freemix.model.VirtualSetLayer { layer: id }
+            for setting in settings {
+                match setting {
+                    .Role(role) => row.role = role,
+                    .Parallax(n) => row.parallax = n,
+                    .Corners(c) => row.corners = c,
+                    .Reflection(r) => row.reflection = r,
+                    .Shadow(s) => row.shadow = s,
+                    _ => {},
+                }
+            }
+            let place: Option<u64> = .None
+            for n in 0..set.layers.len() { if set.layers[n].layer == id { place = .Some(n) } }
+            if place is .Some(n) { set.layers[n] = row } else { set.layers.push(row) }
+        }
+        .Unlayer { layer, .. } => {
+            let id = freemix.types.LayerId { value: layer }
+            if set.layer(id).is_none() { fail CliFailure.domain("the set does not place layer ${layer}; nothing was changed") }
+            set.layers.retain { row => row.layer != id }
+        }
+        .Preset { preset, settings, .. } => {
+            let row = set.preset(preset) ?? freemix.model.VirtualSetPreset { id: preset, name: "Preset ${preset}" }
+            for setting in settings {
+                match setting {
+                    .Name(name) => row.name = name.clone(),
+                    .X(n) => row.pose.x = n,
+                    .Y(n) => row.pose.y = n,
+                    .Zoom(n) => row.pose.zoom = n,
+                    .Frames(n) => row.move_frames = n,
+                    .Easing(e) => row.easing = e.clone(),
+                    _ => {},
+                }
+            }
+            let place: Option<u64> = .None
+            for n in 0..set.presets.len() { if set.presets[n].id == preset { place = .Some(n) } }
+            if place is .Some(n) { set.presets[n] = move row } else { set.presets.push(move row) }
+        }
+        .Unpreset { preset, .. } => {
+            if set.preset(preset).is_none() { fail CliFailure.domain("the set has no preset ${preset}; nothing was changed") }
+            set.presets.retain { row => row.id != preset }
+        }
+        _ => fail CliFailure.domain("this command changes nothing"),
+    }
+    vset_checked(sets, scenes, move set)?
+}
+
+priv fn vset_checked(sets: [freemix.model.VirtualSet], scenes: [freemix.model.Scene], move set: freemix.model.VirtualSet)
+    -> Option<freemix.model.VirtualSet> fails { CliFailure } {
+    let all: Vec<freemix.model.VirtualSet> = []
+    for row in sets { if row.scene != set.scene { all.push(row.clone()) } }
+    all.push(set.clone())
+    freemix.model.validate_virtual_sets(all, scenes) catch { e => fail vset_refused(e) }
+    .Some(move set)
+}
+
+// ---- Output --------------------------------------------------------------
+
+@derive(Eq, Show, std.Json)
+pub struct VirtualSetList {
+    pub revision: u64
+    pub sets: Vec<freemix.model.VirtualSet>
+}
+
+priv fn vset_scene_name(scenes: [freemix.model.Scene], id: freemix.types.SceneId) -> str {
+    for scene in scenes { if scene.id == id { return remote_clean(scene.name) } }
+    "missing"
+}
+
+priv fn vset_line(scenes: [freemix.model.Scene], set: freemix.model.VirtualSet) -> str {
+    let state = if set.enabled { "on" } else { "off" }
+    "scene ${set.scene.value} \"${vset_scene_name(scenes, set.scene)}\" ${state} camera=${set.camera} layers=${set.layers.len()} presets=${set.presets.len()}\n"
+}
+
+priv fn vset_detail(scenes: [freemix.model.Scene], set: freemix.model.VirtualSet) -> str {
+    let out = vset_line(scenes, set)
+    for scene in scenes {
+        if scene.id != set.scene { continue }
+        for layer in scene.layers {
+            let name = remote_clean(layer.name)
+            let .Some(row) = set.layer(layer.id) else {
+                out.push("  layer ${layer.id.value} \"${name}\" in front, not moved by the camera\n")
+                continue
+            }
+            let role = match row.role { .Background => "background", .Talent => "talent", .Foreground => "foreground" }
+            out.push("  layer ${layer.id.value} \"${name}\" role=${role} parallax=${row.parallax}")
+            if row.corners is .Some(c) {
+                out.push(" corners=${c.top_left.x},${c.top_left.y},${c.top_right.x},${c.top_right.y},${c.bottom_right.x},${c.bottom_right.y},${c.bottom_left.x},${c.bottom_left.y}")
+            }
+            if row.reflection is .Some(r) { out.push(" reflection=${r.floor},${r.opacity},${r.fade}") }
+            if row.shadow is .Some(s) { out.push(" shadow=${s.x},${s.y},${s.blur},${s.opacity}") }
+            if row.role is .Talent && layer.key.is_none() && layer.matte.is_none() { out.push(" (no key: shown with the source's own alpha)") }
+            out.push("\n")
+        }
+    }
+    for p in set.presets {
+        let easing: str = match p.easing {
+            .Linear => "linear"
+            .Smooth => "smooth"
+            .Curve { points } => std.text.join(points.map { e => "${e.time}:${e.value}" }, ",")
+        }
+        let mark = if p.id == set.camera { " (camera)" } else { "" }
+        out.push("  preset ${p.id} \"${remote_clean(p.name)}\" x=${p.pose.x} y=${p.pose.y} zoom=${p.pose.zoom} frames=${p.move_frames} easing=${easing}${mark}\n")
+    }
+    out
+}
+
+/// The answer to `list` and `show`, and what a change prints afterwards.
+pub fn virtual_set_text(sets: [freemix.model.VirtualSet], scenes: [freemix.model.Scene], scene: Option<u64>, revision: u64, json: bool)
+    -> str fails { CliFailure } {
+    let chosen: Vec<freemix.model.VirtualSet> = []
+    for set in sets { if scene.is_none() || scene == .Some(set.scene.value) { chosen.push(set.clone()) } }
+    if scene is .Some(id) && chosen.is_empty() { fail CliFailure.domain("scene ${id} has no virtual set") }
+    if json { return "${std.json.encode(VirtualSetList { revision, sets: chosen })}\n" }
+    let out: str = "revision=${revision}\n"
+    if chosen.is_empty() { out.push("No virtual sets.\n") }
+    for set in chosen { out.push(if scene.is_some() { vset_detail(scenes, set) } else { vset_line(scenes, set) }) }
+    out
+}
+
+priv fn virtual_set_help() -> str {
+    let out: str = "  freemix-cli vset <show.freemix> [list | show SCENE] [--json]\n"
+    out.push("  freemix-cli vset <show.freemix> create|remove|on|off SCENE\n")
+    out.push("  freemix-cli vset <show.freemix> layer SCENE LAYER [role=background|talent|foreground] [parallax=0..1000]\n")
+    out.push("      [corners=X,Y,X,Y,X,Y,X,Y|off] [reflection=FLOOR,OPACITY,FADE|off] [shadow=X,Y,BLUR,OPACITY|off]\n")
+    out.push("  freemix-cli vset <show.freemix> preset SCENE ID [name=TEXT] [x=0..1000] [y=0..1000] [zoom=1000..8000] [frames=N]\n")
+    out.push("      [easing=linear|smooth|TIME:VALUE,...]\n")
+    out.push("  freemix-cli vset <show.freemix> unlayer SCENE LAYER | unpreset SCENE ID | camera SCENE ID\n")
+    out.push("  Every change also takes [--expect REVISION] [--key KEY] [--json].\n")
+    out.push("  A set turns a scene's layers into a backdrop, talent and foreground seen by a virtual camera. Keys, crops and\n")
+    out.push("  sources stay on the scene's layers. Values are thousandths; corners go clockwise from the top left, 0 to 10000.\n")
+    out
+}
+
+// ---- Running -------------------------------------------------------------
+
+/// The project after a set was edited or a preset recalled. Everything else
+/// stays as it was saved.
+priv fn virtual_set_project(before: freemix.model.Project, show: freemix.engine.ShowState) -> freemix.model.Project {
+    let next = before.clone()
+    next.virtual_sets = show.virtual_sets.clone()
+    move next
+}
+
+priv fn vset_answer(session: CliSession, call: VirtualSetCli) -> str fails { CliFailure } {
+    let scene = call.action.scene()
+    // A removed set has nothing left to show.
+    if call.action.changes() && scene is .Some(id) &&
+        freemix.model.virtual_set_index(session.show.virtual_sets, freemix.types.SceneId { value: id }).is_none() { scene = .None }
+    virtual_set_text(session.show.virtual_sets, session.show.scenes, scene, session.revision, call.json)?
+}
+
+pub fn run_virtual_set(call: VirtualSetCli) -> CliOutcome needs { std.sys.Fs } fails { CliFailure } {
+    let .Some(number) = call.action.scene() else { return CliOutcome.success(vset_answer(load_session(call.path)?, call)?) }
+    if !call.action.changes() { return CliOutcome.success(vset_answer(load_session(call.path)?, call)?) }
+
+    let writer = begin_local(call.path, false)?
+    defer std.sys.Fs.close_quiet(move writer)
+    let retry: Option<str> = .None
+    let fingerprint: Option<str> = .None
+    if call.key is .Some(key) {
+        retry = .Some("local retry ${freemix.persistence.sha256_text(key)}")
+        fingerprint = .Some("cli-vset-${freemix.persistence.sha256_text(call.change)}")
+    }
+    let session = load_session(call.path, true, retry)?
+    if session.prior is .Some(receipt) {
+        if fingerprint != .Some(receipt.command_id.clone()) { fail CliFailure.domain("this key was used for a different change") }
+        match receipt.outcome {
+            // Later changes may have followed, so this shows what is saved now.
+            .Accepted { .. } => return CliOutcome.success(vset_answer(session, call)?),
+            .Rejected { code, message, .. } => fail CliFailure.domain("${code}: ${message}"),
+        }
+    }
+    if call.expected is .Some(n) && session.revision != n {
+        fail CliFailure.domain("expected revision ${n}, found ${session.revision}; nothing was changed")
+    }
+    let scene = freemix.types.SceneId { value: number }
+    let set = change_virtual_set(session.show.virtual_sets, session.show.scenes, call.action)?
+    // Replacing a set keeps its camera, so choosing one is a command of its own.
+    let command: freemix.engine.EngineCommand =
+        if call.action is .Camera { preset, .. } { .RecallSetCamera { scene, preset, cut: true } } else { .SetVirtualSet { scene, set } }
+    let next = apply_engine_command(call.path, session, command, 0, "virtual_set", retry, fingerprint)?
+    CliOutcome.success(vset_answer(next, call)?)
+}

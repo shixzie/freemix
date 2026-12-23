@@ -1,0 +1,147 @@
+namespace freemix.virtualset
+
+// The camera of a saved set (`freemix.model.VirtualSet`). The engine recalls
+// presets through these functions and the renderer reads the same record, so
+// both agree on every frame. A recall changes the saved set only by naming
+// its preset; the move itself belongs to the running show.
+
+@derive(Copy, Eq, Show)
+pub enum SetCameraError {
+    UnknownSet(u64)
+    UnknownPreset(u32)
+    /// The set does not pass `VirtualSet.validate`.
+    Plan(PlanError)
+}
+
+pub fn SetCameraError.message(e: SetCameraError) -> str {
+    match e {
+        .UnknownSet(scene) => "scene ${scene} has no virtual set"
+        .UnknownPreset(id) => "the virtual set has no camera preset ${id}"
+        .Plan(inner) => inner.message()
+    }
+}
+
+/// The move that a set's camera is making or has finished. A set without one
+/// rests at its saved preset. Keep these with the show, not in the project.
+@derive(Eq, Show)
+pub struct SetCamera {
+    pub scene: freemix.types.SceneId
+    priv motion: CameraMove
+}
+
+pub fn SetCamera.moving_at(c: SetCamera, frame: u64) -> bool { !c.motion.is_complete_at(frame) }
+
+pub fn saved_pose(pose: freemix.model.VirtualSetPose) -> CameraPose fails { PlanError } {
+    CameraPose.new(pose.x.to_u64(), pose.y.to_u64(), pose.zoom.to_u64())?
+}
+
+pub fn saved_easing(easing: freemix.model.VirtualSetEasing) -> EasingCurve fails { PlanError } {
+    match easing {
+        .Linear => EasingCurve.linear()
+        .Smooth => EasingCurve.ease_in_out()
+        .Curve { points } => {
+            let out: Vec<EasingPoint> = []
+            for p in points { out.push(EasingPoint.new(p.time.to_u64(), p.value.to_u64())) }
+            EasingCurve.new(out)?
+        }
+    }
+}
+
+priv fn set_row(sets: [freemix.model.VirtualSet], scene: freemix.types.SceneId) -> u64 fails { SetCameraError } {
+    match freemix.model.virtual_set_index(sets, scene) {
+        .Some(i) => i
+        .None => fail SetCameraError.UnknownSet(scene.value),
+    }
+}
+
+/// Where the camera of `set` is at `frame`.
+pub fn set_camera_at(set: freemix.model.VirtualSet, cameras: [SetCamera], frame: u64) -> CameraState fails { SetCameraError } {
+    for c in cameras {
+        if c.scene == set.scene { return c.motion.state_at(frame) catch { e => fail SetCameraError.Plan(e) } }
+    }
+    let .Some(preset) = set.preset(set.camera) else { fail SetCameraError.UnknownPreset(set.camera) }
+    let pose = saved_pose(preset.pose) catch { e => fail SetCameraError.Plan(e) }
+    pose.state()
+}
+
+priv fn put_camera(mut cameras: Vec<SetCamera>, scene: freemix.types.SceneId, move motion: CameraMove) {
+    cameras.retain { c => c.scene != scene }
+    cameras.push(SetCamera { scene, motion })
+}
+
+/// Sends the camera to a preset from wherever it is at `frame`, also in the
+/// middle of another move. `cut` ignores the preset's own move. The preset is
+/// copied, so editing it later does not disturb the move. A refused recall
+/// changes nothing.
+pub fn recall_set_camera(
+    mut sets: Vec<freemix.model.VirtualSet>, mut cameras: Vec<SetCamera>,
+    scene: freemix.types.SceneId, preset: u32, frame: u64, cut: bool,
+) -> () fails { SetCameraError } {
+    let i = set_row(sets, scene)?
+    let .Some(goal) = sets[i].preset(preset) else { fail SetCameraError.UnknownPreset(preset) }
+    let start = set_camera_at(sets[i], cameras, frame)?
+    let motion = try {
+        CameraMove.new(start.quantized()?, saved_pose(goal.pose)?.state(), frame,
+            if cut { 0 } else { goal.move_frames.to_u64() }, saved_easing(goal.easing)?)?
+    } catch { e => fail SetCameraError.Plan(e) }
+    put_camera(mut cameras, scene, move motion)
+    sets[i].camera = preset
+}
+
+/// Stops a move where it is at `frame`. The saved set still names the preset
+/// the camera was going to, and a restart opens there.
+pub fn hold_set_camera(
+    sets: [freemix.model.VirtualSet], mut cameras: Vec<SetCamera>, scene: freemix.types.SceneId, frame: u64,
+) -> () fails { SetCameraError } {
+    let i = set_row(sets, scene)?
+    let now = set_camera_at(sets[i], cameras, frame)?
+    let here = now.quantized() catch { e => fail SetCameraError.Plan(e) }
+    put_camera(mut cameras, scene, CameraMove.hold(here, frame))
+}
+
+/// Whether the camera has arrived at the saved preset, so that nothing but
+/// the preset decides where it is.
+priv fn camera_rests(set: freemix.model.VirtualSet, camera: SetCamera, frame: u64) -> bool {
+    let .Some(preset) = set.preset(set.camera) else { return false }
+    let .Ok(pose) = (try saved_pose(preset.pose)) else { return false }
+    !camera.moving_at(frame) && camera.motion.to() == pose.state()
+}
+
+/// Installs, replaces or (with `None`) removes the set of `scene`. `scenes`
+/// are the show's. An edit never moves the camera to another preset: the set
+/// keeps the one it was at, unless the edit deletes it. A move in progress or
+/// a held camera goes on undisturbed; a resting one follows its preset. A
+/// refused edit changes nothing.
+pub fn edit_virtual_set(
+    mut sets: Vec<freemix.model.VirtualSet>, mut cameras: Vec<SetCamera>, scenes: [freemix.model.Scene],
+    scene: freemix.types.SceneId, set: Option<freemix.model.VirtualSet>, frame: u64,
+) -> () fails { freemix.model.ModelError } {
+    let at = freemix.model.virtual_set_index(sets, scene)
+    let next: Vec<freemix.model.VirtualSet> = []
+    for row in sets { if row.scene != scene { next.push(row.clone()) } }
+    let keeps = false
+    if set is .Some(given) {
+        if given.scene != scene { fail freemix.model.ModelError.Invalid { field: "virtual_sets.scene", detail: "the set belongs to another scene" } }
+        let row = given.clone()
+        if at is .Some(i) && row.preset(sets[i].camera).is_some() {
+            row.camera = sets[i].camera
+            for c in cameras { if c.scene == scene && !camera_rests(sets[i], c, frame) { keeps = true } }
+        }
+        next.push(move row)
+        next.sort_by { (a: freemix.model.VirtualSet, b: freemix.model.VirtualSet) -> Ordering => a.scene.value.cmp(b.scene.value) }
+    }
+    freemix.model.validate_virtual_sets(next, scenes)?
+    if !keeps { cameras.retain { c => c.scene != scene } }
+    sets = move next
+}
+
+/// The corners of a saved layer as a plane of the set.
+pub fn saved_plane(c: freemix.model.VirtualSetCorners) -> NormalizedPlane {
+    NormalizedPlane.new(NormalizedCorners.new(
+        saved_corner(c.top_left), saved_corner(c.top_right), saved_corner(c.bottom_right), saved_corner(c.bottom_left)))
+}
+
+priv fn saved_corner(p: freemix.model.VirtualSetCorner) -> NormalizedPoint {
+    let unit = freemix.model.VIRTUAL_SET_CORNER_UNIT.to_f32()
+    NormalizedPoint.new(p.x.to_f32() / unit, p.y.to_f32() / unit)
+}

@@ -1,0 +1,99 @@
+namespace freemix.engine
+
+// Virtual sets (IN-021). `ShowState.virtual_sets` is saved with the project.
+// `ShowState.virtual_cameras` holds the moves in progress and is not: after a
+// load every camera rests at the preset its set names.
+//
+// Replacing a set is a project edit with an undo step. Recalling a preset and
+// holding the camera are live operations without one, although a recall also
+// changes which preset the project opens with.
+
+priv fn reject_virtual_set(why: freemix.model.ModelError) -> freemix.command.Rejection {
+    match why {
+        .UnknownLayer { layer, .. } => reject_unknown_layer(freemix.types.LayerId { value: layer }),
+        .TooMany { .. } => rejection_with(.ResourceExhausted, "set", "virtual_set_limit", "the virtual set holds too many layers, effects or presets"),
+        .DuplicateId { .. } | .DuplicateName { .. } =>
+            reject_conflict("set", "duplicate_virtual_set_entry", "a layer, preset number or preset name is repeated"),
+        .Invalid { field: "virtual_sets.scene", .. } =>
+            reject_invalid("set", "scene_mismatch", "the virtual set belongs to another scene"),
+        .Invalid { field: "virtual_sets.camera", .. } =>
+            reject_invalid("set", "unknown_camera_preset", "the set's camera names a preset it does not have"),
+        _ => reject_invalid("set", "invalid_virtual_set", "a virtual set value is out of range"),
+    }
+}
+
+priv fn reject_set_camera(why: freemix.virtualset.SetCameraError) -> freemix.command.Rejection {
+    match why {
+        .UnknownSet(_) => reject_not_found("scene", "no_virtual_set", why.message()),
+        .UnknownPreset(_) => reject_not_found("preset", "unknown_camera_preset", why.message()),
+        .Plan(_) => reject_invalid("set", "invalid_virtual_set", why.message()),
+    }
+}
+
+/// Installs, replaces or (with `None`) removes the set of `scene`. A set that
+/// says what is already so, or removing one that is not there, passes without
+/// an event. The camera stays where it is unless the edit deletes its preset.
+pub fn apply_virtual_set(mut show: ShowState, scene: freemix.types.SceneId, set: Option<freemix.model.VirtualSet>,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let _ = require_scene_index(show, scene)?
+    let sets = show.virtual_sets.clone()
+    let cameras = show.virtual_cameras.clone()
+    let error: Option<freemix.model.ModelError> = try {
+        freemix.virtualset.edit_virtual_set(mut sets, mut cameras, show.scenes, scene, set, show.current_frame)?
+        .None
+    } catch { e => .Some(e) }
+    if error is .Some(e) { return .Err(reject_virtual_set(e)) }
+    if sets == show.virtual_sets { return .Ok(()) }
+    show.virtual_sets = move sets
+    show.virtual_cameras = move cameras
+    events.push(.VirtualSetChanged { scene })
+    .Ok(())
+}
+
+/// Sends the camera to a preset, from wherever it is now. `cut` arrives at once.
+pub fn apply_set_camera_recall(mut show: ShowState, scene: freemix.types.SceneId, preset: u32, cut: bool,
+    mut events: Vec<EngineEvent>) -> Result<(), freemix.command.Rejection> {
+    let _ = require_scene_index(show, scene)?
+    let sets = show.virtual_sets.clone()
+    let cameras = show.virtual_cameras.clone()
+    let error: Option<freemix.virtualset.SetCameraError> = try {
+        freemix.virtualset.recall_set_camera(mut sets, mut cameras, scene, preset, show.current_frame, cut)?
+        .None
+    } catch { e => .Some(e) }
+    if error is .Some(e) { return .Err(reject_set_camera(e)) }
+    show.virtual_sets = move sets
+    show.virtual_cameras = move cameras
+    events.push(.VirtualSetChanged { scene })
+    .Ok(())
+}
+
+/// Stops the camera where it is now.
+pub fn apply_set_camera_hold(mut show: ShowState, scene: freemix.types.SceneId, mut events: Vec<EngineEvent>)
+    -> Result<(), freemix.command.Rejection> {
+    let _ = require_scene_index(show, scene)?
+    let cameras = show.virtual_cameras.clone()
+    let error: Option<freemix.virtualset.SetCameraError> = try {
+        freemix.virtualset.hold_set_camera(show.virtual_sets, mut cameras, scene, show.current_frame)?
+        .None
+    } catch { e => .Some(e) }
+    if error is .Some(e) { return .Err(reject_set_camera(e)) }
+    show.virtual_cameras = move cameras
+    events.push(.VirtualSetChanged { scene })
+    .Ok(())
+}
+
+/// Takes any `SetVirtualSet` for `scene` back. Read it before the edit.
+pub fn virtual_set_inverse(show: ShowState, scene: freemix.types.SceneId) -> EngineCommand {
+    let set: Option<freemix.model.VirtualSet> = .None
+    if freemix.model.virtual_set_index(show.virtual_sets, scene) is .Some(i) { set = .Some(show.virtual_sets[i].clone()) }
+    .SetVirtualSet { scene, set }
+}
+
+/// A set never names a layer that its scene does not have.
+pub fn check_virtual_set_layer(show: ShowState, scene: freemix.types.SceneId, layer: freemix.types.LayerId)
+    -> Result<(), freemix.command.Rejection> {
+    if freemix.model.virtual_set_uses_layer(show.virtual_sets, scene, layer) {
+        return .Err(reject_conflict("layer", "layer_in_virtual_set", "take the layer out of the virtual set first"))
+    }
+    .Ok(())
+}

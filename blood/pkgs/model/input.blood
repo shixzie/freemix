@@ -608,6 +608,8 @@ pub struct TitleInput {
     pub template_uri: str = ""
     pub field_revision: u64 = 0
     pub fields: Vec<TitleFieldEntry> = []
+    /// Absent while the input plays its template's animation.
+    @std.Json(omit_empty: true) pub animation: Option<SavedTitleAnimation> = .None
 }
 
 @derive(Copy, Eq, Show, std.Json)

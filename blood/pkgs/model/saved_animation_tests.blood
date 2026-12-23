@@ -1,0 +1,87 @@
+namespace freemix.model
+
+priv fn an_key(time_ms: u64, value: i64) -> SavedTitleKeyframe { SavedTitleKeyframe { time_ms, value, easing: .BackOut } }
+
+priv fn an_track(element: u64, property: SavedTitleProperty, keys: Vec<(u64, i64)>) -> SavedTitleTrack {
+    SavedTitleTrack { element: SavedTitleElement { value: element }, property, keyframes: keys.map { k => an_key(k.0, k.1) } }
+}
+
+priv fn an_title(tracks: Vec<SavedTitleTrack>) -> SavedTitleAnimation {
+    SavedTitleAnimation { in_duration_ms: 500, out_duration_ms: 250, stagger_ms: 40, tracks: tracks.clone() }
+}
+
+priv fn an_ok(animation: SavedTitleAnimation) -> bool { (try animation.validate()).is_ok() }
+
+priv fn an_project(animation: Option<SavedTitleAnimation>) -> Project fails { ModelError } {
+    let p = Project {}
+    p.add_input(Input { id: freemix.types.InputId { value: 1 }, name: "Color" })?
+    p.add_input(Input { id: freemix.types.InputId { value: 2 }, name: "Lower",
+        kind: .Title { title: TitleInput { template_uri: "asset://lower.fmtitle", animation: animation.clone() } } })?
+    move p
+}
+
+test "saved animation: a project keeps inherit, an empty override and a full one apart" {
+    let none: Vec<SavedTitleTrack> = []
+    let still = SavedTitleAnimation { in_duration_ms: 0, out_duration_ms: 0, stagger_ms: 0, tracks: none }
+    let full = an_title([an_track(4, .Scale, [(0, 0), (500, 10_000)]), an_track(4, .Opacity, [(0, -1)])])
+    let texts: Vec<str> = []
+    let cases: Vec<Option<SavedTitleAnimation>> = [.None, .Some(still), .Some(full)]
+    for own in cases {
+        let p = an_project(own)?
+        assert validate_project(p).is_valid()
+        let text = std.json.encode(p)
+        let back = std.json.decode<Project>(text)?
+        assert back == p && std.json.encode(back) == text
+        assert !texts.contains(text)
+        texts.push(text)
+        let row = std.json.encode(p.inputs[1])
+        assert row.contains("\"animation\"") == own.is_some()
+    }
+}
+
+test "saved animation: bounds, order and duplicates of a title's own animation" {
+    assert an_ok(an_title([an_track(1, .OffsetX, [(0, -2_147_483_648), (3_600_000, 2_147_483_647)])]))
+    let bad: Vec<SavedTitleAnimation> = [
+        an_title([an_track(0, .OffsetX, [(0, 1)])]),
+        an_title([an_track(1, .OffsetX, [])]),
+        an_title([an_track(1, .OffsetX, [(5, 1), (5, 2)])]),
+        an_title([an_track(1, .OffsetX, [(6, 1), (5, 2)])]),
+        an_title([an_track(1, .OffsetX, [(3_600_001, 1)])]),
+        an_title([an_track(1, .OffsetX, [(0, 2_147_483_648)])]),
+        an_title([an_track(1, .OffsetX, [(0, 1)]), an_track(1, .OffsetX, [(1, 1)])]),
+        SavedTitleAnimation { stagger_ms: 3_600_001, ..an_title([]) },
+        SavedTitleAnimation { in_duration_ms: 3_600_001, ..an_title([]) },
+    ]
+    for animation in bad {
+        assert !an_ok(animation)
+        let report = validate_project(an_project(.Some(animation.clone()))?)
+        assert report.errors.len() == 1 && report.errors[0].entity == .Some(.Input { id: 2 })
+    }
+}
+
+test "saved animation: key and track counts are held for titles and scenes" {
+    let keys: Vec<(u64, i64)> = []
+    for i in 0..MAX_SAVED_TRACK_KEYS { keys.push((i, 0)) }
+    let tracks: Vec<SavedTitleTrack> = []
+    for i in 0..4u64 { tracks.push(an_track(i + 1, .Scale, keys)) }
+    assert an_ok(an_title(tracks))
+    tracks.push(an_track(9, .Scale, [(0, 0)]))
+    assert !an_ok(an_title(tracks))
+    keys.push((MAX_SAVED_TRACK_KEYS, 0))
+    assert !an_ok(an_title([an_track(1, .Scale, keys)]))
+
+    let scene = SceneAnimation {}
+    for i in 0..MAX_SAVED_ANIMATION_TRACKS {
+        scene.tracks.push(LayerAnimationTrack { layer: freemix.types.LayerId { value: i + 1 }, property: "x",
+            keyframes: [AnimationKeyframe { frame: MAX_SAVED_ANIMATION_FRAME }] })
+    }
+    assert (try scene.check_limits()).is_ok()
+    let more = scene.clone()
+    more.tracks.push(LayerAnimationTrack { keyframes: [AnimationKeyframe {}] })
+    assert (try more.check_limits()).is_err()
+    let twice = SceneAnimation { tracks: [scene.tracks[0].clone(), scene.tracks[0].clone()] }
+    assert (try twice.check_limits()).is_err()
+    let late = SceneAnimation { tracks: [scene.tracks[0].clone()] }
+    late.tracks[0].keyframes[0].frame += 1
+    assert (try late.check_limits()).is_err()
+}
