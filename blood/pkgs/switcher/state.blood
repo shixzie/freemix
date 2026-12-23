@@ -12,6 +12,9 @@ pub struct MixState {
     pub transition: Option<TransitionRun>
     pub t_bar: Option<TBarState>
     pub fade_to_black: FadeToBlackController
+    /// Secondary keys can read a whole upstream mix. Main's rich channels
+    /// (queues, placement and routing) stay in SwitcherState.overlays.
+    pub keys: [Option<MixOverlay>; 8] = [.None; 8]
 }
 
 pub fn MixState.new(number: u8, config: MixConfig) -> MixState {
@@ -243,8 +246,7 @@ pub fn MixSource.visual_program(mix: MixState) -> MixSource {
     mix.program
 }
 
-/// Whether `mix` is referenced by another mix's Program, Preview, running
-/// automatic transition endpoints, or manual T-bar endpoints.
+/// Count every live edge, including keys that are still fading out.
 pub fn mix_referenced_by(state: SwitcherState, target: u8) -> Option<u8> {
     for mix in state.mixes {
         if mix.number != target && mix_references_mix(mix, target) {
@@ -256,6 +258,9 @@ pub fn mix_referenced_by(state: SwitcherState, target: u8) -> Option<u8> {
 
 pub fn mix_references_mix(mix: MixState, target: u8) -> bool {
     if source_references_mix(mix.program, target) { return true }
+    for key in mix.keys {
+        if key is .Some(layer) && layer.source == .Mix(target) { return true }
+    }
     match mix.preview {
         .Some(source) if source_references_mix(source, target) => return true,
         _ => {},
@@ -283,7 +288,7 @@ pub fn source_references_mix(source: MixSource, target: u8) -> bool {
 }
 
 /// Whether following mix references from `from` reaches `target`. References
-/// include Program, Preview, transition endpoints, and T-bar endpoints.
+/// include Program, Preview, overlays, transition endpoints, and T-bar endpoints.
 pub fn mix_reaches(state: SwitcherState, from: u8, target: u8) -> bool {
     let stack: Vec<u8> = [from]
     let visited: Vec<u8> = []
@@ -303,9 +308,6 @@ pub fn mix_reaches(state: SwitcherState, from: u8, target: u8) -> bool {
         match mix_index(state, current) {
             .Some(index) => {
                 let mix = state.mixes[index]
-                if source_references_mix(mix.program, mix.number) {
-                    stack.push(mix.number)
-                }
                 let refs: Vec<u8> = []
                 collect_mix_refs(mix, mut refs)
                 for number in refs {
@@ -320,6 +322,9 @@ pub fn mix_reaches(state: SwitcherState, from: u8, target: u8) -> bool {
 
 fn collect_mix_refs(mix: MixState, mut out: Vec<u8>) {
     push_source_mix(mix.program, mut out)
+    for key in mix.keys {
+        if key is .Some(layer) { push_source_mix(layer.source, mut out) }
+    }
     match mix.preview {
         .Some(source) => push_source_mix(source, mut out),
         .None => {},
@@ -422,6 +427,11 @@ pub fn output_reaches(state: SwitcherState, start: u8, target: u8) -> bool {
 pub fn input_usage_of(state: SwitcherState, input: freemix.types.InputId) -> Option<InputUsage> {
     for mix in state.mixes {
         if mix.program == .Input(input) { return .Some(.Program) }
+        for i in 0..mix.keys.len() {
+            if mix.keys[i] is .Some(layer) && layer.source == .Input(input) {
+                return .Some(.Overlay((i + 1).to_u8()))
+            }
+        }
         match mix.preview {
             .Some(.Input(id)) if id == input => return .Some(.Preview),
             _ => {},
@@ -536,6 +546,14 @@ pub fn invariant_violations(state: SwitcherState) -> Vec<InvariantViolation> {
         }
         if !mix.program.is_known(state) {
             broken.push(.UnknownProgramSource)
+        }
+        for key in mix.keys {
+            let .Some(layer) = key else { continue }
+            if mix.number == 1 || !layer.source.is_known(state) { broken.push(.OverlayUnknownInput) }
+            if layer.fade is .Some(f) && (f.duration_frames == 0 ||
+                f.duration_frames > MAX_OVERLAY_TRANSITION_DURATION_FRAMES || f.elapsed_frames >= f.duration_frames) {
+                broken.push(.OverlayInvalidDuration)
+            }
         }
         match mix.preview {
             .Some(source) => {

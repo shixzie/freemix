@@ -501,6 +501,7 @@ pub enum SwitcherEvent {
     FadeToBlackPositionChanged { mix: u8, position: u16 }
     FadeToBlackCompleted { mix: u8, active: bool }
     FadeToBlackCurveChanged { curve: freemix.types.FadeToBlackCurve }
+    MixOverlayChanged { mix: u8, channel: u8, source: Option<MixSource>, opacity: u8 }
     OverlayTaken { channel: u8, source: freemix.types.InputId }
     OverlayUpdated { channel: u8, source: freemix.types.InputId }
     OverlayTurnedOff { channel: u8 }
@@ -557,6 +558,7 @@ pub enum SwitcherCommand {
     SetFadeToBlackCurve { curve: freemix.types.FadeToBlackCurve }
     SetOutputOnly { mix: u8 }
     EnablePreview { mix: u8, preview: MixSource }
+    SetMixOverlay { mix: u8, channel: u8, source: Option<MixSource>, duration_frames: u32 }
     TakeOverlay { channel: u8, source: freemix.types.InputId }
     RequestOverlayTake { channel: u8, source: freemix.types.InputId }
     UpdateOverlay { channel: u8, source: freemix.types.InputId }

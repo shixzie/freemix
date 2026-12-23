@@ -782,6 +782,20 @@ fn apply_command(mut state: SwitcherState, cmd: SwitcherCommand) -> Result<Vec<S
             state.fade_to_black_curve = fade_curve_code(curve)
             .Ok([SwitcherEvent.FadeToBlackCurveChanged { curve: curve.clone() }])
         }
+        .SetMixOverlay { mix, channel, source, duration_frames } => {
+            if mix == 1 { return .Err(Refusal.InvalidMix { mix }) }
+            let index = require_mix_index(state, mix)?
+            let slot = require_channel_index(state, channel)?
+            if duration_frames > MAX_OVERLAY_TRANSITION_DURATION_FRAMES {
+                return .Err(Refusal.InvalidOverlayTransitionDuration {
+                    duration_frames, maximum: MAX_OVERLAY_TRANSITION_DURATION_FRAMES,
+                })
+            }
+            if source is .Some(upstream) { validate_mix_route(state, mix, upstream)? }
+            let layer = mix_key(state.mixes[index].keys[slot], source, duration_frames)
+            state.mixes[index].keys[slot] = layer
+            .Ok([mix_key_event(mix, channel, layer)])
+        }
         .TakeOverlay { channel, source } => {
             let index = require_channel_index(state, channel)?
             require_input(state, source)?
@@ -1110,6 +1124,7 @@ fn config_uses_mix(config: LogicalOutputConfig, mix: u8) -> bool {
 fn tick(mut state: SwitcherState) -> Result<Vec<SwitcherEvent>, Refusal> {
     let events: Vec<SwitcherEvent> = []
     for i in 0..state.mixes.len() {
+        if state.mixes[i].number != 1 { advance_mix_keys(mut state.mixes[i], mut events) }
         match state.mixes[i].t_bar {
             .Some(t_bar) => {
                 let updated = t_bar

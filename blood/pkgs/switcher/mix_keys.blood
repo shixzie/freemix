@@ -1,0 +1,52 @@
+namespace freemix.switcher
+
+/// One secondary downstream key. A running fade keeps its source in the
+/// routing graph until the last frame, including during a reversal.
+@derive(Copy, Eq, Hash, Show)
+pub struct MixOverlay {
+    pub source: MixSource
+    pub opacity: u8
+    pub fade: Option<AutomaticOverlayTransition> = .None
+}
+
+priv fn mix_key(old: Option<MixOverlay>, source: Option<MixSource>, frames: u32) -> Option<MixOverlay> {
+    let from = if old is .Some(layer) { layer.opacity } else { 0u8 }
+    let target = if source.is_some() { 255u8 } else { 0u8 }
+    if frames == 0 || from == target {
+        if source is .Some(on) { return .Some(MixOverlay { source: on, opacity: 255 }) }
+        return .None
+    }
+    let next = match source {
+        .Some(on) => on,
+        .None => if old is .Some(last) { last.source } else { return .None },
+    }
+    .Some(MixOverlay {
+        source: next, opacity: from,
+        fade: .Some(AutomaticOverlayTransition {
+            start_opacity: from, target_opacity: target, target_active: source.is_some(),
+            duration_frames: frames, elapsed_frames: 0, hold: false, motion: .None,
+        }),
+    })
+}
+
+priv fn mix_key_event(mix: u8, channel: u8, layer: Option<MixOverlay>) -> SwitcherEvent {
+    match layer {
+        .Some(k) => .MixOverlayChanged { mix, channel, source: .Some(k.source), opacity: k.opacity },
+        .None => .MixOverlayChanged { mix, channel, source: .None, opacity: 0 },
+    }
+}
+
+priv fn advance_mix_keys(mut mix: MixState, mut events: Vec<SwitcherEvent>) {
+    for i in 0..mix.keys.len() {
+        let .Some(layer) = mix.keys[i] else { continue }
+        let .Some(f) = layer.fade else { continue }
+        f.elapsed_frames += 1
+        let opacity = f.opacity_at(f.elapsed_frames)
+        let done = f.elapsed_frames == f.duration_frames
+        let next: Option<MixOverlay> = if done && !f.target_active { .None } else {
+            .Some(MixOverlay { source: layer.source, opacity, fade: if done { .None } else { .Some(f) } })
+        }
+        mix.keys[i] = next
+        if done || opacity != layer.opacity { events.push(mix_key_event(mix.number, (i + 1).to_u8(), next)) }
+    }
+}

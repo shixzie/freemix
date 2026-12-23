@@ -1,0 +1,48 @@
+namespace freemix.switcher
+
+test "secondary keys: each bank fades independently, reverses from the displayed opacity and releases its source" {
+    let initial = with_secondary_mixes()
+    let extra = step(initial, .AddInput { input: input(5) })
+    let start = step(extra.state, .SetMixOverlay { mix: 2, channel: 8, source: .Some(.Input(input(5))), duration_frames: 4 })
+    assert start.accepted() && clean(start.state)
+    assert start.state.mixes[1].keys[7] is .Some(key) && key.opacity == 0
+    let other = step(start.state, .SetMixOverlay { mix: 3, channel: 8, source: .Some(.Input(input(1))), duration_frames: 0 })
+    assert other.accepted()
+    let first = step(other.state, .Tick)
+    let second = step(first.state, .Tick)
+    assert first.state.mixes[1].keys[7] is .Some(key) && key.opacity == 63
+    assert second.state.mixes[1].keys[7] is .Some(key) && key.opacity == 127
+    let off = step(second.state, .SetMixOverlay { mix: 2, channel: 8, source: .None, duration_frames: 2 })
+    let leaving = step(off.state, .Tick)
+    assert leaving.state.mixes[1].keys[7] is .Some(key) && key.opacity == 64
+    assert refused_with(step(leaving.state, .RemoveInput { input: input(5) }),
+        .InputInUse { input: input(5), usage: .Overlay(8) })
+    let end = step(leaving.state, .Tick)
+    assert end.state.mixes[1].keys[7].is_none() && end.state.overlays == initial.overlays && clean(end.state)
+    assert end.state.mixes[2].keys[7] is .Some(key) && key.opacity == 255 && key.source == .Input(input(1))
+    assert step(end.state, .RemoveInput { input: input(5) }).accepted()
+}
+
+test "secondary keys: refusals are atomic and graph checks include every overlay edge" {
+    let state = with_secondary_mixes()
+    let upstream = step(state, .AddMix { mix: 4, config: .OutputOnly { program: .Input(input(1)) } })
+    let live = step(upstream.state, .SetMixOverlay { mix: 2, channel: 2, source: .Some(.Mix(4)), duration_frames: 0 })
+    assert live.accepted() && clean(live.state) && mix_reaches(live.state, 3, 4)
+    for cmd in [
+        SwitcherCommand.SetMixOverlay { mix: 4, channel: 1, source: .Some(.Mix(3)), duration_frames: 1 },
+        .SetMixOverlay { mix: 4, channel: 1, source: .Some(.Mix(4)), duration_frames: 1 },
+        .SetMixOverlay { mix: 3, channel: 1, source: .Some(.Mix(5)), duration_frames: 1 },
+        .SetMixOverlay { mix: 4, channel: 0, source: .None, duration_frames: 0 },
+        .SetMixOverlay { mix: 2, channel: 9, source: .None, duration_frames: 0 },
+        .SetMixOverlay { mix: 1, channel: 1, source: .None, duration_frames: 0 },
+        .SetMixOverlay { mix: 2, channel: 2, source: .None, duration_frames: 3601 },
+        .SetMixOverlay { mix: 4, channel: 1, source: .Some(.Input(input(999))), duration_frames: 0 },
+        .CutTo { mix: 4, source: .Mix(3) },
+        .RemoveMix { mix: 4 },
+    ] {
+        let refused = step(live.state, cmd)
+        assert !refused.accepted() && refused.state == live.state
+    }
+    let clear = step(live.state, .SetMixOverlay { mix: 2, channel: 2, source: .None, duration_frames: 0 })
+    assert step(clear.state, .RemoveMix { mix: 4 }).accepted()
+}
