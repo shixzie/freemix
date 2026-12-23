@@ -1,0 +1,49 @@
+namespace freemix.live_video
+
+// Labels the bitmap face cannot spell are shaped with the project's own title
+// faces. The compositor stays free of fonts: it receives finished strips.
+
+/// Text height for a wall whose shortest cell is `height` pixels. The smallest
+/// is as tall as the bitmap label's background.
+priv fn wall_label_size(height: u64) -> u32 {
+    std.num.max(11u64, std.num.min(16u64, height / 18)).to_u32()
+}
+
+priv fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128 { return false } }
+    true
+}
+
+/// Strips for the cells that need one. ASCII labels always keep the bitmap
+/// face, as does any label it can spell but the project's faces cannot.
+/// Work is bounded by the 16 cells of a wall and the painter's own limits.
+priv fn wall_label_rasters(
+    assets: freemix.titles.TitleAssets, plan: freemix.compositor.MultiviewPlan, state: freemix.compositor.MultiviewOverlayState,
+) -> Vec<freemix.compositor.WallLabelRaster> {
+    let out: Vec<freemix.compositor.WallLabelRaster> = []
+    if !plan.overlays.labels || plan.cells.is_empty() { return out }
+    let shortest = plan.cells[0].cell.height
+    for cell in plan.cells { shortest = std.num.min(shortest, cell.cell.height) }
+    // Made for the first label that needs it; most walls have none.
+    let painters: Vec<freemix.titles.WallLabelPainter> = []
+    for cell in plan.cells {
+        if cell.cell.width < 16 || cell.cell.height < 12 { continue }
+        let .Some(label) = state.labels.lookup(cell.source) else { continue }
+        if is_ascii(label) { continue }
+        // The strip starts 13 pixels in and stops short of the tally border,
+        // or of the meter bars when this cell has them.
+        let metered = plan.overlays.meters && plan.audio_meters.contains(cell.source)
+        let taken: u64 = if metered { 25 } else { 15 }
+        if cell.cell.width <= taken + 8 { continue }
+        if painters.is_empty() {
+            let .Some(made) = freemix.titles.WallLabelPainter.new(assets, wall_label_size(shortest)) else { return out }
+            painters.push(move made)
+        }
+        let mask = painters[0].draw(assets, label, cell.cell.width - taken)
+        if mask.missing > 0 && freemix.compositor.wall_label_built_in(label) { continue }
+        if freemix.compositor.WallLabelRaster.new(cell.source, mask.width, mask.height, mask.coverage.clone()) is .Some(strip) {
+            out.push(strip)
+        }
+    }
+    out
+}

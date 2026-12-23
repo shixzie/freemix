@@ -359,7 +359,9 @@ priv fn multiview_on(
         }
     }
     cache.diagnostics = diagnostics
-    freemix.compositor.draw_multiview_overlays(plan, overlay_state(cache.mixes, c, show, plan, main, clock, audio), mut out.data)
+    let state = overlay_state(cache.mixes, c, show, plan, main, clock, audio)
+    let labels = wall_label_rasters(cache.assets, plan, state)
+    freemix.compositor.draw_multiview_overlays_with(plan, state, labels, mut out.data)
     out.keyframe = true
     MultiviewPicture { frame: move out, failures: move failures }
 }

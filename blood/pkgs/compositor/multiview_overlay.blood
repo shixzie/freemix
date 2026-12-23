@@ -1,7 +1,7 @@
 namespace freemix.compositor
 
 // ---------------------------------------------------------------------------
-// Deterministic multiview overlays: built-in 5x7 bitmap labels, UMD colour
+// Deterministic multiview overlays: 5x7 bitmap or pre-drawn labels, UMD colour
 // boxes, Program/Preview tally borders, stereo audio meters with peak hold,
 // and a top-right clock (port of multiview_overlay.rs plus peak markers).
 // ---------------------------------------------------------------------------
@@ -180,8 +180,7 @@ fn overlay_fill(
     }
 }
 
-fn text_width(text: str, limit: u64) -> u64 {
-    let count = if text.len() < limit { text.len() } else { limit }
+fn cells_width(count: u64) -> u64 {
     if count == 0u64 { 0u64 } else { count * GLYPH_ADVANCE - 1u64 }
 }
 
@@ -192,12 +191,11 @@ fn draw_text(
     clip: OverlayRect,
     x: u64,
     y: u64,
-    text: str,
-    limit: u64,
+    cells: [LabelCell],
     foreground: Rgba8,
     background: Option<Rgba8>,
 ) {
-    let width = text_width(text, limit)
+    let width = cells_width(cells.len())
     if width == 0u64 { return }
     match background {
         .Some(bg) => overlay_fill(
@@ -213,33 +211,29 @@ fn draw_text(
         ),
         .None => ()
     }
-    let count = if text.len() < limit { text.len() } else { limit }
-    let index: u64 = 0u64
-    while index < count {
-        let ch = text.byte(index)
+    for index in 0..cells.len() {
         let origin_x = x + index * GLYPH_ADVANCE
-        let rows = glyph_rows(ch)
-        let row_index: u64 = 0u64
-        while row_index < 7u64 {
-            let bits = rows[row_index]
-            let column: u64 = 0u64
-            while column < GLYPH_WIDTH {
-                let mask = 1u8 << (GLYPH_WIDTH - 1u64 - column).to_u8()
-                if (bits & mask) != 0u8 {
-                    overlay_blend(
-                        mut data,
-                        canvas_width,
-                        clip,
-                        origin_x + column,
-                        y + row_index,
-                        foreground,
-                    )
-                }
-                column += 1u64
-            }
-            row_index += 1u64
+        // The marks' rows are the background's padding, which a cell too short
+        // for padding does not have.
+        if y >= 2u64 {
+            for i in 0..2 { draw_glyph_row(mut data, canvas_width, canvas_height, clip, origin_x, y - 2u64 + i, cells[index].above[i], foreground) }
         }
-        index += 1u64
+        for i in 0..GLYPH_HEIGHT {
+            draw_glyph_row(mut data, canvas_width, canvas_height, clip, origin_x, y + i, cells[index].rows[i], foreground)
+        }
+        for i in 0..2 {
+            draw_glyph_row(mut data, canvas_width, canvas_height, clip, origin_x, y + GLYPH_HEIGHT + i, cells[index].below[i], foreground)
+        }
+    }
+}
+
+fn draw_glyph_row(
+    mut data: [u8], canvas_width: u64, canvas_height: u64, clip: OverlayRect, x: u64, y: u64, bits: u8, color: Rgba8,
+) {
+    if bits == 0u8 || y >= canvas_height { return }
+    for column in 0..GLYPH_WIDTH {
+        let mask = 1u8 << (GLYPH_WIDTH - 1u64 - column).to_u8()
+        if (bits & mask) != 0u8 { overlay_blend(mut data, canvas_width, clip, x + column, y, color) }
     }
 }
 
@@ -251,13 +245,21 @@ fn draw_label(
     clip: OverlayRect,
     label: str,
     umd_color: Rgba8,
+    rasters: [WallLabelRaster],
+    raster: Option<u64>,
 ) {
     let x = if cell.width > 8u64 { cell.x + 4u64 } else { cell.x }
     let y = if cell.height > 8u64 { cell.y + 4u64 } else { cell.y }
     let has_box = cell.width >= 16u64 && cell.height >= 12u64
     if has_box {
         // UMD colour box (red Program / green Preview / blue input) left of text.
-        let width = text_width(label, MAX_MULTIVIEW_LABEL_CHARS)
+        let cells: Vec<LabelCell> = if raster is .None { label_cells(label, MAX_MULTIVIEW_LABEL_CHARS) } else { [] }
+        let width = cells_width(cells.len())
+        let height = GLYPH_HEIGHT + 4u64
+        if raster is .Some(i) {
+            width = rasters[i].width - 2u64
+            height = std.num.max(height, rasters[i].height)
+        }
         overlay_fill(
             mut data,
             canvas_width,
@@ -266,10 +268,15 @@ fn draw_label(
             if x >= 2u64 { x - 2u64 } else { 0u64 },
             if y >= 2u64 { y - 2u64 } else { 0u64 },
             width + 18u64,
-            GLYPH_HEIGHT + 4u64,
+            height,
             OVERLAY_LABEL_BACKGROUND,
         )
         overlay_fill(mut data, canvas_width, canvas_height, clip, x, y, 7u64, 7u64, umd_color)
+        if raster is .Some(i) {
+            // Its clear border sits in the gap after the colour box.
+            draw_wall_raster(mut data, canvas_width, canvas_height, clip, x + 9u64, y - 2u64, rasters[i])
+            return
+        }
         draw_text(
             mut data,
             canvas_width,
@@ -277,8 +284,7 @@ fn draw_label(
             clip,
             x + 10u64,
             y,
-            label,
-            MAX_MULTIVIEW_LABEL_CHARS,
+            cells,
             OVERLAY_WHITE,
             .None,
         )
@@ -290,8 +296,7 @@ fn draw_label(
             clip,
             x,
             y,
-            label,
-            MAX_MULTIVIEW_LABEL_CHARS,
+            label_cells(label, MAX_MULTIVIEW_LABEL_CHARS),
             OVERLAY_WHITE,
             .Some(OVERLAY_LABEL_BACKGROUND),
         )
@@ -381,7 +386,8 @@ fn draw_clock(
     canvas_height: u64,
     clock: str,
 ) {
-    let width = text_width(clock, MAX_MULTIVIEW_CLOCK_CHARS)
+    let cells = label_cells(clock, MAX_MULTIVIEW_CLOCK_CHARS)
+    let width = cells_width(cells.len())
     if width == 0u64 { return }
     let x = if canvas_width >= width + 8u64 { canvas_width - width - 8u64 } else { 0u64 }
     let y = if canvas_height > 8u64 { 4u64 } else { 0u64 }
@@ -393,8 +399,7 @@ fn draw_clock(
         canvas_rect,
         x,
         y,
-        clock,
-        MAX_MULTIVIEW_CLOCK_CHARS,
+        cells,
         OVERLAY_WHITE,
         .Some(OVERLAY_LABEL_BACKGROUND),
     )
@@ -422,6 +427,19 @@ pub fn draw_multiview_overlays(
     state: MultiviewOverlayState,
     mut data: [u8],
 ) {
+    let none: Vec<WallLabelRaster> = []
+    draw_multiview_overlays_with(plan, state, none, mut data)
+}
+
+/// As `draw_multiview_overlays`, but a source listed in `rasters` shows that
+/// strip instead of its bitmap label. Cells too small for a colour box keep
+/// the bitmap.
+pub fn draw_multiview_overlays_with(
+    plan: MultiviewPlan,
+    state: MultiviewOverlayState,
+    rasters: [WallLabelRaster],
+    mut data: [u8],
+) {
     let width = plan.width
     let height = plan.height
     let overlays = plan.overlays
@@ -441,7 +459,9 @@ pub fn draw_multiview_overlays(
                         .Preview => TALLY_PREVIEW_COLOR,
                         .Off => UMD_INPUT_COLOR,
                     }
-                    draw_label(mut data, width, height, cell, clip, label, umd_color)
+                    let found: Option<u64> = .None
+                    for r in 0..rasters.len() { if rasters[r].source == source { found = .Some(r) } }
+                    draw_label(mut data, width, height, cell, clip, label, umd_color, rasters, found)
                 }
                 .None => ()
             }

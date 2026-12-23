@@ -1,0 +1,176 @@
+namespace freemix.titles
+
+// One-line labels for multiview cells, shaped like title text but returned as
+// a bare coverage strip, so the compositor needs no knowledge of fonts.
+
+/// Characters kept from one label before it is shortened with an ellipsis.
+pub const MAX_WALL_LABEL_CLUSTERS: u64 = 64
+/// Combining marks kept on one character of a label.
+const MAX_WALL_LABEL_MARKS: u64 = 4
+/// Scalars read from one label, however many of them never draw.
+const MAX_WALL_LABEL_SCALARS: u64 = 512
+pub const MAX_WALL_LABEL_WIDTH: u64 = 1_024
+/// Transparent pixels around the text, for ink that overhangs its box.
+pub const WALL_LABEL_PAD: u64 = 1
+
+/// Coverage of one label. The text starts `WALL_LABEL_PAD` pixels in from the
+/// left and from the top.
+pub struct WallLabelMask {
+    pub width: u64
+    pub height: u64
+    pub coverage: Vec<u8>
+    /// Characters no supplied face could draw; each shows as `?`.
+    pub missing: u64
+    pub shortened: bool
+}
+
+/// Draws labels at one size, keeping each glyph's mask for the next label.
+/// Use it with the asset set it was made from.
+pub struct WallLabelPainter {
+    metrics: TextMetrics
+    faces: Vec<u64>
+    masks: Map<u64, GlyphMask>
+}
+
+/// `None` when the project supplies no face. Every supplied face is tried,
+/// nearest to regular weight first; `size_px` spans ascent to descent.
+pub fn WallLabelPainter.new(assets: TitleAssets, size_px: u32) -> Option<WallLabelPainter> {
+    if assets.fonts.is_empty() { return .None }
+    let ranked = assets.face_order(.None, TextStyle { weight: .Regular, ..TextStyle.default() })
+    // The bitmap face comes last: it only fills in what no real face has.
+    let faces: Vec<u64> = []
+    for face in ranked { if face != BUILTIN_FACE { faces.push(face) } }
+    faces.push(BUILTIN_FACE)
+    let size = std.num.max(8u32, std.num.min(32u32, size_px))
+    .Some(WallLabelPainter { metrics: TextMetrics.new(size), faces, masks: Map.new() })
+}
+
+/// The part of a label worth shaping, and whether anything was left out.
+fn wall_label_text(text: str) -> (str, bool) {
+    let out: str = ""
+    let clusters: u64 = 0
+    let marks: u64 = 0
+    let scanned: u64 = 0
+    for ch: u32 in text.chars() {
+        if scanned >= MAX_WALL_LABEL_SCALARS { return (out, true) }
+        scanned += 1
+        if is_invisible(ch) { continue }
+        if mark_class(ch) is .Some(_) {
+            marks += 1
+            if marks > MAX_WALL_LABEL_MARKS { continue }
+        } else if !is_layout_control(ch) {
+            if clusters >= MAX_WALL_LABEL_CLUSTERS { return (out, true) }
+            clusters += 1
+            marks = 0
+        }
+        let b = std.bytes.Bytes.new()
+        let _ = b.push_scalar(if is_line_separator(ch) { 32u32 } else { ch })
+        out.push(b.to_str() catch { _ => "" })
+    }
+    (out, false)
+}
+
+fn WallLabelPainter.sizes(p: WallLabelPainter, assets: TitleAssets, glyphs: [ShapedGlyph]) -> Vec<GlyphPixels> {
+    let pixels = size_glyphs(assets, glyphs, p.metrics)
+    // Bitmap letters fill their advance, so space them by one dot.
+    for i in 0..glyphs.len() {
+        if glyphs[i].face == BUILTIN_FACE && pixels[i].advance > 0 {
+            pixels[i].advance += glyph_scale(p.metrics).to_u64() * (if glyphs[i].dots { 3 } else { 1 })
+        }
+    }
+    pixels
+}
+
+/// Draws `text` on one line at most `max_width` pixels wide, padding included.
+/// Text that does not fit loses whole characters from its end, in reading
+/// order, and gains an ellipsis.
+pub fn WallLabelPainter.draw(mut p: WallLabelPainter, assets: TitleAssets, text: str, max_width: u64) -> WallLabelMask {
+    let pad = WALL_LABEL_PAD
+    let height = p.metrics.font_size_px.to_u64() + 2 * pad
+    let limit = std.num.min(max_width, MAX_WALL_LABEL_WIDTH)
+    let room: i64 = if limit > 2 * pad { (limit - 2 * pad).to_i64() } else { 0 }
+    let (kept, cut) = wall_label_text(text)
+    let shaped = shape_text(assets, p.faces, kept, "…")
+    let missing: u64 = 0
+    for i in 0..shaped.glyphs.len() {
+        let g = shaped.glyphs[i]
+        if g.missing == 0 { continue }
+        if i < shaped.text_len { missing += 1 }
+        if g.mark || g.glyph != 0 { continue }
+        // A face's own missing glyph is often blank; show something instead.
+        let dots = g.ch == 0x2026
+        shaped.glyphs[i] = ShapedGlyph { face: BUILTIN_FACE, glyph: if dots { 46 } else { 63 }, dots, kern: 0, ..g }
+    }
+    let pixels = p.sizes(assets, shaped.glyphs)
+    let total: i64 = 0
+    let tail: i64 = 0
+    for i in 0..shaped.glyphs.len() {
+        let width = pixels[i].advance.to_i64() + pixels[i].kern
+        if i < shaped.text_len { total += width } else { tail += width }
+    }
+    let shortened = cut || total > room
+    let line: Vec<ShapedGlyph> = []
+    if shortened {
+        let end: u64 = 0
+        let pen: i64 = 0
+        for i in 0..=shaped.text_len {
+            if (i == shaped.text_len || !shaped.glyphs[i].joined) && pen + tail <= room { end = i }
+            if i < shaped.text_len { pen += pixels[i].advance.to_i64() + pixels[i].kern }
+        }
+        while end > 0 && shaped.glyphs[end - 1].kind != .Ink { end -= 1 }
+        for i in 0..end { line.push(shaped.glyphs[i]) }
+        if tail <= room {
+            let level: u8 = if shaped.text_len > 0 { shaped.glyphs[0].paragraph } else { 0 }
+            for i in shaped.text_len..shaped.glyphs.len() { line.push(ShapedGlyph { level, ..shaped.glyphs[i] }) }
+        }
+    } else {
+        for i in 0..shaped.text_len { line.push(shaped.glyphs[i]) }
+    }
+    let count = line.len()
+    let run = ShapedText { glyphs: line, text_len: count, truncated: false }
+    let placed = p.sizes(assets, run.glyphs)
+    let laid = layout_shaped(run, placed, p.metrics, 0, 0)
+    let width = std.num.min(laid.width_px, std.num.max(room, 0).to_u64()) + 2 * pad
+    let coverage: Vec<u8> = Vec.filled(width * height, 0u8)
+    let baseline = face_baseline(assets, p.faces[0], p.metrics)
+    for glyph in laid.lines[0].glyphs {
+        let g = run.glyphs[glyph.source]
+        if g.kind != .Ink { continue }
+        let key = g.face * 0x200000 + g.glyph
+        if !p.masks.contains(key) {
+            let drawn = if g.face == BUILTIN_FACE { bitmap_mask(g.glyph.to_u32(), p.metrics) }
+                else { assets.fonts[g.face].face.rasterize(g.glyph, p.metrics) ?? GlyphMask.empty() }
+            p.masks.insert(key, drawn)
+        }
+        let .Some(mask) = p.masks.get_view(key) else { continue }
+        let sized = placed[glyph.source]
+        let y = pad.to_i64() + sized.dy + baseline - face_baseline(assets, g.face, p.metrics)
+        let copies: i64 = if g.dots { 3 } else { 1 }
+        let k: i64 = 0
+        while k < copies {
+            stamp_wall_glyph(mut coverage, width, height, mask, pad.to_i64() + glyph.x + k * (sized.advance.to_i64() / 3), y)
+            k += 1
+        }
+    }
+    WallLabelMask { width, height, coverage, missing, shortened }
+}
+
+/// Merges a glyph into the strip, cutting off whatever falls outside it.
+fn stamp_wall_glyph(mut out: Vec<u8>, width: u64, height: u64, mask: GlyphMask, x: i64, y: i64) {
+    let left = x + mask.left
+    let top = y + mask.top
+    let row = std.num.max(top, 0)
+    let bottom = std.num.min(top + mask.height.to_i64(), height.to_i64())
+    let first = std.num.max(left, 0)
+    let right = std.num.min(left + mask.width.to_i64(), width.to_i64())
+    while row < bottom {
+        let column = first
+        while column < right {
+            let c = mask.coverage[(row - top).to_u64() * mask.width + (column - left).to_u64()]
+            let at = row.to_u64() * width + column.to_u64()
+            if out[at] < c { out[at] = c }
+            column += 1
+        }
+        row += 1
+    }
+}

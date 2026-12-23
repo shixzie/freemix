@@ -1,0 +1,222 @@
+namespace freemix.compositor
+
+// Label text for multiview cells. The bitmap face draws ASCII and the Latin
+// letters built from it; anything else arrives as a coverage strip that a
+// caller with real fonts has already drawn.
+
+/// Largest accepted strip.
+pub const MAX_WALL_RASTER_WIDTH: u64 = 1_024
+pub const MAX_WALL_RASTER_HEIGHT: u64 = 40
+
+/// One cell's label, already drawn: a byte of coverage per pixel, with a clear
+/// one-pixel border around the text.
+pub struct WallLabelRaster {
+    source: MultiviewSource
+    width: u64
+    height: u64
+    coverage: Vec<u8>
+}
+
+/// `None` when the strip is too large or its bytes do not match its size.
+pub fn WallLabelRaster.new(source: MultiviewSource, width: u64, height: u64, move coverage: Vec<u8>) -> Option<WallLabelRaster> {
+    if width < 2 || height < 2 || width > MAX_WALL_RASTER_WIDTH || height > MAX_WALL_RASTER_HEIGHT ||
+        coverage.len() != width * height { return .None }
+    .Some(WallLabelRaster { source, width, height, coverage: move coverage })
+}
+
+/// Blends a strip in white, cut to the cell and the canvas.
+fn draw_wall_raster(mut data: [u8], canvas_width: u64, canvas_height: u64, clip: OverlayRect, x: u64, y: u64, raster: WallLabelRaster) {
+    let right = std.num.min(std.num.min(x + raster.width, clip.x + clip.width), canvas_width)
+    let bottom = std.num.min(std.num.min(y + raster.height, clip.y + clip.height), canvas_height)
+    let row = std.num.max(y, clip.y)
+    while row < bottom {
+        let column = std.num.max(x, clip.x)
+        while column < right {
+            let c = raster.coverage[(row - y) * raster.width + column - x]
+            // Overlay colours are premultiplied.
+            if c > 0 { overlay_blend(mut data, canvas_width, clip, column, row, Rgba8 { r: c, g: c, b: c, a: c }) }
+            column += 1
+        }
+        row += 1
+    }
+}
+
+/// One character cell: the 5x7 letter and two rows above and below for marks,
+/// inside the padding of the label's background.
+@derive(Copy)
+struct LabelCell {
+    rows: [u8; 7]
+    above: [u8; 2]
+    below: [u8; 2]
+}
+
+fn plain_cell(rows: [u8; 7]) -> LabelCell { LabelCell { rows, above: [0u8, 0u8], below: [0u8, 0u8] } }
+
+// U+00C0 through U+017F: the letter underneath, then its mark. Lowercase
+// "letters" name a shape of their own in `latin_shape`.
+const LATIN_LETTERS: str = "AAAAAAaCEEEEIIIIDNOOOOOxOUUUUYtbAAAAAAaCEEEEIIIIDNOOOOOdOUUUUYtYAAAAAACCCCCCCCDDDDEEEEEEEEEEGGGGGGGGHHHHIIIIIIIIIIjjJJKKKLLLLLLLLLLNNNNNNNggOOOOOOooRRRRRRSSSSSSSSTTTTTTUUUUUUUUUUUUWWYYYZZZZZZS"
+const LATIN_MARKS: str = "gactur.egacugacustgactu.xgacua..gactur.egacugacustgactu.xgacua.ummbbkkaaccddvvvvssmmbbddkkvvccbbddeecchhttmmbbkkd...ccee.aaeevvppllaaeevva..mmbbqq..aaeevvaacceevveevvssttmmbbrrqqkkccccuaaddvv."
+
+fn latin_shape(name: u8) -> [u8; 7] {
+    match name {
+        // AE, OE, thorn, sharp s, eng, IJ, multiply, divide.
+        'a' => [0b01111u8, 0b10100u8, 0b10100u8, 0b11111u8, 0b10100u8, 0b10100u8, 0b10111u8],
+        'o' => [0b01111u8, 0b10100u8, 0b10100u8, 0b10111u8, 0b10100u8, 0b10100u8, 0b01111u8],
+        't' => [0b10000u8, 0b11110u8, 0b10001u8, 0b10001u8, 0b11110u8, 0b10000u8, 0b10000u8],
+        'b' => [0b01110u8, 0b10001u8, 0b10001u8, 0b10110u8, 0b10001u8, 0b10001u8, 0b10110u8],
+        'g' => [0b10001u8, 0b11001u8, 0b10101u8, 0b10011u8, 0b10001u8, 0b00001u8, 0b00110u8],
+        'j' => [0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10001u8, 0b10101u8, 0b10010u8],
+        'x' => [0b00000u8, 0b10001u8, 0b01010u8, 0b00100u8, 0b01010u8, 0b10001u8, 0b00000u8],
+        'd' => [0b00000u8, 0b00100u8, 0b00000u8, 0b11111u8, 0b00000u8, 0b00100u8, 0b00000u8],
+        _ => glyph_rows(name),
+    }
+}
+
+fn LabelCell.add_mark(mut cell: LabelCell, mark: u8) {
+    let above: [u8; 2] = match mark {
+        'g' => [0b01000u8, 0b00100u8],
+        'a' => [0b00010u8, 0b00100u8],
+        'c' => [0b00100u8, 0b01010u8],
+        't' => [0b01101u8, 0b10110u8],
+        'u' => [0b01010u8, 0b00000u8],
+        'r' => [0b01110u8, 0b01010u8],
+        'm' => [0b01110u8, 0b00000u8],
+        'b' => [0b10001u8, 0b01110u8],
+        'v' => [0b01010u8, 0b00100u8],
+        'd' => [0b00100u8, 0b00000u8],
+        'q' => [0b01001u8, 0b10010u8],
+        'x' => [0b00000u8, 0b00001u8],
+        _ => [0u8, 0u8],
+    }
+    let below: [u8; 2] = match mark {
+        'e' => [0b00100u8, 0b01100u8],
+        'k' => [0b00100u8, 0b00110u8],
+        'n' => [0b00000u8, 0b00100u8],
+        'x' => [0b10000u8, 0b00000u8],
+        _ => [0u8, 0u8],
+    }
+    for i in 0..2 {
+        cell.above[i] = cell.above[i] | above[i]
+        cell.below[i] = cell.below[i] | below[i]
+    }
+    // Strokes cross the letter itself.
+    match mark {
+        's' => cell.rows[3] = cell.rows[3] | 0b01110u8,
+        'h' => cell.rows[1] = 0b11111u8,
+        'p' => cell.rows[3] = cell.rows[3] | 0b00010u8,
+        'l' | 'x' => {
+            cell.rows[2] = cell.rows[2] | 0b00010u8
+            cell.rows[3] = cell.rows[3] | 0b00100u8
+            cell.rows[4] = cell.rows[4] | 0b01000u8
+        }
+        _ => (),
+    }
+}
+
+fn is_combining(ch: u32) -> bool {
+    (ch >= 0x300 && ch <= 0x36F) || (ch >= 0x1AB0 && ch <= 0x1AFF) || (ch >= 0x1DC0 && ch <= 0x1DFF) ||
+        (ch >= 0x20D0 && ch <= 0x20FF) || (ch >= 0xFE20 && ch <= 0xFE2F)
+}
+
+fn is_zero_width(ch: u32) -> bool {
+    ch == 0xAD || (ch >= 0x200B && ch <= 0x200F) || (ch >= 0x202A && ch <= 0x202E) || (ch >= 0x2060 && ch <= 0x206F) ||
+        (ch >= 0xFE00 && ch <= 0xFE0F) || ch == 0xFEFF
+}
+
+fn combining_mark(ch: u32) -> Option<u8> {
+    match ch {
+        0x300 => .Some('g'),
+        0x301 => .Some('a'),
+        0x302 => .Some('c'),
+        0x303 => .Some('t'),
+        0x304 => .Some('m'),
+        0x306 => .Some('b'),
+        0x307 => .Some('d'),
+        0x308 => .Some('u'),
+        0x30A => .Some('r'),
+        0x30B => .Some('q'),
+        0x30C => .Some('v'),
+        0x323 => .Some('n'),
+        0x326 | 0x327 => .Some('e'),
+        0x328 => .Some('k'),
+        _ => .None,
+    }
+}
+
+/// The built-in drawing of a scalar beyond ASCII.
+fn latin_cell(ch: u32) -> Option<LabelCell> {
+    if ch >= 0xC0 && ch <= 0x17F {
+        let at = (ch - 0xC0).to_u64()
+        let cell = plain_cell(latin_shape(LATIN_LETTERS.byte(at)))
+        cell.add_mark(LATIN_MARKS.byte(at))
+        return .Some(cell)
+    }
+    if ch >= 0x218 && ch <= 0x21B {
+        let cell = plain_cell(glyph_rows(if ch < 0x21A { 'S' } else { 'T' }))
+        cell.add_mark('e')
+        return .Some(cell)
+    }
+    let rows: [u8; 7] = match ch {
+        0xA0 | 0x2007 | 0x2009 | 0x202F => glyph_rows(' '),
+        0xA1 => [0b00100u8, 0b00000u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8, 0b00100u8],
+        0xA3 => [0b00110u8, 0b01001u8, 0b01000u8, 0b11110u8, 0b01000u8, 0b01000u8, 0b11111u8],
+        0xAA => [0b01110u8, 0b10010u8, 0b01110u8, 0b00000u8, 0b01110u8, 0b00000u8, 0b00000u8],
+        0xB0 => [0b01100u8, 0b10010u8, 0b10010u8, 0b01100u8, 0b00000u8, 0b00000u8, 0b00000u8],
+        0xB7 | 0x2022 => [0b00000u8, 0b00000u8, 0b00000u8, 0b00100u8, 0b00000u8, 0b00000u8, 0b00000u8],
+        0xBA => [0b01100u8, 0b10010u8, 0b01100u8, 0b00000u8, 0b11110u8, 0b00000u8, 0b00000u8],
+        0xBF => [0b00100u8, 0b00000u8, 0b00100u8, 0b01000u8, 0b10000u8, 0b10001u8, 0b01110u8],
+        0xAB => [0b00000u8, 0b00101u8, 0b01010u8, 0b10100u8, 0b01010u8, 0b00101u8, 0b00000u8],
+        0xBB => [0b00000u8, 0b10100u8, 0b01010u8, 0b00101u8, 0b01010u8, 0b10100u8, 0b00000u8],
+        0x1E9E => latin_shape('b'),
+        0x2010 | 0x2011 | 0x2012 | 0x2013 | 0x2014 | 0x2212 => glyph_rows('-'),
+        0x2018 | 0x2019 => glyph_rows('\''),
+        0x201C | 0x201D => [0b01010u8, 0b01010u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8],
+        0x2026 => [0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b00000u8, 0b10101u8],
+        0x20AC => [0b00111u8, 0b01000u8, 0b11110u8, 0b01000u8, 0b11110u8, 0b01000u8, 0b00111u8],
+        _ => return .None,
+    }
+    .Some(plain_cell(rows))
+}
+
+/// Scalars read per character shown, so long runs of marks stay cheap.
+const LABEL_SCAN: u64 = 8
+
+/// At most `limit` character cells. Marks join the letter before them, and a
+/// scalar the bitmap face lacks takes one `?`, however many bytes it has.
+fn label_cells(text: str, limit: u64) -> Vec<LabelCell> {
+    let out: Vec<LabelCell> = []
+    let scanned: u64 = 0
+    for ch: u32 in text.chars() {
+        if scanned >= limit * LABEL_SCAN { break }
+        scanned += 1
+        if is_combining(ch) {
+            if out.len() > 0 && combining_mark(ch) is .Some(mark) {
+                let last = out.len() - 1
+                let cell = out[last]
+                cell.add_mark(mark)
+                out[last] = cell
+            }
+            continue
+        }
+        if is_zero_width(ch) { continue }
+        if out.len() >= limit { break }
+        out.push(if ch < 0x80 { plain_cell(glyph_rows(ch.to_u8())) } else { latin_cell(ch) ?? plain_cell(glyph_rows('?')) })
+    }
+    out
+}
+
+/// Whether the built-in bitmap face draws every character of a label.
+pub fn wall_label_built_in(text: str) -> bool {
+    let scanned: u64 = 0
+    for ch: u32 in text.chars() {
+        if scanned >= MAX_MULTIVIEW_LABEL_CHARS * LABEL_SCAN { break }
+        scanned += 1
+        if ch < 0x80 || is_zero_width(ch) { continue }
+        if is_combining(ch) {
+            if combining_mark(ch) is .None { return false }
+        } else if latin_cell(ch) is .None {
+            return false
+        }
+    }
+    true
+}

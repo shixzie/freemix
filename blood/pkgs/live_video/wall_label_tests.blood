@@ -1,0 +1,96 @@
+namespace freemix.live_video
+
+priv fn wl16(mut out: Vec<u8>, value: u64) {
+    out.push((value / 256 % 256).to_u8())
+    out.push((value % 256).to_u8())
+}
+
+priv fn wl_words(values: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for value in values { wl16(mut out, value) }
+    out
+}
+
+/// A face whose every listed character is the same 500-unit square, 600 units
+/// wide, standing on the baseline of a 1000-unit line. Scalars must ascend.
+priv fn wall_font(scalars: [u64]) -> Vec<u8> {
+    let count = scalars.len()
+    let head = Vec.filled(54, 0u8)
+    head[51] = 1
+    let hhea = Vec.filled(36, 0u8)
+    for pair in [(4u64, 3u8), (5, 32), (6, 255), (7, 56), (35, 1)] { hhea[pair.0] = pair.1 }
+    let square = wl_words([1, 0, 0, 500, 500, 3, 0, 0x0101, 0x0101, 0, 0, 500, 0, 0, 500, 0, 65_036])
+    let cmap = wl_words([0, 1, 3, 10, 0, 12, 12, 0, 0, 16 + count * 12, 0, 0, 0, count])
+    for ch in scalars { for word in [ch / 65_536, ch % 65_536, ch / 65_536, ch % 65_536, 0, 1] { wl16(mut cmap, word) } }
+    let tables: Vec<(u64, u64, Vec<u8>)> = []
+    tables.push((0x6865, 0x6164, head))
+    tables.push((0x6868, 0x6561, hhea))
+    tables.push((0x6D61, 0x7870, wl_words([0, 0, 2])))
+    tables.push((0x686D, 0x7478, wl_words([600, 0])))
+    tables.push((0x6C6F, 0x6361, wl_words([0, 0, 0, 0, 0, square.len()])))
+    tables.push((0x676C, 0x7966, square))
+    tables.push((0x636D, 0x6170, cmap))
+    let out = wl_words([1, 0, tables.len(), 0, 0, 0])
+    let offset = 12 + tables.len() * 16
+    for t in tables {
+        for word in [t.0, t.1, 0, 0, offset / 65_536, offset % 65_536, 0, t.2.len()] { wl16(mut out, word) }
+        offset += t.2.len()
+    }
+    for t in tables { for byte in t.2 { out.push(byte) } }
+    out
+}
+
+priv fn wall_cache(scalars: [u64]) -> Cache fails { freemix.titles.TitleAssetError } {
+    let assets = freemix.titles.TitleAssets.empty()
+    assets.add_font("Project", .Regular, wall_font(scalars))?
+    let cache = Cache.new()
+    cache.replace_assets(move assets)
+    cache
+}
+
+/// Input 1 is black, on Program, and fills the first cell.
+priv fn wall_picture(mut cache: Cache, name: str) -> freemix.types.RawVideo fails { MultiviewRenderError } {
+    let show = test_show()
+    show.inputs[0].name = name.clone()
+    let definition = mv_plain([mv_input(1), mv_input(2), mv_input(3), .Program])
+    definition.overlays.labels = true
+    let p = render_multiview(mut cache, show, mv_project(definition), [], 1, .Multiview, 256, 144, .None, .None)?
+    p.frame.clone()
+}
+
+priv fn wall_at(f: freemix.types.RawVideo, x: u64, y: u64) -> u8 { f.data[(y * 256 + x) * 4] }
+
+test "wall label: project faces spell names the bitmap face cannot" {
+    let f = wall_picture(mut wall_cache([0x4EAC, 0x6771])?, "東京")?
+    // 11 px text: the baseline falls on row 12, and letters start at 14 and 21.
+    assert wall_at(f, 15, 10) == 255 && wall_at(f, 22, 10) == 255 && wall_at(f, 20, 10) == 0
+    assert wall_at(f, 15, 4) == 0 && wall_at(f, 15, 13) == 0 && wall_at(f, 28, 10) == 0
+    // The colour box is still the Program red.
+    assert wall_at(f, 5, 5) == 255 && f.data[(5 * 256 + 5) * 4 + 1] == 0
+    assert f.data != wall_picture(mut Cache.new(), "東京")?.data
+    // A long name stops short of the cell's edge.
+    let long = wall_picture(mut wall_cache([0x4EAC, 0x6771])?, "東京東京東京東京東京東京東京東京東京東京東京東京")?
+    for y in 2u64..15u64 {
+        assert wall_at(long, 126, y) == 0 && wall_at(long, 127, y) == 0
+    }
+}
+
+test "wall label: ASCII never changes with fonts, and accents work without them" {
+    let every: Vec<u64> = []
+    for ch in 32u64..127u64 { every.push(ch) }
+    assert wall_picture(mut wall_cache(every)?, "CAM 1")?.data == wall_picture(mut Cache.new(), "CAM 1")?.data
+    let bare = wall_picture(mut Cache.new(), "Café")?
+    assert bare.data != wall_picture(mut Cache.new(), "Cafe")?.data
+    assert bare.data == wall_picture(mut Cache.new(), "Cafe\u{301}")?.data
+    // A project face without the accent leaves it to the bitmap face.
+    assert wall_picture(mut wall_cache([0x6771])?, "Café")?.data == bare.data
+    // The clean program never carries a label.
+    let show = test_show()
+    show.inputs[0].name = "東京"
+    let clean = render(mut wall_cache([0x4EAC, 0x6771])?, show, mv_project(mv_plain([mv_input(1)])), [], .Program, 128, 72)?
+    assert clean.data == render(mut Cache.new(), test_show(), mv_project(mv_plain([mv_input(1)])), [], .Program, 128, 72)?.data
+}
+
+test "wall label: the text size follows the shortest cell within limits" {
+    assert wall_label_size(12) == 11 && wall_label_size(270) == 15 && wall_label_size(2_160) == 16
+}

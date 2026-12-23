@@ -1,0 +1,100 @@
+namespace freemix.titles
+
+// At 20 px one pixel is 50 units, so a 600-unit block advances 12 pixels. The
+// text begins one pixel in and its baseline is on row 17.
+
+priv fn wall_strip(assets: TitleAssets, text: str, max_width: u64) -> WallLabelMask {
+    let .Some(painter) = WallLabelPainter.new(assets, 20) else {
+        return WallLabelMask { width: 0, height: 0, coverage: [], missing: 99, shortened: false }
+    }
+    painter.draw(assets, text, max_width)
+}
+
+/// First and last inked columns of the strip.
+priv fn ink_columns(m: WallLabelMask) -> (u64, u64) {
+    let first = m.width
+    let last: u64 = 0
+    for i in 0..m.coverage.len() {
+        if m.coverage[i] == 0 { continue }
+        first = std.num.min(first, i % m.width)
+        last = std.num.max(last, i % m.width)
+    }
+    (first, last)
+}
+
+test "wall label: scripts from several project faces share one baseline" {
+    let assets = TitleAssets.empty()
+    assert WallLabelPainter.new(assets, 20) is .None
+    assets.add_font("Latin", .Regular, block_font([block(600, 0, 500, 500)], map_of([65]), []))?
+    assets.add_font("Other", .Bold, block_font([block(1000, 0, 900, 700), block(600, 0, 500, 500)], map_of([0x416, 0x6771]), []))?
+    let m = wall_strip(assets, "AЖ東", 200)
+    assert m.missing == 0 && !m.shortened
+    assert m.width == 12 + 20 + 12 + 2 && m.height == 22 && m.coverage.len() == m.width * m.height
+    // Row 16 is the last above the baseline, and row 17 is clear.
+    for x in [1u64, 10, 13, 30, 33, 42] {
+        assert m.coverage[16 * m.width + x] == 255 && m.coverage[17 * m.width + x] == 0
+    }
+    assert m.coverage[16 * m.width + 11] == 0 && m.coverage[16 * m.width + 31] == 0
+    assert m.coverage[3 * m.width + 13] == 255 && m.coverage[3 * m.width + 1] == 0
+    // A character no face has is still visible and is counted.
+    let lost = wall_strip(assets, "Aあ", 200)
+    assert lost.missing == 1 && ink_columns(lost).1 > 12
+}
+
+test "wall label: long text loses whole characters and ends in dots within its width" {
+    let accent = Block { advance: 0, left: 0, width: 100, y: 600, height: 100 }
+    let assets = face_assets(block_font([block(200, 0, 100, 100), block(600, 0, 500, 500), accent], map_of([46, 0x436, 0x301]), []))?
+    // Three 12 px letters need 38 px with padding; dots take another 12.
+    let fits = wall_strip(assets, "жжж", 38)
+    assert !fits.shortened && fits.width == 38
+    for width in 0u64..60u64 {
+        let m = wall_strip(assets, "жжжжжж", width)
+        assert m.shortened && m.width <= std.num.max(width, 2) && m.coverage.len() == m.width * m.height
+    }
+    let cut = wall_strip(assets, "жжжж", 38)
+    assert cut.shortened && cut.width == 38
+    // Letters at 1 and 13, then dots at 25, 29 and 33.
+    let base = 16 * cut.width
+    assert cut.coverage[base + 13] == 255 && cut.coverage[base + 25] == 255 && cut.coverage[base + 29] == 255
+    assert cut.coverage[base + 27] == 0 && cut.coverage[base + 33] == 255 && cut.coverage[10 * cut.width + 25] == 0
+    // An accent goes with its letter: no mark is left over the dots.
+    let marked = wall_strip(assets, "жжж\u{301}ж", 38)
+    assert marked.coverage == cut.coverage
+}
+
+test "wall label: right-to-left text puts its ellipsis on the left" {
+    let assets = face_assets(block_font([block(200, 0, 100, 100), block(600, 0, 500, 500), block(600, 0, 500, 250)], map_of([46, 0x5D0, 0x5D1]), []))?
+    let whole = wall_strip(assets, "אב", 100)
+    // Alef, the taller block, is read first and so stands on the right.
+    assert whole.coverage[8 * whole.width + 13] == 255 && whole.coverage[8 * whole.width + 1] == 0
+    let cut = wall_strip(assets, "אבבב", 38)
+    assert cut.shortened && cut.width == 38
+    let base = 16 * cut.width
+    assert cut.coverage[base + 1] == 255 && cut.coverage[base + 3] == 0 && cut.coverage[base + 5] == 255
+    assert cut.coverage[8 * cut.width + 25] == 255 && cut.coverage[8 * cut.width + 13] == 0
+}
+
+test "wall label: hostile text and overhanging ink stay inside the strip" {
+    let huge = Block { advance: 600, left: -3_000, width: 9_000, y: 0, height: 5_000 }
+    let assets = face_assets(block_font([huge, block(600, 0, 500, 500)], map_of([0x416, 0x436]), []))?
+    let m = wall_strip(assets, "ж", 100)
+    assert m.width == 14 && ink_columns(m) == (1u64, 10u64)
+    let spilled = wall_strip(assets, "Ж", 100)
+    assert spilled.width == 14 && spilled.coverage.len() == 14 * 22 && ink_columns(spilled) == (0u64, 13u64)
+    let text = std.bytes.Bytes.new()
+    text.push_str("ж")
+    for _ in 0..20_000 { text.push_str("\u{301}\u{feff}") }
+    let marks = wall_strip(assets, text.to_str()?, 5_000)
+    assert marks.width <= MAX_WALL_LABEL_WIDTH && marks.missing <= MAX_WALL_LABEL_MARKS
+    let long = std.bytes.Bytes.new()
+    for _ in 0..5_000 { long.push_str("ж\n") }
+    let (kept, cut) = wall_label_text(long.to_str()?)
+    let count: u64 = 0
+    for ch: u32 in kept.chars() {
+        assert ch != 10
+        count += 1
+    }
+    assert cut && count == MAX_WALL_LABEL_CLUSTERS
+    assert wall_strip(assets, long.to_str()?, 5_000).width <= MAX_WALL_LABEL_WIDTH
+    assert wall_strip(assets, "", 100).width == 2
+}

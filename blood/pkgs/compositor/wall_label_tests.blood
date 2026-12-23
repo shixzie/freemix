@@ -1,0 +1,127 @@
+namespace freemix.compositor
+
+priv const WALL_GREY: Rgba8 = Rgba8 { r: 90, g: 90, b: 90, a: 255 }
+
+priv fn wall_plan(width: u64, height: u64, overlays: MultiviewOverlays) -> MultiviewPlan fails { MultiviewError } {
+    let sources: Vec<MultiviewSource> = [.Input { id: 1 }, .Input { id: 2 }, .Input { id: 3 }, .Input { id: 4 }]
+    plan_multiview(width, height, MultiviewDefinition.new("WALL", GridLayout.two_by_two(), sources, overlays)?)?
+}
+
+/// Labels every cell; the first one is on Program.
+priv fn wall_state(label: str) -> MultiviewOverlayState {
+    let state = MultiviewOverlayState.new().with_tally(.Input { id: 1 }, .Program)
+    for id in 1u64..=4u64 { let _ = state.labels.insert(.Input { id }, label.clone()) }
+    state
+}
+
+priv fn wall_drawn(plan: MultiviewPlan, label: str, rasters: [WallLabelRaster]) -> Vec<u8> {
+    let frame = a_frame(plan.width, plan.height, WALL_GREY)
+    draw_multiview_overlays_with(plan, wall_state(label), rasters, mut frame.data)
+    frame.data.clone()
+}
+
+priv fn wall_rows(ch: u32) -> (LabelCell, bool) {
+    match latin_cell(ch) { .Some(c) => (c, true), .None => (plain_cell(glyph_rows('?')), false) }
+}
+
+test "wall label: ASCII labels keep every pixel of the byte-wise bitmap face" {
+    let label = "Cam 2 / PGM?~ long enough to be cut by the cell edge, then by the limit of 64"
+    let plan = wall_plan(320, 90, MULTIVIEW_OVERLAYS_NONE.with_labels(true))?
+    let frame = a_frame(320, 90, WALL_GREY)
+    for item in plan.cells {
+        let clip = OverlayRect { x: item.cell.x, y: item.cell.y, width: item.cell.width, height: item.cell.height }
+        let x = item.cell.x + 4
+        let y = item.cell.y + 4
+        overlay_fill(mut frame.data, 320, 90, clip, x - 2, y - 2, 64 * 6 - 1 + 18, 11, OVERLAY_LABEL_BACKGROUND)
+        overlay_fill(mut frame.data, 320, 90, clip, x, y, 7, 7, if item.source == (MultiviewSource.Input { id: 1 }) { TALLY_PROGRAM_COLOR } else { UMD_INPUT_COLOR })
+        for i in 0u64..64u64 {
+            let rows = glyph_rows(label.byte(i))
+            for row in 0u64..7u64 {
+                for column in 0u64..5u64 {
+                    if (rows[row] & (1u8 << (4 - column).to_u8())) != 0 {
+                        overlay_blend(mut frame.data, 320, clip, x + 10 + i * 6 + column, y + row, OVERLAY_WHITE)
+                    }
+                }
+            }
+        }
+    }
+    assert wall_drawn(plan, label, []) == frame.data
+}
+
+test "wall label: Latin accents draw their letter and mark in one cell each" {
+    assert LATIN_LETTERS.len() == 192 && LATIN_MARKS.len() == 192
+    let cells = label_cells("Café", 64)
+    assert cells.len() == 4 && cells[3].rows == glyph_rows('E')
+    assert cells[3].above == [0b00010u8, 0b00100u8] && cells[2].above == [0u8, 0u8]
+    // Both spellings agree, and case does not change the shape.
+    let split = label_cells("Cafe\u{301}", 64)
+    assert split.len() == 4 && split[3].above == cells[3].above && split[3].rows == cells[3].rows
+    for pair in [("ñ", "Ñ"), ("ž", "Ž"), ("ő", "Ő"), ("ł", "Ł"), ("ø", "Ø"), ("æ", "Æ"), ("ÿ", "Ÿ")] {
+        let low = label_cells(pair.0, 1)[0]
+        let high = label_cells(pair.1, 1)[0]
+        assert low.rows == high.rows && low.above == high.above && low.below == high.below
+    }
+    assert wall_rows(0xC7).0.below == [0b00100u8, 0b01100u8]
+    // Letters that only differ by a stroke stay distinct.
+    assert wall_rows(0x141).0.rows != glyph_rows('L') && wall_rows(0x126).0.rows != glyph_rows('H')
+    assert wall_rows(0xD8).0.above != [0u8, 0u8] && wall_rows(0x110).0.rows != glyph_rows('D')
+    // Every table entry names something drawable.
+    for ch in 0xC0u32..0x180u32 { assert wall_rows(ch).0.rows != glyph_rows('?') }
+    assert wall_label_built_in("Übertragung – Łódź “Nº 1”…") && !wall_label_built_in("東京") && !wall_label_built_in("Aж")
+}
+
+test "wall label: scalars, not bytes, set the width and the limit" {
+    assert label_cells("東京", 64).len() == 2 && label_cells("ééé", 2).len() == 2
+    assert label_cells("a\u{200d}\u{feff}b", 64).len() == 2 && label_cells("\u{301}a", 64).len() == 1
+    let text = std.bytes.Bytes.new()
+    text.push_str("e")
+    for _ in 0..50_000 { text.push_str("\u{301}") }
+    assert label_cells(text.to_str()?, 64).len() == 1
+    // Two characters: the background ends 2 + 28 pixels into the cell.
+    let plan = wall_plan(160, 90, MULTIVIEW_OVERLAYS_NONE.with_labels(true))?
+    let out = wall_drawn(plan, "éé", [])
+    let shade = source_over(OVERLAY_LABEL_BACKGROUND, WALL_GREY)
+    assert pixel_at(out, (12 * 160 + 30) * 4) == shade && pixel_at(out, (12 * 160 + 31) * 4) == WALL_GREY
+    // The acute stands in the padding above the letter, two pixels into the cell.
+    assert pixel_at(out, (2 * 160 + 17) * 4) == OVERLAY_WHITE && pixel_at(out, (3 * 160 + 16) * 4) == OVERLAY_WHITE
+    assert pixel_at(out, (2 * 160 + 14) * 4) == shade && pixel_at(out, (1 * 160 + 17) * 4) == WALL_GREY
+}
+
+test "wall label: a strip blends inside its own cell and leaves colours, tally and neighbours" {
+    let overlays = MULTIVIEW_OVERLAYS_NONE.with_labels(true).with_tally(true)
+    let plan = wall_plan(160, 60, overlays)?
+    let source = MultiviewSource.Input { id: 1 }
+    assert WallLabelRaster.new(source, 10, 10, Vec.filled(99, 0u8)) is .None
+    assert WallLabelRaster.new(source, MAX_WALL_RASTER_WIDTH + 1, 2, Vec.filled(2 * (MAX_WALL_RASTER_WIDTH + 1), 0u8)) is .None
+    // Wider and taller than the 80x30 cell, half covered.
+    let .Some(strip) = WallLabelRaster.new(source, 300, 40, Vec.filled(300 * 40, 128u8)) else {
+        assert false
+        return
+    }
+    let plain = wall_drawn(plan, "X", [])
+    let strips = [strip].to_vec()
+    let out = wall_drawn(plan, "X", strips)
+    for y in 0u64..60u64 {
+        for x in 0u64..160u64 {
+            if x < 80 && y < 30 { continue }
+            assert pixel_at(out, (y * 160 + x) * 4) == pixel_at(plain, (y * 160 + x) * 4)
+        }
+    }
+    let shade = source_over(OVERLAY_LABEL_BACKGROUND, WALL_GREY)
+    let half = source_over(Rgba8 { r: 128, g: 128, b: 128, a: 128 }, shade)
+    assert pixel_at(out, (20 * 160 + 40) * 4) == half && pixel_at(out, (2 * 160 + 13) * 4) == half
+    assert pixel_at(out, (20 * 160 + 12) * 4) == shade && pixel_at(out, (5 * 160 + 5) * 4) == TALLY_PROGRAM_COLOR
+    for x in 0u64..80u64 {
+        assert pixel_at(out, x * 4) == TALLY_PROGRAM_COLOR && pixel_at(out, (29 * 160 + x) * 4) == TALLY_PROGRAM_COLOR
+    }
+    assert pixel_at(out, (15 * 160 + 79) * 4) == TALLY_PROGRAM_COLOR
+    // Cells of every small size, odd ones included, clip without trapping.
+    for width in 2u64..40u64 {
+        for height in 2u64..32u64 {
+            let small = wall_plan(width, height, MULTIVIEW_OVERLAYS_ALL)?
+            let drawn = wall_drawn(small, "Éç東", strips)
+            assert drawn.len() == width * height * 4
+            for i in 0..width * height { assert drawn[i * 4 + 3] == 255 }
+        }
+    }
+}
