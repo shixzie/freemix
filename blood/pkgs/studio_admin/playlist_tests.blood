@@ -25,6 +25,8 @@ test "playlist desk: wait for the complete snapshot, guard every take and advanc
         let prev = freemix.protocol.WireInputId { value: 1 }
         let p = freemix.protocol.PlaylistStatus { entries: [
             freemix.protocol.WirePlaylistEntry { id: 10, input, duration_frames: 35, effect: .Wipe, transition_frames: 3 },
+            freemix.protocol.WirePlaylistEntry { id: 11, input, duration_frames: 12, enabled: false },
+            freemix.protocol.WirePlaylistEntry { id: 12, input: prev, duration_frames: 13 },
         ] }
         let run = freemix.protocol.PlaylistOperation.Start { at: .After { frames: 9 }, from: .Some(10) }
         assert !s.view().online && !s.settled() && s.view().revision == 0 && s.view().inputs.is_empty()
@@ -51,6 +53,7 @@ test "playlist desk: wait for the complete snapshot, guard every take and advanc
         }))?
         s.step(target()?, 1500)
         assert s.settled() && s.view().mix_frame == 25 && s.view().revision == 7 && s.view().playlist == p
+        assert s.model.playlist.rows[2].status == .Queued
         assert s.model.program.value == 2 && freemix.client.ClientTransport.outbound_len() == 0
         p.entries[0].input.value = 900
         inject(batch(8, .PlaylistChanged { playlist: p, program: prev, preview: input }))?

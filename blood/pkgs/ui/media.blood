@@ -720,33 +720,15 @@ pub fn PlaylistPanelState.new() -> PlaylistPanelState {
 }
 
 pub fn playlist_row_index(panel: PlaylistPanelState, id: u64) -> Option<u64> {
-    let i: u64 = 0
-    while i < panel.rows.len() {
+    for i in 0..panel.rows.len() {
         if panel.rows[i].id == id { return Option.Some(i) }
-        i += 1
     }
     Option.None
 }
 
-fn playlist_next_enabled_after(rows: Vec<PlaylistRow>, index: u64) -> Option<u64> {
-    let i = index + 1
-    while i < rows.len() {
-        if rows[i].enabled { return Option.Some(rows[i].id) }
-    }
-    Option.None
-}
-
-fn playlist_first_enabled_upto(rows: Vec<PlaylistRow>, include_index: Option<u64>) -> Option<u64> {
-    let limit = match include_index {
-        .Some(index) => index + 1,
-        .None => rows.len(),
-    }
-    let i: u64 = 0
-    while i < limit && i < rows.len() {
-        if rows[i].enabled { return Option.Some(rows[i].id) }
-        i += 1
-    }
-    Option.None
+priv fn first_enabled_row(rows: [PlaylistRow]) -> Option<u64> {
+    for row in rows { if row.enabled { return .Some(row.id) } }
+    .None
 }
 
 /// Entry that goes on air next under the current loop mode.
@@ -754,29 +736,21 @@ pub fn playlist_next_entry(panel: PlaylistPanelState) -> Option<u64> {
     match panel.phase {
         .Armed => match panel.on_air {
             .Some(from) => Option.Some(from),
-            .None => playlist_first_enabled_upto(panel.rows.clone(), .None),
+            .None => first_enabled_row(panel.rows),
         },
         .Playing | .Paused => {
             let current = match panel.on_air {
                 .Some(id) => id,
                 .None => return Option.None,
             }
-            let index = match playlist_row_index(panel.clone(), current) {
+            let index = match playlist_row_index(panel, current) {
                 .Some(i) => i,
                 .None => return Option.None,
             }
-            match panel.loop_mode {
-                .One => {
-                    if panel.rows[index].enabled { Option.Some(current) } else {
-                        playlist_next_enabled_after(panel.rows.clone(), index)
-                    }
-                }
-                .All => match playlist_next_enabled_after(panel.rows.clone(), index) {
-                    .Some(next) => Option.Some(next),
-                    .None => playlist_first_enabled_upto(panel.rows.clone(), Option.Some(index)),
-                },
-                .Off => playlist_next_enabled_after(panel.rows.clone(), index),
-            }
+            if panel.loop_mode == .One && panel.rows[index].enabled { return .Some(current) }
+            let next = first_enabled_row(panel.rows[index+1..])
+            if next.is_none() && panel.loop_mode == .All { return first_enabled_row(panel.rows[0..index+1]) }
+            next
         }
         .Stopped | .Finished => Option.None,
     }
@@ -803,10 +777,10 @@ pub fn playlist_row_role(panel: PlaylistPanelState, id: u64) -> PlaylistRowRole 
 
 /// Recomputes each row's status chip from the run state.
 pub fn playlist_refresh_statuses(panel: PlaylistPanelState) -> PlaylistPanelState {
-    let next_id = playlist_next_entry(panel.clone())
-    let rows: Vec<PlaylistRow> = Vec.with_capacity(panel.rows.len())
-    for row in panel.rows.clone() {
-        let status = if row.error is .Some(_) {
+    let next_id = playlist_next_entry(panel)
+    let result = panel.clone()
+    for row in mut result.rows {
+        row.status = if row.error is .Some(_) {
             PlaylistRowStatus.Error
         } else if (panel.phase is .Playing || panel.phase is .Paused) && panel.on_air == Option.Some(row.id) {
             if panel.phase is .Paused { PlaylistRowStatus.Paused } else { PlaylistRowStatus.Playing }
@@ -815,11 +789,8 @@ pub fn playlist_refresh_statuses(panel: PlaylistPanelState) -> PlaylistPanelStat
         } else {
             PlaylistRowStatus.Ready
         }
-        let owned = row.clone()
-        rows.push(PlaylistRow { status, ..owned })
     }
-    let base = panel.clone()
-    PlaylistPanelState { rows, ..base }
+    move result
 }
 
 @derive(Copy, Eq, Show)
@@ -832,7 +803,7 @@ pub fn playlist_countdown(panel: PlaylistPanelState, now_frame: u64) -> Option<P
     match panel.phase {
         .Playing => {
             let id = match panel.on_air { .Some(id) => id, .None => return Option.None }
-            let index = match playlist_row_index(panel.clone(), id) {
+            let index = match playlist_row_index(panel, id) {
                 .Some(i) => i,
                 .None => return Option.None,
             }
@@ -845,7 +816,7 @@ pub fn playlist_countdown(panel: PlaylistPanelState, now_frame: u64) -> Option<P
         }
         .Paused => {
             let id = match panel.on_air { .Some(id) => id, .None => return Option.None }
-            let index = match playlist_row_index(panel.clone(), id) {
+            let index = match playlist_row_index(panel, id) {
                 .Some(i) => i,
                 .None => return Option.None,
             }

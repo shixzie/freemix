@@ -1,5 +1,25 @@
 namespace freemix.ui
 
+test "playlist panel: disabled runs terminate at an enabled entry, wrap once, or exhaust the sheet" {
+    let panel = PlaylistPanelState.new()
+    panel.phase = .Paused
+    panel.on_air = .Some(1)
+    for i in 1..=256 {
+        let row = PlaylistRow.new(i, "row", 12)
+        row.enabled = i == 1 || i == 256
+        panel.rows.push(row)
+    }
+    assert playlist_next_entry(panel) == .Some(256)
+    assert playlist_refresh_statuses(panel).rows[255].status == .Queued
+    panel.rows[255].enabled = false
+    assert playlist_next_entry(panel).is_none()
+    panel.phase = .Playing
+    panel.loop_mode = .All
+    assert playlist_next_entry(panel) == .Some(1)
+    panel.rows[0].enabled = false
+    assert playlist_next_entry(panel).is_none()
+}
+
 priv fn t_title_field(id: u64, name: str, field_type: freemix.titles.FieldType, value: freemix.titles.FieldValue, revision: u64) -> TitleLiveField {
     TitleLiveField { id, name: name.clone(), field_type, value: value.clone(), revision }
 }
