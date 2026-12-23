@@ -20,6 +20,16 @@ test "Studio catalogue: wait for commit and apply undo with its authoritative hi
         s.step(target()?, 6)
         assert s.settled() && s.view().catalogue[0].movie && s.view().undo_refusal.is_none()
         assert !std.text.show(s.view()).contains("private")
+        let sample = freemix.protocol.InputAvailabilityMessage { server: identity(), revision: 6, frame: 30,
+            issues: [freemix.protocol.InputIssue { input: id, reason: .Some(.SourceChanged) }] }
+        inject(.InputAvailability(sample.clone()))?
+        s.step(target()?, 6)
+        assert s.view().catalogue[0].lifecycle.offline == .Some("source_changed")
+        sample.frame += 1
+        sample.issues.clear()
+        inject(.InputAvailability(sample))?
+        s.step(target()?, 7)
+        assert s.settled() && s.view().catalogue[0].lifecycle.offline.is_none()
         assert s.act(.Undo, 7)
         let undo = last_command()?
         assert undo.payload == .Undo { expected_edit: 2 }

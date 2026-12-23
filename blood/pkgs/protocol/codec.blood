@@ -159,6 +159,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .DisplayInventory(msg) => validate_display_inventory(msg)?,
         .DisplayOutputStatus(msg) => validate_display_signals(msg.slots)?,
         .SecondaryMixStatus(msg) => msg.validate()?,
+        .InputAvailability(msg) => msg.validate()?,
         .ScreenCaptureTargets(msg) => validate_screen_capture_targets(msg)?,
         .WebAccess(msg) => validate_web_access_message(msg)?,
         .MultiviewResponse(msg) => {

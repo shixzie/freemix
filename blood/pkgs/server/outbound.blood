@@ -14,6 +14,7 @@ pub enum TelemetryKind {
     LiveLanStatus,
     DisplayOutputStatus,
     SecondaryMixStatus,
+    InputAvailability,
     RecorderStatus,
     SourceSyncStatus,
     HealthStatus,
@@ -247,6 +248,7 @@ pub fn classify_server_message(message: freemix.protocol.ServerMessage) -> Outbo
         .LiveLanStatus(_) => .Telemetry(.LiveLanStatus)
         .DisplayOutputStatus(_) => .Telemetry(.DisplayOutputStatus)
         .SecondaryMixStatus(_) => .Telemetry(.SecondaryMixStatus)
+        .InputAvailability(_) => .Telemetry(.InputAvailability)
         .RecorderStatus(_) => .Telemetry(.RecorderStatus)
         .SourceSyncStatus(_) => .Telemetry(.SourceSyncStatus)
         .HealthStatus(_) => .Telemetry(.HealthStatus)

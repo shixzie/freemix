@@ -6,6 +6,7 @@ pub struct FeedStatus {
     pub kind: str
     pub state: str = "buffering"
     pub fault: Option<str> = .None
+    pub offline: Option<freemix.protocol.InputOfflineReason> = .None
     pub generation: u64 = 0
     pub clip: u64 = 0
     pub item: Option<u32> = .None
@@ -320,7 +321,7 @@ priv fn prepare_inputs(
                                 fail error
                             }
                             live.missing_movies.push(FeedStatus { input: id.value, kind: "media", state: "failed",
-                                fault: .Some("NotFound"), settings: .Some(playback) })
+                                 fault: .Some("NotFound"), offline: .Some(.SourceMissing), settings: .Some(playback) })
                         }
                     }
                 }

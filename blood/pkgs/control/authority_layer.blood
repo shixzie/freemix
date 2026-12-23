@@ -36,7 +36,7 @@ fn handshake_rejected(
     }
 }
 
-fn control_handshake_core(
+pub fn control_handshake_core(
     core: ControlCore,
     caller: freemix.ingress.CallerContext,
     req: freemix.protocol.HandshakeRequest,

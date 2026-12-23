@@ -7,6 +7,26 @@ priv fn catalogue_row(n: u64) -> InputUpdate {
     } }
 }
 
+test "input availability: only bounded unique runtime faults may cross the wire" {
+    let status = InputAvailabilityMessage { server: test_server(), revision: 9, frame: 100, issues: [] }
+    for i in 0..MAX_LIST_ITEMS {
+        status.issues.push(InputIssue { input: WireInputId { value: std.u64.MAX - i }, reason: .Some(.NetworkUnavailable) })
+    }
+    let line = encode_server_line(.InputAvailability(status.clone()))?
+    assert decode_server_line(line)? == .InputAvailability(status.clone())
+    status.issues.push(InputIssue { input: id1(), reason: .None })
+    assert (try status.validate()).is_err()
+    status.issues = [InputIssue { input: id1(), reason: .None }, InputIssue { input: id1(), reason: .Some(.Unsupported) }]
+    assert (try encode_server_line(.InputAvailability(status.clone()))).is_err()
+    status.issues[1].input.value = 0
+    assert (try decode_server_line("${std.json.encode(WireMessage.Server(.InputAvailability(status)))}\n")).is_err()
+    let item = catalogue_row(3)
+    item.row.lifecycle.preparing = true
+    assert (try InputChange.Added { rows: [item.clone()], refused: [] }.validate()).is_err()
+    item.row.lifecycle.offline = .Some("source_missing")
+    assert (try validate_catalogue([item.row], [])).is_err()
+}
+
 test "input catalogue: round-trip typed commands, preserve 64-bit categories and leave per-item validation to the planner" {
     let cat = InputCategoryStatus { id: 0x100000111, name: "Météo" }
     let cases: Vec<InputCommand> = [

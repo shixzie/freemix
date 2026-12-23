@@ -48,6 +48,15 @@ priv fn describe_media(live: MediaState) -> MediaStatus {
 /// this correction. An accepted Start only expresses operator intent.
 priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, status: MediaStatus) {
     if !status.native { return }
+    for row in mut snapshot.inputs {
+        row.lifecycle.offline = .None
+        row.lifecycle.preparing = false
+        if row.lifecycle.closed { continue }
+        if input_issue(status.inputs, row.input.value) is .Some(issue) {
+            if issue.reason is .Some(reason) { row.lifecycle.offline = .Some(reason.token()) }
+            else { row.lifecycle.preparing = true }
+        }
+    }
     snapshot.display_output_status = status.display_output_status.clone()
     for stream in mut snapshot.streams {
         stream.realized = .Unavailable
@@ -197,16 +206,19 @@ priv fn sync_reader(mut feed: Feed, show: freemix.engine.ShowState, input: freem
 
 priv fn source_state(mut status: FeedStatus, state: freemix.live_source.SourceState) {
     status.fault = .None
+    status.offline = .None
     status.state = match state {
         .Playing => "playing",
         .Buffering => "buffering",
         .Paused => "paused",
         .Ended => "ended",
         .Recovering { error, .. } => {
+            status.offline = .Some(source_reason(status.kind, error))
             status.fault = .Some(std.text.show(error))
             "recovering"
         },
         .Failed { error } => {
+            status.offline = .Some(source_reason(status.kind, error))
             status.fault = .Some(std.text.show(error))
             "failed"
         },
@@ -220,6 +232,8 @@ priv fn close_feed(mut feed: Feed) needs { freemix.live_source.Sources } {
     feed.closed = true
     feed.queue.pending.clear()
     feed.status.state = "closed"
+    feed.status.fault = .None
+    feed.status.offline = .None
     feed.status.buffered = 0
 }
 

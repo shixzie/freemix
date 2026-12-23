@@ -1,5 +1,18 @@
 namespace freemix.client
 
+pub fn Replica.apply_availability(mut replica: Replica, msg: freemix.protocol.InputAvailabilityMessage) -> bool {
+    if replica.server != .Some(msg.server.clone()) { return false }
+    let .Some(snapshot) = replica.snapshot else { return false }
+    let open: Vec<freemix.protocol.WireInputId> = []
+    for row in snapshot.inputs { if !row.lifecycle.closed { open.push(row.input) } }
+    if !msg.matches(replica.revision, replica.availability_frame, open) { return false }
+    let next = snapshot.clone()
+    for row in mut next.inputs { msg.apply_row(row.input, mut row.lifecycle) }
+    replica.snapshot = .Some(move next)
+    replica.availability_frame = msg.frame
+    true
+}
+
 priv fn forget_source(mut replica: Replica, id: freemix.protocol.WireInputId, removed: bool) {
     let _ = replica.media_frames.remove(id.value)
     let _ = replica.paged_pages.remove(id.value)

@@ -1,5 +1,24 @@
 namespace freemix.server
 
+test "input availability: source recovery replaces a queued failure without displacing a receipt" {
+    let report = freemix.protocol.InputAvailabilityMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "desk", state_epoch: 1, project_id: "9", log_id: "show" },
+        revision: 7, frame: 1, issues: [freemix.protocol.InputIssue {
+            input: freemix.protocol.WireInputId { value: 7 }, reason: .Some(.SourceMissing),
+        }],
+    }
+    let q = OutboundQueue.new()
+    assert q.enqueue_durable("accepted", 2, 4096) == .Queued
+    let failure = freemix.protocol.ServerMessage.InputAvailability(report.clone())
+    assert classify_server_message(failure) == .Telemetry(.InputAvailability)
+    assert q.enqueue_telemetry(.InputAvailability, freemix.protocol.encode_server_line(failure)?, 2, 4096) == .Queued
+    report.frame += 1
+    report.issues.clear()
+    let recovery = freemix.protocol.encode_server_line(.InputAvailability(report))?
+    assert q.enqueue_telemetry(.InputAvailability, recovery.clone(), 2, 4096) == .Replaced
+    assert q.bytes_match() && q.drain() == ["accepted", recovery].to_vec()
+}
+
 test "secondary telemetry: a slow console keeps the latest bank frame and all durable receipts" {
     let report = freemix.protocol.MixStatusMessage {
         server: freemix.protocol.ServerIdentity { engine_id: "desk", state_epoch: 1, project_id: "9", log_id: "show" },

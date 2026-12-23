@@ -53,6 +53,7 @@ pub struct Replica {
     pub last_event_kind: Option<str>
     pub last_edit_history: Option<freemix.protocol.EditHistoryStatus>
     pub durable_batches_applied: u64
+    pub availability_frame: u64 = 0
 }
 
 pub fn Replica.new(project_id: freemix.types.ProjectId) -> Replica {
@@ -124,6 +125,7 @@ pub fn Replica.install_snapshot(
         log_id: snapshot.engine.log_id.clone(),
     }
     replica.revision = snapshot.revision
+    replica.availability_frame = snapshot.frame
     replica.last_edit_history = Option.Some(snapshot.edit_history.clone())
     replica.engine = Option.Some(engine)
     replica.server = Option.Some(server)

@@ -1,0 +1,47 @@
+namespace freemixd_main
+
+/// Decoder diagnostics are private. No provider-controlled string is
+/// ever used as an availability token, even when preparation failed.
+priv fn source_reason(kind: str, error: freemix.live_source.SourceError) -> freemix.protocol.InputOfflineReason {
+    if kind == "network" { return .NetworkUnavailable }
+    if kind != "media" && kind != "list" && kind != "image" { return .DeviceUnavailable }
+    match error {
+        .NotFound => .SourceMissing,
+        .Truncated | .Replaced => .SourceChanged,
+        .MissingTool => .ToolUnavailable,
+        .NotSupported | .InvalidSpec | .MissingStream | .UnsupportedMedia | .Empty => .Unsupported,
+        _ => .DecodeFailed,
+    }
+}
+
+/// A camera may have a second handle for its microphone. A fault on
+/// either wins over buffering, with only one record per catalogue row.
+priv fn input_issue(feeds: [FeedStatus], id: u64) -> Option<freemix.protocol.InputIssue> {
+    let pending = false
+    let input = freemix.protocol.WireInputId { value: id }
+    for feed in feeds {
+        if feed.input != id || feed.state == "closed" { continue }
+        if feed.offline.is_some() || feed.state == "failed" || feed.state == "recovering" {
+            let reason = feed.offline ?? source_reason(feed.kind, .Disconnected)
+            return .Some(freemix.protocol.InputIssue { input, reason: .Some(reason) })
+        }
+        if feed.state == "buffering" || feed.state == "preparing" { pending = true }
+    }
+    if pending { return .Some(freemix.protocol.InputIssue { input, reason: .None }) }
+    .None
+}
+
+priv fn availability_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
+    -> Option<freemix.protocol.ServerMessage> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let status = media.with { live => describe_media(live) }
+    if !status.native { return .None }
+    let issues: Vec<freemix.protocol.InputIssue> = []
+    for row in show.inputs {
+        if row.lifecycle.closed { continue }
+        if input_issue(status.inputs, row.id.value) is .Some(issue) { issues.push(issue) }
+    }
+    .Some(.InputAvailability(freemix.protocol.InputAvailabilityMessage {
+        server: core.server.clone(), revision: core.revision(), frame: show.current_frame, issues: move issues,
+    }))
+}

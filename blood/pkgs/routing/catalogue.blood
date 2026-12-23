@@ -141,6 +141,7 @@ pub fn catalogue_text(inputs: [freemix.protocol.InputStatus], groups: [freemix.p
         out.push("input id=${row.input.value} name=${std.json.encode(row.name)} state=${state}")
         out.push(" category=${group} color=${s.color_label} movie=${row.movie}")
         if s.offline is .Some(reason) { out.push(" offline=${reason}") }
+        if s.preparing { out.push(" preparing=true") }
         out.push("\n")
     }
     out

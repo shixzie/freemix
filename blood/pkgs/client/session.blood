@@ -1178,6 +1178,10 @@ pub fn ClientSession.intake_server(
             if session.replica.apply_mix_status(report) { session.last_server_message_ms = .Some(now_ms) }
             Intake.Telemetry
         }
+        .InputAvailability(report) => {
+            if session.replica.apply_availability(report) { session.last_server_message_ms = .Some(now_ms) }
+            Intake.Telemetry
+        }
         .Heartbeat(heartbeat) => {
             let _ = session.accept_heartbeat(heartbeat, now_ms)?
             Intake.HeartbeatObserved

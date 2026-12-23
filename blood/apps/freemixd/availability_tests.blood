@@ -1,0 +1,45 @@
+namespace freemixd_main
+
+test "input availability: snapshots and complete samples share the authority stamp and omit paths and closed rows" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let p = default_demo_project()?
+        p.input_lifecycle[3].lifecycle.closed = true
+        let config = control_config_for(bun_options("volatile.freemix")?, p)
+        let core = freemix.control.ControlCore.from_project(config, p)?
+        let live = new_media()
+        live.native = true
+        let movie = FeedStatus { kind: "media", input: 1 }
+        for (error, reason) in [
+            (freemix.live_source.SourceError.MissingStream, freemix.protocol.InputOfflineReason.Unsupported),
+            (.MissingTool, .ToolUnavailable), (.Truncated, .SourceChanged), (.Replaced, .SourceChanged),
+            (.Decoder { code: 41 }, .DecodeFailed), (.NotFound, .SourceMissing),
+        ] {
+            source_state(mut movie, .Failed { error })
+            assert movie.offline == .Some(reason)
+        }
+        movie.fault = .Some("/private/camera.mov")
+        let mic = FeedStatus { kind: "Microphone", input: 2 }
+        source_state(mut mic, .Recovering { attempt: 2, error: .Unreachable })
+        let other = FeedStatus { kind: "network", input: 4 }
+        source_state(mut other, .Failed { error: .NotFound })
+        assert other.offline == .Some(.NetworkUnavailable)
+        live.missing_movies = [movie.clone(), FeedStatus { kind: "Camera", input: 2 }, mic,
+            FeedStatus { kind: "media", input: 3, state: "preparing" }, other]
+        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, move live) } {
+            let snap = freemix.ingress.Authority.snapshot()?
+            let .Some(.InputAvailability(sample)) = DaemonMaintenance.availability_sample() else { assert false; return }
+            assert sample.frame == snap.frame && sample.revision == snap.revision && sample.issues.len() == 3
+            assert snap.inputs[0].lifecycle.offline == .Some("source_missing")
+            assert snap.inputs[1].lifecycle.offline == .Some("device_unavailable")
+            assert snap.inputs[2].lifecycle.preparing && snap.inputs[3].lifecycle.offline.is_none()
+            for row in snap.inputs {
+                let state = row.lifecycle.clone()
+                sample.apply_row(row.input, mut state)
+                assert state == row.lifecycle
+            }
+            assert !std.json.encode(sample).contains("private") && !std.json.encode(snap).contains("private")
+        }
+        source_state(mut movie, .Playing)
+        assert input_issue([movie], 1).is_none()
+    }
+}

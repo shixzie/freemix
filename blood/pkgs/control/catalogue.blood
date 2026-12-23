@@ -110,6 +110,11 @@ pub fn catalogue_admission(before: freemix.model.Project, after: freemix.model.P
     }
     let batch = durable_batch_from_engine(server, revision, show, events, "{}")
     let snapshot = snapshot_from_show(show, revision, server.engine_identity())
+    // Reserve the longest possible volatile reason. Losing every provider
+    // must not make the catalogue impossible to send to a reconnecting peer.
+    for row in mut snapshot.inputs {
+        if !row.lifecycle.closed { row.lifecycle.offline = .Some("network_unavailable") }
+    }
     if (try freemix.protocol.encode_server_line(.Snapshot(snapshot))).is_err() ||
         (try freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))).is_err() {
         return .Err(catalogue_limit("the input catalogue exceeds the control record limit"))

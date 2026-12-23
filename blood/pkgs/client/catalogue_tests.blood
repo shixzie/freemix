@@ -4,6 +4,44 @@ priv fn change_payload(change: freemix.protocol.InputChange) -> freemix.protocol
     .InputLifecycleChanged { change: change.clone(), history: freemix.protocol.EditHistoryStatus.empty() }
 }
 
+test "input availability: complete samples heal dropped reports and reject closed, removed and stale rows atomically" {
+    let s = ts_ready_session(7)?
+    let .Some(server) = s.replica.server.clone() else { assert false; return }
+    let report = freemix.protocol.InputAvailabilityMessage {
+        server: server.clone(), revision: 7, frame: 42, issues: [
+            freemix.protocol.InputIssue { input: ts_id(1), reason: .None },
+            freemix.protocol.InputIssue { input: ts_id(2), reason: .Some(.SourceMissing) },
+        ],
+    }
+    assert s.intake_server(.InputAvailability(report.clone()), 30)? == .Telemetry
+    assert s.replica.snapshot is .Some(v) && v.inputs[0].lifecycle.preparing &&
+        v.inputs[1].lifecycle.offline == .Some("source_missing")
+    let before = s.replica.snapshot.clone()
+    report.issues.clear()
+    assert !s.replica.apply_availability(report)
+    report.frame = 43
+    report.revision = 6
+    assert !s.replica.apply_availability(report)
+    report.revision = 7
+    report.server.project_id = "wrong"
+    assert !s.replica.apply_availability(report)
+    report.server = server.clone()
+    report.issues = [freemix.protocol.InputIssue { input: ts_id(3), reason: .Some(.DecodeFailed) }]
+    assert !s.replica.apply_availability(report) && s.replica.snapshot == before
+    report.issues.clear()
+    assert s.replica.apply_availability(report)
+    let .Some(v) = s.replica.snapshot else { assert false; return }
+    assert !v.inputs[0].lifecycle.preparing && v.inputs[1].lifecycle.offline.is_none()
+    let row = v.inputs[1].clone()
+    row.lifecycle.closed = true
+    s.replica.apply_event(ts_event(8, change_payload(.Updated { row: freemix.protocol.InputUpdate { row }, replaced: false })))?
+    report.frame += 1
+    report.revision = 8
+    report.issues = [freemix.protocol.InputIssue { input: ts_id(2), reason: .Some(.DecodeFailed) }]
+    assert !s.replica.apply_availability(report)
+    assert s.replica.revision == 8 && s.replica.availability_frame == 43
+}
+
 test "input catalogue client: invalid revisions and late failures preserve roster, media transport, pending preview and history" {
     let s = ts_ready_session(7)?
     let row = ts_input_status(7, "Movie")

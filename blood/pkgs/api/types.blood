@@ -96,6 +96,7 @@ pub struct ApiInputView {
     pub paused: bool
     pub closed: bool
     pub offline: Option<str>
+    pub preparing: bool = false
 }
 
 /// One overlay channel in API answers.
@@ -220,6 +221,7 @@ pub fn api_input_view(status: freemix.protocol.InputStatus) -> ApiInputView {
         paused: status.lifecycle.paused,
         closed: status.lifecycle.closed,
         offline: status.lifecycle.offline.clone(),
+        preparing: status.lifecycle.preparing,
     }
 }
 

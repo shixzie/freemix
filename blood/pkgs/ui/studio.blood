@@ -130,6 +130,7 @@ pub struct StudioModel {
     pub secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState> = [],
     pub stingers: Vec<freemix.protocol.StingerStatus> = [],
     pub mix_frame: u64 = 0,
+    pub availability_frame: u64 = 0,
     pub main_mix_busy: bool = false,
     pub main_stinger: Option<freemix.protocol.WireStingerSlotId> = .None,
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None,
@@ -403,6 +404,7 @@ fn studio_apply_snapshot(
     next.secondary_mix_states = snapshot.secondary_mix_states.clone()
     next.stingers = snapshot.stingers.clone()
     next.mix_frame = snapshot.frame
+    next.availability_frame = snapshot.frame
     next.show_rate = snapshot.frame_rate
     next.playlist_pending = snapshot.playlist_follows
     next.playlist_status = freemix.protocol.PlaylistStatus {}
@@ -775,6 +777,17 @@ pub fn apply_server_message(
             UiApplyResult { model: next, reconciled, handled: true, notices: [] }
         }
         .Event(event) => studio_apply_event(model, event, now_ms),
+        .InputAvailability(status) => {
+            let next = model.clone()
+            let open: Vec<freemix.protocol.WireInputId> = []
+            for row in model.inputs { if !row.lifecycle.closed { open.push(wire_input(row.input)) } }
+            if model.has_view && model.engine == .Some(status.server.engine_identity()) &&
+                status.matches(model.revision, model.availability_frame, open) {
+                for row in mut next.inputs { status.apply_row(wire_input(row.input), mut row.lifecycle) }
+                next.availability_frame = status.frame
+            }
+            UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
+        }
         .SecondaryMixStatus(status) => {
             let next = model.clone()
             if model.has_view && model.engine == .Some(status.server.engine_identity()) &&

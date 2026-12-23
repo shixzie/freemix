@@ -4,6 +4,23 @@ priv fn input_event(rev: u64, change: freemix.protocol.InputChange) -> freemix.p
     .Event(t_event(rev, .InputLifecycleChanged { change: change.clone(), history: freemix.protocol.EditHistoryStatus.empty() }))
 }
 
+test "input availability: Studio never confuses provider state with the durable catalogue or mix clock" {
+    let m = t_studio_ready()
+    let msg = freemix.protocol.InputAvailabilityMessage { server: t_server(), revision: 3, frame: 8,
+        issues: [freemix.protocol.InputIssue { input: wire_input(m.inputs[0].input), reason: .Some(.ToolUnavailable) }] }
+    let failed = apply_server_message(m, .InputAvailability(msg.clone()), 1000).model
+    assert failed.inputs[0].lifecycle.offline == .Some("tool_unavailable")
+    assert failed.revision == m.revision && failed.mix_frame == m.mix_frame
+    msg.issues.clear()
+    assert apply_server_message(failed, .InputAvailability(msg.clone()), 1010).model == failed
+    msg.frame += 1
+    msg.revision += 1
+    assert apply_server_message(failed, .InputAvailability(msg.clone()), 1020).model == failed
+    msg.revision = m.revision
+    let restored = apply_server_message(failed, .InputAvailability(msg), 1030).model
+    assert restored.inputs == m.inputs && restored.availability_frame == 9
+}
+
 test "Studio input edits respect permissions, locks, current revision, closed Preview and public category references" {
     let model = t_studio_ready()
     let id = wire_input(input_from_u64(2))

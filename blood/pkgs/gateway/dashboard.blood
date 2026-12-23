@@ -97,6 +97,7 @@ priv fn inputs(ctx: Context, state: freemix.api.ApiStatusView, start: str, opera
         }
         if item.closed { out.push("<p>${tr(es, "Closed", "Cerrada")}</p>") }
         if item.paused { out.push("<p>${tr(es, "Paused", "En pausa")}</p>") }
+        if item.preparing { out.push("<p>${tr(es, "Preparing", "Preparando")}</p>") }
         if item.offline is .Some(_) { out.push("<p>${tr(es, "Offline", "Sin conexión")}</p>") }
         let begin = "${start}${hidden("input", "${item.id}")}"
         if operate {

@@ -149,6 +149,51 @@ pub fn InputOfflineReason.from_token(value: str) -> Option<InputOfflineReason> {
     }
 }
 
+/// A sparse, complete sample. A row without a fault is still preparing;
+/// omitted inputs are back online. A lost update heals on the next sample.
+@derive(Copy, Eq, Show, std.Json)
+pub struct InputIssue {
+    pub input: WireInputId
+    pub reason: Option<InputOfflineReason>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct InputAvailabilityMessage {
+    pub server: ServerIdentity
+    pub revision: u64
+    pub frame: u64
+    pub issues: Vec<InputIssue>
+}
+
+pub fn InputAvailabilityMessage.validate(msg: InputAvailabilityMessage) fails { WireError } {
+    if msg.issues.len() > MAX_LIST_ITEMS { fail catalogue_error("input_availability") }
+    for i in 0..msg.issues.len() {
+        if msg.issues[i].input.value == 0 { fail catalogue_error("input_availability") }
+        for j in 0..i {
+            if msg.issues[j].input == msg.issues[i].input { fail catalogue_error("input_availability") }
+        }
+    }
+}
+
+pub fn InputAvailabilityMessage.matches(msg: InputAvailabilityMessage, revision: u64, frame: u64,
+    open: Vec<WireInputId>) -> bool {
+    if msg.revision != revision || msg.frame <= frame || (try msg.validate()).is_err() { return false }
+    for issue in msg.issues { if !open.contains(issue.input) { return false } }
+    true
+}
+
+pub fn InputAvailabilityMessage.apply_row(msg: InputAvailabilityMessage, id: WireInputId, mut state: InputLifecycleStatus) {
+    state.offline = .None
+    state.preparing = false
+    if state.closed { return }
+    for issue in msg.issues {
+        if issue.input != id { continue }
+        if issue.reason is .Some(reason) { state.offline = .Some(reason.token()) }
+        else { state.preparing = true }
+        break
+    }
+}
+
 priv fn validate_public_row(row: InputStatus) fails { WireError } {
     let state = row.lifecycle
     if row.input.value == 0 || !valid_label(row.name, 128) || (state.paused && state.closed) ||
@@ -156,6 +201,7 @@ priv fn validate_public_row(row: InputStatus) fails { WireError } {
         (state.category_id.is_some() && !valid_label(state.category, MAX_INPUT_CATEGORY_NAME_BYTES)) {
         fail catalogue_error("input_lifecycle")
     }
+    if state.preparing && (state.closed || state.offline.is_some()) { fail catalogue_error("input_availability") }
     if state.offline is .Some(reason) && (state.closed || InputOfflineReason.from_token(reason).is_none()) {
         fail catalogue_error("input_availability")
     }
@@ -184,7 +230,7 @@ pub fn validate_catalogue(inputs: [InputStatus], categories: [InputCategoryStatu
 
 priv fn check_public_update(update: InputUpdate) fails { WireError } {
     validate_public_row(update.row)?
-    if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() {
+    if update.delay > MAX_WIRE_INPUT_VIDEO_DELAY_FRAMES || update.row.lifecycle.offline.is_some() || update.row.lifecycle.preparing {
         fail catalogue_error("input_lifecycle")
     }
 }
@@ -251,8 +297,12 @@ pub fn InputChange.apply(change: InputChange, mut inputs: Vec<InputStatus>, mut 
                     fail catalogue_error("updated")
                 }
                 let offline = current.lifecycle.offline.clone()
+                let preparing = current.lifecycle.preparing
                 current = row.row.clone()
-                if !replaced && !current.lifecycle.closed { current.lifecycle.offline = offline }
+                if !replaced && !current.lifecycle.closed {
+                    current.lifecycle.offline = offline
+                    current.lifecycle.preparing = preparing
+                }
                 found = true
             }
             if !found { fail catalogue_error("updated") }

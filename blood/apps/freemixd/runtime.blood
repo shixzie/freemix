@@ -32,6 +32,7 @@ pub service DaemonMaintenance {
     fn display_settings() -> freemix.protocol.DisplaySettings
     fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage>
     fn mix_sample() -> Option<freemix.protocol.ServerMessage>
+    fn availability_sample() -> Option<freemix.protocol.ServerMessage>
     fn service_media(draining: bool) -> bool
 }
 
@@ -49,13 +50,15 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         caller: freemix.ingress.CallerContext,
         req: freemix.protocol.HandshakeRequest,
     ) -> freemix.ingress.HandshakeReply fails { freemix.ingress.AuthorityError } {
-        let reply = freemix.control.control_handshake(state, caller, req)
-        if reply.initial is .Some(.SnapshotData(data)) {
-            let snapshot = data.clone()
-            apply_output_status(mut snapshot, media.with { live => describe_media(live) })
-            reply.initial = .Some(.SnapshotData(move snapshot))
+        state.with { core =>
+            let reply = freemix.control.control_handshake_core(core, caller, req)
+            if reply.initial is .Some(.SnapshotData(data)) {
+                let snapshot = data.clone()
+                apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+                reply.initial = .Some(.SnapshotData(move snapshot))
+            }
+            move reply
         }
-        move reply
     }
 
     fn submit(
@@ -101,9 +104,11 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     }
 
     fn snapshot() -> freemix.protocol.SnapshotMessage fails { freemix.ingress.AuthorityError } {
-        let snapshot = freemix.control.control_snapshot(state)
-        apply_output_status(mut snapshot, media.with { live => describe_media(live) })
-        move snapshot
+        state.with { core =>
+            let snapshot = core.snapshot()
+            apply_output_status(mut snapshot, media.with { live => describe_media(live) })
+            move snapshot
+        }
     }
 
     fn events_page(
@@ -181,6 +186,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage> {
         state.with { core => replay_message(media, core, .None, reels) }
+    }
+
+    fn availability_sample() -> Option<freemix.protocol.ServerMessage> {
+        state.with { core => availability_report(core, media) }
     }
 
     fn mix_sample() -> Option<freemix.protocol.ServerMessage> {
@@ -333,6 +342,9 @@ priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker n
             if due {
                 let media = DaemonMaintenance.media_status()
                 publish_outputs(server, media, now_ms)
+                if media.native && DaemonMaintenance.availability_sample() is .Some(sample) {
+                    freemix.session_io.SessionIo.publish_status(sample, now_ms)
+                }
                 if media.replay.is_some() {
                     for reels in [false, true] {
                         if DaemonMaintenance.replay_sample(reels) is .Some(sample) {

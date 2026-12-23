@@ -391,6 +391,9 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             .SecondaryMixStatus(status) => if s.server == .Some(status.server.clone()) {
                 s.model = freemix.ui.apply_server_message(s.model, .SecondaryMixStatus(status), now_ms).model
             },
+            .InputAvailability(status) => if s.server == .Some(status.server.clone()) {
+                s.model = freemix.ui.apply_server_message(s.model, .InputAvailability(status), now_ms).model
+            },
             .StreamStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .StreamStatus(status), now_ms).model,
             .RecorderStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .RecorderStatus(status), now_ms).model,
             _ => (),

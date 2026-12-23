@@ -571,6 +571,7 @@ pub struct InputLifecycleStatus {
     pub paused: bool,
     pub closed: bool,
     pub offline: Option<str>,
+    pub preparing: bool = false,
 }
 
 @derive(Eq, Show, std.Json)
@@ -1756,6 +1757,7 @@ pub enum ServerMessage {
     DisplayInventory(DisplayInventoryMessage)
     DisplayOutputStatus(DisplayStatusMessage)
     SecondaryMixStatus(MixStatusMessage)
+    InputAvailability(InputAvailabilityMessage)
     ScreenCaptureTargets(ScreenCaptureTargetsMessage)
     WebAccess(WebAccessMessage)
     MultiviewResponse(MultiviewResponse)
