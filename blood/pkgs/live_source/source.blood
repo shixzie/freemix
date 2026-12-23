@@ -108,7 +108,8 @@ priv fn position(s: Source) -> Mark {
     let at = if has_video(s) { tick_start(s, s.frames_out) } else { s.samples_out }
     let found = Mark { at, clip: s.clip, base_ms: s.base_ms }
     for m in s.marks { if m.at <= at { found = m } }
-    Mark { at, clip: found.clip, base_ms: found.base_ms + (at - found.at) / 48 }
+    let elapsed = (at - found.at) * s.spec.speed_basis_points.to_u64() / 480_000
+    Mark { at, clip: found.clip, base_ms: found.base_ms + elapsed }
 }
 
 priv fn flush(mut s: Source) {
@@ -162,8 +163,8 @@ priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) nee
     s.stage = .Stopped
     if s.spec.input is .Url(_) && s.attempts < s.spec.retries && retryable(e) {
         flush(mut s)
-        let ms = 250u64
-        for _ in 0..std.num.min<u64>(s.attempts, 5) { ms *= 2 }
+        let ms = s.spec.retry_delay_ms
+        for _ in 0..std.num.min<u64>(s.attempts, 5) { ms = std.num.min<u64>(ms * 2, 300_000) }
         s.attempts += 1
         s.reconnects += 1
         s.stage = .Waiting { until: now + ms * NS_PER_MS }
@@ -222,6 +223,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         }
         video = video && found.video
         audio = audio && found.audio
+        if s.spec.audio_stream is .Some(_) && !audio { fail SourceError.MissingStream }
         if !video && !audio { fail SourceError.MissingStream }
     }
     s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, s.base_ms, video, audio)?, video, audio)?)
@@ -403,7 +405,7 @@ priv fn pump_probe(mut s: Source, child: u64, now: u64) -> bool
     if exit != (freemix.process.ProcExit.Code { code: 0 }) { fail child_error(child, exit)? }
     release_child(child)?
     s.child = .None
-    let found = parse_probe(std.text.from_utf8_lossy(s.probe.view_of()))
+    let found = parse_probe(std.text.from_utf8_lossy(s.probe.view_of()), s.spec.audio_stream)
     s.probes.insert(s.clip, found)
     s.stage = .Waiting { until: now }
     true

@@ -117,8 +117,44 @@ test "a leading dash or protocol in a path stays a file name" {
 }
 
 test "probe reports ignore cover art" {
-    let s = parse_probe("codec_type=audio\nDISPOSITION:attached_pic=0\ncodec_type=video\nDISPOSITION:attached_pic=1\nduration=1.250000\n")
+    let s = parse_probe("codec_type=audio\nDISPOSITION:attached_pic=0\ncodec_type=video\nDISPOSITION:attached_pic=1\nduration=1.250000\n", .None)
     assert s == Streams { video: false, audio: true, duration_ms: .Some(1250) }
+}
+
+test "file speed, stream selection and mute policy drive real sample and picture clocks" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmspeed")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "tracks.mkv")
+        if !run("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=80x64:r=25:d=2",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:d=2", "-f", "lavfi", "-i", "sine=frequency=800:sample_rate=48000:duration=2",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a", "-c:v", "ffv1", "-c:a", "pcm_s16le", path.clone()])? {
+            assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+            return
+        }
+        let spec = SourceSpec { input: clips([path], false), audio: true, video: .Some(SMALL),
+            speed_basis_points: 20000, mute_at_speed: false, audio_stream: .Some(2) }
+        let id = Sources.open(spec)?
+        let first = drain(id, 1920, 5)?
+        assert first.loud == 5 && Sources.status(id)?.position_ms == 400
+        let before = Sources.status(id)?.generation
+        assert (try Sources.set_speed(id, 40001, true)).is_err()
+        assert Sources.status(id)?.generation == before
+        Sources.set_speed(id, 5000, true)?
+        assert Sources.status(id)?.generation > before
+        let slow = drain(id, 1920, 200)?
+        assert slow.state == .Ended && slow.loud == 0 && slow.ticks == 80
+        Sources.close(id)?
+        spec.audio_stream = .Some(0)
+        let wrong = Sources.open(spec)?
+        assert drain(wrong, 1920, 100)?.state == .Failed { error: .MissingStream }
+        Sources.close(wrong)?
+        spec.audio_stream = .Some(2)
+        let fast = Sources.open(spec)?
+        let total = drain(fast, 1920, 100)?
+        assert total.ticks == 25 && total.loud == 25 && total.audio == 48000
+        Sources.close(fast)?
+    } } }
 }
 
 test "clips play with exact counts, bounds, padding, looping, trim, seek and pause" {

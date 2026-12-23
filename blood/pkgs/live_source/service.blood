@@ -171,6 +171,20 @@ pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clo
         }
     }
 
+    fn set_speed(id: u64, basis_points: u32, mute: bool) fails { SourceError } {
+        if basis_points < 2500 || basis_points > 40000 { fail SourceError.InvalidSpec }
+        state.with_try { mut t =>
+            let i = index_of(t, id)?
+            if is_live(t.sources[i]) { fail SourceError.NotSupported }
+            let at = position(t.sources[i])
+            if t.sources[i].stage != .Stopped || held(t.sources[i]) > 0 || t.sources[i].frames.len() > 0 {
+                seek_source(mut t.sources[i], mut t.dead, at.clip, at.base_ms)?
+            }
+            t.sources[i].spec.speed_basis_points = basis_points
+            t.sources[i].spec.mute_at_speed = mute
+        }
+    }
+
     fn set_repeat(id: u64, repeat: bool) fails { SourceError } {
         state.with_try { mut t =>
             let i = index_of(t, id)?

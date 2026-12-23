@@ -53,7 +53,8 @@ priv fn clip_input(mut args: Vec<str>, clip: Clip, at_ms: u64) {
 priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
     if spec.video is .Some(c) {
         let fps = std.num.max<u64>(c.rate.fps_nominal(), 1)
-        return .Video { mode: freemix.devices.VideoMode { width: c.width, height: c.height, fps }, frames: 1 }
+        let mode = spec.device_mode ?? freemix.devices.VideoMode { width: c.width, height: c.height, fps }
+        return .Video { mode, frames: 1 }
     }
     .Audio { rate: RATE, channels: 2, samples: 1 }
 }
@@ -61,14 +62,14 @@ priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
 /// FFmpeg options for one run. `video` and `audio` say which streams this run decodes.
 priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio: bool) -> Vec<str> fails { SourceError } {
     let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
-    let sound = "0:a:0"
+    let audio_input = 0u64
     match spec.input {
         .Clips { clips, .. } => {
             clip_input(mut args, clips[clip], at_ms)
             // A second demuxer lets either stream run ahead however the file interleaves them.
             if video && audio {
                 clip_input(mut args, clips[clip], at_ms)
-                sound = "1:a:0"
+                audio_input = 1
             }
         }
         .Device(d) => {
@@ -81,6 +82,14 @@ priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio:
             let .Some(allowed) = protocols(url) else { fail SourceError.InvalidSpec }
             pair(mut args, "-protocol_whitelist", allowed)
             pair(mut args, "-format_whitelist", URL_FORMATS)
+            if url.starts_with("https://") || url.starts_with("rtmps://") || url.starts_with("rtsps://") {
+                pair(mut args, "-tls_verify", "1")
+            }
+            match spec.rtsp_transport {
+                .Auto => (),
+                .Tcp => pair(mut args, "-rtsp_transport", "tcp"),
+                .Udp => pair(mut args, "-rtsp_transport", "udp"),
+            }
             pair(mut args, "-i", url)
         }
     }
@@ -88,13 +97,15 @@ priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio:
         // Capital V skips cover art.
         pair(mut args, "-map", "0:V:0")
         let size = "${c.width}:${c.height}"
-        pair(mut args, "-vf", "fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0")
+        let speed = spec.speed_basis_points
+        let clock = if speed == 10000 { "" } else { "settb=AVTB,setpts=PTS*10000/${speed}," }
+        pair(mut args, "-vf", "${clock}fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0")
         pair(mut args, "-fps_mode", "passthrough")
         if spec.input is .Clips { clips, .. } {
             if clips[clip].end_ms is .Some(end) {
                 // The last source frame may outlast the trim, which `-t` does not cut.
-                let part = (end - clips[clip].start_ms - at_ms) * c.rate.num
-                let whole = 1000 * c.rate.den
+                let part = (end - clips[clip].start_ms - at_ms) * c.rate.num * 10
+                let whole = speed.to_u64() * c.rate.den
                 pair(mut args, "-frames:v", "${(part + whole - 1) / whole}")
             }
         }
@@ -103,8 +114,16 @@ priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio:
         args.push("pipe:1")
     }
     if audio {
+        let sound = if spec.audio_stream is .Some(index) { "${audio_input}:${index}" } else { "${audio_input}:a:0" }
         pair(mut args, "-map", sound)
-        pair(mut args, "-af", "aresample=48000:async=1:first_pts=0")
+        let filter = if spec.speed_basis_points == 10000 { "aresample=48000:async=1:first_pts=0" }
+            else {
+                // 50 kHz is an integer multiple of 10000, so the intermediate
+                // clock is exact even for one-basis-point speed increments.
+                let mute = if spec.mute_at_speed { ",volume=0" } else { "" }
+                "aresample=50000:async=1:first_pts=0,asetrate=${spec.speed_basis_points * 5},aresample=48000${mute}"
+            }
+        pair(mut args, "-af", filter)
         pair(mut args, "-ar", "48000")
         pair(mut args, "-ac", "2")
         pair(mut args, "-c:a", "pcm_f32le")
@@ -117,7 +136,7 @@ priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio:
 priv fn probe_args(clip: Clip) -> Vec<str> {
     [
         "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
-        "-show_entries", "stream=codec_type:stream_disposition=attached_pic:format=duration",
+        "-show_entries", "stream=index,codec_type:stream_disposition=attached_pic:format=duration",
         "-of", "default=nw=1", "file:${clip.path}",
     ]
 }
@@ -129,14 +148,17 @@ priv struct Streams {
     duration_ms: Option<u64> = .None
 }
 
-priv fn parse_probe(text: str) -> Streams {
+priv fn parse_probe(text: str, stream: Option<u32>) -> Streams {
     let out = Streams {}
     let pending = false
+    let selected = stream is .None
     for raw in text.split("\n") {
         let line = raw.trim()
-        if line.starts_with("codec_type=") {
+        if line.starts_with("index=") {
+            if stream is .Some(index) { selected = line == "index=${index}" }
+        } else if line.starts_with("codec_type=") {
             pending = line == "codec_type=video"
-            if line == "codec_type=audio" { out.audio = true }
+            if selected && line == "codec_type=audio" { out.audio = true }
         } else if line == "DISPOSITION:attached_pic=0" && pending {
             out.video = true
         } else if line.starts_with("duration=") {
@@ -169,6 +191,17 @@ priv fn classify(log: str, code: u8) -> SourceError {
 
 priv fn check_spec(spec: SourceSpec) fails { SourceError } {
     if spec.video is .None && !spec.audio { fail SourceError.InvalidSpec }
+    if spec.speed_basis_points < 2500 || spec.speed_basis_points > 40000 ||
+        spec.retry_delay_ms < 1 || spec.retry_delay_ms > 300_000 ||
+        (spec.audio_stream is .Some(_) && !spec.audio) { fail SourceError.InvalidSpec }
+    if !(spec.input is .Clips { .. }) && (spec.speed_basis_points != 10000 || spec.audio_stream is .Some(_)) {
+        fail SourceError.InvalidSpec
+    }
+    if spec.device_mode is .Some(_) && (!(spec.input is .Device(_)) || spec.video is .None) { fail SourceError.InvalidSpec }
+    if spec.rtsp_transport != .Auto {
+        let .Url(url) = spec.input else { fail SourceError.InvalidSpec }
+        if !url.starts_with("rtsp://") && !url.starts_with("rtsps://") { fail SourceError.InvalidSpec }
+    }
     if spec.buffer_frames < 2 || spec.buffer_frames > MAX_BUFFER_FRAMES || spec.retries > 1000 ||
         spec.stall_ms < 100 || spec.stall_ms > 600_000 { fail SourceError.InvalidSpec }
     if spec.video is .Some(c) {

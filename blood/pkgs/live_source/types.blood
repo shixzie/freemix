@@ -66,6 +66,9 @@ pub struct Canvas {
     pub rate: freemix.types.FrameRate
 }
 
+@derive(Copy, Eq, Show)
+pub enum RtspTransport { Auto, Tcp, Udp }
+
 /// Request video, audio or both. A clip lacking one of two requested streams supplies
 /// transparent frames or silence for it; a URL lacking one fails with MissingStream.
 pub struct SourceSpec {
@@ -73,11 +76,19 @@ pub struct SourceSpec {
     pub video: Option<Canvas> = .None
     pub audio: bool = false
     pub paused: bool = false
+    /// Clip speed, 2500..40000. Seek and status stay in source time.
+    pub speed_basis_points: u32 = 10_000
+    pub mute_at_speed: bool = true
+    /// Absolute container stream index from ffprobe, not the audio ordinal.
+    pub audio_stream: Option<u32> = .None
+    pub rtsp_transport: RtspTransport = .Auto
+    pub device_mode: Option<freemix.devices.VideoMode> = .None
     /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES). For live inputs this bounds latency.
     pub buffer_frames: u64 = 6
     pub stall_ms: u64 = 10_000
     /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count.
     pub retries: u64 = 8
+    pub retry_delay_ms: u64 = 250
 }
 
 @derive(Copy, Eq, Show)
@@ -148,6 +159,8 @@ pub service Sources {
     fn resume(id: u64) fails { SourceError }
     /// Continues at `at_ms` into the trimmed clip, also after Ended or Failed.
     fn seek(id: u64, clip: u64, at_ms: u64) fails { SourceError }
+    /// Changes speed at the reader position, invalidating prefetched media.
+    fn set_speed(id: u64, basis_points: u32, mute: bool) fails { SourceError }
     fn set_repeat(id: u64, repeat: bool) fails { SourceError }
     /// Reopens a clip at its last position or a URL at once, with fresh retries.
     fn restart(id: u64) fails { SourceError }
