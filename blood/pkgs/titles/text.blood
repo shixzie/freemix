@@ -159,6 +159,7 @@ pub fn align_block_y(block_height_px: u64, box_height_px: u64, align: VerticalAl
 
 priv struct Layouter {
     metrics: TextMetrics,
+    advances: Map<u32, u64>,
     max_width: u64,
     lines: Vec<LaidLine>,
     current: Vec<LaidGlyph>,
@@ -171,9 +172,10 @@ priv struct Layouter {
     truncated: bool,
 }
 
-fn Layouter.new(metrics: TextMetrics, max_width: u64) -> Layouter {
+fn Layouter.new(metrics: TextMetrics, advances: Map<u32, u64>, max_width: u64) -> Layouter {
     Layouter {
         metrics,
+        advances: advances.clone(),
         max_width,
         lines: [],
         current: [],
@@ -277,10 +279,10 @@ fn Layouter.push_char(mut l: Layouter, ch: u32) {
     if code == 32 {
         l.commit_word()
         if l.fresh_line { return }
-        l.line_pen = l.line_pen.saturating_add(char_advance_px(l.metrics, 32))
+        l.line_pen = l.line_pen.saturating_add(face_advance_px(l.metrics, l.advances, 32))
         return
     }
-    let advance = char_advance_px(l.metrics, code)
+    let advance = face_advance_px(l.metrics, l.advances, code)
     let width = glyph_ink_width(l.metrics)
     l.word.push(LaidGlyph {
         ch: code,
@@ -308,7 +310,7 @@ fn Layouter.finish(mut l: Layouter, max_lines: u64, ellipsis: str) -> LaidText {
         if lines.len() > 0 {
             let last_index = lines.len() - 1
             let last = lines[last_index].clone()
-            let replaced = apply_ellipsis(last, l.metrics, l.max_width, ellipsis)
+            let replaced = apply_ellipsis(last, l.metrics, l.advances, l.max_width, ellipsis)
             lines[last_index] = replaced
             ellipsis_applied = true
         }
@@ -328,12 +330,13 @@ fn Layouter.finish(mut l: Layouter, max_lines: u64, ellipsis: str) -> LaidText {
         ellipsis_applied,
     }
 }
-fn ellipsis_glyphs(metrics: TextMetrics, ellipsis: str) -> Vec<LaidGlyph> {
+
+fn ellipsis_glyphs(metrics: TextMetrics, advances: Map<u32, u64>, ellipsis: str) -> Vec<LaidGlyph> {
     let glyphs: Vec<LaidGlyph> = []
     let pen: u64 = 0
     for c: u32 in ellipsis.chars() {
         if c == 10 || c == 13 || c == 9 { continue }
-        let advance = char_advance_px(metrics, c)
+        let advance = face_advance_px(metrics, advances, c)
         let width = glyph_ink_width(metrics)
         glyphs.push(LaidGlyph {
             ch: c,
@@ -349,11 +352,12 @@ fn ellipsis_glyphs(metrics: TextMetrics, ellipsis: str) -> Vec<LaidGlyph> {
 fn apply_ellipsis(
     line: LaidLine,
     metrics: TextMetrics,
+    advances: Map<u32, u64>,
     max_width: u64,
     ellipsis: str,
 ) -> LaidLine {
     let glyphs = line.glyphs.clone()
-    let ell = ellipsis_glyphs(metrics, ellipsis)
+    let ell = ellipsis_glyphs(metrics, advances, ellipsis)
     if ell.len() == 0 {
         return LaidLine { glyphs, width_px: line.width_px }
     }
@@ -425,7 +429,24 @@ pub fn layout_text_with_ellipsis(
     max_lines: u64,
     ellipsis: str,
 ) -> LaidText {
-    let lay = Layouter.new(metrics, max_width_px)
+    layout_face_text(text, metrics, Map.new(), max_width_px, max_lines, ellipsis)
+}
+
+/// Advance of one scalar: the face's own when known, else the built-in one.
+fn face_advance_px(metrics: TextMetrics, advances: Map<u32, u64>, ch: u32) -> u64 {
+    advances.lookup(ch) ?? char_advance_px(metrics, ch)
+}
+
+/// Layout using the per-scalar `advances` of a proportional face.
+fn layout_face_text(
+    text: str,
+    metrics: TextMetrics,
+    advances: Map<u32, u64>,
+    max_width_px: u64,
+    max_lines: u64,
+    ellipsis: str,
+) -> LaidText {
+    let lay = Layouter.new(metrics, advances, max_width_px)
     for c: u32 in text.chars() {
         if lay.used >= MAX_LAYOUT_GLYPHS || lay.lines.len() >= MAX_LAYOUT_LINES {
             lay.truncated = true

@@ -1,0 +1,178 @@
+namespace freemix.titles
+
+/// Largest decoded width or height of one title image.
+pub const MAX_TITLE_IMAGE_DIMENSION: u32 = 8_192
+/// Largest number of image slots one asset set holds.
+pub const MAX_TITLE_IMAGES: u64 = 256
+/// Largest total of decoded image bytes one asset set holds.
+pub const MAX_TITLE_IMAGE_BYTES: u64 = 268_435_456
+/// Largest accepted font file.
+pub const MAX_TITLE_FONT_BYTES: u64 = 33_554_432
+/// Largest number of font faces one asset set holds.
+pub const MAX_TITLE_FONTS: u64 = 32
+
+/// Why caller-supplied pixels or font bytes were refused.
+@derive(Eq, Show, std.Json)
+pub enum TitleAssetError {
+    EmptyName
+    ImageDimensions { width: u32, height: u32 }
+    ImageBytes { expected: u64, actual: u64 }
+    ImageCropOutside { crop: ImageCrop }
+    TooManyImages
+    ImageBudget { bytes: u64 }
+    FontTooLarge { bytes: u64 }
+    FontUnsupported { reason: str }
+    FontMalformed { reason: str }
+    TooManyFonts
+}
+
+/// Source pixels of an image that a slot shows.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ImageCrop {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+/// Decoded, tightly packed, straight-alpha RGBA8 pixels. Only `TitleImage.new`
+/// builds one, so its size always matches its dimensions.
+pub struct TitleImage {
+    width: u32
+    height: u32
+    rgba: Vec<u8>
+    crop: ImageCrop
+}
+
+pub fn TitleImage.new(width: u32, height: u32, move rgba: Vec<u8>) -> TitleImage fails { TitleAssetError } {
+    if width == 0 || height == 0 || width > MAX_TITLE_IMAGE_DIMENSION || height > MAX_TITLE_IMAGE_DIMENSION {
+        fail TitleAssetError.ImageDimensions { width, height }
+    }
+    let expected = width.to_u64() * height.to_u64() * 4
+    if rgba.len() != expected {
+        fail TitleAssetError.ImageBytes { expected, actual: rgba.len() }
+    }
+    TitleImage { width, height, rgba: move rgba, crop: ImageCrop { x: 0, y: 0, width, height } }
+}
+
+/// Restricts the image to `crop`, in full-image pixels, before it is fitted.
+pub fn TitleImage.set_crop(mut picture: TitleImage, crop: ImageCrop) fails { TitleAssetError } {
+    let right = crop.x.to_u64() + crop.width.to_u64()
+    let bottom = crop.y.to_u64() + crop.height.to_u64()
+    if crop.width == 0 || crop.height == 0
+        || right > picture.width.to_u64() || bottom > picture.height.to_u64() {
+        fail TitleAssetError.ImageCropOutside { crop }
+    }
+    picture.crop = crop
+}
+
+struct TitleImageSlot {
+    asset: str
+    picture: TitleImage
+}
+
+struct TitleFontSlot {
+    family: str
+    weight: FontWeight
+    face: TitleFont
+}
+
+/// Everything a title draws that its scene only names: decoded images keyed by
+/// the image field's asset reference, and font faces keyed by family.
+pub struct TitleAssets {
+    images: Vec<TitleImageSlot>
+    fonts: Vec<TitleFontSlot>
+}
+
+pub fn TitleAssets.empty() -> TitleAssets {
+    TitleAssets { images: [], fonts: [] }
+}
+
+/// Adds the pixels for `asset`, replacing any earlier ones.
+pub fn TitleAssets.add_image(mut assets: TitleAssets, asset: str, move picture: TitleImage) fails { TitleAssetError } {
+    if asset.trim().is_empty() { fail TitleAssetError.EmptyName }
+    let bytes = picture.rgba.len()
+    let existing: Option<u64> = .None
+    let i: u64 = 0
+    for slot in assets.images {
+        if slot.asset == asset { existing = .Some(i) } else { bytes += slot.picture.rgba.len() }
+        i += 1
+    }
+    if bytes > MAX_TITLE_IMAGE_BYTES { fail TitleAssetError.ImageBudget { bytes } }
+    let added = TitleImageSlot { asset: asset.clone(), picture: move picture }
+    match existing {
+        .Some(at) => assets.images[at] = move added
+        .None => {
+            if assets.images.len() >= MAX_TITLE_IMAGES { fail TitleAssetError.TooManyImages }
+            assets.images.push(move added)
+        }
+    }
+}
+
+/// Parses `bytes` and registers the face, replacing the same family and weight.
+pub fn TitleAssets.add_font(
+    mut assets: TitleAssets,
+    family: str,
+    weight: FontWeight,
+    move bytes: Vec<u8>,
+) fails { TitleAssetError } {
+    if family.trim().is_empty() { fail TitleAssetError.EmptyName }
+    let face = TitleFont.parse(move bytes)?
+    let existing: Option<u64> = .None
+    let i: u64 = 0
+    for slot in assets.fonts {
+        if slot.weight == weight && slot.family == family { existing = .Some(i) }
+        i += 1
+    }
+    let added = TitleFontSlot { family: family.clone(), weight, face: move face }
+    match existing {
+        .Some(at) => assets.fonts[at] = move added
+        .None => {
+            if assets.fonts.len() >= MAX_TITLE_FONTS { fail TitleAssetError.TooManyFonts }
+            assets.fonts.push(move added)
+        }
+    }
+}
+
+fn TitleAssets.image_index(assets: TitleAssets, asset: str) -> Option<u64> {
+    for i in 0..assets.images.len() {
+        if assets.images[i].asset == asset { return .Some(i) }
+    }
+    .None
+}
+
+/// The face of `family` whose weight is nearest `weight`.
+fn TitleAssets.font_index(assets: TitleAssets, family: str, weight: FontWeight) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_distance: u64 = 10_000
+    let wanted = weight.numeric()
+    for i in 0..assets.fonts.len() {
+        if assets.fonts[i].family != family { continue }
+        let have = assets.fonts[i].weight.numeric()
+        let distance = if have > wanted { have - wanted } else { wanted - have }
+        if distance < best_distance {
+            best = .Some(i)
+            best_distance = distance
+        }
+    }
+    best
+}
+
+/// Something a frame could not draw as authored.
+@derive(Eq, Show, std.Json)
+pub enum TitleDiagnostic {
+    /// No pixels were supplied for the slot's asset; nothing was drawn.
+    MissingImage { element: ElementId, field: FieldId, asset: str }
+    /// No face was supplied for the family; the built-in bitmap face was used.
+    FontFallback { element: ElementId, family: str }
+    /// The face has no usable glyph for the scalar; its replacement was drawn.
+    MissingGlyph { element: ElementId, scalar: u32 }
+}
+
+const MAX_TITLE_DIAGNOSTICS: u64 = 1_024
+
+fn report(mut diagnostics: Vec<TitleDiagnostic>, found: TitleDiagnostic) {
+    if diagnostics.len() < MAX_TITLE_DIAGNOSTICS && !diagnostics.contains(found) {
+        diagnostics.push(found.clone())
+    }
+}

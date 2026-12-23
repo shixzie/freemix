@@ -185,32 +185,6 @@ test "ellipse shape fills inside and leaves corners untouched" {
     assert rgba_at(video.clone(), 4, 4) == COLOR_BLACK
 }
 
-test "image slot draws a tinted placeholder with a brighter border" {
-    let field = FieldDefinition.new(FieldId.new(1), "Logo", FieldValue.Image("asset://missing.png"))
-    let placeholder = Color.rgb(0, 200, 0)
-    let element = Element.new_image(
-        ElementId.new(1),
-        "Logo",
-        Bounds.new(2, 2, 20, 20),
-        FieldId.new(1),
-        placeholder,
-    )
-    let template = TitleTemplate {
-        id: TemplateId.new(34),
-        name: "Image".clone(),
-        width: 32,
-        height: 32,
-        background: COLOR_BLACK,
-        fields: [field].to_vec(),
-        elements: [element].to_vec(),
-        animation: TitleAnimation.empty(),
-    }
-    let video = render_scene_hold(template.instantiate(TitleId.new(1))?)?
-    assert rgba_at(video.clone(), 12, 12) == placeholder
-    assert rgba_at(video.clone(), 2, 2) == Color.rgb(48, 248, 48)
-    assert rgba_at(video.clone(), 0, 0) == COLOR_BLACK
-}
-
 test "animation opacity, offset, scaling, and reverse out affect rendered pixels" {
     let field = FieldDefinition.new(FieldId.new(1), "Text", FieldValue.Text("HH"))
     let style = TextStyle { size_px: 14, color: COLOR_WHITE, ..TextStyle.default() }

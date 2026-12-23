@@ -168,9 +168,10 @@ fn rounded_contains(
 fn ellipse_contains(px: i64, py: i64, rx: i64, ry: i64, rw: i64, rh: i64) -> bool {
     if rw <= 0 || rh <= 0 { return false }
     if px < rx || px >= rx + rw || py < ry || py >= ry + rh { return false }
-    let dx2 = 2 * (px - rx) + 1 - rw
-    let dy2 = 2 * (py - ry) + 1 - rh
-    dx2 * dx2 * rh * rh + dy2 * dy2 * rw * rw <= rw * rw * rh * rh
+    // Floats: the integer form overflows once a scaled ellipse passes 46k pixels.
+    let nx = (2 * (px - rx) + 1 - rw).to_f64() / rw.to_f64()
+    let ny = (2 * (py - ry) + 1 - rh).to_f64() / rh.to_f64()
+    nx * nx + ny * ny <= 1.0
 }
 
 fn draw_shape(
@@ -231,97 +232,202 @@ fn draw_shape(
     }
 }
 
-fn embolden(color: Color) -> Color {
+/// The part of a pixel buffer that may be sampled.
+@derive(Copy)
+struct SampleArea {
+    stride: u64
+    x: i64
+    y: i64
+    width: i64
+    height: i64
+    /// Repeat edge pixels outside the area instead of reading transparency.
+    clamp: bool
+}
+
+/// Averages a `span_u` by `span_v` box centred on `(u, v)`, weighting colour by
+/// alpha. A one-pixel box is bilinear filtering; a larger one is area
+/// averaging, which keeps downscaled images from aliasing.
+fn sample_box(data: [u8], area: SampleArea, u: f64, v: f64, span_u: f64, span_v: f64) -> Color {
+    let u0 = u - span_u / 2.0
+    let u1 = u + span_u / 2.0
+    let v0 = v - span_v / 2.0
+    let v1 = v + span_v / 2.0
+    let red: f64 = 0.0
+    let green: f64 = 0.0
+    let blue: f64 = 0.0
+    let alpha: f64 = 0.0
+    let y = std.f64.floor(v0).to_i64()
+    while y.to_f64() < v1 {
+        let wy = std.f64.min(v1, y.to_f64() + 1.0) - std.f64.max(v0, y.to_f64())
+        let sy = if area.clamp { std.num.max(std.num.min(y, area.height - 1), 0) } else { y }
+        if sy >= 0 && sy < area.height {
+            let x = std.f64.floor(u0).to_i64()
+            while x.to_f64() < u1 {
+                let sx = if area.clamp { std.num.max(std.num.min(x, area.width - 1), 0) } else { x }
+                if sx >= 0 && sx < area.width {
+                    let wx = std.f64.min(u1, x.to_f64() + 1.0) - std.f64.max(u0, x.to_f64())
+                    let at = ((area.y + sy).to_u64() * area.stride + (area.x + sx).to_u64()) * 4
+                    let a = data[at + 3].to_f64() * wx * wy
+                    red += data[at].to_f64() * a
+                    green += data[at + 1].to_f64() * a
+                    blue += data[at + 2].to_f64() * a
+                    alpha += a
+                }
+                x += 1
+            }
+        }
+        y += 1
+    }
+    if alpha <= 0.0 { return COLOR_TRANSPARENT }
     Color {
-        r: std.num.min(color.r.to_u64() + 48, 255).to_u8(),
-        g: std.num.min(color.g.to_u64() + 48, 255).to_u8(),
-        b: std.num.min(color.b.to_u64() + 48, 255).to_u8(),
-        a: color.a,
+        r: opacity_byte(red / alpha / 255.0),
+        g: opacity_byte(green / alpha / 255.0),
+        b: opacity_byte(blue / alpha / 255.0),
+        a: opacity_byte(alpha / (span_u * span_v) / 255.0),
     }
 }
 
-fn draw_image_placeholder(
+/// Fits the cropped picture into `rect`, centred, and clips it there.
+fn draw_image(
     mut pixels: Vec<u8>,
     canvas_w: u64,
     canvas_h: u64,
     rect: DrawRect,
-    tint: Color,
+    picture: TitleImage,
+    fit: ImageFit,
+    scale: f64,
     opacity: f64,
 ) {
-    if rect.width == 0 || rect.height == 0 { return }
-    let base = if tint.a == 0 { Color.rgb(96, 108, 128) } else { tint }
-    fill_rect(mut pixels, canvas_w, canvas_h, rect, base, opacity)
-    let border = embolden(base)
-    let thickness = std.num.min(
-        std.num.max(std.num.min(rect.width, rect.height) / 24, 1),
-        4,
-    )
-    let t = thickness.to_i64()
-    let top = DrawRect { x: rect.x, y: rect.y, width: rect.width, height: thickness }
-    let bottom = DrawRect {
-        x: rect.x,
-        y: rect.y + rect.height.to_i64() - t,
-        width: rect.width,
-        height: thickness,
+    let source_w = picture.crop.width.to_f64()
+    let source_h = picture.crop.height.to_f64()
+    let ratio_x = rect.width.to_f64() / source_w
+    let ratio_y = rect.height.to_f64() / source_h
+    let (scale_x, scale_y) = match fit {
+        .Stretch => (ratio_x, ratio_y)
+        .Contain => (std.f64.min(ratio_x, ratio_y), std.f64.min(ratio_x, ratio_y))
+        .Cover => (std.f64.max(ratio_x, ratio_y), std.f64.max(ratio_x, ratio_y))
+        .None => (scale, scale)
     }
-    let left = DrawRect { x: rect.x, y: rect.y, width: thickness, height: rect.height }
-    let right = DrawRect {
-        x: rect.x + rect.width.to_i64() - t,
-        y: rect.y,
-        width: thickness,
-        height: rect.height,
+    let width = std.num.max(round_i64(source_w * scale_x), 1)
+    let height = std.num.max(round_i64(source_h * scale_y), 1)
+    let left = rect.x + (rect.width.to_i64() - width) / 2
+    let top = rect.y + (rect.height.to_i64() - height) / 2
+    let x0 = std.num.max(std.num.max(rect.x, left), 0)
+    let y0 = std.num.max(std.num.max(rect.y, top), 0)
+    let x1 = std.num.min(std.num.min(rect.x + rect.width.to_i64(), left + width), canvas_w.to_i64())
+    let y1 = std.num.min(std.num.min(rect.y + rect.height.to_i64(), top + height), canvas_h.to_i64())
+    let step_x = source_w / width.to_f64()
+    let step_y = source_h / height.to_f64()
+    let unscaled = step_x == 1.0 && step_y == 1.0
+    let area = SampleArea {
+        stride: picture.width.to_u64(),
+        x: picture.crop.x.to_i64(),
+        y: picture.crop.y.to_i64(),
+        width: picture.crop.width.to_i64(),
+        height: picture.crop.height.to_i64(),
+        clamp: true,
     }
-    fill_rect(mut pixels, canvas_w, canvas_h, top, border, opacity)
-    fill_rect(mut pixels, canvas_w, canvas_h, bottom, border, opacity)
-    fill_rect(mut pixels, canvas_w, canvas_h, left, border, opacity)
-    fill_rect(mut pixels, canvas_w, canvas_h, right, border, opacity)
+    let y = y0
+    while y < y1 {
+        let v = ((y - top).to_f64() + 0.5) * step_y
+        let x = x0
+        while x < x1 {
+            let u = ((x - left).to_f64() + 0.5) * step_x
+            let color = if unscaled {
+                let at = ((area.y + y - top).to_u64() * area.stride + (area.x + x - left).to_u64()) * 4
+                Color { r: picture.rgba[at], g: picture.rgba[at + 1], b: picture.rgba[at + 2], a: picture.rgba[at + 3] }
+            } else {
+                sample_box(
+                    picture.rgba, area, u, v, std.f64.max(step_x, 1.0), std.f64.max(step_y, 1.0),
+                )
+            }
+            blend_pixel(mut pixels, canvas_w, canvas_h, x, y, color, opacity)
+            x += 1
+        }
+        y += 1
+    }
 }
 
-fn cell_inside(rect: DrawRect, x: i64, y: i64) -> bool {
-    x >= rect.x && x < rect.x + rect.width.to_i64()
-        && y >= rect.y && y < rect.y + rect.height.to_i64()
-}
-
-fn draw_bitmap_char(
+fn draw_mask(
     mut pixels: Vec<u8>,
     canvas_w: u64,
     canvas_h: u64,
     clip: DrawRect,
-    ch: u32,
+    mask: GlyphMask,
     pen_x: i64,
     pen_y: i64,
-    metrics: TextMetrics,
     color: Color,
     opacity: f64,
 ) {
-    let ink_w = glyph_ink_width(metrics).to_i64()
-    let ink_h = glyph_ink_height(metrics).to_i64()
-    if ink_w <= 0 || ink_h <= 0 { return }
-    let dy: i64 = 0
-    while dy < ink_h {
-        let py = pen_y + dy
-        if py >= clip.y && py < clip.y + clip.height.to_i64() && py >= 0 && py < canvas_h.to_i64() {
-            let dx: i64 = 0
-            while dx < ink_w {
-                let px = pen_x + dx
-                if cell_inside(clip, px, py) && px >= 0 && px < canvas_w.to_i64() {
-                    let col = (dx * 5 / ink_w).to_u64()
-                    let row = (dy * 7 / ink_h).to_u64()
-                    if glyph_pixel(ch, col, row) {
-                        blend_pixel(mut pixels, canvas_w, canvas_h, px, py, color, opacity)
-                    }
-                }
-                dx += 1
+    let left = pen_x + mask.left
+    let top = pen_y + mask.top
+    let x0 = std.num.max(std.num.max(clip.x, left), 0)
+    let y0 = std.num.max(std.num.max(clip.y, top), 0)
+    let x1 = std.num.min(std.num.min(clip.x + clip.width.to_i64(), left + mask.width.to_i64()), canvas_w.to_i64())
+    let y1 = std.num.min(std.num.min(clip.y + clip.height.to_i64(), top + mask.height.to_i64()), canvas_h.to_i64())
+    let y = y0
+    while y < y1 {
+        let x = x0
+        while x < x1 {
+            let c = mask.coverage[(y - top).to_u64() * mask.width + (x - left).to_u64()]
+            if c > 0 {
+                let strength = if c == 255 { opacity } else { opacity * c.to_f64() / 255.0 }
+                blend_pixel(mut pixels, canvas_w, canvas_h, x, y, color, strength)
             }
+            x += 1
         }
-        dy += 1
+        y += 1
     }
+}
+
+/// Metrics at `size_px`; a supplied face brings its own default line height.
+fn face_metrics(assets: TitleAssets, font: Option<u64>, style: TextStyle, size_px: u32) -> TextMetrics {
+    let metrics = TextMetrics { font_size_px: size_px, ..TextMetrics.from_style(style.clone()) }
+    match font {
+        .Some(at) if metrics.line_height_px == 0 => {
+            let units = assets.fonts[at].face.ascent - assets.fonts[at].face.descent + assets.fonts[at].face.line_gap
+            let height = std.num.max(round_i64(units.to_f64() * assets.fonts[at].face.scale(size_px)), 1)
+            TextMetrics { line_height_px: height.to_u32(), ..metrics }
+        }
+        _ => metrics
+    }
+}
+
+/// Advances of every scalar in `text`; empty for the built-in face.
+fn face_advances(assets: TitleAssets, font: Option<u64>, metrics: TextMetrics, text: str) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    let .Some(at) = font else { return out }
+    let scale = assets.fonts[at].face.scale(metrics.font_size_px) * metrics.char_width_factor_permille.to_f64() / 1000.0
+    for c: u32 in text.chars() {
+        if out.contains(c) { continue }
+        let glyph = assets.fonts[at].face.glyph_index(c)
+        let dots = c == 0x2026 && glyph == 0
+        let shown = if dots { assets.fonts[at].face.glyph_index(46) } else { glyph }
+        let units = assets.fonts[at].face.advance_units(shown)
+        // Combining marks have no advance and take no letter spacing.
+        let advance = if units == 0 { 0 } else {
+            std.num.max(round_i64(units.to_f64() * scale) + metrics.letter_spacing_px.to_i64(), 0)
+        }
+        out.insert(c, if dots { advance.to_u64() * 3 } else { advance.to_u64() })
+    }
+    out
+}
+
+/// One glyph to paint, in canvas coordinates.
+@derive(Copy)
+struct PlacedGlyph {
+    ch: u32
+    x: i64
+    y: i64
 }
 
 fn draw_text_in_rect(
     mut pixels: Vec<u8>,
     canvas_w: u64,
     canvas_h: u64,
+    assets: TitleAssets,
+    mut diagnostics: Vec<TitleDiagnostic>,
+    element: ElementId,
     clip: DrawRect,
     text: str,
     style: TextStyle,
@@ -335,65 +441,157 @@ fn draw_text_in_rect(
             fill_rect(mut pixels, canvas_w, canvas_h, clip, background, opacity)
         }
     }
-    let box_w = clip.width.to_u64()
-    let metrics = TextMetrics.from_style(style.clone())
+    let font = assets.font_index(style.font_family, style.weight)
+    if font is .None && !text.is_empty() {
+        report(mut diagnostics, TitleDiagnostic.FontFallback { element, family: style.font_family.clone() })
+    }
+    let measured = "${text}${style.ellipsis}"
+    // A ticker is one line that scrolls through its box, so it never wraps.
+    let box_w: u64 = clip.width.to_u64()
+    let wrap: u64 = if forced_x is .Some(_) { 0 } else { box_w }
     let max_lines = style.max_lines.to_u64()
-    let laid = layout_text_with_ellipsis(text, metrics, box_w, max_lines, style.ellipsis.clone())
-    if style.auto_fit_min_px > 0 && style.auto_fit_min_px < style.size_px {
-        let size_floor = style.auto_fit_min_px
-        let shrink = true
-        while shrink && metrics.font_size_px > size_floor && (laid.width_px > box_w || laid.height_px > clip.height.to_u64()) {
-            let next_size = std.num.max(metrics.font_size_px - 1, size_floor)
-            if next_size == metrics.font_size_px { shrink = false } else {
-                metrics = TextMetrics { font_size_px: next_size, ..metrics }
-                laid = layout_text_with_ellipsis(text, metrics, box_w, max_lines, style.ellipsis.clone())
-                if metrics.font_size_px <= size_floor { shrink = false }
-            }
+    let size = style.size_px
+    let metrics = face_metrics(assets, font, style, size)
+    let advances = face_advances(assets, font, metrics, measured)
+    let laid = layout_face_text(text, metrics, advances, wrap, max_lines, style.ellipsis)
+    if style.auto_fit_min_px > 0 {
+        while size > style.auto_fit_min_px && (laid.width_px > box_w || laid.height_px > clip.height.to_u64()) {
+            size -= 1
+            metrics = face_metrics(assets, font, style, size)
+            advances = face_advances(assets, font, metrics, measured)
+            laid = layout_face_text(text, metrics, advances, wrap, max_lines, style.ellipsis)
         }
     }
-    let y_offset = align_block_y(laid.height_px, clip.height.to_u64(), style.alignment.vertical)
-    let line_height = laid.line_height_px.to_i64()
-    let line_y = clip.y + y_offset
+
+    // Only glyphs that can touch the visible box are rasterized.
+    let reach: i64 = 2 * size.to_i64() * std.num.max(metrics.char_width_factor_permille.to_i64(), 1000) / 1000
+    let shadow_x: i64 = 0
+    let shadow_y: i64 = 0
+    if style.shadow is .Some(shadow) {
+        shadow_x = shadow.offset_x_px.to_i64()
+        shadow_y = shadow.offset_y_px.to_i64()
+    }
+    let min_x = std.num.max(clip.x, 0) - reach - std.num.max(shadow_x, 0)
+    let max_x = std.num.min(clip.x + clip.width.to_i64(), canvas_w.to_i64()) + reach - std.num.min(shadow_x, 0)
+    let min_y = std.num.max(clip.y, 0) - reach - std.num.max(shadow_y, 0)
+    let max_y = std.num.min(clip.y + clip.height.to_i64(), canvas_h.to_i64()) + reach - std.num.min(shadow_y, 0)
+
+    let placed: Vec<PlacedGlyph> = []
+    let line_y = clip.y + align_block_y(laid.height_px, clip.height.to_u64(), style.alignment.vertical)
     for line in laid.lines {
         let line_x = match forced_x {
             .Some(x) => clip.x + x
             .None => clip.x + align_line_x(line.width_px, box_w, style.alignment.horizontal)
         }
         for glyph in line.glyphs {
-            let pen_x = line_x + glyph.x
-            if glyph.ch == 0x2026 {
-                let dot_advance = char_advance_px(metrics, 46).to_i64()
-                let k: i64 = 0
-                while k < 3 {
-                    draw_bitmap_char(
-                        mut pixels, canvas_w, canvas_h, clip, 46,
-                        pen_x + k * dot_advance, line_y, metrics, color, opacity,
-                    )
-                    k += 1
+            let known = match font {
+                .Some(at) => assets.fonts[at].face.glyph_index(glyph.ch) != 0
+                .None => glyph.ch >= FONT_FIRST_CHAR && glyph.ch <= FONT_LAST_CHAR
+            }
+            // Faces without an ellipsis draw it as three dots.
+            let dots = !known && glyph.ch == 0x2026
+            if !known && !dots {
+                report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
+            }
+            let count: i64 = if dots { 3 } else { 1 }
+            let k: i64 = 0
+            while k < count {
+                let x = line_x + glyph.x + k * (glyph.advance_px.to_i64() / 3)
+                if x >= min_x && x <= max_x && line_y >= min_y && line_y <= max_y {
+                    placed.push(PlacedGlyph { ch: if dots { 46 } else { glyph.ch }, x, y: line_y })
                 }
-            } else {
-                draw_bitmap_char(
-                    mut pixels, canvas_w, canvas_h, clip, glyph.ch,
-                    pen_x, line_y, metrics, color, opacity,
+                k += 1
+            }
+        }
+        line_y += laid.line_height_px.to_i64()
+    }
+
+    let fills: Map<u32, GlyphMask> = Map.new()
+    let outlines: Map<u32, GlyphMask> = Map.new()
+    for glyph in placed {
+        if fills.contains(glyph.ch) { continue }
+        let mask = match font {
+            .Some(at) => {
+                let index = assets.fonts[at].face.glyph_index(glyph.ch)
+                match assets.fonts[at].face.rasterize(index, metrics) {
+                    .Some(drawn) => drawn
+                    .None => {
+                        report(mut diagnostics, TitleDiagnostic.MissingGlyph { element, scalar: glyph.ch })
+                        GlyphMask.empty()
+                    }
+                }
+            }
+            .None => bitmap_mask(glyph.ch, metrics)
+        }
+        if style.outline is .Some(outline) {
+            outlines.insert(glyph.ch, mask.dilated(outline.width_px))
+        }
+        fills.insert(glyph.ch, mask)
+    }
+    if style.shadow is .Some(shadow) {
+        for glyph in placed {
+            let found = if style.outline is .Some(_) { outlines.get_view(glyph.ch) } else { fills.get_view(glyph.ch) }
+            if found is .Some(mask) {
+                draw_mask(
+                    mut pixels, canvas_w, canvas_h, clip, mask,
+                    glyph.x + shadow_x, glyph.y + shadow_y, shadow.color, opacity,
                 )
             }
         }
-        line_y += line_height
+    }
+    if style.outline is .Some(outline) {
+        for glyph in placed {
+            if outlines.get_view(glyph.ch) is .Some(mask) {
+                draw_mask(mut pixels, canvas_w, canvas_h, clip, mask, glyph.x, glyph.y, outline.color, opacity)
+            }
+        }
+    }
+    for glyph in placed {
+        if fills.get_view(glyph.ch) is .Some(mask) {
+            draw_mask(mut pixels, canvas_w, canvas_h, clip, mask, glyph.x, glyph.y, color, opacity)
+        }
     }
     laid.height_px
 }
 
+/// Scales a non-zero length without letting it reach zero.
+fn scaled_px(value: u32, scale: f64, maximum: u32) -> u32 {
+    if value == 0 { return 0 }
+    std.f64.clamp(value.to_f64() * scale + 0.5, 1.0, maximum.to_f64()).to_u32()
+}
+
+fn scaled_offset(value: i32, scale: f64) -> i32 {
+    round_i64(std.f64.clamp(value.to_f64() * scale, -32_768.0, 32_768.0)).to_i32()
+}
+
 fn scaled_style(style: TextStyle, scale: f64) -> TextStyle {
     if scale == 1.0 { return style.clone() }
-    let scaled = round_i64(style.size_px.to_f64() * scale)
-    let size = if scaled < 1 { 1 } else if scaled > MAX_FONT_SIZE_PX.to_i64() { MAX_FONT_SIZE_PX } else { scaled.to_u32() }
-    let scaled_spacing = round_i64(style.letter_spacing_px.to_f64() * scale).to_i32()
-    let base = style.clone()
-    TextStyle { size_px: size, letter_spacing_px: scaled_spacing, ..base }
+    let outline: Option<TextOutline> = match style.outline {
+        .Some(o) => .Some(TextOutline { color: o.color, width_px: scaled_px(o.width_px, scale, 64) })
+        .None => .None
+    }
+    let shadow: Option<TextShadow> = match style.shadow {
+        .Some(s) => .Some(TextShadow {
+            color: s.color,
+            offset_x_px: scaled_offset(s.offset_x_px, scale),
+            offset_y_px: scaled_offset(s.offset_y_px, scale),
+        })
+        .None => .None
+    }
+    TextStyle {
+        size_px: scaled_px(style.size_px, scale, MAX_FONT_SIZE_PX),
+        letter_spacing_px: scaled_offset(style.letter_spacing_px, scale),
+        line_height_px: scaled_px(style.line_height_px, scale, 65_536),
+        auto_fit_min_px: scaled_px(style.auto_fit_min_px, scale, MAX_FONT_SIZE_PX),
+        outline,
+        shadow,
+        ..style.clone()
+    }
 }
 
 fn scaled_rect(bounds: Bounds, pose: ElementPose) -> DrawRect {
-    let scale = pose.scale
+    // Keyframe values are not range-checked, so keep the arithmetic in range.
+    let scale = std.num.min(pose.scale, 1_000_000.0)
     if scale <= 0.0 { return DrawRect { x: 0, y: 0, width: 0, height: 0 } }
     let new_w = round_dim(bounds.width.to_f64() * scale)
     let new_h = round_dim(bounds.height.to_f64() * scale)
@@ -401,16 +599,93 @@ fn scaled_rect(bounds: Bounds, pose: ElementPose) -> DrawRect {
     let center_dx = (bounds.width.to_i64() - new_w.to_i64()) / 2
     let center_dy = (bounds.height.to_i64() - new_h.to_i64()) / 2
     DrawRect {
-        x: bounds.x.to_i64() + round_i64(pose.offset_x) + center_dx,
-        y: bounds.y.to_i64() + round_i64(pose.offset_y) + center_dy,
+        x: bounds.x.to_i64() + round_i64(std.f64.clamp(pose.offset_x, -1_000_000_000.0, 1_000_000_000.0)) + center_dx,
+        y: bounds.y.to_i64() + round_i64(std.f64.clamp(pose.offset_y, -1_000_000_000.0, 1_000_000_000.0)) + center_dy,
         width: new_w,
         height: new_h,
     }
 }
 
+/// Draws an element upright into its own layer, then turns that layer
+/// `angle` degrees clockwise about the element's centre. The layer holds only
+/// the part of the element that can land on the canvas.
+fn render_rotated(
+    mut pixels: Vec<u8>,
+    canvas_w: u64,
+    canvas_h: u64,
+    scene: TitleScene,
+    assets: TitleAssets,
+    mut diagnostics: Vec<TitleDiagnostic>,
+    element: Element,
+    rect: DrawRect,
+    options: RenderOptions,
+    pose: ElementPose,
+    angle: f64,
+) -> () fails { RenderError } {
+    // Quarter turns are exact, so they stay sharp.
+    let (sin, cos): (f64, f64) = if angle == 90.0 { (1.0, 0.0) }
+        else if angle == 180.0 { (0.0, -1.0) }
+        else if angle == 270.0 { (-1.0, 0.0) }
+        else { (std.f64.sin(angle * std.f64.PI / 180.0), std.f64.cos(angle * std.f64.PI / 180.0)) }
+    let half_w = rect.width.to_f64() / 2.0
+    let half_h = rect.height.to_f64() / 2.0
+    let cx = rect.x.to_f64() + half_w
+    let cy = rect.y.to_f64() + half_h
+    let reach_x = std.f64.abs(cos) * half_w + std.f64.abs(sin) * half_h + 1.0
+    let reach_y = std.f64.abs(sin) * half_w + std.f64.abs(cos) * half_h + 1.0
+    let x0 = std.num.max(std.f64.floor(cx - reach_x).to_i64(), 0)
+    let y0 = std.num.max(std.f64.floor(cy - reach_y).to_i64(), 0)
+    let x1 = std.num.min(std.f64.ceil(cx + reach_x).to_i64(), canvas_w.to_i64())
+    let y1 = std.num.min(std.f64.ceil(cy + reach_y).to_i64(), canvas_h.to_i64())
+    if x0 >= x1 || y0 >= y1 { return }
+
+    // Turn the visible box back to find which part of the element it shows.
+    let mid_x = (x0 + x1).to_f64() / 2.0 - cx
+    let mid_y = (y0 + y1).to_f64() / 2.0 - cy
+    let box_w = (x1 - x0).to_f64() / 2.0
+    let box_h = (y1 - y0).to_f64() / 2.0
+    let back_x = cx + cos * mid_x + sin * mid_y
+    let back_y = cy - sin * mid_x + cos * mid_y
+    let back_w = std.f64.abs(cos) * box_w + std.f64.abs(sin) * box_h + 2.0
+    let back_h = std.f64.abs(sin) * box_w + std.f64.abs(cos) * box_h + 2.0
+    let left = std.num.max(std.f64.floor(back_x - back_w).to_i64(), rect.x)
+    let top = std.num.max(std.f64.floor(back_y - back_h).to_i64(), rect.y)
+    let right = std.num.min(std.f64.ceil(back_x + back_w).to_i64(), rect.x + rect.width.to_i64())
+    let bottom = std.num.min(std.f64.ceil(back_y + back_h).to_i64(), rect.y + rect.height.to_i64())
+    if left >= right || top >= bottom { return }
+    let layer_w = (right - left).to_u64()
+    let layer_h = (bottom - top).to_u64()
+    let layer: Vec<u8> = Vec.filled(layer_w * layer_h * 4, 0u8)
+    render_element(
+        mut layer, layer_w, layer_h, scene, assets, mut diagnostics, element,
+        DrawRect { x: rect.x - left, y: rect.y - top, ..rect }, options, pose,
+    )?
+    let area = SampleArea {
+        stride: layer_w, x: 0, y: 0, width: right - left, height: bottom - top, clamp: false,
+    }
+    let y = y0
+    while y < y1 {
+        let dy = y.to_f64() + 0.5 - cy
+        let x = x0
+        while x < x1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let u = cx + cos * dx + sin * dy - left.to_f64()
+            let v = cy - sin * dx + cos * dy - top.to_f64()
+            let color = sample_box(layer, area, u, v, 1.0, 1.0)
+            blend_pixel(mut pixels, canvas_w, canvas_h, x, y, color, 1.0)
+            x += 1
+        }
+        y += 1
+    }
+}
+
 fn render_element(
     mut pixels: Vec<u8>,
+    canvas_w: u64,
+    canvas_h: u64,
     scene: TitleScene,
+    assets: TitleAssets,
+    mut diagnostics: Vec<TitleDiagnostic>,
     element: Element,
     rect: DrawRect,
     options: RenderOptions,
@@ -430,15 +705,19 @@ fn render_element(
         .None => element.style.color
     }
     let style = scaled_style(element.style.clone(), pose.scale)
-    let canvas_w = scene.width.to_u64()
-    let canvas_h = scene.height.to_u64()
     match element.kind.clone() {
         .Shape { shape } => {
             draw_shape(mut pixels, canvas_w, canvas_h, rect, shape, override_color, opacity)
             return
         }
-        .Image { placeholder_color, .. } => {
-            draw_image_placeholder(mut pixels, canvas_w, canvas_h, rect, placeholder_color, opacity)
+        .Image { field, fit, .. } => {
+            let asset = scene.fields.image_asset(field) ?? ""
+            match assets.image_index(asset) {
+                .Some(at) => draw_image(
+                    mut pixels, canvas_w, canvas_h, rect, assets.images[at].picture, fit, pose.scale, opacity,
+                )
+                .None => report(mut diagnostics, TitleDiagnostic.MissingImage { element: element.id, field, asset })
+            }
             return
         }
         .Text { field, runs } => {
@@ -447,7 +726,7 @@ fn render_element(
                 match scene.value_text(field) {
                     .Some(text) => {
                         let _ = draw_text_in_rect(
-                            mut pixels, canvas_w, canvas_h, rect, text, style.clone(),
+                            mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style.clone(),
                             base_color, opacity, .None,
                         )
                         drew_field = true
@@ -458,6 +737,7 @@ fn render_element(
             if !drew_field && runs.len() > 0 {
                 let cursor_y = rect.y
                 let bottom = rect.y + rect.height.to_i64()
+                let background = element.style.background
                 for run in runs {
                     if cursor_y >= bottom { break }
                     if run.size_px > MAX_FONT_SIZE_PX {
@@ -481,10 +761,13 @@ fn render_element(
                         letter_spacing_px: run.letter_spacing_px,
                         line_height_px: run.line_height_px,
                         alignment: Alignment { vertical: .Start, ..style.alignment },
-                        ..style.clone()
+                        background,
+                        ..element.style.clone()
                     }, pose.scale)
+                    // The first run's background already fills the whole box.
+                    background = .None
                     let used = draw_text_in_rect(
-                        mut pixels, canvas_w, canvas_h, remaining, run.text,
+                        mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, remaining, run.text,
                         run_style, run_color, opacity, .None,
                     )
                     cursor_y += used.to_i64()
@@ -495,14 +778,14 @@ fn render_element(
         .Clock { spec } => {
             let text = evaluate_clock(spec, options.time_ms)
             let _ = draw_text_in_rect(
-                mut pixels, canvas_w, canvas_h, rect, text, style, base_color, opacity, .None,
+                mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style, base_color, opacity, .None,
             )
             return
         }
         .ProductionClock { spec } => {
             let text = evaluate_production_clock(spec, options.time_ms)
             let _ = draw_text_in_rect(
-                mut pixels, canvas_w, canvas_h, rect, text, style, base_color, opacity, .None,
+                mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style, base_color, opacity, .None,
             )
             return
         }
@@ -511,23 +794,48 @@ fn render_element(
                 .Some(t) => t
                 .None => ""
             }
-            let metrics = TextMetrics.from_style(style.clone())
-            let content_width = std.num.min(measure_text_width(text, metrics), 4_294_967_295).to_u32()
+            let font = assets.font_index(style.font_family, style.weight)
+            let metrics = face_metrics(assets, font, style, style.size_px)
+            let advances = face_advances(assets, font, metrics, text)
+            let measured: u64 = 0
+            for c: u32 in text.chars() {
+                if c != 10 { measured += face_advance_px(metrics, advances, c) }
+            }
+            let content_width = std.num.min(measured, 4_294_967_295).to_u32()
             let x = evaluate_ticker_position(spec, options.time_ms, rect.width, content_width)
             let _ = draw_text_in_rect(
-                mut pixels, canvas_w, canvas_h, rect, text, style, base_color, opacity, .Some(x),
+                mut pixels, canvas_w, canvas_h, assets, mut diagnostics, element.id, rect, text, style, base_color, opacity, .Some(x),
             )
             return
         }
     }
 }
 
-/// Renders one title frame to a tightly packed RGBA8 `RawVideo` of the
-/// scene's canvas size.
+/// One rendered frame and everything in it that could not be drawn as authored.
+pub struct TitleFrame {
+    pub video: freemix.types.RawVideo
+    pub diagnostics: Vec<TitleDiagnostic>
+}
+
+/// Renders one title frame without supplied assets: text uses the built-in
+/// bitmap face and image slots stay empty. Use `render_scene_with` to supply
+/// images and fonts, or to learn what was missing.
 pub fn render_scene(
     scene: TitleScene,
     options: RenderOptions,
 ) -> freemix.types.RawVideo fails { RenderError } {
+    let frame = render_scene_with(scene, TitleAssets.empty(), options)?
+    frame.video
+}
+
+/// Renders one title frame to a tightly packed straight-alpha RGBA8 `RawVideo`
+/// of the scene's canvas size, drawing images and fonts from `assets`.
+pub fn render_scene_with(
+    scene: TitleScene,
+    assets: TitleAssets,
+    options: RenderOptions,
+) -> TitleFrame fails { RenderError } {
+    let diagnostics: Vec<TitleDiagnostic> = []
     if scene.width == 0 || scene.height == 0 {
         fail RenderError.InvalidCanvas
     }
@@ -567,7 +875,18 @@ pub fn render_scene(
                 )
                 let rect = scaled_rect(element.bounds, pose)
                 if rect.width == 0 || rect.height == 0 { continue }
-                render_element(mut pixels, scene.clone(), element, rect, options, pose)?
+                let angle = std.f64.rem_euclid(pose.rotation_deg, 360.0)
+                if angle == 0.0 {
+                    render_element(
+                        mut pixels, canvas_w, canvas_h, scene, assets, mut diagnostics,
+                        element, rect, options, pose,
+                    )?
+                } else {
+                    render_rotated(
+                        mut pixels, canvas_w, canvas_h, scene, assets, mut diagnostics,
+                        element, rect, options, pose, angle,
+                    )?
+                }
             }
             .None => {}
         }
@@ -581,12 +900,13 @@ pub fn render_scene(
         color: freemix.types.BT709_LIMITED,
     }
     let pts_ms = options.time_ms % 1_000_000_000
-    freemix.types.RawVideo {
+    let video = freemix.types.RawVideo {
         data: pixels,
         format,
         pts_ns: pts_ms.to_i64() * 1_000_000,
         duration_ns: 33_333_333,
     }
+    TitleFrame { video, diagnostics }
 }
 
 pub fn render_scene_at(
@@ -651,5 +971,22 @@ pub layer TitleRenderer.Cpu: TitleRenderer {
     }
     fn render_hold(scene: TitleScene) -> freemix.types.RawVideo fails { RenderError } {
         render_scene_hold(scene)?
+    }
+}
+
+/// Renders with a fixed asset set, so the service draws real images and fonts.
+/// Call `render_scene_with` directly for the frame's diagnostics.
+pub layer TitleRenderer.WithAssets(assets: TitleAssets): TitleRenderer {
+    fn render(
+        scene: TitleScene,
+        time_ms: u64,
+        phase: AnimationPhase,
+    ) -> freemix.types.RawVideo fails { RenderError } {
+        let frame = render_scene_with(scene, assets, RenderOptions.at(time_ms, phase))?
+        frame.video
+    }
+    fn render_hold(scene: TitleScene) -> freemix.types.RawVideo fails { RenderError } {
+        let frame = render_scene_with(scene, assets, RenderOptions.hold(0))?
+        frame.video
     }
 }

@@ -1,0 +1,557 @@
+namespace freemix.titles
+
+/// A TrueType face parsed from caller-supplied bytes: face 0 of a collection,
+/// `glyf` outlines, and `cmap` formats 4 and 12. It never opens a file or looks
+/// up a system font. Every read is bounds-checked and out-of-range reads give
+/// zero, so damaged outlines draw wrongly but never trap.
+pub struct TitleFont {
+    data: Vec<u8>
+    ascent: i64
+    descent: i64
+    line_gap: i64
+    glyph_count: u64
+    metric_count: u64
+    long_loca: bool
+    loca: u64
+    glyf: u64
+    glyf_len: u64
+    hmtx: u64
+    cmap: u64
+    cmap_format: u64
+}
+
+const MAX_GLYPH_POINTS: u64 = 65_536
+const MAX_GLYPH_COMPONENTS: u64 = 256
+const MAX_COMPONENT_DEPTH: u64 = 6
+/// Largest rasterized glyph extent; four times the largest font size.
+const MAX_GLYPH_EXTENT: f64 = 2_048.0
+
+fn be8(data: [u8], at: u64) -> u64 {
+    if at < data.len() { data[at].to_u64() } else { 0 }
+}
+
+fn be16(data: [u8], at: u64) -> u64 {
+    be8(data, at) * 256 + be8(data, at + 1)
+}
+
+fn be16s(data: [u8], at: u64) -> i64 {
+    let v = be16(data, at).to_i64()
+    if v >= 32_768 { v - 65_536 } else { v }
+}
+
+fn be32(data: [u8], at: u64) -> u64 {
+    be16(data, at) * 65_536 + be16(data, at + 2)
+}
+
+/// Offset and length of a table that lies wholly inside the file.
+fn font_table(data: [u8], face: u64, tag: u64) -> Option<(u64, u64)> {
+    let count = be16(data, face + 4)
+    for i in 0..count {
+        let record = face + 12 + i * 16
+        if be32(data, record) == tag {
+            let offset = be32(data, record + 8)
+            let length = be32(data, record + 12)
+            if offset + length > data.len() { return .None }
+            return .Some((offset, length))
+        }
+    }
+    .None
+}
+
+fn require_table(data: [u8], face: u64, tag: u64, name: str, minimum: u64) -> (u64, u64) fails { TitleAssetError } {
+    match font_table(data, face, tag) {
+        .Some((offset, length)) => {
+            if length < minimum { fail TitleAssetError.FontMalformed { reason: "short ${name} table" } }
+            (offset, length)
+        }
+        .None => fail TitleAssetError.FontMalformed { reason: "missing ${name} table" }
+    }
+}
+
+pub fn TitleFont.parse(move bytes: Vec<u8>) -> TitleFont fails { TitleAssetError } {
+    if bytes.len() > MAX_TITLE_FONT_BYTES { fail TitleAssetError.FontTooLarge { bytes: bytes.len() } }
+    let face: u64 = if be32(bytes, 0) == 0x74746366 { be32(bytes, 12) } else { 0 }
+    let version = be32(bytes, face)
+    if version == 0x4F54544F {
+        fail TitleAssetError.FontUnsupported { reason: "CFF outlines" }
+    }
+    if version != 0x00010000 && version != 0x74727565 {
+        fail TitleAssetError.FontMalformed { reason: "not a TrueType font" }
+    }
+    let (head, _) = require_table(bytes, face, 0x68656164, "head", 54)?
+    let (hhea, _) = require_table(bytes, face, 0x68686561, "hhea", 36)?
+    let (maxp, _) = require_table(bytes, face, 0x6D617870, "maxp", 6)?
+    let (hmtx, hmtx_len) = require_table(bytes, face, 0x686D7478, "hmtx", 4)?
+    let (loca, loca_len) = require_table(bytes, face, 0x6C6F6361, "loca", 4)?
+    let (glyf, glyf_len) = require_table(bytes, face, 0x676C7966, "glyf", 0)?
+    let (cmap, _) = require_table(bytes, face, 0x636D6170, "cmap", 4)?
+    let ascent = be16s(bytes, hhea + 4)
+    let descent = be16s(bytes, hhea + 6)
+    if ascent <= 0 || ascent - descent < 16 {
+        fail TitleAssetError.FontMalformed { reason: "unusable vertical metrics" }
+    }
+    let glyph_count = be16(bytes, maxp + 4)
+    let metric_count = be16(bytes, hhea + 34)
+    let long_loca = be16(bytes, head + 50) != 0
+    let entry: u64 = if long_loca { 4 } else { 2 }
+    if glyph_count == 0 || loca_len < (glyph_count + 1) * entry {
+        fail TitleAssetError.FontMalformed { reason: "short loca table" }
+    }
+    if metric_count == 0 || hmtx_len < metric_count * 4 {
+        fail TitleAssetError.FontMalformed { reason: "short hmtx table" }
+    }
+    // Prefer a full-repertoire Unicode map over a BMP-only one.
+    let chosen: u64 = 0
+    let chosen_format: u64 = 0
+    for i in 0..be16(bytes, cmap + 2) {
+        let record = cmap + 4 + i * 8
+        let platform = be16(bytes, record)
+        let encoding = be16(bytes, record + 2)
+        if platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10)) { continue }
+        let at = cmap + be32(bytes, record + 4)
+        let format = be16(bytes, at)
+        if (format == 4 || format == 12) && format > chosen_format {
+            chosen = at
+            chosen_format = format
+        }
+    }
+    if chosen_format == 0 {
+        fail TitleAssetError.FontUnsupported { reason: "no Unicode format 4 or 12 cmap" }
+    }
+    TitleFont {
+        ascent,
+        descent,
+        line_gap: std.num.max(be16s(bytes, hhea + 8), 0),
+        glyph_count,
+        metric_count,
+        long_loca,
+        loca,
+        glyf,
+        glyf_len,
+        hmtx,
+        cmap: chosen,
+        cmap_format: chosen_format,
+        data: move bytes,
+    }
+}
+
+/// Glyph index of a scalar; `0` is the missing glyph.
+pub fn TitleFont.glyph_index(font: TitleFont, scalar: u32) -> u64 {
+    let c = scalar.to_u64()
+    let at = font.cmap
+    let glyph: u64 = 0
+    if font.cmap_format == 12 {
+        let lo: u64 = 0
+        let hi = std.num.min(be32(font.data, at + 12), font.data.len() / 12)
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if be32(font.data, at + 16 + mid * 12 + 4) < c { lo = mid + 1 } else { hi = mid }
+        }
+        let group = at + 16 + lo * 12
+        let start = be32(font.data, group)
+        if lo < be32(font.data, at + 12) && c >= start && c <= be32(font.data, group + 4) {
+            glyph = be32(font.data, group + 8) + c - start
+        }
+    } else if c < 0xFFFF {
+        let segments = be16(font.data, at + 6) / 2
+        let lo: u64 = 0
+        let hi = segments
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if be16(font.data, at + 14 + mid * 2) < c { lo = mid + 1 } else { hi = mid }
+        }
+        let start = be16(font.data, at + 16 + (segments + lo) * 2)
+        if lo < segments && c >= start {
+            let delta = be16(font.data, at + 16 + (segments * 2 + lo) * 2)
+            let range_at = at + 16 + (segments * 3 + lo) * 2
+            let range = be16(font.data, range_at)
+            if range == 0 {
+                glyph = (c + delta) % 65_536
+            } else {
+                let raw = be16(font.data, range_at + range + (c - start) * 2)
+                if raw != 0 { glyph = (raw + delta) % 65_536 }
+            }
+        }
+    }
+    if glyph < font.glyph_count { glyph } else { 0 }
+}
+
+fn TitleFont.advance_units(font: TitleFont, glyph: u64) -> u64 {
+    be16(font.data, font.hmtx + std.num.min(glyph, font.metric_count - 1) * 4)
+}
+
+/// Pixels per font unit: the font size spans ascent to descent.
+fn TitleFont.scale(font: TitleFont, size_px: u32) -> f64 {
+    size_px.to_f64() / (font.ascent - font.descent).to_f64()
+}
+
+/// Maps font units to pixels: `x' = xx*x + xy*y + dx`, `y' = yx*x + yy*y + dy`.
+@derive(Copy)
+struct GlyphMatrix {
+    xx: f64
+    xy: f64
+    yx: f64
+    yy: f64
+    dx: f64
+    dy: f64
+}
+
+@derive(Copy)
+struct GlyphPoint {
+    x: f64
+    y: f64
+    on: bool
+}
+
+@derive(Copy)
+struct GlyphEdge {
+    x0: f64
+    y0: f64
+    x1: f64
+    y1: f64
+}
+
+struct GlyphOutline {
+    edges: Vec<GlyphEdge>
+    points: u64
+    components: u64
+}
+
+fn GlyphMatrix.apply(m: GlyphMatrix, x: f64, y: f64, on: bool) -> GlyphPoint {
+    GlyphPoint { x: m.xx * x + m.xy * y + m.dx, y: m.yx * x + m.yy * y + m.dy, on }
+}
+
+fn midpoint(a: GlyphPoint, b: GlyphPoint) -> GlyphPoint {
+    GlyphPoint { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0, on: true }
+}
+
+fn add_curve(mut edges: Vec<GlyphEdge>, a: GlyphPoint, control: GlyphPoint, b: GlyphPoint) {
+    let ddx = a.x - 2.0 * control.x + b.x
+    let ddy = a.y - 2.0 * control.y + b.y
+    // Keeps the flattening error under a tenth of a pixel.
+    let wanted = std.f64.sqrt(std.f64.sqrt(ddx * ddx + ddy * ddy) * 2.5)
+    let steps: u64 = if wanted < 1.0 { 1 } else if wanted > 31.0 { 32 } else { wanted.to_u64() + 1 }
+    let x = a.x
+    let y = a.y
+    for i in 1..=steps {
+        let t = i.to_f64() / steps.to_f64()
+        let u = 1.0 - t
+        let nx = if i == steps { b.x } else { u * u * a.x + 2.0 * u * t * control.x + t * t * b.x }
+        let ny = if i == steps { b.y } else { u * u * a.y + 2.0 * u * t * control.y + t * t * b.y }
+        edges.push(GlyphEdge { x0: x, y0: y, x1: nx, y1: ny })
+        x = nx
+        y = ny
+    }
+}
+
+fn add_contour(mut edges: Vec<GlyphEdge>, points: [GlyphPoint]) {
+    if points.len() < 2 { return }
+    let first = points[0]
+    let last = points[points.len() - 1]
+    let start = if first.on { first } else if last.on { last } else { midpoint(first, last) }
+    let current = start
+    let control: Option<GlyphPoint> = .None
+    for p in points {
+        match control {
+            .Some(c) => {
+                let target = if p.on { p } else { midpoint(c, p) }
+                add_curve(mut edges, current, c, target)
+                current = target
+                control = if p.on { .None } else { .Some(p) }
+            }
+            .None => {
+                if p.on {
+                    edges.push(GlyphEdge { x0: current.x, y0: current.y, x1: p.x, y1: p.y })
+                    current = p
+                } else {
+                    control = .Some(p)
+                }
+            }
+        }
+    }
+    match control {
+        .Some(c) => add_curve(mut edges, current, c, start)
+        .None => edges.push(GlyphEdge { x0: current.x, y0: current.y, x1: start.x, y1: start.y })
+    }
+}
+
+fn f2dot14(data: [u8], at: u64) -> f64 {
+    be16s(data, at).to_f64() / 16_384.0
+}
+
+fn TitleFont.collect(font: TitleFont, glyph: u64, m: GlyphMatrix, depth: u64, mut out: GlyphOutline) {
+    if glyph >= font.glyph_count || depth > MAX_COMPONENT_DEPTH { return }
+    let from = if font.long_loca { be32(font.data, font.loca + glyph * 4) } else { be16(font.data, font.loca + glyph * 2) * 2 }
+    let to = if font.long_loca { be32(font.data, font.loca + glyph * 4 + 4) } else { be16(font.data, font.loca + glyph * 2 + 2) * 2 }
+    if to <= from || to > font.glyf_len { return }
+    let base = font.glyf + from
+    let contours = be16s(font.data, base)
+    if contours < 0 {
+        font.collect_components(base + 10, m, depth, mut out)
+        return
+    }
+    if contours == 0 { return }
+    let count = contours.to_u64()
+    let point_count = be16(font.data, base + 10 + (count - 1) * 2) + 1
+    out.points += point_count
+    if out.points > MAX_GLYPH_POINTS { return }
+    let at = base + 10 + count * 2
+    at += 2 + be16(font.data, at)
+    let flags: Vec<u64> = []
+    while flags.len() < point_count {
+        let flag = be8(font.data, at)
+        at += 1
+        flags.push(flag)
+        if (flag & 8) != 0 {
+            let repeats = be8(font.data, at)
+            at += 1
+            for _ in 0..repeats {
+                if flags.len() < point_count { flags.push(flag) }
+            }
+        }
+    }
+    let xs: Vec<i64> = []
+    let value: i64 = 0
+    for flag in flags {
+        if (flag & 2) != 0 {
+            let step = be8(font.data, at).to_i64()
+            at += 1
+            value += if (flag & 16) != 0 { step } else { 0 - step }
+        } else if (flag & 16) == 0 {
+            value += be16s(font.data, at)
+            at += 2
+        }
+        xs.push(value)
+    }
+    let points: Vec<GlyphPoint> = []
+    value = 0
+    let index: u64 = 0
+    for flag in flags {
+        if (flag & 4) != 0 {
+            let step = be8(font.data, at).to_i64()
+            at += 1
+            value += if (flag & 32) != 0 { step } else { 0 - step }
+        } else if (flag & 32) == 0 {
+            value += be16s(font.data, at)
+            at += 2
+        }
+        points.push(m.apply(xs[index].to_f64(), value.to_f64(), (flag & 1) != 0))
+        index += 1
+    }
+    let begin: u64 = 0
+    for i in 0..count {
+        let end = be16(font.data, base + 10 + i * 2) + 1
+        if end < begin || end > point_count { return }
+        add_contour(mut out.edges, points.view_of()[begin..end])
+        begin = end
+    }
+}
+
+fn TitleFont.collect_components(font: TitleFont, start: u64, m: GlyphMatrix, depth: u64, mut out: GlyphOutline) {
+    let at = start
+    let more = true
+    while more {
+        out.components += 1
+        if out.components > MAX_GLYPH_COMPONENTS { return }
+        let flags = be16(font.data, at)
+        let glyph = be16(font.data, at + 2)
+        at += 4
+        let dx: f64 = 0.0
+        let dy: f64 = 0.0
+        let wide = (flags & 1) != 0
+        // Point-matched placement (flag 2 clear) keeps the component at its origin.
+        if (flags & 2) != 0 {
+            if wide {
+                dx = be16s(font.data, at).to_f64()
+                dy = be16s(font.data, at + 2).to_f64()
+            } else {
+                let bx = be8(font.data, at).to_i64()
+                let by = be8(font.data, at + 1).to_i64()
+                dx = (if bx >= 128 { bx - 256 } else { bx }).to_f64()
+                dy = (if by >= 128 { by - 256 } else { by }).to_f64()
+            }
+        }
+        at += if wide { 4 } else { 2 }
+        let xx: f64 = 1.0
+        let yx: f64 = 0.0
+        let xy: f64 = 0.0
+        let yy: f64 = 1.0
+        if (flags & 8) != 0 {
+            xx = f2dot14(font.data, at)
+            yy = xx
+            at += 2
+        } else if (flags & 64) != 0 {
+            xx = f2dot14(font.data, at)
+            yy = f2dot14(font.data, at + 2)
+            at += 4
+        } else if (flags & 128) != 0 {
+            xx = f2dot14(font.data, at)
+            yx = f2dot14(font.data, at + 2)
+            xy = f2dot14(font.data, at + 4)
+            yy = f2dot14(font.data, at + 6)
+            at += 8
+        }
+        let origin = m.apply(dx, dy, true)
+        font.collect(glyph, GlyphMatrix {
+            xx: m.xx * xx + m.xy * yx,
+            xy: m.xx * xy + m.xy * yy,
+            yx: m.yx * xx + m.yy * yx,
+            yy: m.yx * xy + m.yy * yy,
+            dx: origin.x,
+            dy: origin.y,
+        }, depth + 1, mut out)
+        more = (flags & 32) != 0
+    }
+}
+
+/// Coverage of one glyph. `left` and `top` place it relative to the pen
+/// position and the top of the line.
+struct GlyphMask {
+    left: i64
+    top: i64
+    width: u64
+    height: u64
+    coverage: Vec<u8>
+}
+
+fn GlyphMask.empty() -> GlyphMask {
+    GlyphMask { left: 0, top: 0, width: 0, height: 0, coverage: [] }
+}
+
+/// Accumulates one edge's signed area into `area`, rows of `stride` cells.
+fn accumulate_edge(mut area: Vec<f64>, stride: u64, height: u64, edge: GlyphEdge) {
+    if edge.y0 == edge.y1 { return }
+    let down = edge.y0 < edge.y1
+    let direction: f64 = if down { 1.0 } else { -1.0 }
+    let top_x = if down { edge.x0 } else { edge.x1 }
+    let top_y = if down { edge.y0 } else { edge.y1 }
+    let bottom_x = if down { edge.x1 } else { edge.x0 }
+    let bottom_y = if down { edge.y1 } else { edge.y0 }
+    let slope = (bottom_x - top_x) / (bottom_y - top_y)
+    let limit = (stride - 2).to_f64()
+    let row = top_y.to_u64()
+    while row < height && row.to_f64() < bottom_y {
+        let from_y = std.f64.max(top_y, row.to_f64())
+        let to_y = std.f64.min(bottom_y, row.to_f64() + 1.0)
+        let signed = (to_y - from_y) * direction
+        let xa = std.f64.clamp(top_x + (from_y - top_y) * slope, 0.0, limit)
+        let xb = std.f64.clamp(top_x + (to_y - top_y) * slope, 0.0, limit)
+        let x0 = std.f64.min(xa, xb)
+        let x1 = std.f64.max(xa, xb)
+        let base = row * stride
+        let cell = x0.to_u64()
+        let last = x1.to_u64()
+        if last == cell {
+            let right = (x0 + x1) / 2.0 - cell.to_f64()
+            area[base + cell] = area[base + cell] + signed * (1.0 - right)
+            area[base + cell + 1] = area[base + cell + 1] + signed * right
+        } else {
+            // Each crossed cell takes the share of the edge inside it.
+            let per_x = signed / (x1 - x0)
+            let c = cell
+            while c <= last {
+                let left = std.f64.max(x0, c.to_f64())
+                let right = std.f64.min(x1, c.to_f64() + 1.0)
+                let part = (right - left) * per_x
+                let inside = (left + right) / 2.0 - c.to_f64()
+                area[base + c] = area[base + c] + part * (1.0 - inside)
+                area[base + c + 1] = area[base + c + 1] + part * inside
+                c += 1
+            }
+        }
+        row += 1
+    }
+}
+
+/// Antialiased coverage of `glyph`, or `None` when it is too large to draw.
+fn TitleFont.rasterize(font: TitleFont, glyph: u64, metrics: TextMetrics) -> Option<GlyphMask> {
+    let scale = font.scale(metrics.font_size_px)
+    let baseline = round_i64(font.ascent.to_f64() * scale)
+    let outline = GlyphOutline { edges: [], points: 0, components: 0 }
+    font.collect(glyph, GlyphMatrix {
+        xx: scale * metrics.char_width_factor_permille.to_f64() / 1000.0,
+        xy: 0.0,
+        yx: 0.0,
+        yy: 0.0 - scale,
+        dx: 0.0,
+        dy: 0.0,
+    }, 0, mut outline)
+    if outline.edges.len() == 0 { return .Some(GlyphMask.empty()) }
+    let x0 = outline.edges[0].x0
+    let y0 = outline.edges[0].y0
+    let x1 = x0
+    let y1 = y0
+    for edge in outline.edges {
+        x0 = std.f64.min(x0, std.f64.min(edge.x0, edge.x1))
+        y0 = std.f64.min(y0, std.f64.min(edge.y0, edge.y1))
+        x1 = std.f64.max(x1, std.f64.max(edge.x0, edge.x1))
+        y1 = std.f64.max(y1, std.f64.max(edge.y0, edge.y1))
+    }
+    if x1 - x0 > MAX_GLYPH_EXTENT || y1 - y0 > MAX_GLYPH_EXTENT
+        || std.f64.abs(x0) > 65_536.0 || std.f64.abs(y0) > 65_536.0 { return .None }
+    let left = std.f64.floor(x0)
+    let top = std.f64.floor(y0)
+    let width = std.f64.ceil(x1 - left).to_u64()
+    let height = std.f64.ceil(y1 - top).to_u64()
+    if width == 0 || height == 0 { return .Some(GlyphMask.empty()) }
+    let stride = width + 2
+    let area: Vec<f64> = Vec.filled(stride * height, 0.0)
+    for edge in outline.edges {
+        accumulate_edge(mut area, stride, height, GlyphEdge {
+            x0: edge.x0 - left,
+            y0: edge.y0 - top,
+            x1: edge.x1 - left,
+            y1: edge.y1 - top,
+        })
+    }
+    let coverage: Vec<u8> = Vec.with_capacity<u8>(width * height)
+    for y in 0..height {
+        let sum: f64 = 0.0
+        for x in 0..width {
+            sum += area[y * stride + x]
+            coverage.push(opacity_byte(std.f64.abs(sum)))
+        }
+    }
+    .Some(GlyphMask { left: left.to_i64(), top: baseline + top.to_i64(), width, height, coverage })
+}
+
+/// The built-in 5x7 glyph as a hard-edged mask.
+fn bitmap_mask(ch: u32, metrics: TextMetrics) -> GlyphMask {
+    let width = glyph_ink_width(metrics).to_u64()
+    let height = glyph_ink_height(metrics).to_u64()
+    let coverage: Vec<u8> = Vec.with_capacity<u8>(width * height)
+    for y in 0..height {
+        for x in 0..width {
+            coverage.push(if glyph_pixel(ch, x * 5 / width, y * 7 / height) { 255 } else { 0 })
+        }
+    }
+    GlyphMask { left: 0, top: 0, width, height, coverage }
+}
+
+/// Grows a mask by a disc of `radius` pixels, for outlines.
+fn GlyphMask.dilated(mask: GlyphMask, radius: u32) -> GlyphMask {
+    if mask.width == 0 || mask.height == 0 { return GlyphMask.empty() }
+    let r = radius.to_i64()
+    let width = mask.width + 2 * radius.to_u64()
+    let height = mask.height + 2 * radius.to_u64()
+    let coverage: Vec<u8> = Vec.filled(width * height, 0u8)
+    for y in 0..mask.height {
+        for x in 0..mask.width {
+            let c = mask.coverage[y * mask.width + x]
+            if c == 0 { continue }
+            let dy = 0 - r
+            while dy <= r {
+                let dx = 0 - r
+                while dx <= r {
+                    if dx * dx + dy * dy <= r * r + r / 2 {
+                        let at = (y.to_i64() + r + dy).to_u64() * width + (x.to_i64() + r + dx).to_u64()
+                        if coverage[at] < c { coverage[at] = c }
+                    }
+                    dx += 1
+                }
+                dy += 1
+            }
+        }
+    }
+    GlyphMask { left: mask.left - r, top: mask.top - r, width, height, coverage }
+}

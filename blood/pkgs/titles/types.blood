@@ -381,8 +381,9 @@ pub struct TickerSpec {
 pub enum ElementKind {
     /// Dynamic text bound to a field, or static rich text runs.
     Text { field: Option<FieldId>, runs: Vec<TextRun> }
-    /// Image slot: the field holds an asset reference; the renderer draws a
-    /// tinted placeholder when no decoded pixels are available.
+    /// Image slot: the field holds an asset reference resolved through
+    /// `TitleAssets`. Without pixels nothing is drawn and the frame reports
+    /// `MissingImage`; `placeholder_color` is only an editor hint.
     Image { field: FieldId, fit: ImageFit, placeholder_color: Color }
     /// Filled and optionally stroked rectangle or ellipse.
     Shape { shape: ShapeStyle }

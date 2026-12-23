@@ -1,0 +1,394 @@
+namespace freemix.titles
+
+priv fn asset_scene(width: u32, height: u32, fields: Vec<FieldDefinition>, element: Element, animation: TitleAnimation) -> TitleScene fails { InstantiateError } {
+    let template = TitleTemplate {
+        id: TemplateId.new(50),
+        name: "Assets",
+        width,
+        height,
+        background: COLOR_BLACK,
+        fields: fields.clone(),
+        elements: [element.clone()].to_vec(),
+        animation: animation.clone(),
+    }
+    template.instantiate(TitleId.new(1))?
+}
+
+priv fn image_scene(bounds: Bounds, fit: ImageFit, animation: TitleAnimation) -> TitleScene fails { InstantiateError } {
+    let field = FieldDefinition.new(FieldId.new(1), "Logo", FieldValue.Image("logo"))
+    let base = Element.new_image(ElementId.new(1), "Logo", bounds, FieldId.new(1), COLOR_GREEN)
+    let element = Element { kind: ElementKind.Image { field: FieldId.new(1), fit, placeholder_color: COLOR_GREEN }, ..base }
+    asset_scene(16, 16, [field].to_vec(), element, animation)?
+}
+
+priv fn text_scene(text: str, style: TextStyle, bounds: Bounds) -> TitleScene fails { InstantiateError } {
+    let field = FieldDefinition.new(FieldId.new(1), "Text", FieldValue.Text(text.clone()))
+    let element = Element.new_text(ElementId.new(1), "Text", bounds, FieldId.new(1), style)
+    asset_scene(64, 32, [field].to_vec(), element, TitleAnimation.empty())?
+}
+
+priv fn rotation(mdeg: i64) -> TitleAnimation {
+    TitleAnimation {
+        in_duration_ms: 0,
+        out_duration_ms: 0,
+        stagger_ms: 0,
+        tracks: [AnimationTrack.single(ElementId.new(1), .Rotation, 0, mdeg)].to_vec(),
+    }
+}
+
+priv fn picture(width: u32, height: u32, colors: Vec<Color>) -> TitleImage fails { TitleAssetError } {
+    let rgba: Vec<u8> = []
+    for c in colors {
+        rgba.push(c.r)
+        rgba.push(c.g)
+        rgba.push(c.b)
+        rgba.push(c.a)
+    }
+    TitleImage.new(width, height, move rgba)?
+}
+
+priv fn logo(width: u32, height: u32, colors: Vec<Color>) -> TitleAssets fails { TitleAssetError } {
+    let assets = TitleAssets.empty()
+    assets.add_image("logo", picture(width, height, colors)?)?
+    assets
+}
+
+priv fn put16(mut out: Vec<u8>, value: u64) {
+    out.push((value / 256 % 256).to_u8())
+    out.push((value % 256).to_u8())
+}
+
+priv fn put32(mut out: Vec<u8>, value: u64) {
+    put16(mut out, value / 65_536)
+    put16(mut out, value % 65_536)
+}
+
+priv fn zeros(count: u64) -> Vec<u8> {
+    Vec.filled(count, 0u8)
+}
+
+/// Glyph outline: one contour of on-curve points, 16-bit coordinates.
+priv fn contour_glyph(points: [(u64, u64)]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put16(mut out, 1)
+    for _ in 0..4 { put16(mut out, 0) }
+    put16(mut out, points.len() - 1)
+    put16(mut out, 0)
+    for _ in 0..points.len() { out.push(1u8) }
+    let previous: u64 = 0
+    for p in points {
+        put16(mut out, (p.0 + 65_536 - previous) % 65_536)
+        previous = p.0
+    }
+    previous = 0
+    for p in points {
+        put16(mut out, (p.1 + 65_536 - previous) % 65_536)
+        previous = p.1
+    }
+    while out.len() % 4 != 0 { out.push(0u8) }
+    out
+}
+
+/// A 1000-unit face, ascent 800, descent -200. Glyph 1 (`é`) is a 500-unit
+/// square, glyph 2 (U+1F600, format 12 only) a right triangle, and glyph 3
+/// (`A`) a composite of glyph 1 moved right by 100 units.
+priv fn test_font(format: u64) -> Vec<u8> {
+    let head = zeros(54)
+    head[18] = 3u8
+    head[19] = 232u8
+    head[51] = 1u8
+    let hhea = zeros(36)
+    hhea[4] = 3u8
+    hhea[5] = 32u8
+    hhea[6] = 255u8
+    hhea[7] = 56u8
+    hhea[35] = 4u8
+    let maxp = zeros(6)
+    maxp[5] = 4u8
+    let hmtx: Vec<u8> = []
+    let advances: [u64; 4] = [500, 600, 1000, 700]
+    for advance in advances {
+        put16(mut hmtx, advance)
+        put16(mut hmtx, 0)
+    }
+    let square = contour_glyph([(0, 0), (0, 500), (500, 500), (500, 0)])
+    let triangle = contour_glyph([(0, 0), (0, 1000), (1000, 0)])
+    let composite: Vec<u8> = []
+    put16(mut composite, 65_535)
+    for _ in 0..4 { put16(mut composite, 0) }
+    put16(mut composite, 3)
+    put16(mut composite, 1)
+    put16(mut composite, 100)
+    put16(mut composite, 0)
+    put16(mut composite, 0)
+    let loca: Vec<u8> = []
+    put32(mut loca, 0)
+    put32(mut loca, 0)
+    put32(mut loca, square.len())
+    put32(mut loca, square.len() + triangle.len())
+    put32(mut loca, square.len() + triangle.len() + composite.len())
+    let glyf: Vec<u8> = []
+    for b in square { glyf.push(b) }
+    for b in triangle { glyf.push(b) }
+    for b in composite { glyf.push(b) }
+    let cmap: Vec<u8> = []
+    put16(mut cmap, 0)
+    put16(mut cmap, 1)
+    put16(mut cmap, 3)
+    put16(mut cmap, if format == 12 { 10 } else { 1 })
+    put32(mut cmap, 12)
+    put16(mut cmap, format)
+    if format == 12 {
+        put16(mut cmap, 0)
+        put32(mut cmap, 52)
+        put32(mut cmap, 0)
+        put32(mut cmap, 3)
+        let groups: [(u64, u64); 3] = [(65, 3), (0xE9, 1), (0x1F600, 2)]
+        for group in groups {
+            put32(mut cmap, group.0)
+            put32(mut cmap, group.0)
+            put32(mut cmap, group.1)
+        }
+    } else {
+        let words: [u64; 18] = [
+            40, 0, 6, 0, 0, 0,
+            65, 0xE9, 0xFFFF, 0,
+            65, 0xE9, 0xFFFF,
+            65_536 - 62, 65_536 - 232, 1,
+            0, 0,
+        ]
+        for word in words { put16(mut cmap, word) }
+        put16(mut cmap, 0)
+    }
+    let tables: Vec<(u64, Vec<u8>)> = []
+    tables.push((0x68656164, head))
+    tables.push((0x68686561, hhea))
+    tables.push((0x6D617870, maxp))
+    tables.push((0x686D7478, hmtx))
+    tables.push((0x6C6F6361, loca))
+    tables.push((0x676C7966, glyf))
+    tables.push((0x636D6170, cmap))
+    let out: Vec<u8> = []
+    put32(mut out, 0x00010000)
+    put16(mut out, tables.len())
+    for _ in 0..3 { put16(mut out, 0) }
+    let offset = 12 + tables.len() * 16
+    for table in tables {
+        put32(mut out, table.0)
+        put32(mut out, 0)
+        put32(mut out, offset)
+        put32(mut out, table.1.len())
+        offset += table.1.len()
+    }
+    for table in tables {
+        for b in table.1 { out.push(b) }
+    }
+    out
+}
+
+test "missing image draws nothing and is reported" {
+    let scene = image_scene(Bounds.new(2, 2, 8, 8), .Contain, TitleAnimation.empty())?
+    let frame = render_scene_with(scene, TitleAssets.empty(), RenderOptions.hold(0))?
+    assert count_pixels_equal(frame.video, COLOR_BLACK) == 16 * 16
+    assert frame.diagnostics == [TitleDiagnostic.MissingImage { element: ElementId.new(1), field: FieldId.new(1), asset: "logo" }].to_vec()
+    assert count_pixels_equal(render_scene_hold(scene)?, COLOR_BLACK) == 16 * 16
+}
+
+test "image slot draws supplied pixels with each fit and stays clipped" {
+    let assets = logo(2, 1, [COLOR_RED, COLOR_BLUE].to_vec())?
+    let at = RenderOptions.hold(0)
+    let contain = render_scene_with(image_scene(Bounds.new(2, 2, 8, 8), .Contain, TitleAnimation.empty())?, assets, at)?
+    assert contain.diagnostics.is_empty()
+    assert rgba_at(contain.video, 2, 3) == COLOR_BLACK
+    assert rgba_at(contain.video, 2, 4) == COLOR_RED
+    assert rgba_at(contain.video, 9, 7) == COLOR_BLUE
+    assert rgba_at(contain.video, 9, 8) == COLOR_BLACK
+    let stretch = render_scene_with(image_scene(Bounds.new(2, 2, 8, 8), .Stretch, TitleAnimation.empty())?, assets, at)?
+    assert rgba_at(stretch.video, 2, 2) == COLOR_RED
+    assert rgba_at(stretch.video, 9, 9) == COLOR_BLUE
+    assert rgba_at(stretch.video, 10, 9) == COLOR_BLACK
+    // Cover crops the 16x8 placement to the 8x8 box.
+    let cover = render_scene_with(image_scene(Bounds.new(2, 2, 8, 8), .Cover, TitleAnimation.empty())?, assets, at)?
+    assert rgba_at(cover.video, 1, 5) == COLOR_BLACK
+    assert rgba_at(cover.video, 2, 2).r > 200 && rgba_at(cover.video, 9, 9).b > 200
+    assert rgba_at(cover.video, 10, 5) == COLOR_BLACK
+    let native = render_scene_with(image_scene(Bounds.new(2, 2, 8, 9), .None, TitleAnimation.empty())?, assets, at)?
+    assert count_pixels_equal(native.video, COLOR_RED) == 1
+    assert rgba_at(native.video, 5, 6) == COLOR_RED && rgba_at(native.video, 6, 6) == COLOR_BLUE
+    // Partly off the canvas: only the visible part is drawn.
+    let edge = render_scene_with(image_scene(Bounds.new(-4, 12, 8, 8), .Stretch, TitleAnimation.empty())?, assets, at)?
+    assert rgba_at(edge.video, 3, 15) == COLOR_BLUE
+    assert rgba_at(edge.video, 4, 15) == COLOR_BLACK
+}
+
+test "image alpha, crop, and downscaling use the source pixels" {
+    let half = Color.new(200, 100, 0, 128)
+    let at = RenderOptions.hold(0)
+    let one = image_scene(Bounds.new(0, 0, 4, 4), .Stretch, TitleAnimation.empty())?
+    let blended = render_scene_with(one, logo(1, 1, [half].to_vec())?, at)?
+    assert rgba_at(blended.video, 1, 1) == Color.rgb(100, 50, 0)
+    let cropped = picture(2, 1, [COLOR_RED, COLOR_BLUE].to_vec())?
+    cropped.set_crop(ImageCrop { x: 1, y: 0, width: 1, height: 1 })?
+    let assets = TitleAssets.empty()
+    assets.add_image("logo", move cropped)?
+    let frame = render_scene_with(one, assets, at)?
+    assert count_pixels_equal(frame.video, COLOR_BLUE) == 16
+    // Averaging ignores the colour hidden under transparent pixels.
+    let small = image_scene(Bounds.new(0, 0, 1, 1), .Stretch, TitleAnimation.empty())?
+    let averaged = render_scene_with(small, logo(2, 1, [COLOR_WHITE, Color.new(255, 0, 0, 0)].to_vec())?, at)?
+    let p = rgba_at(averaged.video, 0, 0)
+    assert p.r == 128 && p.g == 128 && p.b == 128
+}
+
+test "invalid images and crops are refused" {
+    assert (try TitleImage.new(0, 1, [])).is_err()
+    assert (try TitleImage.new(8_193, 1, zeros(8_193 * 4))).is_err()
+    let short = try { let _ = TitleImage.new(2, 2, zeros(15))?; false } catch {
+        TitleAssetError.ImageBytes { expected, actual } => expected == 16 && actual == 15,
+        _ => false,
+    }
+    assert short
+    let ok = picture(1, 1, [COLOR_RED].to_vec())?
+    assert (try ok.set_crop(ImageCrop { x: 1, y: 0, width: 1, height: 1 })).is_err()
+    let assets = TitleAssets.empty()
+    assert (try assets.add_image(" ", move ok)).is_err()
+}
+
+test "rotation turns images clockwise about their centre" {
+    let assets = logo(2, 1, [COLOR_RED, COLOR_BLUE].to_vec())?
+    let bounds = Bounds.new(4, 6, 8, 4)
+    let quarter = render_scene_with(image_scene(bounds, .Stretch, rotation(90_000))?, assets, RenderOptions.hold(0))?
+    assert rgba_at(quarter.video, 6, 4) == COLOR_RED
+    assert rgba_at(quarter.video, 9, 11) == COLOR_BLUE
+    assert rgba_at(quarter.video, 5, 8) == COLOR_BLACK
+    assert rgba_at(quarter.video, 10, 8) == COLOR_BLACK
+    let half = render_scene_with(image_scene(bounds, .Stretch, rotation(-180_000))?, assets, RenderOptions.hold(0))?
+    assert rgba_at(half.video, 4, 6) == COLOR_BLUE
+    assert rgba_at(half.video, 11, 9) == COLOR_RED
+    let full = render_scene_with(image_scene(bounds, .Stretch, rotation(720_000))?, assets, RenderOptions.hold(0))?
+    let still = render_scene_with(image_scene(bounds, .Stretch, TitleAnimation.empty())?, assets, RenderOptions.hold(0))?
+    assert full.video.data == still.video.data
+}
+
+test "rotation applies to shapes, text, and clocks, including past the canvas" {
+    let bar = Element.new_shape(ElementId.new(1), "Bar", Bounds.new(4, 14, 24, 4), ShapeStyle.rect(COLOR_RED))
+    let diagonal = render_scene_hold(asset_scene(32, 32, [], bar, rotation(45_000))?)?
+    assert rgba_at(diagonal, 16, 16) == COLOR_RED
+    assert rgba_at(diagonal, 9, 9) == COLOR_RED && rgba_at(diagonal, 22, 22) == COLOR_RED
+    assert rgba_at(diagonal, 22, 9) == COLOR_BLACK && rgba_at(diagonal, 5, 16) == COLOR_BLACK
+    // A bar far larger than the canvas fills it at any angle.
+    let huge = Element.new_shape(ElementId.new(1), "Huge", Bounds.new(-16_000, -16_000, 32_000, 32_000), ShapeStyle.rect(COLOR_RED))
+    let filled = render_scene_hold(asset_scene(32, 32, [], huge, rotation(33_000))?)?
+    assert count_pixels_equal(filled, COLOR_RED) == 32 * 32
+    let style = TextStyle { size_px: 7, ..TextStyle.default() }
+    let runs = Element.new_text_runs(ElementId.new(1), "T", Bounds.new(12, 12, 8, 8), [TextRun.styled("L", "Sans", .Regular, 7, COLOR_WHITE)].to_vec(), style)
+    let clock = Element.new_clock(ElementId.new(1), "C", Bounds.new(2, 8, 28, 16), ClockSpec {
+        direction: .CountUp, start_value_ms: 0, starts_at_ms: 0, format: .MinutesSeconds,
+    }, style)
+    for element in [runs, clock] {
+        let upright = render_scene_hold(asset_scene(32, 32, [], element, TitleAnimation.empty())?)?
+        let turned = render_scene_hold(asset_scene(32, 32, [], element, rotation(180_000))?)?
+        assert count_pixels_equal(upright, COLOR_BLACK) < 32 * 32
+        for y in 0..32 {
+            for x in 0..32 { assert rgba_at(turned, x, y) == rgba_at(upright, 31 - x, 31 - y) }
+        }
+    }
+}
+
+test "supplied fonts draw their own outlines, advances, and Unicode" {
+    for format in [4u64, 12u64] {
+        let assets = TitleAssets.empty()
+        assets.add_font("Test", .Regular, test_font(format))?
+        let style = TextStyle.new("Test", 20, COLOR_WHITE)
+        // Baseline is 16 px below y=4; the 500-unit square is 10 px.
+        let frame = render_scene_with(text_scene("éA", style, Bounds.new(4, 4, 56, 24))?, assets, RenderOptions.hold(0))?
+        assert frame.diagnostics.is_empty()
+        assert count_pixels_equal(frame.video, COLOR_WHITE) == 200
+        assert rgba_at(frame.video, 4, 10) == COLOR_WHITE && rgba_at(frame.video, 13, 19) == COLOR_WHITE
+        assert rgba_at(frame.video, 14, 10) == COLOR_BLACK && rgba_at(frame.video, 4, 9) == COLOR_BLACK
+        // `é` advances 12 px and the composite sits 2 px further right.
+        assert rgba_at(frame.video, 17, 12) == COLOR_BLACK && rgba_at(frame.video, 18, 12) == COLOR_WHITE
+        let emoji = render_scene_with(text_scene("😀", style, Bounds.new(4, 4, 56, 24))?, assets, RenderOptions.hold(0))?
+        if format == 12 {
+            assert emoji.diagnostics.is_empty()
+            // The triangle's slanted edge is antialiased and clipped at y=4.
+            assert rgba_at(emoji.video, 4, 19) == COLOR_WHITE
+            assert count_pixels_equal(emoji.video, Color.rgb(128, 128, 128)) >= 15
+            assert rgba_at(emoji.video, 4, 3) == COLOR_BLACK
+        } else {
+            assert emoji.diagnostics == [TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0x1F600 }].to_vec()
+        }
+    }
+}
+
+test "font fallback and characters outside the built-in face are reported" {
+    let style = TextStyle { size_px: 7, ..TextStyle.default() }
+    let frame = render_scene_with(text_scene("aé", style, Bounds.new(0, 0, 64, 32))?, TitleAssets.empty(), RenderOptions.hold(0))?
+    assert frame.diagnostics == [
+        TitleDiagnostic.FontFallback { element: ElementId.new(1), family: "Sans" },
+        TitleDiagnostic.MissingGlyph { element: ElementId.new(1), scalar: 0xE9 },
+    ].to_vec()
+}
+
+test "damaged fonts are refused or draw without trapping" {
+    let assets = TitleAssets.empty()
+    assert (try assets.add_font("X", .Regular, [])).is_err()
+    let good = test_font(12)
+    assert (try TitleFont.parse(good.view_of()[0..200].to_vec())).is_err()
+    let state: u64 = 17
+    for _ in 0..300 {
+        let bytes = good.clone()
+        for _ in 0..4 {
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            let at = state / 256 % bytes.len()
+            state = (state * 1_103_515_245 + 12_345) % 2_147_483_648
+            bytes[at] = (state / 256 % 256).to_u8()
+        }
+        let damaged = TitleAssets.empty()
+        if (try damaged.add_font("Test", .Regular, move bytes)).is_err() { continue }
+        let style = TextStyle.new("Test", 20, COLOR_WHITE)
+        let _ = render_scene_with(text_scene("éA😀", style, Bounds.new(0, 0, 64, 32))?, damaged, RenderOptions.hold(0))?
+    }
+}
+
+test "outline and shadow surround the glyph" {
+    let assets = TitleAssets.empty()
+    assets.add_font("Test", .Regular, test_font(4))?
+    let style = TextStyle {
+        outline: .Some(TextOutline { color: COLOR_RED, width_px: 1 }),
+        shadow: .Some(TextShadow { color: COLOR_BLUE, offset_x_px: 4, offset_y_px: 4 }),
+        ..TextStyle.new("Test", 20, COLOR_WHITE)
+    }
+    let frame = render_scene_with(text_scene("é", style, Bounds.new(0, 0, 64, 32))?, assets, RenderOptions.hold(0))?
+    assert rgba_at(frame.video, 5, 10) == COLOR_WHITE
+    assert rgba_at(frame.video, 10, 10) == COLOR_RED
+    assert rgba_at(frame.video, 13, 18) == COLOR_BLUE
+    assert rgba_at(frame.video, 16, 10) == COLOR_BLACK
+}
+
+test "WithAssets layer draws images through the renderer service" {
+    let scene = image_scene(Bounds.new(0, 0, 16, 16), .Stretch, TitleAnimation.empty())?
+    provide { TitleRenderer.WithAssets(logo(1, 1, [COLOR_RED].to_vec())?) } {
+        assert count_pixels_equal(TitleRenderer.render_hold(scene)?, COLOR_RED) == 256
+    }
+}
+
+// Exercises a full production face where macOS ships one; skipped elsewhere.
+test "a system TrueType face renders Unicode text" {
+    provide { std.sys.SystemFs } {
+        let path = "/System/Library/Fonts/Supplemental/Arial.ttf"
+        if std.sys.Fs.exists(path)? {
+            let assets = TitleAssets.empty()
+            assets.add_font("Arial", .Regular, std.sys.Fs.read(path)?)?
+            let style = TextStyle.new("Arial", 24, COLOR_WHITE)
+            let wide = render_scene_with(text_scene("ÅЖWé", style, Bounds.new(0, 0, 64, 32))?, assets, RenderOptions.hold(0))?
+            assert wide.diagnostics.is_empty()
+            let ink = 64 * 32 - count_pixels_equal(wide.video, COLOR_BLACK)
+            assert ink > 200 && ink < 1_200
+            // `o` has a hole: ink on both sides of an empty centre.
+            let ring = render_scene_with(text_scene("O", TextStyle.new("Arial", 32, COLOR_WHITE), Bounds.new(0, 0, 64, 32))?, assets, RenderOptions.hold(0))?
+            assert rgba_at(ring.video, 11, 15) == COLOR_BLACK
+            assert count_pixels_equal(ring.video, COLOR_WHITE) > 40
+        }
+    }
+}
