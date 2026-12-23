@@ -19,6 +19,10 @@ fn apply_media_control(
         .Some(i) => i,
         .None => return .Err(reject_not_found("input", "unknown_media", "input ${input.value} has no configured media"))
     }
+    let followed = show.playlist.followed_movie() == .Some(input)
+    if followed && show.playlist.state is .Paused { .. } && operation is .Play | .Restart {
+        return .Err(reject_conflict("playlist", "playlist_paused", "resume the playlist before playing this movie"))
+    }
     let playback = show.media[index].playback.clone()
     let cue = match operation {
         .Stop | .Restart | .Seek { .. } => true,
@@ -30,6 +34,7 @@ fn apply_media_control(
     show.media[index].playback = playback
     if cue {
         show.media[index].cue_generation = show.media[index].cue_generation.wrapping_add(1)
+        if followed { show.playlist_end = .None }
     }
     events.push(EngineEvent.MediaStateChanged { input, state: new_state })
     .Ok(())

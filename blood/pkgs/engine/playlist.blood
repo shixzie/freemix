@@ -222,9 +222,55 @@ priv fn playlist_take(mut show: ShowState, row: freemix.model.PlaylistEntry, mut
     take_with_transition(mut show, row.input, kind, row.transition.duration_frames, mut events)
 }
 
+/// Stage a decoder discontinuity alongside the take. Program may already
+/// be this input (repeat-one), and its ordinary reader may be at EOF.
+/// A failed transition must leave that reader exactly where it was.
+priv fn playlist_movie(show: ShowState, at: PlaylistCursor) -> Result<Option<(u64, ShowMedia)>, freemix.command.Rejection> {
+    let paused = at.state is .Paused { .. }
+    let input = if at.cue is .Some(i) {
+        let row = show.playlist.entries[i]
+        if !row.follow_media { return .Ok(.None) }
+        row.input
+    } else {
+        if !(at.state is .Playing { .. } | .Paused { .. }) ||
+            paused == (show.playlist.state is .Paused { .. }) { return .Ok(.None) }
+        let .Some(id) = show.playlist.followed_movie() else { return .Ok(.None) }
+        // A delivered end pending a journal write remains due after Resume.
+        if show.playlist_end.is_some() && !paused { return .Ok(.None) }
+        id
+    }
+    let row = require_input_index(show, input)?
+    check_input_open(show, input)?
+    if !paused && show.inputs[row].lifecycle.paused {
+        return .Err(reject_conflict("input", "input_paused", "resume movie input ${input.value} before taking it"))
+    }
+    let .Some(index) = show.media_index(input) else {
+        return .Err(reject_unavailable("input", "movie_unavailable", "playlist entry needs a running movie decoder for input ${input.value}"))
+    }
+    let slot = show.media[index].clone()
+    if at.cue.is_some() {
+        let start = slot.playback.trim_in
+        if show.inputs[row].playback is .Some(settings) {
+            if slot.provider_clock && media_reload_required(slot, settings) {
+                return .Err(reject_conflict("input", "movie_reloading", "wait for the movie decoder to apply its settings"))
+            }
+            start = std.num.max(start, settings.start_frame)
+        }
+        slot.playback.pending_events.clear()
+        if (try slot.playback.seek(freemix.playback.FrameIndex.new(start))).is_err() {
+            return .Err(reject_conflict("input", "movie_not_ready", "the movie start frame is not yet available"))
+        }
+        slot.cue_generation = slot.cue_generation.wrapping_add(1)
+        slot.playback.play()
+    }
+    if paused { slot.playback.pause() } else { slot.playback.play() }
+    .Ok(.Some((index, move slot)))
+}
+
 priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation, frame: u64, mut events: Vec<EngineEvent>)
     -> Result<(), freemix.command.Rejection> {
     let at = step_playlist(show.playlist, operation, frame)?
+    let movie = playlist_movie(show, at)?
     if at.cue is .Some(i) {
         let row = show.playlist.entries[i]
         let before = show.switcher.clone()
@@ -241,6 +287,10 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
         for event in move staged { events.push(move event) }
         events.push(.PlaylistEntryChanged { entry: row.id })
     } else { events.push(.PlaylistChanged) }
+    if movie is .Some((index, slot)) {
+        events.push(.MediaStateChanged { input: slot.input, state: media_state_token(slot.playback.state) })
+        show.media[index] = move slot
+    }
     if at.cue.is_some() || !(at.state is .Playing { .. } | .Paused { .. }) { show.playlist_end = .None }
     show.playlist.state = at.state
     show.playlist.next_take = at.next_take
@@ -250,8 +300,10 @@ priv fn apply_playlist_control(mut show: ShowState, operation: PlaylistOperation
 
 /// Bind an end trigger to this exact airing. Late callbacks, ordinary
 /// playback of a different movie and paused playlists cannot advance it.
-pub fn observe_playlist_media(mut show: ShowState, input: freemix.types.InputId, events: [freemix.playback.MediaEvent]) {
+pub fn observe_playlist_media(mut show: ShowState, input: freemix.types.InputId, cue: u64, events: [freemix.playback.MediaEvent]) {
     let .Playing { entry, take, .. } = show.playlist.state else { return }
+    let .Some(m) = show.media_index(input) else { return }
+    if show.media[m].cue_generation != cue { return }
     let .Some(i) = show.playlist.index_of(entry) else { return }
     let row = show.playlist.entries[i]
     if !row.follow_media || row.input != input { return }

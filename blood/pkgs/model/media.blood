@@ -241,6 +241,17 @@ pub fn Playlist.index_of(p: Playlist, id: u64) -> Option<u64> {
     .None
 }
 
+/// The movie whose delivered blocks govern the current airing. Timed
+/// entries leave the input's transport entirely under operator control.
+pub fn Playlist.followed_movie(p: Playlist) -> Option<freemix.types.InputId> {
+    let id = match p.state {
+        .Playing { entry, .. } | .Paused { entry, .. } => entry,
+        _ => return .None,
+    }
+    let .Some(i) = p.index_of(id) else { return .None }
+    if p.entries[i].follow_media { .Some(p.entries[i].input) } else { .None }
+}
+
 pub fn Playlist.due_frame(p: Playlist) -> Option<u64> {
     match p.state {
         .Armed { start_frame, .. } => .Some(start_frame),

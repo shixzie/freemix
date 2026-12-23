@@ -64,7 +64,7 @@ priv fn apply_output_status(mut snapshot: freemix.protocol.SnapshotMessage, stat
 /// persistence boundary as operator commands; clock updates are volatile.
 pub enum MediaStep {
     Stinger { slot: u8, available: bool }
-    Delivered(freemix.types.InputId)
+    Delivered { input: freemix.types.InputId, cue: u64 }
     Reloaded { input: freemix.types.InputId, playback: freemix.playback.MediaPlayback }
     Measured { input: freemix.types.InputId, available: u64, complete: bool }
     Advance { input: freemix.types.InputId, from: u32 }
@@ -292,7 +292,7 @@ priv fn receive(
     feed.status.reconnects = status.reconnects
     if show.media_index(id) is .Some(i) {
         if status.growth is .Some(g) { note_growth(mut feed, show.media[i].playback, g, mut delivered)? }
-        if block.state == .Playing { delivered.push(.Delivered(id)) }
+        if block.state == .Playing { delivered.push(.Delivered { input: id, cue: feed.cue }) }
         if block.state == .Paused && show.media[i].playback.state == .Stopped { feed.status.state = "stopped" }
         if block.state == .Buffering && status.growth is .Some(g) && g.refreshes > 0 && !g.complete &&
             show.media[i].playback.position().value + 1 >= show.media[i].playback.playable_end().value {

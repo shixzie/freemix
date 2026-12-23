@@ -38,10 +38,10 @@ priv fn commit_media_steps(
                         show.media[i].playback.pending_events.truncate(original)
                     }
                 },
-                .Delivered(id) => {
-                    if show.media_index(id) is .Some(i) && show.media[i].provider_clock {
+                .Delivered { input, cue } => {
+                    if show.media_index(input) is .Some(i) && show.media[i].provider_clock && show.media[i].cue_generation == cue {
                         let tick = show.media[i].playback.tick()
-                        freemix.engine.observe_playlist_media(mut show, id, tick.events)
+                        freemix.engine.observe_playlist_media(mut show, input, cue, tick.events)
                     }
                 },
                 .ListEnded(id) => {

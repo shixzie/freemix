@@ -115,25 +115,74 @@ test "playlist: explicit Stinger slots use ordinal zero once, failed takes resto
 
 test "playlist: follow media advances only for a delivered end from the airing movie" {
     let input = r_input(5)
-    let s = r_ok(ShowState.demo(), .AddInput { input, name: "Film", source: .Media { asset_uri: "asset://film" } })
+    let s = movie()
     s = r_ok(s, .SetPlaylist { loop_mode: .Off, entries: [
         freemix.model.PlaylistEntry { input, id: 7, follow_media: true, duration_frames: 2 },
         freemix.model.PlaylistEntry { input: r_input(3), id: 9, duration_frames: 6 },
     ] })
+    let unmounted = s.clone()
+    unmounted.media.clear()
+    let _ = refused(unmounted, .PlaylistControl { operation: .Start, frame: 0 })
     s = transport(s, .Start, 0)
+    assert s.media[0].cue_generation == 1 && s.media[0].playback.state == .Playing
     s = tick_frame(s, EngineRuntime.new(), 900, 30000).show
     assert s.current_program() == .Some(input) && s.playlist.due_frame().is_none()
     let events = [freemix.playback.MediaEvent.EndTrigger { remaining_frames: 2 }].to_vec()
-    observe_playlist_media(mut s, r_input(3), events)
+    observe_playlist_media(mut s, r_input(3), 1, events)
     assert playlist_due(s, 900).is_none()
-    observe_playlist_media(mut s, input, events)
+    observe_playlist_media(mut s, input, 1, events)
     assert playlist_due(s, 900) == .Some(.MediaEnded { take: 1 })
     s = transport(s, .Jump { entry: 7 }, 901)
     assert playlist_due(s, 902).is_none()
     let _ = refused(s, .PlaylistControl { operation: .MediaEnded { take: 1 }, frame: 902 })
-    observe_playlist_media(mut s, input, events)
+    observe_playlist_media(mut s, input, 1, events)
+    assert playlist_due(s, 902).is_none()
+    observe_playlist_media(mut s, input, 2, events)
     s = tick_frame(s, EngineRuntime.new(), 902, 30000).show
     assert s.current_program() == .Some(r_input(3)) && s.playlist.due_frame() == .Some(908)
+}
+
+test "playlist: each movie take cues its saved start, pause holds the reader, and a failed take cannot rewind it" {
+    let input = input5()
+    let s = movie()
+    s.inputs[4].playback = .Some(freemix.model.MediaPlaybackSettings { start_frame: 93 })
+    s.media[0].provider_clock = false
+    s.media[0].playback.play()
+    for _ in 0..100 { let _ = s.media[0].playback.tick() }
+    assert s.media[0].playback.state == .Ended
+    s = r_ok(s, .SetPlaylist { loop_mode: .One, entries: [
+        freemix.model.PlaylistEntry { input, id: 42, follow_media: true, duration_frames: 10 },
+    ] })
+    let bad = s.clone()
+    bad.playlist.entries[0].transition = freemix.model.PlaylistTransition {
+        kind: .Stinger, duration_frames: 6, stinger_slot: .Some(5),
+    }
+    let armed = transport(bad, .Schedule { start_frame: 8, from: .None }, 7)
+    let failed = tick_frame(armed, EngineRuntime.new(), 8, 266)
+    assert failed.show.media[0].cue_generation == 0 && failed.show.media[0].playback.state == .Ended
+    assert failed.show.playlist.next_take == 1 && !failed.diagnostics.is_empty()
+    s = transport(s, .Start, 10)
+    assert s.media[0].playback.position().value == 93
+    for i in 11..=13 { s = tick_frame(s, EngineRuntime.new(), i, 33*i).show }
+    s = transport(s, .Pause, 13)
+    assert s.media[0].playback.position().value == 96 && s.media[0].playback.state == .Paused
+    let _ = refused(s, .MediaControl { input, operation: .Restart })
+    for i in 14..=30 { s = tick_frame(s, EngineRuntime.new(), i, 33*i).show }
+    assert s.media[0].playback.position().value == 96
+    s = transport(s, .Jump { entry: 42 }, 30)
+    assert s.media[0].playback.position().value == 93 && s.media[0].playback.state == .Paused
+    s = transport(s, .Resume, 31)
+    assert s.media[0].cue_generation == 2 && s.media[0].playback.state == .Playing
+    for i in 32..=38 { s = tick_frame(s, EngineRuntime.new(), i, 33*i).show }
+    assert s.playlist.state == .Playing { entry: 42, take: 3, cycle: 0, started_frame: 38 }
+    assert s.media[0].cue_generation == 3 && s.media[0].playback.position().value == 93
+    let events = [freemix.playback.MediaEvent.EndTrigger { remaining_frames: 2 }].to_vec()
+    observe_playlist_media(mut s, input, 3, events)
+    assert s.playlist_end == .Some(3)
+    s = r_ok(s, .MediaControl { input, operation: .Seek { frame: 50 } })
+    assert s.playlist_end.is_none() && s.media[0].cue_generation == 4
+    observe_playlist_media(mut s, input, 3, events)
+    assert s.playlist_end.is_none()
 }
 
 test "playlist: a late poll agrees with every intervening tick" (seed: u64, mut t: std.Tape) {

@@ -1,0 +1,93 @@
+namespace freemixd_main
+
+priv fn movie_action(mut core: freemix.control.ControlCore, key: str, operation: freemix.protocol.PlaylistOperation) -> bool
+    needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let cmd = bun_command(key, key, .Playlist { operation: operation.clone() })
+    let now = core.now_ms
+    (try freemix.control.control_submit_at(mut core, bun_operator(), cmd, now)) is .Ok(.Accepted { .. })
+}
+
+test "native playlist: re-cue an ended movie twice, hold on pause and advance only on delivered end triggers" {
+    provide { NativeTestHost } {
+        provide { freemix.process.Processes.Posix, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+            provide { freemix.live_source.Sources.Ffmpeg, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } {
+                if (try freemix.live_sink.Sinks.probe()).is_err() {
+                    assert std.sys.Env.var("FM_REQUIRE_FFMPEG") != .Some("1")
+                    return
+                }
+                let tmp = std.test.TempDir.with_prefix("freemix-playlist")?
+                defer std.test.TempDir.close_quiet(move tmp)
+                let root = "${std.test.TempDir.path(tmp)}/film.freemix"
+                std.sys.Fs.make_dir_all("${root}/assets")?
+                assert list_movie("${root}/assets/a.mkv", "blue", 540)?
+                let p = test_list_project()?
+                p.media_lists = []
+                let input = p.inputs[0].id
+                p.inputs[0].kind = .Media { asset_uri: "asset://a.mkv", playback: freemix.model.MediaPlaybackSettings {
+                    trim_in: 2, start_frame: 5, trim_out: .Some(18), end_action: .Hold, end_trigger_lead_frames: 2,
+                } }
+                p.playlist.entries = [
+                    freemix.model.PlaylistEntry { input, id: 5, duration_frames: 1, follow_media: true },
+                    freemix.model.PlaylistEntry { input, id: 7, duration_frames: 2, follow_media: true },
+                    freemix.model.PlaylistEntry { input: p.inputs[2].id, id: 8, duration_frames: 4 },
+                ]
+                let options = opt_serve(["serve", root.clone(), "--native-media", "--port", "8118"])?
+                let config = control_config_for(options, p).with_checkpoint_cadence(0, 0)
+                let core = freemix.control.ControlCore.from_project(config, p)?
+                let _ = freemix.control.save_control_project(mut core)?
+                let live = prepare_media(mut core, options)?
+                assert core.snapshot().inputs[0].movie
+                let media = std.sync.Mutex.new(move live)
+                defer { let _ = std.sync.Mutex.into_inner(move media) }
+                provide { std.sys.Stdio.Capture, freemix.live_web.LiveWeb.Live(freemix.live_web.LiveWebConfig {}), MediaDriver.Connected } {
+                    let held = 0u64
+                    let delivered = [0u64, 0u64, 0u64].to_vec()
+                    let start = 0u64
+                    let last = 0u64
+                    for i in 1..=280 {
+                        freemix.live_source.Sources.poll(10)
+                        let result = freemix.control.tick_control(mut core, i, i * 33)
+                        let steps = update_media(media, result.show, p, i * 33)
+                        for step in steps {
+                            if step is .Delivered { cue, .. } && cue <= 2 && result.show.playlist.next_take < 4 {
+                                delivered[cue] += 1
+                            }
+                        }
+                        assert commit_media_steps(mut core, media, steps.view_of()) == 0
+                        let s = core.show()
+                        if s.playlist.state == .Stopped && s.media[0].playback.state == .Ended {
+                            assert delivered[0] == 13 && s.playlist_end.is_none()
+                            assert movie_action(mut core, "go", .Start { at: .After { frames: 3 }, from: .None })
+                            start = i + 4
+                        }
+                        if s.playlist.state is .Playing { take: 1, started_frame, .. } {
+                            assert started_frame == (if held == 0 { start } else { start + 5 })
+                            if delivered[1] == 4 && held == 0 {
+                                assert movie_action(mut core, "pause", .Pause)
+                                held = i
+                            }
+                        }
+                        if s.playlist.state is .Paused { .. } {
+                            assert s.media[0].playback.position().value == 9 && delivered[1] == 4
+                            if i == held + 5 { assert movie_action(mut core, "resume", .Resume) }
+                        }
+                        if s.playlist.state is .Playing { take: 3, started_frame, .. } {
+                            assert s.current_program() == .Some(p.inputs[2].id)
+                            last = started_frame
+                        }
+                        if s.playlist.state is .Finished { last: .Some(8) } {
+                            assert i == last + 4
+                            break
+                        }
+                    }
+                    assert held > start && last > held + 5
+                    assert delivered == [13u64, 11u64, 11u64].to_vec()
+                    assert core.revision() == 7 && core.journal_sequence == 7
+                    let saved = freemix.control.recover_control_core(config, root)?
+                    assert saved.show().playlist == core.show().playlist && saved.show().current_program() == .Some(p.inputs[2].id)
+                    assert media.with { mut live => MediaDriver.service_io(mut live, true) }
+                }
+            }
+        }
+    }
+}

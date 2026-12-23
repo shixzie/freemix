@@ -190,10 +190,11 @@ priv fn open_movie(
     let path = asset_path(root, uri, id)?
     let original = std.sys.Fs.lstat(path) catch { _ => fail input_error(id, "asset changed during preparation") }
     let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
-    let playback = transport(info, settings, canvas.rate, paused) catch { error => fail input_error(id, std.text.show(error)) }
+    let hold = paused || (show.playlist.state is .Paused { .. } && show.playlist.followed_movie() == .Some(id))
+    let playback = transport(info, settings, canvas.rate, hold) catch { error => fail input_error(id, std.text.show(error)) }
     let binding = MovieBinding { path, canvas, uri: uri.clone(), root: root.clone(), original: .Some(original) }
     if !settings.is_growing() && !same_movie(binding, id) { fail input_error(id, "asset changed during preparation") }
-    let spec = movie_spec(binding, playback, settings, paused)?
+    let spec = movie_spec(binding, playback, settings, hold)?
     let handle = open_feed(mut live, id, "media", spec, true)?
     let last = live.feeds.len() - 1
     live.feeds[last].movie = .Some(move binding)

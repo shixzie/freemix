@@ -381,7 +381,8 @@ pub fn tick_frame(
         let tick = playback.tick()
         let input = draft.media[m].input
         draft.media[m].playback = playback
-        observe_playlist_media(mut draft, input, tick.events)
+        let cue = draft.media[m].cue_generation
+        observe_playlist_media(mut draft, input, cue, tick.events)
         if before != tick.state {
             events.push(EngineEvent.MediaStateChanged {
                 input
