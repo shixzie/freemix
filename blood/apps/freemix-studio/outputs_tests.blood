@@ -1,5 +1,20 @@
 namespace freemix_studio_main
 
+test "Studio routing console keeps exact monitor names and rejects malformed route changes privately" {
+    let line = "   display   set 2   display=id:private ID|name:Green  Room,source=output:4294967333,mode=1920x1080@59.94  "
+    let .Some(.Routing(.Display { slot, config: .Some(config) })) = parse_output_line(line) else { assert false; return }
+    assert slot == .Secondary && config.display == .IdOrName { id: "private ID", name: "Green  Room" }
+    assert config.source is .Output(o) && o.value == 4294967333
+    assert parse_output_line("display inventory") == .Some(.Routing(.Inventory))
+    assert parse_output_line("route list") == .Some(.Routing(.Routes))
+    let .Some(.Routing(.Route { config: .Some(route), .. })) = parse_output_line(
+        "route set 4 9 grid:input:1,output:2 --audio follow --overlays channels:1,8") else { assert false; return }
+    assert route.audio == .FollowVideo && route.slot.number == 4
+    for line in ["display set 1 display=id:private,source=output:0", "route set 3 1 grid:output:3", "route clear 0", "display set 1"] {
+        assert parse_output_line(line) is .Some(.Usage(message)) && !message.contains("private")
+    }
+}
+
 test "outputs: command lines parse strictly and never repeat a typed PIN" {
     assert parse_output_line("cut") is .None && parse_output_line("") is .None
     assert parse_output_line("record start") == .Some(.Record { slot: 1, on: true })

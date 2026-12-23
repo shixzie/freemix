@@ -1,0 +1,44 @@
+namespace freemix_studio_main
+
+priv fn routing_help() -> str {
+    let out = "  ${freemix.routing.DISPLAY_USAGE}\n"
+    out.push("  ${freemix.routing.ROUTE_USAGE}\n")
+    out.push("    Grid cells: program, preview, input:ID, mix:N, output:SLOT. Use --control or --project.\n")
+    out.push("    Graphics and admin can edit and inspect hardware. Display list shows public signals only.\n")
+    out
+}
+
+// A display specification is the rest of the line. Do not fold repeated
+// spaces inside a name or ID: these are exact device matches.
+priv fn parse_routing_line(line: str, words: Vec<str>) -> OutputCommand {
+    if words.len() >= 4 && words[0] == "display" && words[1] == "set" {
+        let text = line.trim().clone()
+        for i in 0..3 { text = text[words[i].len()..].trim().clone() }
+        let a = freemix.routing.parse(["display", "set", words[2].clone(), text]) catch { error => return .Usage(error.message) }
+        return .Routing(a)
+    }
+    let a = freemix.routing.parse(words) catch { error => return .Usage(error.message) }
+    .Routing(a)
+}
+
+priv fn route_choices(view: freemix.studio_admin.OutputView) -> str {
+    let out = "Revision ${view.revision}\n"
+    for row in view.outputs { out.push("output ${row.id} ${row.name}\n") }
+    for row in view.audio_buses { out.push("bus ${row.id} ${row.name}\n") }
+    let mixes = view.mix_numbers.map { n => "${n}" }
+    out.push("mixes=${std.text.join(mixes, ",")}\n")
+    out.push(freemix.routing.routes_text(view.routes))
+    out
+}
+
+priv fn inspect_displays(mut s: freemix.studio_admin.OutputSession, target: freemix.studio_admin.AdminTarget) -> StudioRunResult
+    needs { freemix.client.ClientTransport, std.sys.Clock, std.tasks.Tasks } {
+    if s.request_inventory(std.sys.Clock.now() / 1_000_000) {
+        let _ = run_until(mut s, target, 5_100, |s| !s.inventory_pending())
+        if s.take_inventory() is .Some(inventory) {
+            return StudioRunResult { exit_code: 0, stdout: freemix.routing.inventory_text(inventory), stderr: "" }
+        }
+    }
+    let message = s.inventory_error()
+    failed(1, if message.len() > 0 { message.clone() } else { "No display inventory received" })
+}

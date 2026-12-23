@@ -19,6 +19,7 @@ pub enum OutputCommand {
     Record { slot: u8, on: bool }
     Stream { target: u64, on: bool }
     Lan(LanEdit)
+    Routing(freemix.routing.Action)
     Undo
     Redo
     Usage(str)
@@ -37,6 +38,7 @@ pub fn parse_output_line(line: str) -> Option<OutputCommand> {
     if words.is_empty() { return .None }
     let count = words.len()
     match words[0] {
+        "route" | "display" => .Some(parse_routing_line(line, words)),
         "outputs" => .Some(if count == 1 { .List } else { .Usage("usage: outputs") }),
         "undo" => .Some(if count == 1 { .Undo } else { .Usage("usage: undo") }),
         "redo" => .Some(if count == 1 { .Redo } else { .Usage("usage: redo") }),
@@ -170,6 +172,8 @@ pub fn outputs_text(view: freemix.studio_admin.OutputView) -> str {
     for row in view.recorders { out.push("Recorder ${row.slot}: ${recorder_text(row)}\n") }
     if view.streams.is_empty() { out.push("Streams: none in this show\n") }
     for row in view.streams { out.push("Stream ${row.target} \"${row.name}\": ${stream_text(row)}\n") }
+    out.push(freemix.routing.routes_text(view.routes))
+    out.push(freemix.routing.displays_text(view.displays, view.signals))
     out
 }
 
@@ -245,19 +249,26 @@ pub fn run_output_command(command: OutputCommand, control: Option<freemix.studio
         })
         return StudioRunResult { exit_code: 0, stdout: outputs_text(s.view()), stderr: "" }
     }
-    let base = s.view().live_lan
+    let view = s.view()
+    let base = view.live_lan
     let action: freemix.studio_admin.OutputAction = match command {
+        .Routing(.Inventory) => return inspect_displays(mut s, target),
+        .Routing(.Displays) => return StudioRunResult { exit_code: 0, stdout: "Revision ${view.revision}\n${freemix.routing.displays_text(view.displays, view.signals)}", stderr: "" },
+        .Routing(.Routes) => return StudioRunResult { exit_code: 0, stdout: route_choices(view), stderr: "" },
+        .Routing(.Display { slot, config }) => .Display { slot, config: config.clone(), revision: view.revision },
+        .Routing(.Route { slot, config }) => .Route { slot, config: config.clone(), revision: view.revision },
         .Record { slot, on } => .Record { slot, on },
         .Stream { target: id, on } => .Stream { target: id, on },
         .Lan(edit) => .LiveLan { settings: lan_settings(base, edit, pin), base: base.clone() },
         .Redo => .Redo,
-        _ => .Undo,
+        .Undo => .Undo,
+        .Usage(_) | .List => return failed(2, "expected an output operation"),
     }
     if s.act(action, std.sys.Clock.now() / 1_000_000) {
         let _ = run_until(mut s, target, 7_000, |s| !s.view().busy)
     }
-    let view = s.view()
-    StudioRunResult { exit_code: if view.tone == .Good { 0 } else { 1 }, stdout: "${view.note}\n", stderr: "" }
+    let result = s.view()
+    StudioRunResult { exit_code: if result.tone == .Good { 0 } else { 1 }, stdout: "${result.note}\n", stderr: "" }
 }
 
 // The window's unsaved LiveLAN settings. Not `Show`: `pin` is a secret.
