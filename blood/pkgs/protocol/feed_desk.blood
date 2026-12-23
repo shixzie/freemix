@@ -1,0 +1,390 @@
+namespace freemix.protocol
+
+// Operator control of the title data feeds granted when the daemon was
+// launched. No answer holds a path, an address, a secret, a column name or a
+// cell value, and no order can name a new source, title or field.
+
+pub const MAX_FEED_MAPPINGS: u64 = 64
+pub const MAX_FEED_SOURCES: u64 = 32
+/// Rows in one status page.
+pub const FEED_DESK_PAGE: u64 = 16
+/// Field problems listed for one mapping; the rest are only counted.
+pub const MAX_FEED_PROBLEMS: u64 = 8
+pub const MAX_FEED_ID_BYTES: u64 = 64
+pub const MAX_FEED_TOKEN_BYTES: u64 = 32
+pub const MAX_FEED_ROW: u64 = 9_999
+pub const MAX_FEED_COLUMN_BYTES: u64 = 256
+pub const MAX_FEED_KEY_BYTES: u64 = 1_024
+pub const MAX_FEED_DESK_BYTES: u64 = 32 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FeedDeskMove { First, Last, Next, Previous }
+
+/// None of these is saved: a restart goes back to the row in the launch file.
+@derive(Eq, Show, std.Json)
+pub enum FeedDeskChange {
+    /// Ends a hold and lets the feed replace the mapped fields as they were at
+    /// `title_revision`, which must still be the title's revision.
+    Resume { title_revision: u64 }
+    /// Counted from 0, as in the launch file.
+    Row { row: u64 }
+    Move { to: FeedDeskMove }
+    /// Follows the one row whose cell reads `value`. Without `column`, uses the
+    /// key column of the launch file. Only that column or a mapped one is taken.
+    Key { column: Option<str>, value: str }
+    /// Reads the mapping's source early, if its limits allow.
+    Refresh
+}
+
+/// A change to one mapping, bound to what a status showed. One that arrives
+/// late, twice, after a restart or for a replaced input does nothing.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskOrder {
+    pub run: u64
+    pub mapping: str
+    pub input: WireInputId
+    pub generation: u64
+    pub serial: u64
+    pub change: FeedDeskChange
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FeedDeskAsk {
+    Mappings { start: u32 }
+    Sources { start: u32 }
+    Change { order: FeedDeskOrder }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskRequest {
+    pub request_id: str
+    pub ask: FeedDeskAsk
+}
+
+/// Why an order was not taken. Each has one fixed text.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FeedDeskFault {
+    Denied
+    NotGranted
+    NotReady
+    Unknown
+    Stale
+    Detached
+    Locked
+    Busy
+    TitleMoved
+    NotHeld
+    KeyColumn
+    Closing
+}
+
+pub fn FeedDeskFault.token(f: FeedDeskFault) -> str {
+    match f {
+        .Denied => "denied", .NotGranted => "not_granted", .NotReady => "not_ready", .Unknown => "unknown_mapping",
+        .Stale => "stale", .Detached => "detached", .Locked => "locked", .Busy => "busy", .TitleMoved => "title_moved",
+        .NotHeld => "not_held", .KeyColumn => "key_column", .Closing => "closing",
+    }
+}
+
+pub fn FeedDeskFault.message(f: FeedDeskFault) -> str {
+    match f {
+        .Denied => "this session may not do that with data feeds",
+        .NotGranted => "no data feeds were granted at launch",
+        .NotReady => "the feed or its title is still being prepared",
+        .Unknown => "there is no data mapping with this id",
+        .Stale => "the mapping has changed; read the status again",
+        .Detached => "the title input was removed or replaced; restart to map it again",
+        .Locked => "the project or the title input is locked",
+        .Busy => "the last change to this mapping is still running",
+        .TitleMoved => "the title has changed since that revision; check it, then resume again",
+        .NotHeld => "this mapping is not on hold",
+        .KeyColumn => "name the launch key column or a mapped column",
+        .Closing => "the daemon is closing its data feeds",
+    }
+}
+
+pub fn FeedDeskFault.code(f: FeedDeskFault) -> RefusalCode {
+    match f {
+        .Denied => .PermissionDenied,
+        .Unknown => .NotFound,
+        .KeyColumn => .InvalidCommand,
+        .Stale | .Detached | .Locked | .Busy | .TitleMoved | .NotHeld => .Conflict,
+        .NotGranted | .NotReady | .Closing => .Unavailable,
+    }
+}
+
+/// How an order that was taken ended.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FeedDeskResult {
+    Done
+    NotHeld
+    /// The source has no usable table.
+    NoData
+    NoRow
+    /// Two rows have the same key.
+    RepeatedKey
+    UnknownColumn
+    /// Push sources send their own data.
+    NotPolled
+    BackingOff
+    TooSoon
+    Detached
+    Refused
+}
+
+pub fn FeedDeskResult.token(r: FeedDeskResult) -> str {
+    match r {
+        .Done => "done", .NotHeld => "not_held", .NoData => "no_data", .NoRow => "no_row", .RepeatedKey => "repeated_key",
+        .UnknownColumn => "unknown_column", .NotPolled => "not_polled", .BackingOff => "backing_off", .TooSoon => "too_soon",
+        .Detached => "detached", .Refused => "refused",
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct FeedDeskOutcome { pub serial: u64, pub result: FeedDeskResult }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum FeedDeskState {
+    /// The daemon has not looked for the input yet.
+    Waiting
+    /// The title is still loading.
+    Preparing
+    Idle
+    Current
+    Pending
+    /// A field problem withholds the row.
+    Blocked
+    /// Someone edited a mapped field. Held until `Resume`.
+    Conflict
+    /// The title refused the values. Held until `Resume`.
+    Refused
+    /// The input was removed or replaced. Ends with this run.
+    Detached
+}
+
+pub fn FeedDeskState.token(s: FeedDeskState) -> str {
+    match s {
+        .Waiting => "waiting", .Preparing => "preparing", .Idle => "idle", .Current => "current", .Pending => "pending",
+        .Blocked => "blocked", .Conflict => "conflict", .Refused => "refused", .Detached => "detached",
+    }
+}
+
+pub fn FeedDeskState.held(s: FeedDeskState) -> bool { s is .Conflict | .Refused }
+
+/// `status` is a fixed token such as `missing` or `coercion`.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskProblem { pub field: u64, pub status: str }
+
+/// Only for sessions that may change a mapping.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskDetail {
+    /// Absent until the mapping is attached.
+    pub generation: Option<u64>
+    /// Counts the orders taken in this run.
+    pub serial: u64
+    /// The order `serial` has not run yet.
+    pub waiting: bool
+    pub last: Option<FeedDeskOutcome>
+    /// The title as it is now, and as this mapping last wrote or read it.
+    pub title_revision: Option<u64>
+    pub mapped_revision: Option<u64>
+    pub by_key: bool
+    pub row: Option<u64>
+    pub problems: Vec<FeedDeskProblem>
+    pub more_problems: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskMapping {
+    pub id: str
+    pub source: str
+    pub input: WireInputId
+    pub state: FeedDeskState
+    pub detail: Option<FeedDeskDetail>
+}
+
+/// Only for sessions that may change a mapping.
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskSourceDetail {
+    pub fault: Option<str>
+    pub revision: u64
+    pub rows: u64
+    pub columns: u64
+    pub age_ms: Option<u64>
+    pub reads: u64
+    pub failures: u64
+    pub refused_pushes: u64
+    pub reading: bool
+    pub next_read_ms: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskSource {
+    pub id: str
+    /// `file`, `https` or `push`.
+    pub kind: str
+    /// `fresh`, `stale` or `unavailable`.
+    pub status: str
+    pub detail: Option<FeedDeskSourceDetail>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum FeedDeskReply {
+    Mappings { start: u32, total: u32, rows: Vec<FeedDeskMapping> }
+    Sources { start: u32, total: u32, rows: Vec<FeedDeskSource> }
+    /// The order waits for the feed worker. The mapping's `last` tells how it
+    /// ended once that has this serial.
+    Taken { mapping: str, serial: u64 }
+    Refused { fault: FeedDeskFault }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeedDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    /// Changes when the daemon restarts. 0 until feeds can be controlled.
+    pub run: u64
+    pub reply: FeedDeskReply
+}
+
+/// A read-only operator can see connection and mapping state. The mapping
+/// serials, revisions and row selectors go only to native project editors.
+pub fn FeedDeskMessage.safe_for(msg: FeedDeskMessage, role: Role, web: bool) -> bool {
+    if !web && role.allows_edit() { return true }
+    if !role.allows_edit() && !role.allows_transition() { return false }
+    match msg.reply {
+        .Sources { rows, .. } => !(rows.any { row => row.detail.is_some() }),
+        .Mappings { rows, .. } => !(rows.any { row => row.detail.is_some() }),
+        .Taken { .. } => false,
+        .Refused { .. } => true,
+    }
+}
+
+pub fn FeedDeskMessage.answers(msg: FeedDeskMessage, request: FeedDeskRequest) -> bool {
+    if request.request_id != msg.request_id { return false }
+    match msg.reply {
+        .Mappings { start, .. } => request.ask == .Mappings { start },
+        .Sources { start, .. } => request.ask == .Sources { start },
+        .Taken { mapping, serial } => request.ask is .Change { order } && order.run == msg.run &&
+            order.mapping == mapping && order.serial < std.u64.MAX && order.serial + 1 == serial,
+        .Refused { .. } => true,
+    }
+}
+
+/// Where the page after this one starts.
+pub fn FeedDeskMessage.next_start(msg: FeedDeskMessage) -> Option<u32> {
+    let (end, total): (u64, u64) = match msg.reply {
+        .Mappings { start, total, rows } => (start.to_u64() + rows.len(), total.to_u64()),
+        .Sources { start, total, rows } => (start.to_u64() + rows.len(), total.to_u64()),
+        _ => return .None,
+    }
+    if end < total { .Some(end.to_u32()) } else { .None }
+}
+
+// ------------------------------- validation -------------------------------
+
+priv fn bad_feed(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid data feed control" } }
+
+pub fn feed_desk_id(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_FEED_ID_BYTES { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+priv fn feed_desk_token(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_FEED_TOKEN_BYTES { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}
+
+priv fn feed_desk_text(text: str, limit: u64) -> bool {
+    if text.is_empty() || text.len() > limit { return false }
+    for i in 0..text.len() { if text.byte(i) < 32 || text.byte(i) == 127 { return false } }
+    true
+}
+
+pub fn FeedDeskChange.validate(change: FeedDeskChange) fails { WireError } {
+    match change {
+        .Row { row } => if row > MAX_FEED_ROW { fail bad_feed("row") },
+        .Key { column, value } => {
+            if column is .Some(name) && !feed_desk_text(name, MAX_FEED_COLUMN_BYTES) { fail bad_feed("column") }
+            if !feed_desk_text(value, MAX_FEED_KEY_BYTES) { fail bad_feed("key") }
+        },
+        _ => {},
+    }
+}
+
+pub fn FeedDeskOrder.validate(order: FeedDeskOrder) fails { WireError } {
+    if order.run == 0 { fail bad_feed("run") }
+    if !feed_desk_id(order.mapping) { fail bad_feed("mapping") }
+    if order.input.value == 0 { fail bad_feed("input") }
+    order.change.validate()?
+}
+
+pub fn FeedDeskRequest.validate(req: FeedDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    match req.ask {
+        .Mappings { start } => if start.to_u64() >= MAX_FEED_MAPPINGS { fail bad_feed("start") },
+        .Sources { start } => if start.to_u64() >= MAX_FEED_SOURCES { fail bad_feed("start") },
+        .Change { order } => order.validate()?,
+    }
+}
+
+priv fn check_feed_page(start: u32, total: u32, rows: u64, limit: u64) fails { WireError } {
+    if total.to_u64() > limit { fail bad_feed("total") }
+    if rows > FEED_DESK_PAGE { fail WireError.TooManyItems { field: "rows", count: rows, maximum: FEED_DESK_PAGE } }
+    if rows > 0 && start.to_u64() + rows > total.to_u64() { fail bad_feed("start") }
+    // An empty page before the end would make a reader ask forever.
+    if rows == 0 && start < total { fail bad_feed("rows") }
+}
+
+pub fn FeedDeskMapping.validate(row: FeedDeskMapping) fails { WireError } {
+    if !feed_desk_id(row.id) { fail bad_feed("mapping") }
+    if !feed_desk_id(row.source) { fail bad_feed("source") }
+    if row.input.value == 0 { fail bad_feed("input") }
+    let .Some(d) = row.detail else { return }
+    if d.problems.len() > MAX_FEED_PROBLEMS { fail bad_feed("problems") }
+    for problem in d.problems { if !feed_desk_token(problem.status) { fail bad_feed("problems") } }
+    if d.last is .Some(last) && (last.serial == 0 || last.serial > d.serial) { fail bad_feed("last") }
+    let done = if d.last is .Some(last) { last.serial == d.serial } else { d.serial == 0 }
+    if d.waiting == done { fail bad_feed("waiting") }
+}
+
+pub fn FeedDeskSource.validate(row: FeedDeskSource) fails { WireError } {
+    if !feed_desk_id(row.id) { fail bad_feed("source") }
+    if !feed_desk_token(row.kind) || !feed_desk_token(row.status) { fail bad_feed("status") }
+    if row.detail is .Some(d) && d.fault is .Some(code) && !feed_desk_token(code) { fail bad_feed("fault") }
+}
+
+pub fn FeedDeskMessage.validate(msg: FeedDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Mappings { start, total, rows } => {
+            check_feed_page(start, total, rows.len(), MAX_FEED_MAPPINGS)?
+            for i in 0..rows.len() {
+                rows[i].validate()?
+                for j in 0..i { if rows[j].id == rows[i].id { fail bad_feed("mapping") } }
+            }
+        },
+        .Sources { start, total, rows } => {
+            check_feed_page(start, total, rows.len(), MAX_FEED_SOURCES)?
+            for i in 0..rows.len() {
+                rows[i].validate()?
+                for j in 0..i { if rows[j].id == rows[i].id { fail bad_feed("source") } }
+            }
+        },
+        .Taken { mapping, serial } => {
+            if !feed_desk_id(mapping) || serial == 0 || msg.run == 0 { fail bad_feed("mapping") }
+        },
+        .Refused { .. } => {},
+    }
+    let bytes = std.json.encode(msg).len()
+    if bytes > MAX_FEED_DESK_BYTES { fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_FEED_DESK_BYTES } }
+}

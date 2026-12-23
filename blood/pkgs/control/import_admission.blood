@@ -40,7 +40,7 @@ pub fn import_admission(core: ControlCore, caller: freemix.ingress.CallerContext
     if native_input_restriction(core, draft) is .Some(refusal) {
         return .Err(refused_result(cmd.id, refusal, revision))
     }
-    let project = project_from_show(core.project_template, draft)
+    let project = authority_project(core, draft)
     if catalogue_admission(core.project_template, project, draft, core.server, acceptance.revision.value,
         prepared.events()) is .Err(refusal) { return .Err(refused_result(cmd.id, refusal, revision)) }
     if operation is .Replace { .. } { return .Ok([0]) }

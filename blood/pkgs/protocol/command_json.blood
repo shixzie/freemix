@@ -25,6 +25,7 @@ priv enum LiveCommandJson {
     Bank { operation: BankCommand }
     RunScript { script: u64 }
     StopScript { runs: Vec<u64> }
+    ScriptRecovery { operation: ScriptRecovery }
     Shortcut { operation: ShortcutCommand }
 }
 
@@ -72,6 +73,7 @@ priv fn live_command(move value: LiveCommandJson) -> CommandPayload {
         .Bank { operation } => .Bank { operation },
         .RunScript { script } => .RunScript { script },
         .StopScript { runs } => .StopScript { runs },
+        .ScriptRecovery { operation } => .ScriptRecovery { operation },
         .Shortcut { operation } => .Shortcut { operation },
     }
 }
@@ -122,6 +124,7 @@ impl std.Json for CommandPayload {
             .Bank { operation } => .Bank { operation: operation.clone() },
             .RunScript { script } => .RunScript { script },
             .StopScript { runs } => .StopScript { runs: runs.clone() },
+            .ScriptRecovery { operation } => .ScriptRecovery { operation: operation.clone() },
             .Shortcut { operation } => .Shortcut { operation: operation.clone() },
             _ => {
                 let desk: DeskCommandJson = match value {

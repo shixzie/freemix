@@ -1,0 +1,261 @@
+namespace freemixd_main
+
+priv const FEED_ROWS: str = "name,score\nAna,3\nBo,4\nCy,4\n"
+
+priv fn fd_core(show: freemix.engine.ShowState) -> freemix.control.ControlCore {
+    let config = freemix.control.ControlConfig.demo()
+    freemix.control.ControlCore.new(show, config.project_template.clone(), config)
+}
+
+priv fn fd_caller(role: freemix.protocol.Role) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 1, session_id: 12, role }
+}
+
+priv fn fd_ask(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, ask: freemix.protocol.FeedDeskAsk)
+    -> Option<freemix.protocol.FeedDeskMessage> needs { DataFeeds, freemix.auth.AuthGate } {
+    feed_desk_reply(fd_core(show), caller, freemix.protocol.FeedDeskRequest { request_id: "q", ask: ask.clone() })
+}
+
+/// The only mapping, as Graphics sees it.
+priv fn fd_row(show: freemix.engine.ShowState) -> (freemix.protocol.FeedDeskState, freemix.protocol.FeedDeskDetail)
+    needs { DataFeeds, freemix.auth.AuthGate } fails { NotFound } {
+    let msg = fd_ask(show, fd_caller(.Graphics), .Mappings { start: 0 }).get()?
+    let .Mappings { rows, .. } = msg.reply else { fail NotFound {} }
+    let detail = rows[0].detail.clone()
+    (rows[0].state, detail.get()?)
+}
+
+/// An order bound to the mapping as it stands.
+priv fn fd_order(show: freemix.engine.ShowState, change: freemix.protocol.FeedDeskChange) -> freemix.protocol.FeedDeskOrder
+    needs { DataFeeds, freemix.auth.AuthGate } fails { NotFound } {
+    let (_, d) = fd_row(show)?
+    let run = if DataFeeds.desk() is .Some(view) { view.run } else { 0 }
+    freemix.protocol.FeedDeskOrder { run, mapping: "lower", input: freemix.protocol.WireInputId { value: 7 },
+        generation: d.generation ?? 0, serial: d.serial, change: change.clone() }
+}
+
+priv fn fd_send(show: freemix.engine.ShowState, role: freemix.protocol.Role, order: freemix.protocol.FeedDeskOrder)
+    -> Option<freemix.protocol.FeedDeskFault> needs { DataFeeds, freemix.auth.AuthGate } {
+    let .Some(msg) = fd_ask(show, fd_caller(role), .Change { order: order.clone() }) else { return .Some(.NotReady) }
+    match msg.reply { .Taken { .. } => .None, .Refused { fault } => .Some(fault), _ => .Some(.Unknown) }
+}
+
+/// Binds the title, loads three rows and leaves the first write waiting.
+priv fn fd_open(mut desk: FeedDesk, launch: FeedLaunch, show: freemix.engine.ShowState) needs { DataFeeds } {
+    DataFeeds.open_pushes(0)
+    DataFeeds.bind(feed_targets(DataFeeds.wanted(), show))
+    let _ = DataFeeds.push("live", 6_000, feed_sign("live", 6_000, FEED_ROWS), std.bytes.of_str(FEED_ROWS).view_of(), 0, 6_000)
+    feed_turn_at(mut desk, launch, 0)
+}
+
+priv fn fd_name(batch: FeedBatch) -> str {
+    if batch.command is .SetTitleFields { fields, .. } && fields[0].value is .Text(text) { return text.clone() }
+    ""
+}
+
+test "feed desk: only desktop editors change a mapping, and only they see details" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        fd_open(mut desk, launch, show)
+        let order = fd_order(show, .Move { to: .Next })?
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay, .Operator] {
+            assert fd_send(show, role, order) == .Some(.Denied)
+        }
+        for role in [freemix.protocol.Role.Graphics, .Admin] {
+            let browser = fd_caller(role)
+            browser.web = true
+            assert fd_ask(show, browser, .Change { order: order.clone() }) is .Some(no) && no.reply == .Refused { fault: .Denied }
+            assert fd_ask(show, browser, .Mappings { start: 0 }) is .Some(page) && page.reply is .Mappings { rows, .. } && rows[0].detail is .None
+        }
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] {
+            assert fd_ask(show, fd_caller(role), .Mappings { start: 0 }) is .Some(no) && no.reply == .Refused { fault: .Denied }
+            assert fd_ask(show, fd_caller(role), .Sources { start: 0 }) is .Some(no) && no.reply == .Refused { fault: .Denied }
+        }
+        assert fd_ask(show, fd_caller(.Operator), .Sources { start: 0 }) is .Some(some) && some.reply is .Sources { rows, .. } && rows[0].detail is .None
+        let (_, d) = fd_row(show)?
+        assert d.serial == 0 && !d.waiting
+        assert fd_send(show, .Graphics, order) is .None
+    }
+}
+
+test "feed desk: a page holds no secret, path, column or cell" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        fd_open(mut desk, launch, show)
+        assert fd_send(show, .Admin, fd_order(show, .Key { column: .Some("name"), value: "Bo" })?) is .None
+        feed_turn_at(mut desk, launch, 100)
+        let shown = ""
+        for ask in [freemix.protocol.FeedDeskAsk.Mappings { start: 0 }, .Sources { start: 0 }, .Mappings { start: 60 }, .Sources { start: 30 }] {
+            let .Some(msg) = fd_ask(show, fd_caller(.Admin), ask) else { assert false; return }
+            shown.push(std.json.encode(msg))
+        }
+        for hidden in [FEED_TOKEN, "FREEMIXD_FEED", "/srv", "scores.csv", "asset:", "Ana", "Bo", "name\":\"name", "score\""] {
+            assert !shown.contains(hidden)
+        }
+        let .Some(page) = fd_ask(show, fd_caller(.Admin), .Sources { start: 0 }) else { assert false; return }
+        let .Sources { rows, total, .. } = page.reply else { assert false; return }
+        assert total == 2 && rows[1].id == "live" && rows[1].kind == "push" && rows[1].status == "fresh"
+        assert rows[1].detail is .Some(d) && d.rows == 3 && d.columns == 2 && d.next_read_ms is .None
+    }
+}
+
+test "feed desk: a conflict holds until it is resumed at the revision the operator saw" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        fd_open(mut desk, launch, feed_show(4, 9))
+        assert fd_send(feed_show(4, 9), .Graphics, fd_order(feed_show(4, 9), .Resume { title_revision: 9 })?) == .Some(.NotHeld)
+        let .Some(batch) = DataFeeds.ready() else { assert false; return }
+        assert DataFeeds.settle(batch.id, .Conflict)
+        feed_turn_at(mut desk, launch, 100)
+        let edited = feed_show(4, 12)
+        let (state, d) = fd_row(edited)?
+        assert state == .Conflict && d.title_revision == .Some(12) && d.mapped_revision == .Some(9)
+        assert fd_send(edited, .Graphics, fd_order(edited, .Resume { title_revision: 9 })?) == .Some(.TitleMoved)
+        // Someone edits again after the operator looked.
+        assert fd_send(feed_show(4, 13), .Graphics, fd_order(edited, .Resume { title_revision: 12 })?) == .Some(.TitleMoved)
+        assert DataFeeds.ready() is .None
+        assert fd_send(edited, .Graphics, fd_order(edited, .Resume { title_revision: 12 })?) is .None
+        feed_turn_at(mut desk, launch, 200)
+        let .Some(again) = DataFeeds.ready() else { assert false; return }
+        assert again.command is .SetTitleFields { expected_revision: 12, .. }
+        let (_, d) = fd_row(edited)?
+        assert d.last == .Some(freemix.protocol.FeedDeskOutcome { serial: 1, result: .Done }) && !d.waiting
+    }
+}
+
+test "feed desk: late, repeated and foreign orders do nothing" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        fd_open(mut desk, launch, show)
+        let good = fd_order(show, .Move { to: .Next })?
+        let bad: Vec<(freemix.protocol.FeedDeskOrder, freemix.protocol.FeedDeskFault)> = [
+            (freemix.protocol.FeedDeskOrder { run: good.run + 1, ..good.clone() }, .Stale),
+            (freemix.protocol.FeedDeskOrder { generation: 3, ..good.clone() }, .Stale),
+            (freemix.protocol.FeedDeskOrder { serial: 1, ..good.clone() }, .Stale),
+            (freemix.protocol.FeedDeskOrder { input: freemix.protocol.WireInputId { value: 8 }, ..good.clone() }, .Stale),
+            (freemix.protocol.FeedDeskOrder { mapping: "other", ..good.clone() }, .Unknown),
+        ]
+        for (order, fault) in bad { assert fd_send(show, .Graphics, order) == .Some(fault) }
+        // The input was removed and made again under the same number.
+        assert fd_send(feed_show(5, 9), .Graphics, good) == .Some(.Detached)
+        let (state, _) = fd_row(feed_show(5, 9))?
+        assert state == .Detached
+        let locked = feed_show(4, 9)
+        locked.inputs[0].locked = true
+        assert fd_send(locked, .Graphics, good) == .Some(.Locked)
+        assert fd_send(show, .Graphics, good) is .None
+        assert fd_send(show, .Graphics, good) == .Some(.Stale)
+        assert fd_send(show, .Graphics, fd_order(show, .Refresh)?) == .Some(.Busy)
+        feed_turn_at(mut desk, launch, 100)
+        assert fd_send(show, .Graphics, good) == .Some(.Stale)
+        assert fd_send(show, .Graphics, fd_order(show, .Refresh)?) is .None
+        feed_turn_at(mut desk, launch, 200)
+        let (_, d) = fd_row(show)?
+        assert d.serial == 2 && d.row == .Some(1) && d.last == .Some(freemix.protocol.FeedDeskOutcome { serial: 2, result: .NotPolled })
+        let after = fd_order(show, .Refresh)?
+        DataFeeds.close()
+        assert fd_send(show, .Graphics, after) == .Some(.Closing)
+    }
+}
+
+test "feed desk: a new row replaces a write that was not submitted yet" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        fd_open(mut desk, launch, show)
+        assert fd_send(show, .Graphics, fd_order(show, .Row { row: 1 })?) is .None
+        assert DataFeeds.ready() is .None
+        feed_turn_at(mut desk, launch, 100)
+        let .Some(second) = DataFeeds.ready() else { assert false; return }
+        assert fd_name(second) == "Bo" && DataFeeds.settle(second.id, .Applied { revision: 10 })
+        // A refused choice keeps the row and says why.
+        let steps: Vec<(freemix.protocol.FeedDeskChange, freemix.protocol.FeedDeskResult, u64)> = [
+            (.Row { row: 3 }, .NoRow, 1), (.Move { to: .Last }, .Done, 2), (.Move { to: .Next }, .Done, 2), (.Move { to: .First }, .Done, 0),
+            (.Key { column: .Some("name"), value: "Cy" }, .Done, 2), (.Key { column: .Some("name"), value: "Zed" }, .NoRow, 2),
+            (.Key { column: .Some("score"), value: "4" }, .RepeatedKey, 2), (.Move { to: .Previous }, .Done, 1),
+        ]
+        let now: u64 = 200
+        for (change, result, row) in steps {
+            assert fd_send(show, .Graphics, fd_order(show, change)?) is .None
+            feed_turn_at(mut desk, launch, now)
+            let (_, d) = fd_row(show)?
+            assert d.row == .Some(row) && d.last is .Some(last) && last.result == result
+            now += 100
+        }
+        // A column that is neither the key nor on the title cannot be searched.
+        assert fd_send(show, .Graphics, fd_order(show, .Key { column: .Some("salary"), value: "1" })?) == .Some(.KeyColumn)
+        assert fd_send(show, .Graphics, fd_order(show, .Key { column: .None, value: "Ana" })?) == .Some(.KeyColumn)
+    }
+}
+
+test "feed desk: a write made while the operator chose again is not offered" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory } {
+        let desk = FeedDesk {}
+        let show = feed_show(4, 9)
+        DataFeeds.open_pushes(0)
+        DataFeeds.bind(feed_targets(DataFeeds.wanted(), show))
+        assert DataFeeds.push("live", 6_000, feed_sign("live", 6_000, FEED_ROWS), std.bytes.of_str(FEED_ROWS).view_of(), 0, 6_000) is .Queued
+        // The worker has taken its work when the order arrives.
+        let .Some(work) = DataFeeds.next() else { assert false; return }
+        assert fd_send(show, .Graphics, fd_order(show, .Row { row: 2 })?) is .None
+        feed_turn(mut desk, launch, move work)
+        assert DataFeeds.ready() is .None
+        feed_turn_at(mut desk, launch, 100)
+        let .Some(batch) = DataFeeds.ready() else { assert false; return }
+        assert fd_name(batch) == "Cy" && DataFeeds.ready() is .None
+    }
+}
+
+test "feed desk: refresh uses the one queued read and its limits" {
+    let text = std.text.replace(feed_text("scores"), "\"interval_ms\":1000", "\"interval_ms\":20000")
+    let launch = provide { std.sys.Env.Test, std.sys.MemFs } {
+        feed_env()
+        plan_feeds(std.bytes.of_str(text).view_of(), "/show.freemix", feed_logins())?
+    }
+    provide { std.sys.MemFs, http.Client.Stub(http.ClientStubConfig.empty()), DataFeeds.Live(launch), FeedSecrets(launch), freemix.auth.AuthGate.Memory } {
+        provide { freemix.data.ProviderIo.Live } {
+            std.sys.Fs.make_dir_all("/srv/feeds")?
+            std.sys.Fs.write_atomic("/srv/feeds/scores.csv", b"name,score\nAna,3\n")?
+            let desk = FeedDesk {}
+            let show = feed_show(4, 9)
+            DataFeeds.open_pushes(0)
+            DataFeeds.bind(feed_targets(DataFeeds.wanted(), show))
+            feed_turn_at(mut desk, launch, 0)
+            let .Some(first) = DataFeeds.next_job() else { assert false; return }
+            DataFeeds.finish_job(first.run())
+            feed_turn_at(mut desk, launch, 100)
+            // Too soon after the last read.
+            assert fd_send(show, .Admin, fd_order(show, .Refresh)?) is .None
+            feed_turn_at(mut desk, launch, 200)
+            let (_, d) = fd_row(show)?
+            assert d.last is .Some(early) && early.result == .TooSoon
+            assert fd_send(show, .Admin, fd_order(show, .Refresh)?) is .None
+            feed_turn_at(mut desk, launch, 1_500)
+            let (_, d) = fd_row(show)?
+            assert d.last is .Some(taken) && taken.result == .Done
+            let .Some(job) = DataFeeds.next_job() else { assert false; return }
+            DataFeeds.finish_job(job.run())
+            feed_turn_at(mut desk, launch, 1_600)
+            assert DataFeeds.report().provider is .Some(p) && p.sources[0].refreshes == 2 && !p.sources[0].reading
+        }
+    }
+}
+
+test "feed desk: without feeds there is an empty page and no control" {
+    provide { DataFeeds.Off, freemix.auth.AuthGate.Memory } {
+        let show = feed_show(4, 9)
+        assert fd_ask(show, fd_caller(.Admin), .Mappings { start: 0 }) is .Some(page) && page.run == 0 && page.reply == .Mappings { start: 0, total: 0, rows: [] }
+        let order = freemix.protocol.FeedDeskOrder { run: 1, mapping: "lower", input: freemix.protocol.WireInputId { value: 7 },
+            generation: 4, serial: 0, change: .Refresh }
+        assert fd_send(show, .Admin, order) == .Some(.NotGranted)
+    }
+}

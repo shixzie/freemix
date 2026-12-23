@@ -1,0 +1,312 @@
+namespace freemix.routing
+
+// Script control for the CLI and the Studio console (RC-011): the grammar,
+// the checks against the answer the operator saw, and the text. Usage errors
+// repeat no argument, and only `script show` prints script text or a ticket.
+
+pub const SCRIPT_BOARD_USAGE: str = "scripts | script show ID | script create ID NAME file:PATH|text:SOURCE | script edit ID [name:NAME] [file:PATH|text:SOURCE] | script remove|run ID | script stop ID|all | script resume|discard ID ticket:TICKET"
+
+@derive(Eq, Show)
+pub enum ScriptBoardSource {
+    /// The caller reads it, at most `MAX_SCRIPT_SOURCE_BYTES`.
+    File(str)
+    Inline(str)
+}
+
+@derive(Eq, Show)
+pub enum ScriptBoardAction {
+    Help
+    List
+    Show { script: u64 }
+    Create { script: u64, name: str, source: ScriptBoardSource }
+    Edit { script: u64, name: Option<str>, source: Option<ScriptBoardSource> }
+    Remove { script: u64 }
+    Run { script: u64 }
+    Stop { script: u64 }
+    StopAll
+    Recover(freemix.protocol.ScriptRecovery)
+}
+
+/// What to send. `Recover` becomes the payload of the same name.
+@derive(Eq, Show)
+pub enum ScriptBoardOrder {
+    Command(freemix.protocol.CommandPayload)
+    Recover(freemix.protocol.ScriptRecovery)
+}
+
+/// The least role. A script may need more, which its `needs` tells.
+pub fn ScriptBoardAction.role(action: ScriptBoardAction) -> freemix.protocol.Role {
+    match action { .Help => .Viewer, .Create { .. } | .Edit { .. } | .Remove { .. } => .Graphics, _ => .Operator }
+}
+
+/// The script to read in detail before `script_board_order`.
+pub fn ScriptBoardAction.reads(action: ScriptBoardAction) -> Option<u64> {
+    match action {
+        .Show { script } | .Create { script, .. } | .Edit { script, .. } | .Remove { script } | .Run { script } | .Stop { script } => .Some(script),
+        _ => .None,
+    }
+}
+
+/// The file whose text `script_board_order` wants.
+pub fn ScriptBoardAction.file(action: ScriptBoardAction) -> Option<str> {
+    match action {
+        .Create { source: .File(path), .. } => .Some(path.clone()),
+        .Edit { source: .Some(.File(path)), .. } => .Some(path.clone()),
+        _ => .None,
+    }
+}
+
+pub fn script_board_help() -> str {
+    "  ${SCRIPT_BOARD_USAGE}\n    After a restart, runs are held at their wait. `script show ID` gives the ticket; check the text and variables, then resume or discard.\n"
+}
+
+/// Whether `parse_script_board` takes this line.
+pub fn is_script_board(words: [str]) -> bool { !words.is_empty() && (words[0] == "script" || words[0] == "scripts") }
+
+priv fn script_board_source(word: str) -> Option<ScriptBoardSource> {
+    if word.starts_with("file:") && word.len() > 5 { return .Some(.File(word[5..].clone())) }
+    if word.starts_with("text:") { return .Some(.Inline(word[5..].clone())) }
+    .None
+}
+
+priv fn script_board_name(text: str) -> str fails { Usage } {
+    if !freemix.protocol.script_name_is_valid(text) { fail problem("a script name has 1 to 64 bytes and no control characters") }
+    text.clone()
+}
+
+priv fn script_board_edit(script: u64, words: [str]) -> ScriptBoardAction fails { Usage } {
+    let name: Option<str> = .None
+    let source: Option<ScriptBoardSource> = .None
+    for word in words {
+        if word.starts_with("name:") && name.is_none() {
+            name = .Some(script_board_name(word[5..].clone())?)
+            continue
+        }
+        let given = script_board_source(word)
+        if given.is_none() || source.is_some() { fail problem(SCRIPT_BOARD_USAGE) }
+        source = given
+    }
+    .Edit { script, name, source }
+}
+
+pub fn parse_script_board(words: [str]) -> ScriptBoardAction fails { Usage } {
+    let count = words.len()
+    if !is_script_board(words) || count > 5 { fail problem(SCRIPT_BOARD_USAGE) }
+    if count == 2 && words[1] == "help" { return .Help }
+    if words[0] == "scripts" {
+        if count == 1 { return .List }
+        fail problem(SCRIPT_BOARD_USAGE)
+    }
+    if count < 3 { fail problem(SCRIPT_BOARD_USAGE) }
+    if count == 3 && words[1] == "stop" && words[2] == "all" { return .StopAll }
+    let script = positive(words[2], "script ID")?
+    match words[1] {
+        "show" if count == 3 => .Show { script },
+        "remove" if count == 3 => .Remove { script },
+        "run" if count == 3 => .Run { script },
+        "stop" if count == 3 => .Stop { script },
+        "create" if count == 5 => {
+            let .Some(source) = script_board_source(words[4]) else { fail problem(SCRIPT_BOARD_USAGE) }
+            .Create { script, name: script_board_name(words[3])?, source }
+        },
+        "edit" if count > 3 => script_board_edit(script, words[3..count])?,
+        "resume" | "discard" if count == 4 && words[3].starts_with("ticket:") => {
+            let ticket = words[3][7..].clone()
+            let op: freemix.protocol.ScriptRecovery = if words[1] == "resume" { .Resume { script, ticket } } else { .Discard { script, ticket } }
+            if (try op.validate()).is_err() { fail problem("the ticket is the one `script show ID` prints") }
+            .Recover(op)
+        },
+        _ => fail problem(SCRIPT_BOARD_USAGE),
+    }
+}
+
+// ---------------------------------- pages ---------------------------------
+
+/// All pages of one detail as one message, for `script_board_order` and
+/// `script_board_text`. `None` when they are not one whole answer: read again
+/// from page 0. An answer without pages is returned as it is.
+pub fn script_board_join(parts: [freemix.protocol.ScriptDeskMessage]) -> Option<freemix.protocol.ScriptDeskMessage> {
+    if parts.is_empty() { return .None }
+    let out = parts[0].clone()
+    let .Detail { detail: first } = parts[0].reply else { return if parts.len() == 1 { .Some(out) } else { .None } }
+    if first.pages.to_u64() != parts.len() { return .None }
+    if first.text.is_none() { return .Some(out) }
+    let whole = freemix.protocol.ScriptDeskText { source: "", variables: [] }
+    for i in 0..parts.len() {
+        let .Detail { detail } = parts[i].reply else { return .None }
+        let .Some(text) = detail.text else { return .None }
+        if parts[i].server != out.server || parts[i].revision != out.revision || detail.page.to_u64() != i ||
+            detail.pages != first.pages || detail.row.script != first.row.script || detail.ticket != first.ticket { return .None }
+        whole.source.push(text.source)
+        for variable in text.variables { whole.variables.push(variable.clone()) }
+    }
+    let joined = first.clone()
+    joined.page = 0
+    joined.pages = 1
+    joined.text = .Some(whole)
+    out.reply = .Detail { detail: joined }
+    .Some(out)
+}
+
+// ---------------------------------- orders --------------------------------
+
+priv fn script_board_loaded(source: ScriptBoardSource, file: Option<str>) -> Result<str, str> {
+    let text = match source {
+        .Inline(text) => text.clone(),
+        .File(_) => if file is .Some(read) { read.clone() } else { return .Err("the script file was not read") },
+    }
+    if !freemix.protocol.script_source_is_valid(text) {
+        return .Err("a script has at most ${freemix.protocol.MAX_SCRIPT_SOURCE_BYTES} bytes and no control characters")
+    }
+    .Ok(text)
+}
+
+/// A held run would be lost without a word by an edit or a new run.
+priv fn script_board_idle(row: freemix.protocol.ScriptDeskRow) -> Result<(), str> {
+    if row.held.is_some() { return .Err("the script has a held run; resume or discard it first") }
+    if row.run is .Waiting { .. } { return .Err("the script is running; stop it first") }
+    .Ok(())
+}
+
+/// Turns an action into what to send, checked against the joined detail of
+/// `action.reads()`. `file` is the text of `action.file()`. Send a command
+/// with the detail's revision as the expected one, so that an edit cannot
+/// undo somebody else's. An `Err` says why nothing should be sent.
+pub fn script_board_order(action: ScriptBoardAction, seen: Option<freemix.protocol.ScriptDeskMessage>, file: Option<str> = .None)
+    -> Result<ScriptBoardOrder, str> {
+    match action {
+        .Help | .List | .Show { .. } => return .Err("this only reads"),
+        .StopAll => return .Ok(.Command(.StopScript { runs: [] })),
+        .Recover(op) => return .Ok(.Recover(op.clone())),
+        _ => {},
+    }
+    let .Some(msg) = seen else { return .Err("read the script first") }
+    let known: Option<freemix.protocol.ScriptDeskDetail> = match msg.reply {
+        .Detail { detail } => if action.reads() == .Some(detail.row.script) { .Some(detail.clone()) } else { return .Err("read the script first") },
+        .Unknown { script } => if action.reads() == .Some(script) { .None } else { return .Err("read the script first") },
+        .List { .. } => return .Err("read the script first"),
+    }
+    if action is .Create { script, name, source } {
+        if known is .Some(d) && !d.row.missing { return .Err("this script ID is taken; use script edit") }
+        return .Ok(.Command(.SetScript { script, position: .None,
+            spec: freemix.protocol.ScriptSpec { name: name.clone(), source: script_board_loaded(source, file)? } }))
+    }
+    let .Some(detail) = known else { return .Err("there is no script with this ID") }
+    if detail.row.missing { return .Err("there is no script with this ID") }
+    match action {
+        .Edit { script, name, source } => {
+            script_board_idle(detail.row)?
+            let text = match source {
+                .Some(given) => script_board_loaded(given, file)?,
+                .None => {
+                    // One page of several would cut the script short.
+                    if detail.pages != 1 { return .Err("read every page of the script first") }
+                    let .Some(shown) = detail.text else { return .Err("this session may not read the script text") }
+                    shown.source.clone()
+                },
+            }
+            .Ok(.Command(.SetScript { script, position: .None,
+                spec: freemix.protocol.ScriptSpec { name: if name is .Some(given) { given.clone() } else { detail.row.name.clone() }, source: text } }))
+        },
+        .Remove { script } => {
+            script_board_idle(detail.row)?
+            .Ok(.Command(.RemoveScript { script }))
+        },
+        .Run { script } => {
+            script_board_idle(detail.row)?
+            if detail.row.syntax is .Some(at) { return .Err("the script has a syntax error at ${at.line}:${at.column}") }
+            .Ok(.Command(.RunScript { script }))
+        },
+        .Stop { .. } => match detail.row.run {
+            .Waiting { run, .. } | .Faulted { run, .. } => .Ok(.Command(.StopScript { runs: [run] })),
+            .Idle => .Err(if detail.row.held.is_some() { "the run is held; use script discard" } else { "the script is not running" }),
+        },
+        _ => .Err("read the script first"),
+    }
+}
+
+// ----------------------------------- text ----------------------------------
+
+/// Whether a character could hide or reorder what the operator must check.
+priv fn script_board_hidden(c: u32) -> bool {
+    c < 32 || (c >= 0x7f && c < 0xa0) || c == 0xad || c == 0x61c || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e) ||
+        (c >= 0x2060 && c <= 0x206f) || c == 0xfeff
+}
+
+/// The text with such characters written as `\u{N}`, N in decimal.
+priv fn script_board_plain(text: str, quoted: bool) -> str {
+    let out = ""
+    for c in text.chars() {
+        let n: u32 = c
+        if c == 9 && !quoted { out.push("\t") }
+        else if script_board_hidden(n) { out.push("\\u{${n}}") }
+        else {
+            if quoted && (c == '"' || c == '\\') { out.push("\\") }
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+priv fn script_board_row_text(row: freemix.protocol.ScriptDeskRow, frame: u64) -> str {
+    let out = "script ${row.script} \"${script_board_plain(row.name, true)}\""
+    if row.missing { out.push(" missing") }
+    match row.run {
+        .Idle => if row.held.is_none() && !row.missing { out.push(" idle") },
+        .Waiting { run, due_frame, line, .. } => out.push(" waiting run=${run} line=${line} left=${due_frame.saturating_sub(frame)}"),
+        .Faulted { run, failure, line, column, .. } => out.push(" failed run=${run} ${failure.token()} at ${line}:${column}"),
+    }
+    if row.held is .Some(h) {
+        out.push(" held line=${h.line} left=${h.frames_left} waits=${h.waits} actions=${h.actions_used}")
+        if h.public_only { out.push(" public_only") }
+    }
+    if row.issue is .Some(why) { out.push(" dropped=${why}") }
+    if row.syntax is .Some(at) { out.push(" syntax_error=${at.line}:${at.column}") }
+    if row.needs_edit && row.needs_audio { out.push(" needs=edit,audio") }
+    else if row.needs_edit { out.push(" needs=edit") }
+    else if row.needs_audio { out.push(" needs=audio") }
+    if !row.verbs.is_empty() { out.push(" verbs=${std.text.join(row.verbs, ",")}") }
+    out.push("\n")
+    out
+}
+
+priv fn script_board_detail_text(detail: freemix.protocol.ScriptDeskDetail, frame: u64) -> str {
+    let out = script_board_row_text(detail.row, frame)
+    if detail.text is .Some(text) {
+        let lines = text.source.split("\n")
+        let count = if text.source.ends_with("\n") { lines.len() - 1 } else { lines.len() }
+        if detail.pages > 1 { out.push("  page ${detail.page + 1} of ${detail.pages}\n") }
+        if !text.source.is_empty() { for i in 0..count { out.push("  ${i + 1}| ${script_board_plain(lines[i], false)}\n") } }
+        for variable in text.variables {
+            let value = match variable.value {
+                .Number { value } => "${value}",
+                .Flag { value } => "${value}",
+                .Text { value } => "\"${script_board_plain(value, true)}\"",
+            }
+            out.push("  ${script_board_plain(variable.name, true)} = ${value}\n")
+        }
+    } else if !detail.row.missing {
+        out.push("  Only Graphics and Admin sessions can read the text and variables\n")
+    }
+    if detail.ticket is .Some(ticket) {
+        out.push("  to go on: script resume ${detail.row.script} ticket:${ticket}\n  to give up: script discard ${detail.row.script} ticket:${ticket}\n")
+    }
+    out
+}
+
+/// One answer. Join the pages of a detail first.
+pub fn script_board_text(msg: freemix.protocol.ScriptDeskMessage) -> str {
+    match msg.reply {
+        .List { rows } => {
+            if rows.is_empty() { return "No scripts\n" }
+            let out = ""
+            for row in rows {
+                out.push(script_board_row_text(row, msg.frame))
+                if row.held.is_some() { out.push("    held since a restart; look at it with: script show ${row.script}\n") }
+            }
+            out
+        },
+        .Detail { detail } => script_board_detail_text(detail, msg.frame),
+        .Unknown { script } => "There is no script ${script}\n",
+    }
+}

@@ -1,0 +1,153 @@
+namespace freemixd_main
+
+// Peer view and control of the title data feeds. It only reads the mailbox
+// and queues orders; the feed worker does the rest, so nothing here waits.
+
+/// What a session may see. Changes need more: see `feed_editor`.
+@derive(Copy, Eq)
+priv enum FeedAccess { None, Public, Full }
+
+priv fn feed_access(caller: freemix.ingress.CallerContext) -> FeedAccess {
+    if caller.role.allows_edit() { return if caller.web { .Public } else { .Full } }
+    if caller.role.allows_transition() { .Public } else { .None }
+}
+
+/// Graphics or Admin, not from a browser, and still allowed by the gate.
+priv fn feed_editor(caller: freemix.ingress.CallerContext) -> bool needs { freemix.auth.AuthGate } {
+    if caller.web { return false }
+    let role: freemix.auth.Role = match caller.role { .Graphics => .Graphics, .Admin => .Admin, _ => return false }
+    try {
+        let user = freemix.auth.UserId.new("user-${caller.principal_id}")?
+        let session = freemix.auth.SessionId.new("session-${caller.session_id}")?
+        freemix.auth.AuthGate.authorize(freemix.auth.Principal.for_role(user, session, role), .SetTitleFields)?
+        true
+    } catch { _ => false }
+}
+
+priv fn feed_state(token: str) -> freemix.protocol.FeedDeskState {
+    match token {
+        "current" => .Current, "pending" => .Pending, "blocked" => .Blocked, "conflict" => .Conflict, "refused" => .Refused, _ => .Idle,
+    }
+}
+
+priv fn feed_desk_mapping(row: FeedDeskRow, provider: Option<freemix.data.ProviderSummary>, show: freemix.engine.ShowState, full: bool)
+    -> freemix.protocol.FeedDeskMapping {
+    let summary: Option<freemix.data.ProviderLinkSummary> = .None
+    if provider is .Some(p) { for link in p.links { if link.id == row.id { summary = .Some(link.clone()) } } }
+    let title_revision: Option<u64> = .None
+    let generation: Option<u64> = .None
+    let state: freemix.protocol.FeedDeskState = match row.slot {
+        .Waiting => .Waiting
+        .Sealed { .. } => .Preparing
+        .Detached => .Detached
+        .Attached { generation: bound } => {
+            // The worker learns of a replaced input only at its next write.
+            if feed_binding(show, row.binding.input) != .Some(row.binding.clone()) { .Detached }
+            else {
+                generation = .Some(bound)
+                if show.title_index(row.binding.input) is .Some(i) { title_revision = .Some(show.titles[i].runtime.revision()) }
+                if summary is .Some(s) { feed_state(s.state) } else { .Idle }
+            }
+        }
+    }
+    let detail: Option<freemix.protocol.FeedDeskDetail> = .None
+    if full {
+        let problems: Vec<freemix.protocol.FeedDeskProblem> = []
+        let more: u32 = 0
+        let mapped: Option<u64> = .None
+        if summary is .Some(s) {
+            mapped = .Some(s.title_revision)
+            for p in s.problems {
+                if problems.len() >= freemix.protocol.MAX_FEED_PROBLEMS { more += 1 }
+                else { problems.push(freemix.protocol.FeedDeskProblem { field: std.num.parse_u64(p.field) ?? 0, status: p.status.clone() }) }
+            }
+        }
+        let done = if row.last is .Some(last) { last.serial == row.serial } else { row.serial == 0 }
+        detail = .Some(freemix.protocol.FeedDeskDetail {
+            generation, serial: row.serial, waiting: !done, last: row.last, title_revision, mapped_revision: mapped
+            by_key: row.link is .Some(l) && l.by_key, row: if row.link is .Some(l) { l.row } else { .None }
+            problems, more_problems: more
+        })
+    }
+    freemix.protocol.FeedDeskMapping {
+        id: row.id.clone(), source: row.source.clone(), input: freemix.protocol.WireInputId { value: row.binding.input.value }, state, detail
+    }
+}
+
+priv fn feed_desk_source(s: freemix.data.ProviderSourceSummary, now_ms: u64, full: bool) -> freemix.protocol.FeedDeskSource {
+    let detail: Option<freemix.protocol.FeedDeskSourceDetail> = .None
+    if full {
+        let next: Option<u64> = match s.next_read_ms { .Some(at) => .Some(at.saturating_sub(now_ms)), .None => .None }
+        detail = .Some(freemix.protocol.FeedDeskSourceDetail {
+            fault: s.fault.clone(), revision: s.source_revision, rows: s.rows, columns: s.columns, age_ms: s.age_ms, reads: s.refreshes
+            failures: s.failures, refused_pushes: s.refused_pushes, reading: s.reading, next_read_ms: next
+        })
+    }
+    freemix.protocol.FeedDeskSource { id: s.id.clone(), kind: s.kind.clone(), status: s.status.clone(), detail }
+}
+
+/// Where a page ends.
+priv fn feed_page_end(start: u32, total: u64) -> u64 {
+    let end = start.to_u64() + freemix.protocol.FEED_DESK_PAGE
+    if end < total { end } else { total }
+}
+
+priv fn feed_desk_order(show: freemix.engine.ShowState, caller: freemix.ingress.CallerContext, order: freemix.protocol.FeedDeskOrder)
+    -> Result<u64, freemix.protocol.FeedDeskFault> needs { DataFeeds, freemix.auth.AuthGate } {
+    if !feed_editor(caller) { return .Err(.Denied) }
+    let input = freemix.types.InputId { value: order.input.value }
+    // A read writes nothing, so a lock does not stop it.
+    if !(order.change is .Refresh) {
+        if show.project_locked || (show.input_by_id(input) is .Some(row) && row.locked) { return .Err(.Locked) }
+    }
+    let targets = feed_targets([input], show)
+    DataFeeds.order(order, targets.try_remove(0))
+}
+
+/// Answers one request. Call it with the authority locked, as for the other
+/// desks: it does no I/O and holds the feed mailbox only to copy small values.
+/// `None` means the request itself was not valid.
+pub fn feed_desk_reply(core: freemix.control.ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest)
+    -> Option<freemix.protocol.FeedDeskMessage> needs { DataFeeds, freemix.auth.AuthGate } {
+    if (try request.validate()).is_err() { return .None }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let access = feed_access(caller)
+    let run: u64 = 0
+    let reply: freemix.protocol.FeedDeskReply = .Refused { fault: .Denied }
+    if request.ask is .Change { order } {
+        match feed_desk_order(show, caller, order) {
+            .Ok(serial) => {
+                run = order.run
+                reply = .Taken { mapping: order.mapping.clone(), serial }
+            }
+            .Err(fault) => { reply = .Refused { fault } }
+        }
+    } else if access != .None {
+        let view = DataFeeds.desk() ?? FeedDeskView { run: 0, now_ms: 0, rows: [], provider: .None }
+        run = view.run
+        match request.ask {
+            .Mappings { start } => {
+                let rows: Vec<freemix.protocol.FeedDeskMapping> = []
+                for i in start.to_u64()..feed_page_end(start, view.rows.len()) {
+                    rows.push(feed_desk_mapping(view.rows[i], view.provider, show, access == .Full))
+                }
+                reply = .Mappings { start, total: view.rows.len().to_u32(), rows }
+            }
+            .Sources { start } => {
+                let rows: Vec<freemix.protocol.FeedDeskSource> = []
+                let total: u64 = 0
+                if view.provider is .Some(p) {
+                    total = p.sources.len()
+                    for i in start.to_u64()..feed_page_end(start, total) { rows.push(feed_desk_source(p.sources[i], view.now_ms, access == .Full)) }
+                }
+                reply = .Sources { start, total: total.to_u32(), rows }
+            }
+            .Change { .. } => {}
+        }
+    }
+    let message = freemix.protocol.FeedDeskMessage {
+        request_id: request.request_id.clone(), server: core.server.clone(), revision: core.revision(), run, reply
+    }
+    if (try message.validate()).is_err() { return .None }
+    .Some(message)
+}

@@ -176,6 +176,8 @@ pub struct Project {
     @std.Json(omit_empty: true) pub cue_cursors: Vec<CueCursor> = []
     pub scripts: Vec<Script> = []
     pub script_run: ScriptRunState = default_script_run_state()
+    /// Runs that stood at a `wait`. They come back held and grant nothing.
+    @std.Json(omit_empty: true) pub script_resume: Vec<ScriptResume> = []
     pub shortcuts: Vec<Shortcut> = []
     pub media_lists: Vec<MediaListEntry> = []
     pub title_timelines: Vec<TitleTimelineEntry> = []

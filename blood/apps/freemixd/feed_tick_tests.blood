@@ -1,0 +1,76 @@
+namespace freemixd_main
+
+test "feed authority: one signed row goes through one commit and a stale mapping waits for consent" {
+    let launch = feed_launch("live")?
+    launch.run = 993
+    provide { DataFeeds.Live(launch), freemix.auth.AuthGate.Memory, std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        let core = fd_core(feed_show(4, 9))
+        fd_open(mut desk, launch, core.show())
+        assert DataFeeds.desk() is .Some(d) && d.run == 993
+        assert tick_feeds(mut core, 10) == 0
+        assert core.revision() == 1 && core.batches.len() == 1
+        let first = core.show()
+        assert first.titles[0].runtime.revision() == 10
+        assert first.titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text("Ana"))
+        assert first.titles[0].runtime.value(freemix.titles.FieldId.new(2)) == .Some(.Number(3))
+        feed_turn_at(mut desk, launch, 100)
+        let next = fd_order(first, .Move { to: .Next })?
+        assert fd_send(first, .Graphics, next).is_none()
+        feed_turn_at(mut desk, launch, 200)
+        // Another operator writes before the next frame applies that row.
+        let input = freemix.types.InputId { value: 7 }
+        let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: 10,
+            fields: [freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(1), .Text("Manual"))] }
+        assert freemix.control.submit_feed_fields(mut core, input, 4, 500, write).is_none()
+        assert tick_feeds(mut core, 210) == 1
+        assert core.revision() == 2 && core.batches.len() == 2
+        assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text("Manual"))
+        feed_turn_at(mut desk, launch, 300)
+        assert fd_row(core.show())?.0 == .Conflict
+        let resume = fd_order(core.show(), .Resume { title_revision: 11 })?
+        assert fd_send(core.show(), .Graphics, resume).is_none()
+        feed_turn_at(mut desk, launch, 400)
+        assert tick_feeds(mut core, 410) == 0 && core.revision() == 3
+        assert core.show().titles[0].runtime.value(freemix.titles.FieldId.new(1)) == .Some(.Text("Bo"))
+    }
+}
+
+test "feed authority: a failed append never changes the on-air title, and a retry rechecks generation" {
+    let launch = feed_launch("live")?
+    provide { DataFeeds.Live(launch), std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let desk = FeedDesk {}
+        let core = fd_core(feed_show(4, 9))
+        core.bundle_root = .Some("feed.freemix")
+        fd_open(mut desk, launch, core.show())
+        provide { ImportJournalFault(false) } {
+            assert tick_feeds(mut core, 10) == 1
+        }
+        assert core.revision() == 0 && core.batches.is_empty() && core.show().titles[0].runtime.revision() == 9
+        feed_turn_at(mut desk, launch, 100)
+        core.engine.runtime_update { mut show => show.inputs[0].generation += 1 }
+        assert tick_feeds(mut core, 110) == 1
+        feed_turn_at(mut desk, launch, 200)
+        assert DataFeeds.report().mappings[0].state == "detached"
+        assert core.revision() == 0 && core.batches.is_empty()
+    }
+}
+
+test "feed authority: locks, wrong generation and unrelated commands cannot change the show" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk } {
+        let core = fd_core(feed_show(4, 9))
+        let input = freemix.types.InputId { value: 7 }
+        let write = freemix.engine.EngineCommand.SetTitleFields { input, expected_revision: 9,
+            fields: [freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(1), .Text("New"))] }
+        assert freemix.control.submit_feed_fields(mut core, input, 4, 1, .RenameInput { input, name: "X" }) == .Some(.InvalidCommand)
+        assert freemix.control.submit_feed_fields(mut core, input, 5, 1, write) == .Some(.NotFound)
+        core.engine.runtime_update { mut show => show.inputs[0].locked = true }
+        assert freemix.control.submit_feed_fields(mut core, input, 4, 1, write) == .Some(.PermissionDenied)
+        core.engine.runtime_update { mut show =>
+            show.inputs[0].locked = false
+            show.project_locked = true
+        }
+        assert freemix.control.submit_feed_fields(mut core, input, 4, 1, write) == .Some(.PermissionDenied)
+        assert core.revision() == 0 && core.batches.is_empty()
+    }
+}

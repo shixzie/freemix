@@ -1,0 +1,178 @@
+namespace freemix.control
+
+// Resuming the script runs a restart left held (RC-011). The project file
+// gives no rights. Whoever resumes a run needs the rights of every verb in
+// its script, as if they started it, and must name the held row they saw.
+
+pub enum ScriptResumeRequest {
+    Resume { script: u64, ticket: str }
+    /// Gives the run up without running anything more of it.
+    Discard { script: u64, ticket: str }
+}
+
+pub struct ScriptResumeOutcome {
+    pub result: Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>
+    /// Always put this back, also after a refusal.
+    pub held: freemix.engine.ScriptHeld
+}
+
+/// What the operator should read before resuming. Not for browsers, which
+/// never get script text.
+@derive(Eq, Show, std.Json)
+pub struct ScriptHeldDetail {
+    pub name: str
+    pub source: str
+    /// They come from the file. Check them like the source.
+    pub variables: Vec<freemix.model.ScriptResumeVariable>
+    /// Every verb the caller needs rights for.
+    pub verbs: Vec<str>
+    pub actions_used: u32
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptHeldEntry {
+    pub script: u64
+    pub ticket: str
+    pub line: u32
+    pub waits: u32
+    pub wait_frames: u32
+    pub frames_left: u32
+    pub public_only: bool
+    pub needs_edit: bool
+    pub needs_audio: bool
+    pub detail: Option<ScriptHeldDetail> = .None
+}
+
+/// Differs for every opening of a project, also at the same revision and
+/// clock, because the host draws a new `log_id`. It says nothing about the
+/// scripts. A ticket is this, a dash and the script's number: 85 bytes at most.
+pub fn script_opening(server: freemix.protocol.ServerIdentity, revision: u64, now_ms: u64) -> str {
+    freemix.persistence.sha256_text("${std.json.encode(server)}/${revision}/${now_ms}")
+}
+
+pub fn script_held_entries(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld, web: bool) -> Vec<ScriptHeldEntry> {
+    let out: Vec<ScriptHeldEntry> = []
+    for run in held.rows {
+        if !run.current(show) { continue }
+        let .Some(at) = show.script_index(run.row.script) else { continue }
+        let needs = freemix.auth.PermissionSet.empty()
+        for verb in run.verbs { needs = needs.union(shortcut_verb_action(verb).required_permissions()) }
+        out.push(ScriptHeldEntry {
+            script: run.row.script, ticket: run.ticket.clone(), line: run.line, waits: run.row.waits,
+            wait_frames: run.row.wait, frames_left: run.row.left, public_only: web || run.row.public_only,
+            needs_edit: needs.contains(.EditProject), needs_audio: needs.contains(.ControlAudio),
+            detail: if web { .None } else { .Some(ScriptHeldDetail {
+                name: show.scripts[at].name.clone(), source: run.source.clone(), variables: run.row.variables.clone(),
+                verbs: run.verbs.map { verb => verb.word() }, actions_used: run.row.actions,
+            }) },
+        })
+    }
+    out
+}
+
+/// Puts the runs to save into `project`. Call it wherever the show is written
+/// into a project that will be stored, with the grants and held runs of the
+/// same moment.
+pub fn save_script_runs(mut project: freemix.model.Project, show: freemix.engine.ShowState,
+    grants: freemix.engine.ScriptGrants, held: freemix.engine.ScriptHeld) {
+    project.script_resume = freemix.engine.saved_script_runs(show, grants, held)
+}
+
+priv fn script_resume_conflict(issue: str, message: str) -> ControlRefusal {
+    ControlRefusal { code: "conflict", field: "script", issue: issue.clone(), message: message.clone(),
+        retryable: false, reason: .Some(.Conflict) }
+}
+
+/// Checks everything and changes nothing.
+priv fn script_resume_admission(core: ControlCore, held: freemix.engine.ScriptHeld, caller: freemix.ingress.CallerContext,
+    script: u64, ticket: str, resume: bool) -> Result<u64, ControlRefusal> needs { freemix.auth.AuthGate } {
+    authorize_action(caller, .RunScript)?
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(at) = held.index(script) else {
+        return .Err(ControlRefusal { code: "not_found", field: "script", issue: "script_not_held",
+            message: "script ${script} has no saved run to resume", retryable: false, reason: .Some(.NotFound) })
+    }
+    if held.rows[at].ticket != ticket || !held.rows[at].current(show) {
+        return .Err(script_resume_conflict("script_resume_stale", "the saved run of script ${script} changed; look at it again"))
+    }
+    if resume {
+        // Read the verbs from the text that will run, not from a summary.
+        let actions: Vec<freemix.auth.Action> = []
+        shortcut_script_actions(show, script, mut actions)
+        for action in actions {
+            if authorize_action(caller, action) is .Err(refusal) {
+                refusal.field = "script"
+                refusal.message = "caller role is not authorized for an action of this script"
+                return .Err(refusal)
+            }
+        }
+    }
+    .Ok(at)
+}
+
+/// Resumes or discards one held run. Call it after the ordinary validation,
+/// idempotent replay and deadline checks. `submit` must save with exactly the
+/// held runs it is given, through the ordinary prepare, append and commit; an
+/// `Err` is a failed append. Whatever it does not accept is taken back: the
+/// run is held again and has no grant.
+pub fn run_script_resume(mut core: ControlCore, held: freemix.engine.ScriptHeld, caller: freemix.ingress.CallerContext,
+    id: str, request: ScriptResumeRequest,
+    submit: (mut ControlCore, freemix.engine.ScriptHeld, ControlCommandPlan) -> Result<freemix.protocol.CommandResult, freemix.ingress.AuthorityError>)
+    -> ScriptResumeOutcome needs { freemix.auth.AuthGate } {
+    let revision = core.revision()
+    let (script, ticket, resume) = match request {
+        .Resume { script, ticket } => (script, ticket.clone(), true),
+        .Discard { script, ticket } => (script, ticket.clone(), false),
+    }
+    let at = match script_resume_admission(core, held, caller, script, ticket, resume) {
+        .Ok(found) => found,
+        .Err(refusal) => return ScriptResumeOutcome { result: .Ok(refused_result(id, refusal, revision)), held: held.clone() },
+    }
+    let draft = core.show()
+    let before = draft.script_runs.clone()
+    let next_run = draft.next_run
+    let frame = core.now_frame
+    // The show and the grant change first, so the append that accepts the
+    // request already saves the run as counting down again.
+    let run = if resume {
+        match freemix.engine.start_held_run(mut draft, mut core.script_grants, held.rows[at], frame, caller.web) {
+            .Ok(started) => started,
+            .Err(why) => {
+                let issue = if why.fields.is_empty() { "script_state_invalid" } else { why.fields[0].code.clone() }
+                return ScriptResumeOutcome { held: held.clone(),
+                    result: .Ok(refused_result(id, script_resume_conflict(issue, why.message), revision)) }
+            },
+        }
+    } else {
+        // Only so that the ordinary stop has a run to end. It cannot act: it
+        // is not waiting, and it has no grant.
+        if next_run == std.u64.MAX {
+            return ScriptResumeOutcome { held: held.clone(), result: .Ok(refused_result(id,
+                script_resume_conflict("run_ids_exhausted", "this session cannot number another script run"), revision)) }
+        }
+        let row = next_run
+        draft.next_run = next_run + 1
+        draft.script_runs.push(freemix.engine.ShowScriptRun { run: row, script, due_frame: frame, waiting: false,
+            suspension: .None, fault: .None })
+        row
+    }
+    core.engine.runtime_update { mut s =>
+        s.script_runs = draft.script_runs.clone()
+        s.next_run = draft.next_run
+    }
+    let plan = ControlCommandPlan { commands: [if resume {
+        freemix.engine.EngineCommand.RunScriptActions { run, actions: [], frame }
+    } else { freemix.engine.EngineCommand.StopScript { runs: [run] } }] }
+    let next = held.without(script)
+    let result = submit(mut core, next, plan)
+    // A replayed receipt is accepted too, but it committed nothing now.
+    if result is .Ok(.Accepted { .. }) && core.revision() > revision {
+        return ScriptResumeOutcome { result, held: next }
+    }
+    core.engine.runtime_update { mut s =>
+        s.script_runs = before.clone()
+        s.next_run = next_run
+    }
+    core.script_grants.forget(run)
+    ScriptResumeOutcome { result, held: held.clone() }
+}

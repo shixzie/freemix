@@ -99,7 +99,7 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
     fn publish_status(message: freemix.protocol.ServerMessage, now_ms: u64) {
         match message {
             .DisplayOutputStatus(_) | .LiveLanStatus(_) | .StreamStatus(_) | .RecorderStatus(_) | .ReplayStatus(_) | .ReelStatus(_)
-            | .SecondaryMixStatus(_) | .InputAvailability(_) => (),
+            | .SecondaryMixStatus(_) | .InputAvailability(_) | .AudioMeters(_) => (),
             _ => return,
         }
         state.with { s =>

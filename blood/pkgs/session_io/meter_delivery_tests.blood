@@ -1,0 +1,39 @@
+namespace freemix.session_io
+
+priv fn meter_block(n: u64) -> freemix.protocol.ServerMessage {
+    let level = freemix.protocol.AudioMeterChannel { peak_millionths: 12_345, rms_millionths: 1_000 }
+    .AudioMeters(freemix.protocol.AudioMetersMessage {
+        server: freemix.control.ControlConfig.default_server(), frame: n, sequence: n,
+        start_sample: 0, end_sample: n, master: [level, level],
+        inputs: [freemix.protocol.InputAudioMeters { input: freemix.protocol.WireInputId { value: 2 }, channels: [level] }],
+        monitor: .Some(freemix.protocol.AudioMonitorMeters { solo: true, output: .Playing, channels: [level, level] }),
+    })
+}
+
+test "meter delivery: peers get the latest block after handshake with only their own audio privileges" {
+    provide { WebRig, freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(Config {}) } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let viewer = started("viewer", 0)
+        let mixer = started("operator", 0)
+        for peer in [viewer, mixer] {
+            assert SessionIo.feed(peer, text_frame(hello(.None)?)) is .Some(_)
+        }
+        // A poll advances both links. Publish once before either handshake
+        // and drain both greetings before measuring the coalesced sample.
+        SessionIo.publish_status(meter_block(1), 1)
+        for peer in [viewer, mixer] { assert listen(peer, 1).texts.len() == 2 }
+        SessionIo.publish_status(meter_block(2), 2)
+        SessionIo.publish_status(meter_block(3), 3)
+        for peer in [viewer, mixer] {
+            let received = listen(peer, 3).texts
+            assert received.len() == 1
+            let .AudioMeters(levels) = server_text(received[0])? else { assert false; return }
+            assert levels.sequence == 3 && levels.master.len() == 2 && levels.monitor.is_none()
+            assert levels.inputs.len() == if peer == mixer { 1u64 } else { 0u64 }
+            SessionIo.abandon(peer)
+        }
+        assert freemix.ingress.Authority.snapshot()?.revision == 0
+        SessionIo.close()
+    }
+}

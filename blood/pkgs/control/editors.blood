@@ -46,6 +46,11 @@ pub fn editor_cue(core: ControlCore, request: freemix.protocol.CueDeskRequest) -
     }
 }
 
+pub fn editor_script(core: ControlCore, caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
+    -> Option<freemix.protocol.ScriptDeskMessage> {
+    script_desk_reply(freemix.engine.authority_show_view(core.engine), core.script_held, core.server, core.revision(), caller, request)
+}
+
 /// The inner projections budget their large fields independently. Only the
 /// complete newline record accounts for other events and JSON escaping.
 /// Keep the revision and history even if a client has to re-read a page.

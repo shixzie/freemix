@@ -144,6 +144,8 @@ priv struct FeedSecret { name: str, value: str }
 
 /// Everything the daemon keeps from the file. No `Show`: it holds secrets.
 pub struct FeedLaunch {
+    /// Independent of the wall clock used to reject old pushes.
+    run: u64 = 0
     grants: freemix.data.ProviderGrants
     links: Vec<FeedLink>
     keys: Vec<FeedKey>

@@ -1,0 +1,109 @@
+namespace freemix.server
+
+priv fn script_sample(req: freemix.protocol.ScriptDeskRequest, with_text: bool) -> freemix.protocol.ScriptDeskMessage {
+    let row = freemix.protocol.ScriptDeskRow {
+        script: 4, name: "Intro", run: .Idle, verbs: ["cut"], needs_edit: false, needs_audio: false,
+        held: .Some(freemix.protocol.ScriptDeskHeld { line: 2, waits: 1, wait_frames: 40, frames_left: 3,
+            actions_used: 1, public_only: false }),
+    }
+    let text: Option<freemix.protocol.ScriptDeskText> = if with_text {
+        .Some(freemix.protocol.ScriptDeskText { source: "let a = \"secret\"\nwait 40\ncut 2", variables: [] })
+    } else { .None }
+    let detail = freemix.protocol.ScriptDeskDetail { row, ticket: .Some("resume-this-opening"), page: 0, pages: 1, text }
+    freemix.protocol.ScriptDeskMessage { request_id: req.request_id.clone(), server: test_server_identity(), revision: 15,
+        frame: 100, reply: .Detail { detail } }
+}
+
+priv layer DeskHost: ProductionHost needs { ProductionHost } {
+    fn script_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
+        -> Option<freemix.protocol.ScriptDeskMessage> {
+        assert !caller.web && freemix.protocol.script_desk_allows(caller.role, false)
+        let page = script_sample(request, caller.role.allows_edit() || request.request_id == "unsafe")
+        if request.request_id == "wrong" { page.server.log_id = "another" }
+        .Some(page)
+    }
+
+    fn command_receipt(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage)
+        -> Option<freemix.protocol.CommandResult> {
+        if command.idempotency_key != "old" || !caller.role.allows_transition() { return .None }
+        .Some(.Accepted { id: command.id.clone(), revision: 2, scheduled_frame: .Some(33) })
+    }
+    ..
+}
+
+priv fn script_request(id: str, script: u64 = 4) -> str fails { freemix.protocol.WireError } {
+    freemix.protocol.encode_client_line(.ScriptDeskRequest(freemix.protocol.ScriptDeskRequest {
+        request_id: id.clone(), script: .Some(script), page: 2,
+    }))?
+}
+
+test "production dispatch: only native roles see the script desk, no page advances the event cursor" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { DeskHost } {
+            for web in [false, true] {
+                for role in [freemix.protocol.Role.Operator, .Viewer, .Admin, .Graphics, .Audio, .Replay] {
+                    let core = ready_core(test_config())?
+                    let id = admit_and_activate(mut core, role, role, 0)?
+                    core.sessions[0].web = web
+                    let _ = take_outbound(mut core, id)
+                    let answer = dispatch_managed_line(mut core, id, script_request("read")?, 1)
+                    let lines = take_outbound(mut core, id).lines
+                    assert lines.len() == 1 && core.sessions[0].current_revision == 7
+                    let allowed = !web && role is .Admin | .Graphics | .Operator
+                    assert answer.authority_invoked == allowed
+                    assert lines[0].contains("resume-this-opening") == allowed
+                    assert lines[0].contains("secret") == (allowed && role.allows_edit())
+                    if !allowed {
+                        assert answer.outcome == .Refused { code: "permission_denied" }
+                    } else {
+                        assert answer.outcome == .Handled && decode_server_message_line(lines[0]) is .ScriptDesk(_)
+                        for line in [script_request("wrong")?, script_request("other", 2)?] {
+                            assert dispatch_managed_line(mut core, id, line, 2).outcome == .Refused { code: "internal" }
+                        }
+                        if role == .Operator {
+                            assert dispatch_managed_line(mut core, id, script_request("unsafe")?, 2).outcome == .Refused { code: "internal" }
+                        }
+                        for line in take_outbound(mut core, id).lines { assert !line.contains("secret") && !line.contains("resume-this-opening") }
+                    }
+                    let private = script_sample(freemix.protocol.ScriptDeskRequest { request_id: "a", script: .Some(4) }, true)
+                    assert (try session_record(.ScriptDesk(private), role, web)).is_ok() == (allowed && role.allows_edit())
+                    if web {
+                        let cmd = test_command("resume")
+                        cmd.payload = .ScriptRecovery { operation: .Resume { script: 4, ticket: "guess" } }
+                        let line = freemix.protocol.encode_client_line(.Command(cmd))?
+                        let report = dispatch_managed_line(mut core, id, line, 3)
+                        assert !report.authority_invoked && report.outcome == .Refused { code: "permission_denied" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "production dispatch: overdue retries consult receipts under the command budget without executing anything" {
+    provide { freemix.ingress.Authority.Unavailable, NoMediaHost, WebAccessManager.Unavailable } {
+        provide { DeskHost } {
+            let core = ready_core(ServerConfig { command_rate: RateLimit { per_second: 1, burst: 2 }, ..test_config() })?
+            let id = admit_and_activate(mut core, .Operator, .Operator, 0)?
+            let _ = take_outbound(mut core, id)
+            for key in ["fresh", "old", "old"] {
+                let command = test_command("retry")
+                command.idempotency_key = key.clone()
+                command.deadline_ms = .Some(1)
+                let line = freemix.protocol.encode_client_line(.Command(command))?
+                let report = dispatch_managed_line(mut core, id, line, 10)
+                let result = decode_command_result_line(take_outbound(mut core, id).lines[0])
+                if key == "fresh" {
+                    assert report.outcome == .Refused { code: "deadline_exceeded" }
+                    assert result is .Rejected { code: "deadline_exceeded", retryable: false, .. }
+                } else if core.metrics.commands_rate_limited_total == 0 {
+                    assert report.outcome == .Handled
+                    assert result is .Accepted { id: "retry", revision: 2, scheduled_frame: .Some(33) }
+                } else {
+                    assert report.outcome is .RateLimited { .. } && result is .Rejected { code: "resource_exhausted", .. }
+                }
+            }
+            assert core.sessions[0].current_revision == 7 && core.metrics.commands_rate_limited_total == 1
+        }
+    }
+}

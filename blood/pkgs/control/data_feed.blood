@@ -1,0 +1,29 @@
+namespace freemix.control
+
+/// The daemon has already checked the launch grant, template and generation
+/// while holding the authority lock. Only a nonempty batch for that input
+/// can cross this boundary. A source cannot ask for a take or a second edit.
+pub fn submit_feed_fields(mut core: ControlCore, input: freemix.types.InputId, generation: u64,
+    batch: u64, command: freemix.engine.EngineCommand) -> Option<freemix.command.RejectionCode>
+    needs { freemix.persistence.ProjectPersistence } {
+    let .SetTitleFields { input: target, fields, .. } = command else { return .Some(.InvalidCommand) }
+    if input != target || fields.is_empty() || batch == 0 { return .Some(.InvalidCommand) }
+    let show = freemix.engine.authority_show_view(core.engine)
+    let .Some(row) = show.input_by_id(input) else { return .Some(.NotFound) }
+    if row.generation != generation || row.lifecycle.closed || !(row.source is .Title) { return .Some(.NotFound) }
+    if row.locked || show.project_locked { return .Some(.PermissionDenied) }
+    let revision = core.revision()
+    let now = core.now_ms
+    // Each provider numbers its batches from one on opening. A fresh log ID
+    // keeps their receipts distinct even when a show resumes at the same frame.
+    let key = "feed ${freemix.persistence.sha256_text(core.server.log_id)} ${batch}"
+    let intent = Submission { id: key.clone(), idempotency_key: key, expected_revision: .Some(revision),
+        origin: .DataFeed { input: input.value, batch } }
+    let result = submit_plan(mut core, intent, ControlCommandPlan { commands: [command.clone()] }, now) catch {
+        _ => return .Some(.Unavailable)
+    }
+    match result {
+        .Accepted { .. } => .None,
+        .Rejected { code, .. } => .Some(rejection_code_from_text(code)),
+    }
+}

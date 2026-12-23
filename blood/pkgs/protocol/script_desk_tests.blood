@@ -1,0 +1,104 @@
+namespace freemix.protocol
+
+priv fn sdp_row(script: u64) -> ScriptDeskRow {
+    ScriptDeskRow { script, name: "Opening", run: .Idle, verbs: ["cut", "title_text"], needs_edit: true, needs_audio: false }
+}
+
+priv fn sdp_held(script: u64) -> ScriptDeskRow {
+    ScriptDeskRow { held: .Some(ScriptDeskHeld { line: 2, waits: 1, wait_frames: 50, frames_left: 20, actions_used: 3, public_only: true }),
+        ..sdp_row(script) }
+}
+
+priv fn sdp_detail() -> ScriptDeskDetail {
+    let variables: Vec<ScriptDeskVariable> = [
+        ScriptDeskVariable { name: "who", value: .Text { value: "Ana\n\"x\"" } },
+        ScriptDeskVariable { name: "n", value: .Number { value: -4 } }, ScriptDeskVariable { name: "on", value: .Flag { value: true } },
+    ]
+    ScriptDeskDetail { row: sdp_held(1), ticket: .Some("1-2-3-1"), page: 0, pages: 1,
+        text: .Some(ScriptDeskText { source: "cut 1\nwait 50\n", variables }) }
+}
+
+priv fn sdp_message(reply: ScriptDeskReply) -> ScriptDeskMessage {
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    ScriptDeskMessage { request_id: "q", server, revision: 3, frame: 9, reply: reply.clone() }
+}
+
+test "script desk: requests and recovery round trip and are bounded" {
+    let list = ScriptDeskRequest { request_id: "q" }
+    list.validate()?
+    assert std.json.decode<ScriptDeskRequest>("{\"request_id\":\"q\"}")? == list
+    let one = ScriptDeskRequest { request_id: "q", script: .Some(4), page: 1 }
+    one.validate()?
+    assert std.json.decode<ScriptDeskRequest>(std.json.encode(one))? == one
+    let bad: Vec<ScriptDeskRequest> = [
+        ScriptDeskRequest { request_id: "" }, ScriptDeskRequest { request_id: "q", script: .Some(0) },
+        ScriptDeskRequest { request_id: "q", page: 1 },
+        ScriptDeskRequest { request_id: "q", script: .Some(1), page: MAX_SCRIPT_DESK_PAGES },
+    ]
+    for req in bad { assert (try req.validate()).is_err() }
+    let resume: ScriptRecovery = .Resume { script: 2, ticket: "1-2-3-2" }
+    let discard: ScriptRecovery = .Discard { script: 2, ticket: "1-2-3-2" }
+    assert resume.token() == "script_resume" && discard.token() == "script_discard" && discard.script() == 2
+    for op in [resume, discard] {
+        op.validate()?
+        assert std.json.decode<ScriptRecovery>(std.json.encode(op))? == op
+    }
+    for ticket in ["", "a b", "a\n", std.text.repeat("t", MAX_SCRIPT_TICKET_BYTES + 1)] {
+        assert (try ScriptRecovery.Resume { script: 1, ticket: ticket.clone() }.validate()).is_err()
+    }
+    assert (try ScriptRecovery.Discard { script: 0, ticket: "t" }.validate()).is_err()
+}
+
+test "script desk: only native editors get text and only an operator joins them" {
+    let full = sdp_message(.Detail { detail: sdp_detail() })
+    let plain = sdp_message(.Detail { detail: ScriptDeskDetail { text: .None, ..sdp_detail() } })
+    let list = sdp_message(.List { rows: [sdp_held(1), sdp_row(2)] })
+    for msg in [full.clone(), plain, list.clone(), sdp_message(.Unknown { script: 7 })] {
+        msg.validate()?
+        assert std.json.decode<ScriptDeskMessage>(std.json.encode(msg))? == msg
+        for role in [Role.Viewer, .Graphics, .Audio, .Replay, .Operator, .Admin] {
+            assert !msg.safe_for(role, true)
+            let wanted = match role { .Graphics | .Admin => true, .Operator => msg != full, _ => false }
+            assert msg.safe_for(role, false) == wanted
+        }
+    }
+    assert !std.json.encode(list).contains("ticket") && !std.json.encode(list).contains("source")
+}
+
+test "script desk: contradictory rows and pages are refused" {
+    let waiting: ScriptRunStatus = .Waiting { run: 1, started_frame: 0, due_frame: 5, waits: 1, wait_frames: 5, line: 1 }
+    let bad: Vec<ScriptDeskRow> = [
+        ScriptDeskRow { script: 0, ..sdp_row(1) }, ScriptDeskRow { name: "a\nb", ..sdp_row(1) }, ScriptDeskRow { run: waiting, ..sdp_held(1) },
+        ScriptDeskRow { issue: .Some("script_changed"), ..sdp_held(1) }, ScriptDeskRow { issue: .Some("see /srv/x"), ..sdp_row(1) },
+        ScriptDeskRow { missing: true, verbs: [], ..sdp_row(1) }, ScriptDeskRow { verbs: ["cut 1"], ..sdp_row(1) },
+    ]
+    for row in bad { assert (try row.validate()).is_err() }
+    ScriptDeskRow { missing: true, issue: .Some("script_missing"), verbs: [], ..sdp_row(1) }.validate()?
+    assert (try sdp_message(.List { rows: [sdp_row(1), sdp_row(1)] }).validate()).is_err()
+    let good = sdp_detail()
+    let details: Vec<ScriptDeskDetail> = [
+        ScriptDeskDetail { ticket: .None, ..good.clone() }, ScriptDeskDetail { row: sdp_row(1), ..good.clone() },
+        ScriptDeskDetail { page: 1, ..good.clone() }, ScriptDeskDetail { text: .None, pages: 2, ..good.clone() },
+        ScriptDeskDetail { pages: MAX_SCRIPT_DESK_PAGES + 1, ..good.clone() },
+    ]
+    for detail in details { assert (try detail.validate()).is_err() }
+    let first = sdp_message(.Detail { detail: ScriptDeskDetail { pages: 2, ..good.clone() } })
+    assert first.next_page() == .Some(1) && sdp_message(.Detail { detail: good }).next_page() is .None
+}
+
+test "script desk: a full list fits one line" {
+    let rows: Vec<ScriptDeskRow> = []
+    let verbs: Vec<str> = []
+    for _ in 0..MAX_SCRIPT_DESK_VERBS { verbs.push("playlist_start") }
+    for i in 0..MAX_SCRIPT_DESK_ROWS {
+        let big = std.u32.MAX
+        rows.push(ScriptDeskRow { script: std.u64.MAX - i, name: std.text.repeat("\"", MAX_SCRIPT_NAME_BYTES), run: .Waiting {
+            run: std.u64.MAX, started_frame: std.u64.MAX, due_frame: std.u64.MAX, waits: big, wait_frames: big, line: big },
+            issue: .Some("script_state_invalid"), verbs: verbs.clone(), needs_edit: false, needs_audio: false })
+    }
+    let msg = sdp_message(.List { rows: rows.clone() })
+    msg.validate()?
+    assert std.json.encode(msg).len() < MAX_LINE_BYTES - 1024
+    rows.push(sdp_row(1))
+    assert (try sdp_message(.List { rows }).validate()).is_err()
+}

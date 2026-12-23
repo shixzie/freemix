@@ -18,6 +18,24 @@ priv fn replay_decision(core: ControlCore, key: str, permit: ReplayPermit) -> Op
     .Some(peer_reply(permit.id, permit.fingerprint, command_result_from_receipt(receipt), core.revision()))
 }
 
+priv fn replay_identity(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> Option<ReplayPermit> {
+    let operation = match cmd.payload {
+        .Replay { operation } if !(operation is .Configure { .. } | .Return { .. }) => operation.token(),
+        .Reel { operation } => operation.token(),
+        _ => return .None,
+    }
+    let digest = freemix.persistence.sha256_text("${caller.principal_id}:${cmd.idempotency_key}")
+    .Some(ReplayPermit { id: cmd.id.clone(), fingerprint: peer_fingerprint(cmd.payload),
+        digest, operation, server: core.server.clone() })
+}
+
+priv fn recorded_action(core: ControlCore, permit: ReplayPermit) -> Option<freemix.protocol.CommandResult> {
+    let final = replay_decision(core, "replay result ${permit.digest}", permit)
+    if final.is_some() { return final }
+    replay_decision(core, "replay pending ${permit.digest}", permit)
+}
+
 priv fn unknown_action(core: ControlCore, id: str) -> freemix.protocol.CommandResult {
     simple_rejected(id, "unavailable", "replay outcome unknown; inspect status before issuing another command",
         core.revision(), false, .Some(.Unavailable))
@@ -77,23 +95,17 @@ pub fn reserve_replay_action(
     mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage, now_ms: u64,
 ) -> Result<ReplayPermit, freemix.protocol.CommandResult>
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
-    let operation = match cmd.payload {
-        .Replay { operation } if !(operation is .Configure { .. } | .Return { .. }) => operation.token(),
-        .Reel { operation } => operation.token(),
-        _ => "",
-    }
-    if operation.is_empty() || (try cmd.validate()).is_err() {
+    if (try cmd.validate()).is_err() {
         return .Err(simple_rejected(cmd.id, "invalid_command", "invalid replay action", core.revision(), false, .Some(.InvalidCommand)))
     }
     if authorize_submit(caller, cmd.payload) is .Err(refusal) {
         return .Err(refused_result(cmd.id, refusal, core.revision()))
     }
-    let digest = freemix.persistence.sha256_text("${caller.principal_id}:${cmd.idempotency_key}")
-    let held = "replay pending ${digest}"
-    let permit = ReplayPermit { id: cmd.id.clone(), fingerprint: peer_fingerprint(cmd.payload),
-        digest, operation, server: core.server.clone() }
-    if replay_decision(core, "replay result ${permit.digest}", permit) is .Some(result) { return .Err(result) }
-    if replay_decision(core, held, permit) is .Some(result) { return .Err(result) }
+    let .Some(permit) = replay_identity(core, caller, cmd) else {
+        return .Err(simple_rejected(cmd.id, "invalid_command", "invalid replay action", core.revision(), false, .Some(.InvalidCommand)))
+    }
+    let held = "replay pending ${permit.digest}"
+    if recorded_action(core, permit) is .Some(result) { return .Err(result) }
     if cmd.deadline_exceeded(now_ms) {
         return .Err(simple_rejected(cmd.id, "deadline_exceeded", "command deadline exceeded",
             core.revision(), true, .Some(.DeadlineExceeded)))

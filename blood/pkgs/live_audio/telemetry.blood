@@ -1,0 +1,12 @@
+namespace freemix.live_audio
+
+/// Whether `monitor()` carries soloed strips instead of Master. In-place solo
+/// changes Master itself, so the monitor still carries Master then. `show`
+/// must be the one of the last render.
+pub fn LiveAudio.monitor_soloed(a: LiveAudio, show: freemix.engine.ShowState) -> bool {
+    if a.solo is .InPlace || show.inputs.len() != a.channels.len() { return false }
+    for i in 0..a.channels.len() {
+        if sounding(show, i) && (show.inputs[i].strip.soloed || a.channels[i].group_solo) { return true }
+    }
+    false
+}

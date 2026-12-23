@@ -35,7 +35,7 @@ priv fn wall_frame(id: str, slot: u8, view: freemix.protocol.WireMultiviewView) 
 test "multiview: separate preview and edit permissions on authenticated sessions" {
     provide { freemix.ingress.Authority.Unavailable, freemix.ingress.Editors.Unavailable, WebAccessManager.Unavailable,
         DisplayCatalog.Unavailable, TestWall, ReplayHost.Unavailable, ImportHost.Unavailable,
-        IsoHost.Unavailable, TitlePreviewHost.Unavailable } {
+        IsoHost.Unavailable, TitlePreviewHost.Unavailable, ProductionHost.Unavailable } {
         for role in [freemix.protocol.Role.Admin, .Operator, .Graphics, .Viewer, .Replay, .Audio] {
             let core = ready_core(test_config())?
             let id = admit_and_activate(mut core, role, role, 0)?
@@ -61,7 +61,7 @@ test "multiview: separate preview and edit permissions on authenticated sessions
 test "multiview: coalesce complete frames per view, preserve wire order and throttle rendering" {
     provide { freemix.ingress.Authority.Unavailable, freemix.ingress.Editors.Unavailable, WebAccessManager.Unavailable,
         DisplayCatalog.Unavailable, TestWall, ReplayHost.Unavailable, ImportHost.Unavailable,
-        IsoHost.Unavailable, TitlePreviewHost.Unavailable } {
+        IsoHost.Unavailable, TitlePreviewHost.Unavailable, ProductionHost.Unavailable } {
         let core = ready_core(test_config())?
         let id = admit_and_activate(mut core, .Viewer, .Viewer, 0)?
         let _ = take_outbound(mut core, id)

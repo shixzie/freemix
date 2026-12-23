@@ -1,0 +1,97 @@
+namespace freemix.server
+
+/// These desks inspect host state that a detached editor does not have.
+/// Replies go directly to the requesting session, outside its event cursor.
+pub service ProductionHost default ProductionHost.Unavailable {
+    fn command_receipt(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage)
+        -> Option<freemix.protocol.CommandResult>
+    fn script_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
+        -> Option<freemix.protocol.ScriptDeskMessage>
+    fn feed_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest)
+        -> Option<freemix.protocol.FeedDeskMessage>
+}
+
+pub layer ProductionHost.Unavailable: ProductionHost {
+    fn command_receipt(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage)
+        -> Option<freemix.protocol.CommandResult> { .None }
+    fn script_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
+        -> Option<freemix.protocol.ScriptDeskMessage> { .None }
+    fn feed_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest)
+        -> Option<freemix.protocol.FeedDeskMessage> { .None }
+}
+
+/// Called only for expired requests, after the same rate and role checks
+/// as a new command. Even if the frame clock is stalled, this code path
+/// cannot create a new submission or start an asynchronous operation.
+priv fn late_receipt(mut core: ServerCore, index: u64, caller: freemix.ingress.CallerContext,
+    command: freemix.protocol.CommandMessage, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    if ProductionHost.command_receipt(caller, command) is .Some(result) {
+        let correlated = match result {
+            .Accepted { id, .. } | .Rejected { id, .. } => id == command.id,
+        }
+        if correlated {
+            note_result_revision(mut core, index, result.clone())
+            let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+            return dispatch_report(core, caller.session_id, .Handled, true)
+        }
+    }
+    let result = rejected_command_result(command.id, "deadline_exceeded", "command deadline has passed",
+        core.sessions[index].current_revision, false, .Some(.DeadlineExceeded))
+    let _ = enqueue_command_result_at(mut core, index, result, now_ms)
+    dispatch_report(core, caller.session_id, .Refused { code: "deadline_exceeded" }, false)
+}
+
+priv fn dispatch_scripts(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.ScriptDeskRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    if !freemix.protocol.script_desk_allows(caller.role, caller.web) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "script desk denied", now_ms)
+    }
+    let .Some(page) = ProductionHost.script_desk(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no script service", now_ms)
+    }
+    let matches = match page.reply {
+        .List { .. } => request.script.is_none(),
+        .Detail { detail } => request.script == .Some(detail.row.script) &&
+            detail.page == std.num.min(request.page, detail.pages.saturating_sub(1)),
+        .Unknown { script } => request.script == .Some(script),
+    }
+    if !matches || page.request_id != id || core.sessions[index].server != .Some(page.server.clone()) ||
+        !page.safe_for(caller.role, caller.web) ||
+        enqueue_server_message_at(mut core, index, .ScriptDesk(page), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid script answer", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
+}
+
+priv fn dispatch_feeds(mut core: ServerCore, index: u64, session: u64,
+    request: freemix.protocol.FeedDeskRequest, now_ms: u64) -> SubmitReport needs { ProductionHost } {
+    let id = request.request_id
+    if charge_request(mut core, index, id, now_ms) is .Some(outcome) {
+        return dispatch_report(core, session, outcome, false)
+    }
+    let .Some(caller) = core.sessions[index].caller else {
+        return media_refusal(mut core, index, session, id, "session_invalid", "no caller", now_ms)
+    }
+    caller.web = caller.web || core.sessions[index].web
+    if (!caller.role.allows_transition() && !caller.role.allows_edit()) ||
+        (request.ask is .Change { .. } && (caller.web || !caller.role.allows_edit())) {
+        return media_refusal(mut core, index, session, id, "permission_denied", "data feed access denied", now_ms)
+    }
+    let .Some(page) = ProductionHost.feed_desk(caller, request) else {
+        return media_refusal(mut core, index, session, id, "unavailable", "no data feed service", now_ms)
+    }
+    if !page.answers(request) || core.sessions[index].server != .Some(page.server.clone()) ||
+        !page.safe_for(caller.role, caller.web) ||
+        enqueue_server_message_at(mut core, index, .FeedDesk(page), now_ms) is .InvalidMessage {
+        return media_refusal(mut core, index, session, id, "internal", "invalid data feed answer", now_ms)
+    }
+    dispatch_report(core, session, .Handled, true)
+}

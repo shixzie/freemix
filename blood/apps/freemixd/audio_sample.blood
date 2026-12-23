@@ -1,0 +1,99 @@
+namespace freemixd_main
+
+// Levels for control sessions. A sample describes one rendered block, that of
+// `frame`, and is lossy: blocks between two samples are never reported.
+//
+// - Master: left and right after the master fader, before Fade to Black.
+// - Inputs: ONE channel per open strip, after fader, pan, mute and solo in
+//   place. Its peak is the louder side of this block. Its RMS covers both
+//   sides with the mixer's own release, and is held to the peak.
+// - Monitor: left and right of the local headphones when they are granted,
+//   otherwise of the project's monitor bus, which then reaches no device.
+
+/// The most strips the mixer renders.
+priv const MAX_METERED_STRIPS: u64 = 64
+
+/// Full scale is 1_000_000. Overs are kept, so that a client can show a clip.
+priv fn meter_millionths(level: f32) -> u32 {
+    if !std.f32.is_finite(level) { return 4_294_967_295 }
+    if level <= 0.0 { return 0 }
+    let scaled = (level.to_f64() * 1_000_000.0).round()
+    if scaled >= 4_294_967_295.0 { 4_294_967_295 } else { scaled.to_u64().to_u32() }
+}
+
+priv fn meter_channel(peak: f32, rms: f32) -> freemix.protocol.AudioMeterChannel {
+    let top = meter_millionths(peak)
+    freemix.protocol.AudioMeterChannel { peak_millionths: top, rms_millionths: std.num.min<u32>(meter_millionths(rms), top) }
+}
+
+/// Both sides of an interleaved stereo block; none without samples.
+priv fn meter_sides(block: [f32]) -> Vec<freemix.protocol.AudioMeterChannel> {
+    let out: Vec<freemix.protocol.AudioMeterChannel> = []
+    let frames = block.len() / 2
+    if frames == 0 { return out }
+    let peaks = freemix.live_audio.stereo_peaks(block)
+    for side in 0..2 {
+        let power: f64 = 0.0
+        for f in 0..frames {
+            let v = block[2 * f + side].to_f64()
+            power += v * v
+        }
+        let rms = std.f64.sqrt(power / frames.to_f64()).to_f32()
+        out.push(meter_channel(if side == 0 { peaks.left } else { peaks.right }, rms))
+    }
+    out
+}
+
+/// Failed also while a retry is opening; Off before the first attempt ends.
+priv fn meter_output(out: HeadphoneOutput, allowed: bool) -> freemix.protocol.AudioMonitorOutputState {
+    if !allowed { return .Failed }
+    if out.stage == .Playing { return .Playing }
+    if out.fault.is_some() { .Failed } else { .Off }
+}
+
+priv fn meter_monitor(live: MediaState, mixer: freemix.live_audio.LiveAudio, show: freemix.engine.ShowState)
+    -> freemix.protocol.AudioMonitorMeters {
+    if live.headphone_output is .Some(out) && !live.listeners.is_empty() {
+        return freemix.protocol.AudioMonitorMeters {
+            solo: live.listeners[0].cueing(), output: meter_output(out, live.headphone_allowed),
+            channels: meter_sides(live.listeners[0].block()),
+        }
+    }
+    freemix.protocol.AudioMonitorMeters { solo: mixer.monitor_soloed(show), output: .Off, channels: meter_sides(mixer.monitor()) }
+}
+
+/// None unless the mixer rendered exactly this frame, without a fault, for
+/// exactly these takes: a replaced input never shows the old one's level.
+/// The sequence is the frame, so sampling a stalled clock twice is a
+/// duplicate that clients drop, and their meters fall.
+priv fn audio_sample(server: freemix.protocol.ServerIdentity, show: freemix.engine.ShowState, live: MediaState)
+    -> Option<freemix.protocol.AudioMetersMessage> {
+    let status = live.meters
+    if status.error.is_some() || status.frames == 0 || status.frame != show.current_frame { return .None }
+    let .Some(mixer) = live.audio else { return .None }
+    if !mixer.matches_inputs(show) { return .None }
+    let inputs: Vec<freemix.protocol.InputAudioMeters> = []
+    for row in show.inputs {
+        if inputs.len() == MAX_METERED_STRIPS { break }
+        if row.lifecycle.closed { continue }
+        let .Some(peaks) = mixer.strip_peaks(row.id) else { continue }
+        let .Some(meter) = mixer.strip_meter(row.id) else { continue }
+        inputs.push(freemix.protocol.InputAudioMeters {
+            input: freemix.protocol.WireInputId { value: row.id.value },
+            channels: [meter_channel(std.num.max<f32>(peaks.left, peaks.right), meter.rms)],
+        })
+    }
+    .Some(freemix.protocol.AudioMetersMessage {
+        server: server.clone(), sequence: status.frame, frame: status.frame,
+        start_sample: status.samples_processed.saturating_sub(status.frames), end_sample: status.samples_processed,
+        master: meter_sides(mixer.master()), inputs: move inputs, monitor: .Some(meter_monitor(live, mixer, show)),
+    })
+}
+
+/// Call with the authority lock held; this takes the media lock after it.
+priv fn meter_report(core: freemix.control.ControlCore, media: std.sync.Mutex<MediaState>)
+    -> Option<freemix.protocol.ServerMessage> {
+    let show = freemix.engine.authority_show_view(core.engine)
+    let sample = media.with { live => audio_sample(core.server, show, live) }
+    if sample is .Some(message) { .Some(.AudioMeters(message.clone())) } else { .None }
+}

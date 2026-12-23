@@ -1,0 +1,37 @@
+namespace freemix.data
+
+test "feed desk: a typed key follows exactly one row" {
+    let p = only(push_grant()?)?
+    p.link(name_link(.Row(0)))?
+    assert (try p.select_key("lower", "name", "Ana", 0)) is .Err(.Unavailable)
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\nAna,3\nBo,4\nCy,4\n", 0)?
+    assert p.select_key("lower", "name", "Bo", 10)? == 1
+    let first = p.desk([], 10)
+    assert first[0].row == .Some(1) && first[0].by_key && !first[0].held
+    // Refused choices leave the row alone.
+    assert (try p.select_key("lower", "score", "4", 10)) is .Err(.AmbiguousKey)
+    assert (try p.select_key("lower", "name", "Zed", 10)) is .Err(.Selection(.NoMatch))
+    assert (try p.select_key("lower", "none", "Bo", 10)) is .Err(.UnknownColumn)
+    assert (try p.select_key("other", "name", "Bo", 10)) is .Err(.UnknownLink)
+    assert p.desk(first.view_of(), 10) == first
+    let _ = p.push("live", PUSH_TOKEN, 2, b"name,score\nBo,5\nAna,3\n", 200)?
+    assert p.desk(first.view_of(), 200)[0].row == .Some(0)
+}
+
+test "feed desk: typed cells match only in their one spelling" {
+    assert provider_reads_as(.Integer(12), "12") && !provider_reads_as(.Integer(12), "012")
+    assert provider_reads_as(.Bool(true), "true") && provider_reads_as(.String("a b"), "a b")
+    assert !provider_reads_as(.Null, "null") && !provider_reads_as(.Float(1.0), "1") && !provider_reads_as(.List([]), "")
+}
+
+test "feed desk: a hold is visible until it is resumed" {
+    let p = only(push_grant()?)?
+    p.link(name_link(.Row(0)))?
+    let _ = p.push("live", PUSH_TOKEN, 1, b"name,score\nAna,3\n", 0)?
+    let batches = p.take_batches(0, 8)
+    assert batches.len() == 1 && !p.link_held("lower")
+    assert p.settle(batches[0].batch_id, .Conflict)
+    assert p.link_held("lower") && p.desk([], 0)[0].held && !p.link_held("other")
+    p.resume_link("lower", 12)?
+    assert !p.link_held("lower")
+}

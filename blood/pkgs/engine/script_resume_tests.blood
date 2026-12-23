@@ -1,0 +1,200 @@
+namespace freemix.engine
+
+/// The show as a file holds it, last known to have run `observed`.
+priv fn sr_saved(show: ShowState, grants: ScriptGrants, held: ScriptHeld, observed: u64) -> freemix.model.Project {
+    let project = freemix.model.Project {}
+    project.scripts = show.scripts.map { s => freemix.model.Script { id: s.script, name: s.name.clone(), source: s.source.clone() } }
+    project.script_resume = saved_script_runs(show, grants, held)
+    project.playlist.observed_frame = observed
+    project
+}
+
+priv fn sr_wait(source: str, frame: u64) -> (ShowState, ScriptGrants) {
+    let (show, grants) = sp_show([source.clone()])
+    show = sp_commit(show, sp_part(show, grants, 1, frame))
+    show.current_frame = frame
+    (show, grants)
+}
+
+/// A new process: the same scripts, no runs and no grants.
+priv fn sr_restarted(show: ShowState) -> ShowState {
+    let fresh = ShowState.demo()
+    fresh.scripts = show.scripts.clone()
+    fresh
+}
+
+priv fn sr_issue(project: freemix.model.Project) -> str {
+    let held = hold_saved_scripts(project, "t")
+    if held.rows.is_empty() && held.refused.len() == 1 { held.refused[0].issue.token() } else { "held" }
+}
+
+test "script resume: every state a script can stop in loads again and goes on as if nothing had happened" {
+    let sources: [str] = [
+        "cut 3\nwait 5\ncut 2\n",
+        "let n = 1\nlet who = \"Ana\"\nlet on = true\nrepeat 3\nlet n = n + 1\nmute n\nwait n\nend\ncut 3\n",
+        "let n = 0\nwhile n < 3\nlet n = n + 1\nif n == 2\nwait 4\nelif n == 1\nmute 1\nwait 2\nelse\nwait 3\nend\nunmute 1\nend\n",
+        "repeat 2\nrepeat 2\nwait 1\nend\nend\npreview 4\n",
+        "repeat 32\nwait 1\nend\n",
+    ]
+    for source in sources {
+        let (straight, grants) = sp_show([source.clone()])
+        let stopped = straight.clone()
+        let fresh = grants.clone()
+        let frame: u64 = 11
+        loop {
+            let one = sp_part(straight, grants, 1, frame)
+            let run = stopped.script_runs[0].run
+            let two = sp_part(stopped, fresh, run, frame)
+            let faulted = if one.next is .Fault { detail } { detail.clone() } else { "" }
+            assert faulted == ""
+            assert one.actions == two.actions
+            assert one.next == two.next
+            straight = sp_commit(straight, one)
+            stopped = sp_commit(stopped, two)
+            stopped.current_frame = frame
+            let .Wait { due_frame, .. } = one.next else { break }
+            // Restart at every wait, a frame after it began.
+            let held = hold_saved_scripts(sr_saved(stopped, fresh, ScriptHeld {}, frame + 1), "t")
+            assert held.refused.is_empty() && held.rows.len() == 1
+            assert held.rows[0].row.left.to_u64() == due_frame - frame - 1
+            stopped.script_runs = []
+            fresh = ScriptGrants {}
+            let started = start_held_run(mut stopped, mut fresh, held.rows[0], frame + 1, false)
+            assert started is .Ok(id) && id == stopped.script_runs[0].run && stopped.script_runs[0].due_frame == due_frame
+            frame = due_frame
+        }
+    }
+}
+
+test "script resume: a held run is in no show, has no grant and never becomes due" {
+    let (show, grants) = sr_wait("wait 5\ncut 3\n", 11)
+    let project = sr_saved(show, grants, ScriptHeld {}, 11)
+    let held = hold_saved_scripts(project, "t")
+    assert held.rows.len() == 1 && held.rows[0].line == 1 && held.rows[0].verbs == [freemix.script.Verb.Cut]
+    let loaded = sr_restarted(show)
+    assert loaded.script_runs.is_empty()
+    let late = tick_frame(loaded, EngineRuntime.new(), 9_000, 1)
+    assert late.script_work.is_empty() && late.show.current_program() == .Some(input1())
+    // Even a row put into the show by hand has no grant, so it only fails.
+    let forged = loaded.clone()
+    forged.script_runs = show.script_runs.clone()
+    let none = ScriptGrants {}
+    none.capture(forged, false)
+    assert none.rows.is_empty()
+    let part = sp_part(forged, none, 1, 16)
+    assert part.actions.is_empty() && part.next is .Fault { .. }
+}
+
+priv fn sr_point(statement: u32, branch: u64) -> freemix.model.ScriptResumePoint {
+    freemix.model.ScriptResumePoint { statement, branch }
+}
+
+test "script resume: a forged or stale state is dropped" {
+    let source = "let n = 1\nrepeat 3\nwait 5\npreview n\nend\n"
+    let (show, grants) = sr_wait(source, 11)
+    let good = sr_saved(show, grants, ScriptHeld {}, 11)
+    assert good.script_resume.len() == 1 && sr_issue(good) == "held"
+    let row = good.script_resume[0].clone()
+    assert row.path.len() == 2 && row.path[0].branch == 2
+    let forged: Vec<freemix.model.ScriptResume> = []
+    // More turns than the loop has, a path that is not a wait, or none.
+    forged.push(freemix.model.ScriptResume { path: [sr_point(1u32, 3u64), sr_point(0u32, 0u64)], ..row.clone() })
+    forged.push(freemix.model.ScriptResume { path: [sr_point(1u32, 2u64), sr_point(1u32, 0u64)], ..row.clone() })
+    forged.push(freemix.model.ScriptResume { path: [sr_point(9u32, 0u64)], ..row.clone() })
+    // A wait the source does not have, and budget that was never used.
+    forged.push(freemix.model.ScriptResume { wait: 4, left: 4, ..row.clone() })
+    forged.push(freemix.model.ScriptResume { instructions: 0, ..row.clone() })
+    forged.push(freemix.model.ScriptResume { waits: 5, wait_total: 5, instructions: 40, ..row.clone() })
+    // Variables the script never assigns, or that are assigned twice.
+    let extra = freemix.model.ScriptResumeVariable { name: "evil", value: .Number { value: 3 } }
+    forged.push(freemix.model.ScriptResume { variables: [extra], ..row.clone() })
+    forged.push(freemix.model.ScriptResume { variables: [row.variables[0].clone(), row.variables[0].clone()], ..row.clone() })
+    for bad in forged {
+        let project = good.clone()
+        project.script_resume = [bad.clone()]
+        assert sr_issue(project) == "script_state_invalid"
+    }
+    let edited = good.clone()
+    edited.scripts[0].source = "wait 5\nstream_start 1\n"
+    assert sr_issue(edited) == "script_changed"
+    // A digest that fits the new text does not make the state fit it.
+    edited.script_resume[0].source_sha256 = script_source_digest(edited.scripts[0].source)
+    assert sr_issue(edited) == "script_state_invalid"
+    edited.scripts[0].source = "wait (\n"
+    edited.script_resume[0].source_sha256 = script_source_digest(edited.scripts[0].source)
+    assert sr_issue(edited) == "script_invalid"
+    edited.scripts = []
+    assert sr_issue(edited) == "script_missing"
+}
+
+test "script resume: counted, held and repeated restarts use up exactly the frames that ran" {
+    let (show, grants) = sr_wait("wait 100\ncut 3\n", 10)
+    let first = sr_saved(show, grants, ScriptHeld {}, 40)
+    assert first.script_resume[0].left == 100 && first.script_resume[0].counting_from == .Some(10)
+    let held = hold_saved_scripts(first, "a")
+    assert held.rows[0].row.left == 70 && held.rows[0].ticket == "a-1"
+    // Nothing was appended since, so the file must keep its old position.
+    assert script_hold_unsaved(first, held) && hold_saved_scripts(first, "b").rows[0].row.left == 70
+    // Once the hold is saved, neither idle frames nor restarts count.
+    let live = sr_restarted(show)
+    live.current_frame = 5_000
+    let project = sr_saved(live, ScriptGrants {}, held, 5_000)
+    assert project.script_resume[0].counting_from.is_none() && !script_hold_unsaved(project, held)
+    for _ in 0..3 {
+        project.playlist.observed_frame += 1_000
+        held = hold_saved_scripts(project, "c")
+        assert held.rows[0].row.left == 70
+        project.script_resume = saved_script_runs(live, ScriptGrants {}, held)
+    }
+    let rights = ScriptGrants {}
+    assert start_held_run(mut live, mut rights, held.rows[0], 8_000, false).is_ok()
+    live.current_frame = 8_000
+    assert script_run_phase(live, live.script_runs[0].run, 8_069) == .Waiting { due_frame: 8_070 }
+    // The held copy no longer counts, also before anything prunes it.
+    let again = sr_saved(live, rights, held, 8_030)
+    assert again.script_resume.len() == 1 && hold_saved_scripts(again, "d").rows[0].row.left == 40
+    assert hold_saved_scripts(sr_saved(live, rights, held, 9_999), "d").rows[0].row.left == 0
+}
+
+test "script resume: edits, removal and a new run end a held run for good" {
+    let (show, grants) = sr_wait("wait 5\ncut 3\n", 11)
+    let held = hold_saved_scripts(sr_saved(show, grants, ScriptHeld {}, 11), "t")
+    let base = sr_restarted(show)
+    let edited = ok(base, .SetScript { script: 1, name: "S", source: "wait 5\ncut 4\n" }).show
+    let removed = ok(base, .RemoveScript { script: 1 }).show
+    let running = ok(base, .RunScript { script: 1, frame: 20 }).show
+    for next in [edited.clone(), removed, running] {
+        assert !held.rows[0].current(next) && saved_script_runs(next, ScriptGrants {}, held).is_empty()
+        let left = held.clone()
+        left.prune(next)
+        assert left.rows.is_empty()
+    }
+    let gone = held.clone()
+    gone.prune(edited)
+    let back = ok(edited, .Undo { expected_edit: .None }).show
+    assert back.scripts[0].source == show.scripts[0].source && saved_script_runs(back, ScriptGrants {}, gone).is_empty()
+    // Renaming keeps the text, so the run stays.
+    assert held.rows[0].current(ok(base, .SetScript { script: 1, name: "Other", source: show.scripts[0].source.clone() }).show)
+}
+
+test "script resume: the hidden-field restriction is saved, and resuming can only add it" {
+    let (show, grants) = sr_wait("wait 5\ncut 3\n", 11)
+    for (before, web, after) in [(true, false, true), (false, true, true), (false, false, false), (true, true, true)] {
+        grants.rows[0].public_only = before
+        let held = hold_saved_scripts(sr_saved(show, grants, ScriptHeld {}, 11), "t")
+        let live = sr_restarted(show)
+        let rights = ScriptGrants {}
+        assert start_held_run(mut live, mut rights, held.rows[0], 20, web).is_ok()
+        assert rights.rows.len() == 1 && rights.rows[0].public_only == after
+    }
+}
+
+test "script resume: runs without a wait, a grant or a future are not saved" {
+    let (show, grants) = sp_show(["cut 3\n", "wait 5\n"])
+    assert saved_script_runs(show, grants, ScriptHeld {}).is_empty()
+    show = sp_commit(show, sp_part(show, grants, 2, 11))
+    assert saved_script_runs(show, grants, ScriptHeld {}).len() == 1
+    assert saved_script_runs(show, ScriptGrants {}, ScriptHeld {}).is_empty()
+    show.script_runs[1].fault = .Some("script_failed:refused:1:1")
+    assert saved_script_runs(show, grants, ScriptHeld {}).is_empty()
+}

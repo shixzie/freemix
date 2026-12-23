@@ -521,6 +521,9 @@ pub fn command_payload_to_engine_plan(
         .RunScript { script } => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.RunScript { script: script.clone(), frame: now_frame }].to_vec(),
         }),
+        // A detached show never owns a held run or a grant.
+        .ScriptRecovery { .. } => .Err(ControlRefusal.unsupported(
+            "script", "authority_required", "a saved script run must be handled by the live authority")),
         .StopScript { runs } => .Ok(ControlCommandPlan {
             commands: [freemix.engine.EngineCommand.StopScript { runs: runs.clone() }].to_vec(),
         }),
@@ -691,7 +694,7 @@ pub fn payload_required_action(
             .Export { .. } | .CancelExport { .. } | .ForgetExport { .. } => freemix.auth.Action.ReplayLive,
         },
         .SetScript { .. } | .RemoveScript { .. } => freemix.auth.Action.EditProject,
-        .RunScript { .. } | .StopScript { .. } => freemix.auth.Action.RunScript,
+        .RunScript { .. } | .StopScript { .. } | .ScriptRecovery { .. } => freemix.auth.Action.RunScript,
     }
 }
 

@@ -1,0 +1,76 @@
+namespace freemix.data
+
+// What an operator's desk needs from the provider beyond its summary.
+
+/// Where one link is. It never holds a column name or a cell value.
+@derive(Eq)
+pub struct ProviderLinkDesk {
+    pub id: str
+    pub row: Option<u64>
+    pub by_key: bool
+    /// Waiting for [[DataProvider.resume_link]].
+    pub held: bool
+    priv seen: ProviderSeen
+}
+
+/// One entry for each link, in order. Give it the last answer: finding a key
+/// reads the whole table, so a link that has not changed keeps its old row.
+pub fn DataProvider.desk(p: DataProvider, last: [ProviderLinkDesk], now_ms: u64) -> Vec<ProviderLinkDesk> {
+    let out: Vec<ProviderLinkDesk> = []
+    for link in p.links {
+        let seen = ProviderSeen {
+            revision: p.sources[link.source].revision
+            status: feed_manager_status(p.sources[link.source].state, p.sources[link.source].config, now_ms)
+            selection: link.selection_version
+        }
+        let row: Option<u64> = .None
+        let known = false
+        for old in last {
+            if old.id == link.spec.id && old.seen == seen {
+                row = old.row
+                known = true
+            }
+        }
+        if !known { row = provider_row(p.sources[link.source], link.spec.selection, now_ms) }
+        out.push(ProviderLinkDesk {
+            id: link.spec.id.clone(), row, by_key: link.spec.selection is .Key { .. }, held: link.held is .Some(_), seen
+        })
+    }
+    out
+}
+
+pub fn DataProvider.link_held(p: DataProvider, link_id: str) -> bool {
+    match provider_link_index(p, link_id) {
+        .Some(i) => p.links[i].held is .Some(_)
+        .None => false
+    }
+}
+
+/// Whether a cell reads as `text`. Fractions, times and nested values never do:
+/// they have more than one way to be written.
+priv fn provider_reads_as(cell: DataValue, text: str) -> bool {
+    match cell {
+        .String(value) => value == text
+        .Integer(value) => "${value}" == text
+        .Bool(value) => (if value { "true" } else { "false" }) == text
+        _ => false
+    }
+}
+
+/// Follows the one row whose `column` reads as `text`, and answers its index.
+/// Nothing changes unless there is exactly one.
+pub fn DataProvider.select_key(mut p: DataProvider, link_id: str, column: str, text: str, now_ms: u64) -> u64 fails { ProviderLinkError } {
+    let .Some(i) = provider_link_index(p, link_id) else { fail ProviderLinkError.UnknownLink }
+    let source = p.links[i].source
+    let .Some(table) = feed_manager_serve(p.sources[source].state, p.sources[source].config, now_ms) else { fail ProviderLinkError.Unavailable }
+    let .Some(at) = provider_column(table, column) else { fail ProviderLinkError.UnknownColumn }
+    let found: Option<u64> = .None
+    for n in 0..table.rows.len() {
+        if at >= table.rows[n].len() || !provider_reads_as(table.rows[n][at], text) { continue }
+        if found is .Some(_) { fail ProviderLinkError.AmbiguousKey }
+        found = .Some(n)
+    }
+    let .Some(row) = found else { fail ProviderLinkError.Selection(.NoMatch) }
+    provider_set_selection(mut p.links[i], .Key { column: column.clone(), value: table.rows[row][at].clone() })
+    row
+}

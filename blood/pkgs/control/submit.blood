@@ -303,6 +303,9 @@ pub fn control_submit_at(
     }
 
     // (b) Authorization through the live AuthGate policy.
+    if caller.web && cmd.payload is .SetScript { .. } | .RemoveScript { .. } | .ScriptRecovery { .. } {
+        return forbidden_result(cmd.id, core.revision(), "script editing and recovery require a native session")
+    }
     match authorize_submit(caller, cmd.payload.clone()) {
         .Ok(()) => ()
         .Err(refusal) => return refused_result(cmd.id.clone(), refusal, core.revision()),
@@ -328,6 +331,22 @@ pub fn control_submit_at(
             true,
             Option.Some(freemix.protocol.RefusalCode.DeadlineExceeded),
         )
+    }
+
+    if cmd.payload is .ScriptRecovery { operation } {
+        let held = std.mem.replace(mut core.script_held, freemix.engine.ScriptHeld {})
+        let intent = Submission {
+            id: cmd.id.clone(), idempotency_key: cmd.idempotency_key.clone(),
+            expected_revision: cmd.expected_revision, deadline_ms: cmd.deadline_ms, origin: .Peer(cmd.payload.clone()),
+        }
+        let out = run_script_resume(mut core, held, caller, cmd.id, script_recovery_request(operation),
+            { mut c, remaining, plan =>
+                // The pending project must already exclude the released row.
+                c.script_held = remaining.clone()
+                try submit_plan(mut c, intent, plan, now_ms)
+            })
+        core.script_held = out.held
+        return match out.result { .Ok(answer) => answer, .Err(error) => fail error }
     }
 
     // A saved action cannot lend its editor's rights to whoever fires it.
@@ -408,6 +427,7 @@ priv enum Origin {
     PlaylistClock(freemix.engine.PlaylistOperation)
     CueClock { list: u64, frame: u64 }
     ScriptClock(str)
+    DataFeed { input: u64, batch: u64 }
 }
 
 priv struct Submission {
@@ -473,7 +493,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                     let new_revision = acceptance.revision.value
                     let catalogue = prepared.events().any { e => e.payload is .InputAdded { .. } | .InputRemoved { .. } |
                         .InputRenamed { .. } | .InputsReordered | .InputLifecycleChanged { .. } | .CatalogueChanged { .. } }
-                    let draft_project = project_from_show(core.project_template, draft_show)
+                    let draft_project = authority_project(core, draft_show)
                     // The journal and the event stream must be able to carry
                     // the same complete revision before either is published.
                     let staged = if catalogue {
@@ -513,6 +533,8 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                     "{\"operation\":\"${operation.token()}\",\"input\":${operation.input().value}}",
                                 .Peer(.Scene { edit }) => "{\"operation\":\"${edit.token()}\",\"scene\":${edit.scene.value}}",
                                 .Peer(.SetScript { script, .. }) => "{\"operation\":\"script_set\",\"script\":${script}}",
+                                .Peer(.ScriptRecovery { operation }) =>
+                                    "{\"operation\":\"${operation.token()}\",\"script\":${operation.script()}}",
                                 .Peer(.AddInput { input, .. }) => "{\"operation\":\"input_add\",\"input\":${input.value}}",
                                 .Peer(.Shortcut { operation }) =>
                                     "{\"operation\":\"${operation.token()}\",\"shortcut\":${operation.shortcut()}}",
@@ -522,6 +544,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                                 .PlaylistClock(operation) => "{\"playlist_clock\":${std.json.encode(operation)},\"frame\":${target_frame}}",
                                 .CueClock { list, frame } => "{\"cue_clock\":${list},\"frame\":${frame}}",
                                 .ScriptClock(summary) => summary.clone(),
+                                .DataFeed { input, batch } => "{\"data_feed\":${input},\"batch\":${batch}}",
                             }
                             let base_revision = new_revision - 1
                             let mutation = try {
@@ -564,6 +587,7 @@ priv fn submit_plan(mut core: ControlCore, cmd: Submission, plan: ControlCommand
                         }
                     }
                     observe_program(mut core)
+                    core.script_held.prune(freemix.engine.authority_show_view(core.engine))
                     let committed_receipt = committed.receipt.clone()
                     let accepted_id = match committed_receipt.clone() {
                         .Accepted { command_id: actual_id, .. } => actual_id.as_str(),

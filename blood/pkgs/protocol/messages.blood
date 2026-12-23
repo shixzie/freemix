@@ -1087,6 +1087,7 @@ pub enum CommandPayload {
     RemoveScript { script: u64 }
     RunScript { script: u64 }
     StopScript { runs: Vec<u64> }
+    ScriptRecovery { operation: ScriptRecovery }
     Media { input: WireInputId, operation: MediaOperation }
     ConfigureMedia { input: WireInputId, patch: MediaSettingsPatch }
     LiveLanSet { settings: LiveLanSettings }
@@ -1131,6 +1132,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .RemoveScript { .. } => "script_remove",
         .RunScript { .. } => "script_run",
         .StopScript { .. } => "script_stop",
+        .ScriptRecovery { operation } => operation.token(),
         .Media { .. } => "media",
         .ConfigureMedia { .. } => "media_configure",
         .LiveLanSet { .. } => "live_lan_set",
@@ -1178,6 +1180,24 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Title { operation } => operation.validate()?,
         .Mixer { operation } => operation.validate()?,
         .Cue { operation } => operation.validate()?,
+        .ScriptRecovery { operation } => operation.validate()?,
+        .SetScript { script, spec, .. } => {
+            if script == 0 || !script_name_is_valid(spec.name) || !script_source_is_valid(spec.source) {
+                fail WireError.InvalidField { field: "script", value: "invalid script definition" }
+            }
+        },
+        .RunScript { script } | .RemoveScript { script } => if script == 0 {
+            fail WireError.InvalidField { field: "script", value: "0" }
+        },
+        .StopScript { runs } => {
+            if runs.len() > MAX_SCRIPTS { fail WireError.TooManyItems { field: "runs", count: runs.len(), maximum: MAX_SCRIPTS } }
+            for i in 0..runs.len() {
+                if runs[i] == 0 { fail WireError.InvalidField { field: "runs", value: "0" } }
+                for j in 0..i {
+                    if runs[j] == runs[i] { fail WireError.InvalidField { field: "runs", value: "duplicate" } }
+                }
+            }
+        },
         .Shortcut { operation } => operation.validate()?,
         .Bank { operation } => operation.validate()?,
         .Playlist { operation } => operation.validate()?,
@@ -1761,6 +1781,8 @@ pub enum ClientMessage {
     TitleDeskRequest(TitleDeskRequest)
     MixerDeskRequest(MixerDeskRequest)
     CueDeskRequest(CueDeskRequest)
+    ScriptDeskRequest(ScriptDeskRequest)
+    FeedDeskRequest(FeedDeskRequest)
     IsoDeskRequest(IsoDeskRequest)
     IsoControlRequest(IsoControlRequest)
     TitlePreviewRequest(TitlePreviewRequest)
@@ -1805,6 +1827,8 @@ pub enum ServerMessage {
     TitleDesk(TitleDeskMessage)
     MixerDesk(MixerDeskMessage)
     CueDesk(CueDeskMessage)
+    ScriptDesk(ScriptDeskMessage)
+    FeedDesk(FeedDeskMessage)
     IsoDesk(IsoDeskStatus)
     TitlePreviewPart(TitlePreviewPart)
     DisplayOutputStatus(DisplayStatusMessage)

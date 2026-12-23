@@ -1,0 +1,111 @@
+namespace freemix.model
+
+// Where a script stood at its `wait` when the project was saved (RC-011).
+// This is data, never permission: a row holds a position, variables and
+// counters, but no action and no rights. After a restart it only describes a
+// run that somebody may resume, with their own rights.
+
+/// Deepest path to a `wait`: one step per block, and the `wait` itself.
+pub const MAX_SCRIPT_RESUME_PATH: u64 = 32
+pub const MAX_SCRIPT_RESUME_VARIABLES: u64 = 32
+/// A name comes from the source, so it is never longer than one.
+pub const MAX_SCRIPT_RESUME_NAME_BYTES: u64 = 4_096
+pub const MAX_SCRIPT_RESUME_TEXT_BYTES: u64 = 256
+pub const MAX_SCRIPT_RESUME_WAITS: u32 = 32
+pub const MAX_SCRIPT_RESUME_INSTRUCTIONS: u32 = 10_000
+pub const MAX_SCRIPT_RESUME_ACTIONS: u32 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScriptResumePoint {
+    pub statement: u32
+    pub branch: u64 = 0
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScriptResumeValue {
+    Number { value: i64 }
+    Flag { value: bool }
+    Text { value: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptResumeVariable {
+    pub name: str
+    pub value: ScriptResumeValue
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptResume {
+    /// At most one row per script.
+    pub script: u64
+    /// SHA-256 of the source the run started with, in lowercase hex. It finds
+    /// edits made outside this program. It does not prove who wrote the row.
+    pub source_sha256: str
+    /// Hidden title fields do not exist for this run. A file that does not
+    /// say gets the restriction.
+    pub public_only: bool = true
+    /// Length of the current `wait`, and what is left of it, in frames.
+    pub wait: u32
+    pub left: u32
+    /// The show frame `left` counts down from. None while the run is held:
+    /// then no time passes for it, however long the show runs or is off.
+    pub counting_from: Option<u64> = .None
+    pub path: Vec<ScriptResumePoint>
+    pub variables: Vec<ScriptResumeVariable> = []
+    /// Budget the run has used up. A restart does not refill it.
+    pub instructions: u32
+    pub actions: u32
+    pub waits: u32
+    pub wait_total: u32
+}
+
+/// Stops the countdown at `frame`, the last one the show is known to have
+/// reached. Doing it again changes nothing.
+pub fn ScriptResume.hold(mut row: ScriptResume, frame: u64) {
+    if row.counting_from is .Some(from) {
+        row.left = row.left.to_u64().saturating_sub(frame.saturating_sub(from)).to_u32()
+        row.counting_from = .None
+    }
+}
+
+priv fn script_digest_is_valid(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    let bytes: [u8] = digest
+    for b in bytes {
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// Refuses rows this program could never have written. A row that no longer
+/// fits its script is valid here: the engine drops it and the show opens.
+pub fn validate_script_resume(rows: [ScriptResume]) -> () fails { ModelError } {
+    if rows.len() > MAX_SCRIPTS {
+        fail ModelError.TooMany { what: "script_resume", count: rows.len(), maximum: MAX_SCRIPTS }
+    }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.script == 0 { fail ModelError.InvalidId { value: 0 } }
+        for j in 0..i {
+            if rows[j].script == row.script { fail ModelError.DuplicateReference { what: "script_resume" } }
+        }
+        if !script_digest_is_valid(row.source_sha256) { fail ModelError.OutOfRange { field: "script_resume.source_sha256" } }
+        if row.wait == 0 || row.left > row.wait || row.wait > row.wait_total {
+            fail ModelError.OutOfRange { field: "script_resume.wait" }
+        }
+        if row.waits == 0 || row.waits > MAX_SCRIPT_RESUME_WAITS || row.actions > MAX_SCRIPT_RESUME_ACTIONS ||
+            row.instructions > MAX_SCRIPT_RESUME_INSTRUCTIONS {
+            fail ModelError.OutOfRange { field: "script_resume.budget" }
+        }
+        if row.path.is_empty() || row.path.len() > MAX_SCRIPT_RESUME_PATH {
+            fail ModelError.OutOfRange { field: "script_resume.path" }
+        }
+        if row.variables.len() > MAX_SCRIPT_RESUME_VARIABLES { fail ModelError.OutOfRange { field: "script_resume.variables" } }
+        for variable in row.variables {
+            let long = if variable.value is .Text { value } { value.len() > MAX_SCRIPT_RESUME_TEXT_BYTES } else { false }
+            if long || variable.name.is_empty() || variable.name.len() > MAX_SCRIPT_RESUME_NAME_BYTES {
+                fail ModelError.OutOfRange { field: "script_resume.variables" }
+            }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+namespace freemix.routing
+
+priv fn fb_row(state: freemix.protocol.FeedDeskState) -> freemix.protocol.FeedDeskMapping {
+    let detail = freemix.protocol.FeedDeskDetail { generation: .Some(4), serial: 2, waiting: false,
+        last: .Some(freemix.protocol.FeedDeskOutcome { serial: 2, result: .NoRow }), title_revision: .Some(9), mapped_revision: .Some(8),
+        by_key: true, row: .Some(0), problems: [], more_problems: 0 }
+    freemix.protocol.FeedDeskMapping { id: "lower", source: "scores", input: freemix.protocol.WireInputId { value: 7 }, state, detail: .Some(detail) }
+}
+
+priv fn fb_message(reply: freemix.protocol.FeedDeskReply) -> freemix.protocol.FeedDeskMessage {
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    freemix.protocol.FeedDeskMessage { request_id: "q", server, revision: 3, run: 77, reply: reply.clone() }
+}
+
+test "feed desk: the grammar names mappings only, and errors repeat nothing" {
+    let good: Vec<(str, freemix.protocol.FeedDeskChange)> = [
+        ("feed resume lower revision:0", .Resume { title_revision: 0 }), ("feed row lower 0", .Row { row: 0 }),
+        ("feed next lower", .Move { to: .Next }), ("feed first lower", .Move { to: .First }), ("feed refresh lower", .Refresh),
+        ("feed key lower Ana", .Key { column: .None, value: "Ana" }),
+        ("feed key lower column:x column:name", .Key { column: .Some("name"), value: "column:x" }),
+    ]
+    for (line, change) in good {
+        let action = parse_feed_board(std.text.split_whitespace(line))?
+        assert action == .Change { mapping: "lower", change: change.clone() } && action.role() == .Graphics
+    }
+    assert parse_feed_board(["feeds"])? == .Mappings && parse_feed_board(["feeds", "sources"])? == .Sources
+    assert parse_feed_board(["feed", "help"])? == .Help
+    assert parse_feed_board(["feed", "key", "lower", "Ana María"])? is .Change { .. }
+    for bad in ["feed", "feed next", "feed resume lower", "feed resume lower SECRET", "feed resume lower revision:SECRET", "feed row lower -1",
+        "feed row lower 10000", "feed row lower SECRET", "feed key lower a SECRET", "feed next /SECRET", "feed SECRET lower", "feeds SECRET",
+        "feed key lower a column:", "feed next lower SECRET"] {
+        let .Err(e) = (try parse_feed_board(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+    assert !is_feed_board(["feedback"])
+}
+
+test "feed desk: a change is bound to the status that was seen" {
+    let held = fb_row(.Conflict)
+    let resume: freemix.protocol.FeedDeskChange = .Resume { title_revision: 9 }
+    let .Ok(order) = bind_feed_board(77, held, resume) else { assert false; return }
+    assert order.run == 77 && order.generation == 4 && order.serial == 2 && order.input.value == 7
+    assert bind_feed_board(77, held, .Resume { title_revision: 8 }) == .Err(.TitleMoved)
+    assert bind_feed_board(77, fb_row(.Current), resume) == .Err(.NotHeld)
+    assert bind_feed_board(77, fb_row(.Detached), .Refresh) == .Err(.Detached)
+    assert bind_feed_board(0, held, .Refresh) == .Err(.NotReady)
+    let public = fb_row(.Current)
+    public.detail = .None
+    assert bind_feed_board(77, public, .Refresh) == .Err(.Denied)
+    if held.detail is .Some(d) {
+        let busy = d.clone()
+        busy.waiting = true
+        held.detail = .Some(busy)
+    }
+    assert bind_feed_board(77, held, .Refresh) == .Err(.Busy)
+}
+
+test "feed desk: the text says what holds a mapping and how to resume it" {
+    let page = fb_message(.Mappings { start: 0, total: 2, rows: [fb_row(.Conflict)] })
+    assert feed_board_text(page) == "feed lower input=7 source=scores conflict row=0 by=key title=9 mapped=8 change=2:no_row\n    a mapped field was edited; check the title, then: feed resume lower revision:9\n"
+    assert feed_board_next(page) == .Some(.Mappings { start: 1 })
+    assert feed_board_row(page, "lower").is_some() && feed_board_row(page, "other") is .None
+    let source = freemix.protocol.FeedDeskSource { id: "scores", kind: "https", status: "stale", detail: .Some(freemix.protocol.FeedDeskSourceDetail {
+        fault: .Some("timeout"), revision: 1, rows: 2, columns: 3, age_ms: .Some(40), reads: 5, failures: 6, refused_pushes: 0,
+        reading: false, next_read_ms: .Some(70) }) }
+    let sources = fb_message(.Sources { start: 0, total: 1, rows: [source] })
+    assert feed_board_text(sources) == "source scores https stale rows=2 columns=3 revision=1 reads=5 failures=6 fault=timeout age=40ms next=70ms\n"
+    assert feed_board_next(sources) is .None
+    assert feed_board_text(fb_message(.Refused { fault: .Denied })).starts_with("Refused: ")
+}

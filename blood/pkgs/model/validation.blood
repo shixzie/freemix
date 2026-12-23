@@ -606,6 +606,7 @@ priv fn validate_content_report(project: Project, mut errors: Vec<ValidationErro
     }
     try { validate_scripts(project.scripts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "scripts")) }
     try { validate_script_run(project.script_run.clone(), project.scripts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "script_runs")) }
+    try { validate_script_resume(project.script_resume)? } catch { e => errors.push(map_model_error(Option.None, e, "script_resume")) }
     try { validate_shortcuts(project.shortcuts.clone())? } catch { e => errors.push(map_model_error(Option.None, e, "shortcuts")) }
     if project.media_lists.len() > MAX_MEDIA_LISTS {
         errors.push(ValidationError { entity: Option.None, field: "media_lists", kind: ValidationErrorKind.OutOfRange })

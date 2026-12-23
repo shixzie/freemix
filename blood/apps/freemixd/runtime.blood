@@ -37,6 +37,7 @@ pub service DaemonMaintenance {
     fn display_settings() -> freemix.protocol.DisplaySettings
     fn replay_sample(reels: bool) -> Option<freemix.protocol.ServerMessage>
     fn mix_sample() -> Option<freemix.protocol.ServerMessage>
+    fn meter_sample() -> Option<freemix.protocol.ServerMessage>
     fn availability_sample() -> Option<freemix.protocol.ServerMessage>
     fn service_media(draining: bool) -> bool
 }
@@ -46,9 +47,9 @@ pub service DaemonMaintenance {
 /// the maintenance operations used for bounded graceful shutdown.
 pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: MediaState):
     freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
-    freemix.server.IsoHost, freemix.server.TitlePreviewHost
+    freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost
     needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate, MediaDriver, freemix.live_replay.ReplayDesk,
-        TitlePreviewQueue } {
+        TitlePreviewQueue, DataFeeds } {
     let state: std.sync.Mutex<freemix.control.ControlCore> = frame_authority(core, initial)
     let media: std.sync.Mutex<MediaState> = std.sync.Mutex.new(move initial)
     let sampling: std.sync.Mutex<ProgressCadence> = progress_cadence(core)
@@ -110,6 +111,23 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { core => freemix.control.editor_cue(core, request) }
     }
 
+    fn script_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
+        -> Option<freemix.protocol.ScriptDeskMessage> {
+        state.with { core => freemix.control.editor_script(core, caller, request) }
+    }
+
+    fn feed_desk(caller: freemix.ingress.CallerContext, request: freemix.protocol.FeedDeskRequest)
+        -> Option<freemix.protocol.FeedDeskMessage> {
+        state.with { core => feed_desk_reply(core, caller, request) }
+    }
+
+    fn command_receipt(caller: freemix.ingress.CallerContext, command: freemix.protocol.CommandMessage)
+        -> Option<freemix.protocol.CommandResult> {
+        if command.payload is .Inputs { operation } && operation.requests_import() &&
+            caller.principal_id != ADMIN_PRINCIPAL_ID { return .None }
+        state.with { core => freemix.control.read_peer_receipt(core, caller, command) }
+    }
+
     fn read_iso(caller: freemix.ingress.CallerContext, request: freemix.protocol.IsoDeskRequest)
         -> Option<Result<freemix.protocol.IsoDeskStatus, freemix.protocol.CommandResult>> {
         state.with { core => .Some(iso_status(media, core, caller, request)) }
@@ -167,8 +185,9 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
         state.with { mut core =>
             update_inputs(media, mut core)
             let result = freemix.control.tick_control(mut core, frame, now_ms)
-            let delivered = update_media(media, result.show, core.project_template, now_ms)
-            let failures = commit_media_steps(mut core, media, delivered.view_of())
+            let failures = tick_feeds(mut core, now_ms)
+            let delivered = update_media(media, freemix.engine.authority_show_view(core.engine), core.project_template, now_ms)
+            failures += commit_media_steps(mut core, media, delivered.view_of())
             if replay_return(media, mut core) == .Waiting { failures += 1 }
             DaemonTickSummary {
                 frame
@@ -212,6 +231,10 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
 
     fn availability_sample() -> Option<freemix.protocol.ServerMessage> {
         state.with { core => availability_report(core, media) }
+    }
+
+    fn meter_sample() -> Option<freemix.protocol.ServerMessage> {
+        state.with { core => meter_report(core, media) }
     }
 
     fn mix_sample() -> Option<freemix.protocol.ServerMessage> {
@@ -353,6 +376,9 @@ priv layer SessionTicker(server: freemix.protocol.ServerIdentity): http.Ticker n
                 }
             }
             if mix_due && DaemonMaintenance.mix_sample() is .Some(sample) {
+                freemix.session_io.SessionIo.publish_status(sample, now_ms)
+            }
+            if mix_due && DaemonMaintenance.meter_sample() is .Some(sample) {
                 freemix.session_io.SessionIo.publish_status(sample, now_ms)
             }
             let due = peers > 0 && next_report.with { mut next =>

@@ -1,0 +1,37 @@
+namespace freemixd_main
+
+/// Bound journal work even when all mappings of a large source change at once.
+priv const FEED_WRITES_PER_FRAME: u64 = 2
+
+/// Seal the grants before the first session can change the input catalogue.
+/// A title still loading on that frame may only attach at the same generation.
+priv fn bind_feed_titles(core: freemix.control.ControlCore) needs { DataFeeds } {
+    let wanted = DataFeeds.wanted()
+    if !wanted.is_empty() {
+        let targets = feed_targets(wanted, freemix.engine.authority_show_view(core.engine))
+        DataFeeds.bind(targets)
+    }
+}
+
+/// No reads or parsing on the frame thread. Every `ready` gets one settlement,
+/// even on a failed journal write. The mailbox never holds the show lock.
+priv fn tick_feeds(mut core: freemix.control.ControlCore, now_ms: u64) -> u64
+    needs { DataFeeds, freemix.persistence.ProjectPersistence } {
+    if !DataFeeds.enabled() { return 0 }
+    bind_feed_titles(core)
+    DataFeeds.tick(now_ms)
+    let failures: u64 = 0
+    for _ in 0..FEED_WRITES_PER_FRAME {
+        let .Some(batch) = DataFeeds.ready() else { break }
+        let outcome = if !batch.current(freemix.engine.authority_show_view(core.engine)) {
+            FeedOutcome.Detached
+        } else {
+            let result = freemix.control.submit_feed_fields(mut core, batch.binding.input, batch.binding.generation,
+                batch.id, batch.command)
+            batch.outcome(freemix.engine.authority_show_view(core.engine), result)
+        }
+        if !DataFeeds.settle(batch.id, outcome) || !(outcome is .Applied { .. }) { failures += 1 }
+        if outcome is .NotSubmitted { break }
+    }
+    failures
+}

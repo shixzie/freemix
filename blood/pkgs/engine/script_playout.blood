@@ -293,6 +293,9 @@ pub fn check_script_idle(show: ShowState, script: u64) -> Result<(), freemix.com
 /// Makes room for a new run of `script` and clears its last fault.
 pub fn admit_script_run(mut show: ShowState, script: u64) -> Result<(), freemix.command.Rejection> {
     check_script_idle(show, script)?
+    if show.next_run == std.u64.MAX {
+        return .Err(reject_conflict("run", "run_ids_exhausted", "this session cannot number another script run"))
+    }
     let active: u64 = 0
     for row in show.script_runs { if row.fault.is_none() { active += 1 } }
     if active >= freemix.script.MAX_SCRIPT_RUNS {

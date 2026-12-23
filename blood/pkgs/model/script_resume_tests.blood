@@ -1,0 +1,67 @@
+namespace freemix.model
+
+priv fn srm_row(script: u64) -> ScriptResume {
+    ScriptResume {
+        script, source_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", public_only: false,
+        wait: 100, left: 80, counting_from: .Some(10), path: [ScriptResumePoint { statement: 1 }],
+        variables: [ScriptResumeVariable { name: "n", value: .Number { value: -4 } },
+            ScriptResumeVariable { name: "who", value: .Text { value: "Ana \"A\"" } },
+            ScriptResumeVariable { name: "on", value: .Flag { value: true } }],
+        instructions: 12, actions: 2, waits: 1, wait_total: 100,
+    }
+}
+
+test "script resume: the project field is absent when empty, round trips and restricts by default" {
+    let project = Project {}
+    assert !std.json.encode(project).contains("script_resume")
+    assert std.json.decode<Project>("{}")?.script_resume.is_empty()
+    project.script_resume = [srm_row(1)]
+    let text = std.json.encode(project)
+    assert std.json.decode<Project>(text)? == project
+    let silent = text.replace("\"public_only\":false,", "")
+    assert silent != text && std.json.decode<Project>(silent)?.script_resume[0].public_only
+}
+
+test "script resume: holding uses up known frames once" {
+    let row = srm_row(1)
+    row.hold(50)
+    assert row.left == 40 && row.counting_from.is_none()
+    row.hold(5_000)
+    assert row.left == 40
+    let late = srm_row(1)
+    late.hold(std.u64.MAX)
+    assert late.left == 0
+    // A clock that is behind the row takes nothing away.
+    let early = srm_row(1)
+    early.hold(3)
+    assert early.left == 80
+}
+
+test "script resume: impossible rows make the project invalid and a stale one does not" {
+    let clean = Project {}
+    let base = clean.validate().errors.len()
+    let stale = Project { script_resume: [srm_row(9)], ..clean.clone() }
+    assert stale.validate().errors.len() == base
+    let bad: Vec<ScriptResume> = []
+    bad.push(ScriptResume { script: 0, ..srm_row(1) })
+    bad.push(ScriptResume { source_sha256: "ABC", ..srm_row(1) })
+    bad.push(ScriptResume { left: 101, ..srm_row(1) })
+    bad.push(ScriptResume { wait: 0, left: 0, ..srm_row(1) })
+    bad.push(ScriptResume { wait_total: 99, ..srm_row(1) })
+    bad.push(ScriptResume { waits: 33, ..srm_row(1) })
+    bad.push(ScriptResume { actions: 65, ..srm_row(1) })
+    bad.push(ScriptResume { instructions: 10_001, ..srm_row(1) })
+    bad.push(ScriptResume { path: [], ..srm_row(1) })
+    let long = ""
+    for _ in 0..257 { long.push("x") }
+    bad.push(ScriptResume { variables: [ScriptResumeVariable { name: "a", value: .Text { value: long } }], ..srm_row(1) })
+    for row in bad {
+        let project = Project { script_resume: [row.clone()], ..clean.clone() }
+        assert project.validate().errors.len() == base + 1
+    }
+    let twice = Project { script_resume: [srm_row(1), srm_row(1)], ..clean.clone() }
+    assert twice.validate().errors.len() == base + 1
+    let many: Vec<ScriptResume> = []
+    for i in 1..=17 { many.push(srm_row(i)) }
+    assert Project { script_resume: many, ..clean.clone() }.validate().errors.len() == base + 1
+}

@@ -975,6 +975,7 @@ pub fn admit_client_command(
     command: freemix.protocol.CommandMessage,
     encoded_bytes: u64,
     now_ms: u64,
+    lookup_expired: bool = false,
 ) -> CommandAdmission {
     if index >= core.sessions.len() {
         return CommandAdmission.NotActive { state: .Closed }
@@ -1015,7 +1016,7 @@ pub fn admit_client_command(
         let _ = enqueue_command_result_at(mut core, index, result.clone(), now_ms)
         return CommandAdmission.RateLimited { result }
     }
-    if command.deadline_exceeded(now_ms) {
+    if !lookup_expired && command.deadline_exceeded(now_ms) {
         let result = rejected_command_result(
             command.id.clone(),
             "deadline_exceeded",

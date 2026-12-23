@@ -11,14 +11,14 @@ priv const MAX_SCRIPT_ATTEMPTS: u64 = 8
 /// turn. New automatic runs can only see publicly exposed title fields.
 priv fn commit_script_clock(mut core: ControlCore, mut tick: freemix.engine.TickResult)
     needs { freemix.persistence.ProjectPersistence } {
-    if tick.script_work.is_empty() {
-        if !tick.show.script_runs.is_empty() && core.script_grants.rows.is_empty() {
-            core.script_grants.capture(tick.show, true)
-        }
-        return
+    if tick.show.script_runs.is_empty() && core.script_grants.rows.is_empty() && tick.script_work.is_empty() { return }
+    if !tick.script_work.is_empty() || tick.show.script_runs.len() != core.script_grants.rows.len() {
+        core.script_grants.capture(tick.show, true)
     }
-    let grants = std.mem.replace(mut core.script_grants, freemix.engine.ScriptGrants {})
-    grants.capture(tick.show, true)
+    if tick.script_work.is_empty() { return }
+    // Keep the original grants available to the pending project projection.
+    // Otherwise an append by one run could silently erase every other wait.
+    let grants = core.script_grants.clone()
     let work = freemix.engine.script_work_order(tick.show, tick.script_work)
     for i in 0..work.len() {
         let .Some(step) = begin_script_step(mut core, mut grants, work[i], i) else { continue }

@@ -1,0 +1,104 @@
+namespace freemix.routing
+
+priv fn sb_row() -> freemix.protocol.ScriptDeskRow {
+    freemix.protocol.ScriptDeskRow { script: 4, name: "Opening", run: .Idle, verbs: ["cut"], needs_edit: false, needs_audio: true }
+}
+
+priv fn sb_held() -> freemix.protocol.ScriptDeskRow {
+    freemix.protocol.ScriptDeskRow { held: .Some(freemix.protocol.ScriptDeskHeld { line: 2, waits: 1, wait_frames: 50, frames_left: 20,
+        actions_used: 3, public_only: false }), ..sb_row() }
+}
+
+priv fn sb_message(reply: freemix.protocol.ScriptDeskReply) -> freemix.protocol.ScriptDeskMessage {
+    let server = freemix.protocol.ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    freemix.protocol.ScriptDeskMessage { request_id: "q", server, revision: 3, frame: 10, reply: reply.clone() }
+}
+
+priv fn sb_page(row: freemix.protocol.ScriptDeskRow, source: str, page: u32 = 0, pages: u32 = 1) -> freemix.protocol.ScriptDeskMessage {
+    let ticket: Option<str> = if row.held.is_some() { .Some("1-2-3-4") } else { .None }
+    sb_message(.Detail { detail: freemix.protocol.ScriptDeskDetail { row: row.clone(), ticket, page, pages,
+        text: .Some(freemix.protocol.ScriptDeskText { source: source.clone(), variables: [] }) } })
+}
+
+priv fn sb_set(order: Result<ScriptBoardOrder, str>) -> (str, str) {
+    if order is .Ok(.Command(.SetScript { spec, .. })) { return (spec.name.clone(), spec.source.clone()) }
+    ("", "")
+}
+
+test "script desk: the grammar covers every action, and errors repeat nothing" {
+    let good: Vec<(str, ScriptBoardAction)> = [
+        ("scripts", .List), ("script help", .Help), ("script show 4", .Show { script: 4 }), ("script remove 4", .Remove { script: 4 }),
+        ("script run 4", .Run { script: 4 }), ("script stop 4", .Stop { script: 4 }), ("script stop all", .StopAll),
+        ("script create 4 Intro file:/a/b", .Create { script: 4, name: "Intro", source: .File("/a/b") }),
+        ("script edit 4 name:Intro", .Edit { script: 4, name: .Some("Intro"), source: .None }),
+        ("script edit 4 text:cut name:Intro", .Edit { script: 4, name: .Some("Intro"), source: .Some(.Inline("cut")) }),
+        ("script resume 4 ticket:1-2", .Recover(.Resume { script: 4, ticket: "1-2" })),
+        ("script discard 4 ticket:1-2", .Recover(.Discard { script: 4, ticket: "1-2" })),
+    ]
+    for (line, action) in good { assert parse_script_board(std.text.split_whitespace(line))? == action }
+    for bad in ["script", "script show", "script show 0", "script show SECRET", "scripts SECRET", "script SECRET 4", "script edit 4",
+        "script edit 4 SECRET", "script edit 4 text:SECRET text:b", "script edit 4 name:", "script create 4 SECRET", "script create 4 a SECRET",
+        "script create 4 a file:", "script resume 4", "script resume 4 SECRET", "script resume 4 ticket:", "script stop 4 SECRET",
+        "script discard 0 ticket:SECRET", "script run all"] {
+        let .Err(e) = (try parse_script_board(std.text.split_whitespace(bad))) else { assert false; return }
+        assert !e.message.contains("SECRET")
+    }
+    let create = parse_script_board(["script", "create", "4", "Intro", "file:/a/b"])?
+    assert create.role() == .Graphics && create.file() == .Some("/a/b") && create.reads() == .Some(4)
+    assert ScriptBoardAction.StopAll.role() == .Operator && ScriptBoardAction.List.reads().is_none() && !is_script_board(["scripted"])
+}
+
+test "script desk: orders follow the script that was seen" {
+    let idle = sb_page(sb_row(), "cut 1\n")
+    let edit: ScriptBoardAction = .Edit { script: 4, name: .Some("New"), source: .None }
+    assert sb_set(script_board_order(edit, .Some(idle.clone()))) == ("New", "cut 1\n")
+    let file: ScriptBoardAction = .Edit { script: 4, name: .None, source: .Some(.File("/a")) }
+    assert sb_set(script_board_order(file, .Some(idle.clone()), .Some("cut 2\n"))) == ("Opening", "cut 2\n")
+    assert script_board_order(file, .Some(idle.clone())).is_err() && script_board_order(file, .Some(idle.clone()), .Some("\u{1}")).is_err()
+    assert script_board_order(edit, .Some(sb_page(sb_row(), "cut 1\n", 0, 2))).is_err()
+    let create: ScriptBoardAction = .Create { script: 4, name: "New", source: .Inline("cut 3") }
+    assert script_board_order(create, .Some(idle.clone())).is_err()
+    assert sb_set(script_board_order(create, .Some(sb_message(.Unknown { script: 4 })))) == ("New", "cut 3")
+    // An answer about another script is no basis.
+    let other: ScriptBoardAction = .Remove { script: 5 }
+    assert script_board_order(other, .Some(idle.clone())).is_err() && script_board_order(other, .None).is_err()
+    let run: ScriptBoardAction = .Run { script: 4 }
+    let stop: ScriptBoardAction = .Stop { script: 4 }
+    assert script_board_order(run, .Some(idle.clone())) == .Ok(.Command(.RunScript { script: 4 })) && script_board_order(stop, .Some(idle.clone())).is_err()
+    for action in [edit.clone(), run.clone(), stop.clone(), ScriptBoardAction.Remove { script: 4 }] {
+        assert script_board_order(action, .Some(sb_page(sb_held(), "cut 1\n"))).is_err()
+    }
+    let busy = freemix.protocol.ScriptDeskRow { run: .Waiting { run: 8, started_frame: 0, due_frame: 30, waits: 1, wait_frames: 30, line: 1 }, ..sb_row() }
+    assert script_board_order(stop, .Some(sb_page(busy, ""))) == .Ok(.Command(.StopScript { runs: [8] }))
+    assert script_board_order(run, .Some(sb_page(busy, ""))).is_err()
+    let resume: freemix.protocol.ScriptRecovery = .Resume { script: 4, ticket: "1-2" }
+    assert script_board_order(.Recover(resume.clone()), .None) == .Ok(.Recover(resume))
+}
+
+test "script desk: pages join only as one whole answer" {
+    let a = sb_page(sb_row(), "cut 1\ncu", 0, 2)
+    let b = sb_page(sb_row(), "t 2\n", 1, 2)
+    assert script_board_join([a.clone(), b.clone()]) == .Some(sb_page(sb_row(), "cut 1\ncut 2\n"))
+    let moved = b.clone()
+    moved.revision = 4
+    assert script_board_join([a.clone()]).is_none() && script_board_join([b, a.clone()]).is_none() && script_board_join([a, moved]).is_none()
+    let list = sb_message(.List { rows: [] })
+    assert script_board_join([list.clone()]) == .Some(list) && script_board_join([]).is_none()
+}
+
+test "script desk: the list keeps tickets back and hidden characters are written out" {
+    let list = script_board_text(sb_message(.List { rows: [sb_held()] }))
+    assert list == "script 4 \"Opening\" held line=2 left=20 waits=1 actions=3 needs=audio verbs=cut\n    held since a restart; look at it with: script show 4\n"
+    let page = sb_page(sb_held(), "cut 1\r# \u{202e}x\n")
+    let text = script_board_text(page)
+    assert text.contains("  1| cut 1\\u{13}# \\u{8238}x\n") && !text.contains("\r") && !text.contains("  2|")
+    assert text.contains("script resume 4 ticket:1-2-3-4") && text.contains("script discard 4 ticket:1-2-3-4")
+    if page.reply is .Detail { detail } {
+        let plain = detail.clone()
+        plain.text = .None
+        assert script_board_text(sb_message(.Detail { detail: plain })).contains("Only Graphics and Admin")
+    }
+    let gone = freemix.protocol.ScriptDeskRow { missing: true, issue: .Some("script_missing"), verbs: [], needs_audio: false, ..sb_row() }
+    assert script_board_text(sb_message(.List { rows: [gone] })) == "script 4 \"Opening\" missing dropped=script_missing\n"
+    assert script_board_text(sb_message(.List { rows: [] })) == "No scripts\n"
+}

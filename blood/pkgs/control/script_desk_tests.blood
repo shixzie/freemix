@@ -1,0 +1,138 @@
+namespace freemix.control
+
+priv const SD_SOURCE: str = "let who = \"private\"\nwait 50\nif false\ntitle_text 2, 1, who\nmute 1\nend\ncut 3\n"
+
+priv fn sd_caller(role: freemix.protocol.Role, web: bool = false) -> freemix.ingress.CallerContext {
+    freemix.ingress.CallerContext { principal_id: 3, session_id: 4, role, web }
+}
+
+priv fn sd_ask(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld, role: freemix.protocol.Role,
+    script: Option<u64> = .None, page: u32 = 0, web: bool = false) -> Option<freemix.protocol.ScriptDeskMessage> {
+    script_desk_reply(show, held, ControlConfig.default_server(), 7, sd_caller(role, web),
+        freemix.protocol.ScriptDeskRequest { request_id: "q", script, page })
+}
+
+priv fn sd_rows(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld) -> Vec<freemix.protocol.ScriptDeskRow> {
+    if sd_ask(show, held, .Operator) is .Some(msg) && msg.reply is .List { rows } { return rows.clone() }
+    assert false
+    []
+}
+
+priv fn sd_detail(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld, role: freemix.protocol.Role, script: u64, page: u32 = 0)
+    -> freemix.protocol.ScriptDeskDetail fails { std.NotFound } {
+    let msg = sd_ask(show, held, role, .Some(script), page)
+    if msg is .Some(found) && found.reply is .Detail { detail } { return detail.clone() }
+    fail std.NotFound {}
+}
+
+/// Script 1 at its first `wait`, as a show that runs it and as one opened
+/// after a restart that holds it.
+priv fn sd_shows(source: str) -> (freemix.engine.ShowState, freemix.engine.ShowState, freemix.engine.ScriptHeld) {
+    let idle = freemix.engine.ShowState.demo()
+    idle.scripts = [freemix.engine.ShowScript { script: 1, name: "Opening", source: source.clone() }]
+    let started = freemix.engine.step(idle, .RunScript { script: 1, frame: 0 })
+    assert started.accepted()
+    let live = started.show
+    let grants = freemix.engine.ScriptGrants {}
+    grants.capture(live, false)
+    if freemix.engine.plan_script_part(live, grants, 1, 0, 0) is .Part(part) { freemix.engine.settle_script_run(mut live, part) }
+    let project = freemix.model.Project {}
+    project.scripts = [freemix.model.Script { id: 1, name: "Opening", source: source.clone() }]
+    save_script_runs(mut project, live, grants, freemix.engine.ScriptHeld {})
+    (live, idle, freemix.engine.hold_saved_scripts(project, "open"))
+}
+
+test "script desk: browsers and unrelated roles get no answer, and an operator no text" {
+    let (_, show, held) = sd_shows(SD_SOURCE)
+    for script in [Option<u64>.None, .Some(1), .Some(9)] {
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Replay] { assert sd_ask(show, held, role, script).is_none() }
+        for role in [freemix.protocol.Role.Operator, .Graphics, .Admin] {
+            assert sd_ask(show, held, role, script).is_some() && sd_ask(show, held, role, script, 0, true).is_none()
+        }
+        let .Some(seen) = sd_ask(show, held, .Operator, script) else { assert false; return }
+        assert !std.json.encode(seen).contains("private") && seen.revision == 7
+    }
+    assert sd_detail(show, held, .Operator, 1)?.text.is_none()
+    for role in [freemix.protocol.Role.Graphics, .Admin] {
+        let detail = sd_detail(show, held, role, 1)?
+        assert detail.pages == 1 && detail.text is .Some(text) && text.source == SD_SOURCE &&
+            text.variables == [freemix.protocol.ScriptDeskVariable { name: "who", value: .Text { value: "private" } }]
+    }
+    assert sd_ask(show, held, .Admin, .Some(9)) is .Some(msg) && msg.reply == .Unknown { script: 9 }
+    assert sd_ask(show, held, .Admin, .Some(0)).is_none()
+}
+
+test "script desk: a held run shows its needs in the list and its ticket only in detail" {
+    let (live, show, held) = sd_shows(SD_SOURCE)
+    let rows = sd_rows(show, held)
+    assert rows.len() == 1 && rows[0].name == "Opening" && rows[0].run is .Idle && rows[0].needs_edit && rows[0].needs_audio
+    assert rows[0].verbs.len() == 3 && rows[0].verbs.contains("mute") && rows[0].issue.is_none()
+    assert rows[0].held is .Some(run) && run.line == 2 && run.frames_left == 50 && !run.public_only
+    let ticket = held.rows[0].ticket.clone()
+    let .Some(list) = sd_ask(show, held, .Admin) else { assert false; return }
+    assert !std.json.encode(list).contains(ticket)
+    assert sd_detail(show, held, .Operator, 1)?.ticket == .Some(ticket.clone())
+    let op: freemix.protocol.ScriptRecovery = .Discard { script: 1, ticket: ticket.clone() }
+    assert script_recovery_request(op) is .Discard { script, ticket: sent } && script == 1 && sent == ticket
+    // Running it again, or editing it, ends the held run.
+    let active = sd_rows(live, held)
+    assert active[0].held.is_none() && active[0].run is .Waiting { line, due_frame, .. } && line == 2 && due_frame == 50
+    let edited = show.clone()
+    edited.scripts[0].source = "cut 1\n"
+    assert sd_rows(edited, held)[0].held.is_none() && sd_detail(edited, held, .Admin, 1)?.ticket.is_none()
+}
+
+test "script desk: dropped runs and broken scripts say why" {
+    let (_, show, _) = sd_shows(SD_SOURCE)
+    show.scripts.push(freemix.engine.ShowScript { script: 2, name: "Broken", source: "cut 1\nif SECRET\n" })
+    let held = freemix.engine.ScriptHeld { refused: [
+        freemix.engine.ScriptHeldRefusal { script: 1, issue: .SourceChanged }, freemix.engine.ScriptHeldRefusal { script: 5, issue: .MissingScript },
+    ] }
+    let rows = sd_rows(show, held)
+    assert rows.len() == 3 && rows[0].issue == .Some("script_changed") && !rows[0].missing
+    assert rows[1].syntax.is_some() && rows[1].verbs.is_empty()
+    assert rows[2].script == 5 && rows[2].missing && rows[2].issue == .Some("script_missing")
+    assert !std.json.encode(rows).contains("SECRET")
+    let gone = sd_detail(show, held, .Admin, 5)?
+    assert gone.text.is_none() && gone.ticket.is_none() && gone.row == rows[2]
+}
+
+test "script desk: hostile text is paged whole and every page fits" {
+    let (_, show, held) = sd_shows(SD_SOURCE)
+    // The variables come from the file, so they may hold any character.
+    let variables: Vec<freemix.model.ScriptResumeVariable> = []
+    for i in 0..freemix.model.MAX_SCRIPT_RESUME_VARIABLES {
+        variables.push(freemix.model.ScriptResumeVariable { name: "v${i}", value: .Text { value: std.text.repeat("\u{1}", 256) } })
+    }
+    held.rows[0].row.variables = variables.clone()
+    // Only text that parses is ever held. A project may save longer text.
+    let full = "wait 50\n#${std.text.repeat("\"", freemix.model.MAX_SCRIPT_SOURCE_BYTES)}"[0..freemix.script.MAX_SOURCE_BYTES].clone()
+    let cases: Vec<(str, bool)> = [
+        (std.text.repeat("\"", freemix.model.MAX_SCRIPT_SOURCE_BYTES), false), ("x${std.text.repeat("é", 32_000)}", false), ("", false),
+        (SD_SOURCE, true), (full, true),
+    ]
+    for (source, holds) in cases {
+        show.scripts[0].source = source.clone()
+        held.rows[0].source = if holds { source.clone() } else { "gone" }
+        let text = ""
+        let names: Vec<str> = []
+        let page: u32 = 0
+        let pages: u32 = 1
+        while page < pages {
+            let .Some(msg) = sd_ask(show, held, .Admin, .Some(1), page) else { assert false; return }
+            assert std.json.encode(msg).len() < freemix.protocol.MAX_LINE_BYTES - 2_048
+            let detail = sd_detail(show, held, .Admin, 1, page)?
+            assert detail.page == page
+            pages = detail.pages
+            if detail.text is .Some(part) {
+                text.push(part.source)
+                for variable in part.variables { names.push(variable.name.clone()) }
+            }
+            page += 1
+        }
+        assert text == source && names == (if holds { variables.map { v => v.name.clone() } } else { [] })
+    }
+    // Past the end is the last page again.
+    let last = sd_detail(show, held, .Admin, 1, 31)?
+    assert last.page + 1 == last.pages && last.pages > 1
+}

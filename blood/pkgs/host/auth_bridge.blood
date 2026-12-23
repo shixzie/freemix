@@ -163,7 +163,7 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         },
         .SetScript { .. } => .EditProject,
         .RemoveScript { .. } => .EditProject,
-        .RunScript { .. } => .RunScript,
+        .RunScript { .. } | .ScriptRecovery { .. } => .RunScript,
         .StopScript { .. } => .RunScript,
     }
 }

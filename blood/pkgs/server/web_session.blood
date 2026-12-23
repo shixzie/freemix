@@ -35,6 +35,16 @@ priv fn session_record(message: freemix.protocol.ServerMessage, role: freemix.pr
     -> str fails { freemix.protocol.WireError } {
     let denied = freemix.protocol.WireError.InvalidStructure { detail: "editor reply not suitable for this session" }
     match message {
+        .ScriptDesk(page) => if !page.safe_for(role, web) { fail denied },
+        .FeedDesk(page) => if !page.safe_for(role, web) { fail denied },
+        .AudioMeters(sample) if web || !role.allows_audio() => {
+            // Master is part of the public Program monitor. Local cueing
+            // belongs to the native mixer; off-air strips need audio access.
+            let visible = sample.clone()
+            visible.monitor = .None
+            if !role.allows_audio() { visible.inputs = [] }
+            return freemix.protocol.encode_server_line(.AudioMeters(move visible))?
+        },
         .TitlePreviewPart(_) => if web || (!role.allows_edit() && !role.allows_transition()) { fail denied },
         .IsoDesk(page) => if !(role is .Operator | .Admin) && (page.lanes.any { lane => lane.space.is_some() }) { fail denied },
         .TitleDesk(page) => {

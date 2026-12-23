@@ -1,0 +1,272 @@
+namespace freemix.engine
+
+// ---------------------------------------------------------------------------
+// Script runs across a restart (RC-011). A waiting run is saved with the
+// project and comes back held. Held runs live outside `ShowState`, so no tick
+// can make one due, and they have no `ScriptGrant`. Only `start_held_run`
+// creates one again, and the authority calls it after checking the rights of
+// whoever asked. Nothing in the file says what a run may do.
+// ---------------------------------------------------------------------------
+
+/// Why a saved run cannot be resumed.
+@derive(Copy, Eq, Show)
+pub enum ScriptResumeIssue {
+    MissingScript
+    SourceChanged
+    InvalidSource
+    InvalidState
+}
+
+pub fn ScriptResumeIssue.token(issue: ScriptResumeIssue) -> str {
+    match issue {
+        .MissingScript => "script_missing",
+        .SourceChanged => "script_changed",
+        .InvalidSource => "script_invalid",
+        .InvalidState => "script_state_invalid",
+    }
+}
+
+/// A run at its `wait` that waits for somebody to resume or discard it.
+@derive(Eq, Show)
+pub struct ScriptHeldRun {
+    pub row: freemix.model.ScriptResume
+    /// The text that was checked. It is also what the run will execute.
+    pub source: str
+    /// Line of the `wait`.
+    pub line: u32
+    /// Every verb in any branch.
+    pub verbs: Vec<freemix.script.Verb>
+    /// Names this row of this opening of the project.
+    pub ticket: str
+}
+
+@derive(Eq, Show)
+pub struct ScriptHeldRefusal {
+    pub script: u64
+    pub issue: ScriptResumeIssue
+}
+
+@derive(Eq, Show)
+pub struct ScriptHeld {
+    pub rows: Vec<ScriptHeldRun> = []
+    /// Saved runs that were dropped on opening, to tell the operator.
+    pub refused: Vec<ScriptHeldRefusal> = []
+}
+
+pub fn script_source_digest(source: str) -> str {
+    let raw: [u8] = source
+    std.enc.hex_32(std.crypto.sha256(raw))
+}
+
+// -------------------------------- checking --------------------------------
+
+priv fn script_state_from_saved(row: freemix.model.ScriptResume) -> freemix.script.Suspended {
+    let variables: Vec<(str, freemix.script.ScriptValue)> = []
+    for saved in row.variables {
+        let value: freemix.script.ScriptValue = match saved.value {
+            .Number { value } => .Int(value),
+            .Flag { value } => .Bool(value),
+            .Text { value } => .Str(value.clone()),
+        }
+        variables.push((saved.name.clone(), value))
+    }
+    freemix.script.Suspended {
+        path: row.path.map { p => freemix.script.ResumePoint { statement: p.statement, branch: p.branch } },
+        variables, instructions: row.instructions, actions: row.actions, waits: row.waits, wait_frames: row.wait_total,
+    }
+}
+
+priv fn script_state_to_save(run: ShowScriptRun, waiting: freemix.script.Suspension, grant: ScriptGrant, frame: u64)
+    -> freemix.model.ScriptResume {
+    let variables: Vec<freemix.model.ScriptResumeVariable> = []
+    for (name, held) in waiting.state.variables {
+        let value: freemix.model.ScriptResumeValue = match held {
+            .Int(value) => .Number { value },
+            .Bool(value) => .Flag { value },
+            .Str(value) => .Text { value: value.clone() },
+        }
+        variables.push(freemix.model.ScriptResumeVariable { name: name.clone(), value })
+    }
+    // A part that is being retried is overdue. It never waits longer again.
+    let left = std.num.min(run.due_frame.saturating_sub(frame), waiting.frames.to_u64())
+    freemix.model.ScriptResume {
+        script: run.script, source_sha256: script_source_digest(grant.source), public_only: grant.public_only,
+        wait: waiting.frames, left: left.to_u32(), counting_from: .Some(frame),
+        path: waiting.state.path.map { p => freemix.model.ScriptResumePoint { statement: p.statement, branch: p.branch } },
+        variables, instructions: waiting.state.instructions, actions: waiting.state.actions,
+        waits: waiting.state.waits, wait_total: waiting.state.wait_frames,
+    }
+}
+
+priv fn script_assigned_names(statements: [freemix.script.Statement], mut names: Vec<str>) {
+    for statement in statements {
+        match statement.kind {
+            .Let { name, .. } => names.push(name.clone()),
+            .If { arms, otherwise } => {
+                for arm in arms { script_assigned_names(arm.2, mut names) }
+                script_assigned_names(otherwise, mut names)
+            },
+            .Repeat { body, .. } | .While { body, .. } => script_assigned_names(body, mut names),
+            _ => {},
+        }
+    }
+}
+
+/// Where the source writes a number, the saved state must agree with it: a
+/// loop has fewer turns left than it was given, and the `wait` is as long as
+/// it says. Call it only on a path the program accepts.
+priv fn script_path_agrees(statements: [freemix.script.Statement], path: [freemix.model.ScriptResumePoint], wait: u32) -> bool {
+    if path.is_empty() { return false }
+    let point = path[0]
+    let index = point.statement.to_u64()
+    if index >= statements.len() { return false }
+    let rest = path[1..path.len()]
+    match statements[index].kind {
+        .Wait { frames } => if frames.kind is .Int(value) { value == wait.to_i64() } else { true },
+        .If { arms, otherwise } => if point.branch < arms.len() {
+            script_path_agrees(arms[point.branch].2, rest, wait)
+        } else { script_path_agrees(otherwise, rest, wait) },
+        .Repeat { count, body } => {
+            if count.kind is .Int(turns) && (turns < 1 || point.branch >= turns.to_u64()) { return false }
+            script_path_agrees(body, rest, wait)
+        },
+        .While { body, .. } => script_path_agrees(body, rest, wait),
+        _ => false,
+    }
+}
+
+/// Whether some run of `source` can have stopped where `row` says. The file
+/// is not trusted: a state that passes is only one the script could reach by
+/// the measures here, which is why the operator is shown its variables.
+pub fn check_script_resume(row: freemix.model.ScriptResume, source: str, rate: freemix.types.FrameRate)
+    -> Result<freemix.script.Program, ScriptResumeIssue> {
+    if script_source_digest(source) != row.source_sha256 { return .Err(.SourceChanged) }
+    let .Ok(program) = freemix.script.parse(source) else { return .Err(.InvalidSource) }
+    let state = script_state_from_saved(row)
+    if (try freemix.model.validate_script_resume([row.clone()])).is_err() ||
+        !program.accepts(state, freemix.script.script_limits(rate)) ||
+        !script_path_agrees(program.statements, row.path, row.wait) { return .Err(.InvalidState) }
+    let names: Vec<str> = []
+    script_assigned_names(program.statements, mut names)
+    for variable in row.variables { if !names.contains(variable.name) { return .Err(.InvalidState) } }
+    // The least it takes to get here: two instructions for each `wait` and
+    // each variable, one for each action, and one frame for each `wait`.
+    let least = 2 * (row.waits.to_u64() + row.variables.len()) + row.actions.to_u64()
+    if row.instructions.to_u64() < least ||
+        row.wait_total.to_u64() + 1 < row.wait.to_u64() + row.waits.to_u64() { return .Err(.InvalidState) }
+    .Ok(program)
+}
+
+// -------------------------------- holding ---------------------------------
+
+/// The saved runs of a recovered project, all of them held. Pass it the
+/// realized project, whose `observed_frame` is the last frame known to have
+/// run. `opening` must differ for every opening, so that no answer meant for
+/// another one can resume a run here.
+pub fn hold_saved_scripts(project: freemix.model.Project, opening: str) -> ScriptHeld {
+    let held = ScriptHeld {}
+    for saved in project.script_resume {
+        let source: Option<str> = .None
+        for script in project.scripts { if script.id == saved.script { source = .Some(script.source.clone()) } }
+        let .Some(text) = source else {
+            held.refused.push(ScriptHeldRefusal { script: saved.script, issue: .MissingScript })
+            continue
+        }
+        match check_script_resume(saved, text, project.settings.frame_rate) {
+            .Err(issue) => held.refused.push(ScriptHeldRefusal { script: saved.script, issue }),
+            .Ok(program) => {
+                let row = saved.clone()
+                row.hold(project.playlist.observed_frame)
+                let line = if program.wait_at(script_state_from_saved(row)) is .Some(at) { at.line } else { 1u32 }
+                held.rows.push(ScriptHeldRun { row, source: text.clone(), line, verbs: program.verbs(), ticket: "${opening}-${saved.script}" })
+            },
+        }
+    }
+    held
+}
+
+pub fn ScriptHeld.index(held: ScriptHeld, script: u64) -> Option<u64> {
+    for i in 0..held.rows.len() { if held.rows[i].row.script == script { return .Some(i) } }
+    .None
+}
+
+/// Editing or removing the script, or running it again, ends a held run.
+pub fn ScriptHeldRun.current(run: ScriptHeldRun, show: ShowState) -> bool {
+    let .Some(at) = show.script_index(run.row.script) else { return false }
+    show.scripts[at].source == run.source && !(show.script_runs.any { row => row.script == run.row.script })
+}
+
+/// Forgets the held runs that ended. Call it after every commit, beside
+/// `ScriptGrants.capture`: an edit that is undone later must not revive one.
+pub fn ScriptHeld.prune(mut held: ScriptHeld, show: ShowState) {
+    if held.rows.is_empty() && held.refused.is_empty() { return }
+    let rows: Vec<ScriptHeldRun> = []
+    for run in held.rows { if run.current(show) { rows.push(run.clone()) } }
+    held.rows = rows
+    let refused: Vec<ScriptHeldRefusal> = []
+    for note in held.refused {
+        if !(show.script_runs.any { row => row.script == note.script }) { refused.push(note.clone()) }
+    }
+    held.refused = refused
+}
+
+pub fn ScriptHeld.without(held: ScriptHeld, script: u64) -> ScriptHeld {
+    let next = held.clone()
+    if next.index(script) is .Some(i) { let _ = next.rows.try_remove(i) }
+    next
+}
+
+// --------------------------------- saving ---------------------------------
+
+/// The rows to save for `show`: the runs that wait and may go on, and the
+/// held ones that are still current. A run that has not reached a `wait`, has
+/// failed or has no grant is not saved, and ends with the process.
+pub fn saved_script_runs(show: ShowState, grants: ScriptGrants, held: ScriptHeld) -> Vec<freemix.model.ScriptResume> {
+    let out: Vec<freemix.model.ScriptResume> = []
+    for run in show.script_runs {
+        if run.fault.is_some() { continue }
+        let .Some(waiting) = run.suspension else { continue }
+        let .Some(g) = grants.index(run.run) else { continue }
+        let grant = grants.rows[g]
+        let .Some(at) = show.script_index(run.script) else { continue }
+        if grant.refused || grant.script != run.script || show.scripts[at].source != grant.source { continue }
+        out.push(script_state_to_save(run, waiting, grant, show.current_frame))
+    }
+    for run in held.rows { if run.current(show) { out.push(run.row.clone()) } }
+    out.sort_by_key { row => row.script }
+    out
+}
+
+/// The file still says a run counts down that this process holds. Until the
+/// next append saves the hold, publish no idle position: a second restart
+/// would take the held frames off as well.
+pub fn script_hold_unsaved(saved: freemix.model.Project, held: ScriptHeld) -> bool {
+    saved.script_resume.any { row => row.counting_from.is_some() && held.index(row.script).is_some() }
+}
+
+// -------------------------------- resuming --------------------------------
+
+/// Puts a held run back into the show with a new id and a new grant. The
+/// caller has already checked the rights of whoever asked, for every verb.
+/// `public_only` can add the restriction and never lifts it.
+pub fn start_held_run(mut show: ShowState, mut grants: ScriptGrants, held: ScriptHeldRun, frame: u64, public_only: bool)
+    -> Result<u64, freemix.command.Rejection> {
+    if check_script_resume(held.row, held.source, show.frame_rate) is .Err(issue) {
+        return .Err(reject_conflict("script", issue.token(), "the saved run of script ${held.row.script} cannot be resumed"))
+    }
+    if show.next_run == std.u64.MAX {
+        return .Err(reject_conflict("script", "run_ids_exhausted", "this session cannot number another script run"))
+    }
+    admit_script_run(mut show, held.row.script)?
+    let run = show.next_run
+    show.next_run += 1
+    show.script_runs.push(ShowScriptRun {
+        run, script: held.row.script, due_frame: frame.saturating_add(held.row.left.to_u64()), waiting: true,
+        suspension: .Some(freemix.script.Suspension { frames: held.row.wait, state: script_state_from_saved(held.row) }),
+        fault: .None,
+    })
+    grants.forget(run)
+    grants.rows.push(ScriptGrant { run, script: held.row.script, source: held.source.clone(),
+        public_only: public_only || held.row.public_only })
+    .Ok(run)
+}

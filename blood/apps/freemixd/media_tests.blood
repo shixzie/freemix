@@ -85,7 +85,10 @@ test "daemon: monitors serve the committed bus even between clock ticks and the 
                         assert audio.samples_processed == 20_800 && audio.frames == 1600
                         assert audio.peak_dbfs > -30.0 && audio.peak_dbfs < -15.0
                         assert audio.momentary_lufs is .Some(_)
-                        assert audio.inputs.len() == 4 && audio.inputs[1].peak_dbfs == -120.0
+                        assert audio.inputs.is_empty()
+                        let desk = server.call(http.TestReq.get(levels).header("Authorization", "Bearer dev-token")).json<AudioStatus>()?
+                        assert desk.inputs.len() == 4 && desk.inputs[1].peak_dbfs == -120.0
+                        assert server.call(monitor_request(levels)).json<AudioStatus>()?.inputs.is_empty()
                         let _ = DaemonMaintenance.tick(17, 566)
                         assert DaemonMaintenance.meters().skipped_ticks == 3
                         assert server.get("/operator").status == 200

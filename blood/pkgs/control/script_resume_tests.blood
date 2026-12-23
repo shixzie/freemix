@@ -1,0 +1,265 @@
+namespace freemix.control
+
+priv const SR_ROOT: str = "resume.freemix"
+
+priv fn sr_config() -> ControlConfig { pc_config(SR_ROOT).with_checkpoint_cadence(0, 0) }
+
+priv fn sr_core(sources: [str]) -> ControlCore
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.model.ModelError, freemix.ingress.AuthorityError } {
+    let project = pc_new_project()?
+    for i in 0..sources.len() {
+        project.scripts.push(freemix.model.Script { id: i + 1, name: "Script ${i + 1}", source: sources[i].clone() })
+    }
+    let core = ControlCore.from_project(sr_config(), project)?
+    let _ = save_control_project(mut core)?
+    core
+}
+
+/// Prepare, append with the script runs, then commit: what the shared
+/// submission does once it saves them.
+priv fn sr_commit(mut core: ControlCore, held: freemix.engine.ScriptHeld, key: str, command: freemix.engine.EngineCommand)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let revision = core.revision()
+    let now = core.now_ms
+    let envelope = submission_envelope(key, key, command.clone(), .Some(revision), .None)
+    match freemix.engine.prepare(core.engine, move envelope, now) {
+        .Replayed { outcome } => command_result_from_receipt(outcome.receipt),
+        .Prepared { prepared } => {
+            let receipt = prepared.receipt()
+            if receipt is .Rejected { .. } { return command_result_from_receipt(receipt) }
+            let draft = prepared.draft()
+            let next = project_from_show(core.project_template, draft)
+            save_script_runs(mut next, draft, core.script_grants, held)
+            let saved = freemix.persistence.ProjectPersistence.append_project(SR_ROOT, revision, key, key, "{}", 0,
+                core.project_template, next) catch {
+                error => {
+                    failed_append(mut core, error)
+                    fail authority_error_from_persistence(error)
+                }
+            }
+            core.project_template = next
+            core.project_sha256 = if saved.project_delta is .Some(delta) { delta.after.clone() } else { "" }
+            after_append(mut core, SR_ROOT, saved.sequence, now)
+            let done = freemix.engine.commit(mut core.engine, prepared) catch {
+                _ => fail freemix.ingress.AuthorityError.Internal { detail: "stale" }
+            }
+            command_result_from_receipt(done.receipt)
+        }
+    }
+}
+
+/// One frame of the host's clock, with the grants kept in place while a part
+/// is saved.
+priv fn sr_frame(mut core: ControlCore, held: freemix.engine.ScriptHeld, frame: u64) -> freemix.engine.TickResult
+    needs { freemix.persistence.ProjectPersistence } {
+    let now = frame * 33
+    let tick = freemix.engine.tick_authority(mut core.engine, core.runtime, frame, now, false, false)
+    core.runtime = tick.runtime.clone()
+    core.now_frame = frame
+    core.now_ms = now
+    let work = freemix.engine.script_work_order(tick.show, tick.script_work)
+    for i in 0..work.len() {
+        let grants = core.script_grants.clone()
+        let .Some(step) = begin_script_step(mut core, mut grants, work[i], i) else { continue }
+        let result = try sr_commit(mut core, held, step.id, step.plan.commands[0])
+        finish_script_step(mut core, mut grants, step, result, mut tick)
+        core.script_grants = grants
+    }
+    tick
+}
+
+priv fn sr_start(mut core: ControlCore, held: freemix.engine.ScriptHeld, script: u64, web: bool = false)
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError } {
+    let frame = core.now_frame
+    assert sr_commit(mut core, held, "run-${core.revision()}", .RunScript { script, frame })? is .Accepted { .. }
+    let show = core.show()
+    core.script_grants.capture(show, web)
+}
+
+/// Recovery as the host will do it.
+priv fn sr_recover() -> (ControlCore, freemix.engine.ScriptHeld)
+    needs { freemix.persistence.ProjectPersistence } fails { freemix.ingress.AuthorityError, freemix.persistence.PersistenceError } {
+    let core = recover_control_core(sr_config(), SR_ROOT)?
+    let project = freemix.persistence.ProjectPersistence.recover(SR_ROOT)?.realized_project()
+    let held = freemix.engine.hold_saved_scripts(project, script_opening(core.server, core.revision(), core.now_ms))
+    (core, held)
+}
+
+priv fn sr_ask(mut core: ControlCore, mut held: freemix.engine.ScriptHeld, caller: freemix.ingress.CallerContext, key: str,
+    request: ScriptResumeRequest) -> str needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate } {
+    let out = run_script_resume(mut core, held, caller, key, request,
+        { mut c, h, plan => try sr_commit(mut c, h, key, plan.commands[0]) })
+    held = out.held
+    match out.result {
+        .Ok(.Accepted { .. }) => "accepted",
+        .Ok(.Rejected { code, fields, .. }) => if fields.is_empty() { code.clone() } else { "${code}:${fields[0].code}" },
+        .Err(_) => "unavailable",
+    }
+}
+
+priv fn sr_resume(held: freemix.engine.ScriptHeld, script: u64 = 1) -> ScriptResumeRequest {
+    .Resume { script, ticket: if held.index(script) is .Some(i) { held.rows[i].ticket.clone() } else { "" } }
+}
+
+test "script resume: a restart holds the run, idle time counts once and only a resume finishes it" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let none = freemix.engine.ScriptHeld {}
+        let core = sr_core(["cut 3\nwait 100\ncut 2\n"])?
+        let _ = sr_frame(mut core, none, 9)
+        sr_start(mut core, none, 1)?
+        let _ = sr_frame(mut core, none, 10)
+        assert core.show().current_program() == .Some(tk_input(3)) && core.project_template.script_resume.len() == 1
+        let _ = sr_frame(mut core, none, 40)
+        let .Some(mark) = core.idle_position()? else { assert false; return }
+        freemix.persistence.write_journal_progress(SR_ROOT, mark)?
+
+        let (back, held) = sr_recover()?
+        assert held.rows.len() == 1 && held.rows[0].row.left == 70 && back.script_grants.rows.is_empty()
+        assert freemix.engine.script_hold_unsaved(back.project_template, held)
+        let base = back.revision()
+        for frame in [41u64, 111, 900] {
+            assert sr_frame(mut back, held, frame).show.current_program() == .Some(tk_input(3))
+        }
+        assert back.revision() == base
+        // Restarting again before anything was saved takes nothing more off.
+        let (twice, second) = sr_recover()?
+        assert second.rows[0].row.left == 70 && twice.revision() == base
+        // Any append saves the hold, and the idle time after it is free.
+        assert sr_commit(mut twice, second, "preview", .SelectPreview { input: tk_input(4) })? is .Accepted { .. }
+        assert !freemix.engine.script_hold_unsaved(twice.project_template, second)
+        let _ = sr_frame(mut twice, second, 1_000)
+        let .Some(later) = twice.idle_position()? else { assert false; return }
+        freemix.persistence.write_journal_progress(SR_ROOT, later)?
+
+        let (last, third) = sr_recover()?
+        assert last.show().current_frame == 1_000 && third.rows[0].row.left == 70
+        let request = sr_resume(third)
+        assert sr_ask(mut last, mut third, pc_caller(.Operator), "go", request) == "accepted"
+        assert third.rows.is_empty() && last.script_grants.rows.len() == 1
+        // A second press, and a replayed one, change nothing.
+        let revision = last.revision()
+        assert sr_ask(mut last, mut third, pc_caller(.Operator), "go", request) == "not_found:script_not_held"
+        assert last.revision() == revision && last.show().script_runs.len() == 1
+        // A crash now holds it again, counting from the resume.
+        let (_, fourth) = sr_recover()?
+        assert fourth.rows.len() == 1 && fourth.rows[0].row.left == 70 && fourth.rows[0].ticket != sr_ticket(request)
+        assert sr_frame(mut last, third, 1_069).show.current_program() == .Some(tk_input(3))
+        assert sr_frame(mut last, third, 1_070).show.current_program() == .Some(tk_input(2))
+        let (done, over) = sr_recover()?
+        assert over == freemix.engine.ScriptHeld {} && done.show().current_program() == .Some(tk_input(2))
+    }
+}
+
+priv fn sr_ticket(request: ScriptResumeRequest) -> str {
+    match request { .Resume { ticket, .. } | .Discard { ticket, .. } => ticket.clone() }
+}
+
+test "script resume: the caller needs every verb's rights, the ticket must match and a refusal changes nothing" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let none = freemix.engine.ScriptHeld {}
+        // The edit is in a branch that this run will not take.
+        let core = sr_core(["wait 5\nif false\ntitle_text 2, 1, \"x\"\nend\ncut 3\n"])?
+        let _ = sr_frame(mut core, none, 1)
+        sr_start(mut core, none, 1)?
+        let _ = sr_frame(mut core, none, 2)
+        let (back, held) = sr_recover()?
+        let shown = back.show()
+        let base = back.revision()
+        for role in [freemix.protocol.Role.Viewer, .Audio, .Graphics, .Operator] {
+            let request = sr_resume(held)
+            assert sr_ask(mut back, mut held, pc_caller(role), "try", request) == "forbidden:permission_denied"
+        }
+        assert sr_ask(mut back, mut held, pc_caller(.Admin), "old", .Resume { script: 1, ticket: "0-0-0-1" }) == "conflict:script_resume_stale"
+        assert sr_ask(mut back, mut held, pc_caller(.Admin), "two", .Resume { script: 2, ticket: "" }) == "not_found:script_not_held"
+        assert back.show() == shown && back.revision() == base && back.script_grants.rows.is_empty() && held.rows.len() == 1
+
+        // A failed append leaves the run held and without a grant.
+        let request = sr_resume(held)
+        let drop = ScriptResumeRequest.Discard { script: 1, ticket: held.rows[0].ticket.clone() }
+        provide { NoReturnWrites } {
+            assert sr_ask(mut back, mut held, pc_caller(.Admin), "lost", request) == "unavailable"
+            assert sr_ask(mut back, mut held, pc_caller(.Admin), "lost2", drop) == "unavailable"
+        }
+        assert back.show() == shown
+        // Run numbers that ran out are refused, not wrapped or trapped.
+        back.engine.runtime_update { mut s => s.next_run = std.u64.MAX }
+        for ask in [request.clone(), drop] {
+            assert sr_ask(mut back, mut held, pc_caller(.Admin), "full", ask) == "conflict:run_ids_exhausted"
+        }
+        assert back.show().next_run == std.u64.MAX && held.rows.len() == 1
+        back.engine.runtime_update { mut s => s.next_run = shown.next_run }
+        assert back.show().script_runs.is_empty() && back.script_grants.rows.is_empty() && held.rows.len() == 1
+        assert sr_frame(mut back, held, 500).show.current_program() == .Some(tk_input(1))
+        assert sr_ask(mut back, mut held, pc_caller(.Admin), "again", request) == "accepted"
+        assert back.revision() == base + 1 && sr_frame(mut back, held, 505).show.current_program() == .Some(tk_input(3))
+    }
+}
+
+test "script resume: a ticket differs by log, revision and time, and stays short" {
+    let server = pc_server()
+    let first = script_opening(server, 7, 100)
+    let other = server.clone()
+    other.log_id = "log-2"
+    assert first == script_opening(server, 7, 100) && first != script_opening(other, 7, 100)
+    assert first != script_opening(server, 8, 100) && first != script_opening(server, 7, 101)
+    assert "${first}-${std.u64.MAX}".len() == 85
+}
+
+test "script resume: discarding is saved, runs nothing and does not need the script's rights" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let none = freemix.engine.ScriptHeld {}
+        let core = sr_core(["wait 5\ntitle_text 2, 1, \"x\"\n"])?
+        let _ = sr_frame(mut core, none, 1)
+        sr_start(mut core, none, 1)?
+        let _ = sr_frame(mut core, none, 2)
+        let (back, held) = sr_recover()?
+        let ticket = held.rows[0].ticket.clone()
+        assert sr_ask(mut back, mut held, pc_caller(.Viewer), "no", .Discard { script: 1, ticket: ticket.clone() }) == "forbidden:permission_denied"
+        assert sr_ask(mut back, mut held, pc_caller(.Operator), "drop", .Discard { script: 1, ticket }) == "accepted"
+        assert held.rows.is_empty() && back.show().script_runs.is_empty() && back.script_grants.rows.is_empty()
+        let (_, after) = sr_recover()?
+        assert after == freemix.engine.ScriptHeld {}
+    }
+}
+
+test "script resume: a browser resumes without hidden fields and sees neither text nor variables" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let source = "let who = \"private\"\nwait 5\ntitle_text 2, 3, who\n"
+        let (state, grants) = sr_waiting(source)
+        for (web, allowed) in [(true, false), (false, true)] {
+            let core = ControlCore.from_config(ControlConfig.demo().with_initial_show(tk_show()))
+            core.engine.runtime_update { mut s => s.scripts = state.scripts.clone() }
+            let project = freemix.model.Project {}
+            project.scripts = [freemix.model.Script { id: 1, name: "Named", source: source.clone() }]
+            save_script_runs(mut project, state, grants, freemix.engine.ScriptHeld {})
+            let held = freemix.engine.hold_saved_scripts(project, "open")
+            let rows = script_held_entries(core.show(), held, web)
+            assert rows.len() == 1 && rows[0].needs_edit && rows[0].line == 2 && rows[0].public_only == web
+            let text = std.json.encode(rows)
+            assert text.contains("private") != web && text.contains("Named") != web && text.contains("sha256") == false
+            let caller = pc_caller(.Admin)
+            caller.web = web
+            let out = run_script_resume(mut core, held, caller, "go", sr_resume(held), { mut c, _, plan =>
+                try submit_plan(mut c, Submission { id: "go", idempotency_key: "go", expected_revision: .None,
+                    origin: .Peer(.RunScript { script: 1 }) }, plan, 1)
+            })
+            assert out.result is .Ok(.Accepted { .. }) && out.held.rows.is_empty()
+            let run = core.show().script_runs[0].run
+            let part = freemix.engine.plan_script_part(core.show(), core.script_grants, run, 50, 0)
+            assert part is .Part(found) && found.actions.len() == (if allowed { 1u64 } else { 0u64 })
+        }
+    }
+}
+
+/// A show whose script 1 stands at its first `wait`, and its grant.
+priv fn sr_waiting(source: str) -> (freemix.engine.ShowState, freemix.engine.ScriptGrants) {
+    let show = freemix.engine.ShowState.demo()
+    show.scripts = [freemix.engine.ShowScript { script: 1, name: "Named", source: source.clone() }]
+    let started = freemix.engine.step(show, .RunScript { script: 1, frame: 0 })
+    assert started.accepted()
+    let next = started.show
+    let grants = freemix.engine.ScriptGrants {}
+    grants.capture(next, false)
+    if freemix.engine.plan_script_part(next, grants, 1, 0, 0) is .Part(part) { freemix.engine.settle_script_run(mut next, part) }
+    (next, grants)
+}

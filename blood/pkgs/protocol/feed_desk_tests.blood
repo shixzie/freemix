@@ -1,0 +1,95 @@
+namespace freemix.protocol
+
+priv fn fdp_row(id: str) -> FeedDeskMapping {
+    let detail = FeedDeskDetail { generation: .Some(4), serial: 2, waiting: false, last: .Some(FeedDeskOutcome { serial: 2, result: .Done }),
+        title_revision: .Some(9), mapped_revision: .Some(8), by_key: true, row: .Some(3),
+        problems: [FeedDeskProblem { field: 2, status: "coercion" }], more_problems: 0 }
+    FeedDeskMapping { id: id.clone(), source: "scores", input: WireInputId { value: 7 }, state: .Conflict, detail: .Some(detail) }
+}
+
+priv fn fdp_message(reply: FeedDeskReply) -> FeedDeskMessage {
+    let server = ServerIdentity { engine_id: "e", project_id: "1", state_epoch: 1, log_id: "l" }
+    FeedDeskMessage { request_id: "q", server, revision: 3, run: 77, reply: reply.clone() }
+}
+
+priv fn fdp_order(change: FeedDeskChange) -> FeedDeskOrder {
+    FeedDeskOrder { run: 77, mapping: "lower", input: WireInputId { value: 7 }, generation: 0, serial: 0, change: change.clone() }
+}
+
+test "feed desk: requests round trip and are bounded" {
+    let long = std.text.repeat("x", MAX_FEED_KEY_BYTES + 1)
+    let good: Vec<FeedDeskChange> = [.Resume { title_revision: 0 }, .Row { row: MAX_FEED_ROW }, .Move { to: .Next }, .Refresh,
+        .Key { column: .None, value: "Ana María" }, .Key { column: .Some("name"), value: "7" }]
+    for change in good {
+        let req = FeedDeskRequest { request_id: "q", ask: .Change { order: fdp_order(change) } }
+        req.validate()?
+        assert std.json.decode<FeedDeskRequest>(std.json.encode(req))? == req
+    }
+    let bad: Vec<FeedDeskChange> = [.Row { row: MAX_FEED_ROW + 1 }, .Key { column: .None, value: "" }, .Key { column: .None, value: long },
+        .Key { column: .Some(""), value: "a" }, .Key { column: .None, value: "a\nb" }]
+    for change in bad { assert (try fdp_order(change).validate()).is_err() }
+    let order = fdp_order(.Refresh)
+    order.run = 0
+    assert (try order.validate()).is_err()
+    for name in ["", "a b", "../x", "a/b", std.text.repeat("a", MAX_FEED_ID_BYTES + 1)] {
+        let named = fdp_order(.Refresh)
+        named.mapping = name.clone()
+        assert (try named.validate()).is_err()
+    }
+    assert (try FeedDeskRequest { request_id: "q", ask: .Mappings { start: 64 } }.validate()).is_err()
+    assert (try FeedDeskRequest { request_id: "q", ask: .Sources { start: 32 } }.validate()).is_err()
+    assert (try FeedDeskRequest { request_id: "", ask: .Sources { start: 0 } }.validate()).is_err()
+}
+
+test "feed desk: status pages are bounded and always lead to an end" {
+    let rows: Vec<FeedDeskMapping> = []
+    for i in 0..FEED_DESK_PAGE {
+        let row = fdp_row("${std.text.repeat("m", 60)}${i}")
+        if row.detail is .Some(d) {
+            let full = d.clone()
+            full.problems = []
+            for n in 0..MAX_FEED_PROBLEMS { full.problems.push(FeedDeskProblem { field: std.u64.MAX - n, status: std.text.repeat("s", 32) }) }
+            full.title_revision = .Some(std.u64.MAX)
+            full.mapped_revision = .Some(std.u64.MAX)
+            row.detail = .Some(full)
+        }
+        rows.push(row)
+    }
+    let page = fdp_message(.Mappings { start: 16, total: 64, rows: rows.clone() })
+    page.validate()?
+    assert std.json.decode<FeedDeskMessage>(std.json.encode(page))? == page
+    assert page.next_start() == .Some(32)
+    assert fdp_message(.Mappings { start: 48, total: 64, rows: rows.clone() }).next_start() is .None
+    assert (try fdp_message(.Mappings { start: 0, total: 3, rows: [] }).validate()).is_err()
+    assert (try fdp_message(.Mappings { start: 0, total: 1, rows: [fdp_row("a"), fdp_row("b")] }).validate()).is_err()
+    assert (try fdp_message(.Mappings { start: 0, total: 2, rows: [fdp_row("a"), fdp_row("a")] }).validate()).is_err()
+    rows.push(fdp_row("last"))
+    assert (try fdp_message(.Mappings { start: 0, total: 64, rows }).validate()).is_err()
+    fdp_message(.Mappings { start: 0, total: 0, rows: [] }).validate()?
+}
+
+test "feed desk: a page cannot carry free text or an impossible serial" {
+    let source = FeedDeskSource { id: "scores", kind: "file", status: "fresh", detail: .Some(FeedDeskSourceDetail {
+        fault: .Some("http_404"), revision: 1, rows: 2, columns: 2, age_ms: .Some(5), reads: 1, failures: 1, refused_pushes: 0,
+        reading: false, next_read_ms: .None }) }
+    fdp_message(.Sources { start: 0, total: 1, rows: [source.clone()] }).validate()?
+    if source.detail is .Some(d) {
+        let leaky = d.clone()
+        leaky.fault = .Some("cannot open /srv/feeds/scores.csv")
+        source.detail = .Some(leaky)
+    }
+    assert (try source.validate()).is_err()
+    let row = fdp_row("lower")
+    row.validate()?
+    if row.detail is .Some(d) {
+        let ahead = d.clone()
+        ahead.last = .Some(FeedDeskOutcome { serial: 3, result: .Done })
+        assert (try FeedDeskMapping { detail: .Some(ahead), ..row.clone() }.validate()).is_err()
+        let idle = d.clone()
+        idle.waiting = true
+        assert (try FeedDeskMapping { detail: .Some(idle), ..row.clone() }.validate()).is_err()
+    }
+    assert (try fdp_message(.Taken { mapping: "lower", serial: 0 }).validate()).is_err()
+    fdp_message(.Refused { fault: .Denied }).validate()?
+    assert FeedDeskFault.Denied.code() == .PermissionDenied && FeedDeskFault.Stale.code() == .Conflict
+}

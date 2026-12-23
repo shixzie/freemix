@@ -237,12 +237,21 @@ priv layer MonitorRoutes: http.App needs { http.App, DaemonMaintenance, freemix.
         }
         if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
         let .Some(token) = req.bearer() else { return http.Response.status(401) }
-        if freemix.api.TokenAuthenticator.authenticate(token) is .None { return http.Response.status(401) }
+        let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
         let response = match path {
             "/api/monitor/program" => monitor_image(.Program),
             "/api/monitor/preview" => monitor_image(.Preview),
-            "/api/media/status" => http.Response.json(200, DaemonMaintenance.media_status()),
-            _ => http.Response.json(200, DaemonMaintenance.meters()),
+            "/api/media/status" => {
+                let status = DaemonMaintenance.media_status()
+                // Headphones are a private listener even for a web mixer.
+                if caller.web || !caller.role.allows_audio() { status.headphones = .None }
+                http.Response.json(200, status)
+            },
+            _ => {
+                let sample = DaemonMaintenance.meters()
+                if !caller.role.allows_audio() { sample.inputs.clear() }
+                http.Response.json(200, sample)
+            },
         }
         response.with_header("Cache-Control", "private, no-store")
             .with_header("X-Content-Type-Options", "nosniff")

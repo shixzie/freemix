@@ -3,9 +3,9 @@ namespace freemixd_main
 // Peer control of the ISO desk. It only sets intent. The media tick opens a
 // take and the output service stops one, because only they own the encoders.
 
-/// Process identity for the take guards. A clock reset must not resurrect a
-/// stop from an earlier process. All 53 bits still round-trip in browser JSON.
-priv fn new_iso_run() -> Option<u64> needs { std.sys.Random } {
+/// Process identity for a guarded desk. A clock reset must not resurrect an
+/// order from an earlier process. All 53 bits still round-trip in browser JSON.
+priv fn new_desk_run() -> Option<u64> needs { std.sys.Random } {
     let .Ok(bytes) = (try std.sys.Random.bytes(7)) else { return .None }
     if bytes.len() != 7 { return .None }
     let run: u64 = 16 + (bytes[0].to_u64() % 16)

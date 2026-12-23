@@ -317,6 +317,10 @@ pub fn apply_engine_command(
                     }
                     // The marker belongs only to the restored show until the
                     // next edit. Keep session.project as the exact splice base.
+                    for row in mut updated_project.script_resume { row.hold(session.show.current_frame) }
+                    if freemix.control.save_cue_sheets(mut updated_project, staged_show) is .Err(why) {
+                        fail CliFailure.domain("${why.code}: ${why.message}")
+                    }
                     updated_project.playlist = staged_show.playlist.clone()
                     updated_project.playlist.movie = staged_show.playlist_movie_position()
                     let imported: Option<ImportReport> = .None

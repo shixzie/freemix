@@ -74,6 +74,35 @@ priv struct FeedSettled { batch: u64, link: u64, outcome: FeedOutcome }
 priv struct FeedGate { stamp: u64 = 0, at_ms: Option<u64> = .None, waiting: bool = false }
 priv struct FeedIssue { batch: u64, link: u64 }
 
+/// One operator change that was taken, waiting for the worker.
+priv struct FeedOrder { link: u64, serial: u64, change: freemix.protocol.FeedDeskChange }
+priv struct FeedSeat { serial: u64 = 0, last: Option<freemix.protocol.FeedDeskOutcome> = .None }
+
+/// What one worker turn learned for the operator's desk.
+pub struct FeedShot {
+    links: Vec<freemix.data.ProviderLinkDesk> = []
+    ended: Vec<(u64, freemix.protocol.FeedDeskOutcome)> = []
+}
+
+/// One mapping as the mailbox has it. `template_uri` is private to the daemon.
+pub struct FeedDeskRow {
+    id: str
+    source: str
+    binding: FeedBinding
+    slot: FeedSlotState
+    serial: u64
+    last: Option<freemix.protocol.FeedDeskOutcome>
+    link: Option<freemix.data.ProviderLinkDesk>
+}
+
+pub struct FeedDeskView {
+    /// 0 until [[DataFeeds.open_pushes]] tells this run from the last one.
+    run: u64
+    now_ms: u64
+    rows: Vec<FeedDeskRow>
+    provider: Option<freemix.data.ProviderSummary>
+}
+
 /// What the desk worker has to do in one turn.
 pub struct FeedWork {
     now_ms: u64
@@ -82,6 +111,7 @@ pub struct FeedWork {
     completions: Vec<freemix.data.ProviderCompletion>
     settled: Vec<FeedSettled>
     resumed: Vec<FeedAttach>
+    orders: Vec<FeedOrder>
 }
 
 priv struct FeedMail {
@@ -89,6 +119,7 @@ priv struct FeedMail {
     ticked_ms: Option<u64> = .None
     /// Wall time before which no push is taken; set by the first push.
     opened_ms: Option<u64> = .None
+    run: u64 = 0
     closed: bool = false
     sealed: bool = false
     slots: Vec<FeedSlotState>
@@ -101,6 +132,9 @@ priv struct FeedMail {
     batches: Vec<FeedBatch> = []
     issued: Vec<FeedIssue> = []
     summary: Option<freemix.data.ProviderSummary> = .None
+    seats: Vec<FeedSeat>
+    orders: Vec<FeedOrder> = []
+    links: Vec<freemix.data.ProviderLinkDesk> = []
 }
 
 pub shareable service DataFeeds default DataFeeds.Off {
@@ -124,7 +158,12 @@ pub shareable service DataFeeds default DataFeeds.Off {
     fn send_job(move job: freemix.data.ProviderJob) -> bool
     fn next_job() -> Option<freemix.data.ProviderJob>
     fn finish_job(move done: freemix.data.ProviderCompletion)
-    fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary)
+    fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary, move shot: FeedShot)
+    /// Queues one operator change and answers its serial. `target` is the
+    /// input as the show has it now. The caller checks who is asking.
+    fn order(order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>) -> Result<u64, freemix.protocol.FeedDeskFault>
+    /// `None` when no feeds were granted.
+    fn desk() -> Option<FeedDeskView>
     fn close()
 }
 
@@ -143,16 +182,24 @@ pub layer DataFeeds.Off: DataFeeds {
     fn send_job(move job: freemix.data.ProviderJob) -> bool { false }
     fn next_job() -> Option<freemix.data.ProviderJob> { .None }
     fn finish_job(move done: freemix.data.ProviderCompletion) {}
-    fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary) {}
+    fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary, move shot: FeedShot) {}
+    fn order(order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>) -> Result<u64, freemix.protocol.FeedDeskFault> {
+        .Err(.NotGranted)
+    }
+    fn desk() -> Option<FeedDeskView> { .None }
     fn close() {}
 }
 
 priv fn feed_mail(launch: FeedLaunch) -> std.sync.Mutex<FeedMail> {
     let slots: Vec<FeedSlotState> = []
     let gates: Vec<FeedGate> = []
-    for _ in launch.links { slots.push(.Waiting) }
+    let seats: Vec<FeedSeat> = []
+    for _ in launch.links {
+        slots.push(.Waiting)
+        seats.push(FeedSeat {})
+    }
     for _ in launch.keys { gates.push(FeedGate {}) }
-    std.sync.Mutex.new(FeedMail { slots, gates })
+    std.sync.Mutex.new(FeedMail { slots, gates, seats })
 }
 priv fn feed_wake() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
 priv fn feed_jobs() -> std.sync.Channel<freemix.data.ProviderJob> {
@@ -173,6 +220,83 @@ priv fn bind_slot(link: FeedLink, state: FeedSlotState, target: Option<FeedTarge
         if !(design.fields.any { have => have.0 == field && have.1 == kind }) { return (.Detached, .None) }
     }
     (.Attached { generation }, .Some(design.revision))
+}
+
+priv fn FeedSeat.waiting(seat: FeedSeat) -> bool {
+    match seat.last { .Some(done) => done.serial != seat.serial, .None => seat.serial > 0 }
+}
+
+priv fn feed_picks_row(change: freemix.protocol.FeedDeskChange) -> bool { change is .Row { .. } | .Move { .. } | .Key { .. } }
+
+/// The launch key column, or `named` if it is that one or is already shown on
+/// the title. Any other column could be searched for values nobody granted.
+priv fn feed_key_column(link: FeedLink, named: Option<str>) -> Option<str> {
+    let launched: Option<str> = match link.spec.selection { .Key { column, .. } => .Some(column.clone()), _ => .None }
+    let .Some(name) = named else { return launched }
+    if launched == .Some(name.clone()) { return launched }
+    let path = freemix.data.DataPath.root().field(name)
+    if (link.spec.bindings.any { b => b.source == path }) { .Some(name.clone()) } else { .None }
+}
+
+/// Takes back title writes that nobody has submitted yet, so that an old row
+/// does not follow a new choice.
+priv fn withdraw_feed(mut m: FeedMail, link: u64) {
+    let at: u64 = 0
+    while at < m.issued.len() {
+        let batch = m.issued[at].batch
+        let held: Option<u64> = .None
+        if m.issued[at].link == link {
+            for i in 0..m.batches.len() { if m.batches[i].id == batch { held = .Some(i) } }
+        }
+        if held is .Some(i) {
+            let _ = m.batches.try_remove(i)
+            let _ = m.issued.try_remove(at)
+            m.settled.push(FeedSettled { batch, link, outcome: .NotSubmitted })
+        } else { at += 1 }
+    }
+}
+
+/// Every check runs in the lock that queues the order, so of two orders bound
+/// to one status only the first is taken.
+priv fn admit_feed_order(mut m: FeedMail, launch: FeedLaunch, order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>)
+    -> Result<u64, freemix.protocol.FeedDeskFault> {
+    if m.closed { return .Err(.Closing) }
+    if m.run == 0 { return .Err(.NotReady) }
+    if order.run != m.run { return .Err(.Stale) }
+    let found: Option<u64> = .None
+    for i in 0..launch.links.len() { if launch.links[i].spec.id == order.mapping { found = .Some(i) } }
+    let .Some(i) = found else { return .Err(.Unknown) }
+    if launch.links[i].input.value != order.input.value { return .Err(.Stale) }
+    let generation = match m.slots[i] {
+        .Attached { generation } => generation
+        .Detached => return .Err(.Detached)
+        _ => return .Err(.NotReady)
+    }
+    if order.generation != generation { return .Err(.Stale) }
+    let title: u64 = 0
+    match bind_slot(launch.links[i], .Sealed { generation }, target) {
+        (.Attached { .. }, .Some(revision)) => { title = revision }
+        (.Sealed { .. }, _) => return .Err(.NotReady)
+        _ => return .Err(.Detached)
+    }
+    if order.serial != m.seats[i].serial { return .Err(.Stale) }
+    if m.seats[i].waiting() { return .Err(.Busy) }
+    let change = order.change.clone()
+    match order.change {
+        .Resume { title_revision } => {
+            if title_revision != title { return .Err(.TitleMoved) }
+            if !(m.links.any { l => l.held && l.id == order.mapping }) { return .Err(.NotHeld) }
+        }
+        .Key { column, value } => {
+            let .Some(name) = feed_key_column(launch.links[i], column) else { return .Err(.KeyColumn) }
+            change = .Key { column: .Some(name), value: value.clone() }
+        }
+        _ => {}
+    }
+    if feed_picks_row(change) { withdraw_feed(mut m, i) }
+    m.seats[i].serial += 1
+    m.orders.push(FeedOrder { link: i, serial: m.seats[i].serial, change })
+    .Ok(m.seats[i].serial)
 }
 
 /// The signed bytes: a version line, the source, the stamp, then the body.
@@ -270,7 +394,11 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
     }
 
     fn open_pushes(wall_ms: u64) {
-        mail.with { mut m => if m.opened_ms is .None { m.opened_ms = .Some(wall_ms.saturating_add(FEED_PUSH_AHEAD_MS)) } }
+        mail.with { mut m => if m.opened_ms is .None {
+            let floor = wall_ms.saturating_add(FEED_PUSH_AHEAD_MS)
+            m.opened_ms = .Some(floor)
+            m.run = if launch.run == 0 { floor } else { launch.run }
+        } }
     }
 
     fn push(source: str, stamp: u64, signature: str, body: [u8], now_ms: u64, wall_ms: u64) -> FeedPushAnswer {
@@ -329,6 +457,7 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
                 completions: std.mem.replace<Vec<freemix.data.ProviderCompletion>>(mut m.completions, [])
                 settled: std.mem.replace<Vec<FeedSettled>>(mut m.settled, [])
                 resumed: std.mem.replace<Vec<FeedAttach>>(mut m.resumed, [])
+                orders: std.mem.replace<Vec<FeedOrder>>(mut m.orders, [])
             })
         }
     }
@@ -347,12 +476,17 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
         let _ = wake.try_send(1)
     }
 
-    fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary) {
+    fn publish(move batches: Vec<FeedBatch>, summary: freemix.data.ProviderSummary, move shot: FeedShot) {
         mail.with { mut m =>
             for batch in batches {
                 for i in 0..launch.links.len() {
                     if launch.links[i].spec.id != batch.mapping { continue }
                     let .Attached { generation } = m.slots[i] else { continue }
+                    // Made from the row an operator has just left.
+                    if (m.orders.any { o => o.link == i && feed_picks_row(o.change) }) {
+                        m.settled.push(FeedSettled { batch: batch.id, link: i, outcome: .NotSubmitted })
+                        continue
+                    }
                     let next = batch.clone()
                     next.binding.generation = generation
                     m.issued.push(FeedIssue { batch: batch.id, link: i })
@@ -360,6 +494,32 @@ pub layer DataFeeds.Live(launch: FeedLaunch): DataFeeds {
                 }
             }
             m.summary = .Some(summary.clone())
+            m.links = shot.links.clone()
+            for (link, outcome) in shot.ended { m.seats[link].last = .Some(outcome) }
+        }
+    }
+
+    fn order(order: freemix.protocol.FeedDeskOrder, target: Option<FeedTarget>) -> Result<u64, freemix.protocol.FeedDeskFault> {
+        let taken = mail.with { mut m => admit_feed_order(mut m, launch, order, target) }
+        if taken.is_ok() { let _ = wake.try_send(1) }
+        taken
+    }
+
+    fn desk() -> Option<FeedDeskView> {
+        mail.with { m =>
+            let rows: Vec<FeedDeskRow> = []
+            for i in 0..m.slots.len() {
+                let link = launch.links[i]
+                let place: Option<freemix.data.ProviderLinkDesk> = .None
+                for l in m.links { if l.id == link.spec.id { place = .Some(l.clone()) } }
+                let generation = match m.slots[i] { .Attached { generation } => generation, _ => 0 }
+                rows.push(FeedDeskRow {
+                    id: link.spec.id.clone(), source: link.spec.source_id.clone(), slot: m.slots[i]
+                    binding: FeedBinding { input: link.input, generation, template_uri: link.template_uri.clone() }
+                    serial: m.seats[i].serial, last: m.seats[i].last, link: place
+                })
+            }
+            Option<FeedDeskView>.Some(FeedDeskView { run: m.run, now_ms: m.now_ms, rows, provider: m.summary.clone() })
         }
     }
 
@@ -429,6 +589,7 @@ pub fn FeedBatch.outcome(b: FeedBatch, show: freemix.engine.ShowState, refusal: 
 priv struct FeedDesk {
     provider: Option<freemix.data.DataProvider> = .None
     links: u64 = 0
+    shown: Vec<freemix.data.ProviderLinkDesk> = []
 }
 
 priv fn feed_command(link: FeedLink, batch: freemix.data.ProviderTitleBatch) -> Option<freemix.engine.EngineCommand> {
@@ -444,6 +605,45 @@ priv fn feed_command(link: FeedLink, batch: freemix.data.ProviderTitleBatch) -> 
         fields.push(freemix.titles.FieldUpdate.new(freemix.titles.FieldId.new(id), value))
     }
     .Some(.SetTitleFields { input: link.input, expected_revision: batch.expected_revision, fields })
+}
+
+priv fn feed_link_result(error: freemix.data.ProviderLinkError) -> freemix.protocol.FeedDeskResult {
+    match error {
+        .UnknownLink => .Detached
+        .Unavailable => .NoData
+        .Selection(_) => .NoRow
+        .AmbiguousKey => .RepeatedKey
+        .UnknownColumn => .UnknownColumn
+        _ => .Refused
+    }
+}
+
+/// Runs one operator change on the provider that also does the timed reads.
+priv fn run_feed_order(mut provider: freemix.data.DataProvider, link: FeedLink, change: freemix.protocol.FeedDeskChange, now_ms: u64)
+    -> freemix.protocol.FeedDeskResult {
+    let id = link.spec.id
+    try {
+        match change {
+            .Resume { title_revision } => {
+                if !provider.link_held(id) { return .NotHeld }
+                provider.resume_link(id, title_revision)?
+            }
+            .Row { row } => { let _ = provider.navigate(id, .Index(row), now_ms)? }
+            .Move { to } => {
+                let step: freemix.data.RowNavigation = match to { .First => .First, .Last => .Last, .Next => .Next, .Previous => .Previous }
+                let _ = provider.navigate(id, step, now_ms)?
+            }
+            .Key { column, value } => { let _ = provider.select_key(id, column ?? "", value, now_ms)? }
+            .Refresh => match (try provider.refresh(link.spec.source_id, now_ms)) {
+                .Ok(_) => {}
+                .Err(.NotPolled) => return .NotPolled
+                .Err(.BackingOff) => return .BackingOff
+                .Err(.TooSoon) => return .TooSoon
+                .Err(.UnknownSource) => return .Refused
+            }
+        }
+        .Done
+    } catch { e => feed_link_result(e) }
 }
 
 /// One turn of the desk. Sources are read only while a mapping is attached.
@@ -474,6 +674,11 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork) n
         if (try provider.link(spec)).is_ok() { desk.links += 1 }
     }
     for item in work.resumed { let _ = try provider.resume_link(launch.links[item.link].spec.id, item.revision) }
+    let ended: Vec<(u64, freemix.protocol.FeedDeskOutcome)> = []
+    for item in work.orders {
+        let result = run_feed_order(mut provider, launch.links[item.link], item.change, now)
+        ended.push((item.link, freemix.protocol.FeedDeskOutcome { serial: item.serial, result }))
+    }
     if desk.links > 0 {
         for job in move provider.due(now, freemix.data.PROVIDER_MAX_IN_FLIGHT) { let _ = DataFeeds.send_job(move job) }
     }
@@ -490,7 +695,8 @@ priv fn feed_turn(mut desk: FeedDesk, launch: FeedLaunch, move work: FeedWork) n
             }
         }
     }
-    DataFeeds.publish(move batches, provider.summary(now))
+    desk.shown = provider.desk(desk.shown.view_of(), now)
+    DataFeeds.publish(move batches, provider.summary(now), FeedShot { links: desk.shown.clone(), ended })
     desk.provider = .Some(move provider)
 }
 

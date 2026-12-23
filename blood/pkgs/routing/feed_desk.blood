@@ -1,0 +1,155 @@
+namespace freemix.routing
+
+// Data feed control for the CLI and the Studio console: the grammar, the
+// binding of a change to the status the operator saw, and the text.
+
+pub const FEED_BOARD_USAGE: str = "feeds | feeds sources | feed resume ID revision:N | feed row ID ROW | feed first|last|next|previous ID | feed key ID VALUE [column:NAME] | feed refresh ID"
+
+@derive(Eq, Show)
+pub enum FeedBoardAction {
+    Help
+    Mappings
+    Sources
+    Change { mapping: str, change: freemix.protocol.FeedDeskChange }
+}
+
+/// The least role. The daemon also refuses changes from browsers, and from
+/// Operator, which may only read.
+pub fn FeedBoardAction.role(action: FeedBoardAction) -> freemix.protocol.Role {
+    match action { .Change { .. } => .Graphics, .Help => .Viewer, _ => .Operator }
+}
+
+pub fn feed_board_help() -> str {
+    "  ${FEED_BOARD_USAGE}\n    ROW counts from 0. Resume lets the feed overwrite the title as it is at revision N; `feeds` shows it as title=N.\n    Row changes last until the daemon restarts.\n"
+}
+
+/// Whether `parse_feed_board` takes this line.
+pub fn is_feed_board(words: [str]) -> bool { !words.is_empty() && (words[0] == "feed" || words[0] == "feeds") }
+
+/// Errors repeat no argument.
+pub fn parse_feed_board(words: [str]) -> FeedBoardAction fails { Usage } {
+    let count = words.len()
+    if !is_feed_board(words) || count > 5 { fail problem(FEED_BOARD_USAGE) }
+    if count == 2 && words[1] == "help" { return .Help }
+    if words[0] == "feeds" {
+        if count == 1 { return .Mappings }
+        if count == 2 && words[1] == "sources" { return .Sources }
+        fail problem(FEED_BOARD_USAGE)
+    }
+    if count < 3 { fail problem(FEED_BOARD_USAGE) }
+    let change: freemix.protocol.FeedDeskChange = match words[1] {
+        "resume" if count == 4 => {
+            if !words[3].starts_with("revision:") { fail problem(FEED_BOARD_USAGE) }
+            let .Some(title_revision) = freemix.protocol.parse_canonical_u64(words[3][9..].clone()) else { fail problem("revision must be a whole number") }
+            .Resume { title_revision }
+        },
+        "row" if count == 4 => {
+            let .Some(row) = freemix.protocol.parse_canonical_u64(words[3]) else { fail problem("ROW must be a whole number from 0") }
+            .Row { row }
+        },
+        "first" if count == 3 => .Move { to: .First },
+        "last" if count == 3 => .Move { to: .Last },
+        "next" if count == 3 => .Move { to: .Next },
+        "previous" if count == 3 => .Move { to: .Previous },
+        "refresh" if count == 3 => .Refresh,
+        "key" if count == 4 => .Key { column: .None, value: words[3].clone() },
+        "key" if count == 5 => {
+            if !words[4].starts_with("column:") { fail problem(FEED_BOARD_USAGE) }
+            .Key { column: .Some(words[4][7..].clone()), value: words[3].clone() }
+        },
+        _ => fail problem(FEED_BOARD_USAGE),
+    }
+    if !freemix.protocol.feed_desk_id(words[2]) { fail problem("ID must be a mapping shown by `feeds`") }
+    if (try change.validate()).is_err() { fail problem("the row, key or column is out of range") }
+    .Change { mapping: words[2].clone(), change }
+}
+
+/// Binds a change to a mapping in a page just read. Send the result once.
+/// After a lost answer read the status again: if the serial has moved, the
+/// daemon took it.
+pub fn bind_feed_board(run: u64, row: freemix.protocol.FeedDeskMapping, change: freemix.protocol.FeedDeskChange)
+    -> Result<freemix.protocol.FeedDeskOrder, freemix.protocol.FeedDeskFault> {
+    if row.state is .Detached { return .Err(.Detached) }
+    let .Some(d) = row.detail else { return .Err(.Denied) }
+    let .Some(generation) = d.generation else { return .Err(.NotReady) }
+    if run == 0 { return .Err(.NotReady) }
+    if d.waiting { return .Err(.Busy) }
+    if change is .Resume { title_revision } {
+        if !row.state.held() { return .Err(.NotHeld) }
+        if d.title_revision != .Some(title_revision) { return .Err(.TitleMoved) }
+    }
+    .Ok(freemix.protocol.FeedDeskOrder { run, mapping: row.id.clone(), input: row.input, generation, serial: d.serial, change: change.clone() })
+}
+
+/// The mapping with this id, if it is in this page.
+pub fn feed_board_row(msg: freemix.protocol.FeedDeskMessage, id: str) -> Option<freemix.protocol.FeedDeskMapping> {
+    if msg.reply is .Mappings { rows, .. } {
+        for row in rows { if row.id == id { return .Some(row.clone()) } }
+    }
+    .None
+}
+
+/// The request for the page after this one.
+pub fn feed_board_next(msg: freemix.protocol.FeedDeskMessage) -> Option<freemix.protocol.FeedDeskAsk> {
+    let .Some(start) = msg.next_start() else { return .None }
+    if msg.reply is .Sources { .. } { .Some(.Sources { start }) } else { .Some(.Mappings { start }) }
+}
+
+/// What to do about a hold, or empty.
+priv fn feed_hint(row: freemix.protocol.FeedDeskMapping, detail: freemix.protocol.FeedDeskDetail) -> str {
+    let .Some(revision) = detail.title_revision else { return "" }
+    match row.state {
+        .Conflict => "    a mapped field was edited; check the title, then: feed resume ${row.id} revision:${revision}\n",
+        .Refused => "    the title refused the data; fix it, then: feed resume ${row.id} revision:${revision}\n",
+        _ => "",
+    }
+}
+
+priv fn feed_mapping_text(row: freemix.protocol.FeedDeskMapping) -> str {
+    let out = "feed ${row.id} input=${row.input.value} source=${row.source} ${row.state.token()}"
+    let .Some(d) = row.detail else { return "${out}\n" }
+    if d.row is .Some(n) { out.push(" row=${n}") } else { out.push(" row=-") }
+    if d.by_key { out.push(" by=key") }
+    if d.title_revision is .Some(n) { out.push(" title=${n}") }
+    if row.state.held() && d.mapped_revision is .Some(n) { out.push(" mapped=${n}") }
+    if d.waiting { out.push(" change=${d.serial}:waiting") }
+    else if d.last is .Some(last) { out.push(" change=${last.serial}:${last.result.token()}") }
+    out.push("\n")
+    for p in d.problems { out.push("    field ${p.field} ${p.status}\n") }
+    if d.more_problems > 0 { out.push("    and ${d.more_problems} more fields\n") }
+    out.push(feed_hint(row, d))
+    out
+}
+
+priv fn feed_source_text(row: freemix.protocol.FeedDeskSource) -> str {
+    let out = "source ${row.id} ${row.kind} ${row.status}"
+    let .Some(d) = row.detail else { return "${out}\n" }
+    out.push(" rows=${d.rows} columns=${d.columns} revision=${d.revision} reads=${d.reads} failures=${d.failures}")
+    if d.fault is .Some(code) { out.push(" fault=${code}") }
+    if d.age_ms is .Some(ms) { out.push(" age=${ms}ms") }
+    if d.refused_pushes > 0 { out.push(" refused_pushes=${d.refused_pushes}") }
+    if d.reading { out.push(" reading") }
+    else if d.next_read_ms is .Some(ms) { out.push(" next=${ms}ms") }
+    out.push("\n")
+    out
+}
+
+/// One answer. Print the pages in turn while `feed_board_next` gives one.
+pub fn feed_board_text(msg: freemix.protocol.FeedDeskMessage) -> str {
+    match msg.reply {
+        .Mappings { total, rows, .. } => {
+            if total == 0 { return "No data feeds were granted at launch\n" }
+            let out = ""
+            for row in rows { out.push(feed_mapping_text(row)) }
+            out
+        },
+        .Sources { total, rows, .. } => {
+            if total == 0 { return "No data sources are open\n" }
+            let out = ""
+            for row in rows { out.push(feed_source_text(row)) }
+            out
+        },
+        .Taken { mapping, serial } => "feed ${mapping} change=${serial}:waiting\n",
+        .Refused { fault } => "Refused: ${fault.message()}\n",
+    }
+}

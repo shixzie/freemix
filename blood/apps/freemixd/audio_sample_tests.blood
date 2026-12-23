@@ -1,0 +1,150 @@
+namespace freemixd_main
+
+priv fn meter_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "1", state_epoch: 7, log_id: "log" }
+}
+
+/// One tick with a constant level on the first input.
+priv fn meter_tick(mut live: MediaState, mut show: freemix.engine.ShowState, project: freemix.model.Project, l: f32, r: f32) {
+    show.current_frame += 1
+    let block = freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: stereo_level(l, r) }
+    advance_media(mut live, show, project, [block])
+}
+
+priv fn meter_close(a: u32, b: f64) -> bool { std.f64.abs(a.to_f64() - b) <= 20.0 }
+
+test "audio sample: Master keeps its sides and an input is one truthful channel over the exact interval" {
+    let project = default_demo_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    assert audio_sample(meter_server(), show, live).is_none()
+    meter_tick(mut live, mut show, project, 0.5, -0.25)
+    let .Some(m) = audio_sample(meter_server(), show, live) else { assert false; return }
+    m.validate()?
+    assert m.server == meter_server() && m.frame == show.current_frame && m.sequence == m.frame
+    assert m.start_sample == 0 && m.end_sample == 1600
+    assert m.master.len() == 2 && m.inputs.len() == show.inputs.len()
+    let left = m.master[0].peak_millionths.to_f64()
+    assert left > 100_000.0 && meter_close(m.master[1].peak_millionths, left / 2.0)
+    // A constant level has the same peak and RMS.
+    assert meter_close(m.master[0].rms_millionths, left) && meter_close(m.master[1].rms_millionths, left / 2.0)
+    let strip = m.inputs[0]
+    assert strip.input.value == show.inputs[0].id.value && strip.channels.len() == 1
+    assert meter_close(strip.channels[0].peak_millionths, left)
+    assert meter_close(strip.channels[0].rms_millionths, left * std.f64.sqrt(0.625))
+    assert m.inputs[1].channels[0].peak_millionths == 0
+    meter_tick(mut live, mut show, project, 0.5, -0.25)
+    let .Some(next) = audio_sample(meter_server(), show, live) else { assert false; return }
+    assert next.sequence == m.sequence + 1 && next.start_sample == 1600 && next.end_sample == 3200
+    // Muting shows at once, although the mixer's own RMS still falls.
+    show.inputs[0].strip.muted = true
+    meter_tick(mut live, mut show, project, 0.5, -0.25)
+    let .Some(quiet) = audio_sample(meter_server(), show, live) else { assert false; return }
+    assert quiet.inputs[0].channels[0].peak_millionths == 0 && quiet.inputs[0].channels[0].rms_millionths == 0
+    assert quiet.master[0].peak_millionths == 0
+}
+
+test "audio sample: overs survive and no reading breaks the wire contract" {
+    assert meter_millionths(1.5) == 1_500_000 && meter_millionths(0.0) == 0 && meter_millionths(-1.0) == 0
+    assert meter_millionths(1.0 / 0.0) == 4_294_967_295 && meter_millionths(1.0e30) == 4_294_967_295
+    let c = meter_channel(0.25, 0.75)
+    assert c.peak_millionths == 250_000 && c.rms_millionths == 250_000
+    assert meter_sides([]).is_empty()
+}
+
+test "audio sample: a stale frame, a replaced take or a failed mixer has no levels" {
+    let project = default_demo_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    meter_tick(mut live, mut show, project, 0.5, 0.5)
+    assert audio_sample(meter_server(), show, live).is_some()
+    show.current_frame += 1
+    assert audio_sample(meter_server(), show, live).is_none()
+    show.current_frame -= 1
+    let generation = show.inputs[0].generation
+    show.inputs[0].generation = generation + 100
+    assert audio_sample(meter_server(), show, live).is_none()
+    show.inputs[0].generation = generation
+    assert audio_sample(meter_server(), show, live).is_some()
+    show.current_frame += 1
+    advance_media(mut live, show, project, [freemix.live_audio.SourceBlock { input: show.inputs[0].id, samples: [0.5, 0.5] }])
+    assert live.meters.error.is_some() && audio_sample(meter_server(), show, live).is_none()
+}
+
+test "audio sample: at most 64 strips, without the closed ones" {
+    let project = default_demo_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    let source = show.inputs[0].id.value
+    let id = 1000u64
+    while show.inputs.len() < 64 {
+        add_alias(mut show, id, source)
+        id += 1
+    }
+    meter_tick(mut live, mut show, project, 0.01, 0.01)
+    let .Some(full) = audio_sample(meter_server(), show, live) else { assert false; return }
+    full.validate()?
+    assert full.inputs.len() == 64 && full.inputs[63].channels[0].peak_millionths > 0
+    show.inputs[63].lifecycle.closed = true
+    meter_tick(mut live, mut show, project, 0.01, 0.01)
+    assert audio_sample(meter_server(), show, live) is .Some(m) && m.inputs.len() == 63
+}
+
+test "audio sample: without headphones Monitor is the solo bus and reaches no device" {
+    for (mode, soloed) in [(freemix.model.AudioSoloMode.Pfl, true), (freemix.model.AudioSoloMode.InPlace, false)] {
+        let project = default_demo_project()?
+        project.audio_solo_mode = mode
+        let show = freemix.engine.from_project(project)?
+        show.inputs[0].strip.gain_millidb = -20000
+        let live = new_media()
+        meter_tick(mut live, mut show, project, 0.5, 0.5)
+        let .Some(plain) = audio_sample(meter_server(), show, live) else { assert false; return }
+        let .Some(master) = plain.monitor else { assert false; return }
+        assert !master.solo && master.output == .Off && master.channels == plain.master
+        show.inputs[0].strip.soloed = true
+        meter_tick(mut live, mut show, project, 0.5, 0.5)
+        let .Some(m) = audio_sample(meter_server(), show, live) else { assert false; return }
+        let .Some(heard) = m.monitor else { assert false; return }
+        assert heard.solo == soloed && heard.output == .Off
+        // PFL is heard before the lowered fader.
+        if soloed { assert meter_close(heard.channels[0].peak_millionths, 500_000.0) }
+        else { assert heard.channels == m.master }
+    }
+}
+
+test "audio sample: Monitor follows the granted headphones and their simulated device" {
+    provide { std.sys.MemFs, SpeakerPipes } {
+        let project = default_demo_project()?
+        let show = freemix.engine.from_project(project)?
+        let live = new_media()
+        let o = speaker_output()?
+        let _ = speaker_playing(mut o, 0)
+        install_headphones(mut live, project, HeadphoneGrant { device: .Some(HEADSET) }, move o)?
+        live.listeners[0].cue(show, show.inputs[0].id)?
+        for _ in 0..3 { meter_tick(mut live, mut show, project, 0.5, 0.0) }
+        let .Some(m) = audio_sample(meter_server(), show, live) else { assert false; return }
+        let .Some(heard) = m.monitor else { assert false; return }
+        assert heard.output == .Playing && heard.solo && heard.channels == meter_sides(live.listeners[0].block())
+        assert heard.channels[0].peak_millionths > 0 && heard.channels[1].peak_millionths == 0
+        assert !std.json.encode(m).contains("Headset")
+        project.audio_monitor_output.device = .Some("coreaudio:Other")
+        sync_headphones(mut live, project, show.frame_rate)
+        let .Some(refused) = audio_sample(meter_server(), show, live) else { assert false; return }
+        let .Some(off) = refused.monitor else { assert false; return }
+        assert off.output == .Failed
+        assert close_headphones(mut live)
+    }
+}
+
+test "audio sample: the report carries the authority's identity and only its current frame" {
+    let project = default_demo_project()?
+    let config = freemix.control.ControlConfig.demo().with_server(meter_server()).with_project(project)
+    let core = freemix.control.ControlCore.from_project(config, project)?
+    let media = std.sync.Mutex.new(new_media())
+    defer { let _ = std.sync.Mutex.into_inner(move media) }
+    assert meter_report(core, media).is_none()
+    media.with { mut live => advance_media(mut live, freemix.engine.authority_show_view(core.engine), project, []) }
+    assert meter_report(core, media) is .Some(.AudioMeters(m)) && m.server == core.server
+    core.engine.runtime_update { mut show => { show.current_frame += 1 } }
+    assert meter_report(core, media).is_none()
+}

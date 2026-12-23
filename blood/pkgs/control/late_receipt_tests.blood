@@ -1,0 +1,21 @@
+namespace freemix.control
+
+test "late receipt: separate store actions cannot repeat after a missing, refused or completed reply" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.from_project(pc_config("reply.freemix"), pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let peer = pc_caller(.Replay)
+        let request = pc_cmd("job", "job", .Replay { operation: .CaptureMarks { name: .Some("a") } })
+        request.deadline_ms = .Some(10)
+        assert read_peer_receipt(core, peer, request).is_none() && core.journal_sequence == 0
+        let .Ok(permit) = reserve_replay_action(mut core, peer, request, 1) else { assert false; return }
+        request.id = "reconnect"
+        assert read_peer_receipt(core, peer, request) is .Some(.Rejected { id: "reconnect", code: "unavailable", retryable: false, .. })
+        let _ = finish_replay_action(mut core, permit, .None, 11)
+        assert read_peer_receipt(core, peer, request) is .Some(.Accepted { id: "reconnect", .. })
+        request.payload = .Replay { operation: .CaptureMarks { name: .Some("b") } }
+        assert read_peer_receipt(core, peer, request) is .Some(.Rejected { code: "conflict", retryable: false, .. })
+        assert read_peer_receipt(core, pc_caller(.Viewer), request).is_none()
+        assert core.journal_sequence == 2 && core.revision() == 0
+    }
+}

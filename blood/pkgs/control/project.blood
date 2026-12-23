@@ -173,6 +173,15 @@ fn project_main_mix(show: freemix.engine.ShowState) -> Option<freemix.model.Main
     Option.Some(freemix.model.MainMix { desired_program: program, desired_preview: preview })
 }
 
+/// The authority, unlike a detached show, knows which script suspensions
+/// still have a matching grant and which were held when the project opened.
+/// Use the same projection for a pending append, a checkpoint and autosave.
+priv fn authority_project(core: ControlCore, show: freemix.engine.ShowState) -> freemix.model.Project {
+    let project = project_from_show(core.project_template, show)
+    save_script_runs(mut project, show, core.script_grants, core.script_held)
+    move project
+}
+
 pub fn project_from_show(
     template: freemix.model.Project,
     show: freemix.engine.ShowState,

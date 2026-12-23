@@ -6,6 +6,23 @@ pub fn peer_fingerprint(payload: freemix.protocol.CommandPayload) -> str {
     "peer-${freemix.persistence.sha256_text(std.json.encode(payload))}"
 }
 
+/// A late network retry may ask about a command whose acknowledgement was
+/// lost. No writable authority, media queue, file grant or clock is needed.
+/// Never expose a receipt before checking the current principal and role.
+pub fn read_peer_receipt(core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> Option<freemix.protocol.CommandResult> needs { freemix.auth.AuthGate } {
+    if (try cmd.validate()).is_err() || caller.session_id == 0 || caller.principal_id == 0 { return .None }
+    if caller.web && cmd.payload is .SetScript { .. } | .RemoveScript { .. } | .ScriptRecovery { .. } { return .None }
+    if cmd.payload is .Inputs { operation } && operation.requests_import() &&
+        (caller.web || caller.role != .Admin) { return .None }
+    if authorize_submit(caller, cmd.payload).is_err() { return .None }
+    if replay_identity(core, caller, cmd) is .Some(permit) { return recorded_action(core, permit) }
+    let scoped = peer_command(caller, cmd)
+    let key = freemix.command.IdempotencyKey.new(scoped.idempotency_key)
+    let .Some(receipt) = freemix.engine.authority_receipt(core.engine, key) else { return .None }
+    .Some(peer_reply(cmd.id, scoped.id, command_result_from_receipt(receipt), core.revision()))
+}
+
 /// Each principal gets a separate retry namespace, stable across sessions.
 /// A staged import supplies its fingerprint before host paths were replaced.
 pub fn peer_command(caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage,

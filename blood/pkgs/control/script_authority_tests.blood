@@ -1,0 +1,134 @@
+namespace freemix.control
+
+// Use the same peer key and persistence path as the daemon. All storage is MemFs.
+priv fn recovery_command(core: ControlCore, script: u64, key: str, discard: bool = false)
+    -> freemix.protocol.CommandMessage needs { std.test.Asserts } fails { freemix.protocol.WireError, std.NotFound } {
+    let request = freemix.protocol.ScriptDeskRequest { request_id: "details", script: .Some(script) }
+    let .Some(reply) = editor_script(core, pc_caller(.Operator), request) else { fail std.NotFound {} }
+    let line = freemix.protocol.encode_server_line(.ScriptDesk(reply))?
+    let .ScriptDesk(msg) = freemix.protocol.decode_server_line(line)? else { fail std.NotFound {} }
+    let .Detail { detail } = msg.reply else { fail std.NotFound {} }
+    let .Some(ticket) = detail.ticket else { fail std.NotFound {} }
+    assert detail.text.is_none() && msg.revision == core.revision()
+    let operation: freemix.protocol.ScriptRecovery = if discard { .Discard { script, ticket } } else { .Resume { script, ticket } }
+    let request = pc_cmd(key, key, .ScriptRecovery { operation })
+    request.expected_revision = .Some(msg.revision)
+    let line = freemix.protocol.encode_client_line(.Command(request))?
+    let .Command(cmd) = freemix.protocol.decode_client_line(line)? else { fail std.NotFound {} }
+    cmd
+}
+
+priv fn recovery_submit(mut core: ControlCore, caller: freemix.ingress.CallerContext, cmd: freemix.protocol.CommandMessage)
+    -> freemix.protocol.CommandResult needs { freemix.persistence.ProjectPersistence, freemix.auth.AuthGate }
+    fails { freemix.ingress.AuthorityError } {
+    let request = peer_command(caller, cmd)
+    let now = core.now_ms
+    let result = control_submit_at(mut core, caller, request, now)?
+    peer_reply(cmd.id, request.id, result, core.revision())
+}
+
+test "script authority: two waits share the append, pause on opening and resume only after a fresh decision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sr_core([])?
+        sp_start(mut core, 1, "cut 3\nwait 10\ncut 2\n")?
+        sp_start(mut core, 2, "wait 90\ncut 4\n", true)?
+        let _ = sp_tick(mut core, 10)
+        assert core.project_template.script_resume.len() == 2
+        assert core.project_template.script_resume[1].public_only
+        let _ = sp_tick(mut core, 13)
+        let .Some(mark) = core.idle_position()? else { assert false; return }
+        freemix.persistence.write_journal_progress(SR_ROOT, mark)?
+        let back = recover_control_core(sr_config(), SR_ROOT)?
+        assert back.script_held.rows.len() == 2 && back.script_held.rows[0].row.left == 7
+        assert back.show().script_runs.is_empty() && back.script_grants.rows.is_empty()
+        let _ = sp_tick(mut back, 500)
+        assert back.idle_position()?.is_none() && back.show().current_program() == .Some(tk_input(3))
+        let _ = save_control_project(mut back)?
+        let held = back.project_template.script_resume
+        assert held.len() == 2 && held[0].counting_from.is_none() && held[1].left == 87
+        let next = open_control_project(back, SR_ROOT)?
+        let operator = pc_caller(.Operator)
+        let old = recovery_command(back, 1, "old")?
+        assert recovery_submit(mut next, operator, old)? is .Rejected { reason: .Some(.Conflict), .. }
+        let cmd = recovery_command(next, 1, "resume")?
+        let base = next.revision()
+        cmd.deadline_ms = .Some(next.now_ms)
+        assert pc_accepted_revision(recovery_submit(mut next, operator, cmd)?) == base + 1
+        assert next.script_held.rows.len() == 1 && next.script_grants.rows.len() == 1
+        assert next.project_template.script_resume[0].left == 7 && next.project_template.script_resume[1].counting_from.is_none()
+        assert sp_tick(mut next, 506).show.current_program() == .Some(tk_input(3))
+        assert sp_tick(mut next, 507).show.current_program() == .Some(tk_input(2))
+        cmd.id = "late"
+        assert recovery_submit(mut next, operator, cmd)? is .Accepted { id: "late", revision, .. } && revision == base + 1
+        assert read_peer_receipt(next, operator, cmd) is .Some(.Accepted { id: "late", revision, .. }) && revision == base + 1
+        assert read_peer_receipt(next, pc_caller(.Viewer), cmd).is_none()
+        assert read_peer_receipt(next, freemix.ingress.CallerContext { web: true, ..operator }, cmd).is_none()
+        assert read_peer_receipt(next, freemix.ingress.CallerContext { principal_id: 82, ..operator }, cmd).is_none()
+        let again = open_control_project(next, SR_ROOT)?
+        assert again.script_held.rows.len() == 1 && again.script_held.rows[0].row.left == 87
+        assert pc_accepted_revision(recovery_submit(mut again, operator, cmd)?) == base + 1
+        assert again.revision() == base + 2 && again.show().script_runs.is_empty()
+        let discard = recovery_command(again, 2, "resume", true)?
+        assert recovery_submit(mut again, operator, discard)? is .Rejected { code: "conflict", retryable: false, .. }
+        discard.idempotency_key = "drop"
+        assert recovery_submit(mut again, operator, discard)? is .Accepted { .. }
+        assert again.script_held.rows.is_empty() && again.project_template.script_resume.is_empty()
+        assert open_control_project(again, SR_ROOT)?.script_held.rows.is_empty()
+    }
+}
+
+test "script authority: failed writes and stale revisions restore the ticket, run number and grants" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sr_core([])?
+        sp_start(mut core, 1, "let private = \"never print\"\nwait 10\nif false\ntitle_text 2, 1, private\nend\ncut 3\n")?
+        let _ = sp_tick(mut core, 1)
+        let back = open_control_project(core, SR_ROOT)?
+        let before = back.show()
+        let held = back.script_held.clone()
+        let admin = pc_caller(.Admin)
+        let browser = pc_caller(.Admin)
+        browser.web = true
+        let cmd = recovery_command(back, 1, "go")?
+        for role in [freemix.protocol.Role.Viewer, .Graphics, .Audio, .Replay, .Operator] {
+            assert recovery_submit(mut back, pc_caller(role), cmd)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        }
+        assert recovery_submit(mut back, browser, cmd)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        let stale = cmd.clone()
+        stale.expected_revision = .Some(0)
+        stale.idempotency_key = "stale"
+        assert recovery_submit(mut back, admin, stale)? is .Rejected { reason: .Some(.RevisionConflict), .. }
+        let drop = recovery_command(back, 1, "discard", true)?
+        provide { NoReturnWrites } {
+            assert (try recovery_submit(mut back, admin, cmd)).is_err()
+            assert (try recovery_submit(mut back, admin, drop)).is_err()
+        }
+        assert back.show() == before && back.script_held == held && back.script_grants.rows.is_empty()
+        assert back.revision() == core.revision() && back.batches.is_empty()
+        assert recovery_submit(mut back, admin, cmd)? is .Accepted { .. }
+        assert !std.json.encode(back.batches).contains("never print") && !std.json.encode(back.batches).contains(held.rows[0].ticket)
+        assert sp_tick(mut back, 11).show.current_program() == .Some(tk_input(3))
+    }
+}
+
+test "script authority: an edit followed by undo cannot bring back an old continuation" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = sr_core([])?
+        sp_start(mut core, 1, "wait 10\ncut 2\n")?
+        let _ = sp_tick(mut core, 3)
+        let back = open_control_project(core, SR_ROOT)?
+        let cmd = recovery_command(back, 1, "resume")?
+        let edit = sc_script("replace", "cut 4\n")
+        let admin = pc_caller(.Admin)
+        let browser = admin
+        browser.web = true
+        assert recovery_submit(mut back, browser, edit)? is .Rejected { reason: .Some(.PermissionDenied), .. }
+        let changed = pc_accepted_revision(recovery_submit(mut back, admin, edit)?)
+        assert changed > 0 && back.script_held.rows.is_empty() && back.project_template.script_resume.is_empty()
+        let .Some(last) = back.snapshot().edit_history.next_undo else { assert false; return }
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: last })
+        assert recovery_submit(mut back, admin, undo)? is .Accepted { .. }
+        assert back.show().scripts[0].source == "wait 10\ncut 2\n"
+        assert recovery_submit(mut back, admin, cmd)? is .Rejected { reason: .Some(.NotFound), .. }
+        assert back.script_held.rows.is_empty() && back.project_template.script_resume.is_empty()
+    }
+}

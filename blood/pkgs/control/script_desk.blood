@@ -1,0 +1,129 @@
+namespace freemix.control
+
+// Answers of the scripting desk (RC-011). Reading it changes nothing and
+// gives no right to run anything: `run_script_resume` and the ordinary
+// submission check the caller again.
+
+pub fn script_recovery_request(op: freemix.protocol.ScriptRecovery) -> ScriptResumeRequest {
+    match op {
+        .Resume { script, ticket } => .Resume { script, ticket: ticket.clone() },
+        .Discard { script, ticket } => .Discard { script, ticket: ticket.clone() },
+    }
+}
+
+/// The held run of `script`, unless something has ended it since.
+priv fn script_desk_held(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld, script: u64)
+    -> Option<freemix.engine.ScriptHeldRun> {
+    if held.index(script) is .Some(i) && held.rows[i].current(show) { .Some(held.rows[i].clone()) } else { .None }
+}
+
+/// `None` when neither the project nor a dropped run knows `script`.
+priv fn script_desk_row(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld, script: u64)
+    -> Option<freemix.protocol.ScriptDeskRow> {
+    let at = show.script_index(script)
+    let out = freemix.protocol.ScriptDeskRow {
+        script, name: "Script ${script}", missing: at.is_none(), run: script_playout_status(show, script, show.current_frame),
+        verbs: [], needs_edit: false, needs_audio: false,
+    }
+    if at is .Some(i) {
+        out.name = title_label(show.scripts[i].name, out.name)
+        match freemix.script.parse(show.scripts[i].source) {
+            .Ok(program) => {
+                let needs = freemix.auth.PermissionSet.empty()
+                for verb in program.verbs() {
+                    out.verbs.push(verb.word())
+                    needs = needs.union(shortcut_verb_action(verb).required_permissions())
+                }
+                out.needs_edit = needs.contains(.EditProject)
+                out.needs_audio = needs.contains(.ControlAudio)
+            },
+            .Err(why) => out.syntax = .Some(freemix.protocol.ScriptDeskPlace {
+                line: std.num.max(why.at.line, 1u32), column: std.num.max(why.at.column, 1u32) }),
+        }
+    }
+    if script_desk_held(show, held, script) is .Some(run) {
+        out.held = .Some(freemix.protocol.ScriptDeskHeld {
+            line: std.num.max(run.line, 1u32), waits: run.row.waits, wait_frames: run.row.wait, frames_left: run.row.left,
+            actions_used: run.row.actions, public_only: run.row.public_only,
+        })
+    } else if !(show.script_runs.any { row => row.script == script }) {
+        for note in held.refused { if note.script == script { out.issue = .Some(note.issue.token()) } }
+    }
+    if out.missing && out.issue.is_none() { return .None }
+    .Some(out)
+}
+
+priv fn script_desk_rows(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld) -> Vec<freemix.protocol.ScriptDeskRow> {
+    let ids: Vec<u64> = []
+    for script in show.scripts { ids.push(script.script) }
+    for note in held.refused { if !ids.contains(note.script) { ids.push(note.script) } }
+    let out: Vec<freemix.protocol.ScriptDeskRow> = []
+    for id in ids {
+        if out.len() >= freemix.protocol.MAX_SCRIPT_DESK_ROWS { break }
+        if script_desk_row(show, held, id) is .Some(row) { out.push(row.clone()) }
+    }
+    out
+}
+
+/// The whole text and every variable, in pages that fit one message each. A
+/// project file can hold a longer source than a script may have.
+priv fn script_desk_pages(source: str, variables: Vec<freemix.model.ScriptResumeVariable>) -> Vec<freemix.protocol.ScriptDeskText> {
+    let pages: Vec<freemix.protocol.ScriptDeskText> = []
+    let at: u64 = 0
+    while pages.is_empty() || at < source.len() {
+        let end = std.num.min(at + freemix.protocol.SCRIPT_DESK_SOURCE_PAGE, source.len())
+        while !source.is_char_boundary(end) { end -= 1 }
+        pages.push(freemix.protocol.ScriptDeskText { source: source[at..end].clone(), variables: [] })
+        at = end
+    }
+    let used = std.json.encode(pages[pages.len() - 1].source).len()
+    for saved in variables {
+        let value: freemix.protocol.ScriptDeskValue = match saved.value {
+            .Number { value } => .Number { value },
+            .Flag { value } => .Flag { value },
+            .Text { value } => .Text { value: value.clone() },
+        }
+        let shown = freemix.protocol.ScriptDeskVariable { name: saved.name.clone(), value }
+        let cost = std.json.encode(shown).len() + 1
+        if used + cost > freemix.protocol.SCRIPT_DESK_PAGE_BYTES {
+            pages.push(freemix.protocol.ScriptDeskText { source: "", variables: [] })
+            used = 0
+        }
+        let last = pages.len() - 1
+        pages[last].variables.push(shown)
+        used += cost
+    }
+    pages
+}
+
+/// Answers from one consistent show and its held runs. `None` when this
+/// caller may not ask, or the request is invalid.
+pub fn script_desk_reply(show: freemix.engine.ShowState, held: freemix.engine.ScriptHeld, server: freemix.protocol.ServerIdentity,
+    revision: u64, caller: freemix.ingress.CallerContext, request: freemix.protocol.ScriptDeskRequest)
+    -> Option<freemix.protocol.ScriptDeskMessage> {
+    if !freemix.protocol.script_desk_allows(caller.role, caller.web) || (try request.validate()).is_err() { return .None }
+    let reply: freemix.protocol.ScriptDeskReply = match request.script {
+        .None => .List { rows: script_desk_rows(show, held) },
+        .Some(script) => match script_desk_row(show, held, script) {
+            .None => .Unknown { script },
+            .Some(row) => {
+                let run = script_desk_held(show, held, script)
+                let detail = freemix.protocol.ScriptDeskDetail { row, page: 0, pages: 1, text: .None,
+                    ticket: if run is .Some(found) { .Some(found.ticket.clone()) } else { .None } }
+                if freemix.protocol.script_desk_reads_text(caller.role, caller.web) && show.script_index(script) is .Some(at) {
+                    let pages = script_desk_pages(show.scripts[at].source,
+                        if run is .Some(found) { found.row.variables.clone() } else { [] })
+                    let page = std.num.min(request.page.to_u64(), pages.len() - 1)
+                    detail.page = page.to_u32()
+                    detail.pages = pages.len().to_u32()
+                    detail.text = .Some(pages[page].clone())
+                }
+                .Detail { detail }
+            },
+        },
+    }
+    let msg = freemix.protocol.ScriptDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision,
+        frame: show.current_frame, reply }
+    if (try msg.validate()).is_err() || !msg.safe_for(caller.role, caller.web) { return .None }
+    .Some(msg)
+}

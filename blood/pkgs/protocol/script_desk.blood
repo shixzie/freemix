@@ -1,0 +1,246 @@
+namespace freemix.protocol
+
+// The scripting desk and the runs a restart left held (RC-011). Script text
+// and variables go only to native Graphics and Admin sessions. A native
+// Operator sees how runs stand and what they need. Nobody else, and no
+// browser, gets any answer.
+
+/// Largest encoded answer. It leaves room for the wire tag in one line.
+pub const MAX_SCRIPT_DESK_BYTES: u64 = 60 * 1024
+/// Raw source bytes in one page, and encoded bytes of source and variables.
+/// Even six bytes for each source byte stay below the second.
+pub const SCRIPT_DESK_SOURCE_PAGE: u64 = 6 * 1024
+pub const SCRIPT_DESK_PAGE_BYTES: u64 = 40 * 1024
+pub const MAX_SCRIPT_DESK_PAGES: u32 = 32
+/// Every script, and as many saved runs whose script is gone.
+pub const MAX_SCRIPT_DESK_ROWS: u64 = 32
+pub const MAX_SCRIPT_DESK_VERBS: u64 = 32
+pub const MAX_SCRIPT_DESK_VARIABLES: u64 = 32
+pub const MAX_SCRIPT_TICKET_BYTES: u64 = 128
+pub const MAX_SCRIPT_DESK_TOKEN_BYTES: u64 = 32
+
+// -------------------------------- recovery --------------------------------
+
+/// `ticket` comes from the detail of the held run that the operator read.
+@derive(Eq, Show, std.Json)
+pub enum ScriptRecovery {
+    Resume { script: u64, ticket: str }
+    /// Gives the run up without running anything more of it.
+    Discard { script: u64, ticket: str }
+}
+
+pub fn ScriptRecovery.token(op: ScriptRecovery) -> str {
+    match op { .Resume { .. } => "script_resume", .Discard { .. } => "script_discard" }
+}
+
+pub fn ScriptRecovery.script(op: ScriptRecovery) -> u64 {
+    match op { .Resume { script, .. } | .Discard { script, .. } => script }
+}
+
+priv fn bad_script_desk(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid script desk message" }
+}
+
+priv fn script_desk_ticket(text: str) -> bool { text.len() <= MAX_SCRIPT_TICKET_BYTES && ascii_graphic(text) }
+
+pub fn ScriptRecovery.validate(op: ScriptRecovery) fails { WireError } {
+    let ticket = match op { .Resume { ticket, .. } | .Discard { ticket, .. } => ticket.clone() }
+    if op.script() == 0 { fail bad_script_desk("script") }
+    if !script_desk_ticket(ticket) { fail bad_script_desk("ticket") }
+}
+
+// --------------------------------- request --------------------------------
+
+/// Whether this session may ask at all.
+pub fn script_desk_allows(role: Role, web: bool) -> bool { !web && role is .Graphics | .Admin | .Operator }
+
+/// Whether it may also read script text and variables.
+pub fn script_desk_reads_text(role: Role, web: bool) -> bool { !web && role is .Graphics | .Admin }
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptDeskRequest {
+    pub request_id: str
+    /// One script in detail. Without it, a row for each.
+    pub script: Option<u64> = .None
+    /// Page of the detail, counted from 0. One past the end gives the last.
+    pub page: u32 = 0
+}
+
+pub fn ScriptDeskRequest.validate(req: ScriptDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.script == .Some(0) { fail bad_script_desk("script") }
+    if req.page >= MAX_SCRIPT_DESK_PAGES || (req.script.is_none() && req.page != 0) { fail bad_script_desk("page") }
+}
+
+// ---------------------------------- reply ---------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScriptDeskPlace { pub line: u32, pub column: u32 }
+
+/// A run that a restart stopped at a `wait`. No time passes for it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct ScriptDeskHeld {
+    /// Line of the `wait`.
+    pub line: u32
+    pub waits: u32
+    pub wait_frames: u32
+    pub frames_left: u32
+    pub actions_used: u32
+    /// Title fields hidden from browsers do not exist for it.
+    pub public_only: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptDeskRow {
+    pub script: u64
+    pub name: str
+    /// Only a saved run names it. The project has no such script.
+    pub missing: bool = false
+    pub run: ScriptRunStatus
+    pub held: Option<ScriptDeskHeld> = .None
+    /// Why the run in the project file was dropped on opening, such as
+    /// `script_changed`.
+    pub issue: Option<str> = .None
+    /// Where the saved text stops being a script. It cannot run then.
+    pub syntax: Option<ScriptDeskPlace> = .None
+    /// Every verb in any branch.
+    pub verbs: Vec<str>
+    /// What running or resuming takes besides the Transition permission. For
+    /// display; the authority checks again.
+    pub needs_edit: bool
+    pub needs_audio: bool
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScriptDeskValue {
+    Number { value: i64 }
+    Flag { value: bool }
+    Text { value: str }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptDeskVariable { pub name: str, pub value: ScriptDeskValue }
+
+/// One page. Join the sources of all pages, and the variables, in order.
+@derive(Eq, Show, std.Json)
+pub struct ScriptDeskText {
+    pub source: str
+    /// Of the held run. They come from the project file, so check them like
+    /// the source before resuming.
+    pub variables: Vec<ScriptDeskVariable>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptDeskDetail {
+    pub row: ScriptDeskRow
+    /// Set exactly when a run is held.
+    pub ticket: Option<str>
+    pub page: u32
+    pub pages: u32
+    /// Absent for an Operator and for a missing script.
+    pub text: Option<ScriptDeskText>
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ScriptDeskReply {
+    /// Has no tickets: read a run in detail before resuming it.
+    List { rows: Vec<ScriptDeskRow> }
+    Detail { detail: ScriptDeskDetail }
+    Unknown { script: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScriptDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    /// Start again when it changes between pages.
+    pub revision: u64
+    /// The show frame this describes. Count waiting runs down from it.
+    pub frame: u64
+    pub reply: ScriptDeskReply
+}
+
+/// Whether the answer may go to this session. Check again on sending: the
+/// role may have changed since the answer was made.
+pub fn ScriptDeskMessage.safe_for(msg: ScriptDeskMessage, role: Role, web: bool) -> bool {
+    if !script_desk_allows(role, web) { return false }
+    if msg.reply is .Detail { detail } && detail.text.is_some() { return script_desk_reads_text(role, web) }
+    true
+}
+
+pub fn ScriptDeskMessage.next_page(msg: ScriptDeskMessage) -> Option<u32> {
+    if msg.reply is .Detail { detail } && detail.page < detail.pages && detail.page + 1 < detail.pages {
+        return .Some(detail.page + 1)
+    }
+    .None
+}
+
+// ------------------------------- validation -------------------------------
+
+priv fn script_desk_token(text: str) -> bool {
+    if text.is_empty() || text.len() > MAX_SCRIPT_DESK_TOKEN_BYTES { return false }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(b >= 'a' && b <= 'z') && b != '_' { return false }
+    }
+    true
+}
+
+pub fn ScriptDeskRow.validate(row: ScriptDeskRow) fails { WireError } {
+    if row.script == 0 { fail bad_script_desk("script") }
+    if !valid_label(row.name, MAX_SCRIPT_NAME_BYTES) { fail bad_script_desk("name") }
+    match row.run {
+        .Idle => {},
+        .Waiting { run, line, .. } => if run == 0 || line == 0 { fail bad_script_desk("run") },
+        .Faulted { run, line, column, .. } => if run == 0 || line == 0 || column == 0 { fail bad_script_desk("run") },
+    }
+    if row.held is .Some(h) {
+        if h.line == 0 || h.waits == 0 || h.frames_left > h.wait_frames { fail bad_script_desk("held") }
+        // A script has one run, and a held one is known to parse.
+        if !(row.run is .Idle) || row.issue.is_some() || row.syntax.is_some() { fail bad_script_desk("held") }
+    }
+    if row.issue is .Some(token) && !script_desk_token(token) { fail bad_script_desk("issue") }
+    if row.syntax is .Some(at) && (at.line == 0 || at.column == 0) { fail bad_script_desk("syntax") }
+    if row.missing && (row.issue.is_none() || row.syntax.is_some() || !row.verbs.is_empty()) { fail bad_script_desk("missing") }
+    if row.verbs.len() > MAX_SCRIPT_DESK_VERBS {
+        fail WireError.TooManyItems { field: "verbs", count: row.verbs.len(), maximum: MAX_SCRIPT_DESK_VERBS }
+    }
+    for verb in row.verbs { if !script_desk_token(verb) { fail bad_script_desk("verbs") } }
+}
+
+pub fn ScriptDeskDetail.validate(detail: ScriptDeskDetail) fails { WireError } {
+    detail.row.validate()?
+    if detail.ticket.is_some() != detail.row.held.is_some() { fail bad_script_desk("ticket") }
+    if detail.ticket is .Some(ticket) && !script_desk_ticket(ticket) { fail bad_script_desk("ticket") }
+    if detail.page >= detail.pages || detail.pages > MAX_SCRIPT_DESK_PAGES { fail bad_script_desk("page") }
+    let .Some(text) = detail.text else {
+        if detail.pages != 1 { fail bad_script_desk("page") }
+        return
+    }
+    if detail.row.missing || text.source.len() > SCRIPT_DESK_SOURCE_PAGE { fail bad_script_desk("source") }
+    if text.variables.len() > MAX_SCRIPT_DESK_VARIABLES || (detail.row.held.is_none() && !text.variables.is_empty()) {
+        fail bad_script_desk("variables")
+    }
+    for variable in text.variables { if variable.name.is_empty() { fail bad_script_desk("variables") } }
+}
+
+pub fn ScriptDeskMessage.validate(msg: ScriptDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .List { rows } => {
+            if rows.len() > MAX_SCRIPT_DESK_ROWS {
+                fail WireError.TooManyItems { field: "rows", count: rows.len(), maximum: MAX_SCRIPT_DESK_ROWS }
+            }
+            for i in 0..rows.len() {
+                rows[i].validate()?
+                for j in 0..i { if rows[j].script == rows[i].script { fail bad_script_desk("script") } }
+            }
+        },
+        .Detail { detail } => detail.validate()?,
+        .Unknown { script } => if script == 0 { fail bad_script_desk("script") },
+    }
+    let bytes = std.json.encode(msg).len()
+    if bytes > MAX_SCRIPT_DESK_BYTES {
+        fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_SCRIPT_DESK_BYTES }
+    }
+}

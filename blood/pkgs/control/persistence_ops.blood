@@ -144,6 +144,7 @@ pub fn recover_control_core(
     }
     ControlCore {
         engine
+        script_held: freemix.engine.hold_saved_scripts(realized, script_opening(config.server, recovered.last_revision, config.now_ms))
         runtime: freemix.engine.EngineRuntime.new()
         server: config.server.clone()
         project_template: recovered.project.clone()
@@ -264,7 +265,7 @@ pub fn save_control_project(
     if cue_save_refusal(freemix.engine.authority_show_view(core.engine)) is .Some(refusal) {
         fail freemix.ingress.AuthorityError.Unavailable { detail: refusal.message.clone() }
     }
-    let project = project_from_show(core.project_template, freemix.engine.authority_show_view(core.engine))
+    let project = authority_project(core, freemix.engine.authority_show_view(core.engine))
     let digest = freemix.persistence.project_digest(project) catch { e => fail authority_error_from_persistence(e) }
     try {
         if core.journal_sequence > 0 {
@@ -320,7 +321,7 @@ pub fn autosave_control(
     if cue_save_refusal(freemix.engine.authority_show_view(core.engine)) is .Some(refusal) {
         fail freemix.ingress.AuthorityError.Unavailable { detail: refusal.message.clone() }
     }
-    let project = project_from_show(core.project_template, freemix.engine.authority_show_view(core.engine))
+    let project = authority_project(core, freemix.engine.authority_show_view(core.engine))
     let retain = if core.autosave_retain < 1 { 1 } else { core.autosave_retain }
     let written = try {
         freemix.persistence.ProjectPersistence.write_autosave(root.clone(), project, retain)?

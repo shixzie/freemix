@@ -128,7 +128,7 @@ priv fn run_with_access(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
-    std.tasks.Tasks, freemix.process.Processes,
+    std.tasks.Tasks, freemix.process.Processes, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
@@ -160,7 +160,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    std.tasks.Tasks, freemix.process.Processes,
+    std.tasks.Tasks, freemix.process.Processes, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
     std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
@@ -178,6 +178,52 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
         }
     }
     defer std.sys.Fs.close_quiet(move writer)
+    let .Some(path) = options.data_feeds else {
+        provide { DataFeeds.Off } { return serve_locked(options, delivery) }
+    }
+    let launch = load_data_feeds(path, options.bundle, options.keys) catch {
+        error => {
+            std.sys.Stdio.eprintln("freemixd: data feeds: ${error.message()}")
+            return 1
+        }
+    }
+    let .Some(run) = new_desk_run() else {
+        std.sys.Stdio.eprintln("freemixd: cannot establish a fresh data feed identity")
+        return 1
+    }
+    launch.run = run
+    provide { DataFeeds.Live(launch) } {
+        let wall = std.sys.Clock.wall().ns
+        if wall <= 0 {
+            std.sys.Stdio.eprintln("freemixd: data feeds require a valid wall clock")
+            return 1
+        }
+        DataFeeds.open_pushes((wall / 1_000_000).to_u64())
+        scope {
+            let desk = fork { feed_desk_worker(launch) }
+            let first = fork { feed_reader_worker(launch) }
+            let second = fork { feed_reader_worker(launch) }
+            let status = serve_locked(options, delivery)
+            DataFeeds.close()
+            let ended = std.tasks.Task.join(move desk).is_ok()
+            let read_one = std.tasks.Task.join(move first).is_ok()
+            let read_two = std.tasks.Task.join(move second).is_ok()
+            if !ended || !read_one || !read_two {
+                std.sys.Stdio.eprintln("freemixd: data feed worker failed")
+                status = 1
+            }
+            status
+        }
+    }
+}
+
+priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
+    std.tasks.Tasks, freemix.process.Processes, DataFeeds,
+    std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
+    std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
+    std.sys.Env, std.sys.FsSys, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks,
+    freemix.web_access.WebAccess, freemix.discovery.Discovery, PictureRenderer, freemix.presenter.Presenter, DisplayProbe,
+} {
     let import_files = grant_files(options.import_files) catch {
         fault => {
             std.sys.Stdio.eprintln("freemixd: could not grant a requested media file: ${std.text.show(fault)}")
@@ -278,7 +324,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
     }
     let iso_run: u64 = 0
     if !options.iso.grants.is_empty() {
-        let .Some(run) = new_iso_run() else {
+        let .Some(run) = new_desk_run() else {
             std.sys.Stdio.eprintln("freemixd: cannot establish an ISO run identity")
             return 1
         }
@@ -303,6 +349,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
     track_displays(mut initial, options, core.project_template, displays)
     initial.iso.run = iso_run
     initial.replay = move session
+    if DataFeeds.enabled() { bind_feed_titles(core) }
     provide { freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory, InputQueue.Live, TimedImageQueue.Live,
         TitlePreviewQueue.Live } {
         if recording is .Some(c) {
@@ -342,8 +389,8 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool, files: Vec<ImportFile>)
     -> Result<(), str> needs {
         std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
-        std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, TitlePreviewQueue, freemix.live_sink.VolumeSys,
-        freemix.server.IsoHost, freemix.server.TitlePreviewHost,
+        std.sys.Process, std.sys.Env, InputQueue, TimedImageQueue, TitlePreviewQueue, DataFeeds, freemix.live_sink.VolumeSys,
+        freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
     } {
@@ -382,7 +429,7 @@ priv fn run_reactor(options: DaemonRuntimeOptions, server: freemix.protocol.Serv
 priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
-        ProgressQueue, freemix.server.ImportHost, freemix.server.IsoHost, freemix.server.TitlePreviewHost,
+        ProgressQueue, DataFeeds, freemix.server.ImportHost, freemix.server.IsoHost, freemix.server.TitlePreviewHost, freemix.server.ProductionHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
@@ -399,7 +446,8 @@ priv fn serve_sessions(options: DaemonRuntimeOptions, server: freemix.protocol.S
 priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.ServerIdentity,
     timebase: timeline.Timebase, gateway: Gateway, delivery: Delivery, displays: bool)
     -> Result<(), str> needs {
-        ProgressQueue, freemix.server.ImportHost, SecureSockets, freemix.server.IsoHost, freemix.server.TitlePreviewHost,
+        ProgressQueue, DataFeeds, freemix.server.ImportHost, SecureSockets, freemix.server.IsoHost, freemix.server.TitlePreviewHost,
+        freemix.server.ProductionHost,
         std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
         freemix.web_access.WebAccess, freemix.discovery.Discovery, freemix.presenter.Presenter,
         freemix.ingress.Authority, freemix.ingress.Editors, DaemonMaintenance, freemix.server.MultiviewHost, freemix.server.ReplayHost,
@@ -432,7 +480,7 @@ priv fn serve_listeners(options: DaemonRuntimeOptions, server: freemix.protocol.
                 provide { freemix.web_access.PairingApi, SessionTicker(server) } {
                     provide { OscTicker, MonitorRoutes, DiscoveryTicker(gateway.reach, gateway.advertised_host) } {
                         provide { freemix.gateway.PairedBrowser, DisplayTicker(displays) } {
-                            provide { WebBoundary(gateway, options.port) } {
+                            provide { DataPush, WebBoundary(gateway, options.port) } {
                                 provide { http.Exchange.FromApp, ControlUpgrade(gateway.hosts, options.port, gateway.reach.tls()),
                                     http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
                                     serve_web(options, gateway, watcher)?

@@ -145,8 +145,9 @@ pub struct ControlCore {
     priv native_inputs: Option<Vec<freemix.types.InputId>> = .None
     priv playlist_retry: Option<PlaylistRetry> = .None
     priv cue_retries: CueClockRetries = CueClockRetries {}
-    /// What each active script run may do. A restart ends all runs.
+    /// Grants never survive a restart. Held runs require a fresh decision.
     priv script_grants: freemix.engine.ScriptGrants = freemix.engine.ScriptGrants {}
+    priv script_held: freemix.engine.ScriptHeld = freemix.engine.ScriptHeld {}
     pub runtime: freemix.engine.EngineRuntime
     pub server: freemix.protocol.ServerIdentity
     pub project_template: freemix.model.Project
@@ -186,6 +187,7 @@ pub fn ControlCore.new(
     }
     ControlCore {
         engine,
+        script_held: freemix.engine.hold_saved_scripts(template, script_opening(config.server, 0, config.now_ms)),
         runtime: freemix.engine.EngineRuntime.new(),
         server: config.server.clone(),
         project_template: template.clone(),
