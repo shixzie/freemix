@@ -654,6 +654,7 @@ pub enum EngineCommand {
     MediaConfigure { input: freemix.types.InputId, config: freemix.playback.MediaSourceConfig }
     MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
     SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
+    SetLiveLan { config: freemix.model.LiveLanConfig }
     ReplayControl { operation: ReplayOperation }
     ControlClock { name: str, operation: ClockOperation }
 
@@ -705,6 +706,7 @@ pub enum EngineEvent {
     MediaStateChanged { input: freemix.types.InputId, state: str }
     MediaListItemChanged { input: freemix.types.InputId, item: u32 }
     MediaSettingsChanged { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
+    LiveLanChanged
     ReplayChanged
     ClockChanged { name: str }
     CueListSet { list: u64 }
@@ -796,6 +798,8 @@ pub struct ShowState {
     /// Saved requests awaiting a startup policy and an explicit publisher grant.
     /// The switcher must never run an unarmed destination.
     pub deferred_streams: Vec<u64> = []
+    pub output_ids: Vec<freemix.types.OutputId> = []
+    pub live_lan: freemix.model.LiveLanConfig = freemix.model.default_live_lan()
     pub project_locked: bool
     pub history: ShowHistory
     pub current_frame: u64

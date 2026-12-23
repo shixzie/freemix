@@ -24,6 +24,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .SetInputLifecycle { .. }
         | .SetInputVideoDelay { .. }
         | .SetMediaPlayback { .. }
+        | .SetLiveLan { .. }
         | .AddSceneLayer { .. }
         | .UpdateSceneLayer { .. }
         | .RemoveSceneLayer { .. }
@@ -181,6 +182,7 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             }),
             .None => .None,
         },
+        .SetLiveLan { .. } => .Some(.SetLiveLan { config: show.live_lan.clone() }),
         .SetMediaPlayback { input, .. } => match show.input_by_id(input) {
             .Some(existing) => match existing.playback {
                 .Some(settings) => .Some(EngineCommand.SetMediaPlayback { input, settings }),

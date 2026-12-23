@@ -695,9 +695,11 @@ pub struct SnapshotMessage {
     pub frozen_inputs: Vec<WireInputId>,
     /// Media inputs still playing with settings older than the saved ones.
     pub media_reload: Vec<WireInputId> = [],
+    pub live_lan: LiveLanEntry = LiveLanEntry {},
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
+    validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
     if msg.transition_elapsed_frames > msg.transition_duration_frames {
         fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
     }
@@ -1056,6 +1058,9 @@ pub enum CommandPayload {
     StopScript { runs: Vec<u64> }
     Media { input: WireInputId, operation: MediaOperation }
     ConfigureMedia { input: WireInputId, patch: MediaSettingsPatch }
+    LiveLanSet { settings: LiveLanSettings }
+    Undo { expected_edit: u64 }
+    Redo { expected_edit: u64 }
 }
 
 pub fn CommandPayload.token(payload: CommandPayload) -> str {
@@ -1084,6 +1089,9 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .StopScript { .. } => "script_stop",
         .Media { .. } => "media",
         .ConfigureMedia { .. } => "media_configure",
+        .LiveLanSet { .. } => "live_lan_set",
+        .Undo { .. } => "undo",
+        .Redo { .. } => "redo",
     }
 }
 
@@ -1117,6 +1125,10 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
     match command.payload {
         .Media { operation, .. } => MediaOperation.validate(operation)?,
         .ConfigureMedia { patch, .. } => MediaSettingsPatch.validate(patch)?,
+        .LiveLanSet { settings } => settings.validate()?,
+        .Undo { expected_edit } | .Redo { expected_edit } => if expected_edit == 0 {
+            fail WireError.InvalidField { field: "expected_edit", value: "0" }
+        },
         .Fade { duration_frames } => if duration_frames == 0 || duration_frames > 3_600 {
             fail WireError.OutOfBounds {
                 field: "duration_frames",
@@ -1237,6 +1249,7 @@ pub enum EventPayload {
     OutputRenamed { output: WireOutputId, name: str }
     RecordingChanged { recorder: WireRecorderSlot, desired_active: bool }
     StreamChanged { target: WireStreamTargetId, desired_running: bool }
+    LiveLanChanged { config: LiveLanEntry }
     ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
     ReelChanged { reel: u64, name: str, total_frames: Option<u64>, error: Option<str> }
     ReelRemoved { reel: u64 }
@@ -1259,6 +1272,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .OutputRenamed { .. } => "output_renamed",
         .RecordingChanged { .. } => "recording_changed",
         .StreamChanged { .. } => "stream_changed",
+        .LiveLanChanged { .. } => "live_lan_changed",
         .ReplayChanged { .. } => "replay_changed",
         .ReelChanged { .. } => "reel_changed",
         .ReelRemoved { .. } => "reel_removed",

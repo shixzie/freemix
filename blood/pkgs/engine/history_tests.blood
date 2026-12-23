@@ -27,6 +27,26 @@ priv fn h_name(show: ShowState, id: freemix.types.InputId) -> str {
     }
 }
 
+test "LiveLAN is a locked project edit with exact inverse and an existing output" {
+    let s = ShowState.demo()
+    let id = freemix.types.OutputId { value: 4 }
+    let config = freemix.model.LiveLanConfig {
+        enabled: true, source: .Some(id), pin: .Some(freemix.model.LiveLanPin { digits: "06745" }),
+    }
+    let cmd = EngineCommand.SetLiveLan { config: config.clone() }
+    let _ = h_refused(s, cmd)
+    s.output_ids = [id]
+    s.project_locked = true
+    let _ = h_refused(s, cmd)
+    s.project_locked = false
+    let on = h_ok(s, cmd)
+    assert on.show.live_lan == config && on.events[0] is .LiveLanChanged
+    assert !std.text.show(on.show.history).contains("06745")
+    let off = h_ok(on.show, .Undo { expected_edit: .Some(1) })
+    assert off.show.live_lan == s.live_lan
+    assert h_ok(off.show, .Redo { expected_edit: .Some(1) }).show.live_lan == config
+}
+
 test "project edit records inverse, undo restores and redo reapplies" {
     let s = ShowState.demo()
     let out = h_ok(s, .RenameInput { input: h_input4(), name: "Wide".clone() })

@@ -1717,19 +1717,53 @@ pub struct LiveLanStatus {
 
 @derive(Eq, Show, std.Json)
 pub struct LiveLanEntry {
-    pub enabled: bool,
-    pub source: LiveLanSource,
-    pub max_viewers: u8,
-    pub has_pin: bool,
+    pub enabled: bool = false,
+    pub source: LiveLanSource = LiveLanSource.Program,
+    pub max_viewers: u8 = DEFAULT_LIVE_LAN_VIEWERS,
+    pub has_pin: bool = false,
 }
 
 pub fn live_lan_pin_is_valid(pin: str) -> bool {
-    let len = pin.len().to_u8()
-    len >= MIN_LIVE_LAN_PIN_DIGITS && len <= MAX_LIVE_LAN_PIN_DIGITS && bytes_in_range(pin, '0', '9')
+    pin.len() >= MIN_LIVE_LAN_PIN_DIGITS.to_u64() && pin.len() <= MAX_LIVE_LAN_PIN_DIGITS.to_u64() && bytes_in_range(pin, '0', '9')
+}
+
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct WireLiveLanPin { pub digits: str }
+
+impl std.Show for WireLiveLanPin {
+    fn show(_pin: Self, mut out: str) { out.push("[redacted]") }
+}
+
+/// Leaving both PIN fields unset preserves a PIN the editor cannot read.
+@derive(Eq, Show, std.Json)
+pub struct LiveLanSettings {
+    pub enabled: bool
+    pub source: LiveLanSource
+    pub max_viewers: u8
+    pub pin: Option<WireLiveLanPin> = .None
+    pub clear_pin: bool = false
+}
+
+pub fn validate_live_lan(source: LiveLanSource, limit: u8) fails { WireError } {
+    if source is .Output(id) && id.value == 0 {
+        fail WireError.InvalidField { field: "source", value: "invalid output" }
+    }
+    if limit < MIN_LIVE_LAN_VIEWERS || limit > MAX_LIVE_LAN_VIEWERS {
+        fail WireError.OutOfBounds { field: "max_viewers", value: limit.to_u64(), maximum: MAX_LIVE_LAN_VIEWERS.to_u64() }
+    }
+}
+
+pub fn LiveLanSettings.validate(settings: LiveLanSettings) fails { WireError } {
+    validate_live_lan(settings.source, settings.max_viewers)?
+    if settings.pin is .Some(pin) && (settings.clear_pin || !live_lan_pin_is_valid(pin.digits)) {
+        fail WireError.InvalidField { field: "pin", value: "invalid PIN or conflicting operation" }
+    }
 }
 
 pub fn live_lan_url_is_valid(url: str) -> bool {
-    url.len() > 0 && url.len() <= MAX_LIVE_LAN_URL_BYTES && ascii_graphic(url)
+    url.len() <= MAX_LIVE_LAN_URL_BYTES && ascii_graphic(url) && url.starts_with("http://") &&
+        url.ends_with("/") && url.len() > 9 && !url.contains("@") && !url.contains("\\")
 }
 
 // ---------------------------------------------------------------------------

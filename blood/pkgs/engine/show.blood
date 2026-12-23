@@ -394,6 +394,8 @@ pub fn from_project(project: freemix.model.Project) -> ShowState fails { EngineL
         clocks: []
         recording_desired: project.recording_desired.clone()
         deferred_streams
+        output_ids: project.output_ids()
+        live_lan: project.live_lan.clone()
         project_locked: project.locked
         history: ShowHistory.empty()
         current_frame: 0

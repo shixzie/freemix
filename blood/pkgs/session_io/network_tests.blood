@@ -114,6 +114,36 @@ test "bearer before handshake, role ceiling, command fan-out and resume over rea
     }
 }
 
+test "LiveLAN status replaces pending samples and never precedes the handshake" {
+    let config = Config { ports: Ports { control: .Some(0) } }
+    provide {
+        std.sys.Net.Live, std.sys.MemFs, freemix.control.ControlMemoryRig,
+        freemix.api.TokenAuthenticator.Memory(bindings()), BearerRoles,
+        freemix.server.SessionServer.Memory, SessionIo.Live(config),
+    } {
+        let _ = freemix.server.SessionServer.mark_ready()?
+        let ports = SessionIo.open()?
+        defer SessionIo.close()
+        let viewer = std.sys.Net.connect(std.sys.SocketAddr.localhost(ports.control ?? 0), .None)?
+        defer std.sys.Net.close_quiet(move viewer)
+        send_text(viewer, "Bearer viewer\n")?
+        for _ in 0..32 { let _ = SessionIo.poll_once(0) }
+        let sample = freemix.protocol.LiveLanStatus { state: .Unavailable, url: "", viewers: 0, egress_kbps: 0 }
+        SessionIo.publish_status(.LiveLanStatus(sample.clone()), 1)
+        send_text(viewer, hello(.None)?)?
+        let first = collect(viewer, 2, 2)?
+        assert first.len() == 2 && freemix.protocol.decode_server_line(first[0])? is .HandshakeResponse(_)
+        SessionIo.publish_status(.LiveLanStatus(sample.clone()), 3)
+        sample.state = .Live
+        sample.url = "http://127.0.0.1:1234/"
+        sample.viewers = 1
+        SessionIo.publish_status(.LiveLanStatus(sample.clone()), 4)
+        SessionIo.publish_status(.Snapshot(freemix.ingress.Authority.snapshot()?), 4)
+        let records = collect(viewer, 5, 1)?
+        assert records.len() == 1 && freemix.protocol.decode_server_line(records[0])? == .LiveLanStatus(sample)
+    }
+}
+
 test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes and releases EOF" {
     let config = Config { ports: Ports { control: .Some(0) }, max_connections: 1, max_pending_bytes: 16 }
     provide {

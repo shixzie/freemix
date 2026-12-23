@@ -354,7 +354,12 @@ pub fn control_submit_at(
                     }
                     match core.bundle_root.clone() {
                         .Some(root) => {
-                            let payload_json = std.json.encode(cmd.payload.clone())
+                            // Recovery uses the project delta, which already contains
+                            // the private setting. Do not duplicate PINs in the audit payload.
+                            let payload_json = match cmd.payload {
+                                .LiveLanSet { .. } => std.json.encode(public_live_lan(draft_show.live_lan)),
+                                _ => std.json.encode(cmd.payload.clone()),
+                            }
                             let base_revision = new_revision - 1
                             let draft_project = project_from_show(core.project_template, draft_show)
                             let mutation = try {

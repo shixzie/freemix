@@ -1,5 +1,15 @@
 namespace freemix.control
 
+priv fn public_live_lan(config: freemix.model.LiveLanConfig) -> freemix.protocol.LiveLanEntry {
+    freemix.protocol.LiveLanEntry {
+        enabled: config.enabled, max_viewers: config.max_viewers.to_u8(), has_pin: config.pin is .Some(_),
+        source: match config.source {
+            .Some(id) => .Output(freemix.protocol.WireOutputId { value: id.value }),
+            .None => .Program,
+        },
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ShowState -> protocol SnapshotMessage / desired-switcher projections.
 // ---------------------------------------------------------------------------
@@ -476,5 +486,6 @@ pub fn snapshot_from_show(
         paged_states: 0u16
         frozen_inputs: sorted_wire_input_values(frozen_values)
         media_reload: sorted_wire_ids_ascending(show.media_reload_inputs())
+        live_lan: public_live_lan(show.live_lan)
     }
 }

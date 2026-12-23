@@ -172,7 +172,8 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
             validate_monitor_frame(msg.width, msg.height, msg.part, msg.parts, msg.data.len())?
         },
         .LiveLanStatus(status) => {
-            if status.url.len() > MAX_LIVE_LAN_URL_BYTES || !no_control_bytes(status.url) || !(status.state is .Off) && live_lan_url_is_valid(status.url) == false {
+            if (status.url.is_empty() && status.state == .Live) ||
+                (!status.url.is_empty() && !live_lan_url_is_valid(status.url)) {
                 fail WireError.InvalidField { field: "url", value: status.url.clone() }
             }
             if status.viewers > MAX_LIVE_LAN_VIEWERS {

@@ -422,6 +422,12 @@ pub fn Replica.apply_event(
                 })
             }
         }
+        .LiveLanChanged { config } => {
+            if (try freemix.protocol.validate_live_lan(config.source, config.max_viewers)).is_err() {
+                fail ClientError.InvalidEvent { reason: "invalid LiveLAN settings" }
+            }
+            snapshot.live_lan = config.clone()
+        }
         .ReplayChanged { input, operation, frame } => {
             replica.last_replay_operation = Option.Some(operation)
             replica.last_replay_frame = frame

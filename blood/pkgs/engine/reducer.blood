@@ -356,6 +356,8 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.clocks = source.clocks.clone()
     target.recording_desired = source.recording_desired.clone()
     target.deferred_streams = source.deferred_streams.clone()
+    target.output_ids = source.output_ids.clone()
+    target.live_lan = source.live_lan.clone()
     target.project_locked = source.project_locked
     target.history = source.history.clone()
     target.current_frame = source.current_frame
@@ -1113,6 +1115,20 @@ fn apply_command_body(
         }
         .SetMediaPlayback { input, settings } => {
             apply_media_settings(mut show, input, settings, mut events)?
+            .Ok(.None)
+        }
+        .SetLiveLan { config } => {
+            if config.max_viewers == 0 || config.max_viewers > 32 {
+                return .Err(reject_invalid("max_viewers", "invalid_limit", "LiveLAN requires 1 to 32 viewers"))
+            }
+            if config.pin is .Some(pin) && !pin.valid() {
+                return .Err(reject_invalid("pin", "invalid_pin", "LiveLAN requires 4 to 12 digits"))
+            }
+            if config.source is .Some(id) && !show.output_ids.contains(id) {
+                return .Err(reject_invalid("source", "unknown_output", "LiveLAN output does not exist"))
+            }
+            show.live_lan = config.clone()
+            events.push(.LiveLanChanged)
             .Ok(.None)
         }
         .ReplayControl { operation } => {

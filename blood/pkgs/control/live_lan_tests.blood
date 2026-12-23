@@ -1,0 +1,46 @@
+namespace freemix.control
+
+test "LiveLAN changes replay once, redact events and recover the private PIN" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "lan.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let editor = pc_caller(.Graphics)
+        let settings = freemix.protocol.LiveLanSettings {
+            enabled: true, source: .Program, max_viewers: 2,
+            pin: .Some(freemix.protocol.WireLiveLanPin { digits: "00987654" }),
+        }
+        let enable = pc_cmd("one", "one", .LiveLanSet { settings: settings.clone() })
+        assert refusal_of(control_submit_at(mut core, pc_caller(.Operator), enable, 1)?) == "forbidden"
+        assert pc_accepted_revision(control_submit_at(mut core, editor, enable, 2)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, editor, enable, 3)?) == 1
+        let view = core.snapshot()
+        assert view.live_lan.enabled && view.live_lan.has_pin && view.edit_history.next_undo == .Some(1)
+        assert !std.json.encode(view).contains("00987654")
+        let page = core.events_page(0, 1)
+        assert page.batches[0].events[0].event_type == "live_lan_changed"
+        assert !std.json.encode(page.batches[0]).contains("00987654")
+        settings.max_viewers = 1
+        settings.pin = .None
+        let change = pc_cmd("two", "two", .LiveLanSet { settings: settings.clone() })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, change, 4)?) == 2
+        assert core.snapshot().live_lan.has_pin
+        settings.clear_pin = true
+        let clear = pc_cmd("three", "three", .LiveLanSet { settings })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, clear, 5)?) == 3
+        assert !core.snapshot().live_lan.has_pin
+        let stale = pc_cmd("stale", "stale", .Undo { expected_edit: 2 })
+        assert control_submit_at(mut core, editor, stale, 6)? is .Rejected { .. }
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: 3 })
+        assert control_submit_at(mut core, pc_caller(.Viewer), undo, 7)? is .Rejected { .. }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, undo, 8)?) == 4
+        assert core.snapshot().edit_history.next_redo == .Some(3)
+        let recovered = recover_control_core(cfg, root)?
+        assert recovered.revision() == 4 && recovered.snapshot().live_lan.max_viewers == 1
+        assert recovered.show().live_lan.pin == .Some(freemix.model.LiveLanPin { digits: "00987654" })
+        let redo = pc_cmd("redo", "redo", .Redo { expected_edit: 3 })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, redo, 9)?) == 5
+        assert !core.snapshot().live_lan.has_pin
+    }
+}

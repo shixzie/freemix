@@ -351,6 +351,29 @@ pub fn command_payload_to_engine_plan(
             .Err(error) => .Err(error),
         },
         .ConfigureMedia { input, patch } => media_settings_plan(input, patch, show),
+        .LiveLanSet { settings } => {
+            if (try settings.validate()).is_err() {
+                return .Err(ControlRefusal.invalid("live_lan", "invalid_settings", "invalid LiveLAN settings"))
+            }
+            let config = freemix.model.LiveLanConfig {
+                enabled: settings.enabled, max_viewers: settings.max_viewers.to_u32(),
+                source: match settings.source {
+                    .Program => .None,
+                    .Output(id) => .Some(freemix.types.OutputId { value: id.value }),
+                },
+                pin: match settings.pin {
+                    .Some(pin) => .Some(freemix.model.LiveLanPin { digits: pin.digits.clone() }),
+                    .None => if settings.clear_pin { .None } else { show.live_lan.pin.clone() },
+                },
+            }
+            .Ok(ControlCommandPlan { commands: [freemix.engine.EngineCommand.SetLiveLan { config }] })
+        }
+        .Undo { expected_edit } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.Undo { expected_edit: .Some(expected_edit) }],
+        }),
+        .Redo { expected_edit } => .Ok(ControlCommandPlan {
+            commands: [freemix.engine.EngineCommand.Redo { expected_edit: .Some(expected_edit) }],
+        }),
         .PageNavigate { .. } => .Err(ControlRefusal.unsupported(
             "operation",
             "paged_unsupported",
@@ -540,7 +563,7 @@ pub fn payload_required_action(
         .RecordStart { .. } | .RecordStop { .. } => freemix.auth.Action.Record,
         .StreamStart { .. } | .StreamStop { .. } => freemix.auth.Action.Stream,
         .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
-        .ConfigureMedia { .. } => freemix.auth.Action.EditProject,
+        .ConfigureMedia { .. } | .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => freemix.auth.Action.ReplayConfigure,

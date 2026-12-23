@@ -51,7 +51,7 @@ fn snapshot_of(lc: freemix.command.Lifecycle<EngineDomain, str>) -> RealizationS
 /// CE domains touched by a command, used to schedule its realization.
 pub fn scheduled_domains(command: EngineCommand) -> Vec<EngineDomain> {
     match command {
-        .StreamStart { .. } | .StreamStop { .. } | .StreamRestart { .. }
+        .StreamStart { .. } | .StreamStop { .. } | .StreamRestart { .. } | .SetLiveLan { .. }
         | .SetStreamArmed { .. } | .AddStream { .. } | .RemoveStream { .. } => [EngineDomain.Stream].to_vec(),
         .RecordStart { .. } | .RecordStop { .. } | .ArmRecorder { .. } => [EngineDomain.Record].to_vec(),
         .SetInputAudioStrip { .. } | .SetStripGain { .. } | .SetStripBalance { .. }

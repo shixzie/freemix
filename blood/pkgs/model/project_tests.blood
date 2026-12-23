@@ -283,6 +283,29 @@ test "default project validates and minimal JSON decodes" {
     assert ValidationReport.count(report) == 0
 }
 
+test "LiveLAN validates PIN digits, source and capacity even when disabled" {
+    let p = sample_project()?
+    p.live_lan = LiveLanConfig {
+        source: .Some(p.outputs[0].id), max_viewers: 32,
+        pin: .Some(LiveLanPin { digits: "001234" }),
+    }
+    assert p.validate().is_valid()
+    assert std.json.decode<Project>(std.json.encode(p))?.live_lan == p.live_lan
+    assert !std.text.show(p.live_lan).contains("001234")
+    for n in [0u32, 33, 64] {
+        p.live_lan.max_viewers = n
+        assert !p.validate().is_valid()
+    }
+    p.live_lan.max_viewers = 1
+    for s in ["", "123", "1234x", "１２３４", "1234567890123"] {
+        p.live_lan.pin = .Some(LiveLanPin { digits: s.clone() })
+        assert !p.validate().is_valid()
+    }
+    p.live_lan.pin = .None
+    p.live_lan.source = .Some(oid(999))
+    assert !p.validate().is_valid()
+}
+
 test "rich project validates and JSON round-trips" {
     let project = sample_project()?
     let report = project.validate()

@@ -46,6 +46,9 @@ pub layer BearerRoles: freemix.server.RolePolicy needs { freemix.api.TokenAuthen
 pub service SessionIo {
     fn open() -> Ports fails { OpenError }
     fn poll_once(now_ms: u64) -> u64
+    /// Volatile status only, for caught-up control sessions. The next poll
+    /// checks revocations before flushing any queued bytes.
+    fn publish_status(message: freemix.protocol.ServerMessage, now_ms: u64)
     fn close()
 }
 
@@ -61,6 +64,21 @@ pub layer SessionIo.Live(config: Config): SessionIo needs {
 
     fn poll_once(now_ms: u64) -> u64 {
         state.with { mut s => poll_all(mut s, config, now_ms) }
+    }
+
+    fn publish_status(message: freemix.protocol.ServerMessage, now_ms: u64) {
+        match message {
+            .LiveLanStatus(_) | .StreamStatus(_) | .RecorderStatus(_) | .ReplayStatus(_) | .ReelStatus(_) => (),
+            _ => return,
+        }
+        state.with { s =>
+            for peer in s.peers {
+                if peer.closing || peer.cursor is .None || !peer.tx.is_empty() { continue }
+                if peer.session is .Some(id) {
+                    let _ = freemix.server.SessionServer.enqueue_message(id, message, now_ms)
+                }
+            }
+        }
     }
 
     fn close() {

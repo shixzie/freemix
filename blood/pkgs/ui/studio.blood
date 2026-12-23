@@ -103,6 +103,8 @@ pub struct StudioModel {
     pub cues: CueListPanel,
     pub recordings: Vec<UiRecordingView>,
     pub streams: Vec<UiStreamView>,
+    pub live_lan: freemix.protocol.LiveLanEntry = freemix.protocol.LiveLanEntry {},
+    pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None,
     pub last_tick_ms: Option<u64>,
 }
 
@@ -361,6 +363,8 @@ fn studio_apply_snapshot(
     next.revision = snapshot.revision
     next.has_view = true
     next.show_name = snapshot.show_name.clone()
+    next.live_lan = snapshot.live_lan.clone()
+    if !snapshot.live_lan.enabled { next.live_lan_status = .None }
     next.inputs = inputs
     next.outputs = outputs
     next.program = input_from_wire(snapshot.desired_program)
@@ -560,6 +564,10 @@ fn studio_apply_event(
             }
             next.recordings = recordings
         }
+        .LiveLanChanged { config } => {
+            next.live_lan = config.clone()
+            next.live_lan_status = .None
+        }
         .StreamChanged { target, desired_running } => {
             let streams: Vec<UiStreamView> = Vec.with_capacity(next.streams.len() + 1)
             let replaced = false
@@ -641,6 +649,11 @@ pub fn apply_server_message(
         }
         .Snapshot(snapshot) => studio_apply_snapshot(model, snapshot, now_ms),
         .Event(event) => studio_apply_event(model, event, now_ms),
+        .LiveLanStatus(status) => {
+            let next = model.clone()
+            next.live_lan_status = .Some(status.clone())
+            UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
+        }
         .RuntimeEvent(runtime) => {
             let next = model.clone()
             let notices: Vec<str> = []
@@ -918,6 +931,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
             let notices: Vec<str> = []
             if status is .Disconnected || status is .Failed || status is .ProtocolMismatch {
                 next.has_view = false
+                next.live_lan_status = .None
                 let (tracker, rolled) = CommandTracker.clear_all(model.tracker.clone())
                 next.tracker = tracker
                 let overlay = next.overlay_panel.clone()

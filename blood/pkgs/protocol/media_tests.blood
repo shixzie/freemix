@@ -7,6 +7,30 @@ priv fn media_command(payload: CommandPayload) -> CommandMessage {
     }
 }
 
+test "LiveLAN wire edits validate before dispatch and never display PIN digits" {
+    let settings = LiveLanSettings {
+        enabled: true, source: .Program, max_viewers: 32, pin: .Some(WireLiveLanPin { digits: "012392" }),
+    }
+    let message = ClientMessage.Command(media_command(.LiveLanSet { settings: settings.clone() }))
+    assert !std.text.show(message).contains("012392")
+    assert decode_client_line(encode_client_line(message)?)? == message
+    settings.clear_pin = true
+    assert (try settings.validate()).is_err()
+    settings.pin = .None
+    settings.validate()?
+    settings.source = .Output(WireOutputId { value: 0 })
+    assert (try settings.validate()).is_err()
+    settings.source = .Program
+    settings.clear_pin = false
+    let huge = ""
+    for _ in 0..260 { huge.push("9") }
+    settings.pin = .Some(WireLiveLanPin { digits: huge })
+    assert (try settings.validate()).is_err()
+    assert (try validate_server_message(.LiveLanStatus(LiveLanStatus {
+        state: .Live, url: "", viewers: 0, egress_kbps: 0,
+    }))).is_err()
+}
+
 test "media: transport and settings commands round-trip and refuse bad bounds" {
     let input = WireInputId { value: 1 }
     let good: Vec<CommandPayload> = [

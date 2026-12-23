@@ -485,8 +485,11 @@ priv fn validate_audio_report(project: Project, mut errors: Vec<ValidationError>
         }
     }
     // LiveLAN viewer limits and source output.
-    if project.live_lan.max_viewers < 1 || project.live_lan.max_viewers > 64 {
+    if project.live_lan.max_viewers < 1 || project.live_lan.max_viewers > 32 {
         errors.push(ValidationError { entity: Option.None, field: "live_lan.max_viewers", kind: ValidationErrorKind.OutOfRange })
+    }
+    if project.live_lan.pin is .Some(pin) && !pin.valid() {
+        errors.push(ValidationError { entity: .None, field: "live_lan.pin", kind: .OutOfRange })
     }
     if project.live_lan.source is .Some(source) {
         if !has_output(project, source) {

@@ -1,19 +1,37 @@
 namespace freemix.model
 
-/// LiveLAN viewer stream configuration (OR-017 simplified).
-@derive(Copy, Eq, Show, std.Json)
+/// Stored in the private project like a stream key. Diagnostics and public
+/// projections must never include the digits, even for a rejected edit.
+@derive(Eq, std.Json)
+@std.Json(transparent)
+pub struct LiveLanPin { pub digits: str }
+
+impl std.Show for LiveLanPin {
+    fn show(_pin: Self, mut out: str) { out.push("[redacted]") }
+}
+
+pub fn LiveLanPin.valid(pin: LiveLanPin) -> bool {
+    if pin.digits.len() < 4 || pin.digits.len() > 12 { return false }
+    let bytes: [u8] = pin.digits
+    for b in bytes { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// None selects Program. A saved request needs a listener grant at runtime.
+@derive(Eq, Show, std.Json)
 pub struct LiveLanConfig {
     pub enabled: bool = false
     pub source: Option<freemix.types.OutputId> = Option.None
-    pub max_viewers: u32 = 16
+    pub max_viewers: u32 = 4
+    pub pin: Option<LiveLanPin> = .None
 }
 
 impl std.Default for LiveLanConfig {
-    fn default() -> Self { LiveLanConfig { enabled: false, source: Option.None, max_viewers: 16 } }
+    fn default() -> Self { LiveLanConfig {} }
 }
 
 pub fn default_live_lan() -> LiveLanConfig {
-    LiveLanConfig { enabled: false, source: Option.None, max_viewers: 16 }
+    LiveLanConfig {}
 }
 
 pub fn default_settings() -> ProjectSettings {
