@@ -178,6 +178,8 @@ priv fn open_stinger(show: freemix.engine.ShowState, feeds: [Feed], clip: Stinge
 /// Stage at most one additional FFmpeg reader at a time. There is no
 /// synchronous probe, seek, wait or decode in the frame callback.
 priv fn reconcile_stingers(mut live: MediaState, show: freemix.engine.ShowState) needs { freemix.live_source.Sources, std.sys.Fs } {
+    // `reconcile_sting_images` follows and cannot see the roster.
+    live.sting_images.refused = refused_sting_images(live, show)
     let i = 0u64
     while i < live.stingers.loads.len() {
         let input = live.stingers.loads[i].input

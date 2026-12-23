@@ -32,6 +32,8 @@ priv struct StingImages {
     loads: Vec<StingImageLoad> = []
     leaving: Vec<StingLeaving> = []
     next: u64 = 0
+    /// What `refused_sting_images` found this frame.
+    refused: Vec<InputTicket> = []
 }
 
 /// A finished clip on its way to the picture cache. Answer with `finish_sting_image`.
@@ -48,6 +50,22 @@ priv fn sting_image_source(show: freemix.engine.ShowState, named: freemix.types.
     if show.inputs[i].lifecycle.closed || !(show.inputs[i].source is .Bars) { return .None }
     if show.inputs[i].saved_kind is .Some(k) && is_timed_image(k) { return .Some((input_ticket(show.inputs[i]), k.clone())) }
     .None
+}
+
+/// Preloaded inputs whose admission is over and gave them no reel. Admission takes ownership and
+/// registers the reel in one step, so an owner without one was refused; an input that is not an
+/// owner yet still waits. Exact tickets, so an earlier refusal never speaks for a newer input.
+priv fn refused_sting_images(live: MediaState, show: freemix.engine.ShowState) -> Vec<InputTicket> {
+    let out: Vec<InputTicket> = []
+    for slot in show.switcher.stingers {
+        let .Some(desc) = slot.descriptor else { continue }
+        if !desc.preload { continue }
+        let .Some(found) = sting_image_source(show, desc.media_input) else { continue }
+        let ticket = found.0
+        if out.contains(ticket) || !live.roster.owners.contains(ticket) { continue }
+        if !(live.images.inputs.any { item => item.ticket == ticket }) { out.push(ticket) }
+    }
+    move out
 }
 
 priv fn sting_image_wanted(show: freemix.engine.ShowState, input: freemix.types.InputId) -> bool {
@@ -118,6 +136,8 @@ priv fn close_sting_images(mut images: StingImages, mut pool: StingerPool, mut v
 }
 
 /// A new explicit preload tries a failed clip once more, as `retry_stinger` does for movies.
+/// If its input was refused, the clip fails again without I/O: only the input's own next
+/// generation is admitted anew.
 priv fn retry_sting_image(mut images: StingImages, mut pool: StingerPool, named: u64) {
     let input = named
     for alias in pool.aliases {
@@ -161,6 +181,12 @@ priv fn reconcile_sting_images(mut images: StingImages, mut pool: StingerPool, m
         pool.generation = pool.generation.wrapping_add(1)
         images.loads.push(StingImageLoad { ticket: found.0, kind: found.1.clone(), rate: show.frame_rate
             report: StingerBuffer { input: found.0.input.value, generation: pool.generation } })
+    }
+    // Said at once, even while another clip loads. The input's own status has the reason.
+    for load in mut images.loads {
+        if load.report.state == "queued" && images.refused.contains(load.ticket) {
+            fail_sting_image(mut load, mut pool, "InputRefused")
+        }
     }
     if !images.leaving.is_empty() || (images.loads.any { load => load.out || load.clip.is_some() }) { return }
     for load in mut images.loads {
