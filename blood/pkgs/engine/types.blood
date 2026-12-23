@@ -655,6 +655,7 @@ pub enum EngineCommand {
     MediaControl { input: freemix.types.InputId, operation: MediaTransportOperation }
     SetMediaPlayback { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     SetLiveLan { config: freemix.model.LiveLanConfig }
+    SetMultiview { slot: u8, definition: Option<freemix.model.MultiviewDefinition> }
     ReplayControl { operation: ReplayOperation }
     ControlClock { name: str, operation: ClockOperation }
 
@@ -707,6 +708,7 @@ pub enum EngineEvent {
     MediaListItemChanged { input: freemix.types.InputId, item: u32 }
     MediaSettingsChanged { input: freemix.types.InputId, settings: freemix.model.MediaPlaybackSettings }
     LiveLanChanged
+    MultiviewChanged { slot: u8 }
     ReplayChanged
     ClockChanged { name: str }
     CueListSet { list: u64 }
@@ -800,6 +802,7 @@ pub struct ShowState {
     pub deferred_streams: Vec<u64> = []
     pub output_ids: Vec<freemix.types.OutputId> = []
     pub live_lan: freemix.model.LiveLanConfig = freemix.model.default_live_lan()
+    pub multiviews: Vec<freemix.model.MultiviewSlot> = []
     pub project_locked: bool
     pub history: ShowHistory
     pub current_frame: u64

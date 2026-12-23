@@ -1,0 +1,57 @@
+namespace freemix.control
+
+priv fn model_cell(source: freemix.protocol.WireMultiviewSource) -> freemix.model.MultiviewSource {
+    match source {
+        .Program => .Program,
+        .Preview => .Preview,
+        .Mix(number) => .Mix(number),
+        .Input(id) => .Input(freemix.types.InputId { value: id.value }),
+    }
+}
+
+priv fn multiview_definition(d: freemix.protocol.WireMultiviewDefinition) -> freemix.model.MultiviewDefinition {
+    freemix.model.MultiviewDefinition {
+        name: d.name.clone(), columns: d.columns, rows: d.rows,
+        sources: d.sources.map { source => model_cell(source) },
+        audio_meters: d.audio_meters.map { source => model_cell(source) },
+        confidence: match d.confidence {
+            .None => .None, .InputsOnly => .InputsOnly,
+            .SingleInput(id) => .SingleInput(freemix.types.InputId { value: id.value }),
+        },
+        confidence_display: if d.confidence_display == .Inline { .Inline } else { .Separate },
+        overlays: freemix.model.MultiviewOverlayFlags {
+            labels: d.overlays.labels, tally: d.overlays.tally, meters: d.overlays.meters, clocks: d.overlays.clocks,
+        },
+    }
+}
+
+priv fn wire_cell(source: freemix.model.MultiviewSource) -> freemix.protocol.WireMultiviewSource {
+    match source {
+        .Program => .Program,
+        .Preview => .Preview,
+        .Mix(number) => .Mix(number),
+        .Input(id) => .Input(snapshot_wire_input(id)),
+    }
+}
+
+pub fn public_multiviews(slots: [freemix.model.MultiviewSlot]) -> Vec<freemix.protocol.WireMultiviewSlot> {
+    let result: Vec<freemix.protocol.WireMultiviewSlot> = []
+    for entry in slots {
+        let d = entry.definition
+        let definition = freemix.protocol.WireMultiviewDefinition {
+            name: d.name.clone(), columns: d.columns, rows: d.rows,
+            sources: d.sources.map { source => wire_cell(source) },
+            audio_meters: d.audio_meters.map { source => wire_cell(source) },
+            confidence: match d.confidence {
+                .None => .None, .InputsOnly => .InputsOnly,
+                .SingleInput(id) => .SingleInput(snapshot_wire_input(id)),
+            },
+            confidence_display: if d.confidence_display == .Inline { .Inline } else { .Separate },
+            overlays: freemix.protocol.WireMultiviewOverlays {
+                labels: d.overlays.labels, tally: d.overlays.tally, meters: d.overlays.meters, clocks: d.overlays.clocks,
+            },
+        }
+        result.push(freemix.protocol.WireMultiviewSlot { slot: entry.slot, definition })
+    }
+    result
+}

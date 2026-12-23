@@ -358,6 +358,7 @@ fn overwrite_show(mut target: ShowState, move source: ShowState) {
     target.deferred_streams = source.deferred_streams.clone()
     target.output_ids = source.output_ids.clone()
     target.live_lan = source.live_lan.clone()
+    target.multiviews = source.multiviews.clone()
     target.project_locked = source.project_locked
     target.history = source.history.clone()
     target.current_frame = source.current_frame
@@ -715,6 +716,11 @@ fn apply_command_body(
         }
         .RemoveInput { input } => {
             let index = require_input_index(show, input)?
+            for entry in show.multiviews {
+                if entry.definition.uses_input(input) {
+                    return .Err(reject_invalid("input", "multiview_reference", "input is used by multiview ${entry.slot}"))
+                }
+            }
             apply_switcher(mut show, freemix.switcher.SwitcherCommand.RemoveInput { input }, mut events)?
             let _ = show.inputs.try_remove(index)
             remove_auxiliary_input_state(mut show, input)
@@ -1115,6 +1121,22 @@ fn apply_command_body(
         }
         .SetMediaPlayback { input, settings } => {
             apply_media_settings(mut show, input, settings, mut events)?
+            .Ok(.None)
+        }
+        .SetMultiview { slot, definition } => {
+            if slot < 1 || slot > freemix.model.MAX_PROJECT_MULTIVIEWS {
+                return .Err(reject_invalid("slot", "invalid_slot", "multiview slot must be 1 or 2"))
+            }
+            if definition is .Some(d) {
+                if (try d.validate()).is_err() {
+                    return .Err(reject_invalid("definition", "invalid_multiview", "invalid grid, confidence view or meter selection"))
+                }
+                for source in d.sources {
+                    if source is .Input(id) { require_input_index(show, id)? }
+                }
+            }
+            show.multiviews = freemix.model.replace_multiview(show.multiviews, slot, definition)
+            events.push(.MultiviewChanged { slot })
             .Ok(.None)
         }
         .SetLiveLan { config } => {

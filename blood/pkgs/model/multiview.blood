@@ -141,20 +141,26 @@ pub fn Project.set_multiview(mut project: Project, slot: u8, definition: Multivi
     for source in definition.sources {
         if source is .Input(id) && project.input_position(id) is .None { fail ModelError.UnknownInput { id: id.value } }
     }
-    let next: Vec<MultiviewSlot> = []
-    for entry in project.multiviews { if entry.slot < slot { next.push(entry.clone()) } }
-    next.push(MultiviewSlot { slot, definition: definition.clone() })
-    for entry in project.multiviews { if entry.slot > slot { next.push(entry.clone()) } }
-    project.multiviews = next
+    project.multiviews = replace_multiview(project.multiviews, slot, .Some(definition.clone()))
 }
 
 /// Clearing an empty slot is a no-op.
 pub fn Project.clear_multiview(mut project: Project, slot: u8) -> () fails { ModelError } {
     if project.locked { fail ModelError.Locked { what: "project" } }
     if slot == 0 || slot > MAX_PROJECT_MULTIVIEWS { fail ModelError.OutOfRange { field: "multiviews.slot" } }
+    project.multiviews = replace_multiview(project.multiviews, slot, .None)
+}
+
+/// Pure ordered replacement after the caller has checked the slot, grid and
+/// input references against the current project or live engine catalogue.
+pub fn replace_multiview(
+    slots: [MultiviewSlot], slot: u8, definition: Option<MultiviewDefinition>,
+) -> Vec<MultiviewSlot> {
     let next: Vec<MultiviewSlot> = []
-    for entry in project.multiviews { if entry.slot != slot { next.push(entry.clone()) } }
-    project.multiviews = next
+    for entry in slots { if entry.slot < slot { next.push(entry.clone()) } }
+    if definition is .Some(d) { next.push(MultiviewSlot { slot, definition: d.clone() }) }
+    for entry in slots { if entry.slot > slot { next.push(entry.clone()) } }
+    next
 }
 
 priv fn validate_multiviews_report(project: Project, mut errors: Vec<ValidationError>) {

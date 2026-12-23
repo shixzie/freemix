@@ -110,6 +110,7 @@ pub struct StudioModel {
     pub stream_status: Option<freemix.protocol.StreamStatusMessage> = .None,
     pub recorder_status: Option<freemix.protocol.RecorderStatusMessage> = .None,
     pub live_lan: freemix.protocol.LiveLanEntry = freemix.protocol.LiveLanEntry {},
+    pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = [],
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None,
     pub last_tick_ms: Option<u64>,
 }
@@ -371,6 +372,7 @@ fn studio_apply_snapshot(
     next.show_name = snapshot.show_name.clone()
     next.engine = .Some(snapshot.engine.clone())
     next.live_lan = snapshot.live_lan.clone()
+    next.multiviews = snapshot.multiviews.clone()
     next.live_lan_status = .None
     next.stream_status = .None
     next.recorder_status = .None
@@ -579,6 +581,9 @@ fn studio_apply_event(
                 recordings.push(UiRecordingView { slot: recorder.value, desired_active })
             }
             next.recordings = recordings
+        }
+        .MultiviewChanged { slots } => {
+            if (try freemix.protocol.validate_multiview_slots(slots)).is_ok() { next.multiviews = slots.clone() }
         }
         .LiveLanChanged { config } => {
             next.live_lan = config.clone()

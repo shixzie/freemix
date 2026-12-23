@@ -422,6 +422,12 @@ pub fn Replica.apply_event(
                 })
             }
         }
+        .MultiviewChanged { slots } => {
+            if (try freemix.protocol.validate_multiview_slots(slots)).is_err() {
+                fail ClientError.InvalidEvent { reason: "invalid multiview slots" }
+            }
+            snapshot.multiviews = slots.clone()
+        }
         .LiveLanChanged { config } => {
             if (try freemix.protocol.validate_live_lan(config.source, config.max_viewers)).is_err() {
                 fail ClientError.InvalidEvent { reason: "invalid LiveLAN settings" }

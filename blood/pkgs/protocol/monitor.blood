@@ -17,6 +17,38 @@ pub const MAX_INPUT_THUMBNAIL_BYTES: u64 = 40 * 1024
 /// Largest media list item id.
 pub const MAX_MEDIA_LIST_ITEM_ID: u32 = 1_000_000
 
+/// Monitor parts use unpadded base64url on the wire. A JSON byte array
+/// could overflow the line limit with one legal 32 KiB part.
+@derive(Eq, Show)
+pub struct MonitorBytes {
+    pub raw: Vec<u8>
+}
+
+pub fn MonitorBytes.len(data: MonitorBytes) -> u64 { data.raw.len() }
+
+impl std.Json for MonitorBytes {
+    fn to_json(data: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json<str>(std.enc.base64_str(data.raw, .UrlNoPad), mut out, mut at)
+    }
+
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<MonitorBytes>(bytes, mut at, 0)?
+    }
+
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let start = at
+        let value = std.Json.from_json_at<str>(bytes, mut at, depth)?
+        let bad = std.json.Bad { at: start, field: .Some("data"), expected: "bounded base64url", found: .Str }
+        if value.len() > std.enc.base64_encoded_len(MAX_INPUT_THUMBNAIL_BYTES, .UrlNoPad) { fail bad }
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(value), .UrlNoPad) catch { _ => fail bad }
+        MonitorBytes { raw: move raw }
+    }
+
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("data"), expected: "base64url", found: .Missing }
+    }
+}
+
 /// Which monitor an encoded monitor frame belongs to.
 @derive(Copy, Eq, Ord, Hash, Show, std.Json)
 pub enum MonitorTap {
@@ -83,7 +115,7 @@ pub struct MonitorFrameMessage {
     pub height: u16,
     pub part: u16,
     pub parts: u16,
-    pub data: Vec<u8>,
+    pub data: MonitorBytes,
 }
 
 pub fn MonitorFrameMessage.validate(msg: MonitorFrameMessage) -> () fails { WireError } {
@@ -166,7 +198,7 @@ pub struct InputThumbnailMessage {
     pub age_ms: u32,
     pub width: u16,
     pub height: u16,
-    pub data: Vec<u8>,
+    pub data: MonitorBytes,
 }
 
 pub fn InputThumbnailMessage.validate(msg: InputThumbnailMessage) -> () fails { WireError } {

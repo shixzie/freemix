@@ -197,6 +197,7 @@ pub fn project_from_show(
     project.settings.frame_rate = show.frame_rate
     project.settings.video.rate = show.frame_rate
     project.live_lan = show.live_lan.clone()
+    project.multiviews = show.multiviews.clone()
 
     let inputs: Vec<freemix.model.Input> = Vec.new()
     let strips: Vec<freemix.model.InputAudioStrip> = Vec.new()

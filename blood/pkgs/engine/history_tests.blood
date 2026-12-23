@@ -27,6 +27,26 @@ priv fn h_name(show: ShowState, id: freemix.types.InputId) -> str {
     }
 }
 
+test "multiview edits respect locks and refuse dangling inputs, including after undo" {
+    let s = ShowState.demo()
+    let grid = freemix.model.MultiviewDefinition { sources: [.Program, .Input(h_input4())] }
+    let cmd = EngineCommand.SetMultiview { slot: 2, definition: .Some(grid.clone()) }
+    s.project_locked = true
+    let _ = h_refused(s, cmd)
+    s.project_locked = false
+    let _ = h_refused(s, .SetMultiview { slot: 3, definition: .None })
+    let out = h_ok(s, cmd)
+    assert out.show.multiviews[0].definition == grid && out.events[0] == .MultiviewChanged { slot: 2 }
+    let remove = EngineCommand.RemoveInput { input: h_input4() }
+    let _ = h_refused(out.show, remove)
+    let cleared = h_ok(out.show, .SetMultiview { slot: 2, definition: .None })
+    let restored = h_ok(cleared.show, .Undo { expected_edit: .Some(2) })
+    let _ = h_refused(restored.show, remove)
+    let removed = h_ok(cleared.show, remove)
+    let _ = h_refused(removed.show, cmd)
+    assert removed.show.multiviews.is_empty() && removed.show.history.undo.is_empty()
+}
+
 test "LiveLAN is a locked project edit with exact inverse and an existing output" {
     let s = ShowState.demo()
     let id = freemix.types.OutputId { value: 4 }

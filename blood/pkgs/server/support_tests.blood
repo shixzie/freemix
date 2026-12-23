@@ -226,7 +226,7 @@ priv fn test_monitor_frame(
         height: 2,
         part: 0,
         parts: 1,
-        data: [1u8, 2, 3].to_vec(),
+        data: freemix.protocol.MonitorBytes { raw: [1u8, 2, 3] },
     })
 }
 

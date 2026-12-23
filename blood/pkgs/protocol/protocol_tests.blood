@@ -601,7 +601,7 @@ priv fn sample_messages() -> Vec<WireMessage> {
         height: 360,
         part: 0,
         parts: 1,
-        data: byte_vec(4),
+        data: MonitorBytes { raw: byte_vec(4) },
     })))
     out.push(WireMessage.Server(ServerMessage.InputThumbnail(InputThumbnailMessage {
         server: server.clone(),
@@ -612,7 +612,7 @@ priv fn sample_messages() -> Vec<WireMessage> {
         age_ms: 120,
         width: 160,
         height: 90,
-        data: byte_vec(3),
+        data: MonitorBytes { raw: byte_vec(3) },
     })))
     out.push(WireMessage.Server(ServerMessage.ScopeReport(test_scope_report())))
     out.push(WireMessage.Server(ServerMessage.AudioMeters(test_audio_meters())))
@@ -1043,7 +1043,7 @@ test "bounded codec lines round trip random monitor frames" (seed: u64, mut t: s
             height,
             part,
             parts,
-            data: byte_vec(data_len),
+            data: MonitorBytes { raw: byte_vec(data_len) },
         }
         let line = encode_server_line(ServerMessage.MonitorFrame(frame.clone()))?
         assert line.len() <= MAX_LINE_BYTES
@@ -1152,7 +1152,7 @@ test "monitor, thumbnail, scope, and paged payload bounds are enforced" {
         height: 360,
         part: 31,
         parts: 32,
-        data: byte_vec(32 * 1024),
+        data: MonitorBytes { raw: byte_vec(32 * 1024) },
     }
     MonitorFrameMessage.validate(ok_frame.clone())?
     let bad_width = MonitorFrameMessage { width: 641, ..ok_frame.clone() }
@@ -1167,13 +1167,13 @@ test "monitor, thumbnail, scope, and paged payload bounds are enforced" {
         _ => false,
     }
     assert part_refused
-    let bad_data = MonitorFrameMessage { data: byte_vec(32 * 1024 + 1), ..ok_frame.clone() }
+    let bad_data = MonitorFrameMessage { data: MonitorBytes { raw: byte_vec(32 * 1024 + 1) }, ..ok_frame.clone() }
     let data_refused = try { MonitorFrameMessage.validate(bad_data)?; false } catch {
         WireError.OutOfBounds { field, .. } => field == "data",
         _ => false,
     }
     assert data_refused
-    let empty_data = MonitorFrameMessage { data: [], ..ok_frame }
+    let empty_data = MonitorFrameMessage { data: MonitorBytes { raw: [] }, ..ok_frame }
     assert try { MonitorFrameMessage.validate(empty_data)?; false } catch { WireError.OutOfBounds { .. } => true, _ => false }
 
     let ok_thumb = InputThumbnailMessage {
@@ -1185,7 +1185,7 @@ test "monitor, thumbnail, scope, and paged payload bounds are enforced" {
         age_ms: 0,
         width: 160,
         height: 90,
-        data: byte_vec(40 * 1024),
+        data: MonitorBytes { raw: byte_vec(40 * 1024) },
     }
     InputThumbnailMessage.validate(ok_thumb.clone())?
     let wide = InputThumbnailMessage { width: 161, ..ok_thumb.clone() }
@@ -1194,7 +1194,7 @@ test "monitor, thumbnail, scope, and paged payload bounds are enforced" {
         _ => false,
     }
     assert thumb_refused
-    let huge = InputThumbnailMessage { data: byte_vec(40 * 1024 + 1), ..ok_thumb.clone() }
+    let huge = InputThumbnailMessage { data: MonitorBytes { raw: byte_vec(40 * 1024 + 1) }, ..ok_thumb.clone() }
     assert try { InputThumbnailMessage.validate(huge)?; false } catch { WireError.OutOfBounds { field, .. } => field == "data", _ => false }
 
     let report = test_scope_report()
@@ -1594,7 +1594,7 @@ test "domain status messages round trip through bounded lines" {
             height: 360,
             part: 0,
             parts: 1,
-            data: byte_vec(4),
+            data: MonitorBytes { raw: byte_vec(4) },
         })),
         WireMessage.Server(ServerMessage.LiveLanStatus(LiveLanStatus {
             state: .Live,

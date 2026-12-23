@@ -1,0 +1,49 @@
+namespace freemix.protocol
+
+test "monitor: each full part fits one line and binary encoding is strict unpadded base64url" {
+    let payload = MonitorBytes { raw: [251u8, 255] }
+    assert std.json.encode(payload) == "\"-_8\""
+    assert std.json.decode<MonitorBytes>("\"-_8\"")? == payload
+    for invalid in ["\"-_8=\"", "\"-_9\"", "\"+/8\"", "\"***\"", "[251,255]"] {
+        assert (try std.json.decode<MonitorBytes>(invalid)).is_err()
+    }
+    let frame = ServerMessage.MultiviewFrame(MultiviewFrameMessage {
+        server: test_server(), request_id: "monitor", slot: 2, view: .Confidence,
+        frame: 1, width: 640, height: 360, part: 31, parts: 32,
+        data: MonitorBytes { raw: byte_vec(MAX_MONITOR_FRAME_PART_BYTES) },
+    })
+    let line = encode_server_line(frame)?
+    assert line.len() > 43_000 && line.len() < 45_000
+    assert decode_server_line(line)? == frame
+}
+
+test "multiview: duplicate cells, mismatched meters, hidden confidence inputs and off-canvas clicks are invalid" {
+    let a = WireInputId { value: 1 }
+    let d = WireMultiviewDefinition {
+        name: "Viewer", columns: 2, rows: 1, sources: [.Input(a), .Preview],
+        confidence: .InputsOnly, confidence_display: .Separate,
+        overlays: WireMultiviewOverlays.none(), audio_meters: [],
+    }
+    assert d.is_valid()
+    d.sources[1] = .Input(a)
+    assert !d.is_valid()
+    d.sources[1] = .Preview
+    d.confidence = .SingleInput(WireInputId { value: 3 })
+    assert !d.is_valid()
+    d.confidence = .SingleInput(a)
+    d.overlays.meters = true
+    assert !d.is_valid()
+    d.audio_meters = [.Program]
+    assert !d.is_valid()
+    d.audio_meters = [.Preview]
+    assert d.is_valid()
+    let slot = WireMultiviewSlot { slot: 1, definition: d }
+    assert (try validate_multiview_slots([slot.clone(), slot])).is_err()
+    let req = MultiviewRequest {
+        protocol: CURRENT_PROTOCOL_VERSION, request_id: "hit",
+        operation: .Preview { slot: 1, view: .Confidence, width: 100, height: 50, x: 100, y: 49 },
+    }
+    assert (try encode_client_line(.MultiviewRequest(req.clone()))).is_err()
+    req.operation = .Preview { slot: 1, view: .Confidence, width: 100, height: 50, x: 99, y: 49 }
+    assert decode_client_line(encode_client_line(.MultiviewRequest(req.clone()))?)? == .MultiviewRequest(req)
+}

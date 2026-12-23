@@ -351,6 +351,15 @@ pub fn command_payload_to_engine_plan(
             .Err(error) => .Err(error),
         },
         .ConfigureMedia { input, patch } => media_settings_plan(input, patch, show),
+        .MultiviewSet { slot, definition } => {
+            let command = freemix.engine.EngineCommand.SetMultiview {
+                slot, definition: match definition {
+                    .Some(d) => .Some(multiview_definition(d)),
+                    .None => .None,
+                },
+            }
+            .Ok(ControlCommandPlan { commands: [command] })
+        },
         .LiveLanSet { settings } => {
             if (try settings.validate()).is_err() {
                 return .Err(ControlRefusal.invalid("live_lan", "invalid_settings", "invalid LiveLAN settings"))
@@ -563,7 +572,7 @@ pub fn payload_required_action(
         .RecordStart { .. } | .RecordStop { .. } => freemix.auth.Action.Record,
         .StreamStart { .. } | .StreamStop { .. } => freemix.auth.Action.Stream,
         .PageNavigate { .. } | .Media { .. } => freemix.auth.Action.MediaTransport,
-        .ConfigureMedia { .. } | .LiveLanSet { .. } | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
+        .ConfigureMedia { .. } | .LiveLanSet { .. } | .MultiviewSet { .. } | .Undo { .. } | .Redo { .. } => freemix.auth.Action.EditProject,
         .Playlist { .. } => freemix.auth.Action.PlaylistControl,
         .Replay { operation } => match operation {
             .Configure { .. } => freemix.auth.Action.ReplayConfigure,

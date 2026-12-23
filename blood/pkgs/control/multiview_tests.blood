@@ -1,0 +1,42 @@
+namespace freemix.control
+
+test "multiview: edit two slots under role checks, replay, undo and restore the saved grid" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "matrix.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let editor = pc_caller(.Graphics)
+        let input = freemix.protocol.WireInputId { value: 2 }
+        let grid = freemix.protocol.WireMultiviewDefinition {
+            name: "Confidence", columns: 2, rows: 2, sources: [.Program, .Preview, .Input(input), .Mix(1)],
+            confidence: .SingleInput(input), confidence_display: .Separate,
+            overlays: freemix.protocol.WireMultiviewOverlays { labels: true, tally: true, meters: true, clocks: true },
+            audio_meters: [.Input(input), .Program],
+        }
+        let edit = pc_cmd("a", "a", .MultiviewSet { slot: 2, definition: .Some(grid.clone()) })
+        for role in [freemix.protocol.Role.Operator, .Viewer, .Audio, .Replay] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), edit, 1)?) == "forbidden"
+        }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, edit, 2)?) == 1
+        assert pc_accepted_revision(control_submit_at(mut core, editor, edit, 3)?) == 1
+        let first = pc_cmd("b", "b", .MultiviewSet { slot: 1, definition: .Some(grid.clone()) })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, first, 4)?) == 2
+        let both = core.snapshot().multiviews
+        assert both.len() == 2 && both[0].slot == 1 && both[1].slot == 2 && both[1].definition == grid
+        let _ = freemix.protocol.encode_server_line(.Snapshot(core.snapshot()))?
+        let events = core.events_page(1, 1)
+        let event = events.batches[0].events[0]
+        assert event.event_type == "multiview_changed"
+        assert std.json.decode<freemix.protocol.EventPayload>(event.payload)? == .MultiviewChanged { slots: both.clone() }
+        let clear = pc_cmd("c", "c", .MultiviewSet { slot: 2, definition: .None })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, clear, 5)?) == 3
+        assert core.snapshot().multiviews.len() == 1
+        let undo = pc_cmd("d", "d", .Undo { expected_edit: 3 })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, undo, 6)?) == 4
+        let restored = recover_control_core(cfg, root)?
+        assert restored.snapshot().multiviews == both && restored.revision() == 4
+        let _ = save_control_project(mut core)?
+        assert recover_control_core(cfg, root)?.snapshot().multiviews == both
+    }
+}

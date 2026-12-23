@@ -1167,19 +1167,29 @@ pub fn WireMultiviewDefinition.is_valid(definition: WireMultiviewDefinition) -> 
         && definition.sources.len()
             == definition.columns.to_u64() * definition.rows.to_u64()
         && definition.sources.len() <= MAX_WIRE_MULTIVIEW_CELLS
-    let name_ok = definition.name.len() > 0
+    let name_ok = !definition.name.trim().is_empty()
         && definition.name.len() <= MAX_WIRE_MULTIVIEW_NAME_BYTES
         && no_control_bytes(definition.name)
-    let sources_ok = sources_valid(definition.sources.clone())
-        && sources_valid(definition.audio_meters.clone())
-    grid_ok && name_ok && sources_ok
+    if !grid_ok || !name_ok || !sources_valid(definition.sources) || !sources_valid(definition.audio_meters) {
+        return false
+    }
+    if definition.overlays.meters == definition.audio_meters.is_empty() { return false }
+    for meter in definition.audio_meters { if !definition.sources.contains(meter) { return false } }
+    match definition.confidence {
+        .None => true,
+        .InputsOnly => definition.sources.any { source => source is .Input(_) },
+        .SingleInput(id) => definition.sources.contains(.Input(id)),
+    }
 }
 
 priv fn sources_valid(sources: Vec<WireMultiviewSource>) -> bool {
     if sources.len() > MAX_WIRE_MULTIVIEW_CELLS {
         return false
     }
-    for source in sources {
+    for i in 0..sources.len() {
+        let source = sources[i]
+        for j in 0..i { if sources[j] == source { return false } }
+        if source is .Input(id) && id.value == 0 { return false }
         if source is .Mix(slot) && (slot < 1 || slot > MAX_WIRE_MULTIVIEW_MIX) {
             return false
         }
@@ -1191,6 +1201,19 @@ priv fn sources_valid(sources: Vec<WireMultiviewSource>) -> bool {
 pub struct WireMultiviewSlot {
     pub slot: u8,
     pub definition: WireMultiviewDefinition,
+}
+
+pub fn validate_multiview_slots(slots: [WireMultiviewSlot]) fails { WireError } {
+    if slots.len() > MAX_WIRE_MULTIVIEWS {
+        fail WireError.TooManyItems { field: "slots", count: slots.len(), maximum: MAX_WIRE_MULTIVIEWS }
+    }
+    let previous = 0u8
+    for slot in slots {
+        if slot.slot <= previous || slot.slot > 2 || !slot.definition.is_valid() {
+            fail WireError.InvalidField { field: "slots", value: "${slot.slot}" }
+        }
+        previous = slot.slot
+    }
 }
 
 @derive(Eq, Show, std.Json)
@@ -1238,7 +1261,7 @@ pub struct MultiviewFrameMessage {
     pub height: u16,
     pub part: u16,
     pub parts: u16,
-    pub data: Vec<u8>,
+    pub data: MonitorBytes,
 }
 
 // ---------------------------------------------------------------------------

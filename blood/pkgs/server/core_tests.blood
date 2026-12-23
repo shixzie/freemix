@@ -828,7 +828,7 @@ test "invalid outbound messages are reported without disconnecting the session" 
         height: 0,
         part: 0,
         parts: 1,
-        data: [1u8].to_vec(),
+        data: freemix.protocol.MonitorBytes { raw: [1u8] },
     })
     let report = enqueue_message(mut core, session_id, invalid, 10)
     assert report.status is .InvalidMessage

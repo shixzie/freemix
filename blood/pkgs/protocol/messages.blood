@@ -696,10 +696,12 @@ pub struct SnapshotMessage {
     /// Media inputs still playing with settings older than the saved ones.
     pub media_reload: Vec<WireInputId> = [],
     pub live_lan: LiveLanEntry = LiveLanEntry {},
+    pub multiviews: Vec<WireMultiviewSlot> = [],
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
     validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
+    validate_multiview_slots(msg.multiviews)?
     if msg.transition_elapsed_frames > msg.transition_duration_frames {
         fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
     }
@@ -1059,6 +1061,7 @@ pub enum CommandPayload {
     Media { input: WireInputId, operation: MediaOperation }
     ConfigureMedia { input: WireInputId, patch: MediaSettingsPatch }
     LiveLanSet { settings: LiveLanSettings }
+    MultiviewSet { slot: u8, definition: Option<WireMultiviewDefinition> }
     Undo { expected_edit: u64 }
     Redo { expected_edit: u64 }
 }
@@ -1090,6 +1093,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .Media { .. } => "media",
         .ConfigureMedia { .. } => "media_configure",
         .LiveLanSet { .. } => "live_lan_set",
+        .MultiviewSet { .. } => "multiview_set",
         .Undo { .. } => "undo",
         .Redo { .. } => "redo",
     }
@@ -1126,6 +1130,11 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         .Media { operation, .. } => MediaOperation.validate(operation)?,
         .ConfigureMedia { patch, .. } => MediaSettingsPatch.validate(patch)?,
         .LiveLanSet { settings } => settings.validate()?,
+        .MultiviewSet { slot, definition } => {
+            if slot < 1 || slot > 2 || (definition is .Some(d) && !d.is_valid()) {
+                fail WireError.InvalidField { field: "multiview", value: "invalid slot or definition" }
+            }
+        },
         .Undo { expected_edit } | .Redo { expected_edit } => if expected_edit == 0 {
             fail WireError.InvalidField { field: "expected_edit", value: "0" }
         },
@@ -1250,6 +1259,7 @@ pub enum EventPayload {
     RecordingChanged { recorder: WireRecorderSlot, desired_active: bool }
     StreamChanged { target: WireStreamTargetId, desired_running: bool }
     LiveLanChanged { config: LiveLanEntry }
+    MultiviewChanged { slots: Vec<WireMultiviewSlot> }
     ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
     ReelChanged { reel: u64, name: str, total_frames: Option<u64>, error: Option<str> }
     ReelRemoved { reel: u64 }
@@ -1273,6 +1283,7 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .RecordingChanged { .. } => "recording_changed",
         .StreamChanged { .. } => "stream_changed",
         .LiveLanChanged { .. } => "live_lan_changed",
+        .MultiviewChanged { .. } => "multiview_changed",
         .ReplayChanged { .. } => "replay_changed",
         .ReelChanged { .. } => "reel_changed",
         .ReelRemoved { .. } => "reel_removed",

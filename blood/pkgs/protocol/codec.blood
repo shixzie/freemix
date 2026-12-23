@@ -157,18 +157,13 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .ScreenCaptureTargets(msg) => validate_screen_capture_targets(msg)?,
         .WebAccess(msg) => validate_web_access_message(msg)?,
         .MultiviewResponse(msg) => {
+            check_protocol_version(msg.protocol)?
             validate_request_id(msg.request_id)?
-            if msg.slots.len() > 2 {
-                fail WireError.TooManyItems { field: "slots", count: msg.slots.len(), maximum: 2 }
-            }
-            for slot in msg.slots {
-                if slot.slot < 1 || slot.slot > 2 || !WireMultiviewDefinition.is_valid(slot.definition) {
-                    fail WireError.InvalidField { field: "slots", value: "${slot.slot}" }
-                }
-            }
+            validate_multiview_slots(msg.slots)?
         },
         .MultiviewFrame(msg) => {
             validate_request_id(msg.request_id)?
+            if msg.slot < 1 || msg.slot > 2 { fail WireError.InvalidField { field: "slot", value: "${msg.slot}" } }
             validate_monitor_frame(msg.width, msg.height, msg.part, msg.parts, msg.data.len())?
         },
         .LiveLanStatus(status) => {
@@ -320,7 +315,7 @@ priv fn validate_multiview_request(req: MultiviewRequest) -> () fails { WireErro
                 fail WireError.InvalidField { field: "definition", value: "invalid" }
             }
         }
-        .Preview { slot, width, height, .. } => {
+        .Preview { slot, width, height, x, y, .. } => {
             if slot < 1 || slot > 2 {
                 fail WireError.OutOfBounds { field: "slot", value: slot.to_u64(), maximum: 2 }
             }
@@ -330,6 +325,9 @@ priv fn validate_multiview_request(req: MultiviewRequest) -> () fails { WireErro
                     value: width.to_u64(),
                     maximum: MAX_MONITOR_FRAME_WIDTH.to_u64(),
                 }
+            }
+            if x >= width || y >= height {
+                fail WireError.InvalidField { field: "pixel", value: "outside canvas" }
             }
         }
     }
