@@ -113,7 +113,7 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
             return false
         },
         .NetworkStream { config } => {
-            open_network(mut live, id, config, paused, canvas)?
+            open_network(mut live, id, config, paused, canvas, required_sound(show, id))?
             live.feeds[live.feeds.len() - 1].owner = ticket.generation
             return false
         },
@@ -172,12 +172,12 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
             let .Some(settings) = show.inputs[i].playback else { fail input_error(id, "missing settings") }
             if binding.uri != asset_uri || binding.root != live.roster.root || canvas != binding.canvas ||
                 show.media_list_index(id).is_some() || show.media_index(id).is_some() { fail input_error(id, "movie changed") }
-            let media = install_movie(mut live, show, id, binding, info, settings, paused)?
+            let media = install_movie(mut live, show, id, binding, info, settings, paused, required_sound(show, id))?
             .Some(.Movie { ticket, media: move media })
         },
         .List(clips) => {
             let .Some(k) = show.media_list_index(id) else { fail input_error(id, "expected list") }
-            install_list(mut live, show.media_lists[k], move clips, paused, canvas)?
+            install_list(mut live, show.media_lists[k], move clips, paused, canvas, required_sound(show, id))?
             .Some(.List { ticket })
         },
         .Image { frame, stamp } => {
