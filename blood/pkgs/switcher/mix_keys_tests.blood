@@ -46,3 +46,25 @@ test "secondary keys: refusals are atomic and graph checks include every overlay
     let clear = step(live.state, .SetMixOverlay { mix: 2, channel: 2, source: .None, duration_frames: 0 })
     assert step(clear.state, .RemoveMix { mix: 4 }).accepted()
 }
+
+test "secondary keys: every bank path agrees with a bounded walk across sparse and cyclic routes" (seed: u64, mut t: std.Tape) {
+    let state = SwitcherState.initial()
+    for n in 2..=16 {
+        if t.uint_span(0, 3) == 0 { continue }
+        let mix = MixState.new(n.to_u8(), .OutputOnly { program: .Mix(t.uint_span(1, 16).to_u8()) })
+        mix.keys[7] = .Some(MixOverlay { source: .Mix(t.uint_span(1, 16).to_u8()), opacity: 100 })
+        state.mixes.push(mix)
+    }
+    let paths = mix_paths(state)
+    for n in 1..=16 {
+        let pending: Vec<u8> = [n.to_u8()]
+        let seen: Vec<u8> = []
+        while pending.try_pop() is .Some(number) {
+            let .Some(mix) = state.mix(number) else { continue }
+            if mix.program is .Mix(p) && !seen.contains(p) { seen.push(p); pending.push(p) }
+            if mix.keys[7] is .Some(k) && k.source is .Mix(q) && !seen.contains(q) { seen.push(q); pending.push(q) }
+        }
+        for j in 0..=17 { assert paths.connected(n.to_u8(), j.to_u8()) == seen.contains(j.to_u8()) }
+    }
+    assert !paths.connected(0, 1) && !paths.connected(255, 2)
+}

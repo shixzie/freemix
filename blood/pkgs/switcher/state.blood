@@ -257,27 +257,7 @@ pub fn mix_referenced_by(state: SwitcherState, target: u8) -> Option<u8> {
 }
 
 pub fn mix_references_mix(mix: MixState, target: u8) -> bool {
-    if source_references_mix(mix.program, target) { return true }
-    for key in mix.keys {
-        if key is .Some(layer) && layer.source == .Mix(target) { return true }
-    }
-    match mix.preview {
-        .Some(source) if source_references_mix(source, target) => return true,
-        _ => {},
-    }
-    match mix.transition {
-        .Some(run) if source_references_mix(run.from, target) || source_references_mix(run.to, target) => {
-            return true
-        }
-        _ => {},
-    }
-    match mix.t_bar {
-        .Some(t_bar) if source_references_mix(t_bar.from, target) || source_references_mix(t_bar.to, target) => {
-            return true
-        }
-        _ => {},
-    }
-    false
+    mix_edges(mix) & mix_bit(target) != 0
 }
 
 pub fn source_references_mix(source: MixSource, target: u8) -> bool {
@@ -290,81 +270,61 @@ pub fn source_references_mix(source: MixSource, target: u8) -> bool {
 /// Whether following mix references from `from` reaches `target`. References
 /// include Program, Preview, overlays, transition endpoints, and T-bar endpoints.
 pub fn mix_reaches(state: SwitcherState, from: u8, target: u8) -> bool {
-    let stack: Vec<u8> = [from]
-    let visited: Vec<u8> = []
-    while stack.len() > 0 {
-        let last = stack.len() - 1
-        let current = stack[last]
-        stack.truncate(last)
-        if current == target {
-            return true
-        }
-        let seen = false
-        for v in visited {
-            if v == current { seen = true }
-        }
-        if seen { continue }
-        visited.push(current)
-        match mix_index(state, current) {
-            .Some(index) => {
-                let mix = state.mixes[index]
-                let refs: Vec<u8> = []
-                collect_mix_refs(mix, mut refs)
-                for number in refs {
-                    stack.push(number)
-                }
-            }
-            .None => {},
-        }
-    }
-    false
+    from == target || mix_paths(state).connected(from, target)
 }
 
-fn collect_mix_refs(mix: MixState, mut out: Vec<u8>) {
-    push_source_mix(mix.program, mut out)
+priv fn mix_bit(number: u8) -> u32 {
+    if number == 0 || number > 16 { 0 } else { 1u32 << (number - 1).to_u32() }
+}
+
+priv fn edge(source: MixSource) -> u32 {
+    if source is .Mix(n) { mix_bit(n) } else { 0 }
+}
+
+priv fn mix_edges(mix: MixState) -> u32 {
+    let refs = edge(mix.program)
     for key in mix.keys {
-        if key is .Some(layer) { push_source_mix(layer.source, mut out) }
+        if key is .Some(layer) { refs |= edge(layer.source) }
     }
-    match mix.preview {
-        .Some(source) => push_source_mix(source, mut out),
-        .None => {},
-    }
-    match mix.transition {
-        .Some(run) => {
-            push_source_mix(run.from, mut out)
-            push_source_mix(run.to, mut out)
-        }
-        .None => {},
-    }
-    match mix.t_bar {
-        .Some(t_bar) => {
-            push_source_mix(t_bar.from, mut out)
-            push_source_mix(t_bar.to, mut out)
-        }
-        .None => {},
-    }
+    if mix.preview is .Some(source) { refs |= edge(source) }
+    if mix.transition is .Some(run) { refs |= edge(run.from) | edge(run.to) }
+    if mix.t_bar is .Some(bar) { refs |= edge(bar.from) | edge(bar.to) }
+    refs
 }
 
-fn push_source_mix(source: MixSource, mut out: Vec<u8>) {
-    match source {
-        .Mix(number) => out.push(number),
-        .Input(_) => {},
+/// Transitive closure of the sixteen numbered banks. A diagonal bit means
+/// feedback, including a path through a key, Preview or a transition endpoint.
+@derive(Copy)
+pub struct MixPaths {
+    priv rows: [u32; 16] = [0u32; 16]
+}
+
+pub fn MixPaths.connected(paths: MixPaths, from: u8, target: u8) -> bool {
+    mix_bit(from) != 0 && paths.rows[(from - 1).to_u64()] & mix_bit(target) != 0
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mix_paths(state: SwitcherState) -> MixPaths {
+    let paths = MixPaths {}
+    for mix in state.mixes {
+        if mix_bit(mix.number) != 0 { paths.rows[(mix.number - 1).to_u64()] |= mix_edges(mix) }
     }
+    for via in 0..MIX_BANK_CAPACITY {
+        let edges = paths.rows[via]
+        if edges == 0 { continue }
+        let bit = 1u32 << via.to_u32()
+        for i in 0..MIX_BANK_CAPACITY {
+            if paths.rows[i] & bit != 0 { paths.rows[i] |= edges }
+        }
+    }
+    paths
 }
 
 /// Whether any mix references itself directly or transitively.
 pub fn mix_has_cycle(state: SwitcherState) -> bool {
+    let paths = mix_paths(state)
     for mix in state.mixes {
-        let refs: Vec<u8> = []
-        collect_mix_refs(mix, mut refs)
-        for number in refs {
-            if number == mix.number {
-                return true
-            }
-            if mix_reaches(state, number, mix.number) {
-                return true
-            }
-        }
+        if paths.connected(mix.number, mix.number) { return true }
     }
     false
 }
