@@ -15,18 +15,18 @@ priv fn server_id() -> freemix.protocol.ServerIdentity {
 
 /// Lets the worker do what was submitted and collects its answer.
 priv fn settled(mut w: Worker, ticket: u64) -> ReplayAnswer
-    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     while ReplayFeed.next() is .Some(item) { take_item(mut w, item, 0) }
     ReplayDesk.answer(ticket)
 }
 
 priv fn tell(mut w: Worker, op: freemix.protocol.ReplayOperation) -> ReplayAnswer
-    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     match (try submit_replay(wiring("/t"), op)) { .Ok(t) => settled(mut w, t), .Err(e) => .Failed(e) }
 }
 
 priv fn tell_reel(mut w: Worker, dir: str, op: freemix.protocol.ReelOperation) -> ReplayAnswer
-    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     match (try submit_reel(wiring(dir), op)) { .Ok(t) => settled(mut w, t), .Err(e) => .Failed(e) }
 }
 
@@ -34,7 +34,7 @@ priv fn refused(a: ReplayAnswer) -> bool { a is .Failed(.Refused { .. }) || a is
 
 /// The status after the worker reported, having passed the protocol's own checks and size limit.
 priv fn status_now(mut w: Worker) -> freemix.protocol.ReplayStatusMessage
-    needs { ReplayDesk, ReplayFeed, std.sys.Fs } fails { freemix.protocol.WireError } {
+    needs { ReplayDesk, ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } fails { freemix.protocol.WireError } {
     report_view(mut w, 0, true)
     let s = replay_status(wiring("/t"), server_id(), 7, .Some("r1"), .None)
     let line = freemix.protocol.encode_server_line(.ReplayStatus(s.clone()))?
@@ -61,7 +61,7 @@ priv fn wire_spec(id: u64, clips: Vec<freemix.protocol.ReelClip>) -> freemix.pro
 }
 
 test "clients capture, rename and delete events in frames" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
         provide { ReplayDesk.Live(c.clone()) } {
             let w = mount_worker(c)?
@@ -113,7 +113,7 @@ test "clients capture, rename and delete events in frames" {
 }
 
 test "clients drive linked decks, live angles and playlists" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
         provide { ReplayDesk.Live(c.clone()) } {
             let w = mount_worker(c)?
@@ -194,7 +194,7 @@ test "clients drive linked decks, live angles and playlists" {
 }
 
 test "clients set reels and control exports by their own job IDs" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
         std.sys.Fs.make_dir_all("/t/out")?
         provide { ReplayDesk.Live(c.clone()) } {

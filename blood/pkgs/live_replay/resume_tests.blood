@@ -1,0 +1,268 @@
+namespace freemix.live_replay
+
+priv fn ev(n: u64) -> freemix.replay.EventId { freemix.replay.EventId { value: n } }
+
+/// Free space as the test wrote it to `/free` for the store and `/free-out` for exports.
+priv layer FileVolume: freemix.live_sink.Volume needs { std.sys.Fs } {
+    fn available(directory: str) -> Option<u64> {
+        let path = if directory.ends_with("/out") { "/free-out" } else { "/free" }
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+        try { .Some(std.num.parse_u64(text)?) } catch { _ => .None }
+    }
+}
+
+/// Three events of one second at frames 10, 15 and 20.
+priv fn with_events(mut w: Worker) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } fails { LiveReplayError } {
+    feed(mut w, 0, 30)
+    for n in 1..4 {
+        let from = (5 + 5 * n.to_i64()) * FRAME.to_i64()
+        let _ = save_event(mut w, "e${n}", freemix.replay.TimelineRange { start_ns: from, end_ns: from + 1_000_000_000 }, [])?
+    }
+}
+
+test "decks, playlists, marks and links come back paused after a crash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        let policy = freemix.replay.AudioPolicy { source: .Camera(cam(2)), variable_speed: .Resample, gain_milli_db: -6000 }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            with_events(mut w)?
+            assert did(mut w, .MarkLive { out: true }) && did(mut w, .Audio { deck: .B, policy })
+            let part = freemix.replay.TimelineRange { start_ns: 2_200_000_000, end_ns: 2_600_000_000 }
+            let items: Vec<ReplayPlaylistItem> = [
+                ReplayPlaylistItem { event: ev(1), permille: 500 }, ReplayPlaylistItem { event: ev(2) }
+                ReplayPlaylistItem { event: ev(3), angle: .Some(cam(2)), marks: .Some(part) }
+            ]
+            assert did(mut w, .SetPlaylist { deck: .A, items })
+            assert did(mut w, .CueAngle { deck: .A, event: ev(1), angle: .Some(cam(2)) })
+            assert did(mut w, .LinkFrom { deck: .A }) && did(mut w, .Angle { deck: .B, camera: cam(1) })
+            assert did(mut w, .Play { deck: .A, permille: 500 })
+            for n in 1..5 { play_decks(mut w, n * FRAME) }
+            // The position follows a playing deck between actions.
+            keep_decks_later(mut w, 1)
+            for n in 5..7 { play_decks(mut w, n * FRAME) }
+            // Killed here.
+        }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            assert w.resume_note == "" && w.decks.linked && w.marks.mark_out_ns == .Some(30 * FRAME.to_i64()) && w.marks.mark_in_ns == .None
+            assert w.player_a.playlist.len() == 3 && w.player_a.playlist_index == .Some(0) && w.player_a.permille == 500
+            assert w.decks.b.audio == policy && w.decks.a.angle == cam(2) && w.decks.b.angle == cam(1)
+            for d in [w.decks.a, w.decks.b] {
+                assert cued(d) is .Some(_) && d.transport == .Paused && d.rate.permille == 0 && d.cursor_ns == 12 * FRAME.to_i64()
+            }
+            for n in 1..30 { play_decks(mut w, n * FRAME) }
+            assert w.decks.a.cursor_ns == 12 * FRAME.to_i64() && w.player_a.playlist_index == .Some(0)
+            let .Some(still) = ReplayDesk.take(.A) else { assert false; return }
+            if still.picture is .Some(p) { assert p.rgba[1] == 12 && p.rgba[0] == 180 } else { assert false }
+            for x in still.audio { assert x == 0.0 }
+
+            // Live with a way back, and a part of an event, survive an orderly stop too.
+            assert did(mut w, .Link { on: false }) && did(mut w, .ShowLive { deck: .B, live: true })
+            assert did(mut w, .StepPlaylist { deck: .A, forward: true }) && did(mut w, .StepPlaylist { deck: .A, forward: true })
+            // At the end, which must not make Program return after the restart.
+            assert did(mut w, .Play { deck: .A, permille: 1000 })
+            for n in 30..40 { play_decks(mut w, n * FRAME) }
+            assert w.player_a.ended
+            stop_worker(mut w)?
+        }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            assert !w.decks.linked && !w.player_a.ended && w.player_a.playlist_index == .Some(2)
+            if cued(w.decks.a) is .Some((id, range)) { assert id == ev(3) && range.start_ns == 2_200_000_000 && range.end_ns == 2_600_000_000 } else { assert false }
+            assert w.player_b.live && cued(w.decks.b) is .None && w.decks.b.transport == .Stopped
+            assert did(mut w, .ShowLive { deck: .B, live: false })
+            assert w.decks.b.cursor_ns == 12 * FRAME.to_i64() && w.decks.b.transport == .Paused
+        }
+    }
+}
+
+test "a removed event's ID stays unused after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            with_events(mut w)?
+            assert did(mut w, .SetPlaylist { deck: .A, items: [ReplayPlaylistItem { event: ev(3) }] })
+            assert did(mut w, .RemoveEvent { event: ev(3) })
+        }
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            assert w.player_a.playlist.len() == 0 && w.resume_note.len() > 0
+            feed(mut w, 0, 30)
+            assert act_on(mut w, .SaveLast { seconds: 1, name: "new", angles: [] })? == .Event(ev(4))
+        }
+    }
+}
+
+test "saved decks that no longer fit the store are corrected" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            with_events(mut w)?
+            assert did(mut w, .Cue { deck: .A, event: ev(2) }) && did(mut w, .Cue { deck: .B, event: ev(1) })
+            w.decks.a.angle = cam(9)
+            w.decks.a.cursor_ns = 99_000_000_000
+            w.decks.a.audio.source = .Camera(cam(7))
+            // The same ID with other times is not the same event.
+            w.decks.b.mode = .Recorded { event_id: ev(1), timeline: freemix.replay.TimelineRange { start_ns: 0, end_ns: 5 } }
+            w.player_a.playlist = [ReplayPlaylistItem { event: ev(99) }, ReplayPlaylistItem { event: ev(2) }]
+            w.player_a.playlist_index = .Some(1)
+            w.player_b.recall = .Some(ReplayRecall { event: ev(50), timeline: freemix.replay.TimelineRange { start_ns: 0, end_ns: 5 }, angle: cam(1), cursor_ns: 0 })
+            w.marks.mark_in_ns = .Some(-5)
+            w.marks.mark_out_ns = .Some(1_000_000_000_000)
+            keep_decks(mut w, .Stable)?
+            let back = mount_worker(c)?
+            assert back.decks.a.angle == cam(1) && back.decks.a.cursor_ns == 2_500_000_000 - 1 && back.decks.a.audio.source == .FollowAngle
+            assert cued(back.decks.b) is .None && back.player_b.recall is .None
+            assert back.player_a.playlist.len() == 1 && back.player_a.playlist_index == .Some(0)
+            assert back.marks == freemix.replay.ReplayMarks.new() && back.resume_note.starts_with("7 ")
+            // The corrected decks are saved, and need no correction the next time.
+            keep_decks_later(mut back, 0)
+            assert mount_worker(c)?.resume_note == ""
+            assert !did(mut back, .Audio { deck: .A, policy: freemix.replay.AudioPolicy { source: .Camera(cam(7)), variable_speed: .Mute, gain_milli_db: 0 } })
+        }
+    }
+}
+
+test "damaged deck files are set aside and never stop recording" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        let path = "/t/replay/decks.json"
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            with_events(mut w)?
+            assert did(mut w, .Cue { deck: .A, event: ev(2) })
+            let good = std.sys.Fs.read_regular_bounded(path, MAX_DECKS_BYTES)?
+            assert decode_decks(good) is .Some(_)
+            let bytes = good.view_of().to_vec()
+            for n in 0..bytes.len() {
+                assert decode_decks(std.bytes.Bytes.from_vec(bytes[0..n].to_vec())) is .None
+                let bad = bytes.clone()
+                bad[n] = bad[n] ^ 1
+                // Only the name of an empty optional field can change without a trace, and without effect.
+                if decode_decks(std.bytes.Bytes.from_vec(move bad)) is .Some(d) { assert d == saved_decks(w) }
+            }
+            // A right checksum does not excuse impossible values.
+            for n in 0..4 {
+                let d = saved_decks(w)
+                if n == 0 { d.a.gain_milli_db = 90_000 }
+                if n == 1 { d.a.permille = 333 }
+                if n == 2 { d.b.playlist_index = .Some(4) }
+                if n == 3 { d.a.live = true }
+                write_decks(mut w, d, .Stable)?
+                assert decode_decks(std.sys.Fs.read_regular_bounded(path, MAX_DECKS_BYTES)?) is .None
+            }
+            for n in 0..2 {
+                std.sys.Fs.write_atomic(path, std.bytes.of_str(if n == 0 { "{\"version\":1" } else { "" }))?
+                let back = mount_worker(c)?
+                assert cued(back.decks.a) is .None && back.resume_note.contains("set aside") && back.store.state.events.events.len() == 3
+                assert std.sys.Fs.exists("${path}.damaged")? && !std.sys.Fs.exists(path)?
+                assert did(mut back, .Cue { deck: .A, event: ev(1) })
+                assert cued(mount_worker(c)?.decks.a) is .Some(_)
+            }
+        }
+    }
+}
+
+test "an action is only done once the decks are saved" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
+        let c = test_config("/t")
+        provide { ReplayDesk.Live(c.clone()) } {
+            let w = mount_worker(c)?
+            with_events(mut w)?
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+            assert (try act_on(mut w, .Cue { deck: .A, event: ev(2) })) is .Err(.Unsaved { done: .Done, .. })
+            report_view(mut w, 0, true)
+            assert ReplayDesk.health().view.unsaved && cued(w.decks.a) is .Some(_)
+            // Refusals change nothing and so have nothing to save.
+            assert (try act_on(mut w, .Cue { deck: .A, event: ev(9) })) is .Err(.Refused { .. })
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            keep_decks_later(mut w, w.decks_ns)
+            report_view(mut w, 0, true)
+            assert !ReplayDesk.health().view.unsaved
+            assert did(mut w, .Jog { deck: .A, frames: 3 })
+            std.sim.Disk.crash(5)
+            assert mount_worker(c)?.decks.a.cursor_ns == 18 * FRAME.to_i64()
+        }
+    }
+}
+
+test "the storage floor refuses starts, frames, events and exports, and deletes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } { provide { FileVolume } {
+        let c = test_config("/t")
+        c.minimum_free_bytes = 1_000_000
+        std.sys.Fs.make_dir_all("/t/out")?
+        provide { ReplayDesk.Live(c.clone()) } {
+            assert (try mount_worker(c)) is .Err(.Refused { .. })
+            std.sys.Fs.write_atomic("/free", b"999999")?
+            assert (try serve(c)) is .Err(.Refused { .. })
+            let v = ReplayDesk.health().view
+            assert v.free_bytes == .Some(999_999) && v.storage_low && !std.sys.Fs.exists("/t/replay/media")?
+
+            std.sys.Fs.write_atomic("/free", b"9000000")?
+            std.sys.Fs.write_atomic("/free-out", b"9000000")?
+            let w = mount_worker(c)?
+            with_events(mut w)?
+            assert did(mut w, .ProtectReel { id: .None, name: "best", timeline: reel_of(1)? })
+            let stored = w.store.status()
+            // Room for the floor, but not for a frame as well.
+            std.sys.Fs.write_atomic("/free", b"1000001")?
+            measure_store(mut w)
+            for n in 30..33 { assert record_frame(mut w, picture(1, n, n * FRAME)) == .Full }
+            report_view(mut w, 0, true)
+            let low = ReplayDesk.health()
+            assert low.view.storage_low && low.view.free_bytes == .Some(1_000_001) && low.faults == 1 && !low.is_healthy()
+            std.sys.Fs.write_atomic("/free", b"5")?
+            for a in [ReplayAction.CaptureLast { seconds: 1 }, .MarkLive { out: false }, .SaveLast { seconds: 1, name: "x", angles: [] }] {
+                assert did(mut w, a) == (a is .MarkLive { .. })
+            }
+            // Playing and removing still work, and the media is untouched.
+            assert did(mut w, .Cue { deck: .A, event: ev(2) }) && did(mut w, .RemoveEvent { event: ev(3) })
+            assert w.store.status().segments == stored.segments && w.store.status().frames == stored.frames
+            std.sys.Fs.write_atomic("/free", b"9000000")?
+            assert record_frame(mut w, picture(1, 33, 33 * FRAME)) == .Stored
+            report_view(mut w, 2_000_000_000, true)
+            assert !ReplayDesk.health().view.storage_low
+
+            let reel = freemix.replay.ReelId { value: 1 }
+            assert did(mut w, .Export { reel, path: "/t/out/a.mp4" })
+            std.sys.Fs.remove("/free-out")?
+            assert !did(mut w, .Export { reel, path: "/t/out/b.mp4" })
+            assert !export_some(mut w) && w.floor.exports_low && w.store.state.exports.jobs[0].state == .Queued
+            // An interrupted export waits for a margin before it starts over.
+            w.export = .Rendering { job: freemix.replay.ExportJobId { value: 1 }, frame: 1, total: 10 }
+            assert !export_some(mut w) && w.export == .Idle && w.floor.resume == 1_000_000 + RESUME_MARGIN
+            std.sys.Fs.write_atomic("/free-out", b"2000000")?
+            assert !export_some(mut w) && w.store.state.exports.jobs[0].state == .Queued
+            std.sys.Fs.write_atomic("/free-out", b"900000000")?
+            let _ = export_some(mut w)
+            // It ran, and failed only because there is no encoder.
+            assert !w.floor.exports_low && w.store.state.exports.jobs[0].state is .Failed(_)
+        }
+    } }
+}
+
+test "a real volume is measured, and an unknown one refuses the start" {
+    provide { HostRig, NoSinks, freemix.live_sink.VolumeSys } {
+        let tmp = std.test.TempDir.with_prefix("fmfloor")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let c = test_config(std.test.TempDir.path(tmp))
+        c.minimum_free_bytes = 1
+        provide { ReplayDesk.Live(c.clone()), freemix.live_sink.Volume.Unavailable } {
+            assert (try run_live_replay()) is .Err(.Refused { .. })
+            let h = ReplayDesk.health()
+            assert h.phase == .Failed && h.view.storage_low && h.view.free_bytes is .None && !h.last_fault.contains("fmfloor")
+        }
+        provide { ReplayDesk.Live(c.clone()), freemix.live_sink.Volume.Posix } {
+            let w = mount_worker(c)?
+            assert record_frame(mut w, picture(1, 1, std.sys.Clock.now())) == .Stored
+            report_view(mut w, 0, true)
+            assert ReplayDesk.health().view.free_bytes is .Some(_)
+            c.minimum_free_bytes = 1_125_899_906_842_624
+            check_live_replay_config(c)?
+            assert (try mount_worker(c)) is .Err(.Refused { .. })
+        }
+    }
+}

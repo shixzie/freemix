@@ -1,0 +1,254 @@
+namespace freemix.live_replay
+
+// What the operator set on the decks, kept beside the store so that a restart finds it again. It is
+// one small file that is replaced as a whole. Nothing here starts playback: a deck comes back paused.
+
+priv const DECKS_VERSION: u64 = 1
+priv const MAX_DECKS_BYTES: u64 = 65_536
+/// How often the position of a playing deck is saved.
+priv const DECKS_SAVE_NS: u64 = 2_000_000_000
+priv const MAX_SAVED_EVENT: u64 = 1_000_000_000_000_000_000
+
+@derive(Copy, Eq, Show, std.Json)
+priv enum SavedSound { Angle, Camera { id: u64 }, Muted }
+
+@derive(Eq, Show, std.Json)
+priv struct SavedDeck {
+    angle: freemix.replay.CameraId
+    sound: SavedSound
+    resample: bool
+    gain_milli_db: i64
+    cue: Option<ReplayRecall>
+    recall: Option<ReplayRecall>
+    live: bool
+    permille: i64
+    playlist: Vec<ReplayPlaylistItem>
+    playlist_index: Option<u64>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct SavedDecks {
+    /// Newest event ID ever given out, so that a playlist never comes to mean another event.
+    last_event: u64
+    linked: bool
+    mark_in_ns: Option<i64>
+    mark_out_ns: Option<i64>
+    a: SavedDeck
+    b: SavedDeck
+}
+
+@derive(Eq, Show, std.Json)
+priv struct DeckBook { version: u64, crc32c: u32, decks: SavedDecks }
+
+priv fn decks_path(w: Worker) -> str { "${w.config.store.dir}/decks.json" }
+
+priv fn saved_deck(c: freemix.replay.ReplayChannel, p: ReplayPlayer) -> SavedDeck {
+    let cue: Option<ReplayRecall> = .None
+    if cued(c) is .Some((event, timeline)) {
+        cue = .Some(ReplayRecall { event, timeline, angle: c.angle, cursor_ns: c.cursor_ns })
+    }
+    SavedDeck {
+        angle: c.angle
+        sound: match c.audio.source {
+            .FollowAngle => .Angle,
+            .Camera(id) => .Camera { id: id.value },
+            .Muted => .Muted,
+        }
+        resample: c.audio.variable_speed == .Resample, gain_milli_db: c.audio.gain_milli_db, cue, recall: p.recall
+        live: p.live, permille: p.permille, playlist: p.playlist.clone(), playlist_index: p.playlist_index
+    }
+}
+
+priv fn saved_decks(w: Worker) -> SavedDecks {
+    SavedDecks {
+        last_event: w.last_event, linked: w.decks.linked, mark_in_ns: w.marks.mark_in_ns, mark_out_ns: w.marks.mark_out_ns
+        a: saved_deck(w.decks.a, w.player_a), b: saved_deck(w.decks.b, w.player_b)
+    }
+}
+
+priv fn decks_crc(d: SavedDecks) -> u32 { std.hash.crc32c(std.bytes.of_str(std.json.encode<SavedDecks>(d))) }
+
+priv fn good_range(r: freemix.replay.TimelineRange) -> bool {
+    let most = freemix.replay_io.REPLAY_MAX_PTS_NS
+    // An event may end one frame past the last frame's time.
+    r.start_ns >= 0 - most && r.start_ns < r.end_ns && r.end_ns <= most + 2_000_000_000
+}
+
+priv fn good_event(id: freemix.replay.EventId) -> bool { id.value > 0 && id.value <= MAX_SAVED_EVENT }
+
+priv fn good_place(place: Option<ReplayRecall>) -> bool {
+    let .Some(r) = place else { return true }
+    good_event(r.event) && r.angle.value > 0 && good_range(r.timeline)
+}
+
+priv fn good_deck(d: SavedDeck) -> bool {
+    if d.angle.value == 0 || d.gain_milli_db > 24_000 || d.gain_milli_db < -120_000 { return false }
+    if d.sound is .Camera { id } { if id == 0 { return false } }
+    if !good_place(d.cue) || !good_place(d.recall) || !is_replay_speed(d.permille) { return false }
+    if d.live && d.cue is .Some(_) { return false }
+    if d.playlist.len() > REPLAY_MAX_PLAYLIST { return false }
+    for x in d.playlist {
+        if !good_event(x.event) || !is_replay_speed(x.permille) { return false }
+        if x.angle is .Some(a) { if a.value == 0 { return false } }
+        if x.marks is .Some(m) { if !good_range(m) { return false } }
+    }
+    if d.playlist_index is .Some(i) { if i >= d.playlist.len() { return false } }
+    true
+}
+
+/// Nothing for a file that is torn, altered, from another version or holds impossible values.
+priv fn decode_decks(raw: std.bytes.Bytes) -> Option<SavedDecks> {
+    let read = try {
+        let book = std.json.decode<DeckBook>(raw.to_str()?)?
+        Result<DeckBook, bool>.Ok(book)
+    } catch { _ => Result<DeckBook, bool>.Err(false) }
+    let .Ok(book) = read else { return .None }
+    if book.version != DECKS_VERSION || book.crc32c != decks_crc(book.decks) { return .None }
+    if book.decks.last_event > MAX_SAVED_EVENT || !good_deck(book.decks.a) || !good_deck(book.decks.b) { return .None }
+    .Some(book.decks.clone())
+}
+
+priv fn write_decks(mut w: Worker, now: SavedDecks, mode: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = std.json.encode<DeckBook>(DeckBook { version: DECKS_VERSION, crc32c: decks_crc(now), decks: now.clone() })
+    if (try std.sys.Fs.write_durable(decks_path(w), std.bytes.of_str(text), mode)) is .Err(e) {
+        w.decks_unsaved = true
+        fail e
+    }
+    w.decks_unsaved = false
+    w.decks_saved = now.clone()
+}
+
+/// Saves the decks if they differ from what the disk has.
+priv fn keep_decks(mut w: Worker, mode: std.os.SyncMode) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = saved_decks(w)
+    if w.decks_unsaved || now != w.decks_saved { write_decks(mut w, now, mode)? }
+}
+
+/// Follows playing decks, and tries again what an action could not save.
+priv fn keep_decks_later(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } {
+    if now_ns < w.decks_ns { return }
+    w.decks_ns = now_ns + DECKS_SAVE_NS
+    if (try keep_decks(mut w, .Ordered)) is .Err(e) { ReplayFeed.fault("save decks: ${e}") }
+}
+
+/// A place as it is valid now, or nothing if its event is gone. An angle the event does not have
+/// becomes the preferred one, and a position outside the event moves to its nearest end.
+priv fn place_now(w: Worker, saved: Option<ReplayRecall>, mut lost: u64) -> Option<ReplayRecall> {
+    let .Some(r) = saved else { return .None }
+    let .Some(event) = freemix.replay.EventDatabase.event(w.store.state.events, r.event) else {
+        lost += 1
+        return .None
+    }
+    // IDs are not reused, so other times mean that this is not the event that was cued.
+    if r.timeline.start_ns < event.timeline.start_ns || r.timeline.end_ns > event.timeline.end_ns {
+        lost += 1
+        return .None
+    }
+    let angle = r.angle
+    if !event.has_angle(angle) {
+        lost += 1
+        angle = event.preferred_angle
+    }
+    .Some(ReplayRecall { event: r.event, timeline: r.timeline, angle, cursor_ns: r.timeline.clamp_point(r.cursor_ns) })
+}
+
+/// True for a camera that is recorded now or still has media.
+priv fn knows_camera(w: Worker, camera: freemix.replay.CameraId) -> bool {
+    w.config.store.cameras.contains(camera) ||
+        freemix.replay.RollingSegmentCatalog.coverage_bounds(w.store.state.catalog, camera) is .Some(_)
+}
+
+priv fn resume_deck(mut w: Worker, deck: freemix.replay.ReplayChannelId, d: SavedDeck, mut lost: u64) {
+    let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
+    if w.config.store.cameras.contains(d.angle) { c.angle = d.angle } else if d.cue is .None { lost += 1 }
+    c.audio.source = match d.sound {
+        .Angle => .FollowAngle,
+        .Muted => .Muted,
+        .Camera { id } => {
+            let camera = freemix.replay.CameraId { value: id }
+            if knows_camera(w, camera) { .Camera(camera) } else {
+                lost += 1
+                .FollowAngle
+            }
+        }
+    }
+    c.audio.variable_speed = if d.resample { .Resample } else { .Mute }
+    c.audio.gain_milli_db = d.gain_milli_db
+    let place = place_now(w, d.cue, mut lost)
+    if place is .Some(r) {
+        c.mode = .Recorded { event_id: r.event, timeline: r.timeline }
+        c.angle = r.angle
+        c.cursor_ns = r.cursor_ns
+        freemix.replay.ReplayChannel.pause(mut c)
+    }
+    // `ended` starts over, because it can make Program return by itself.
+    let p = ReplayPlayer { permille: d.permille, live: d.live, recall: place_now(w, d.recall, mut lost) }
+    for i in 0..d.playlist.len() {
+        let x = d.playlist[i]
+        if freemix.replay.EventDatabase.event(w.store.state.events, x.event) is .None {
+            lost += 1
+            continue
+        }
+        if d.playlist_index == .Some(i) && (place is .Some(_) || d.live) { p.playlist_index = .Some(p.playlist.len()) }
+        p.playlist.push(x)
+    }
+    set_channel(mut w, deck, c)
+    set_player(mut w, deck, move p)
+}
+
+/// A mark stays only where something is recorded around it.
+priv fn mark_now(w: Worker, mark: Option<i64>, mut lost: u64) -> Option<i64> {
+    let .Some(at) = mark else { return .None }
+    let first: i64 = std.i64.MAX
+    let end: i64 = std.i64.MIN
+    for s in w.store.state.catalog.segments {
+        first = std.num.min<i64>(first, s.start_pts_ns)
+        end = std.num.max<i64>(end, s.end_pts_ns)
+    }
+    if at >= first && at <= end { return .Some(at) }
+    lost += 1
+    .None
+}
+
+/// Brings the decks back after `mount_replay`. An unusable file is moved to `decks.json.damaged`
+/// and the decks start empty, because recording must not wait for them.
+priv fn resume_decks(mut w: Worker) needs { std.sys.Fs } {
+    for e in w.store.state.events.events { w.last_event = std.num.max<u64>(w.last_event, e.id.value) }
+    w.decks_saved = saved_decks(w)
+    let path = decks_path(w)
+    let found: Option<SavedDecks> = match (try std.sys.Fs.read_regular_bounded_nofollow(path, MAX_DECKS_BYTES)) {
+        .Ok(raw) => decode_decks(raw),
+        .Err(e) => {
+            if e.kind == .NotFound { return }
+            .None
+        }
+    }
+    let .Some(saved) = found else {
+        let kept = (try std.sys.Fs.rename(path, "${path}.damaged")).is_ok()
+        w.resume_note = if kept {
+            "the saved decks could not be used and were set aside; decks start empty"
+        } else { "the saved decks could not be used; decks start empty" }
+        return
+    }
+    let lost: u64 = 0
+    w.last_event = std.num.max<u64>(w.last_event, saved.last_event)
+    w.decks.linked = saved.linked
+    w.marks.mark_in_ns = mark_now(w, saved.mark_in_ns, mut lost)
+    w.marks.mark_out_ns = mark_now(w, saved.mark_out_ns, mut lost)
+    resume_deck(mut w, .A, saved.a, mut lost)
+    resume_deck(mut w, .B, saved.b, mut lost)
+    w.decks_saved = saved
+    if lost > 0 { w.resume_note = "${lost} saved deck settings no longer match what is recorded" }
+}
+
+/// Runs an action and answers only once what it did to the decks is saved as well.
+priv fn act_on(mut w: Worker, action: ReplayAction) -> ReplayDone
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    need_space(mut w, action)?
+    let before = saved_decks(w)
+    let done = apply_action(mut w, action)?
+    if saved_decks(w) != before {
+        if (try keep_decks(mut w, .Stable)) is .Err(e) { fail LiveReplayError.Unsaved { done, detail: "save decks: ${e}" } }
+    }
+    done
+}

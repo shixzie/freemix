@@ -44,11 +44,11 @@ priv layer NoSinks: freemix.live_sink.Sinks {
 }
 
 /// Records `count` frames of both cameras straight through the worker, from host time `from`.
-priv fn feed(mut w: Worker, from: u64, count: u64) needs { ReplayFeed, std.sys.Fs } {
+priv fn feed(mut w: Worker, from: u64, count: u64) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     for n in from..from + count { for c in 1..3 { ReplayFeed.captured(cam(c), record_frame(mut w, picture(c, n, n * FRAME))) } }
 }
 
-priv fn did(mut w: Worker, action: ReplayAction) -> bool needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+priv fn did(mut w: Worker, action: ReplayAction) -> bool needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     (try act_on(mut w, action)).is_ok()
 }
 
@@ -114,7 +114,7 @@ test "ticks and samples are exact at fractional rates" {
 }
 
 test "store time never repeats, even without the media or after the clock was set back" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
         std.sys.Fs.make_dir_all("/t/out")?
         let last: i64 = 0
@@ -145,7 +145,7 @@ test "store time never repeats, even without the media or after the clock was se
 }
 
 test "a restarted source continues, an old time is refused and both are visible" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
         provide { ReplayDesk.Live(c.clone()) } {
             let w = mount_worker(c)?
@@ -160,7 +160,7 @@ test "a restarted source continues, an old time is refused and both are visible"
 }
 
 test "marks, decks and protected reels" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
         std.sys.Fs.make_dir_all("/t/out")?
         provide { ReplayDesk.Live(c.clone()) } {
@@ -229,7 +229,7 @@ test "marks, decks and protected reels" {
 }
 
 test "a failing disk is reported, recovers and never loses a saved change" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, NoSinks } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, NoSinks, freemix.live_sink.Volume.Unavailable } {
         let c = test_config("/t")
         provide { ReplayDesk.Live(c.clone()) } {
             let w = mount_worker(c)?
@@ -298,6 +298,11 @@ priv fn ask(action: ReplayAction) -> ReplayAnswer needs { ReplayDesk, std.sys.Cl
     .Pending
 }
 
+/// `Volume.Posix` cannot be used on a forked worker until `VolumeSys` is `shareable`.
+priv layer LiveVolume: freemix.live_sink.Volume {
+    fn available(_directory: str) -> Option<u64> { .Some(1_000_000_000) }
+}
+
 test "a threaded worker records, replays, exports and shuts down" {
     provide { HostRig, std.tasks.PoolTasks } { provide { freemix.process.Processes.Posix } {
         let tmp = std.test.TempDir.with_prefix("fmlive")?
@@ -305,6 +310,7 @@ test "a threaded worker records, replays, exports and shuts down" {
         let dir = std.test.TempDir.path(tmp)
         std.sys.Fs.make_dir_all("${dir}/out")?
         let c = test_config(dir)
+        c.minimum_free_bytes = 1
         provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}), ReplayDesk.Live(c.clone()) } {
             let encoder = (try freemix.live_sink.Sinks.probe()).is_ok()
             let best = reel_of(1)?
@@ -313,7 +319,7 @@ test "a threaded worker records, replays, exports and shuts down" {
                 // Its own encoder service, and an environment that is safe to read from a thread.
                 let worker = fork {
                     provide { std.sys.Env.Snapshot, freemix.process.Processes.Posix } {
-                        provide { freemix.live_sink.Volume.Unavailable, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { run_live_replay()? }
+                        provide { LiveVolume, freemix.live_sink.Sinks.Live(freemix.live_sink.SinkConfig {}) } { run_live_replay()? }
                     }
                 }
                 let t0 = std.sys.Clock.now()
@@ -323,7 +329,7 @@ test "a threaded worker records, replays, exports and shuts down" {
                 assert saved == .Done(.Event(freemix.replay.EventId { value: 1 }))
                 assert ReplayDesk.library().events.len() == 1
                 let h = ReplayDesk.health()
-                assert h.is_healthy() && h.cameras[0].stored == 20 && h.cameras[1].lost() == 0
+                assert h.view.free_bytes is .Some(_) && h.is_healthy() && h.cameras[0].stored == 20 && h.cameras[1].lost() == 0
 
                 let event = freemix.replay.EventId { value: 1 }
                 assert ask(.Cue { deck: .B, event }) == .Done(.Done)
@@ -372,7 +378,7 @@ test "a threaded worker records, replays, exports and shuts down" {
 }
 
 test "a directory in use fails the worker with a reason" {
-    provide { HostRig, NoSinks } {
+    provide { HostRig, NoSinks, freemix.live_sink.VolumeSys, freemix.live_sink.Volume.Posix } {
         let tmp = std.test.TempDir.with_prefix("fmlive")?
         defer std.test.TempDir.close_quiet(move tmp)
         let c = test_config(std.test.TempDir.path(tmp))

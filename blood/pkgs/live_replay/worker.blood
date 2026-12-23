@@ -29,9 +29,18 @@ priv struct Worker {
     closing: Vec<freemix.replay.EventId> = []
     jobs: Vec<JobNote>
     stale: bool = true
+    floor: Floor
+    /// The decks as the disk has them.
+    decks_saved: SavedDecks
+    decks_unsaved: bool = false
+    decks_ns: u64 = 0
+    /// What could not be brought back at the start.
+    resume_note: str = ""
 }
 
-priv fn mount_worker(c: LiveReplayConfig) -> Worker needs { std.sys.Fs, std.sys.Clock } fails { LiveReplayError } {
+priv fn mount_worker(c: LiveReplayConfig) -> Worker
+    needs { std.sys.Fs, std.sys.Clock, freemix.live_sink.Volume } fails { LiveReplayError } {
+    let floor = check_start_space(c)?
     let host_ns = std.sys.Clock.now()
     let wall_ns = std.sys.Clock.wall().ns
     let mounted = try { freemix.replay_io.mount_replay(c.store)? } catch { error => fail LiveReplayError.Store { error } }
@@ -41,22 +50,32 @@ priv fn mount_worker(c: LiveReplayConfig) -> Worker needs { std.sys.Fs, std.sys.
     let sequences: Vec<Option<u64>> = []
     for _ in c.store.cameras { sequences.push(.None) }
     let first = c.store.cameras[0]
-    Worker {
+    let decks = freemix.replay.ReplayDecks.new(first, first, start_ns)
+    let empty = SavedDecks {
+        last_event: 0, linked: false, mark_in_ns: .None, mark_out_ns: .None
+        a: saved_deck(decks.a, ReplayPlayer {}), b: saved_deck(decks.b, ReplayPlayer {})
+    }
+    let w = Worker {
         config: c.clone(), store: mounted.store, mount: mounted.report, exporter
         edge: Edge { path, reserved_ns: start_ns, used_ns: start_ns }, host_ns, start_ns
-        decks: freemix.replay.ReplayDecks.new(first, first, start_ns), marks: freemix.replay.ReplayMarks.new(), sequences
-        rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json")
+        decks, marks: freemix.replay.ReplayMarks.new(), sequences
+        rate: TickRate { num: c.fps_num, den: c.fps_den }, jobs: read_jobs("${c.store.dir}/jobs.json"), floor, decks_saved: empty
     }
+    resume_decks(mut w)
+    w
 }
 
 /// Records one frame and says what became of it.
-priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote needs { ReplayFeed, std.sys.Fs } {
+priv fn record_frame(mut w: Worker, f: ReplayInput) -> CaptureNote
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     let result = try {
         let at_ns = w.start_ns + (f.at_ns.to_i64() - w.host_ns.to_i64())
         // An old time is refused before it can count as a restart.
         if freemix.replay.SourceTimeline.latest(w.store.timeline, f.camera) is .Some(last) {
             if at_ns <= last.synchronized_at_ns { refuse("camera ${f.camera.value}: time did not advance")? }
         }
+        // Heads and marks of a new segment included.
+        if !frame_fits(mut w, frame_bytes(f) + 256) { return .Full }
         for i in 0..w.config.store.cameras.len() {
             if w.config.store.cameras[i] != f.camera { continue }
             if w.sequences[i] is .Some(last) {
@@ -201,9 +220,10 @@ priv fn note_library(w: Worker) needs { ReplayFeed, std.sys.Fs } {
     })
 }
 
-priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed, std.sys.Fs } {
+priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Volume } {
     if !force && now_ns < w.published_ns + 100_000_000 { return }
     w.published_ns = now_ns
+    measure_again(mut w, now_ns)
     if w.closing.len() > 0 { check_closing(mut w) }
     if w.stale {
         note_library(w)
@@ -211,13 +231,16 @@ priv fn report_view(mut w: Worker, now_ns: u64, force: bool) needs { ReplayFeed,
     }
     ReplayFeed.publish(ReplayView {
         store: .Some(w.store.status()), mount: .Some(w.mount.clone()), live_edge_ns: w.store.live_edge_ns()
-        decks: .Some(w.decks), marks: w.marks, export: w.export.clone(), unsaved: w.unsaved, skipped_ticks: w.skipped
+        decks: .Some(w.decks), marks: w.marks, export: w.export.clone(), unsaved: w.unsaved || w.decks_unsaved, skipped_ticks: w.skipped
         player_a: w.player_a.clone(), player_b: w.player_b.clone(), sources: source_infos(w)
+        free_bytes: w.floor.free, storage_low: w.floor.low, exports_low: w.floor.exports_low
     })
 }
 
 /// Advances an export by at most one frame. True when it made progress worth following up at once.
-priv fn export_some(mut w: Worker) -> bool needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+priv fn export_some(mut w: Worker) -> bool
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    if !exports_fit(mut w) { return false }
     match (try w.exporter.step(mut w.store, 2000)) {
         .Err(e) => {
             w.unsaved = true
@@ -246,7 +269,7 @@ priv fn save_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, std.sys.Fs } 
 }
 
 priv fn take_item(mut w: Worker, item: Item, now_ns: u64)
-    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } {
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     match item {
         .Frame(f) => {
             let note = record_frame(mut w, f)
@@ -264,7 +287,7 @@ priv fn take_item(mut w: Worker, item: Item, now_ns: u64)
 
 /// One round of work. Returns how long the worker may rest, which new work cuts short.
 priv fn take_turn(mut w: Worker) -> u64
-    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks } {
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
     let taken: u64 = 0
     while taken < 32 {
         let now = std.sys.Clock.now()
@@ -275,6 +298,7 @@ priv fn take_turn(mut w: Worker) -> u64
     }
     let now = std.sys.Clock.now()
     save_again(mut w, now)
+    keep_decks_later(mut w, now)
     // Recording comes first: an export waits while the queue is filling.
     let busy = w.export is .Rendering { .. } || w.export is .Finishing { .. }
     let moved = false
@@ -295,7 +319,8 @@ priv fn has_export(w: Worker) -> bool {
 }
 
 /// Records what is still queued within the drain time, then finishes files and state.
-priv fn stop_worker(mut w: Worker) needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks } fails { LiveReplayError } {
+priv fn stop_worker(mut w: Worker)
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     ReplayFeed.enter(.Draining)
     let until = std.sys.Clock.now() + w.config.drain_ms * 1_000_000
     while std.sys.Clock.now() < until {
@@ -308,16 +333,27 @@ priv fn stop_worker(mut w: Worker) needs { ReplayFeed, std.sys.Fs, std.sys.Clock
     ReplayFeed.clear(.B)
     let closed = try w.store.close()
     w.unsaved = closed.is_err()
+    let kept = try keep_decks(mut w, .Stable)
     w.stale = true
     report_view(mut w, std.sys.Clock.now(), true)
     // The exact edge replaces the reservation, so the next run need not skip ahead.
     let marked = try write_edge(w.edge.path, w.edge.used_ns)
     if closed is .Err(error) { fail LiveReplayError.Store { error: error.clone() } }
     if marked is .Err(e) { fail e.clone() }
+    if kept is .Err(e) {
+        fail LiveReplayError.Store { error: .Io { operation: "save decks", path: e.path.clone(), kind: e.kind } }
+    }
 }
 
-priv fn serve(c: LiveReplayConfig) needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks } fails { LiveReplayError } {
+priv fn serve(c: LiveReplayConfig)
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    // A refused start still tells what was measured.
+    if (try check_start_space(c)) is .Err(e) {
+        ReplayFeed.publish(ReplayView { free_bytes: freemix.live_sink.Volume.available(c.store.dir), storage_low: true })
+        fail e
+    }
     let w = mount_worker(c)?
+    if !w.resume_note.is_empty() { ReplayFeed.fault(w.resume_note) }
     report_view(mut w, std.sys.Clock.now(), true)
     ReplayFeed.enter(.Running)
     while !ReplayFeed.stopping() && !std.tasks.scope_cancelled() {
@@ -330,9 +366,12 @@ priv fn serve(c: LiveReplayConfig) needs { ReplayFeed, std.sys.Fs, std.sys.Clock
 /// The disk worker. Fork it once beside the reactor with the same `ReplayDesk.Live`; it returns after
 /// `ReplayDesk.shutdown`, or when its scope is cancelled.
 ///
+/// `Volume` is only asked when `minimum_free_bytes` is set, and then has to be a live one.
+///
 /// It holds the directory lock from before recovery until everything is saved. Give it its own
 /// `Sinks`: exports pump the service they use, and would stall live recorders that share it.
-pub fn run_live_replay() needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks } fails { LiveReplayError } {
+pub fn run_live_replay()
+    needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     if !ReplayFeed.claim() { fail LiveReplayError.AlreadyRun }
     let c = ReplayFeed.config()
     let done = try {

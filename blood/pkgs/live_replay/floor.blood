@@ -1,0 +1,112 @@
+namespace freemix.live_replay
+
+// `minimum_free_bytes`: free space that recordings and exports leave alone. Below it frames are
+// refused and exports wait; nothing is deleted to get above it. Small files that replace themselves
+// (decks, state after a removal, end marks) may still be written, which is what the reserve is for.
+
+/// Frames recorded before free space is measured again, at most.
+priv const MEASURE_BYTES: u64 = 67_108_864
+priv const MEASURE_NS: u64 = 1_000_000_000
+/// Free space an interrupted export wants on top, so that it does not start and stop forever.
+priv const RESUME_MARGIN: u64 = 268_435_456
+
+priv struct Floor {
+    /// Measured for the store, less what was recorded since.
+    free: Option<u64> = .None
+    spent: u64 = 0
+    /// Largest frame so far, which has to fit above the floor.
+    frame: u64 = 0
+    low: bool = false
+    measured_ns: u64 = 0
+    exports_low: bool = false
+    /// What the export volume needs before an interrupted export starts over.
+    resume: u64 = 0
+}
+
+priv fn space_text(free: Option<u64>, minimum: u64) -> str {
+    let .Some(x) = free else { return "free space cannot be measured; ${minimum} bytes must stay free" }
+    "${x} bytes are free; ${minimum} must stay free"
+}
+
+/// Whether a volume has `need` bytes above the floor. An unknown amount is not enough.
+priv fn above(free: Option<u64>, minimum: u64, need: u64) -> bool {
+    let .Some(x) = free else { return false }
+    x >= minimum.saturating_add(need)
+}
+
+priv fn check_start_space(c: LiveReplayConfig) -> Floor needs { freemix.live_sink.Volume } fails { LiveReplayError } {
+    if c.minimum_free_bytes == 0 { return Floor {} }
+    let free = freemix.live_sink.Volume.available(c.store.dir)
+    if !above(free, c.minimum_free_bytes, 0) { refuse("replay storage is low: ${space_text(free, c.minimum_free_bytes)}")? }
+    Floor { free }
+}
+
+priv fn measure_store(mut w: Worker) needs { ReplayFeed, freemix.live_sink.Volume } {
+    let minimum = w.config.minimum_free_bytes
+    w.floor.free = freemix.live_sink.Volume.available(w.config.store.dir)
+    w.floor.spent = 0
+    let low = !above(w.floor.free, minimum, w.floor.frame)
+    if low && !w.floor.low { ReplayFeed.fault("replay storage is low: ${space_text(w.floor.free, minimum)}") }
+    w.floor.low = low
+}
+
+/// Keeps the reported space current while nothing is recorded.
+priv fn measure_again(mut w: Worker, now_ns: u64) needs { ReplayFeed, freemix.live_sink.Volume } {
+    if w.config.minimum_free_bytes == 0 || now_ns < w.floor.measured_ns { return }
+    w.floor.measured_ns = now_ns + MEASURE_NS
+    measure_store(mut w)
+}
+
+/// True if a frame can be written without going below the floor.
+priv fn frame_fits(mut w: Worker, bytes: u64) -> bool needs { ReplayFeed, freemix.live_sink.Volume } {
+    if w.config.minimum_free_bytes == 0 { return true }
+    w.floor.frame = std.num.max<u64>(w.floor.frame, bytes)
+    let known = !w.floor.low && w.floor.spent < MEASURE_BYTES &&
+        above(w.floor.free, w.config.minimum_free_bytes, w.floor.spent.saturating_add(w.floor.frame))
+    if !known { measure_store(mut w) }
+    if w.floor.low { return false }
+    w.floor.spent += bytes
+    true
+}
+
+/// Refuses actions that would protect or write more media while space is low.
+priv fn need_space(mut w: Worker, action: ReplayAction) needs { ReplayFeed, freemix.live_sink.Volume } fails { LiveReplayError } {
+    let minimum = w.config.minimum_free_bytes
+    if minimum == 0 { return }
+    match action {
+        .SaveMarked { .. } | .SaveLast { .. } | .CaptureMarks { .. } | .CaptureLast { .. } | .ProtectReel { .. } | .SetReel { .. } => {
+            measure_store(mut w)
+            if !above(w.floor.free, minimum, 0) { refuse("replay storage is low: ${space_text(w.floor.free, minimum)}")? }
+        }
+        .Export { .. } | .ExportAs { .. } => {
+            let free = freemix.live_sink.Volume.available(w.config.export_dir)
+            if !above(free, minimum, 0) { refuse("export storage is low: ${space_text(free, minimum)}")? }
+        }
+        _ => (),
+    }
+}
+
+/// False while the export volume is low. A rendering export then gives up its partial file and
+/// stays queued. One that only waits for its encoder to finish is left to.
+priv fn exports_fit(mut w: Worker) -> bool
+    needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    let minimum = w.config.minimum_free_bytes
+    if minimum == 0 || w.export is .Finishing { .. } { return true }
+    let free = freemix.live_sink.Volume.available(w.config.export_dir)
+    if above(free, std.num.max<u64>(minimum, w.floor.resume), 0) {
+        w.floor.exports_low = false
+        w.floor.resume = 0
+        return true
+    }
+    if !w.floor.exports_low { ReplayFeed.fault("export storage is low: ${space_text(free, minimum)}") }
+    w.floor.exports_low = true
+    if w.export is .Rendering { .. } {
+        w.exporter.close()
+        let _ = freemix.replay.RecordExportQueue.recover(mut w.store.state.exports, mut w.store.state.catalog)
+        w.export = .Idle
+        w.stale = true
+        let after = freemix.live_sink.Volume.available(w.config.export_dir) ?? minimum
+        w.floor.resume = std.num.max<u64>(after, minimum).saturating_add(RESUME_MARGIN)
+    }
+    false
+}

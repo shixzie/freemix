@@ -27,6 +27,10 @@ pub struct LiveReplayConfig {
     pub queue_actions: u64 = 64
     /// How long a shutdown may spend on frames that are still queued.
     pub drain_ms: u64 = 5_000
+    /// Free space to leave on the volumes of `store.dir` and `export_dir`. Zero turns this off. With it
+    /// the worker does not start, record or export below the floor, or where free space is unknown. It
+    /// deletes nothing to get above it, so the operator has to make room.
+    pub minimum_free_bytes: u64 = 0
 }
 
 /// One frame offered for recording. `at_ns` is `std.sys.Clock.now()` at capture; the worker turns
@@ -58,7 +62,8 @@ pub enum ReplayOffer {
     BadShape
 }
 
-/// Operator actions, run in order with the frames offered before them. They change recordings and
+/// Operator actions, run in order with the frames offered before them. An action is `Done` once its
+/// effect is saved, also on decks, marks and playlists; decks come back paused after a restart. They change recordings and
 /// write files: only accept them from an administrator or operator session.
 @derive(Eq, Show)
 pub enum ReplayAction {
@@ -104,7 +109,7 @@ pub enum ReplayAction {
     ShowLive { deck: freemix.replay.ReplayChannelId, live: bool }
     /// Links the decks and moves the other one to this deck's event, position and speed.
     LinkFrom { deck: freemix.replay.ReplayChannelId }
-    /// Replaces what the deck plays next each time an event played to its end. Lost at a restart.
+    /// Replaces what the deck plays next each time an event played to its end.
     SetPlaylist { deck: freemix.replay.ReplayChannelId, items: Vec<ReplayPlaylistItem> }
     PlaylistFromList { deck: freemix.replay.ReplayChannelId, list: freemix.replay.ListId }
     /// Cues the next or previous playlist entry that still exists, playing if the deck was.
@@ -117,7 +122,7 @@ pub enum ReplayAction {
     ForgetExport { job: freemix.replay.ExportJobId }
 }
 
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct ReplayPlaylistItem {
     pub event: freemix.replay.EventId
     /// Nothing, or an angle the event does not have, plays the preferred one.
@@ -129,7 +134,7 @@ pub struct ReplayPlaylistItem {
 }
 
 /// Where a deck was before `ShowLive`.
-@derive(Copy, Eq, Show)
+@derive(Copy, Eq, Show, std.Json)
 pub struct ReplayRecall {
     pub event: freemix.replay.EventId
     pub timeline: freemix.replay.TimelineRange
@@ -224,7 +229,7 @@ pub enum ReplayPhase { Starting, Running, Draining, Stopped, Failed }
 @derive(Copy, Eq, Show)
 pub enum CaptureNote {
     Stored
-    /// Protected media fills the budget.
+    /// Protected media fills the budget, or free space is at `minimum_free_bytes`.
     Full
     /// The frame was invalid, for example because its time did not advance.
     Rejected
@@ -270,6 +275,12 @@ pub struct ReplayView {
     pub player_a: ReplayPlayer = ReplayPlayer {}
     pub player_b: ReplayPlayer = ReplayPlayer {}
     pub sources: Vec<ReplaySourceInfo> = []
+    /// Last measured for the store. Nothing without `minimum_free_bytes`, or if it cannot be measured.
+    pub free_bytes: Option<u64> = .None
+    /// Frames are refused because of `minimum_free_bytes`.
+    pub storage_low: bool = false
+    /// Exports wait because of `minimum_free_bytes`.
+    pub exports_low: bool = false
 }
 
 @derive(Eq, Show)
@@ -285,7 +296,7 @@ pub struct ReplayHealth {
 
 /// Running, saved, and every camera's latest frame reached the disk.
 pub fn ReplayHealth.is_healthy(h: ReplayHealth) -> bool {
-    if h.phase != .Running || h.view.unsaved { return false }
+    if h.phase != .Running || h.view.unsaved || h.view.storage_low { return false }
     for c in h.cameras { if c.last is .Some(note) { if note != .Stored { return false } } }
     true
 }
@@ -333,5 +344,6 @@ pub fn check_live_replay_config(c: LiveReplayConfig) fails { LiveReplayError } {
     if c.queue_frames == 0 || c.queue_frames > 1000 { bad_live_config("queue_frames must be 1 to 1000")? }
     if c.queue_bytes < 4096 || c.queue_bytes > 17_179_869_184 { bad_live_config("queue_bytes must be 4 KiB to 16 GiB")? }
     if c.queue_actions == 0 || c.queue_actions > 1000 { bad_live_config("queue_actions must be 1 to 1000")? }
+    if c.minimum_free_bytes > 1_125_899_906_842_624 { bad_live_config("minimum_free_bytes must be at most 1 PiB")? }
     if c.drain_ms > 600_000 { bad_live_config("drain_ms must be at most 10 minutes")? }
 }

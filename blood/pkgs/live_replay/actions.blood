@@ -204,6 +204,8 @@ priv fn cancel_export(mut w: Worker, job: freemix.replay.ExportJobId) -> ReplayD
         fail LiveReplayError.Refused { detail: "there is no export job ${job.value}" }
     }
     if before.state.is_terminal() { refuse("export job ${job.value} already ended")? }
+    // Another one may need less room.
+    w.floor.resume = 0
     let failed = try w.exporter.cancel(mut w.store, job)
     w.export = .Idle
     if failed is .Err(e) {
@@ -218,7 +220,7 @@ priv fn need_cue(w: Worker, deck: freemix.replay.ReplayChannelId) fails { LiveRe
     if cued(freemix.replay.ReplayDecks.channel(w.decks, deck)) is .None { refuse("the deck has no event cued")? }
 }
 
-priv fn act_on(mut w: Worker, action: ReplayAction) -> ReplayDone
+priv fn apply_action(mut w: Worker, action: ReplayAction) -> ReplayDone
     needs { ReplayFeed, std.sys.Fs, freemix.live_sink.Sinks } fails { LiveReplayError } {
     match action {
         .MarkIn { deck } => {
@@ -259,11 +261,11 @@ priv fn act_on(mut w: Worker, action: ReplayAction) -> ReplayDone
             .Done
         }
         .Play { deck, permille } => {
-            leave_live(mut w, deck)
-            need_cue(w, deck)?
             let rate = try { freemix.replay.PlaybackRate.from_milli(permille)? } catch {
                 e => fail LiveReplayError.Refused { detail: "${e}" }
             }
+            leave_live(mut w, deck)
+            need_cue(w, deck)?
             freemix.replay.ReplayDecks.play(mut w.decks, deck, rate)
             for d in deck_targets(w, deck) {
                 let p = deck_player(w, d)
@@ -313,6 +315,7 @@ priv fn act_on(mut w: Worker, action: ReplayAction) -> ReplayDone
         .Audio { deck, policy } => {
             if policy.variable_speed == .PitchCorrect { refuse("pitch correction is not supported")? }
             if policy.gain_milli_db > 24_000 || policy.gain_milli_db < -120_000 { refuse("gain is out of range")? }
+            if policy.source is .Camera(id) { if !knows_camera(w, id) { refuse("camera ${id.value} is not recorded")? } }
             freemix.replay.ReplayDecks.set_audio_policy(mut w.decks, deck, policy)
             .Done
         }
