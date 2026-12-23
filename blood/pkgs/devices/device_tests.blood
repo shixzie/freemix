@@ -205,3 +205,13 @@ test "lavfi stalled beyond the deadline reports timeout" {
         assert refused
     }
 }
+
+test "continuous input options carry no output limit and refuse unsafe selectors" {
+    let d = Device { backend: .Pulse, kind: .Microphone, key: "pulse:mic", label: "mic", source: "mic" }
+    let args = continuous(d, audio())?
+    assert args == ["-f", "pulse", "-i", "mic"]
+    d.source = "server:mic"
+    assert (try continuous(d, audio())).is_err()
+    d.source = "mic"
+    assert (try continuous(d, video())).is_err()
+}

@@ -113,11 +113,7 @@ priv fn av_input(mut args: Vec<str>, device: Device) fails { DeviceError } {
     }
 }
 
-/// Pure preview. Do not log the returned argv: it contains the device selector.
-/// Acquisition always rebuilds the plan from a fresh inventory.
-pub fn negotiate(device: Device, format: Format) -> Plan fails { DeviceError } {
-    let n = byte_count(device.kind, format)?
-    let args = base()
+priv fn input(mut args: Vec<str>, device: Device, format: Format) -> Option<VideoMode> fails { DeviceError } {
     let native_mode: Option<VideoMode> = .None
     if !valid_text(device.source) { fail DeviceError.InvalidSelection }
     match device.backend {
@@ -147,8 +143,28 @@ pub fn negotiate(device: Device, format: Format) -> Plan fails { DeviceError } {
         }
         _ => av_input(mut args, device)?
     }
+    native_mode
+}
+
+/// Pure preview. Do not log the returned argv: it contains the device selector.
+/// Acquisition always rebuilds the plan from a fresh inventory.
+pub fn negotiate(device: Device, format: Format) -> Plan fails { DeviceError } {
+    let n = byte_count(device.kind, format)?
+    let args = base()
+    let native_mode = input(mut args, device, format)?
     output(mut args, format)
     Plan { format, byte_count: n, native_mode, args }
+}
+
+/// The validated FFmpeg input options, ending in `-i <device>`, for continuous capture. The
+/// caller adds global and output options. `format` only guides the native mode: its frame or
+/// sample count must be valid but does not limit the capture. Do not log the result.
+/// Pass a device fresh from `probe`, and only after operator consent.
+pub fn continuous(device: Device, format: Format) -> Vec<str> fails { DeviceError } {
+    let _ = byte_count(device.kind, format)?
+    let args: Vec<str> = []
+    let _ = input(mut args, device, format)?
+    args
 }
 
 priv fn run_capture(args: Vec<str>, n: u64) -> Vec<u8> needs { std.sys.Process, std.sys.Env } fails { DeviceError } {

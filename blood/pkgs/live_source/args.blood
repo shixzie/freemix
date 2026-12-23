@@ -1,0 +1,199 @@
+namespace freemix.live_source
+
+// Playlist-like and pattern demuxers are left out for files, so one file cannot name others.
+priv const FILE_FORMATS: str = "mov,mp4,m4a,matroska,webm,avi,mpegts,mpeg,mpegvideo,h264,hevc,flv,wav,w64,aiff,caf,mp3,aac,ac3,eac3,flac,ogg,mxf,gif,apng,asf,dv,ivf,nut"
+priv const URL_FORMATS: str = "rtsp,rtp,sdp,flv,live_flv,mpegts,hls,mov,mp4,matroska,webm,mp3,aac,ac3,eac3,ogg,flac,wav,webvtt"
+
+priv fn pair(mut args: Vec<str>, key: str, value: str) {
+    args.push(key.clone())
+    args.push(value.clone())
+}
+
+priv fn clean(s: str, limit: u64) -> bool {
+    if s.len() == 0 || s.len() > limit { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// The protocols a URL may use, itself and through playlists or redirects; None refuses it.
+priv fn protocols(url: str) -> Option<str> {
+    if !clean(url, 2048) || url.contains(" ") { return .None }
+    let at = std.text.find(url, "://") ?? 0
+    if at == 0 || url.len() <= at + 3 || url.byte(at + 3) == '/' { return .None }
+    let scheme: str = url[..at].clone()
+    if scheme == "rtsp" { return .Some("rtsp,rtp,udp,tcp") }
+    if scheme == "rtsps" { return .Some("rtsps,rtsp,rtp,srtp,udp,tcp,tls") }
+    if scheme == "rtmp" { return .Some("rtmp,tcp") }
+    if scheme == "rtmps" { return .Some("rtmps,rtmp,tls,tcp") }
+    if scheme == "srt" { return .Some("srt") }
+    if scheme == "udp" { return .Some("udp") }
+    if scheme == "http" { return .Some("http,https,tls,tcp,crypto") }
+    if scheme == "https" { return .Some("https,tls,tcp,crypto") }
+    .None
+}
+
+priv fn seconds(ms: u64) -> str {
+    let part = ms % 1000
+    let zeros = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${ms / 1000}.${zeros}${part}"
+}
+
+priv fn clip_input(mut args: Vec<str>, clip: Clip, at_ms: u64) {
+    pair(mut args, "-protocol_whitelist", "file")
+    pair(mut args, "-format_whitelist", FILE_FORMATS)
+    let start = clip.start_ms + at_ms
+    if start > 0 { pair(mut args, "-ss", seconds(start)) }
+    if clip.end_ms is .Some(end) { pair(mut args, "-t", seconds(end - start)) }
+    pair(mut args, "-i", "file:${clip.path}")
+}
+
+priv fn device_format(spec: SourceSpec) -> freemix.devices.Format {
+    if spec.video is .Some(c) {
+        let fps = std.num.max<u64>(c.rate.fps_nominal(), 1)
+        return .Video { mode: freemix.devices.VideoMode { width: c.width, height: c.height, fps }, frames: 1 }
+    }
+    .Audio { rate: RATE, channels: 2, samples: 1 }
+}
+
+/// FFmpeg options for one run. `video` and `audio` say which streams this run decodes.
+priv fn decode_args(spec: SourceSpec, clip: u64, at_ms: u64, video: bool, audio: bool) -> Vec<str> fails { SourceError } {
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-filter_threads", "2"]
+    let sound = "0:a:0"
+    match spec.input {
+        .Clips { clips, .. } => {
+            clip_input(mut args, clips[clip], at_ms)
+            // A second demuxer lets either stream run ahead however the file interleaves them.
+            if video && audio {
+                clip_input(mut args, clips[clip], at_ms)
+                sound = "1:a:0"
+            }
+        }
+        .Device(d) => {
+            let more = try { freemix.devices.continuous(d, device_format(spec))? } catch {
+                e => fail SourceError.Device(e),
+            }
+            for a in more { args.push(a.clone()) }
+        }
+        .Url(url) => {
+            let .Some(allowed) = protocols(url) else { fail SourceError.InvalidSpec }
+            pair(mut args, "-protocol_whitelist", allowed)
+            pair(mut args, "-format_whitelist", URL_FORMATS)
+            pair(mut args, "-i", url)
+        }
+    }
+    if video && spec.video is .Some(c) {
+        // Capital V skips cover art.
+        pair(mut args, "-map", "0:V:0")
+        let size = "${c.width}:${c.height}"
+        pair(mut args, "-vf", "fps=${c.rate.num}/${c.rate.den}:start_time=0,scale=iw*sar:ih,setsar=1,scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0")
+        pair(mut args, "-fps_mode", "passthrough")
+        if spec.input is .Clips { clips, .. } {
+            if clips[clip].end_ms is .Some(end) {
+                // The last source frame may outlast the trim, which `-t` does not cut.
+                let part = (end - clips[clip].start_ms - at_ms) * c.rate.num
+                let whole = 1000 * c.rate.den
+                pair(mut args, "-frames:v", "${(part + whole - 1) / whole}")
+            }
+        }
+        pair(mut args, "-c:v", "rawvideo")
+        pair(mut args, "-f", "rawvideo")
+        args.push("pipe:1")
+    }
+    if audio {
+        pair(mut args, "-map", sound)
+        pair(mut args, "-af", "aresample=48000:async=1:first_pts=0")
+        pair(mut args, "-ar", "48000")
+        pair(mut args, "-ac", "2")
+        pair(mut args, "-c:a", "pcm_f32le")
+        pair(mut args, "-f", "f32le")
+        args.push("pipe:3")
+    }
+    args
+}
+
+priv fn probe_args(clip: Clip) -> Vec<str> {
+    [
+        "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS.clone(),
+        "-show_entries", "stream=codec_type:stream_disposition=attached_pic:format=duration",
+        "-of", "default=nw=1", "file:${clip.path}",
+    ]
+}
+
+@derive(Copy, Eq, Show)
+priv struct Streams {
+    video: bool = false
+    audio: bool = false
+    duration_ms: Option<u64> = .None
+}
+
+priv fn parse_probe(text: str) -> Streams {
+    let out = Streams {}
+    let pending = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.starts_with("codec_type=") {
+            pending = line == "codec_type=video"
+            if line == "codec_type=audio" { out.audio = true }
+        } else if line == "DISPOSITION:attached_pic=0" && pending {
+            out.video = true
+        } else if line.starts_with("duration=") {
+            let s = std.num.parse_f64(line[9..]) ?? -1.0
+            if s >= 0.0 && s < 1.0e9 { out.duration_ms = .Some((s * 1000.0).to_u64()) }
+        }
+    }
+    out
+}
+
+priv fn mentions(log: str, words: Vec<str>) -> bool {
+    for w in words { if log.contains(w) { return true } }
+    false
+}
+
+priv fn classify(log: str, code: u8) -> SourceError {
+    if mentions(log, ["matches no streams"]) { return .MissingStream }
+    if mentions(log, ["No such file", "404 Not Found", "No such device", "device not found"]) { return .NotFound }
+    if mentions(log, ["Permission denied", "Operation not permitted", "not authorized", "401 Unauthorized", "403 Forbidden"]) {
+        return .Denied
+    }
+    if mentions(log, ["resource busy"]) { return .Busy }
+    if mentions(log, ["Connection refused", "timed out", "unreachable", "Failed to resolve", "No route to host",
+        "Connection reset", "Server returned 5"]) { return .Unreachable }
+    if mentions(log, ["not on whitelist", "Protocol not found", "Invalid data found", "Unknown input format"]) {
+        return .UnsupportedMedia
+    }
+    .Decoder { code }
+}
+
+priv fn check_spec(spec: SourceSpec) fails { SourceError } {
+    if spec.video is .None && !spec.audio { fail SourceError.InvalidSpec }
+    if spec.buffer_frames < 2 || spec.buffer_frames > MAX_BUFFER_FRAMES || spec.retries > 1000 ||
+        spec.stall_ms < 100 || spec.stall_ms > 600_000 { fail SourceError.InvalidSpec }
+    if spec.video is .Some(c) {
+        if c.width < 2 || c.height < 2 || c.width > 8192 || c.height > 8192 || c.width * c.height > 4096 * 2160 {
+            fail SourceError.InvalidSpec
+        }
+        let r = c.rate
+        // Each frame must fit one read, so the slowest rate is 12 frames per second.
+        if r.den == 0 || r.den > 100_000 || r.num < r.den * 12 || r.num > r.den * 240 { fail SourceError.InvalidSpec }
+    }
+    match spec.input {
+        .Clips { clips, .. } => {
+            if clips.len() == 0 || clips.len() > MAX_CLIPS { fail SourceError.InvalidSpec }
+            for c in clips {
+                if !clean(c.path, 4096) || c.start_ms > 1_000_000_000 { fail SourceError.InvalidSpec }
+                if c.end_ms is .Some(end) {
+                    if end <= c.start_ms || end > 1_000_000_000 { fail SourceError.InvalidSpec }
+                }
+            }
+        }
+        .Url(url) => { if protocols(url) is .None { fail SourceError.InvalidSpec } }
+        .Device(_) => {
+            // A device carries pictures or sound, never both. Open two sources instead.
+            if spec.video is .Some(_) && spec.audio { fail SourceError.InvalidSpec }
+            let _ = decode_args(spec, 0, 0, !spec.audio, spec.audio)?
+        }
+    }
+}

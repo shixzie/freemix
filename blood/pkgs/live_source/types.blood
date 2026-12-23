@@ -1,0 +1,157 @@
+namespace freemix.live_source
+
+pub const RATE: u64 = 48_000
+/// The most stereo sample frames one `read` may ask for.
+pub const MAX_READ: u64 = 4096
+pub const MAX_SOURCES: u64 = 32
+pub const MAX_CLIPS: u64 = 1024
+pub const MAX_BUFFER_FRAMES: u64 = 64
+/// Decoded video all open sources may hold between them.
+pub const MAX_VIDEO_BYTES: u64 = 1_610_612_736
+
+/// Failures never carry FFmpeg's text, because it can quote URLs and their credentials.
+@derive(Copy, Eq, Show)
+pub enum SourceError {
+    InvalidSpec
+    /// Too many sources, or too much buffered video in total.
+    Capacity
+    UnknownSource { id: u64 }
+    /// The sample count is zero, above MAX_READ, or more than one away from the video frame's length.
+    InvalidRead
+    /// Seeking needs clips, and `restart` cannot reopen a device: probe it and open it again.
+    NotSupported
+    Device(freemix.devices.DeviceError)
+    MissingTool
+    NotFound
+    Denied
+    Busy
+    Unreachable
+    /// The media lacks the streams the spec asked for.
+    MissingStream
+    /// A disallowed container or protocol, or unreadable media.
+    UnsupportedMedia
+    /// A whole pass through the playlist produced nothing.
+    Empty
+    /// No data for `stall_ms`.
+    Stalled
+    /// A live input ended, or one of its streams did.
+    Disconnected
+    Decoder { code: u8 }
+    /// The process service failed.
+    Process
+}
+
+/// A local file. `start_ms` and `end_ms` trim it; positions count from `start_ms`.
+@derive(Eq, Show)
+pub struct Clip {
+    pub path: str
+    pub start_ms: u64 = 0
+    pub end_ms: Option<u64> = .None
+}
+
+pub enum Input {
+    /// One or more clips played in order.
+    Clips { clips: Vec<Clip>, repeat: bool }
+    /// A device from `freemix.devices.probe`, which the caller runs after operator consent.
+    Device(freemix.devices.Device)
+    /// rtsp, rtsps, rtmp, rtmps, srt, udp, http or https. Opened only because it was given here.
+    Url(str)
+}
+
+/// Frames are fitted into `width` x `height` with transparent bars.
+@derive(Copy, Eq, Show)
+pub struct Canvas {
+    pub width: u64
+    pub height: u64
+    pub rate: freemix.types.FrameRate
+}
+
+/// Request video, audio or both. A clip lacking one of two requested streams supplies
+/// transparent frames or silence for it; a URL lacking one fails with MissingStream.
+pub struct SourceSpec {
+    pub input: Input
+    pub video: Option<Canvas> = .None
+    pub audio: bool = false
+    pub paused: bool = false
+    /// Decoded frames held ahead (2..=MAX_BUFFER_FRAMES). For live inputs this bounds latency.
+    pub buffer_frames: u64 = 6
+    pub stall_ms: u64 = 10_000
+    /// Consecutive reconnects of a URL before it stays Failed. Delivered media resets the count.
+    pub retries: u64 = 8
+}
+
+@derive(Copy, Eq, Show)
+pub enum SourceState {
+    /// Not enough media yet; ask again.
+    Buffering
+    Playing
+    Paused
+    /// The playlist is finished. Seek to play again.
+    Ended
+    /// A live input was lost and will be reopened.
+    Recovering { attempt: u64, error: SourceError }
+    /// Stopped until `restart` or `seek`.
+    Failed { error: SourceError }
+}
+
+/// One tick. `state` is Playing exactly when media was delivered and time advanced. A paused
+/// source instead repeats its next image, without audio and without advancing.
+pub struct Block {
+    pub state: SourceState
+    /// Tightly packed straight RGBA8.
+    pub image: Option<freemix.types.RawVideo> = .None
+    /// Interleaved stereo at 48 kHz, exactly the requested count.
+    pub audio: Option<Vec<f32>> = .None
+    /// Sample frames of silence added at the very end of the media.
+    pub padded: u64 = 0
+    pub clip: u64 = 0
+    pub position_ms: u64 = 0
+    /// Changes whenever a seek, restart or reconnect breaks continuity.
+    pub generation: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct SourceStatus {
+    pub id: u64
+    pub state: SourceState
+    pub paused: bool
+    pub generation: u64
+    pub clip: u64
+    pub position_ms: u64
+    /// The current clip's trimmed length, once known.
+    pub duration_ms: Option<u64>
+    pub buffered_frames: u64
+    pub buffered_samples: u64
+    /// Ticks discarded because a live source was read too slowly.
+    pub dropped: u64
+    /// Reads that found a playing source short of media.
+    pub underruns: u64
+    pub reconnects: u64
+    pub last_error: Option<SourceError>
+    /// Nonzero when FFmpeg reported problems in the current clip or connection.
+    pub message_bytes: u64
+}
+
+/// Media ingestion through FFmpeg children. Clips advance only as they are read, so neither
+/// wall time nor control calls move them. Live inputs keep their newest `buffer_frames`.
+pub service Sources {
+    /// Validates and registers a source. `poll` does the work.
+    fn open(spec: SourceSpec) -> u64 fails { SourceError }
+    /// Moves decoded data from every source for at most about `budget_ms`; zero makes one
+    /// nonblocking pass. Returns early once every buffer is full. A pipe holds far less than one
+    /// frame, so video needs a nonzero budget or many calls per tick.
+    fn poll(budget_ms: u64)
+    /// Takes one tick: the next video frame, if requested, with exactly `frames` stereo sample
+    /// frames, if requested. Both arrive or neither does.
+    fn read(id: u64, frames: u64) -> Block fails { SourceError }
+    fn pause(id: u64) fails { SourceError }
+    fn resume(id: u64) fails { SourceError }
+    /// Continues at `at_ms` into the trimmed clip, also after Ended or Failed.
+    fn seek(id: u64, clip: u64, at_ms: u64) fails { SourceError }
+    fn set_repeat(id: u64, repeat: bool) fails { SourceError }
+    /// Reopens a clip at its last position or a URL at once, with fresh retries.
+    fn restart(id: u64) fails { SourceError }
+    fn status(id: u64) -> SourceStatus fails { SourceError }
+    fn list() -> Vec<u64>
+    fn close(id: u64) fails { SourceError }
+}

@@ -1,0 +1,274 @@
+namespace freemix.live_source
+
+priv bundle Host = {
+    std.os.Libc, std.sys.ProcSys, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv
+}
+
+priv const SMALL: Canvas = Canvas { width: 64, height: 64, rate: freemix.types.FPS_25 }
+
+priv fn run(program: str, args: Vec<str>) -> bool needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let id = try {
+        freemix.process.Processes.start(freemix.process.ProcSpec { program: program.clone(), args: args.clone() })?
+    } catch {
+        freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => return false,
+        _ => ?,
+    }
+    for _ in 0..4000 {
+        if freemix.process.Processes.poll_once(id)?.phase is .Exited { exit } {
+            freemix.process.Processes.release(id)?
+            return exit == .Code { code: 0 }
+        }
+        let _ = freemix.process.Processes.wait(id, false, 5)?
+    }
+    false
+}
+
+/// A 320x180 test clip of the given lengths; zero leaves the stream out.
+priv fn make_clip(path: str, video: str, audio: str) -> bool
+    needs { freemix.process.Processes } fails { freemix.process.ProcError } {
+    let args: Vec<str> = ["-nostdin", "-v", "error", "-y"]
+    if video != "0" {
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-i", "testsrc=size=320x180:rate=25:duration=${video}")
+    }
+    if audio != "0" {
+        pair(mut args, "-f", "lavfi")
+        pair(mut args, "-i", "sine=frequency=440:sample_rate=44100:duration=${audio}")
+    }
+    for a in ["-c:v", "ffv1", "-c:a", "pcm_s16le"] { args.push(a.clone()) }
+    args.push(path.clone())
+    run("ffmpeg", args)?
+}
+
+priv struct Tally {
+    ticks: u64 = 0
+    audio: u64 = 0
+    images: u64 = 0
+    loud: u64 = 0
+    changed: u64 = 0
+    padded: u64 = 0
+    max_buffered: u64 = 0
+    clips: Vec<u64> = []
+    previous: Vec<u8> = []
+    state: SourceState = .Buffering
+}
+
+/// Reads up to `limit` ticks of `n` samples, stopping when the source ends or fails.
+priv fn drain(id: u64, n: u64, limit: u64) -> Tally needs { Sources, std.sys.Clock } fails { SourceError } {
+    let out = Tally {}
+    for _ in 0..20_000 {
+        if out.ticks >= limit { break }
+        Sources.poll(20)
+        out.max_buffered = std.num.max<u64>(out.max_buffered, Sources.status(id)?.buffered_frames)
+        let b = Sources.read(id, n)?
+        out.state = b.state
+        if b.state is .Ended || b.state is .Failed { .. } { break }
+        if b.state is .Recovering { .. } { std.sys.Clock.sleep(std.time.millis(2)) }
+        if b.state != .Playing { continue }
+        out.ticks += 1
+        out.padded += b.padded
+        if out.clips.len() == 0 || out.clips[out.clips.len() - 1] != b.clip { out.clips.push(b.clip) }
+        if b.audio is .Some(xs) {
+            assert_len(xs.len(), n * 2)?
+            out.audio += n
+            if (xs.any { x => x > 0.05 }) { out.loud += 1 }
+        }
+        if b.image is .Some(f) {
+            assert_len(f.data.len(), 64 * 64 * 4)?
+            out.images += 1
+            if f.data != out.previous { out.changed += 1 }
+            out.previous = f.data.clone()
+        }
+    }
+    out
+}
+
+priv fn assert_len(got: u64, want: u64) fails { SourceError } {
+    if got != want { fail SourceError.InvalidRead }
+}
+
+priv fn clips(paths: Vec<str>, repeat: bool) -> Input {
+    .Clips { clips: paths.map { p => Clip { path: p.clone() } }, repeat }
+}
+
+test "urls, paths and shapes are validated without opening anything" {
+    for bad in ["", "file:///etc/passwd", "concat:a|b", "http://", "http:///x", "https://a b", "HTTP://x", "-i", "pipe:0",
+        "tcp://h:1", "data:text/plain,x", "http://h/\n"] { assert protocols(bad) is .None }
+    assert protocols("https://h/live.m3u8") == .Some("https,tls,tcp,crypto")
+    assert protocols("srt://h:9000?mode=caller") == .Some("srt")
+    check_spec(SourceSpec { input: clips(["a.mp4"], false), video: .Some(SMALL), audio: true })?
+    let bad: Vec<SourceSpec> = [
+        SourceSpec { input: clips(["a.mp4"], false) },
+        SourceSpec { input: clips([], false), audio: true },
+        SourceSpec { input: clips(["a\n"], false), audio: true },
+        SourceSpec { input: .Clips { clips: [Clip { path: "a", start_ms: 5, end_ms: .Some(5) }], repeat: false }, audio: true },
+        SourceSpec { input: clips(["a"], false), audio: true, buffer_frames: 1 },
+        SourceSpec { input: clips(["a"], false), video: .Some(Canvas { width: 64, height: 64, rate: freemix.types.FrameRate { num: 5, den: 1 } }) },
+        SourceSpec { input: .Url("file:a"), audio: true },
+    ]
+    for spec in bad { assert (try check_spec(spec)).is_err() }
+}
+
+test "a leading dash or protocol in a path stays a file name" {
+    let args = decode_args(SourceSpec { input: clips(["-y http://x"], false), audio: true }, 0, 1500, false, true)?
+    assert args.contains("file:-y http://x")
+    assert args.contains("1.500")
+    assert !args.contains("-map 0:V:0")
+}
+
+test "probe reports ignore cover art" {
+    let s = parse_probe("codec_type=audio\nDISPOSITION:attached_pic=0\ncodec_type=video\nDISPOSITION:attached_pic=1\nduration=1.250000\n")
+    assert s == Streams { video: false, audio: true, duration_ms: .Some(1250) }
+}
+
+test "clips play with exact counts, bounds, padding, looping, trim, seek and pause" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmsource")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let av = std.path.join(std.test.TempDir.path(dir), "av %d.mkv")
+        if !make_clip(av, "1", "1")? { return }
+        let long_sound = std.path.join(std.test.TempDir.path(dir), "tail.mkv")
+        assert make_clip(long_sound, "0.4", "1")?
+        let mute = std.path.join(std.test.TempDir.path(dir), "mute.mkv")
+        assert make_clip(mute, "0.4", "0")?
+        let tone = std.path.join(std.test.TempDir.path(dir), "tone.wav")
+        assert make_clip(tone, "0", "0.5")?
+
+        // One second at 25 fps is 25 frames and 48000 samples; the end is reported.
+        let a = Sources.open(SourceSpec { input: clips([av.clone()], false), video: .Some(SMALL), audio: true })?
+        let t = drain(a, 1920, 1000)?
+        assert t.state == .Ended
+        assert t.ticks == 25 && t.images == 25 && t.audio == 48_000 && t.changed == 25 && t.loud == 25
+        assert t.max_buffered <= 6
+        assert Sources.status(a)?.duration_ms == .Some(1000)
+        assert (try Sources.read(a, 1000)).is_err()
+        assert (try Sources.read(a, 0)).is_err()
+
+        // Seeking revives an ended source; pausing shows the target frame and holds it.
+        Sources.pause(a)?
+        Sources.seek(a, 0, 600)?
+        let still: Vec<u8> = []
+        for _ in 0..500 {
+            Sources.poll(10)
+            if Sources.read(a, 1920)?.image is .Some(f) { still = f.data.clone() }
+        }
+        assert still.len() == 16_384
+        // The canvas is square, so the 16:9 picture has transparent bars.
+        assert still[3] == 0 && still[(32 * 64 + 32) * 4 + 3] == 255
+        let held_still = Sources.read(a, 1920)?
+        assert held_still.state == .Paused && held_still.position_ms == 600 && held_still.audio is .None
+        Sources.resume(a)?
+        let first = Sources.read(a, 1920)?
+        assert first.state == .Playing && first.position_ms == 600
+        assert first.image is .Some(f) && f.data == still
+        assert drain(a, 1920, 1000)?.ticks == 9
+        Sources.close(a)?
+        assert (try Sources.status(a)).is_err()
+
+        // Trim, at a fractional rate.
+        let ntsc = Canvas { width: 64, height: 64, rate: freemix.types.FPS_2997 }
+        let b = Sources.open(SourceSpec {
+            input: .Clips { clips: [Clip { path: av.clone(), start_ms: 200, end_ms: .Some(700) }], repeat: false }
+            video: .Some(ntsc), audio: true
+        })?
+        let trimmed = drain(b, 1601, 1000)?
+        assert trimmed.ticks == 15 && trimmed.state == .Ended
+        assert Sources.status(b)?.duration_ms == .Some(500)
+        Sources.close(b)?
+
+        // Each playlist entry covers its longer stream, and the list repeats without a gap.
+        let c = Sources.open(SourceSpec { input: clips([long_sound, mute, tone.clone()], true), video: .Some(SMALL), audio: true })?
+        let list = drain(c, 1920, 100)?
+        assert list.ticks == 100 && list.padded == 0
+        assert list.clips == [0, 1, 2, 0, 1, 2, 0]
+        assert list.loud < 100 && list.loud > 60
+        assert list.max_buffered <= 6
+        Sources.set_repeat(c, false)?
+        assert drain(c, 1920, 1000)?.state == .Ended
+        Sources.close(c)?
+
+        // Audio only, in blocks unrelated to any frame; video only.
+        let d = Sources.open(SourceSpec { input: clips([tone], false), audio: true })?
+        let sound = drain(d, 1000, 1000)?
+        assert sound.ticks == 24 && sound.padded == 0 && sound.images == 0
+        let e = Sources.open(SourceSpec { input: clips([av.clone()], false), video: .Some(SMALL) })?
+        let silent = drain(e, 0, 1000)?
+        assert silent.images == 25 && silent.audio == 0
+        assert Sources.list() == [d, e]
+    } } }
+}
+
+test "failures stay visible and seek or restart recovers" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fmsource")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let path = std.path.join(std.test.TempDir.path(dir), "late.mkv")
+        let probe = std.path.join(std.test.TempDir.path(dir), "tone.wav")
+        if !make_clip(probe, "0", "0.2")? { return }
+        let id = Sources.open(SourceSpec { input: clips([path.clone()], false), video: .Some(SMALL), audio: true })?
+        assert drain(id, 1920, 10)?.state == .Failed { error: .NotFound }
+        assert Sources.status(id)?.last_error == .Some(.NotFound)
+        assert make_clip(path, "0.4", "0.4")?
+        Sources.poll(20)
+        assert Sources.read(id, 1920)?.state == .Failed { error: .NotFound }
+        Sources.restart(id)?
+        assert drain(id, 1920, 100)?.ticks == 10
+
+        // A playlist file must not make FFmpeg open the files it names.
+        let list = std.path.join(std.test.TempDir.path(dir), "list.m3u8")
+        std.sys.Fs.write_atomic(list, std.bytes.of_str("#EXTM3U\n#EXTINF:1,\n${path}\n#EXT-X-ENDLIST\n"))?
+        let blocked = Sources.open(SourceSpec { input: clips([list], false), audio: true })?
+        assert drain(blocked, 1000, 10)?.state == .Failed { error: .UnsupportedMedia }
+        let blind = Sources.open(SourceSpec { input: clips([probe], false), video: .Some(SMALL) })?
+        assert drain(blind, 0, 10)?.state == .Failed { error: .MissingStream }
+    } } }
+}
+
+test "a loopback stream drops old ticks, reports its loss and reconnects" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        if !run("ffmpeg", ["-version"])? { return }
+        let port = 20_000 + std.sys.Clock.now() / 1000 % 30_000
+        let url = "http://127.0.0.1:${port}/live"
+        let serve = freemix.process.ProcSpec {
+            program: "ffmpeg"
+            args: [
+                "-nostdin", "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=size=160x90:rate=25:duration=2",
+                "-re", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2", "-c:v", "mpeg2video",
+                "-c:a", "mp2", "-f", "mpegts", "-listen", "1", url.clone(),
+            ]
+        }
+        let first = freemix.process.Processes.start(serve)?
+        let id = Sources.open(SourceSpec { input: .Url(url), video: .Some(SMALL), audio: true, retries: 20 })?
+        // Never reading leaves only the newest frames.
+        let most: u64 = 0
+        for _ in 0..1500 {
+            Sources.poll(5)
+            let st = Sources.status(id)?
+            most = std.num.max<u64>(most, st.buffered_frames)
+            if st.dropped > 5 { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert Sources.status(id)?.dropped > 5 && most == 6
+        let live = drain(id, 1920, 5)?
+        assert live.ticks == 5 && live.loud == 5
+        let lost = false
+        for _ in 0..2000 {
+            Sources.poll(5)
+            if Sources.read(id, 1920)?.state is .Recovering { .. } {
+                lost = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        assert lost
+        freemix.process.Processes.abort(first)?
+        let before = Sources.status(id)?.generation
+        let second = freemix.process.Processes.start(serve)?
+        assert drain(id, 1920, 5)?.ticks == 5
+        let after = Sources.status(id)?
+        assert after.reconnects > 0 && after.generation >= before && after.last_error is .Some(_)
+        assert (try Sources.seek(id, 0, 0)).is_err()
+        Sources.close(id)?
+        freemix.process.Processes.abort(second)?
+    } } }
+}

@@ -1,0 +1,10 @@
+/// `freemix.live_source`: bounded FFmpeg ingestion of clips, probed devices and explicit URLs.
+Package {
+    name: "freemix.live_source"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "freemix.devices", allow_ffi: true }
+        Dep { name: "freemix.process", allow_ffi: true }
+        Dep { name: "freemix.types" }
+    ]
+}
