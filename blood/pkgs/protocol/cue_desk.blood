@@ -1,0 +1,233 @@
+namespace freemix.protocol
+
+// Operator control of saved cue lists (RC-017). Only the authority's clock
+// runs due steps, so there is no command for that. Rows name the kind of each
+// step but never the title text a step writes.
+
+pub const MAX_CUE_ARM_MS: u32 = 86_400_000
+pub const MAX_CUE_ISSUE_BYTES: u64 = 64
+/// Largest encoded answer. A full list fits, so answers have no pages.
+pub const MAX_CUE_DESK_BYTES: u64 = 48 * 1024
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueDeskCommand {
+    /// Without `cue`, fires the one on standby. `selected` is the input
+    /// selected on the sending console.
+    Go { list: u64, cue: Option<u64>, selected: Option<WireInputId> }
+    /// Fires like `Go`, `in_ms` after the frame this command runs on.
+    Arm { list: u64, cue: Option<u64>, in_ms: u32, selected: Option<WireInputId> }
+    Standby { list: u64, cue: u64 }
+    Back { list: u64 }
+    Skip { list: u64 }
+    /// Drops the waiting steps, the armed GO and any held timer.
+    Stop { list: u64 }
+    Reset { list: u64 }
+    /// Starts the timers that a restart put on hold.
+    Confirm { list: u64 }
+}
+
+pub fn CueDeskCommand.token(cmd: CueDeskCommand) -> str {
+    match cmd {
+        .Go { .. } => "cue_go", .Arm { .. } => "cue_arm", .Standby { .. } => "cue_standby", .Back { .. } => "cue_back",
+        .Skip { .. } => "cue_skip", .Stop { .. } => "cue_stop", .Reset { .. } => "cue_reset", .Confirm { .. } => "cue_confirm",
+    }
+}
+
+pub fn CueDeskCommand.list(cmd: CueDeskCommand) -> u64 {
+    match cmd {
+        .Go { list, .. } | .Arm { list, .. } | .Standby { list, .. } | .Back { list } | .Skip { list }
+            | .Stop { list } | .Reset { list } | .Confirm { list } => list,
+    }
+}
+
+priv fn bad_cue(field: str) -> WireError { .InvalidField { field: field.clone(), value: "invalid cue control" } }
+
+pub fn CueDeskCommand.validate(cmd: CueDeskCommand) fails { WireError } {
+    if cmd.list() == 0 { fail bad_cue("list") }
+    match cmd {
+        .Go { cue, selected, .. } | .Arm { cue, selected, .. } => {
+            if cue == .Some(0) { fail bad_cue("cue") }
+            if selected is .Some(input) && input.value == 0 { fail bad_cue("selected") }
+        },
+        .Standby { cue, .. } => if cue == 0 { fail bad_cue("cue") },
+        _ => {},
+    }
+    if cmd is .Arm { in_ms, .. } && (in_ms == 0 || in_ms > MAX_CUE_ARM_MS) { fail bad_cue("in_ms") }
+}
+
+// ------------------------------- status -------------------------------
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueDeskDue {
+    Frame { frame: u64 }
+    /// On hold since a restart, with this much left. Only `Confirm` starts it.
+    Held { frames_left: u64 }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueDeskTimer {
+    pub cue: u64
+    /// First step still to run; 0 for an armed GO.
+    pub step: u32
+    pub due: CueDeskDue
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct CueDeskTargets {
+    pub preview: Option<WireInputId>
+    pub program: Option<WireInputId>
+    pub selected: Option<WireInputId>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueDeskFault {
+    pub cue: u64
+    pub step: u32
+    /// Absent when the reason was not kept, as after a restart.
+    pub issue: Option<str>
+}
+
+/// What running a cue takes besides the Transition permission. This is for
+/// display; the authority checks again.
+@derive(Eq, Show, std.Json)
+pub struct CueDeskNeeds {
+    /// Why it would be refused for any session.
+    pub blocked: Option<str> = .None
+    pub selection: bool = false
+    pub edit: bool = false
+    pub audio: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueDeskStatus {
+    pub list: u64
+    pub name: str
+    pub cues: u32
+    /// Why nothing in this list can run. `invalid_cursor` clears on `Reset`.
+    pub unavailable: Option<str>
+    pub standby: Option<u64>
+    pub live: Option<u64>
+    pub played: Vec<u64>
+    pub waiting: Option<CueDeskTimer>
+    pub armed: Option<CueDeskTimer>
+    /// Inputs bound by the last GO, and by the armed one.
+    pub targets: Option<CueDeskTargets>
+    pub armed_targets: Option<CueDeskTargets>
+    pub fault: Option<CueDeskFault>
+    /// Set while a held timer waits for `Confirm`.
+    pub confirm: Option<CueDeskNeeds>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueDeskCue {
+    pub id: u64
+    pub name: str
+    pub auto_follow: bool
+    pub enabled: bool
+    pub steps: Vec<ShortcutStep>
+    /// For a GO of this cue with everything it follows on into and fires.
+    pub needs: CueDeskNeeds
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum CueDeskQuery {
+    Index
+    List { list: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueDeskRequest {
+    pub request_id: str
+    pub query: CueDeskQuery
+}
+
+@derive(Eq, Show, std.Json)
+pub enum CueDeskReply {
+    Index { lists: Vec<CueDeskStatus> }
+    /// `cues` are in list order.
+    List { status: CueDeskStatus, cues: Vec<CueDeskCue> }
+    UnknownList { list: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct CueDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    /// The engine frame this describes; count timers down from it.
+    pub frame: u64
+    pub reply: CueDeskReply
+}
+
+priv fn check_cue_issue(issue: Option<str>) fails { WireError } {
+    if issue is .Some(text) && (text.len() > MAX_CUE_ISSUE_BYTES || !ascii_graphic(text)) { fail bad_cue("issue") }
+}
+
+priv fn check_cue_timer(timer: Option<CueDeskTimer>, armed: bool) fails { WireError } {
+    let .Some(t) = timer else { return }
+    if t.cue == 0 || t.step.to_u64() > MAX_CUE_ACTIONS || (t.step == 0) != armed { fail bad_cue("timer") }
+}
+
+priv fn check_cue_targets(targets: Option<CueDeskTargets>) fails { WireError } {
+    let .Some(t) = targets else { return }
+    for id in [t.preview, t.program, t.selected] { if id is .Some(input) && input.value == 0 { fail bad_cue("targets") } }
+}
+
+pub fn CueDeskStatus.validate(status: CueDeskStatus) fails { WireError } {
+    if status.list == 0 { fail bad_cue("list") }
+    if !valid_label(status.name, MAX_CUE_NAME_BYTES) { fail bad_cue("name") }
+    if status.cues.to_u64() > MAX_CUES || status.played.len() > status.cues.to_u64() { fail bad_cue("cues") }
+    let last: u64 = 0
+    for cue in status.played {
+        if cue <= last { fail bad_cue("played") }
+        last = cue
+    }
+    if status.standby == .Some(0) || status.live == .Some(0) { fail bad_cue("cue") }
+    check_cue_issue(status.unavailable)?
+    check_cue_timer(status.waiting, false)?
+    check_cue_timer(status.armed, true)?
+    check_cue_targets(status.targets)?
+    check_cue_targets(status.armed_targets)?
+    if status.fault is .Some(f) {
+        if f.cue == 0 || f.step.to_u64() > MAX_CUE_ACTIONS { fail bad_cue("fault") }
+        check_cue_issue(f.issue)?
+    }
+    let held = (status.waiting is .Some(w) && w.due is .Held { .. }) || (status.armed is .Some(a) && a.due is .Held { .. })
+    if status.confirm.is_some() != held { fail bad_cue("confirm") }
+    if status.confirm is .Some(needs) { check_cue_issue(needs.blocked)? }
+}
+
+pub fn CueDeskRequest.validate(req: CueDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query is .List { list } && list == 0 { fail bad_cue("list") }
+}
+
+pub fn CueDeskMessage.validate(msg: CueDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .UnknownList { list } => if list == 0 { fail bad_cue("list") },
+        .Index { lists } => {
+            if lists.len() > MAX_CUE_LISTS {
+                fail WireError.TooManyItems { field: "lists", count: lists.len(), maximum: MAX_CUE_LISTS }
+            }
+            for i in 0..lists.len() {
+                lists[i].validate()?
+                for j in 0..i { if lists[j].list == lists[i].list { fail bad_cue("lists") } }
+            }
+        },
+        .List { status, cues } => {
+            status.validate()?
+            if cues.len() != status.cues.to_u64() { fail bad_cue("cues") }
+            for i in 0..cues.len() {
+                let cue = cues[i]
+                if cue.id == 0 || !valid_label(cue.name, MAX_CUE_NAME_BYTES) || cue.steps.len() > MAX_CUE_ACTIONS {
+                    fail bad_cue("cues")
+                }
+                check_cue_issue(cue.needs.blocked)?
+                for j in 0..i { if cues[j].id == cue.id { fail bad_cue("cues") } }
+            }
+        },
+    }
+    let bytes = std.json.encode(msg).len()
+    if bytes > MAX_CUE_DESK_BYTES { fail WireError.FieldValueTooLong { field: "reply", bytes, maximum: MAX_CUE_DESK_BYTES } }
+}

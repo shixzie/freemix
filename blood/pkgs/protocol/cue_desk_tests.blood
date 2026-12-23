@@ -1,0 +1,89 @@
+namespace freemix.protocol
+
+priv const CD_BIG: u64 = 18_446_744_073_709_551_000
+
+priv fn cd_wide_name() -> str {
+    let out = ""
+    for _ in 0..MAX_CUE_NAME_BYTES { out.push("\"") }
+    move out
+}
+
+/// The longest status the wire allows.
+priv fn cd_full(list: u64) -> CueDeskStatus {
+    let input: Option<WireInputId> = .Some(WireInputId { value: CD_BIG })
+    let targets: Option<CueDeskTargets> = .Some(CueDeskTargets { preview: input, program: input, selected: input })
+    let played: Vec<u64> = []
+    for i in 0..MAX_CUES { played.push(CD_BIG + i) }
+    CueDeskStatus {
+        list, name: cd_wide_name(), cues: MAX_CUES.to_u32(), unavailable: .Some("script_unsupported"),
+        standby: .Some(CD_BIG), live: .Some(CD_BIG), played,
+        waiting: .Some(CueDeskTimer { cue: CD_BIG, step: 16, due: .Held { frames_left: CD_BIG } }),
+        armed: .Some(CueDeskTimer { cue: CD_BIG, step: 0, due: .Frame { frame: CD_BIG } }),
+        targets, armed_targets: targets, fault: .Some(CueDeskFault { cue: CD_BIG, step: 16, issue: .Some("no_free_overlay") }),
+        confirm: .Some(CueDeskNeeds { blocked: .Some("nested_selection"), selection: true, edit: true, audio: true }),
+    }
+}
+
+priv fn cd_message(reply: CueDeskReply) -> CueDeskMessage {
+    let server = ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+    CueDeskMessage { request_id: "q1", server, revision: CD_BIG, frame: CD_BIG, reply: reply.clone() }
+}
+
+priv fn cd_valid(reply: CueDeskReply) -> bool { (try cd_message(reply).validate()).is_ok() }
+
+test "cue desk: commands round trip and refuse zero IDs and delays out of range" {
+    let good: Vec<CueDeskCommand> = [
+        .Go { list: 1, cue: .None, selected: .None }, .Go { list: 1, cue: .Some(2), selected: .Some(WireInputId { value: 3 }) },
+        .Arm { list: 1, cue: .None, in_ms: 1, selected: .None }, .Arm { list: 1, cue: .Some(2), in_ms: MAX_CUE_ARM_MS, selected: .None },
+        .Standby { list: 1, cue: 2 }, .Back { list: 1 }, .Skip { list: 1 }, .Stop { list: 1 }, .Reset { list: 1 }, .Confirm { list: 1 },
+    ]
+    for cmd in good {
+        cmd.validate()?
+        assert cmd.list() == 1 && std.json.decode<CueDeskCommand>(std.json.encode(cmd))? == cmd
+    }
+    let bad: Vec<CueDeskCommand> = [
+        .Go { list: 0, cue: .None, selected: .None }, .Go { list: 1, cue: .Some(0), selected: .None },
+        .Go { list: 1, cue: .None, selected: .Some(WireInputId { value: 0 }) }, .Standby { list: 1, cue: 0 },
+        .Arm { list: 1, cue: .None, in_ms: 0, selected: .None }, .Arm { list: 1, cue: .None, in_ms: MAX_CUE_ARM_MS + 1, selected: .None },
+        .Confirm { list: 0 },
+    ]
+    for cmd in bad { assert (try cmd.validate()).is_err() }
+    // A client cannot ask for the clock's own step.
+    assert (try std.json.decode<CueDeskCommand>(std.json.encode(good[5]).replace("Back", "Advance"))).is_err()
+}
+
+test "cue desk: the largest index and the largest list each fit one record" {
+    let lists: Vec<CueDeskStatus> = []
+    for i in 0..MAX_CUE_LISTS { lists.push(cd_full(CD_BIG + i)) }
+    let cues: Vec<CueDeskCue> = []
+    for i in 0..MAX_CUES {
+        let steps: Vec<ShortcutStep> = []
+        for _ in 0..MAX_CUE_ACTIONS { steps.push(.TitleNumber) }
+        cues.push(CueDeskCue { id: CD_BIG + i, name: cd_wide_name(), auto_follow: false, enabled: false, steps,
+            needs: CueDeskNeeds { blocked: .Some("script_unsupported") } })
+    }
+    let replies: Vec<CueDeskReply> = [.Index { lists }, .List { status: cd_full(1), cues }, .UnknownList { list: 9 }]
+    for reply in replies {
+        let msg = cd_message(reply)
+        msg.validate()?
+        assert std.json.decode<CueDeskMessage>(std.json.encode(msg))? == msg
+    }
+}
+
+test "cue desk: a status that contradicts itself is refused" {
+    let good = cd_full(1)
+    assert cd_valid(.Index { lists: [good.clone()] }) && !cd_valid(.Index { lists: [good.clone(), good.clone()] })
+    assert !cd_valid(.List { status: good.clone(), cues: [] }) && !cd_valid(.UnknownList { list: 0 })
+    let bad = good.clone()
+    bad.played = [3, 2]
+    assert !cd_valid(.Index { lists: [bad] })
+    bad = good.clone()
+    bad.confirm = .None
+    assert !cd_valid(.Index { lists: [bad] })
+    bad = good.clone()
+    bad.armed = good.waiting
+    assert !cd_valid(.Index { lists: [bad] })
+    bad = good.clone()
+    bad.unavailable = .Some("two words")
+    assert !cd_valid(.Index { lists: [bad] })
+}

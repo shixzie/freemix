@@ -1,0 +1,176 @@
+namespace freemix.control
+
+priv fn cw_in(id: u64) -> freemix.types.InputId { freemix.types.InputId { value: id } }
+priv fn cw_fix(id: u64) -> freemix.model.InputTarget { .Fixed { input: cw_in(id) } }
+priv fn cw_wire(id: u64) -> Option<freemix.protocol.WireInputId> { .Some(freemix.protocol.WireInputId { value: id }) }
+
+priv fn cw_cue(id: u64, actions: Vec<freemix.model.CueAction>, follow: bool = false) -> freemix.model.Cue {
+    freemix.model.Cue { id, name: "Cue ${id}", actions: actions.clone(), auto_follow: follow }
+}
+
+priv fn cw_show(lists: Vec<Vec<freemix.model.Cue>>, cursors: Vec<freemix.model.CueCursor> = []) -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let saved: Vec<freemix.model.CueList> = []
+    for i in 0..lists.len() { saved.push(freemix.model.CueList { id: i + 1, name: "List ${i + 1}", cues: lists[i].clone() }) }
+    show.cues = freemix.engine.restore_cue_sheets(show, saved, cursors)
+    show
+}
+
+priv fn cw_go(list: u64, cue: Option<u64> = .None, selected: Option<freemix.protocol.WireInputId> = .None) -> freemix.protocol.CueDeskCommand {
+    .Go { list, cue, selected }
+}
+
+priv fn cw_issue(show: freemix.engine.ShowState, cmd: freemix.protocol.CueDeskCommand) -> str {
+    match cue_desk_plan(show, cmd, 10) { .Ok(_) => "", .Err(why) => why.issue.clone() }
+}
+
+priv fn cw_run(show: freemix.engine.ShowState, cmd: freemix.protocol.CueDeskCommand, frame: u64) -> freemix.engine.StepOutcome {
+    let .Ok(plan) = cue_desk_plan(show, cmd, frame) else { assert false; return freemix.engine.step(show, .Cut) }
+    assert plan.commands.len() == 1
+    freemix.engine.step(show, plan.commands[0])
+}
+
+priv fn cw_needs(show: freemix.engine.ShowState, cmd: freemix.protocol.CueDeskCommand) -> Vec<freemix.auth.Permission> {
+    match cue_desk_access(show, cmd) { .Ok(access) => access.permissions().permissions(), .Err(_) => [] }
+}
+
+priv fn cw_ask(show: freemix.engine.ShowState, query: freemix.protocol.CueDeskQuery) -> freemix.protocol.CueDeskReply {
+    let request = freemix.protocol.CueDeskRequest { request_id: "q1", query }
+    let .Ok(msg) = cue_desk_reply(show, ControlConfig.default_server(), 4, 10, request) else { assert false; return .UnknownList { list: 0 } }
+    assert (try msg.validate()).is_ok()
+    msg.reply
+}
+
+test "cue desk: a GO needs the rights of its waits, follows and fired cues" {
+    let show = cw_show([
+        [
+            cw_cue(1, [.Cut, .Wait { frames: 5 }], true),
+            cw_cue(2, [.Cue { list: 2, cue: 1 }]),
+            cw_cue(3, [.AudioGain { input: cw_fix(1), gain_millidb: 0 }]),
+        ],
+        [cw_cue(1, [.Delay { millis: 9 }], true), cw_cue(2, [.TitleText { input: cw_fix(2), field: 1, text: "SECRET" }])],
+    ])
+    assert cw_needs(show, cw_go(1)) == [.Transition, .EditProject]
+    assert cw_needs(show, .Arm { list: 1, cue: .Some(3), in_ms: 5, selected: .None }) == [.Transition, .ControlAudio]
+    assert cw_needs(show, cw_go(2, .Some(2))) == [.Transition, .EditProject]
+    let quiet: Vec<freemix.protocol.CueDeskCommand> = [
+        .Standby { list: 1, cue: 1 }, .Back { list: 1 }, .Skip { list: 1 }, .Stop { list: 1 }, .Reset { list: 1 },
+    ]
+    for cmd in quiet { assert cw_needs(show, cmd) == [.Transition] && cw_run(show, cmd, 10).accepted() }
+    // The same steps the engine says it can reach, in any order.
+    let .Ok(access) = cue_go_access(show, 1, .None) else { assert false; return }
+    let .Ok(steps) = freemix.engine.cue_reachable_actions(show, 1, .None) else { assert false; return }
+    for step in steps { if cue_step_action(step) is .Ok(.Some(action)) { assert access.actions.contains(action) } }
+    assert steps.len() == 5 && access.actions.len() == 3
+    // A cue that follows on past a disabled one does not need its rights.
+    let off = cw_show([[cw_cue(1, [.Cut], true), cw_cue(2, [.AudioMute { input: cw_fix(1), muted: true }]), cw_cue(3, [.Cut])]],
+        [freemix.model.CueCursor { list: 1, standby: .Some(1), disabled: [2] }])
+    assert cw_needs(off, cw_go(1)) == [.Transition] && cw_issue(off, cw_go(1, .Some(2))) == "cue_disabled"
+}
+
+test "cue desk: lists that cannot run are refused for every command" {
+    let show = cw_show([
+        [cw_cue(1, [.Script { script: 1 }])], [cw_cue(1, [.Cue { list: 2, cue: 1 }])], [cw_cue(1, [.Take { input: cw_fix(99) }])],
+        [cw_cue(1, [.Wait { frames: 2 }, .Cue { list: 1, cue: 1 }])], [cw_cue(0, [.Cut])], [],
+    ])
+    let row = show.cues[5].clone()
+    row.list = 7
+    row.saved = .None
+    show.cues.push(row)
+    let issues: Vec<str> = ["script_unsupported", "cue_loop", "missing_input", "script_unsupported", "invalid_list", "no_cue_on_standby", "unsaved_list"]
+    for i in 0..issues.len() {
+        assert cw_issue(show, cw_go(i + 1)) == issues[i]
+        assert cue_go_access(show, i + 1, .None).is_err()
+        if i != 3 && i != 5 {
+            for cmd in [freemix.protocol.CueDeskCommand.Stop { list: i + 1 }, .Reset { list: i + 1 }, .Confirm { list: i + 1 }] {
+                assert cw_issue(show, cmd) == issues[i]
+            }
+        }
+    }
+    assert cw_issue(show, cw_go(9)) == "unknown_cue_list" && cw_issue(show, .Back { list: 9 }) == "unknown_cue_list"
+    assert cw_issue(show, cw_go(0)) == "invalid_cue_command" && cw_issue(show, cw_go(6, .Some(4))) == "unknown_cue"
+    assert cw_ask(show, .Index) is .Index { lists } && lists.len() == 7
+    assert cw_ask(show, .List { list: 4 }) is .List { cues, .. } && cues[0].needs.blocked == .Some("script_unsupported")
+    assert cw_ask(show, .List { list: 5 }) is .List { cues, .. } && cues.is_empty()
+    assert cw_ask(show, .List { list: 9 }) == .UnknownList { list: 9 }
+    // A cursor that does not fit clears on Reset, and only then.
+    let stale = cw_show([[cw_cue(1, [.Cut])]], [freemix.model.CueCursor { list: 1, standby: .Some(8) }])
+    assert cw_issue(stale, cw_go(1)) == "invalid_cursor" && cw_issue(stale, .Stop { list: 1 }) == "invalid_cursor"
+    let fresh = cw_run(stale, .Reset { list: 1 }, 10)
+    assert fresh.accepted() && cw_issue(fresh.show, cw_go(1)) == ""
+}
+
+test "cue desk: GO and arm run in the engine on the right frame and selection" {
+    let show = cw_show([[cw_cue(1, [.Take { input: .Selected }]), cw_cue(2, [.Cut])]])
+    assert cw_issue(show, cw_go(1)) == "unbound" && cw_issue(show, cw_go(1, .None, cw_wire(88))) == "unknown_input"
+    let ran = cw_run(show, cw_go(1, .None, cw_wire(4)), 10)
+    assert ran.accepted() && ran.show.current_program() == .Some(cw_in(4))
+    // A cue that uses no selection ignores a stale one.
+    assert cw_run(show, cw_go(1, .Some(2), cw_wire(88)), 10).accepted()
+    show.frame_rate = freemix.types.FPS_2997
+    let armed = cw_run(show, .Arm { list: 1, cue: .None, in_ms: 1002, selected: cw_wire(3) }, 10)
+    assert armed.accepted() && freemix.engine.next_cue_frame(armed.show) == .Some(41)
+    let day = cw_run(show, .Arm { list: 1, cue: .Some(2), in_ms: freemix.protocol.MAX_CUE_ARM_MS, selected: .None }, 10)
+    assert day.accepted()
+    let changes = cue_changes_from_events(armed.show, armed.events)
+    assert changes.len() == 1 && changes[0].armed is .Some(timer) && timer.due == .Frame { frame: 41 }
+    assert changes[0].armed_targets is .Some(bound) && bound.selected == cw_wire(3)
+    let fired = freemix.engine.step(armed.show, .CueControl { list: 1, operation: .Advance, frame: 41 })
+    assert fired.accepted() && fired.show.current_program() == .Some(cw_in(3))
+}
+
+test "cue desk: a selection that a timer could not carry is refused up front" {
+    let show = cw_show([
+        [cw_cue(1, [.Cue { list: 2, cue: 1 }]), cw_cue(2, [.Wait { frames: 2 }, .Cue { list: 2, cue: 1 }]),
+            cw_cue(3, [.Wait { frames: 2 }, .Take { input: .Selected }]), cw_cue(4, [.Wait { frames: 2 }], true), cw_cue(5, [.Cue { list: 2, cue: 1 }])],
+        [cw_cue(1, [.Take { input: .Selected }])],
+    ])
+    let input = cw_wire(4)
+    assert cw_run(show, cw_go(1, .Some(1), input), 10).show.current_program() == .Some(cw_in(4))
+    for cue in [2u64, 4] { assert cw_issue(show, cw_go(1, .Some(cue), input)) == "nested_selection" }
+    assert cw_issue(show, .Arm { list: 1, cue: .Some(1), in_ms: 5, selected: input }) == "nested_selection"
+    // The cue's own later steps keep what the GO bound.
+    let waiting = cw_run(show, cw_go(1, .Some(3), input), 10)
+    let end = freemix.engine.step(waiting.show, .CueControl { list: 1, operation: .Advance, frame: 12 })
+    assert end.accepted() && end.show.current_program() == .Some(cw_in(4))
+    assert cw_ask(show, .List { list: 1 }) is .List { cues, .. } && cues[0].needs.selection && cues[0].needs.blocked.is_none() &&
+        cues[1].needs.blocked == .Some("nested_selection")
+}
+
+test "cue desk: confirm needs only what the held timers still run" {
+    let cue = cw_cue(1, [.TitleText { input: cw_fix(2), field: 1, text: "SECRET" }, .Wait { frames: 9 }, .AudioMute { input: cw_fix(1), muted: true }])
+    let cursor = freemix.model.CueCursor { list: 1, frame: 100, live: .Some(1), played: [1],
+        waiting: .Some(freemix.model.CueCursorWait { cue: 1, action: 2, due_frame: 104 }) }
+    let show = cw_show([[cue.clone(), cw_cue(2, [.Cut])]], [cursor.clone()])
+    assert cw_needs(show, .Confirm { list: 1 }) == [.Transition, .ControlAudio]
+    let .Some(status) = cue_desk_status(show, 1) else { assert false; return }
+    assert status.waiting is .Some(timer) && timer.due == .Held { frames_left: 4 }
+    assert status.confirm is .Some(needs) && needs.audio && !needs.edit && needs.blocked.is_none()
+    let on = cw_run(show, .Confirm { list: 1 }, 10)
+    assert on.accepted() && freemix.engine.next_cue_frame(on.show) == .Some(14) && cw_issue(on.show, .Confirm { list: 1 }) == "nothing_held"
+    let .Some(live) = cue_desk_status(on.show, 1) else { assert false; return }
+    assert live.confirm.is_none() && live.waiting is .Some(timer) && timer.due == .Frame { frame: 14 }
+    // An armed GO is held whole, so its first step counts too.
+    cursor.waiting = .None
+    cursor.armed = .Some(freemix.model.CueCursorArmed { cue: 1, due_frame: 104 })
+    assert cw_needs(cw_show([[cue]], [cursor]), .Confirm { list: 1 }) == [.Transition, .ControlAudio, .EditProject]
+    assert cw_ask(show, .List { list: 1 }) is .List { cues, .. } && cues[0].steps == [.TitleText, .Wait, .AudioMute] && cues[0].needs.edit
+    assert !std.json.encode(cw_ask(show, .List { list: 1 })).contains("SECRET")
+}
+
+test "cue desk: a dense project is checked without repeating work" {
+    // Every cue fires the next list's first cue 16 times and follows on.
+    let lists: Vec<Vec<freemix.model.Cue>> = []
+    for l in 1..=8u64 {
+        let cues: Vec<freemix.model.Cue> = []
+        for c in 1..=64u64 {
+            let actions: Vec<freemix.model.CueAction> = []
+            for _ in 0..16u64 { actions.push(if l == 8 { .AudioMute { input: cw_fix(1), muted: true } } else { .Cue { list: l + 1, cue: 1 } }) }
+            cues.push(cw_cue(c, actions, c < 64))
+        }
+        lists.push(cues)
+    }
+    let show = cw_show(lists)
+    assert cw_needs(show, cw_go(1)) == [.Transition, .ControlAudio]
+    assert cw_ask(show, .List { list: 1 }) is .List { cues, .. } && cues.len() == 64 && cues[63].needs.audio
+}
