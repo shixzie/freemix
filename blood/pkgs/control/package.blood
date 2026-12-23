@@ -10,6 +10,8 @@ Package {
         Dep { name: "freemix.auth" }
         Dep { name: "freemix.model" }
         Dep { name: "freemix.switcher" }
+        Dep { name: "freemix.titles" }
+        Dep { name: "freemix.script" }
     ]
     test_deps: [
         Dep { name: "verify", source: .Blood }

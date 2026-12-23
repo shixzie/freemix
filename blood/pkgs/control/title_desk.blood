@@ -1,0 +1,266 @@
+namespace freemix.control
+
+// Title fields between the wire and the engine, which saves every value as it
+// is. Sessions get image keys only when they
+// are `asset://` keys, and browsers get only exposed fields.
+
+// ------------------------------- commands -------------------------------
+
+priv fn title_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str, message: str) -> ControlRefusal {
+    ControlRefusal {
+        code: code.token(), field: field.clone(), issue: issue.clone(), message: message.clone(),
+        retryable: code is .Unavailable, reason: .Some(code),
+    }
+}
+
+/// Overlay channels that show the input or are bringing it on. One that is
+/// fading it out no longer counts.
+priv fn title_channels(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..show.switcher.overlays.len() {
+        let ch = show.switcher.overlays[i]
+        let wanted = if ch.automatic is .Some(run) { run.target_active } else { ch.active }
+        if wanted && ch.source == .Some(input) { out.push((i + 1).to_u8()) }
+    }
+    move out
+}
+
+priv fn title_index(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Result<u64, ControlRefusal> {
+    if show.title_index(input) is .Some(i) { return .Ok(i) }
+    if show.input_by_id(input) is .Some(row) && row.source is .Title {
+        return .Err(title_refusal(.Unavailable, "input", "title_not_ready", "the title's template is not loaded"))
+    }
+    .Err(title_refusal(.NotFound, "input", "unknown_title", "input ${input.value} is not a title"))
+}
+
+priv fn title_at_rest(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Result<(), ControlRefusal> {
+    if show.current_program() == .Some(input) {
+        return .Err(title_refusal(.Conflict, "input", "title_on_program", "the title is on the Program bus"))
+    }
+    if !title_channels(show, input).is_empty() {
+        return .Err(title_refusal(.Conflict, "input", "title_on_air", "the title is on air"))
+    }
+    .Ok(())
+}
+
+/// The one overlay channel that shows the title.
+priv fn title_channel(show: freemix.engine.ShowState, input: freemix.types.InputId) -> Result<u8, ControlRefusal> {
+    let channels = title_channels(show, input)
+    if channels.is_empty() {
+        return .Err(title_refusal(.Conflict, "input", "title_not_on_air", "the title is not on air"))
+    }
+    if channels.len() > 1 {
+        return .Err(title_refusal(.Conflict, "input", "title_on_several_channels", "the title is on several overlay channels"))
+    }
+    .Ok(channels[0])
+}
+
+priv fn unknown_title_field(field: u64) -> ControlRefusal {
+    title_refusal(.NotFound, "fields", "unknown_field", "the title has no field ${field}")
+}
+
+/// Rehearses the edit with the engine's own rules, which name the exact cause.
+priv fn title_updates(live: freemix.titles.TitleFieldSet, base: u64, fields: [freemix.protocol.WireTitleField], web: bool)
+    -> Result<Vec<freemix.titles.FieldUpdate>, ControlRefusal> {
+    let updates: Vec<freemix.titles.FieldUpdate> = []
+    for item in fields {
+        let id = freemix.titles.FieldId.new(item.field.value)
+        let known = if live.field_index(id) is .Some(i) { !web || live.definitions[i].exposed } else { false }
+        if !known { return .Err(unknown_title_field(id.value)) }
+        updates.push(freemix.titles.FieldUpdate { field: id, value: match item.value {
+            .Text { text } => .Text(text.clone()),
+            .Number { value } => .Number(value),
+            .Color { red, green, blue, alpha } => .Color(freemix.titles.Color.new(red, green, blue, alpha)),
+            .Image { asset } => .Image(asset.clone() ?? ""),
+        } })
+    }
+    let draft = live.clone()
+    try {
+        let _ = draft.update(base, updates)?
+        .Ok(updates)
+    } catch {
+        freemix.titles.UpdateError.RevisionConflict { expected, actual } => .Err(title_refusal(.Conflict, "base_revision",
+            "title_revision_conflict", "title edit is based on revision ${expected}, but the title is at revision ${actual}")),
+        freemix.titles.UpdateError.StaleField { field, expected, changed } => .Err(title_refusal(.Conflict, "base_revision",
+            "title_revision_conflict",
+            "title edit is based on revision ${expected}, but field ${field.value} changed at revision ${changed}")),
+        freemix.titles.UpdateError.UnknownField(field) => .Err(unknown_title_field(field.value)),
+        freemix.titles.UpdateError.TypeMismatch { field, .. } =>
+            .Err(ControlRefusal.invalid("fields", "type_mismatch", "field ${field.value} has another type")),
+        freemix.titles.UpdateError.ContentTooLarge { .. } =>
+            .Err(ControlRefusal.invalid("fields", "content_too_large", "the title would hold too much text")),
+        freemix.titles.UpdateError.RevisionExhausted => .Err(title_refusal(.ResourceExhausted, "base_revision",
+            "revision_exhausted", "the title cannot be edited any more")),
+        _ => .Err(ControlRefusal.invalid("fields", "invalid_field_update", "the title field update is invalid")),
+    }
+}
+
+/// Maps a title command to engine commands that must commit as one revision.
+/// `show` must be the state they are applied to. `web` is true for a session
+/// behind the browser gateway, to which a hidden field does not exist.
+pub fn title_plan(show: freemix.engine.ShowState, cmd: freemix.protocol.TitleCommand, web: bool)
+    -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try cmd.validate()) is .Err(why) {
+        let field = match why {
+            .InvalidField { field, .. } | .FieldValueTooLong { field, .. } | .TooManyItems { field, .. } => field.clone(),
+            _ => "title",
+        }
+        return .Err(ControlRefusal.invalid(field, "invalid_title_command", "the title command has an invalid ${field}"))
+    }
+    let input = wire_input(cmd.input())?
+    let index = title_index(show, input)?
+    let live = show.titles[index].runtime.scene.fields
+    match cmd {
+        .Fields { base_revision, require, fields, .. } => {
+            match require {
+                .OffAir => title_at_rest(show, input)?,
+                .OnAir => {
+                    if show.current_program() == .Some(input) {
+                        return .Err(title_refusal(.Conflict, "input", "title_on_program", "the title is on the Program bus"))
+                    }
+                    let _ = title_channel(show, input)?
+                },
+            }
+            let updates = title_updates(live, base_revision, fields, web)?
+            .Ok(ControlCommandPlan { commands: [.SetTitleFields { input, expected_revision: base_revision, fields: updates }] })
+        },
+        .Take { channel, base_revision, fields, .. } => {
+            title_at_rest(show, input)?
+            let updates = title_updates(live, base_revision, fields, web)?
+            let commands: Vec<freemix.engine.EngineCommand> = []
+            if !updates.is_empty() {
+                commands.push(.SetTitleFields { input, expected_revision: base_revision, fields: updates })
+            }
+            commands.push(.TitleTake { input, channel })
+            .Ok(ControlCommandPlan { commands })
+        },
+        .OffAir { .. } => {
+            let channel = title_channel(show, input)?
+            // The engine's own off-air clears the channel the title was taken
+            // on. A plain overlay command may since have put the title on
+            // another channel, or another input on that one.
+            if show.titles[index].on_air_channel == .Some(channel) {
+                return .Ok(ControlCommandPlan { commands: [.TitleOffAir { input }] })
+            }
+            .Ok(ControlCommandPlan { commands: [.OverlayOff { channel }] })
+        },
+    }
+}
+
+// ------------------------------- to the wire -------------------------------
+
+/// Names may be longer than the wire allows or hold control characters.
+priv fn title_label(text: str, fallback: str) -> str {
+    let end = std.num.min(text.len(), freemix.protocol.MAX_TITLE_LABEL_BYTES)
+    while !text.is_char_boundary(end) { end -= 1 }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        let b = text.byte(i)
+        out.push_byte(if b < 32 || b == 127 { 32 } else { b })
+    }
+    let label = out.to_str() ?? ""
+    if label.trim().is_empty() { fallback.clone() } else { label }
+}
+
+priv fn public_title_value(value: freemix.titles.FieldValue) -> freemix.protocol.WireTitleValue {
+    match value {
+        .Text(text) => .Text { text: text.clone() },
+        .Number(n) => .Number { value: n },
+        .Color(c) => .Color { red: c.r, green: c.g, blue: c.b, alpha: c.a },
+        .Image(uri) => .Image { asset: if freemix.protocol.valid_title_asset(uri) { .Some(uri.clone()) } else { .None } },
+    }
+}
+
+/// A title's whole public state. It may be too long for one record; send
+/// `page()`s of it. `None` when the title is not loaded.
+pub fn title_state_from_show(show: freemix.engine.ShowState, input: freemix.types.InputId, web: bool)
+    -> Option<freemix.protocol.TitleState> {
+    let index = show.title_index(input)?
+    let row = show.input_by_id(input)?
+    let live = show.titles[index].runtime.scene.fields
+    let fields: Vec<freemix.protocol.TitleFieldState> = []
+    for i in 0..live.definitions.len() {
+        let definition = live.definitions[i]
+        if definition.id.value == 0 || (web && !definition.exposed) { continue }
+        fields.push(freemix.protocol.TitleFieldState {
+            field: freemix.protocol.WireTitleFieldId { value: definition.id.value },
+            name: title_label(definition.name, "Field ${definition.id.value}"),
+            exposed: definition.exposed, revision: live.field_revisions[i], value: public_title_value(live.values[i]),
+        })
+    }
+    fields.sort_by_key { f => f.field.value }
+    .Some(freemix.protocol.TitleState {
+        input: snapshot_wire_input(input), name: title_label(row.name, "Title"), field_revision: live.revision,
+        offset: 0, total: fields.len().to_u32(), fields: move fields,
+    })
+}
+
+/// One entry per event of a single revision, in order; `None` for events that
+/// change no title values and for those a later one of the same title
+/// supersedes. `show` is the show right after the commit. All states together
+/// stay within `MAX_TITLE_EVENT_BYTES`; clients query the rest.
+///
+/// These are raw records. Send a browser `TitleChange.for_web()` of each.
+pub fn title_changes_from_events(show: freemix.engine.ShowState, events: Vec<freemix.engine.EngineEvent>)
+    -> Vec<Option<freemix.protocol.TitleChange>> {
+    let out: Vec<Option<freemix.protocol.TitleChange>> = events.map { _ => .None }
+    let settled: Vec<freemix.types.InputId> = []
+    let room = freemix.protocol.MAX_TITLE_EVENT_BYTES
+    let at = events.len()
+    while at > 0 {
+        at -= 1
+        let input = match events[at] {
+            .TitleFieldsUpdated { input, .. } | .TitleAdded { input } => input,
+            _ => continue,
+        }
+        if settled.contains(input) { continue }
+        settled.push(input)
+        let .Some(state) = title_state_from_show(show, input, false) else { continue }
+        let change = freemix.protocol.TitleChange {
+            input: state.input, field_revision: state.field_revision, state: .None,
+        }
+        let size = state.encoded_bytes()
+        if size <= room {
+            room -= size
+            change.state = .Some(move state)
+        }
+        out[at] = .Some(move change)
+    }
+    move out
+}
+
+priv fn title_index_reply(show: freemix.engine.ShowState, offset: u32, web: bool) -> freemix.protocol.TitleReply {
+    let rows = show.inputs.filter { row => row.source is .Title }
+    let first = std.num.min(offset.to_u64(), rows.len())
+    let titles: Vec<freemix.protocol.TitleSummary> = []
+    for i in first..std.num.min(rows.len(), first + freemix.protocol.MAX_TITLE_INDEX_ROWS) {
+        let state = title_state_from_show(show, rows[i].id, web)
+        titles.push(freemix.protocol.TitleSummary {
+            input: snapshot_wire_input(rows[i].id), name: title_label(rows[i].name, "Title"), ready: state.is_some(),
+            field_revision: if state is .Some(s) { s.field_revision } else { 0 },
+            fields: if state is .Some(s) { s.total } else { 0 },
+        })
+    }
+    .Index { offset: first.to_u32(), total: rows.len().to_u32(), titles: move titles }
+}
+
+/// Answers a title query from one consistent show at `revision`.
+pub fn title_query_reply(show: freemix.engine.ShowState, server: freemix.protocol.ServerIdentity, revision: u64,
+    request: freemix.protocol.TitleDeskRequest, web: bool) -> Result<freemix.protocol.TitleDeskMessage, ControlRefusal> {
+    if (try request.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("title", "invalid_title_query", "the title query is invalid"))
+    }
+    let reply: freemix.protocol.TitleReply = match request.query {
+        .Index { offset } => title_index_reply(show, offset, web),
+        .Title { input: wire, offset } => {
+            let input = wire_input(wire)?
+            if title_state_from_show(show, input, web) is .Some(state) {
+                .Title { state: state.page(offset) }
+            } else {
+                let title = if show.input_by_id(input) is .Some(row) { row.source is .Title } else { false }
+                .Unavailable { input: wire, fault: if title { .NotReady } else { .UnknownTitle } }
+            }
+        },
+    }
+    .Ok(freemix.protocol.TitleDeskMessage { request_id: request.request_id.clone(), server: server.clone(), revision, reply })
+}

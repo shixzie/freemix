@@ -1856,6 +1856,15 @@ fn apply_title_fields(
         .Ok(rev) => rev,
         .Err(rejection) => return .Err(rejection),
     }
+    // The saved title changes with the live one or neither does.
+    match (try resaved_title(show, input, scene.fields)) {
+        .Ok(.Some(kind)) => {
+            let row = require_input_index(show, input)?
+            show.inputs[row].saved_kind = .Some(kind)
+        },
+        .Ok(.None) => {},
+        .Err(_) => return .Err(reject_invalid("fields", "title_not_saveable", "the project cannot save these title fields")),
+    }
     let updated_runtime = runtime.clone()
     updated_runtime.scene = scene
     show.titles[index].runtime = updated_runtime

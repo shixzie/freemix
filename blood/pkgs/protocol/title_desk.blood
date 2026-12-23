@@ -1,0 +1,234 @@
+namespace freemix.protocol
+
+// Live title fields (GX-001, GX-006). An edit names the title revision its
+// editor saw, so edits of different fields all apply and only an edit of a
+// field someone else changed since is refused.
+
+pub const MAX_TITLE_FIELDS: u64 = 128
+pub const MAX_TITLE_FIELD_CHARS: u64 = 4_096
+/// Text plus image keys of one title, in UTF-8 bytes.
+pub const MAX_TITLE_FIELD_BYTES: u64 = 12_288
+pub const MAX_TITLE_LABEL_BYTES: u64 = 64
+/// Largest encoded edit or page of fields. Escapes can make 12 KiB of text six
+/// times longer, so the encoded form has its own bound. Any one field fits.
+pub const MAX_TITLE_PAGE_BYTES: u64 = 48 * 1024
+/// Largest encoded state inside a durable event, which shares its record.
+pub const MAX_TITLE_EVENT_BYTES: u64 = 32 * 1024
+
+@derive(Eq, Show, std.Json)
+pub enum WireTitleValue {
+    Text { text: str }
+    Number { value: i64 }
+    Color { red: u8, green: u8, blue: u8, alpha: u8 }
+    /// An `asset://` key. Absent when the saved value is not one: such a value
+    /// may be a private path, so no session is sent it, and no edit may omit it.
+    Image { asset: Option<str> }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WireTitleField {
+    pub field: WireTitleFieldId
+    pub value: WireTitleValue
+}
+
+/// Whether an edit is meant for a title at rest or for one on an overlay.
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleRequire { OffAir, OnAir }
+
+@derive(Eq, Show, std.Json)
+pub enum TitleCommand {
+    Fields { input: WireInputId, base_revision: u64, require: TitleRequire, fields: Vec<WireTitleField> }
+    /// Applies `fields`, possibly none, and takes the title in one revision.
+    Take { input: WireInputId, channel: u8, base_revision: u64, fields: Vec<WireTitleField> }
+    OffAir { input: WireInputId }
+}
+
+pub fn TitleCommand.token(cmd: TitleCommand) -> str {
+    match cmd { .Fields { .. } => "title_fields", .Take { .. } => "title_take", .OffAir { .. } => "title_off_air" }
+}
+
+pub fn TitleCommand.input(cmd: TitleCommand) -> WireInputId {
+    match cmd { .Fields { input, .. } | .Take { input, .. } | .OffAir { input } => input }
+}
+
+/// Setting fields is a project edit, also while taking.
+pub fn TitleCommand.edits_project(cmd: TitleCommand) -> bool {
+    match cmd { .Fields { .. } => true, .Take { fields, .. } => !fields.is_empty(), .OffAir { .. } => false }
+}
+
+/// Going on or off air is a transition.
+pub fn TitleCommand.transitions(cmd: TitleCommand) -> bool { !(cmd is .Fields { .. }) }
+
+/// Never repeats the offending value, which may be private.
+priv fn bad_title(field: str) -> WireError {
+    .InvalidField { field: field.clone(), value: "invalid title" }
+}
+
+/// An `asset://` key that names nothing outside the project's assets.
+pub fn valid_title_asset(uri: str) -> bool {
+    let prefix = "asset://"
+    if uri.len() <= prefix.len() || uri.len() > MAX_INPUT_SOURCE_BYTES || !uri.starts_with(prefix) { return false }
+    let key = uri[prefix.len()..uri.len()].clone()
+    for c in key.chars() {
+        if c < 32 || c == 127 || c == '\\' || c == '?' || c == '#' || c == '%' || c == ':' { return false }
+    }
+    for part in std.text.split(key, "/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+/// Checks one value and returns its share of the title's content bytes.
+priv fn check_title_value(value: WireTitleValue, withheld: bool) -> u64 fails { WireError } {
+    match value {
+        .Text { text } => {
+            // Bytes first: they bound the count below.
+            if text.len() > MAX_TITLE_FIELD_BYTES { fail bad_title("fields") }
+            let chars: u64 = 0
+            for _ in text.chars() { chars += 1 }
+            if chars > MAX_TITLE_FIELD_CHARS { fail bad_title("fields") }
+            text.len()
+        },
+        .Image { asset: .Some(uri) } => {
+            if !valid_title_asset(uri) { fail bad_title("fields") }
+            uri.len()
+        },
+        .Image { asset: .None } => {
+            if !withheld { fail bad_title("fields") }
+            0
+        },
+        .Number { .. } | .Color { .. } => 0,
+    }
+}
+
+priv fn check_title_size(field: str, bytes: u64, maximum: u64) fails { WireError } {
+    if bytes > maximum { fail WireError.FieldValueTooLong { field: field.clone(), bytes, maximum } }
+}
+
+priv fn check_title_fields(fields: [WireTitleField]) fails { WireError } {
+    if fields.len() > MAX_TITLE_FIELDS {
+        fail WireError.TooManyItems { field: "fields", count: fields.len(), maximum: MAX_TITLE_FIELDS }
+    }
+    let last: u64 = 0
+    let bytes: u64 = 0
+    for item in fields {
+        if item.field.value <= last { fail bad_title("fields") }
+        last = item.field.value
+        bytes += check_title_value(item.value, false)?
+    }
+    check_title_size("fields", bytes, MAX_TITLE_FIELD_BYTES)?
+}
+
+pub fn TitleCommand.validate(cmd: TitleCommand) fails { WireError } {
+    if cmd.input().value == 0 { fail bad_title("input") }
+    match cmd {
+        .Fields { fields, .. } => {
+            if fields.is_empty() { fail bad_title("fields") }
+            check_title_fields(fields)?
+        },
+        .Take { channel, fields, .. } => {
+            if channel < 1 || channel > 8 { fail bad_title("channel") }
+            check_title_fields(fields)?
+        },
+        .OffAir { .. } => return,
+    }
+    check_title_size("fields", std.json.encode(cmd).len(), MAX_TITLE_PAGE_BYTES)?
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleFieldState {
+    pub field: WireTitleFieldId
+    pub name: str
+    /// Browsers are sent only exposed fields.
+    pub exposed: bool
+    /// The title revision that last changed the value; 0 for never.
+    pub revision: u64
+    pub value: WireTitleValue
+}
+
+/// A title's fields in ascending ID order, or one page of them. Whether it is
+/// on air belongs to the switcher's overlays, which every session has.
+@derive(Eq, Show, std.Json)
+pub struct TitleState {
+    pub input: WireInputId
+    pub name: str
+    pub field_revision: u64
+    pub offset: u32
+    /// How many fields this session may see.
+    pub total: u32
+    pub fields: Vec<TitleFieldState>
+}
+
+pub fn TitleState.is_complete(state: TitleState) -> bool {
+    state.offset == 0 && state.fields.len() == state.total.to_u64()
+}
+
+pub fn TitleState.encoded_bytes(state: TitleState) -> u64 { std.json.encode(state).len() }
+
+/// Splits a complete state: as many fields from `offset` as fit one record,
+/// and always at least one. An offset past the end gives an empty page.
+pub fn TitleState.page(state: TitleState, offset: u32) -> TitleState {
+    let total = state.fields.len()
+    let at = std.num.min(offset.to_u64(), total)
+    let out = TitleState { offset: at.to_u32(), total: total.to_u32(), fields: [], ..state.clone() }
+    let bytes = out.encoded_bytes()
+    while at < total {
+        bytes += std.json.encode(state.fields[at]).len() + 1
+        if bytes > MAX_TITLE_PAGE_BYTES && !out.fields.is_empty() { break }
+        out.fields.push(state.fields[at].clone())
+        at += 1
+    }
+    move out
+}
+
+/// Drops hidden fields entirely: value, name and flag. Only for a complete
+/// state, because a page's offset counts the fields its session may see.
+priv fn TitleState.exposed_only(state: TitleState) -> TitleState {
+    let out = state.clone()
+    out.fields = state.fields.filter { f => f.exposed }
+    out.total = out.fields.len().to_u32()
+    move out
+}
+
+pub fn TitleState.validate(state: TitleState) fails { WireError } {
+    if state.input.value == 0 { fail bad_title("input") }
+    if !valid_label(state.name, MAX_TITLE_LABEL_BYTES) { fail bad_title("name") }
+    if state.total.to_u64() > MAX_TITLE_FIELDS || state.offset > state.total ||
+        state.fields.len() > (state.total - state.offset).to_u64() { fail bad_title("fields") }
+    let last: u64 = 0
+    let bytes: u64 = 0
+    for f in state.fields {
+        if f.field.value <= last || !valid_label(f.name, MAX_TITLE_LABEL_BYTES) { fail bad_title("fields") }
+        if f.revision > state.field_revision { fail bad_title("field_revisions") }
+        last = f.field.value
+        bytes += check_title_value(f.value, true)?
+    }
+    check_title_size("fields", bytes, MAX_TITLE_FIELD_BYTES)?
+    check_title_size("fields", state.encoded_bytes(), MAX_TITLE_PAGE_BYTES)?
+}
+
+/// The durable record of changed title values. Without `state` they changed
+/// but do not fit this record: drop the old ones and query the title.
+///
+/// The authority keeps the raw record. Send a browser only `for_web()`.
+@derive(Eq, Show, std.Json)
+pub struct TitleChange {
+    pub input: WireInputId
+    pub field_revision: u64
+    pub state: Option<TitleState>
+}
+
+pub fn TitleChange.for_web(change: TitleChange) -> TitleChange {
+    TitleChange {
+        input: change.input, field_revision: change.field_revision,
+        state: if change.state is .Some(state) { .Some(state.exposed_only()) } else { .None },
+    }
+}
+
+pub fn TitleChange.validate(change: TitleChange) fails { WireError } {
+    if change.input.value == 0 { fail bad_title("input") }
+    let .Some(state) = change.state else { return }
+    if state.input != change.input || state.field_revision != change.field_revision || !state.is_complete() {
+        fail bad_title("state")
+    }
+    state.validate()?
+    check_title_size("state", state.encoded_bytes(), MAX_TITLE_EVENT_BYTES)?
+}

@@ -1,0 +1,70 @@
+namespace freemix.engine
+
+// Live title fields and their saved form. An input that was loaded from a
+// template asset keeps `saved_kind` equal to its live fields after every edit,
+// so its runtime can be dropped and prepared again without losing any.
+
+priv fn saved_title_value(value: freemix.titles.FieldValue) -> freemix.model.TitleFieldValue {
+    match value {
+        .Text(text) => .Text { text: text.clone() },
+        .Number(n) => .Number { value: n },
+        .Color(c) => .Color { red: c.r, green: c.g, blue: c.b, alpha: c.a },
+        .Image(uri) => .Image { asset_uri: uri.clone() },
+    }
+}
+
+/// `base` with the live values and exact revisions, in ascending ID order. The
+/// template reference stays. A field is written once it was edited, or if
+/// `base` already names it, so untouched fields keep following the template's
+/// defaults. Fails when a saved project could not hold or reopen the result.
+pub fn save_title_fields(base: freemix.model.TitleInput, live: freemix.titles.TitleFieldSet)
+    -> freemix.model.TitleInput fails { freemix.model.ModelError } {
+    let entries: Vec<freemix.model.TitleFieldEntry> = []
+    for i in 0..live.definitions.len() {
+        let id = live.definitions[i].id.value
+        let named = base.fields.any { f => f.id.value == id }
+        if !named && live.field_revisions[i] == 0 && live.values[i] == live.definitions[i].default { continue }
+        if live.values[i] is .Image(uri) && !freemix.model.validate_asset_uri(uri, freemix.model.MAX_INPUT_SOURCE_BYTES) {
+            fail freemix.model.ModelError.OutOfRange { field: "kind.title.fields.asset_uri" }
+        }
+        entries.push(freemix.model.TitleFieldEntry {
+            id: freemix.model.TitleFieldId { value: id },
+            value: saved_title_value(live.values[i]),
+            revision: live.field_revisions[i],
+        })
+    }
+    entries.sort_by_key { e => e.id.value }
+    freemix.model.validate_title_fields(live.revision, entries)?
+    freemix.model.TitleInput { template_uri: base.template_uri.clone(), field_revision: live.revision, fields: move entries }
+}
+
+/// The inverse of saving: a freshly loaded template's fields with the saved
+/// values and exact revisions. `None` when an entry does not fit the template.
+pub fn restore_title_fields(template: freemix.titles.TitleFieldSet, saved: freemix.model.TitleInput)
+    -> Option<freemix.titles.TitleFieldSet> {
+    if (try freemix.model.validate_title_fields(saved.field_revision, saved.fields)).is_err() { return .None }
+    let out = template.clone()
+    for entry in saved.fields {
+        let i = out.field_index(freemix.titles.FieldId.new(entry.id.value))?
+        let value: freemix.titles.FieldValue = match entry.value {
+            .Text { text } => .Text(text.clone()),
+            .Number { value: n } => .Number(n),
+            .Color { red, green, blue, alpha } => .Color(freemix.titles.Color.new(red, green, blue, alpha)),
+            .Image { asset_uri } => .Image(asset_uri.clone()),
+        }
+        if value.field_type() != out.definitions[i].field_type() { return .None }
+        out.values[i] = move value
+        out.field_revisions[i] = entry.revision
+    }
+    out.revision = saved.field_revision
+    .Some(move out)
+}
+
+/// The saved kind `input` needs once its title holds `live`. `None` for a
+/// title that only exists in memory: it has no template asset to reopen.
+priv fn resaved_title(show: ShowState, input: freemix.types.InputId, live: freemix.titles.TitleFieldSet)
+    -> Option<freemix.model.InputKind> fails { freemix.model.ModelError } {
+    let .Some(row) = show.input_by_id(input) else { return .None }
+    let .Some(.Title { title }) = row.saved_kind else { return .None }
+    .Some(.Title { title: save_title_fields(title, live)? })
+}

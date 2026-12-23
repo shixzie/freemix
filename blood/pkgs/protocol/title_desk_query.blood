@@ -1,0 +1,170 @@
+namespace freemix.protocol
+
+// Titles are not part of the snapshot, which may have no room for them. A
+// client lists them, asks for the one it edits, and follows durable changes.
+
+pub const MAX_TITLE_INDEX_ROWS: u64 = 64
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleQuery {
+    Index { offset: u32 }
+    /// Fields from `offset` on. Ask again from the end of a partial answer.
+    Title { input: WireInputId, offset: u32 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleDeskRequest {
+    pub request_id: str
+    pub query: TitleQuery
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleSummary {
+    pub input: WireInputId
+    pub name: str
+    /// False while the template is not loaded; the counts are then 0.
+    pub ready: bool
+    pub field_revision: u64
+    /// How many fields this session may see.
+    pub fields: u32
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum TitleFault {
+    UnknownTitle
+    /// The input is a title whose template is not loaded.
+    NotReady
+}
+
+@derive(Eq, Show, std.Json)
+pub enum TitleReply {
+    Index { offset: u32, total: u32, titles: Vec<TitleSummary> }
+    Title { state: TitleState }
+    Unavailable { input: WireInputId, fault: TitleFault }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct TitleDeskMessage {
+    pub request_id: str
+    pub server: ServerIdentity
+    pub revision: u64
+    pub reply: TitleReply
+}
+
+pub fn TitleDeskRequest.validate(req: TitleDeskRequest) fails { WireError } {
+    validate_request_id(req.request_id)?
+    if req.query is .Title { input, .. } && input.value == 0 { fail bad_title("input") }
+}
+
+pub fn TitleDeskMessage.validate(msg: TitleDeskMessage) fails { WireError } {
+    validate_request_id(msg.request_id)?
+    match msg.reply {
+        .Title { state } => state.validate()?,
+        .Unavailable { input, .. } => if input.value == 0 { fail bad_title("input") },
+        .Index { offset, total, titles } => {
+            if titles.len() > MAX_TITLE_INDEX_ROWS {
+                fail WireError.TooManyItems { field: "titles", count: titles.len(), maximum: MAX_TITLE_INDEX_ROWS }
+            }
+            if offset > total || titles.len() > (total - offset).to_u64() { fail bad_title("titles") }
+            for i in 0..titles.len() {
+                let row = titles[i]
+                if row.input.value == 0 || !valid_label(row.name, MAX_TITLE_LABEL_BYTES) ||
+                    row.fields.to_u64() > MAX_TITLE_FIELDS || (!row.ready && (row.fields != 0 || row.field_revision != 0)) {
+                    fail bad_title("titles")
+                }
+                for j in 0..i { if titles[j].input == row.input { fail bad_title("titles") } }
+            }
+        },
+    }
+}
+
+/// One open editor's copy of a title. It shows a whole title of one project
+/// revision or nothing, and never moves back to an older revision.
+@derive(Eq, Show)
+pub struct TitleDeskView {
+    pub server: ServerIdentity
+    pub input: WireInputId
+    pub revision: u64
+    pub state: Option<TitleState> = .None
+    pub fault: Option<TitleFault> = .None
+    /// Leading pages of an answer that did not fit one record.
+    priv partial: Option<TitleState> = .None
+}
+
+/// Start one when an editor opens, and again after every new snapshot.
+pub fn TitleDeskView.new(server: ServerIdentity, input: WireInputId, revision: u64) -> TitleDeskView {
+    TitleDeskView { server: server.clone(), input, revision }
+}
+
+/// What to ask next, or `None` when the view is settled.
+pub fn TitleDeskView.next_query(view: TitleDeskView) -> Option<TitleQuery> {
+    if view.state.is_some() || view.fault.is_some() { return .None }
+    let offset = if view.partial is .Some(pages) { pages.fields.len().to_u32() } else { 0 }
+    .Some(.Title { input: view.input, offset })
+}
+
+priv fn TitleDeskView.reset(mut view: TitleDeskView, revision: u64) {
+    view.revision = revision
+    view.state = .None
+    view.fault = .None
+    view.partial = .None
+}
+
+/// Forgets the title after a change that does not describe it, such as a new
+/// exposure or a replaced input. Returns whether the change was news.
+pub fn TitleDeskView.invalidate(mut view: TitleDeskView, server: ServerIdentity, revision: u64) -> bool {
+    if server != view.server || revision < view.revision { return false }
+    view.reset(revision)
+    true
+}
+
+/// Applies one durable change. Returns whether the view changed.
+pub fn TitleDeskView.observe(mut view: TitleDeskView, server: ServerIdentity, revision: u64, change: TitleChange)
+    -> bool fails { WireError } {
+    if server != view.server || change.input != view.input || revision < view.revision { return false }
+    change.validate()?
+    view.reset(revision)
+    view.state = change.state.clone()
+    true
+}
+
+/// Adds a query's answer unless a newer change overtook it. Pages of different
+/// project revisions never mix: such an answer starts the query over.
+pub fn TitleDeskView.install(mut view: TitleDeskView, message: TitleDeskMessage) -> bool fails { WireError } {
+    if message.server != view.server || message.revision < view.revision { return false }
+    message.validate()?
+    match message.reply {
+        .Unavailable { input, fault } if input == view.input => {
+            view.reset(message.revision)
+            view.fault = .Some(fault)
+        },
+        .Title { state } if state.input == view.input => {
+            // A repeated answer must not restart a settled view.
+            if view.state.is_some() && view.revision == message.revision { return false }
+            let pages = state.clone()
+            if state.offset > 0 {
+                let kept = view.partial.clone()
+                let same = view.revision == message.revision
+                let .Some(start) = kept else {
+                    if !same { view.reset(message.revision) }
+                    return false
+                }
+                if !same || start.field_revision != state.field_revision || start.total != state.total || start.name != state.name {
+                    view.reset(message.revision)
+                    return false
+                }
+                // A duplicate or late page changes nothing.
+                if start.fields.len() != state.offset.to_u64() || state.fields.is_empty() { return false }
+                if state.fields[0].field.value <= start.fields[start.fields.len() - 1].field.value { fail bad_title("fields") }
+                pages = start
+                for f in state.fields { pages.fields.push(f.clone()) }
+            } else if state.fields.is_empty() && state.total > 0 {
+                fail bad_title("fields")
+            }
+            view.reset(message.revision)
+            if pages.is_complete() { view.state = .Some(move pages) } else { view.partial = .Some(move pages) }
+        },
+        _ => return false,
+    }
+    true
+}

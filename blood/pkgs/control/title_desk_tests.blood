@@ -1,0 +1,160 @@
+namespace freemix.control
+
+priv fn tk_input(id: u64) -> freemix.types.InputId { freemix.types.InputId { value: id } }
+priv fn tk_wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+priv fn tk_server() -> freemix.protocol.ServerIdentity {
+    freemix.protocol.ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+/// Input 2 is a loaded title: 1 text, 2 number, 3 hidden text, 4 image.
+priv fn tk_show() -> freemix.engine.ShowState {
+    let show = freemix.engine.ShowState.demo()
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 1280u32, 720u32,
+        freemix.titles.COLOR_BLACK)
+    let defaults: Vec<freemix.titles.FieldValue> = [.Text("Guest"), .Number(0), .Text("secret"), .Image("asset://logo.png")]
+    for i in 0..defaults.len() {
+        template.fields.push(freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(i + 1), "Field ${i + 1}", defaults[i]))
+    }
+    template.fields[2].exposed = false
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(2))) else { assert false; return show }
+    show.inputs[1].source = .Title
+    show.inputs[1].saved_kind = .Some(.Title { title: freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle" } })
+    show.titles.push(freemix.engine.ShowTitle { input: tk_input(2), runtime, template_id: 1, on_air_channel: .None })
+    // Program 1, preview 3: the title is at rest.
+    let out = freemix.engine.step(show, .SelectPreview { input: tk_input(3) })
+    assert out.accepted()
+    out.show
+}
+
+priv fn tk_text(id: u64, text: str) -> freemix.protocol.WireTitleField {
+    freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: id }, value: .Text { text: text.clone() } }
+}
+
+priv fn tk_edit(base: u64, require: freemix.protocol.TitleRequire, id: u64, text: str) -> freemix.protocol.TitleCommand {
+    .Fields { input: tk_wire(2), base_revision: base, require, fields: [tk_text(id, text)] }
+}
+
+priv fn tk_run(from: freemix.engine.ShowState, cmd: freemix.protocol.TitleCommand)
+    -> (freemix.engine.ShowState, Vec<freemix.engine.EngineEvent>) {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let show = from.clone()
+    let .Ok(plan) = title_plan(show, cmd, false) else { assert false; return (show, events) }
+    for command in plan.commands {
+        let out = freemix.engine.step(show, command)
+        assert out.accepted()
+        show = out.show
+        for event in out.events { events.push(event.clone()) }
+    }
+    (show, events)
+}
+
+/// "code/issue" of the refusal, or "" when the command is accepted.
+priv fn tk_refusal(show: freemix.engine.ShowState, cmd: freemix.protocol.TitleCommand, web: bool) -> str {
+    match title_plan(show, cmd, web) { .Ok(_) => "", .Err(why) => "${why.code}/${why.issue}" }
+}
+
+test "title desk: edits of other fields apply, and only a stale edit of the same field conflicts" {
+    let (show, _) = tk_run(tk_show(), tk_edit(0, .OffAir, 1, "Ana"))
+    let number = freemix.protocol.TitleCommand.Fields { input: tk_wire(2), base_revision: 0, require: .OffAir, fields: [
+        freemix.protocol.WireTitleField { field: freemix.protocol.WireTitleFieldId { value: 2 }, value: .Number { value: 9 } }] }
+    let (both, _) = tk_run(show, number)
+    assert both.titles[0].runtime.revision() == 2
+    assert tk_refusal(both, tk_edit(0, .OffAir, 1, "Bo"), false).ends_with("/title_revision_conflict")
+    assert tk_refusal(both, tk_edit(9, .OffAir, 1, "Bo"), false).ends_with("/title_revision_conflict")
+    assert tk_refusal(both, tk_edit(1, .OffAir, 1, "Bo"), false) == ""
+    assert tk_refusal(both, tk_edit(2, .OffAir, 2, "Bo"), false).ends_with("/type_mismatch")
+    assert tk_refusal(both, tk_edit(2, .OffAir, 8, "Bo"), false).ends_with("/unknown_field")
+}
+
+test "title desk: to a browser a hidden field does not exist" {
+    let show = tk_show()
+    let hidden = tk_refusal(show, tk_edit(0, .OffAir, 3, "x"), true)
+    assert hidden == tk_refusal(show, tk_edit(0, .OffAir, 8, "x"), true) && hidden.ends_with("/unknown_field")
+    assert tk_refusal(show, tk_edit(0, .OffAir, 3, "x"), false) == ""
+    for web in [true, false] {
+        let request = freemix.protocol.TitleDeskRequest { request_id: "q1", query: .Title { input: tk_wire(2), offset: 0 } }
+        let .Ok(msg) = title_query_reply(show, tk_server(), 4, request, web) else { assert false; return }
+        msg.validate()?
+        assert std.json.encode(msg).contains("secret") == !web && std.json.encode(msg).contains("Field 3") == !web
+        let index = freemix.protocol.TitleDeskRequest { request_id: "q2", query: .Index { offset: 0 } }
+        let .Ok(list) = title_query_reply(show, tk_server(), 4, index, web) else { assert false; return }
+        list.validate()?
+        assert list.reply is .Index { titles, total: 1, .. } && titles[0].fields == (if web { 3 } else { 4 }) && titles[0].ready
+    }
+}
+
+test "title desk: take sets fields with the transition, and air state guards every command" {
+    let show = tk_show()
+    assert tk_refusal(show, tk_edit(0, .OnAir, 1, "x"), false).ends_with("/title_not_on_air")
+    assert tk_refusal(show, .OffAir { input: tk_wire(2) }, false).ends_with("/title_not_on_air")
+    let take = freemix.protocol.TitleCommand.Take { input: tk_wire(2), channel: 2, base_revision: 0, fields: [tk_text(1, "Ana")] }
+    let (air, _) = tk_run(show, take)
+    assert air.switcher.overlays[1].source == .Some(tk_input(2)) && air.titles[0].runtime.revision() == 1
+    assert tk_refusal(air, tk_edit(1, .OffAir, 1, "x"), false).ends_with("/title_on_air")
+    assert tk_refusal(air, take, false).ends_with("/title_on_air")
+    assert tk_refusal(air, tk_edit(1, .OnAir, 1, "x"), false) == ""
+    let twice = freemix.engine.step(air, .TitleTake { input: tk_input(2), channel: 3 })
+    assert twice.accepted()
+    assert tk_refusal(twice.show, .OffAir { input: tk_wire(2) }, false).ends_with("/title_on_several_channels")
+    let (rest, _) = tk_run(air, .OffAir { input: tk_wire(2) })
+    assert tk_refusal(rest, .OffAir { input: tk_wire(2) }, false).ends_with("/title_not_on_air")
+    assert tk_refusal(show, .OffAir { input: tk_wire(1) }, false).ends_with("/unknown_title")
+}
+
+test "title desk: a saved project holds the edits and a reopened show has the same fields" {
+    let show = tk_show()
+    let template = freemix.model.Project.new(freemix.types.ProjectId { value: 7 }, "Template")?
+    let (edited, _) = tk_run(show, tk_edit(0, .OffAir, 3, "private note"))
+    let project = project_from_show(template, edited)
+    assert freemix.model.validate_project(project).errors.is_empty()
+    let .Title { title } = project.inputs[1].kind else { assert false; return }
+    assert title.template_uri == "asset://titles/lower.fmtitle" && title.field_revision == 1
+    assert title.fields.len() == 1 && title.fields[0].value == .Text { text: "private note" }
+    let opened = freemix.engine.from_project(project)?
+    assert opened.inputs[1].saved_kind == .Some(.Title { title: title.clone() }) && opened.titles.is_empty()
+    // Before the template is loaded the title is listed, not editable, and saves unchanged.
+    assert tk_refusal(opened, tk_edit(1, .OffAir, 1, "x"), false).ends_with("/title_not_ready")
+    assert project_from_show(template, opened).inputs[1] == project.inputs[1]
+    let restored = freemix.engine.restore_title_fields(show.titles[0].runtime.scene.fields, title)
+    assert restored == .Some(edited.titles[0].runtime.scene.fields.clone())
+}
+
+test "title desk: one change per title and revision, without its state when too long" {
+    let (show, events) = tk_run(tk_show(), tk_edit(0, .OffAir, 1, "Ana"))
+    let doubled = events.clone()
+    for event in events { doubled.push(event.clone()) }
+    let changes = title_changes_from_events(show, doubled)
+    assert changes.len() == doubled.len() && changes.filter { c => c.is_some() }.len() == 1
+    let .Some(change) = changes[changes.len() - 1] else { assert false; return }
+    change.validate()?
+    assert change.state == title_state_from_show(show, tk_input(2), false)
+    change.for_web().validate()?
+    assert change.for_web().state == title_state_from_show(show, tk_input(2), true)
+    let long = ""
+    for _ in 0..4_096 { long.push("\u{1}") }
+    let (first, _) = tk_run(show, tk_edit(1, .OffAir, 1, long))
+    let (second, more) = tk_run(first, tk_edit(2, .OffAir, 3, long))
+    let last = title_changes_from_events(second, more)
+    let .Some(big) = last[last.len() - 1] else { assert false; return }
+    big.validate()?
+    assert big.state.is_none() && big.field_revision == 3
+}
+
+test "title desk: an image value that is not an asset key is withheld" {
+    let show = tk_show()
+    show.titles[0].runtime.scene.fields.values[3] = .Image("/Users/me/private.png")
+    let .Some(state) = title_state_from_show(show, tk_input(2), false) else { assert false; return }
+    state.validate()?
+    assert state.fields[3].value == .Image { asset: .None } && !std.json.encode(state).contains("private.png")
+}
+
+test "title desk: a template field is exposed unless it says otherwise" {
+    let field = freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Name", .Text("Guest"))
+    let text = std.json.encode(field)
+    assert text.contains(",\"exposed\":true")
+    let bare = std.json.decode<freemix.titles.FieldDefinition>(text.replace(",\"exposed\":true", ""))?
+    assert bare.exposed
+    let hidden = std.json.decode<freemix.titles.FieldDefinition>(text.replace("true", "false"))?
+    assert !hidden.exposed
+}

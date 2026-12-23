@@ -274,7 +274,8 @@ pub struct FieldDefinition {
     pub id: FieldId
     pub name: str
     pub default: FieldValue
-    pub exposed: bool
+    /// Browsers never see a field that is not exposed.
+    pub exposed: bool = true
 }
 
 pub fn FieldDefinition.new(id: FieldId, name: str, default: FieldValue) -> FieldDefinition {

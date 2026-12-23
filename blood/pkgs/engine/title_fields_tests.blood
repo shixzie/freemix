@@ -1,0 +1,125 @@
+namespace freemix.engine
+
+priv fn tf_id(id: u64) -> freemix.titles.FieldId { freemix.titles.FieldId.new(id) }
+
+priv fn tf_set(id: u64, value: freemix.titles.FieldValue) -> freemix.titles.FieldUpdate {
+    freemix.titles.FieldUpdate.new(tf_id(id), value)
+}
+
+/// Fields in an order that is not ascending.
+priv fn tf_template(ids: [u64]) -> freemix.titles.TitleTemplate {
+    let template = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(1), "Lower", 1280u32, 720u32,
+        freemix.titles.COLOR_BLACK)
+    for id in ids {
+        let value: freemix.titles.FieldValue = match id {
+            7 => .Number(3), 5 => .Image("asset://logos/home.png"), 3 => .Color(freemix.titles.COLOR_BLACK), _ => .Text("Guest"),
+        }
+        template.fields.push(freemix.titles.FieldDefinition.new(tf_id(id), "Field ${id}", value))
+    }
+    move template
+}
+
+/// Input 2 of the demo as a title that was opened from a saved project.
+priv fn tf_show(ids: [u64], saved: freemix.model.TitleInput) -> ShowState {
+    let show = ShowState.demo()
+    show.inputs[1].source = .Title
+    show.inputs[1].saved_kind = .Some(.Title { title: saved.clone() })
+    let template = tf_template(ids)
+    let .Ok(runtime) = (try freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(2))) else { assert false; return show }
+    let .Some(fields) = restore_title_fields(runtime.scene.fields, saved) else { assert false; return show }
+    runtime.scene.fields = fields
+    show.titles.push(ShowTitle { input: input2(), runtime, template_id: 1, on_air_channel: .None })
+    move show
+}
+
+priv fn tf_saved(show: ShowState, i: u64) -> freemix.model.TitleInput {
+    let .Some(.Title { title }) = show.inputs[i].saved_kind else { assert false; return freemix.model.TitleInput {} }
+    title.clone()
+}
+
+priv fn tf_code(out: StepOutcome) -> str {
+    if out.rejection is .Some(why) && why.fields.len() > 0 { why.fields[0].code.clone() } else { "" }
+}
+
+test "title desk: every field edit updates the saved title in the same revision and reopens exactly" {
+    let base = freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle", field_revision: 4,
+        fields: [freemix.model.TitleFieldEntry { id: freemix.model.TitleFieldId { value: 2 }, value: .Text { text: "Ana" }, revision: 3 }] }
+    let ids: Vec<u64> = [7, 2, 5, 3, 9]
+    let show = tf_show(ids, base)
+    let edit: Vec<freemix.titles.FieldUpdate> = [tf_set(7, .Number(-8)), tf_set(5, .Image("asset://logos/away.png"))]
+    show = ok(show, .SetTitleFields { input: input2(), expected_revision: 4, fields: edit }).show
+    show = ok(show, .SetTitleField { input: input2(), field: tf_id(3), value: .Color(freemix.titles.Color.new(1, 2, 3, 4)) }).show
+    show = ok(show, .TitleAdjustNumber { input: input2(), field: tf_id(7), add: true, value: 10 }).show
+    let saved = tf_saved(show, 1)
+    assert saved.template_uri == base.template_uri && saved.field_revision == 7
+    assert saved.fields.map { f => f.id.value } == [2u64, 3, 5, 7].to_vec()
+    assert saved.fields.map { f => f.revision } == [3u64, 6, 5, 7].to_vec()
+    assert saved.fields[0].value == .Text { text: "Ana" } && saved.fields[3].value == .Number { value: 2 }
+    // The runtime can be dropped: the saved title rebuilds it, and saves the same.
+    assert tf_show(ids, saved).titles[0].runtime.scene.fields == show.titles[0].runtime.scene.fields
+    assert (try save_title_fields(saved, show.titles[0].runtime.scene.fields)) == .Ok(saved.clone())
+}
+
+test "title desk: a copy keeps the fields and revisions and then goes its own way" {
+    let ids: Vec<u64> = [2, 7]
+    let show = tf_show(ids, freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle" })
+    show = ok(show, .SetTitleField { input: input2(), field: tf_id(2), value: .Text("Ana") }).show
+    show = ok(show, .Catalogue { edit: .Duplicate { source: input2(), input: input6(), name: .None } }).show
+    assert tf_saved(show, 4) == tf_saved(show, 1) && tf_saved(show, 4).field_revision == 1
+    // The host prepares the copy's own runtime from what was saved.
+    assert show.title_index(input6()) is .None
+    let again = tf_show(ids, tf_saved(show, 4)).titles[0].runtime
+    assert again.scene.fields == show.titles[0].runtime.scene.fields
+    show.titles.push(ShowTitle { input: input6(), runtime: again.clone(), template_id: 1, on_air_channel: .None })
+    show = ok(show, .SetTitleField { input: input6(), field: tf_id(2), value: .Text("Bo") }).show
+    assert tf_saved(show, 1).fields[0].value == .Text { text: "Ana" } && tf_saved(show, 1).field_revision == 1
+    assert tf_saved(show, 4).fields[0].value == .Text { text: "Bo" } && tf_saved(show, 4).field_revision == 2
+}
+
+test "title desk: an edit the saved project cannot hold changes nothing" {
+    let saved = freemix.model.TitleInput { template_uri: "asset://titles/lower.fmtitle" }
+    let ids: Vec<u64> = [0, 2, 5]
+    let show = tf_show(ids, saved)
+    let private: Vec<str> = ["/Users/me/logo.png", "asset://../logo.png", "file:///logo.png", "asset://", "asset://a%2fb.png"]
+    for uri in private {
+        let out = refused(show, .SetTitleField { input: input2(), field: tf_id(5), value: .Image(uri.clone()) })
+        assert out.show == show && tf_code(out) == "title_not_saveable"
+        // The refusal does not repeat the value.
+        assert !std.json.encode(out.rejection).contains("logo.png")
+    }
+    let zero = refused(show, .SetTitleField { input: input2(), field: tf_id(0), value: .Text("x") })
+    assert zero.show == show && tf_code(zero) == "title_not_saveable"
+    let long = ""
+    for _ in 0..4_096 { long.push("字") }
+    show = ok(show, .SetTitleField { input: input2(), field: tf_id(2), value: .Text("fine") }).show
+    let full = refused(show, .SetTitleField { input: input2(), field: tf_id(2), value: .Text(long) })
+    assert full.show == show && tf_saved(show, 1).fields[0].value == .Text { text: "fine" }
+}
+
+test "title desk: a title that only exists in memory keeps no saved kind and its own rules" {
+    let ids: Vec<u64> = [2, 5]
+    let show = ok(ShowState.demo(), .AddTitle { input: input6(), name: "Memory", template: tf_template(ids) }).show
+    show = ok(show, .SetTitleField { input: input6(), field: tf_id(5), value: .Image("memory-slot") }).show
+    assert show.inputs[4].saved_kind is .None
+    assert show.titles[0].runtime.value(tf_id(5)) == .Some(.Image("memory-slot"))
+}
+
+test "title desk: saved fields that do not fit the template are not restored" {
+    let ids: Vec<u64> = [2, 7]
+    let fields = freemix.titles.TitleFieldSet.from_template(tf_template(ids))
+    let entry = freemix.model.TitleFieldEntry { id: freemix.model.TitleFieldId { value: 2 }, value: .Text { text: "a" }, revision: 1 }
+    let good = freemix.model.TitleInput { template_uri: "asset://t.fmtitle", field_revision: 1, fields: [entry.clone()] }
+    assert restore_title_fields(fields, good).is_some()
+    let bad = good.clone()
+    bad.fields[0].value = .Number { value: 1 }
+    assert restore_title_fields(fields, bad).is_none()
+    bad = good.clone()
+    bad.fields[0].id.value = 3
+    assert restore_title_fields(fields, bad).is_none()
+    bad = good.clone()
+    bad.fields[0].revision = 2
+    assert restore_title_fields(fields, bad).is_none()
+    bad = good.clone()
+    bad.fields.push(entry.clone())
+    assert restore_title_fields(fields, bad).is_none()
+}

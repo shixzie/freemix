@@ -212,6 +212,13 @@ pub fn project_from_show(
             }
             kind = .Media { asset_uri: uri, playback: input.playback ?? playback }
         }
+        // The engine keeps a loaded title's saved kind current. One that only
+        // exists in memory has none, so its fields come from the live title.
+        if input.saved_kind.is_none() && kind is .Title { title } && show.title_index(input.id) is .Some(i) {
+            if (try freemix.engine.save_title_fields(title, show.titles[i].runtime.scene.fields)) is .Ok(saved) {
+                kind = .Title { title: saved }
+            }
+        }
         inputs.push(freemix.model.Input {
             id: input.id
             name: input.name.clone()

@@ -1,0 +1,109 @@
+namespace freemix.protocol
+
+priv fn td_server() -> ServerIdentity {
+    ServerIdentity { engine_id: "engine", project_id: "42", state_epoch: 1, log_id: "log-1" }
+}
+
+priv fn td_input() -> WireInputId { WireInputId { value: 3 } }
+
+priv fn td_text(id: u64, text: str) -> WireTitleField {
+    WireTitleField { field: WireTitleFieldId { value: id }, value: .Text { text: text.clone() } }
+}
+
+priv fn td_edit(fields: Vec<WireTitleField>) -> TitleCommand {
+    .Fields { input: td_input(), base_revision: 1, require: .OffAir, fields: fields.clone() }
+}
+
+priv fn td_ok(cmd: TitleCommand) -> bool { (try cmd.validate()).is_ok() }
+
+priv fn td_repeat(piece: str, count: u64) -> str {
+    let out = ""
+    for _ in 0..count { out.push(piece) }
+    move out
+}
+
+/// `count` fields of `size` control characters, each six bytes once encoded.
+priv fn td_state(count: u64, size: u64) -> TitleState {
+    let fields: Vec<TitleFieldState> = []
+    for i in 0..count {
+        fields.push(TitleFieldState { field: WireTitleFieldId { value: i + 1 }, name: "F${i}", exposed: i % 2 == 0, revision: 1,
+            value: .Text { text: td_repeat("\u{1}", size) } })
+    }
+    TitleState { input: td_input(), name: "Lower", field_revision: 2, offset: 0, total: count.to_u32(), fields }
+}
+
+priv fn td_message(state: TitleState, revision: u64) -> TitleDeskMessage {
+    TitleDeskMessage { request_id: "q1", server: td_server(), revision, reply: .Title { state: state.clone() } }
+}
+
+test "title desk: commands round trip and refuse every malformed value" {
+    let commands: Vec<TitleCommand> = [
+        td_edit([td_text(1, "Ana"), WireTitleField { field: WireTitleFieldId { value: 2 }, value: .Image { asset: .Some("asset://a/b.png") } }]),
+        .Take { input: td_input(), channel: 8, base_revision: 0, fields: [] },
+        .OffAir { input: td_input() },
+    ]
+    for cmd in commands {
+        assert td_ok(cmd)
+        assert (try std.json.decode<TitleCommand>(std.json.encode(cmd))) == .Ok(cmd.clone())
+    }
+    assert !td_ok(td_edit([])) && !td_ok(td_edit([td_text(0, "a")]))
+    assert !td_ok(td_edit([td_text(2, "a"), td_text(2, "b")])) && !td_ok(td_edit([td_text(2, "a"), td_text(1, "b")]))
+    assert td_ok(td_edit([td_text(1, td_repeat("a", 4_096))])) && !td_ok(td_edit([td_text(1, td_repeat("a", 4_097))]))
+    assert !td_ok(td_edit([td_text(1, td_repeat("字", 4_096)), td_text(2, "a")]))
+    assert !td_ok(.Take { input: td_input(), channel: 0, base_revision: 0, fields: [] })
+    assert !td_ok(.Take { input: td_input(), channel: 9, base_revision: 0, fields: [] })
+    assert !td_ok(.OffAir { input: WireInputId { value: 0 } })
+    let images: Vec<Option<str>> = [.None, .Some("/etc/a.png"), .Some("asset://../a"), .Some("asset://a//b"), .Some("asset://a?b")]
+    for asset in images {
+        assert !td_ok(td_edit([WireTitleField { field: WireTitleFieldId { value: 1 }, value: .Image { asset: asset.clone() } }]))
+    }
+}
+
+test "title desk: the longest escaped title pages within a record and reassembles" {
+    let state = td_state(3, 4_096)
+    assert state.encoded_bytes() > 64 * 1024
+    let view = TitleDeskView.new(td_server(), td_input(), 5)
+    let pages: u64 = 0
+    while view.next_query() is .Some(.Title { offset, .. }) && pages < 9 {
+        let page = state.page(offset)
+        assert page.encoded_bytes() <= MAX_TITLE_PAGE_BYTES
+        let msg = td_message(page, 5)
+        assert std.json.encode(msg).len() < 64 * 1024
+        assert view.install(msg)?
+        pages += 1
+    }
+    assert pages > 1 && view.state == .Some(state.clone())
+    // The same title in an event would not fit, so it carries no state.
+    assert (try TitleChange { input: td_input(), field_revision: 2, state: .Some(state) }.validate()).is_err()
+}
+
+test "title desk: a browser change drops hidden fields whole" {
+    let raw = TitleChange { input: td_input(), field_revision: 2, state: .Some(td_state(5, 2)) }
+    raw.validate()?
+    let web = raw.for_web()
+    web.validate()?
+    let .Some(state) = web.state else { assert false; return }
+    assert state.total == 3 && state.fields.map { f => f.field.value } == [1u64, 3, 5].to_vec()
+    assert !std.json.encode(web).contains("F1")
+}
+
+test "title desk: a view keeps to one server, one revision and never goes back" {
+    let state = td_state(3, 4_096)
+    let view = TitleDeskView.new(td_server(), td_input(), 5)
+    assert !view.install(td_message(state.page(0), 4))?
+    assert view.install(td_message(state.page(0), 5))?
+    let .Some(.Title { offset, .. }) = view.next_query() else { assert false; return }
+    // The next page is from a later revision, so the query starts over.
+    assert !view.install(td_message(state.page(offset), 6))?
+    assert view.next_query() == .Some(.Title { input: td_input(), offset: 0 })
+    let small = td_state(2, 1)
+    assert view.observe(td_server(), 7, TitleChange { input: td_input(), field_revision: 2, state: .Some(small.clone()) })?
+    assert view.state == .Some(small) && view.next_query().is_none()
+    assert !view.install(td_message(state.page(0), 6))?
+    let other = td_server()
+    other.log_id = "log-2"
+    assert !view.invalidate(other, 9) && view.state.is_some()
+    // A change too big for its record forces a new query.
+    assert view.observe(td_server(), 8, TitleChange { input: td_input(), field_revision: 3, state: .None })?
+    assert view.state.is_none() && view.next_query().is_some()
+}
