@@ -141,6 +141,29 @@ priv fn probe_args(clip: Clip) -> Vec<str> {
     ]
 }
 
+/// Metadata needed to bind frame-based transport to the original file clock.
+/// Run once during preparation, never from a frame callback. Like the actual
+/// decoder, reject demuxers that resolve nested paths or network resources.
+pub fn inspect_clip(path: str) -> freemix.codec.MediaProbe needs { std.sys.Process, std.sys.Env }
+    fails { SourceError } {
+    if !clean(path, 4096) { fail SourceError.InvalidSpec }
+    let cmd = std.sys.command("ffprobe")
+    for arg in ["-v", "error", "-protocol_whitelist", "file", "-format_whitelist", FILE_FORMATS,
+        "-show_format", "-show_streams", "-of", "json", "file:${path}"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    cmd.env = .Some(child_env())
+    std.sys.timeout(mut cmd, 5_000_000_000)
+    let result = std.sys.run_bytes(cmd, 1_048_576) catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail SourceError.MissingTool,
+        _ => fail SourceError.Process,
+    }
+    if result.timed_out { fail SourceError.Stalled }
+    if result.truncated { fail SourceError.Capacity }
+    if result.status != .Code(0) { fail classify(std.text.from_utf8_lossy(result.stderr.view_of()), 1) }
+    freemix.codec.parse_probe_bytes(result.stdout.view_of(), 128) catch { _ => fail SourceError.UnsupportedMedia }
+}
+
 @derive(Copy, Eq, Show)
 priv struct Streams {
     video: bool = false

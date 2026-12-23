@@ -148,6 +148,12 @@ priv fn require(have: bool, what: str) fails { SinkError } {
     if !have { fail SinkError.Missing { what: what.clone() } }
 }
 
+/// Check an entire show before starting any encoder or reserving an output.
+pub fn SinkCaps.require_spec(caps: SinkCaps, spec: SinkSpec) fails { SinkError } {
+    check_sink_spec(spec)?
+    check_caps(caps, spec, hidden_of(spec.target).values.len() > 0)?
+}
+
 priv fn check_caps(caps: SinkCaps, spec: SinkSpec, secrets: bool) fails { SinkError } {
     require(caps.aac, "the aac encoder")?
     match spec.encoder {

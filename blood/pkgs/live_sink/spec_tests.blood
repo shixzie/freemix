@@ -84,7 +84,8 @@ test "a missing capability refuses the target" {
         version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
         rtmp: true, rtmps: false, srt: false, private_options: false
     }
-    check_caps(caps, spec_for(.Hls { dir: "/h", seconds: 2, window: 0 }), false)?
+    caps.require_spec(spec_for(.Hls { dir: "/h", seconds: 2, window: 0 }))?
+    assert (try caps.require_spec(spec_for(rtmp_to("rtmp://h/a", "k")))).is_err()
     assert (try check_caps(caps, spec_for(rtmp_to("rtmps://h/a", "k")), true)).is_err()
     // RTMP works here, but there is no private way to hand over the key.
     assert (try check_caps(caps, spec_for(rtmp_to("rtmp://h/a", "k")), true)).is_err()
