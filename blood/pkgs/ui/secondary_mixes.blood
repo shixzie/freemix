@@ -55,25 +55,66 @@ priv fn bank_edit_problem(model: StudioModel, n: freemix.protocol.WireMixNumber,
     .None
 }
 
+pub fn slot_in_use(main: Option<freemix.protocol.WireStingerSlotId>, states: [freemix.protocol.WireSecondaryMixState],
+    slot: freemix.protocol.WireStingerSlotId) -> bool {
+    if main == .Some(slot) { return true }
+    for state in states {
+        if state.kind is .Some(.Stinger { slot: active, .. }) && active == slot { return true }
+    }
+    false
+}
+
+/// Shared by button availability and dispatch. Missing samples are never
+/// interpreted as idle buses, even when the saved configuration is known.
+pub fn stinger_take_problem(slot: freemix.protocol.WireStingerSlotId, duration: u32,
+    targets: [freemix.protocol.WireMixNumber], main_busy: bool, states: [freemix.protocol.WireSecondaryMixState],
+    slots: [freemix.protocol.StingerStatus]) -> Option<str> {
+    if duration == 0 || duration > 3600 { return .Some("Choose a duration of 1 to 3600 frames.") }
+    if targets.is_empty() { return .Some("Select at least one target mix.") }
+    let ready = false
+    for s in slots {
+        if s.slot != slot { continue }
+        if !s.preload { return .Some("Enable preload and save this slot before firing.") }
+        if s.readiness != .Ready { return .Some("Wait for this Stinger slot to be ready.") }
+        if s.cut_point_frames > duration { return .Some("The Stinger cut point exceeds this duration.") }
+        ready = true
+    }
+    if !ready { return .Some("Configure this Stinger slot first.") }
+    for n in targets {
+        if n.is_main() {
+            if main_busy { return .Some("Main needs an idle Preview bus for this Stinger.") }
+            continue
+        }
+        let idle = false
+        for state in states {
+            if state.number == n { idle = state.kind.is_none() && state.preview.is_some() }
+        }
+        if !idle { return .Some("Mix ${n.number} needs an idle Preview bus for this Stinger.") }
+    }
+    .None
+}
+
 priv fn bank_problem(model: StudioModel, operation: freemix.protocol.BankCommand) -> Option<str> {
     if (try operation.validate()).is_err() { return .Some("Check the mix number, sources, position and duration.") }
     match operation {
         .SetSecondaryMix { number, config } => return bank_edit_problem(model, number, .Some(config.clone())),
         .ClearSecondaryMix { number } => return bank_edit_problem(model, number, .None),
-        .ConfigureStinger { media_input, .. } => {
+        .ConfigureStinger { slot, media_input, .. } => {
+            if slot_in_use(model.main_stinger, model.secondary_mix_states, slot) {
+                return .Some("Wait for this Stinger to finish before editing its slot.")
+            }
             if !bank_source_present(model, .Input(media_input)) { return .Some("Choose an existing media input.") }
         }
         .RemoveStinger { slot } => {
+            if slot_in_use(model.main_stinger, model.secondary_mix_states, slot) {
+                return .Some("Wait for this Stinger to finish before editing its slot.")
+            }
             if !(model.stingers.any { s => s.slot == slot }) { return .Some("Configure this Stinger slot first.") }
         }
-        .Stinger { slot, duration_frames } | .MixStinger { slot, duration_frames, .. } => {
-            if !(model.stingers.any { s => s.slot == slot && s.readiness == .Ready }) {
-                return .Some("Wait for this Stinger slot to be ready.")
-            }
-            if (model.stingers.any { s => s.slot == slot && s.cut_point_frames > duration_frames }) {
-                return .Some("The Stinger cut point exceeds this duration.")
-            }
-        }
+        .Stinger { slot, duration_frames } => return stinger_take_problem(slot, duration_frames,
+            [freemix.protocol.WireMixNumber { number: 1 }], model.main_mix_busy, model.secondary_mix_states, model.stingers),
+        .MixStinger { slot, duration_frames, targets } => return stinger_take_problem(slot, duration_frames,
+            targets, model.main_mix_busy, model.secondary_mix_states, model.stingers),
         .SetMixOverlay { source, .. } => {
             if source is .Some(s) && !bank_source_present(model, s) { return .Some("Choose an existing overlay source.") }
         }
@@ -106,16 +147,9 @@ priv fn bank_problem(model: StudioModel, operation: freemix.protocol.BankCommand
         }
     }
     match operation {
-        .SetMixOverlay { targets, .. } | .MixStinger { targets, .. } => {
+        .SetMixOverlay { targets, .. } => {
             for n in targets {
                 if !model.mix_numbers.contains(n.number) { return .Some("A target mix is unavailable.") }
-                if operation is .MixStinger { .. } && n.number != 1 {
-                    for state in model.secondary_mix_states {
-                        if state.number == n && (state.kind.is_some() || state.preview.is_none()) {
-                            return .Some("Each Stinger target needs an idle Preview bus.")
-                        }
-                    }
-                }
             }
         }
         _ => (),

@@ -198,7 +198,7 @@ pub fn Replica.apply_runtime_realization(
 pub fn Replica.apply_mix_status(mut replica: Replica, report: freemix.protocol.MixStatusMessage) -> bool {
     if replica.server != .Some(report.server.clone()) || report.revision != replica.revision { return false }
     let .Some(snapshot) = replica.snapshot else { return false }
-    if report.frame <= snapshot.frame || !report.same_slots(snapshot.stingers) ||
+    if report.frame <= snapshot.frame || !report.same_slots(snapshot.stingers) || (try report.validate()).is_err() ||
         (try freemix.protocol.validate_bank_projection(snapshot.secondary_mixes, report.states, report.stingers,
             snapshot.inputs.map { i => i.input })).is_err() { return false }
     let updated = snapshot.clone()

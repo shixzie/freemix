@@ -172,6 +172,33 @@ test "studio: secondary banks separate editing from live operations and track on
     assert update(m, .Bank(.SecondaryMixCommitTBar { number })).refused
 }
 
+test "studio: Main Stinger tails block only their targets and keep their live slot read-only" {
+    let m = t_studio_ready()
+    let slot = freemix.protocol.WireStingerSlotId { number: 3 }
+    let row = freemix.protocol.StingerStatus { slot, media_input: wire_input(m.preview), preload: true,
+        audio_policy: .Muted, cut_point_frames: 12, missing_media_fallback: .KeepProgram, readiness: .Ready }
+    m.stingers = [row]
+    let fire = StudioMsg.Bank(.Stinger { slot, duration_frames: 12 })
+    let group = StudioMsg.Bank(.MixStinger { targets: [freemix.protocol.WireMixNumber { number: 1 }], slot, duration_frames: 12 })
+    assert !update(m, fire).refused && !update(m, group).refused
+    assert update(m, .Bank(.Stinger { slot, duration_frames: 11 })).refused
+    let report = freemix.protocol.MixStatusMessage { server: t_server(), revision: m.revision, frame: m.mix_frame + 1,
+        states: [], stingers: [row], main_busy: true, main_stinger: .Some(slot) }
+    m = apply_server_message(m, .SecondaryMixStatus(report.clone()), 1002).model
+    assert update(m, fire).refused && update(m, group).refused
+    m = update(m, .RoleGranted { role: .Admin }).model
+    let remove = StudioMsg.Bank(.RemoveStinger { slot })
+    assert update(m, remove).refused
+    report.frame += 1
+    report.main_busy = false
+    assert apply_server_message(m, .SecondaryMixStatus(report.clone()), 1003).model == m
+    report.main_stinger = .None
+    m = apply_server_message(m, .SecondaryMixStatus(report), 1004).model
+    assert !update(m, remove).refused && !update(m, fire).refused
+    m.stingers[0].readiness = .Missing
+    assert update(m, group).refused
+}
+
 test "studio: display edits are guarded and stale display telemetry never replaces a newer reading" {
     let m = t_studio_ready()
     let config = freemix.protocol.DisplayOutputConfig {

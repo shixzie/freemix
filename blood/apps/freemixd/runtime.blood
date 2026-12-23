@@ -170,8 +170,17 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
             if show.secondary_mixes.is_empty() && !(show.switcher.stingers.any { s => s.descriptor.is_some() }) {
                 .None
             } else {
+                let busy = true
+                let playing: Option<freemix.protocol.WireStingerSlotId> = .None
+                if show.switcher.mix(1) is .Some(main) {
+                    busy = !main.is_idle() || main.preview.is_none()
+                    if main.transition is .Some(run) && run.kind is .Stinger { slot } {
+                        playing = .Some(freemix.protocol.WireStingerSlotId { number: slot })
+                    }
+                }
                 .Some(.SecondaryMixStatus(freemix.protocol.MixStatusMessage {
                     server: core.server.clone(), revision: core.revision(), frame: show.current_frame,
+                    main_busy: busy, main_stinger: playing,
                     states: freemix.control.secondary_states(show), stingers: freemix.control.stinger_statuses(show),
                 }))
             }

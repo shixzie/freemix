@@ -106,6 +106,10 @@ pub struct OutputView {
     pub secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState> = []
     pub stingers: Vec<freemix.protocol.StingerStatus> = []
     pub mix_frame: u64 = 0
+    pub main_mix_busy: bool = false
+    pub main_stinger: Option<freemix.protocol.WireStingerSlotId> = .None
+    pub can_take_mix: bool = false
+    pub can_preview_mix: bool = false
     pub routes: Vec<freemix.protocol.WireLogicalOutputConfig> = []
     pub displays: Vec<freemix.protocol.DisplayRoute> = []
     pub signals: Vec<freemix.protocol.DisplaySignalStatus> = []
@@ -144,6 +148,7 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
     let m = s.model
     let online = s.phase == .Live && m.connection == .Ready && m.has_view
     let gate = freemix.ui.studio_gate(m)
+    let secondary = freemix.ui.ControlGate.new(m.connection, m.has_view, m.permissions)
     let run: Option<str> = match gate.control_refusal(.Transition) {
         .Some(reason) => .Some(freemix.ui.switching_refusal_text(reason)),
         .None => .None,
@@ -186,6 +191,8 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(),
         secondary_mixes: m.secondary_mixes.clone(), secondary_mix_states: m.secondary_mix_states.clone(),
         stingers: m.stingers.clone(), mix_frame: m.mix_frame,
+        main_mix_busy: m.main_mix_busy, main_stinger: m.main_stinger,
+        can_take_mix: secondary.transition_available(), can_preview_mix: secondary.preview_available(),
         displays: m.display_outputs.clone(), signals: m.display_output_status.clone(), can_inspect: can_inspect(s),
         inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone() } },
         multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,

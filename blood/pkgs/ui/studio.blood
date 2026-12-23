@@ -121,6 +121,8 @@ pub struct StudioModel {
     pub secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState> = [],
     pub stingers: Vec<freemix.protocol.StingerStatus> = [],
     pub mix_frame: u64 = 0,
+    pub main_mix_busy: bool = false,
+    pub main_stinger: Option<freemix.protocol.WireStingerSlotId> = .None,
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None,
     pub last_tick_ms: Option<u64>,
 }
@@ -396,6 +398,9 @@ fn studio_apply_snapshot(
     next.secondary_mix_states = snapshot.secondary_mix_states.clone()
     next.stingers = snapshot.stingers.clone()
     next.mix_frame = snapshot.frame
+    next.main_mix_busy = snapshot.transition_duration_frames > 0 || snapshot.realized_manual_transition is .Active { .. } ||
+        snapshot.desired_manual_transition is .Active { .. } || snapshot.realized_program == snapshot.realized_preview
+    next.main_stinger = .None
     next.live_lan_status = .None
     next.stream_status = .None
     next.recorder_status = .None
@@ -713,10 +718,12 @@ pub fn apply_server_message(
             let next = model.clone()
             if model.has_view && model.engine == .Some(status.server.engine_identity()) &&
                 status.revision == model.revision && status.frame > model.mix_frame && status.same_slots(model.stingers) &&
-                valid_bank_view(model, status.states, status.stingers) {
+                (try status.validate()).is_ok() && valid_bank_view(model, status.states, status.stingers) {
                 next.secondary_mix_states = status.states.clone()
                 next.stingers = status.stingers.clone()
                 next.mix_frame = status.frame
+                next.main_mix_busy = status.main_busy
+                next.main_stinger = status.main_stinger
             }
             UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
         }

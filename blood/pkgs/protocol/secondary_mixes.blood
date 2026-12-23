@@ -97,6 +97,10 @@ pub struct MixStatusMessage {
     pub server: ServerIdentity
     pub revision: u64
     pub frame: u64
+    /// Main can be in the tail of a Stinger after its buses have swapped.
+    /// Bus equality alone cannot authorize a second take.
+    pub main_busy: bool = false
+    pub main_stinger: Option<WireStingerSlotId> = .None
     pub states: Vec<WireSecondaryMixState>
     pub stingers: Vec<StingerStatus>
 }
@@ -261,7 +265,8 @@ priv fn validate_states(states: [WireSecondaryMixState]) fails { WireError } {
 priv fn validate_stinger_list(slots: [StingerStatus]) fails { WireError } {
     let previous = 0u8
     for row in slots {
-        if row.slot.number <= previous || row.slot.number > 8 || row.media_input.value == 0 {
+        if row.slot.number <= previous || row.slot.number > 8 || row.media_input.value == 0 ||
+            row.cut_point_frames > 3600 || (!row.preload && row.readiness != .NotRequested) {
             fail WireError.InvalidField { field: "stingers", value: "invalid slot or media input" }
         }
         previous = row.slot.number
@@ -269,6 +274,8 @@ priv fn validate_stinger_list(slots: [StingerStatus]) fails { WireError } {
 }
 
 pub fn MixStatusMessage.validate(m: MixStatusMessage) fails { WireError } {
+    if m.main_stinger is .Some(slot) && (!m.main_busy ||
+        !(m.stingers.any { row => row.slot == slot && row.readiness == .Ready })) { fail bad_bank() }
     validate_states(m.states)?
     validate_stinger_refs(m.states, m.stingers)?
 }

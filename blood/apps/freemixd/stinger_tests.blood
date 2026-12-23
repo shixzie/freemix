@@ -49,6 +49,9 @@ test "daemon Stingers: generated readiness, disabled fallback, frame zero and re
                 let tick = DaemonMaintenance.tick(n+10, (n+10)*33)
                 let s = freemix.ingress.Authority.snapshot()?
                 assert tick.revision == 8 && s.desired_program.value == 2
+                let .Some(.SecondaryMixStatus(status)) = DaemonMaintenance.mix_sample() else { assert false; return }
+                status.validate()?
+                assert status.main_busy == (n < 4) && status.main_stinger.is_some() == (n < 4)
                 if n < 4 {
                     assert s.transition_elapsed_frames.to_u64() == n && s.transition_duration_frames == 4
                     let frame = DaemonMaintenance.monitor(.Program)?
