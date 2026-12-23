@@ -1,0 +1,351 @@
+namespace freemixd_main
+
+// Memory files, a scripted clock and simulated children only. The worker has a
+// thread of its own: a deterministic fork would run it inline, forever.
+
+@derive(Copy, Eq, Show)
+priv struct DirectScene {
+    starts: u64 = 0
+    kills: u64 = 0
+    /// Children that are running now, and the most there ever were.
+    alive: u64 = 0
+    most: u64 = 0
+    /// Commits waiting for the held volume.
+    waiting: u64 = 0
+    /// Children ignore every request to end.
+    hang: bool = false
+    missing: bool = false
+    held: bool = false
+    now_ms: u64 = 0
+}
+
+/// Lets a test steer and inspect the worker's private services.
+priv shareable service DirectScript {
+    fn look() -> DirectScene
+    fn play(hang: bool, missing: bool, held: bool)
+    fn count(starts: u64, kills: u64, waiting: u64)
+    fn advance(ms: u64)
+}
+
+priv layer DirectScript.Memory: DirectScript {
+    let scene: std.sync.Mutex<DirectScene> = std.sync.Mutex.new(DirectScene {})
+    fn look() -> DirectScene { scene.with { mut s => s } }
+    fn play(hang: bool, missing: bool, held: bool) {
+        scene.with { mut s =>
+            s.hang = hang
+            s.missing = missing
+            s.held = held
+        }
+    }
+    fn count(starts: u64, kills: u64, waiting: u64) {
+        scene.with { mut s =>
+            s.starts += starts
+            s.alive = s.alive + starts - kills
+            s.kills += kills
+            s.waiting += waiting
+            if s.alive > s.most { s.most = s.alive }
+        }
+    }
+    fn advance(ms: u64) { scene.with { mut s => { s.now_ms += ms } } }
+}
+
+/// Moves only when a test says so.
+priv layer DirectClock: std.sys.Clock needs { DirectScript } {
+    fn now() -> u64 { DirectScript.look().now_ms * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+priv struct DirectChild {
+    at: u64 = 0
+    stopping: bool = false
+    gone: bool = false
+}
+
+/// Each child sends `bytes` and then stays until it is stopped or killed.
+priv layer DirectChildren(bytes: Vec<u8>): freemix.process.Processes needs { DirectScript } {
+    let all: std.sync.Mutex<Vec<DirectChild>> = std.sync.Mutex.new([])
+    fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        if DirectScript.look().missing { fail freemix.process.ProcError.Unsupported }
+        DirectScript.count(1, 0, 0)
+        all.with { mut a =>
+            a.push(DirectChild {})
+            a.len()
+        }
+    }
+    fn read(id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } {
+        all.with { mut a =>
+            let at = a[id - 1].at
+            let count = std.num.min<u64>(into.len(), bytes.len() - at)
+            for i in 0..count { into[i] = bytes[at + i] }
+            a[id - 1].at = at + count
+            let out: freemix.process.Transfer = .Blocked
+            if count > 0 { out = .Moved { bytes: count } } else if a[id - 1].stopping { out = .Closed }
+            out
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let done = all.with { mut a => a[id - 1].stopping }
+        freemix.process.ProcStatus {
+            id, pid: 1, phase: if done { .Exited { exit: .Code { code: 0 } } } else { .Running },
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stop(id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
+        if DirectScript.look().hang { return }
+        all.with { mut a => { a[id - 1].stopping = true } }
+    }
+    fn release(id: u64) fails { freemix.process.ProcError } {
+        all.with { mut a => { a[id - 1].gone = true } }
+        DirectScript.count(0, 1, 0)
+    }
+    fn abort(id: u64) fails { freemix.process.ProcError } {
+        if DirectScript.look().hang { fail freemix.process.ProcError.StillRunning { id } }
+        let first = all.with { mut a =>
+            let was = a[id - 1].gone
+            a[id - 1].gone = true
+            !was
+        }
+        if first { DirectScript.count(0, 1, 0) }
+    }
+    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.ProcReady {}
+    }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        freemix.process.StderrTail { bytes: [], dropped: 0 }
+    }
+}
+
+/// A volume whose free-space question, asked before a commit, can hang.
+priv layer DirectSlowSpace: freemix.live_sink.Volume needs { DirectScript, std.tasks.Tasks } {
+    fn available(_directory: str) -> Option<u64> {
+        if DirectScript.look().held { DirectScript.count(0, 0, 1) }
+        while DirectScript.look().held { std.tasks.sleep(std.time.millis(10)) catch { _ => break } }
+        .Some(SPACE_FLOOR * 8)
+    }
+}
+
+priv fn direct_simulated(job: DirectJob, bytes: Vec<u8>) -> bool
+    needs { DirectControl, DirectScript, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.Env.Empty, DirectChildren(bytes), DirectSlowSpace } { direct_worker(job) }
+}
+
+/// Moves the clock by `ms` and then sees the worker through at least two whole
+/// turns: each report below comes from a later turn than the one before it.
+priv fn direct_pass(ms: u64) -> bool needs { DirectControl, DirectScript, std.sys.Clock, std.tasks.Tasks } {
+    for step in [ms, DIRECT_REPORT_MS, DIRECT_REPORT_MS] {
+        DirectScript.advance(step)
+        let told = false
+        for _ in 0..5000 {
+            told = DirectControl.look().at_ms >= direct_now()
+            if told { break }
+            std.tasks.sleep(std.time.millis(1)) ?? ()
+        }
+        if !told { return false }
+    }
+    true
+}
+
+priv fn direct_until_waiting() -> bool needs { DirectScript, std.tasks.Tasks } {
+    for _ in 0..5000 {
+        if DirectScript.look().waiting > 0 { return true }
+        std.tasks.sleep(std.time.millis(1)) ?? ()
+    }
+    false
+}
+
+priv bundle DirectSimulation = { std.sys.MemFs, DirectScript.Memory, std.tasks.PoolTasks }
+
+test "direct worker: only the latest owner crosses over, and every change of owner is seen" {
+    let p = iso_project()?
+    let show = freemix.engine.from_project(p)?
+    let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+    assert job.plans.len() == 1
+    let i = show.input_index(p.inputs[2].id) ?? 99
+    let generation = show.inputs[i].generation
+    provide { DirectControl.Live(1) } {
+        assert DirectControl.order(0) == DirectOrder {}
+        assert describe_direct_watch(watch, 0)[0].state == "waiting"
+        follow_direct(watch, show, p)
+        follow_direct(watch, show, p)
+        assert DirectControl.order(0) == DirectOrder { generation: .Some(generation), epoch: 1 }
+        // The same number again after a close is still another acquisition.
+        show.inputs[i].lifecycle.closed = true
+        follow_direct(watch, show, p)
+        show.inputs[i].lifecycle.closed = false
+        follow_direct(watch, show, p)
+        assert DirectControl.order(0) == DirectOrder { generation: .Some(generation), epoch: 3 }
+        // The show already holds another source while the project is older.
+        let edited = show.clone()
+        edited.inputs[i].saved_kind = .Some(.NetworkStream {
+            config: freemix.model.NetworkStreamConfig { url: "rtsp://other.test/b" } })
+        follow_direct(watch, edited, p)
+        assert DirectControl.order(0).generation is .None
+        // A report that stops coming is named, a final one stays.
+        let report = DirectReport { input: 3, state: "recording" }
+        DirectControl.publish([report.clone()], 1000, false)
+        assert describe_direct_watch(watch, 1000 + DIRECT_SILENT_MS - 1)[0].state == "recording"
+        assert describe_direct_watch(watch, 1000 + DIRECT_SILENT_MS)[0].state == "unresponsive"
+        DirectControl.publish([report.clone()], 1000, true)
+        assert describe_direct_watch(watch, 99_000)[0].state == "recording"
+        DirectControl.close()
+        follow_direct(watch, show, p)
+        assert DirectControl.order(0) == DirectOrder { epoch: 4, closed: true }
+    }
+    provide { DirectControl.Off } {
+        follow_direct(watch, show, p)
+        assert DirectControl.order(0).closed && describe_direct_watch(DirectWatch {}, 0).is_empty()
+    }
+}
+
+test "direct worker: nothing starts before an owner is named and a quick reopening gets its own file" {
+    let movie = direct_bytes(3)?
+    let p = iso_project()?
+    let show = freemix.engine.from_project(p)?
+    let i = show.input_index(p.inputs[2].id) ?? 99
+    provide { DirectSimulation } { provide { DirectClock } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        provide { DirectControl.Live(1) } {
+            let joined = scope {
+                let worker = fork { direct_simulated(job, movie) }
+                defer DirectControl.close()
+                assert direct_pass(500)
+                assert DirectScript.look().starts == 0 && describe_direct_watch(watch, direct_now())[0].state == "waiting"
+                follow_direct(watch, show, p)
+                assert direct_pass(100)
+                let r = describe_direct_watch(watch, direct_now())[0].clone()
+                assert r.state == "recording" && r.pictures == 3 && DirectScript.look().starts == 1
+                // Closed and opened again before the worker's next turn.
+                show.inputs[i].lifecycle.closed = true
+                follow_direct(watch, show, p)
+                show.inputs[i].lifecycle.closed = false
+                follow_direct(watch, show, p)
+                assert direct_pass(100)
+                let r = describe_direct_watch(watch, direct_now())[0].clone()
+                assert DirectScript.look().kills == 1 && r.reason == .Some("source_revoked") && r.files == 1
+                assert direct_pass(1500)
+                assert DirectScript.look().starts == 2
+                DirectControl.close()
+                std.tasks.Task.join(move worker)
+            }
+            assert joined is .Ok(true)
+            let r = describe_direct_watch(watch, 99_000)[0].clone()
+            assert r.state == "finished" && r.files == 2 && r.pictures == 6 && r.complete
+            assert !std.json.encode(r).contains("cam")
+            let scene = DirectScript.look()
+            assert scene.alive == 0 && scene.most == 1
+            for path in ["/rec/cam.mp4", "/rec/cam-002.mp4"] {
+                let scan = freemix.record.scan_fmp4(std.sys.Fs.read(path)?)
+                assert scan.error is .None && scan.fragments.len() == 3
+            }
+        }
+    } }
+}
+
+test "direct worker: a child that will not end cannot hold shutdown or lose the file" {
+    let movie = direct_bytes(3)?
+    let p = iso_project()?
+    let show = freemix.engine.from_project(p)?
+    provide { DirectSimulation } { provide { DirectClock } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        provide { DirectControl.Live(1) } {
+            DirectScript.play(true, false, false)
+            let joined = scope {
+                let worker = fork { direct_simulated(job, movie) }
+                defer DirectControl.close()
+                follow_direct(watch, show, p)
+                assert direct_pass(100)
+                assert describe_direct_watch(watch, direct_now())[0].pictures == 3
+                DirectControl.close()
+                // Asked to finish, it keeps its time and then loses only itself.
+                assert direct_pass(DIRECT_STOP_MS / 2)
+                assert describe_direct_watch(watch, direct_now())[0].state == "draining" && !DirectControl.look().finished
+                DirectScript.advance(DIRECT_STOP_MS)
+                std.tasks.Task.join(move worker)
+            }
+            assert joined is .Ok(true)
+            let r = describe_direct_watch(watch, 99_000)[0].clone()
+            assert r.state == "finished" && r.files == 1 && r.pictures == 3 && r.reason == .Some("stopped")
+        }
+    } }
+}
+
+test "direct worker: a commit held by its volume holds nobody else and revocation waits behind it" {
+    let movie = direct_bytes(3)?
+    let p = iso_project()?
+    let show = freemix.engine.from_project(p)?
+    let i = show.input_index(p.inputs[2].id) ?? 99
+    provide { DirectSimulation } { provide { DirectClock } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        provide { DirectControl.Live(1) } {
+            DirectScript.play(false, false, true)
+            let joined = scope {
+                let worker = fork { direct_simulated(job, movie) }
+                defer DirectControl.close()
+                defer DirectScript.play(false, false, false)
+                follow_direct(watch, show, p)
+                assert direct_until_waiting()
+                DirectScript.advance(6000)
+                // These return at once although the worker is inside a commit.
+                let before = direct_now()
+                assert describe_direct_watch(watch, before)[0].state == "unresponsive"
+                show.inputs[i].lifecycle.closed = true
+                follow_direct(watch, show, p)
+                assert direct_now() == before && DirectScript.look().kills == 0
+                DirectScript.play(false, false, false)
+                assert direct_pass(100)
+                let scene = DirectScript.look()
+                assert scene.kills == 1 && scene.alive == 0
+                let r = describe_direct_watch(watch, direct_now())[0].clone()
+                assert r.state == "waiting" && r.reason == .Some("source_revoked")
+                assert direct_pass(5000)
+                assert DirectScript.look().starts == 1
+                DirectControl.close()
+                std.tasks.Task.join(move worker)
+            }
+            assert joined is .Ok(true)
+        }
+    } }
+}
+
+test "direct worker: a missing copier fails once, and closing before the first turn starts nothing" {
+    let movie = direct_bytes(1)?
+    let p = iso_project()?
+    let show = freemix.engine.from_project(p)?
+    provide { DirectSimulation } { provide { DirectClock } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let (watch, job) = direct_split(plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?)
+        provide { DirectControl.Live(1) } {
+            follow_direct(watch, show, p)
+            DirectControl.close()
+            assert direct_simulated(job, movie) && DirectScript.look().starts == 0
+        }
+        provide { DirectControl.Live(1) } {
+            DirectScript.play(false, true, false)
+            let joined = scope {
+                let worker = fork { direct_simulated(job, movie) }
+                defer DirectControl.close()
+                follow_direct(watch, show, p)
+                assert direct_pass(100)
+                let r = describe_direct_watch(watch, direct_now())[0].clone()
+                assert r.state == "failed" && r.reason == .Some("copier_start") && r.files == 0
+                DirectControl.close()
+                std.tasks.Task.join(move worker)
+            }
+            assert joined is .Ok(false) && !std.sys.Fs.exists("/rec/cam.mp4")?
+        }
+        assert direct_simulated_empty()
+    } }
+}
+
+priv fn direct_simulated_empty() -> bool needs { DirectScript, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    provide { DirectControl.Off } { direct_simulated(DirectJob {}, []) }
+}

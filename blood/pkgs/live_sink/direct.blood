@@ -1,0 +1,280 @@
+namespace freemix.live_sink
+
+/// Why a direct recording ended. The file is whole up to that point unless
+/// `DirectStatus.complete` says otherwise.
+@derive(Eq, Show)
+pub enum DirectEnd {
+    Stopped
+    /// The input it belonged to was replaced, closed or lost its grant.
+    Revoked
+    /// The source finished by itself.
+    SourceEnded
+    /// The source sent something that cannot be copied into this file.
+    Media { why: freemix.record.DirectBreak }
+    /// No file could be opened, or a fragment could not be committed.
+    Storage
+    Stalled
+    /// The copying process failed.
+    Exited
+}
+
+@derive(Eq, Show)
+pub struct DirectStatus {
+    pub end: Option<DirectEnd> = .None
+    /// The file was finalized and holds every fragment accepted before `end`.
+    pub complete: bool = false
+    /// Bytes of an unfinished last fragment were discarded.
+    pub tail_lost: bool = false
+    pub codecs: Option<freemix.record.DirectCodecs> = .None
+    pub fragments: u64 = 0
+    pub pictures: u64 = 0
+    pub gaps: u64 = 0
+    pub bytes: u64 = 0
+    pub backup: bool = false
+    pub switches: u64 = 0
+    /// Why storage was refused at the start. Holds paths; do not publish it.
+    pub refusal: Option<SinkError> = .None
+    /// Known once the file has ended.
+    pub outputs: Vec<str> = []
+}
+
+/// One managed recording of already compressed fragments. It has the same
+/// exclusive names, free-space floor, second directory and crash recovery as
+/// an encoded recording. The file is created only when the first accepted
+/// unit arrives. Always call `close`; dropping it keeps its lock.
+pub struct DirectFile {
+    spec: SinkSpec
+    plan: RecordPlan
+    gate: freemix.record.DirectGate = freemix.record.DirectGate {}
+    writer: Option<RecordWriter> = .None
+    status: DirectStatus = DirectStatus {}
+}
+
+/// `path` is absolute and ends in .mp4. Both it and the plan's fallback are
+/// operator grants. Nothing is opened here.
+pub fn DirectFile.new(path: str, plan: RecordPlan) -> DirectFile fails { SinkError } {
+    // Nothing is encoded, so size and rate only satisfy the shared checks.
+    let spec = SinkSpec {
+        target: .File { path: path.clone(), container: .Mp4, wav: .None }, recording: .Some(plan.clone()),
+        width: 16, height: 16, fps_num: 1, fps_den: 1,
+    }
+    check_sink_spec(spec)?
+    DirectFile { spec, plan: plan.clone() }
+}
+
+pub fn DirectFile.status(f: DirectFile) -> DirectStatus { f.status.clone() }
+
+priv fn direct_open(mut f: DirectFile) needs { std.sys.Fs, Volume } fails { SinkError } {
+    let w = start_record(f.spec, f.plan)?
+    f.writer = .Some(move w)
+}
+
+priv fn direct_store(mut f: DirectFile, unit: [u8]) -> bool needs { std.sys.Fs, Volume } {
+    if f.writer is .None {
+        if (try direct_open(mut f)) is .Err(error) {
+            f.status.refusal = .Some(error.clone())
+            return false
+        }
+    }
+    let .Some(w) = f.writer.take() else { return false }
+    let ok = consume_record(mut w, unit)
+    f.status.pictures = w.frames
+    f.status.bytes = w.bytes
+    f.status.backup = w.backup
+    f.status.switches = w.switches
+    f.writer = .Some(move w)
+    ok
+}
+
+priv fn direct_accept(mut f: DirectFile, bytes: [u8]) needs { std.sys.Fs, Volume } fails { DirectEnd } {
+    f.gate.append(bytes) catch { why => fail DirectEnd.Media { why } }
+    loop {
+        let next = f.gate.next() catch { why => fail DirectEnd.Media { why } }
+        let .Some(unit) = next else { return }
+        if !direct_store(mut f, unit) { fail DirectEnd.Storage }
+        f.status.codecs = f.gate.codecs
+        f.status.fragments = f.gate.fragments
+        f.status.gaps = f.gate.gaps
+    }
+}
+
+/// Commits every complete fragment in `bytes`. False once the file has
+/// ended, either now or earlier. A commit waits for the disk.
+pub fn DirectFile.append(mut f: DirectFile, bytes: [u8]) -> bool needs { std.sys.Fs, Volume } {
+    if f.status.end is .Some(_) { return false }
+    match (try direct_accept(mut f, bytes)) {
+        .Ok(_) => true,
+        .Err(end) => {
+            f.close(end)
+            false
+        }
+    }
+}
+
+/// Finalizes the file. The first reason stays; repeating this does nothing.
+pub fn DirectFile.close(mut f: DirectFile, end: DirectEnd) needs { std.sys.Fs } {
+    if f.status.end is .Some(_) { return }
+    f.status.end = .Some(end.clone())
+    f.status.tail_lost = f.gate.fragments > 0 && !f.gate.complete()
+    if f.writer.take() is .Some(w) {
+        f.status.complete = finish_record(mut w)
+        for o in w.outputs { f.status.outputs.push(o.path.clone()) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum DirectTransport { Auto, Tcp, Udp }
+
+/// A network source that is opened as a caller and only read.
+@derive(Eq)
+pub struct DirectSource {
+    pub url: str
+    pub transport: DirectTransport = .Auto
+    pub stall_ms: u64 = 10_000
+}
+
+/// The protocols a source may use, itself and beneath it.
+priv fn direct_protocols(url: str) -> Option<str> {
+    for (scheme, allowed) in [("rtsp://", "rtsp,rtp,udp,tcp"), ("rtsps://", "rtsps,rtsp,rtp,srtp,udp,tcp,tls"),
+        ("rtmp://", "rtmp,tcp"), ("rtmps://", "rtmps,rtmp,tls,tcp"), ("srt://", "srt")] {
+        if url.starts_with(scheme) && url.len() > scheme.len() && url.byte(scheme.len()) != '/' { return .Some(allowed.clone()) }
+    }
+    .None
+}
+
+/// No credentials, options or listening modes: those would need `@`, `?` or
+/// `#`. Playlists and files are not network sources that can be copied live.
+pub fn DirectSource.check(s: DirectSource) fails { SinkError } {
+    if s.url.len() > 2048 || direct_protocols(s.url) is .None { bad("the source protocol cannot be recorded directly")? }
+    for b in std.bytes.of_str(s.url) {
+        if b <= 32 || b >= 127 || b == '@' || b == '?' || b == '#' { bad("the source address must be plain and public")? }
+    }
+    if s.transport != .Auto && !s.url.starts_with("rtsp") { bad("a transport applies only to RTSP")? }
+    between(s.stall_ms, 100, 600_000, "stall_ms")?
+}
+
+/// Copies packets of one picture and at most one sound stream to stdout. The
+/// child is never given a path, and nothing here is a caller's own option.
+priv fn direct_args(s: DirectSource) -> Vec<str> fails { SinkError } {
+    s.check()?
+    let args: Vec<str> = [
+        "-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", direct_protocols(s.url) ?? "",
+        "-format_whitelist", "rtsp,rtp,sdp,flv,live_flv,mpegts",
+    ]
+    if s.url.starts_with("rtsps://") || s.url.starts_with("rtmps://") { add(mut args, ["-tls_verify", "1"]) }
+    match s.transport {
+        .Auto => (),
+        .Tcp => add(mut args, ["-rtsp_transport", "tcp"]),
+        .Udp => add(mut args, ["-rtsp_transport", "udp"]),
+    }
+    add(mut args, [
+        "-i", s.url.clone(), "-map", "0:V:0", "-map", "0:a:0?", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
+        "-movflags", "${MOVFLAGS}+skip_trailer", "-flush_packets", "1", "-f", "mp4", "pipe:1",
+    ])
+    args
+}
+
+/// One read-only child whose fragments go through `DirectFile`. Call `pump`
+/// often; it never waits for the network.
+pub struct DirectCopy {
+    child: Option<u64>
+    file: DirectFile
+    stall_ns: u64
+    moved_ns: u64
+    stopping: bool = false
+}
+
+pub fn DirectCopy.start(ffmpeg: str, source: DirectSource, move file: DirectFile) -> DirectCopy
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { SinkError } {
+    let spec = freemix.process.ProcSpec {
+        program: ffmpeg.clone(), args: direct_args(source)?, env: .Some(child_env()), stdout: true,
+    }
+    let child = freemix.process.Processes.start(spec) catch {
+        freemix.process.ProcError.SpawnFailed { code, .. } if code == std.os.ENOENT => fail SinkError.Missing { what: "ffmpeg" },
+        error => fail SinkError.Process { error },
+    }
+    DirectCopy {
+        child: .Some(child), file: move file, stall_ns: source.stall_ms * NS_PER_MS, moved_ns: std.sys.Clock.now(),
+    }
+}
+
+pub fn DirectCopy.status(c: DirectCopy) -> DirectStatus { c.file.status.clone() }
+
+/// Kills the child. If the system will not end it yet, a later pump tries again.
+priv fn direct_kill(mut c: DirectCopy) needs { freemix.process.Processes } {
+    if c.child is .Some(id) {
+        let gone = match (try freemix.process.Processes.abort(id)) {
+            .Err(.StillRunning { .. }) => false,
+            _ => true,
+        }
+        if gone { c.child = .None }
+    }
+}
+
+/// Ends the file at its last whole fragment and kills the child.
+pub fn DirectCopy.abort(mut c: DirectCopy, end: DirectEnd) needs { freemix.process.Processes, std.sys.Fs } {
+    c.file.close(end)
+    direct_kill(mut c)
+}
+
+/// Asks the child to complete its last fragment; keep pumping until it is
+/// gone. After five seconds the system kills it.
+pub fn DirectCopy.stop(mut c: DirectCopy) needs { freemix.process.Processes, std.sys.Fs } {
+    if c.stopping { return }
+    c.stopping = true
+    let .Some(id) = c.child else { return }
+    let policy = freemix.process.StopPolicy { drain_ms: 0, terminate_ms: 5000 }
+    if (try freemix.process.Processes.stop(id, policy)).is_err() { c.abort(.Stopped) }
+}
+
+/// Moves at most `rounds` reads of 64 KiB into the file. True while the child
+/// exists. Then `status` is final.
+pub fn DirectCopy.pump(mut c: DirectCopy, rounds: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Clock, std.sys.Fs, Volume } {
+    let .Some(id) = c.child else { return false }
+    if c.file.status.end is .Some(_) {
+        direct_kill(mut c)
+        return c.child is .Some(_)
+    }
+    let now = std.sys.Clock.now()
+    let buf: [u8; 65536] = [0u8; 65536]
+    let closed = false
+    for _ in 0..rounds {
+        let got = freemix.process.Processes.read(id, .Stdout, mut buf) catch {
+            _ => {
+                c.abort(.Exited)
+                return c.child is .Some(_)
+            }
+        }
+        match got {
+            .Moved { bytes } => {
+                c.moved_ns = now
+                if !c.file.append(buf[0..bytes]) {
+                    direct_kill(mut c)
+                    return c.child is .Some(_)
+                }
+            }
+            .Closed => {
+                closed = true
+                break
+            }
+            .Blocked => break,
+        }
+    }
+    let state = freemix.process.Processes.poll_once(id) catch {
+        _ => {
+            c.abort(.Exited)
+            return c.child is .Some(_)
+        }
+    }
+    if closed && state.phase is .Exited { exit } {
+        let _ = try freemix.process.Processes.release(id)
+        c.child = .None
+        let end: DirectEnd = if c.stopping { .Stopped } else if exit == (.Code { code: 0 }) { .SourceEnded } else { .Exited }
+        c.file.close(end)
+        return false
+    }
+    // While stopping, the process service has its own deadlines.
+    if !c.stopping && now - c.moved_ns >= c.stall_ns { c.abort(.Stalled) }
+    c.child is .Some(_)
+}

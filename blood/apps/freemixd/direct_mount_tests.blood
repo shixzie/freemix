@@ -1,0 +1,52 @@
+namespace freemixd_main
+
+test "direct routing: grant the network input, never a browser page, without disclosing locations" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8180", "--record-direct", "3=/hidden/cam.mp4",
+        "--record-direct-fallback-dir=/backup"])
+    assert opt_error(args).contains("--native-media")
+    args.push("--native-media")
+    assert opt_error(args).contains("--allow-network-input")
+    args.push("--allow-network-input=3")
+    let options = opt_serve(args)?
+    assert options.direct.grants.len() == 1 && options.direct.grants[0].input == 3
+    assert options.direct.fallback == .Some("/backup")
+    let text = describe_runtime_options(options)
+    assert !text.contains("hidden") && !text.contains("backup")
+    args.push("--browser-helper=/tools/helper")
+    args.push("--allow-browser=3=https://overlay.example/live")
+    let problem = opt_error(args)
+    assert problem.contains("browser") && !problem.contains("hidden") && !problem.contains("overlay")
+}
+
+test "direct routing: output limits, numbered takes and failover paths include delayed clips and ISO" {
+    let p = iso_project()?
+    let c = iso_config(p)
+    let live = new_media()
+    live.iso.plans = plan_iso(p, c, iso_two(p), [], IsoReserved {})?
+    let launch = LiveDelayLaunch { clips: .Some("/rec/cam.mp4") }
+    live.delay_movie = live_clip_spec(p, c, launch)?
+    assert encoder_count(live) == 3
+    let free = freemix.live_sink.SINK_MAX - 3
+    direct_capacity(live, free)?
+    assert (try direct_capacity(live, free + 1)).is_err()
+    let copy = direct_launch(p)
+    let reserved = reserved_outputs(live, IsoReserved { fallback: .Some("/iso") })
+    assert (try plan_direct(p, c, copy, reserved)).is_err()
+    copy.grants[0].path = "/rec/CAM-part002.mp4"
+    assert (try plan_direct(p, c, copy, reserved)).is_err()
+    copy.grants[0].path = "/rec/wide-002.mp4"
+    assert (try plan_direct(p, c, copy, reserved)).is_err()
+    copy.grants[0].path = "/rec/independent.mp4"
+    let (watch, job) = direct_split(plan_direct(p, c, copy, reserved)?)
+    let show = freemix.engine.from_project(p)?
+    provide { DirectControl.Live(job.plans.len()) } {
+        follow_direct(watch, show, p)
+        assert DirectControl.order(0).generation == .Some(show.inputs[2].generation)
+        let status = describe_direct_watch(watch, 0)
+        assert status[0].state == "waiting" && !std.json.encode(status).contains("independent")
+        show.inputs[2].lifecycle.closed = true
+        follow_direct(watch, show, p)
+        assert DirectControl.order(0).generation.is_none()
+        DirectControl.close()
+    }
+}

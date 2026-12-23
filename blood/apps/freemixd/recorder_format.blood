@@ -1,0 +1,166 @@
+namespace freemixd_main
+
+// Size and codec of each program recorder. Both take the project's full-size
+// picture; every encoder scales its own copy, so neither depends on the other.
+
+pub const RECORDER_FORMAT_HELP: str = "  --record-size WxH              encode slot 1 at this size (default: the project's)\n  --record-size-2 WxH            encode slot 2 at this size\n  --record-fit fit|fill|stretch  with --record-size: black bars (default), crop or distort\n  --record-fit-2 MODE            the same for slot 2\n  --record-codec h264|hevc       slot 1 video codec (default h264)\n  --record-codec-2 CODEC         slot 2 video codec\n"
+
+/// What the operator asked of one slot. `None` was not asked.
+@derive(Copy, Eq, Show)
+pub struct RecorderFormat {
+    pub size: Option<(u64, u64)> = .None
+    pub fit: Option<freemix.live_sink.SinkFit> = .None
+    pub codec: Option<freemix.live_sink.SinkCodec> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub struct RecorderFormats {
+    pub first: RecorderFormat = RecorderFormat {}
+    pub second: RecorderFormat = RecorderFormat {}
+}
+
+pub fn RecorderFormats.slot(f: RecorderFormats, id: u64) -> RecorderFormat { if id == 2 { f.second } else { f.first } }
+
+/// What a recorder's encoder was told to make. Nothing here is measured, and
+/// it holds no path. It is the same for every file of the recorder.
+@derive(Eq, Show, std.Json)
+pub struct RecorderFormatStatus {
+    pub width: u64
+    pub height: u64
+    /// The project picture it is made from.
+    pub source_width: u64
+    pub source_height: u64
+    pub fit: str
+    pub codec: str
+    pub encoder: str
+    pub container: str
+    pub video_kbps: u64
+    pub audio_kbps: u64
+    pub wav: bool
+}
+
+priv fn recorder_arg(message: str) -> freemix.daemon_arguments.ArgError {
+    freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+/// Digits only, without a leading zero: `1280x720`.
+priv fn parse_record_size(text: str) -> Option<(u64, u64)> {
+    let parts: Vec<u64> = []
+    for word in std.text.split(text, "x") {
+        if word.is_empty() || word.len() > 4 || word.starts_with("0") { return .None }
+        for b in std.bytes.of_str(word) { if b < '0' || b > '9' { return .None } }
+        parts.push(std.num.parse_u64(word) ?? 0)
+    }
+    if parts.len() == 2 { .Some((parts[0], parts[1])) } else { .None }
+}
+
+priv fn set_recorder_format(mut format: RecorderFormat, name: str, option: str, value: str)
+    fails { freemix.daemon_arguments.ArgError } {
+    let again = recorder_arg("duplicate option `${name}`")
+    match option {
+        "--record-size" => {
+            if format.size.is_some() { fail again }
+            format.size = parse_record_size(value)
+            if format.size.is_none() { fail recorder_arg("${name} expects WIDTHxHEIGHT, for example 1280x720") }
+        }
+        "--record-fit" => {
+            if format.fit.is_some() { fail again }
+            format.fit = match value {
+                "fit" => .Some(.Fit)
+                "fill" => .Some(.Fill)
+                "stretch" => .Some(.Stretch)
+                _ => fail recorder_arg("${name} expects fit, fill or stretch")
+            }
+        }
+        _ => {
+            if format.codec.is_some() { fail again }
+            format.codec = match value {
+                "h264" => .Some(.H264)
+                "hevc" => .Some(.Hevc)
+                _ => fail recorder_arg("${name} expects h264 or hevc")
+            }
+        }
+    }
+}
+
+/// Takes the recorder format options out of `args`.
+pub fn take_recorder_formats(args: Vec<str>) -> (Vec<str>, RecorderFormats) fails { freemix.daemon_arguments.ArgError } {
+    let rest: Vec<str> = []
+    let formats = RecorderFormats {}
+    let at: u64 = 0
+    while at < args.len() {
+        let raw = args[at].clone()
+        at += 1
+        let eq = std.text.find(raw, "=") ?? raw.len()
+        let name = raw[0..eq].clone()
+        let second = name.ends_with("-2")
+        let option = if second { name[0..name.len() - 2].clone() } else { name.clone() }
+        if option != "--record-size" && option != "--record-fit" && option != "--record-codec" {
+            rest.push(raw)
+            continue
+        }
+        let value = ""
+        if eq < raw.len() {
+            value = raw[eq + 1..].clone()
+        } else if at < args.len() && !args[at].starts_with("--") {
+            value = args[at].clone()
+            at += 1
+        }
+        if value.is_empty() { fail recorder_arg("missing value for ${name}") }
+        if second { set_recorder_format(mut formats.second, name, option, value)? }
+        else { set_recorder_format(mut formats.first, name, option, value)? }
+    }
+    (rest, formats)
+}
+
+/// A format for a recorder that will not exist is a mistake, not a default.
+pub fn check_recorder_formats(formats: RecorderFormats, config: Option<freemix.daemon_arguments.DaemonConfig>)
+    fails { freemix.daemon_arguments.ArgError } {
+    for id in 1..=2 {
+        let format = formats.slot(id)
+        if format == (RecorderFormat {}) { continue }
+        let end = if id == 2 { "-2" } else { "" }
+        let armed = if config is .Some(c) {
+            if id == 2 { c.record_program_2.is_some() } else { c.record_program.is_some() }
+        } else { false }
+        if !armed { fail recorder_arg("the slot ${id} recording format requires --record-program${end}") }
+        if format.fit.is_some() && format.size.is_none() { fail recorder_arg("--record-fit${end} requires --record-size${end}") }
+    }
+}
+
+/// Gives the slot's format to its spec. Without one the spec is unchanged.
+/// What the installed encoder lacks is found by `SinkCaps.require_spec`; no
+/// other codec or size is ever used in its place.
+priv fn apply_recorder_format(mut spec: freemix.live_sink.SinkSpec, id: u64, formats: RecorderFormats, video_toolbox: bool)
+    fails { MediaError } {
+    let format = formats.slot(id)
+    if format.codec is .Some(codec) { spec.encoder = freemix.live_sink.sink_encoder(codec, video_toolbox) }
+    if format.size is .Some((width, height)) {
+        spec.picture = .Some(freemix.live_sink.SinkPicture { width, height, fit: format.fit ?? .Fit })
+    }
+    freemix.live_sink.check_sink_spec(spec) catch { error => fail destination_error(id, sink_error(error)) }
+}
+
+/// `None` for anything that is not a file recording.
+priv fn recorder_format_status(spec: freemix.live_sink.SinkSpec) -> Option<RecorderFormatStatus> {
+    let .File { container, wav, .. } = spec.target else { return .None }
+    let (width, height) = spec.encoded_size()
+    let fit = if spec.picture is .Some(p) {
+        match p.fit { .Fit => "fit", .Fill => "fill", .Stretch => "stretch" }
+    } else { "source" }
+    .Some(RecorderFormatStatus {
+        width, height, source_width: spec.width, source_height: spec.height, fit
+        codec: match spec.encoder.codec() { .H264 => "h264", .Hevc => "hevc" }
+        encoder: spec.encoder.name()
+        container: match container { .Mp4 => "mp4", .Mkv => "mkv" }
+        video_kbps: spec.video_kbps, audio_kbps: spec.audio_kbps, wav: wav.is_some()
+    })
+}
+
+/// One line per recorder, for the log at launch.
+priv fn recorder_format_line(id: u64, s: RecorderFormatStatus) -> str {
+    let line = "FREEMIXD_RECORDER_FORMAT\tv=1\tslot=${id}\tsize=${s.width}x${s.height}"
+    line.push("\tsource=${s.source_width}x${s.source_height}\tfit=${s.fit}\tcodec=${s.codec}\tencoder=${s.encoder}")
+    line.push("\tcontainer=${s.container}\tvideo_kbps=${s.video_kbps}\taudio_kbps=${s.audio_kbps}\twav=${s.wav}")
+    line
+}

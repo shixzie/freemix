@@ -1,0 +1,410 @@
+namespace freemixd_main
+
+// The replay quad monitor for native consumers (OR-014). `QuadDesk` delivers
+// sets of angle pictures from the disk worker. One worker here draws and
+// encodes them in the sizes somebody asks for, and the reactor only copies a
+// finished picture out. No lock is held while anything is drawn.
+//
+//   GET  /api/monitor/replay/a?size=medium[&after=<generation>-<sequence>]
+//   POST /api/monitor/replay/a     {"mode": "Follow", "angles": [1, 2, 3, 4]}
+//   GET  /api/monitor/replay/status
+
+priv const QUAD_PATH: str = "/api/monitor/replay/"
+/// The same time the desk waits for a silent watcher.
+priv const QUAD_LEASE_NS: u64 = 2_000_000_000
+priv const QUAD_BODY_BYTES: u64 = 1024
+
+@derive(Copy, Eq, Show)
+pub enum QuadSize { Small, Medium, Large }
+
+priv fn quad_sizes() -> Vec<QuadSize> { [.Small, .Medium, .Large] }
+
+priv fn QuadSize.index(s: QuadSize) -> u64 { match s { .Small => 0, .Medium => 1, .Large => 2 } }
+
+priv fn QuadSize.pixels(s: QuadSize) -> (u64, u64) {
+    match s { .Small => (640, 360), .Medium => (1280, 720), .Large => (1920, 1080) }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct QuadAngleInfo {
+    pub camera: u64
+    pub at_ns: Option<i64>
+    pub problem: Option<str>
+}
+
+/// Sent with every picture.
+@derive(Eq, Show, std.Json)
+pub struct QuadInfo {
+    pub generation: u64
+    pub sequence: u64
+    pub live: bool
+    pub event: Option<u64>
+    pub target_ns: i64
+    pub selected: u64
+    pub in_sync: bool
+    pub skew_ns: u64
+    pub angles: Vec<QuadAngleInfo>
+}
+
+@derive(Eq)
+pub struct QuadShot {
+    pub size: QuadSize
+    pub info: QuadInfo
+    pub qoi: Vec<u8>
+}
+
+@derive(Eq)
+pub enum QuadAnswer {
+    Picture(QuadShot)
+    /// Still the one the consumer has.
+    Unchanged
+    /// Asked for; there is none of this view yet.
+    Waiting
+    Refused(freemix.live_replay.QuadRefusal)
+}
+
+pub shareable service QuadMonitor default QuadMonitor.Off {
+    fn enabled() -> bool
+    /// Renews the watch and copies the newest finished picture. Never waits.
+    fn picture(deck: freemix.replay.ReplayChannelId, size: QuadSize, after: Option<(u64, u64)>, now_ns: u64) -> QuadAnswer
+    /// Sizes still wanted that do not show this set.
+    fn missing(deck: freemix.replay.ReplayChannelId, generation: u64, sequence: u64, now_ns: u64) -> Vec<QuadSize>
+    fn finish(deck: freemix.replay.ReplayChannelId, move shot: QuadShot)
+    fn release(deck: freemix.replay.ReplayChannelId)
+}
+
+pub layer QuadMonitor.Off: QuadMonitor {
+    fn enabled() -> bool { false }
+    fn picture(deck: freemix.replay.ReplayChannelId, size: QuadSize, after: Option<(u64, u64)>, now_ns: u64) -> QuadAnswer {
+        .Refused(.Off)
+    }
+    fn missing(deck: freemix.replay.ReplayChannelId, generation: u64, sequence: u64, now_ns: u64) -> Vec<QuadSize> { [] }
+    fn finish(deck: freemix.replay.ReplayChannelId, move shot: QuadShot) {}
+    fn release(deck: freemix.replay.ReplayChannelId) {}
+}
+
+/// At most one picture of each size, so three for each deck.
+priv struct QuadShelf {
+    shots: Vec<QuadShot> = []
+    wanted_until: Vec<u64>
+}
+
+priv fn quad_shelves() -> std.sync.Mutex<Vec<QuadShelf>> {
+    std.sync.Mutex.new([QuadShelf { wanted_until: [0, 0, 0] }, QuadShelf { wanted_until: [0, 0, 0] }])
+}
+
+/// Notes the wish and returns the largest size anyone wants, which the angles are kept for.
+priv fn quad_want(mut shelf: QuadShelf, size: QuadSize, now_ns: u64) -> QuadSize {
+    shelf.wanted_until[size.index()] = now_ns.saturating_add(QUAD_LEASE_NS)
+    let largest = size
+    for s in quad_sizes() { if shelf.wanted_until[s.index()] > now_ns { largest = s } }
+    shelf.shots.retain { shot => shelf_keeps(shot.size, largest) }
+    largest
+}
+
+// Larger pictures nobody asks for any more are freed.
+priv fn shelf_keeps(size: QuadSize, largest: QuadSize) -> bool { size.index() <= largest.index() }
+
+priv fn quad_put(mut shelf: QuadShelf, move shot: QuadShot) {
+    let size = shot.size
+    shelf.shots.retain { old => old.size != size }
+    shelf.shots.push(move shot)
+}
+
+priv fn quad_find(shelf: QuadShelf, size: QuadSize, generation: u64, after: Option<(u64, u64)>) -> Option<QuadAnswer> {
+    for shot in shelf.shots {
+        if shot.size != size || shot.info.generation != generation { continue }
+        if after == .Some((generation, shot.info.sequence)) { return .Some(.Unchanged) }
+        return .Some(.Picture(shot.clone()))
+    }
+    .None
+}
+
+pub layer QuadMonitor.Live: QuadMonitor needs { freemix.live_replay.QuadDesk } {
+    let shelves: std.sync.Mutex<Vec<QuadShelf>> = quad_shelves()
+
+    fn enabled() -> bool { true }
+
+    fn picture(deck: freemix.replay.ReplayChannelId, size: QuadSize, after: Option<(u64, u64)>, now_ns: u64) -> QuadAnswer {
+        let i = deck.index()
+        let largest = shelves.with { mut s => quad_want(mut s[i], size, now_ns) }
+        let (width, height) = largest.pixels()
+        if freemix.live_replay.QuadDesk.watch(deck, width, height, now_ns) is .Some(why) { return .Refused(why) }
+        // Asked after `watch`, which ends a view that lapsed.
+        let .Some(generation) = freemix.live_replay.QuadDesk.generation(deck, now_ns) else { return .Waiting }
+        let found = shelves.with { s => quad_find(s[i], size, generation, after) }
+        let .Some(answer) = found else {
+            // A paused deck sends no new set, so have the last one drawn in this size.
+            freemix.live_replay.QuadDesk.nudge()
+            return .Waiting
+        }
+        move answer
+    }
+
+    fn missing(deck: freemix.replay.ReplayChannelId, generation: u64, sequence: u64, now_ns: u64) -> Vec<QuadSize> {
+        shelves.with { s =>
+            let i = deck.index()
+            let out: Vec<QuadSize> = []
+            for size in quad_sizes() {
+                if s[i].wanted_until[size.index()] <= now_ns { continue }
+                let there = false
+                for shot in s[i].shots {
+                    if shot.size == size && shot.info.generation == generation && shot.info.sequence == sequence { there = true }
+                }
+                if !there { out.push(size) }
+            }
+            out
+        }
+    }
+
+    fn finish(deck: freemix.replay.ReplayChannelId, move shot: QuadShot) {
+        shelves.with { mut s =>
+            quad_put(mut s[deck.index()], move shot)
+        }
+    }
+
+    fn release(deck: freemix.replay.ReplayChannelId) { shelves.with { mut s => { s[deck.index()].shots = [] } } }
+}
+
+/// The last set of a deck, ready to be drawn in any size.
+priv struct QuadBoard {
+    info: QuadInfo
+    note: str
+    tiles: Vec<freemix.live_video.QuadTile>
+}
+
+/// Owned by the monitor worker.
+priv struct QuadBench { boards: Vec<Option<QuadBoard>> }
+
+priv fn new_quad_bench() -> QuadBench {
+    let boards: Vec<Option<QuadBoard>> = []
+    for _ in 0..2 { boards.push(.None) }
+    QuadBench { boards }
+}
+
+priv fn quad_problem(gap: freemix.live_replay.QuadGap) -> str {
+    match gap {
+        .NotRecorded => "NOT RECORDED",
+        .NoMedia => "NO MEDIA",
+        .Late => "NO SIGNAL",
+        .Damaged => "DAMAGED",
+    }
+}
+
+priv fn quad_board(move set: freemix.live_replay.QuadSet) -> QuadBoard {
+    let info = QuadInfo {
+        generation: set.generation, sequence: set.sequence, live: set.live, event: .None, target_ns: set.target_ns,
+        selected: set.selected.value, in_sync: set.in_sync, skew_ns: set.skew_ns, angles: [],
+    }
+    if set.event is .Some(event) { info.event = .Some(event.value) }
+    let mode = if set.live { "LIVE" } else { "REPLAY" }
+    let tiles: Vec<freemix.live_video.QuadTile> = []
+    let shown = false
+    for angle in move set.angles {
+        let problem: Option<str> = .None
+        if angle.gap is .Some(gap) { problem = .Some(quad_problem(gap)) }
+        let camera = angle.camera.value
+        let label = "CAM ${camera} ${problem.clone() ?? mode.clone()}"
+        info.angles.push(QuadAngleInfo { camera, at_ns: angle.at_ns, problem: move problem })
+        if angle.picture is .Some(_) { shown = true }
+        tiles.push(freemix.live_video.QuadTile { camera, label, selected: camera == info.selected, picture: move angle.picture })
+    }
+    let note = if shown && !info.in_sync { "OUT OF SYNC" } else { "" }
+    QuadBoard { info, note, tiles }
+}
+
+priv fn draw_quad(board: QuadBoard, size: QuadSize) -> QuadShot fails { freemix.live_video.VideoError } {
+    let (width, height) = size.pixels()
+    let frame = freemix.live_video.compose_quad(board.tiles, board.note, width, height)?
+    QuadShot { size, info: board.info.clone(), qoi: freemix.live_video.quad_qoi(move frame)? }
+}
+
+/// Draws what is wanted of one deck, and frees everything of a view that ended.
+priv fn serve_board(mut bench: QuadBench, deck: freemix.replay.ReplayChannelId, now_ns: u64)
+    needs { freemix.live_replay.QuadDesk, QuadMonitor } {
+    let i = deck.index()
+    let current = freemix.live_replay.QuadDesk.generation(deck, now_ns)
+    let stale = if bench.boards[i] is .Some(board) { current != .Some(board.info.generation) } else { current.is_none() }
+    if stale {
+        bench.boards[i] = .None
+        QuadMonitor.release(deck)
+        return
+    }
+    if bench.boards[i] is .Some(board) {
+        for size in QuadMonitor.missing(deck, board.info.generation, board.info.sequence, now_ns) {
+            if (try draw_quad(board, size)) is .Ok(shot) { QuadMonitor.finish(deck, move shot) }
+        }
+    }
+}
+
+/// Waits for work and does it. False once the desk is closed.
+priv fn quad_monitor_step(mut bench: QuadBench) -> bool
+    needs { freemix.live_replay.QuadDesk, QuadMonitor, std.sys.Clock } {
+    match freemix.live_replay.QuadDesk.next() {
+        .Closed => return false,
+        .Nudged => (),
+        .Set(set) => {
+            let i = set.deck.index()
+            bench.boards[i] = .Some(quad_board(move set))
+        }
+    }
+    let now_ns = std.sys.Clock.now()
+    serve_board(mut bench, .A, now_ns)
+    serve_board(mut bench, .B, now_ns)
+    true
+}
+
+/// Runs until `QuadDesk.close`, which waits for at most one step.
+priv fn quad_monitor_worker() needs { freemix.live_replay.QuadDesk, QuadMonitor, std.sys.Clock } {
+    let bench = new_quad_bench()
+    while quad_monitor_step(mut bench) {}
+}
+
+/// What a deck's view is set to, for everyone who watches it, and how it does.
+@derive(Eq, Show, std.Json)
+pub struct QuadDeckStatus {
+    pub mode: freemix.live_replay.QuadMode
+    /// Empty means automatic.
+    pub angles: Vec<u64>
+    pub report: freemix.live_replay.QuadReport
+}
+
+priv fn quad_deck_status(deck: freemix.replay.ReplayChannelId) -> QuadDeckStatus needs { freemix.live_replay.QuadDesk } {
+    let choice = freemix.live_replay.QuadDesk.choice(deck)
+    QuadDeckStatus {
+        mode: choice.mode, angles: choice.angles.map { camera => camera.value }, report: freemix.live_replay.QuadDesk.report(deck),
+    }
+}
+
+/// No path, name or raw error of the replay store is in here.
+@derive(Eq, Show, std.Json)
+pub struct QuadStatus {
+    pub a: QuadDeckStatus
+    pub b: QuadDeckStatus
+    /// The cameras granted at launch. Only these can be chosen.
+    pub cameras: Vec<u64>
+    pub running: bool
+    /// Every camera's last frame reached the disk and the state is saved.
+    pub healthy: bool
+    pub recording: Vec<u64>
+    pub lost_frames: u64
+    /// "ok", "warning", "critical", "full" or "unknown".
+    pub storage: str
+    pub free_bytes: Option<u64>
+    pub bytes_per_second: u64
+    pub remaining_seconds: Option<u64>
+}
+
+priv fn quad_status(minimum_free_bytes: u64) -> QuadStatus
+    needs { freemix.live_replay.QuadDesk, freemix.live_replay.ReplayDesk } {
+    let health = freemix.live_replay.ReplayDesk.health()
+    let lost: u64 = 0
+    for c in health.cameras { lost = lost.saturating_add(c.lost()) }
+    let status = QuadStatus {
+        a: quad_deck_status(.A), b: quad_deck_status(.B),
+        cameras: freemix.live_replay.QuadDesk.cameras().map { camera => camera.value },
+        running: health.phase == .Running, healthy: health.is_healthy(),
+        recording: health.view.recording.map { camera => camera.value }, lost_frames: lost, storage: "unknown",
+        free_bytes: .None, bytes_per_second: health.view.bytes_per_second, remaining_seconds: .None,
+    }
+    if freemix.live_replay.storage_status(health, minimum_free_bytes) is .Some(disk) {
+        status.free_bytes = .Some(disk.free_bytes)
+        status.remaining_seconds = disk.remaining_seconds
+        status.storage = match disk.level { .Ok => "ok", .Warning => "warning", .Critical => "critical", .Full => "full" }
+    }
+    status
+}
+
+@derive(Eq, Show, std.Json)
+priv struct QuadSelection {
+    mode: freemix.live_replay.QuadMode = .Follow
+    angles: Vec<u64> = []
+}
+
+priv fn quad_deck(name: str) -> Option<freemix.replay.ReplayChannelId> {
+    if name == "a" { .Some(.A) } else if name == "b" { .Some(.B) } else { .None }
+}
+
+priv fn quad_size(text: Option<str>) -> Option<QuadSize> {
+    let .Some(name) = text else { return .Some(.Small) }
+    match name { "small" => .Some(.Small), "medium" => .Some(.Medium), "large" => .Some(.Large), _ => .None }
+}
+
+/// Nothing unless it is exactly a generation and a sequence.
+priv fn quad_after(text: Option<str>) -> Option<(u64, u64)> {
+    let .Some(stamp) = text else { return .None }
+    let parts = stamp.split("-")
+    if parts.len() != 2 { return .None }
+    let .Some(generation) = (try std.num.parse_u64(parts[0])).ok() else { return .None }
+    let .Some(sequence) = (try std.num.parse_u64(parts[1])).ok() else { return .None }
+    .Some((generation, sequence))
+}
+
+priv fn quad_refusal(why: freemix.live_replay.QuadRefusal) -> http.Response {
+    match why {
+        .Off => http.Response.text(503, "The replay monitor is not running"),
+        .TooManyAngles => http.Response.text(400, "Choose at most 8 angles"),
+        .RepeatedAngle => http.Response.text(400, "Choose each angle once"),
+        .NotGranted => http.Response.text(403, "An angle is not granted for replay"),
+        .BadSize => http.Response.text(400, "Unknown picture size"),
+    }
+}
+
+priv fn quad_picture(deck: freemix.replay.ReplayChannelId, query: str) -> http.Response needs { QuadMonitor, std.sys.Clock } {
+    let .Some(size) = quad_size(freemix.api.form_field(query, "size")) else { return quad_refusal(.BadSize) }
+    match QuadMonitor.picture(deck, size, quad_after(freemix.api.form_field(query, "after")), std.sys.Clock.now()) {
+        .Refused(why) => quad_refusal(why),
+        .Unchanged => http.Response.no_content(),
+        .Waiting => http.Response.empty(202),
+        .Picture(shot) => {
+            let info = std.json.encode(shot.info)
+            http.Response.bytes(200, move shot.qoi).with_content_type("image/qoi").with_header("X-FreeMix-Quad", info)
+        }
+    }
+}
+
+priv fn quad_select(deck: freemix.replay.ReplayChannelId, body: [u8]) -> http.Response needs { freemix.live_replay.QuadDesk } {
+    if body.len() > QUAD_BODY_BYTES { return http.Response.status(413) }
+    let read = try {
+        Result<QuadSelection, bool>.Ok(std.json.decode<QuadSelection>(std.bytes.to_str(body)?)?)
+    } catch { _ => Result<QuadSelection, bool>.Err(false) }
+    let .Ok(wanted) = read else { return http.Response.text(400, "Expected a mode and a list of angles") }
+    let choice = freemix.live_replay.QuadChoice {
+        mode: wanted.mode, angles: wanted.angles.map { id => freemix.replay.CameraId { value: id } },
+    }
+    if freemix.live_replay.QuadDesk.choose(deck, choice) is .Some(why) { return quad_refusal(why) }
+    http.Response.no_content()
+}
+
+/// For native monitors that hold a bearer token of someone who may run replay.
+/// A browser sends one of the refused headers, and its gateway does not forward
+/// these paths.
+priv layer QuadRoutes(minimum_free_bytes: u64): http.App needs {
+    http.App, QuadMonitor, freemix.live_replay.QuadDesk, freemix.live_replay.ReplayDesk, freemix.api.TokenAuthenticator, std.sys.Clock,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        for name in ["a", "b", "status"] { b.add(.Get, "${QUAD_PATH}${name}", b.len().to_u32())? }
+        for name in ["a", "b"] { b.add(.Post, "${QUAD_PATH}${name}", b.len().to_u32())? }
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if !path.starts_with(QUAD_PATH) || !QuadMonitor.enabled() { return http.App.handle(mut req) }
+        let reading = req.method() == .Get
+        if !reading && req.method() != .Post { return http.Response.wrong_method("GET, POST") }
+        if req.header("Origin").is_some() || req.header("Cookie").is_some() || req.header("Sec-Fetch-Site").is_some() {
+            return http.Response.status(403)
+        }
+        let .Some(token) = req.bearer() else { return http.Response.status(401) }
+        let .Some(caller) = freemix.api.TokenAuthenticator.authenticate(token) else { return http.Response.status(401) }
+        if !caller.role.allows_replay() { return http.Response.status(403) }
+        let name: str = path[QUAD_PATH.len()..path.len()].clone()
+        let response = if name == "status" && reading {
+            http.Response.json(200, quad_status(minimum_free_bytes))
+        } else if quad_deck(name) is .Some(deck) {
+            if reading { quad_picture(deck, std.bytes.to_str(req.query()) ?? "") } else { quad_select(deck, req.body_bytes()) }
+        } else { http.Response.status(404) }
+        response.with_header("Cache-Control", "private, no-store").with_header("X-Content-Type-Options", "nosniff")
+    }
+}

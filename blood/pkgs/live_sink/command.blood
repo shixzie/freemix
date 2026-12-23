@@ -103,13 +103,14 @@ priv fn add_target(mut args: Vec<str>, spec: SinkSpec) fails { SinkError } {
 /// FFmpeg's complete argument list. `preset` is the private file's path when the target has secrets.
 priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkError } {
     let size = "${spec.width}x${spec.height}"
+    let (width, height) = spec.encoded_size()
     let rate = "${spec.fps_num}/${spec.fps_den}"
     // The longest a forced keyframe interval can be, so the encoder adds none of its own.
     let gop = (spec.keyframe_s * spec.fps_num + spec.fps_den - 1) / spec.fps_den
     let progress = if spec.recording is .Some(_) { "pipe:2" } else { "pipe:1" }
     let args: Vec<str> = [
         "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", progress, "-stats_period", "0.5", "-y",
-        "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", size.clone(),
+        "-f", "rawvideo", "-pixel_format", "rgb0", "-video_size", size,
         "-framerate", rate.clone(), "-i", "pipe:0",
         "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:3",
     ]
@@ -117,15 +118,12 @@ priv fn sink_args(spec: SinkSpec, preset: Option<str>) -> Vec<str> fails { SinkE
     add(mut args, [
         "-map", "0:v:0", "-map", "1:a:0",
         "-vf",
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
-        "-s", size, "-pix_fmt", "yuv420p", "-r", rate, "-fps_mode", "cfr",
+        picture_filter(spec),
+        "-s", "${width}x${height}", "-pix_fmt", "yuv420p", "-r", rate, "-fps_mode", "cfr",
     ])
-    match spec.encoder {
-        .X264 => add(mut args, ["-c:v", "libx264", "-preset", "veryfast", "-sc_threshold", "0"]),
-        .VideoToolbox => add(mut args, ["-c:v", "h264_videotoolbox", "-realtime", "1"]),
-    }
+    add_encoder(mut args, spec)
     add(mut args, [
-        "-profile:v", "high", "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
+        "-b:v", "${spec.video_kbps}k", "-maxrate:v", "${spec.video_kbps}k",
         "-bufsize:v", "${spec.video_kbps * 2}k", "-g", "${gop}",
         "-force_key_frames", "expr:gte(t,n_forced*${spec.keyframe_s})",
         "-c:a", "aac", "-b:a", "${spec.audio_kbps}k", "-ar", "48000", "-ac", "2",

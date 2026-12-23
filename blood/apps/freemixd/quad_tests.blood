@@ -1,0 +1,166 @@
+namespace freemixd_main
+
+// In memory only: synthetic angle pictures, no store, socket or device.
+
+priv layer QuadInnerApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/hello", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { http.Response.text(200, "hello") }
+}
+
+priv layer QuadTokens: freemix.api.TokenAuthenticator {
+    fn authenticate(token: str) -> Option<freemix.ingress.CallerContext> {
+        let role: freemix.protocol.Role = match token {
+            "replay" => .Replay, "viewer" => .Viewer, "graphics" => .Graphics, _ => return .None,
+        }
+        .Some(freemix.ingress.CallerContext { principal_id: 5, session_id: 5, role, web: true })
+    }
+}
+
+priv fn quad_call(path: str, token: str) -> http.TestReq { http.TestReq.get(path).bearer(token) }
+
+priv fn quad_config_for_test() -> freemix.live_replay.QuadConfig {
+    let cameras: Vec<freemix.replay.CameraId> = []
+    for n in 1..=4 { cameras.push(freemix.replay.CameraId { value: n }) }
+    freemix.live_replay.QuadConfig { cameras }
+}
+
+/// Cameras 1 to 4, red 40 to 160; camera 4 has no media.
+priv fn quad_test_set(generation: u64, sequence: u64) -> freemix.live_replay.QuadSet {
+    let angles: Vec<freemix.live_replay.QuadAngle> = []
+    for n in 1..=4 {
+        let angle = freemix.live_replay.QuadAngle { camera: freemix.replay.CameraId { value: n }, at_ns: .Some(700) }
+        if n == 4 { angle.gap = .Some(.NoMedia) } else {
+            let rgba: Vec<u8> = []
+            for _ in 0..57_600u64 { rgba.push_bytes([(n * 40).to_u8(), sequence.to_u8(), 0u8, 255u8]) }
+            angle.picture = .Some(freemix.live_video.QuadPicture { width: 320, height: 180, rgba })
+        }
+        angles.push(move angle)
+    }
+    freemix.live_replay.QuadSet {
+        deck: .A, generation, sequence, live: false, event: .Some(freemix.replay.EventId { value: 9 }), target_ns: 712,
+        selected: freemix.replay.CameraId { value: 2 }, skew_ns: 0, in_sync: true, angles,
+    }
+}
+
+test "quad monitor: a native consumer gets each synchronized picture once, in the size it asked for" {
+    provide { std.sys.Clock.Fixed, freemix.live_replay.QuadDesk.Live(quad_config_for_test()), freemix.live_replay.ReplayDesk.Off,
+        QuadMonitor.Live, QuadTokens, QuadInnerApp } {
+        provide { QuadRoutes(0) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let bench = new_quad_bench()
+            let path = "/api/monitor/replay/a"
+            // Asking starts the view; nothing was read before.
+            assert freemix.live_replay.QuadFeed.wanted(.A, 0).is_none()
+            assert server.call(quad_call(path, "replay")).status == 202
+            assert quad_monitor_step(mut bench)
+            let .Some(wish) = freemix.live_replay.QuadFeed.wanted(.A, 0) else { assert false; return }
+            assert wish.width == 640 && wish.height == 360
+            assert freemix.live_replay.QuadFeed.publish(quad_test_set(wish.generation, 1))
+            assert quad_monitor_step(mut bench)
+            let got = server.call(quad_call(path, "replay"))
+            assert got.status == 200 && got.header("Content-Type") == .Some("image/qoi")
+            let .Some(text) = got.header("X-FreeMix-Quad") else { assert false; return }
+            let info = std.json.decode<QuadInfo>(text.to_owned())?
+            assert info.sequence == 1 && info.event == .Some(9) && info.in_sync && info.selected == 2 && info.angles.len() == 4
+            assert info.angles[3].problem == .Some("NO MEDIA") && info.angles[0].at_ns == .Some(700)
+            let picture = image.decode(got.body, image.Caps {})?
+            assert picture.w == 640 && picture.h == 360
+            assert picture.pixels[(100 * 640 + 100) * 4] == 40 && picture.pixels[(100 * 640 + 500) * 4] == 80
+            assert picture.pixels[(300 * 640 + 100) * 4] == 120 && picture.pixels[(300 * 640 + 500) * 4] == 0
+            let seen = "${path}?after=${info.generation}-1"
+            assert server.call(quad_call(seen, "replay")).status == 204
+            // A paused deck is drawn again for a larger monitor.
+            assert server.call(quad_call("${path}?size=medium", "replay")).status == 202
+            assert quad_monitor_step(mut bench)
+            let large = image.decode(server.call(quad_call("${path}?size=medium", "replay")).body, image.Caps {})?
+            assert large.w == 1280 && large.h == 720
+            assert freemix.live_replay.QuadFeed.publish(quad_test_set(wish.generation, 2))
+            assert quad_monitor_step(mut bench)
+            assert server.call(quad_call(seen, "replay")).status == 200
+            assert server.call(quad_call("${path}?size=huge", "replay")).status == 400
+            assert server.call(quad_call("/api/monitor/replay/c", "replay")).status == 404
+            assert server.get("/hello").status == 200
+        } }
+    }
+}
+
+test "quad monitor: only replay roles outside a browser see or choose angles, and a new choice ends the old picture" {
+    provide { std.sys.Clock.Fixed, freemix.live_replay.QuadDesk.Live(quad_config_for_test()), freemix.live_replay.ReplayDesk.Off,
+        QuadMonitor.Live, QuadTokens, QuadInnerApp } {
+        provide { QuadRoutes(0) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            let bench = new_quad_bench()
+            let path = "/api/monitor/replay/a"
+            assert server.get(path).status == 401 && server.call(quad_call(path, "other")).status == 401
+            for token in ["viewer", "graphics"] {
+                assert server.call(quad_call(path, token)).status == 403
+                assert server.call(http.TestReq.post(path).bearer(token).body_json("{}")).status == 403
+            }
+            assert server.call(quad_call(path, "replay").header("Origin", "http://localhost")).status == 403
+            assert freemix.live_replay.QuadFeed.wanted(.A, 0).is_none()
+
+            assert server.call(quad_call(path, "replay")).status == 202
+            let .Some(wish) = freemix.live_replay.QuadFeed.wanted(.A, 0) else { assert false; return }
+            assert freemix.live_replay.QuadFeed.publish(quad_test_set(wish.generation, 1))
+            assert quad_monitor_step(mut bench)
+            assert server.call(quad_call(path, "replay")).status == 200
+            for (body, status) in [("{\"angles\":[1,7]}", 403u16), ("{\"angles\":[1,1]}", 400), ("{\"mode\":\"Old\"}", 400), ("x", 400)] {
+                assert server.call(http.TestReq.post(path).bearer("replay").body_json(body)).status == status
+            }
+            assert server.call(quad_call(path, "replay")).status == 200
+            let choose = http.TestReq.post(path).bearer("replay").body_json("{\"mode\":\"Live\",\"angles\":[3,1]}")
+            assert server.call(choose).status == 204
+            assert server.call(quad_call(path, "replay")).status == 202
+            let .Some(next) = freemix.live_replay.QuadFeed.wanted(.A, 0) else { assert false; return }
+            assert next.generation > wish.generation && next.choice.mode == .Live && next.choice.angles.len() == 2
+            assert !freemix.live_replay.QuadFeed.publish(quad_test_set(wish.generation, 2))
+            // The drawn picture and its angles are freed with their view.
+            assert quad_monitor_step(mut bench)
+            assert bench.boards[0].is_none()
+
+            let status = server.call(quad_call("/api/monitor/replay/status", "replay")).json<QuadStatus>()?
+            assert !status.running && status.storage == "unknown" && status.a.report.state == .Waiting && status.b.report.state == .Off
+            assert status.a.mode == .Live && status.a.angles == [3u64, 1].to_vec() && status.b.angles.is_empty() && status.cameras.len() == 4
+            freemix.live_replay.QuadDesk.close()
+            assert !quad_monitor_step(mut bench)
+            assert server.call(quad_call(path, "replay")).status == 503
+        } }
+    }
+}
+
+test "quad monitor: status reports the measured disk time left, and without a worker the paths do not exist" {
+    provide { freemix.live_replay.QuadDesk.Off, QuadHealthDesk } {
+        let status = quad_status(1_000)
+        assert status.running && status.storage == "critical" && status.remaining_seconds == .Some(60)
+        assert status.free_bytes == .Some(61_000) && status.recording == [1u64, 2].to_vec()
+    }
+    provide { std.sys.Clock.Fixed, freemix.live_replay.QuadDesk.Off, freemix.live_replay.ReplayDesk.Off, QuadMonitor.Off,
+        QuadTokens, QuadInnerApp } {
+        provide { QuadRoutes(0) } { provide { http.Exchange.FromApp } {
+            let server = http.TestServer.new()?
+            // The app below answers, as it does for any path it does not know.
+            assert server.call(quad_call("/api/monitor/replay/a", "replay")).body_text()? == "hello"
+        } }
+    }
+}
+
+priv layer QuadHealthDesk: freemix.live_replay.ReplayDesk {
+    fn offer(move frame: freemix.live_replay.ReplayInput) -> freemix.live_replay.ReplayOffer { .NotRunning }
+    fn submit(action: freemix.live_replay.ReplayAction) -> u64 fails { freemix.live_replay.LiveReplayError } {
+        fail freemix.live_replay.LiveReplayError.NotRunning
+    }
+    fn answer(ticket: u64) -> freemix.live_replay.ReplayAnswer { .Unknown }
+    fn take(deck: freemix.replay.ReplayChannelId) -> Option<freemix.live_replay.ReplayOutput> { .None }
+    fn playout() -> freemix.live_replay.ReplayPlayout { freemix.live_replay.ReplayPlayout {} }
+    fn health() -> freemix.live_replay.ReplayHealth {
+        freemix.live_replay.ReplayHealth {
+            phase: .Running, cameras: [], queued_bytes: 0, queued_actions: 0, faults: 0, last_fault: "",
+            view: freemix.live_replay.ReplayView {
+                recording: [freemix.replay.CameraId { value: 1 }, freemix.replay.CameraId { value: 2 }],
+                free_bytes: .Some(61_000), bytes_per_second: 1_000,
+            },
+        }
+    }
+    fn library() -> freemix.live_replay.ReplayLibrary { freemix.live_replay.ReplayLibrary {} }
+    fn shutdown() {}
+}

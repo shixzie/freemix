@@ -1,0 +1,156 @@
+namespace freemix.live_video
+
+// The replay quad monitor: one to eight recorded angles in a grid. Everything
+// here is plain work on pictures the caller owns, so any worker may run it
+// without a lock, the show or a raster cache.
+
+pub const QUAD_MAX_TILES: u64 = 8
+pub const QUAD_MAX_WIDTH: u64 = 1920
+pub const QUAD_MAX_HEIGHT: u64 = 1080
+pub const QUAD_MIN_WIDTH: u64 = 160
+pub const QUAD_MIN_HEIGHT: u64 = 90
+priv const QUAD_MAX_SOURCE_SIDE: u64 = 8192
+
+/// Tightly packed opaque RGBA8.
+@derive(Eq)
+pub struct QuadPicture {
+    pub width: u64
+    pub height: u64
+    pub rgba: Vec<u8>
+}
+
+pub struct QuadTile {
+    /// Its input ID. No two tiles of one quad share it.
+    pub camera: u64
+    pub label: str
+    /// The angle the deck itself shows.
+    pub selected: bool = false
+    /// Nothing leaves the cell black below its label.
+    pub picture: Option<QuadPicture> = .None
+}
+
+pub fn quad_size_valid(width: u64, height: u64) -> bool {
+    width >= QUAD_MIN_WIDTH && height >= QUAD_MIN_HEIGHT && width <= QUAD_MAX_WIDTH && height <= QUAD_MAX_HEIGHT
+}
+
+/// Columns and rows: one angle alone, two to four as a quad, more as 4 by 2.
+pub fn quad_grid(count: u64) -> (u64, u64) {
+    if count <= 1 { (1, 1) } else if count <= 4 { (2, 2) } else { (4, 2) }
+}
+
+/// The size every angle of a quad is kept at.
+pub fn quad_tile_box(count: u64, width: u64, height: u64) -> (u64, u64) fails { VideoError } {
+    if count == 0 || count > QUAD_MAX_TILES || !quad_size_valid(width, height) { fail VideoError.InvalidCanvas }
+    let (columns, rows) = quad_grid(count)
+    (width / columns, height / rows)
+}
+
+/// Averages every source pixel that a target pixel covers, over black, so that
+/// a small angle keeps its fine lines. Enlarging repeats pixels.
+priv fn quad_scale(rgba: [u8], sw: u64, sh: u64, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    for y in 0..h {
+        let top = y * sh / h
+        let bottom = std.num.max<u64>((y + 1) * sh / h, top + 1)
+        for x in 0..w {
+            let left = x * sw / w
+            let right = std.num.max<u64>((x + 1) * sw / w, left + 1)
+            let red: u64 = 0
+            let green: u64 = 0
+            let blue: u64 = 0
+            for line in top..bottom {
+                let at = (line * sw + left) * 4
+                for _ in left..right {
+                    let alpha = rgba[at + 3].to_u64()
+                    red += rgba[at].to_u64() * alpha
+                    green += rgba[at + 1].to_u64() * alpha
+                    blue += rgba[at + 2].to_u64() * alpha
+                    at += 4
+                }
+            }
+            let share = (bottom - top) * (right - left) * 255
+            let to = (y * w + x) * 4
+            out[to] = ((red + share / 2) / share).to_u8()
+            out[to + 1] = ((green + share / 2) / share).to_u8()
+            out[to + 2] = ((blue + share / 2) / share).to_u8()
+        }
+    }
+    move out
+}
+
+/// One stored frame at the size it is kept: its own shape within the box, and
+/// never larger than it was recorded.
+pub fn quad_tile(rgba: [u8], width: u64, height: u64, box_width: u64, box_height: u64) -> QuadPicture fails { VideoError } {
+    if width == 0 || height == 0 || width > QUAD_MAX_SOURCE_SIDE || height > QUAD_MAX_SOURCE_SIDE ||
+        rgba.len() != width * height * 4 || box_width == 0 || box_height == 0 ||
+        box_width > QUAD_MAX_WIDTH || box_height > QUAD_MAX_HEIGHT {
+        fail VideoError.InvalidCanvas
+    }
+    let (w, h) = fit_picture(box_width, box_height, freemix.types.VideoDimensions { width, height })
+    if w >= width || h >= height {
+        w = width
+        h = height
+    }
+    QuadPicture { width: w, height: h, rgba: quad_scale(rgba, width, height, w, h) }
+}
+
+priv fn quad_plan(tiles: [QuadTile], width: u64, height: u64, clock: bool) -> freemix.compositor.MultiviewPlan fails { VideoError } {
+    if tiles.len() == 0 || tiles.len() > QUAD_MAX_TILES || !quad_size_valid(width, height) { fail VideoError.InvalidCanvas }
+    let sources: Vec<freemix.compositor.MultiviewSource> = []
+    for tile in tiles { sources.push(.Input { id: tile.camera }) }
+    let (columns, rows) = quad_grid(tiles.len())
+    try {
+        let definition = freemix.compositor.MultiviewDefinition {
+            name: "Replay", layout: freemix.compositor.GridLayout.new(columns, rows)?, sources, audio_meters: [],
+            overlays: freemix.compositor.MultiviewOverlays { labels: true, tally: true, clocks: clock, meters: false },
+        }
+        freemix.compositor.plan_multiview(width, height, definition)?
+    } catch { _ => fail VideoError.InvalidCanvas }
+}
+
+/// Draws the whole monitor: each angle letterboxed in its cell with its label,
+/// a red border around the selected one, and `note` where a wall has its clock.
+pub fn compose_quad(tiles: [QuadTile], note: str, width: u64, height: u64) -> freemix.types.RawVideo fails { VideoError } {
+    let plan = quad_plan(tiles, width, height, !note.is_empty())?
+    let data: Vec<u8> = Vec.filled(width * height * 4, 0u8)
+    for i in 0..width * height { data[i * 4 + 3] = 255 }
+    let state = freemix.compositor.MultiviewOverlayState.new()
+    if !note.is_empty() { state.clock = .Some(note.clone()) }
+    for i in 0..plan.cells.len() {
+        let cell = plan.cells[i].cell
+        let source = plan.cells[i].source
+        let _ = state.labels.insert(source, tiles[i].label.clone())
+        let tally: freemix.compositor.MultiviewTally = if tiles[i].selected { .Program } else { .Off }
+        let _ = state.tally.insert(source, tally)
+        if tiles[i].picture is .Some(p) {
+            if p.width == 0 || p.height == 0 || p.rgba.len() != p.width * p.height * 4 { fail VideoError.InvalidFrame(tiles[i].camera) }
+            let (w, h) = fit_picture(cell.width, cell.height, freemix.types.VideoDimensions { width: p.width, height: p.height })
+            if w == p.width && h == p.height {
+                paint_cell(mut data, width, cell, p.rgba, w, h)
+            } else {
+                let scaled = quad_scale(p.rgba, p.width, p.height, w, h)
+                paint_cell(mut data, width, cell, scaled, w, h)
+            }
+        }
+    }
+    freemix.compositor.draw_multiview_overlays(plan, state, mut data)
+    let format = freemix.model.default_video_format()
+    format.pixel = .Rgba8
+    format.dims = freemix.types.VideoDimensions { width, height }
+    freemix.types.RawVideo { data: move data, format, pts_ns: 0, duration_ns: 0 }
+}
+
+/// `monitor_qoi` for pictures up to full HD.
+pub fn quad_qoi(move frame: freemix.types.RawVideo) -> Vec<u8> fails { VideoError } {
+    let d = frame.format.dims
+    if !quad_size_valid(d.width, d.height) || frame.format.pixel != .Rgba8 || frame.data.len() != d.width * d.height * 4 {
+        fail VideoError.InvalidCanvas
+    }
+    for i in 0..d.width * d.height { if frame.data[i * 4 + 3] != 255 { fail VideoError.Encode } }
+    let pixels = image.Image { w: d.width.to_u32(), h: d.height.to_u32(), pixels: move frame.data }
+    let bytes = image.qoi_encode(pixels) catch { _ => fail VideoError.Encode }
+    if bytes.len() < 22 || bytes[13] != 0 { fail VideoError.Encode }
+    // Opaque throughout, so the stream holds no alpha and may say so.
+    bytes[12] = 3
+    move bytes
+}

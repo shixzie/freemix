@@ -20,6 +20,7 @@ pub struct MediaStatus {
     pub disk_free_bytes: Option<u64>
     pub replay: Option<freemix.live_replay.ReplayDiagnostics> = .None
     pub iso: Option<IsoReport> = .None
+    pub direct: Vec<DirectReport> = []
     pub key_fill: Option<KeyFillReport> = .None
     pub virtual_cameras: Vec<VirtualCameraReport> = []
     pub device_ports: Vec<DevicePortReport> = []
@@ -111,6 +112,7 @@ pub enum MediaStep {
 /// The frame callback alone may consume media. Socket wakes can service the
 /// bounded queues without advancing playback or the mixer's sample clock.
 pub service MediaDriver default MediaDriver.Generated {
+    fn direct_status(live: MediaState) -> Vec<DirectReport>
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation>
     fn display_change(mut live: MediaState, project: freemix.model.Project)
     fn viewer_change(mut live: MediaState, config: freemix.model.LiveLanConfig, project: freemix.model.Project, now_ms: u64)
@@ -120,6 +122,7 @@ pub service MediaDriver default MediaDriver.Generated {
 }
 
 pub layer MediaDriver.Generated: MediaDriver {
+    fn direct_status(live: MediaState) -> Vec<DirectReport> { [] }
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
         .None
     }
@@ -172,7 +175,7 @@ priv fn prepare_media(mut core: freemix.control.ControlCore, options: DaemonRunt
     live.virtual_cameras = prepare_virtual(options.virtual_cameras, project)?
     live.device_ports = prepare_device_ports(options.device_ports, prepared, project, config, mut live.frames)?
     prepare_headphones(mut live, project, options.headphones, prepared.frame_rate)?
-    prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt)?
+    prepare_destinations(mut live, mut prepared, project, config, cwd, options.srt, options.recorder_formats)?
     live.iso = prepare_iso(live.destinations, project, config, options.iso, cwd)?
     live.key_fill = prepare_key_fill(live.destinations, live.iso.plans, project, config, options.key_fill, cwd)?
     live.delays = prepare_live_delays(project, options.delays, delay_run)?
@@ -491,11 +494,17 @@ pub layer MediaDriver.Connected: MediaDriver needs {
     InputQueue, TimedImageQueue, freemix.devices.Displays, freemix.live_source.Sources, freemix.live_sink.Sinks, std.sys.Clock, PictureRenderer,
     freemix.live_replay.ReplayDesk, freemix.process.Processes, KeyFillPictures, freemix.playback.LiveClips,
     freemix.capture_node.RelayLink, freemix.capture_node.RelayGate,
-    OmtPeers, SrtFeeds, freemix.discovery.Responder,
+    OmtPeers, SrtFeeds, freemix.discovery.Responder, DirectControl,
     freemix.presenter.Presenter, DisplayProbe, freemix.live_web.LiveWeb, std.sys.Fs, std.sys.Stdio, freemix.live_sink.Volume,
 } {
+    fn direct_status(live: MediaState) -> Vec<DirectReport> {
+        if live.direct.sources.is_empty() { return [] }
+        describe_direct_watch(live.direct, direct_now())
+    }
+
     fn catalogue(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project) -> Option<InputActivation> {
         // Before the roster can admit a new source under a recorded ID.
+        follow_direct(live.direct, show, project)
         revoke_iso(mut live.iso, show)
         retire_delays(mut live.delays, show, mut live.frames)
         retire_relays(mut live.relay, show, mut live.frames)
@@ -521,6 +530,7 @@ pub layer MediaDriver.Connected: MediaDriver needs {
         now_ms: u64) -> Vec<MediaStep> {
         if live.relay.is_some() { relay_poll(mut live.relay, show.frame_rate, std.sys.Clock.now()) }
         poll_network(mut live, now_ms)
+        follow_direct(live.direct, show, project)
         let (samples, blocks, delivered) = gather_sources(mut live, show, project, now_ms)
         feed_iso(mut live.iso, show, project, live.frames, blocks, samples)
         sync_headphones(mut live, project, show.frame_rate)

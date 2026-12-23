@@ -1,0 +1,181 @@
+namespace freemixd_main
+
+priv const DIRECT_AVCC: [u8; 17] = [1, 66, 0xC0, 0x1E, 0xFF, 0xE1, 0, 4, 0x67, 66, 0xC0, 0x1E, 1, 0, 2, 0x68, 0xCE]
+
+/// `count` pictures of 40 ms, each its own fragment.
+priv fn direct_bytes(count: u64) -> Vec<u8> fails { freemix.record.DirectBreak } {
+    let layout = freemix.record.DirectFormat { width: 64, height: 48, avcc: DIRECT_AVCC[0..].to_vec() }
+    let (m, out) = freemix.record.DirectMuxer.start(layout)?
+    for i in 0..count { out.push_bytes(m.video(i * 40, 0, true, [0, 0, 0, 1, 5])?) }
+    out.push_bytes(m.finish())
+    out
+}
+
+/// Every child sends `bytes`. A lasting one stays until it is stopped, the
+/// others exit at once with an error. It launches nothing.
+priv layer DirectPipe(bytes: Vec<u8>, lasting: bool): freemix.process.Processes {
+    let sent: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let stopped: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        sent.with { mut all =>
+            all.push(0)
+            all.len()
+        }
+    }
+    fn read(id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } {
+        let done = !lasting || (stopped.with { mut s => s })
+        sent.with { mut all =>
+            let at = all[id - 1]
+            let count = std.num.min<u64>(4096, bytes.len() - at)
+            if count == 0 { return if done { .Closed } else { .Blocked } }
+            for i in 0..count { into[i] = bytes[at + i] }
+            all[id - 1] = at + count
+            .Moved { bytes: count }
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let done = !lasting || (stopped.with { mut s => s })
+        freemix.process.ProcStatus {
+            id, pid: 1, phase: if done { .Exited { exit: .Code { code: 1 } } } else { .Running },
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
+        stopped.with { mut s => s = true }
+    }
+    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.ProcReady {}
+    }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        freemix.process.StderrTail { bytes: [], dropped: 0 }
+    }
+    fn release(_id: u64) fails { freemix.process.ProcError } {}
+    fn abort(_id: u64) fails { freemix.process.ProcError } {}
+}
+
+priv fn direct_launch(p: freemix.model.Project) -> DirectLaunch {
+    DirectLaunch { grants: [DirectGrant { input: p.inputs[2].id.value, path: "/rec/cam.mp4" }] }
+}
+
+test "direct ingest: launch grants need the network grant, one safe name and a plain caller source" {
+    let launch = DirectLaunch {}
+    direct_option(mut launch, "--record-direct", "3=cam=3.mp4")?
+    assert launch.grants[0].path == "cam=3.mp4"
+    let c = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    c.capture_inputs = [3]
+    assert (try check_direct_launch(launch, .Some(c.clone()))).is_err()
+    c.network_inputs = [3]
+    check_direct_launch(launch, .Some(c.clone()))?
+    assert (try check_direct_launch(launch, .None)).is_err()
+    assert (try check_direct_launch(DirectLaunch { fallback: .Some("/b") }, .Some(c.clone()))).is_err()
+    for bad in ["3=/again.mp4", "0=/a.mp4", "x=/a.mp4", "4=", "/a.mp4", "4=/private/a.mkv"] {
+        assert (try direct_option(mut launch, "--record-direct", bad)) is .Err(e) && !e.message.contains("private")
+    }
+
+    let p = iso_project()?
+    let config = iso_config(p)
+    let grant = direct_launch(p)
+    assert plan_direct(p, config, grant, IsoReserved {})?.rows.len() == 1
+    for (path, clash) in [("/rec/cam.mp4", true), ("/REC/Cam-part002.mp4", true), ("/rec/other.mp4", false)] {
+        assert (try plan_direct(p, config, grant, IsoReserved { places: [iso_place(path)] })).is_err() == clash
+    }
+    assert (try plan_direct(p, config, grant, IsoReserved { closed: ["/rec"] })).is_err()
+    let camera = grant.clone()
+    camera.grants[0].input = p.inputs[0].id.value
+    assert (try plan_direct(p, config, camera, IsoReserved {})).is_err()
+    for url in ["rtsp://user:pw@camera.test/a", "https://camera.test/a.m3u8", "file:///etc/passwd"] {
+        let q = p.clone()
+        q.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: url.clone() } }
+        assert (try plan_direct(q, config, grant, IsoReserved {})) is .Err(e) && !e.message.contains("test")
+    }
+}
+
+test "direct ingest: a lost source continues in a numbered file and a replaced input records nothing" {
+    let movie = direct_bytes(3)?
+    let torn = movie[0..movie.len() - 1].to_vec()
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let id = p.inputs[2].id
+        provide { DirectPipe(torn, false) } {
+            let desk = plan_direct(p, iso_config(p), direct_launch(p), IsoReserved {})?
+            // Nothing starts before the roster names an acquisition.
+            assert !pump_direct(mut desk, 0) && desk.rows[0].take == 0
+            bind_direct(mut desk, show, p)
+            assert pump_direct(mut desk, 0) && !pump_direct(mut desk, 10)
+            assert describe_direct(desk)[0].reason == .Some("source_lost") && desk.rows[0].take == 1
+            assert !pump_direct(mut desk, 10 + DIRECT_RETRY_MS - 1)
+            assert pump_direct(mut desk, 10 + DIRECT_RETRY_MS) && !pump_direct(mut desk, 2000)
+            let r = describe_direct(desk)[0].clone()
+            assert r.files == 2 && r.pictures == 4 && r.state == "waiting" && r.complete && direct_ok(desk)
+            assert std.sys.Fs.exists("/rec/cam-002.mp4")?
+            // The ID now belongs to something else, at any later time.
+            let changed = p.clone()
+            changed.inputs[2].kind = .NetworkStream { config: freemix.model.NetworkStreamConfig { url: "rtsp://other.test/b" } }
+            bind_direct(mut desk, show, changed)
+            assert !pump_direct(mut desk, 1_000_000) && desk.rows[0].take == 2
+        }
+        std.sys.Fs.make_dir_all("/two")?
+        provide { DirectPipe(movie, true) } {
+            let launch = direct_launch(p)
+            launch.grants[0].path = "/two/cam.mp4"
+            let desk = plan_direct(p, iso_config(p), launch, IsoReserved {})?
+            bind_direct(mut desk, show, p)
+            assert pump_direct(mut desk, 0) && pump_direct(mut desk, 1)
+            assert describe_direct(desk)[0].state == "recording" && describe_direct(desk)[0].pictures == 3
+            show.inputs[show.input_index(id) ?? 99].generation += 1
+            bind_direct(mut desk, show, p)
+            assert !pump_direct(mut desk, 2)
+            assert desk.rows[0].fault == .Some("source_revoked") && desk.rows[0].files == 1
+            // The same granted source, reopened, gets its own file.
+            assert pump_direct(mut desk, 5000) && pump_direct(mut desk, 5001)
+            stop_direct(mut desk, 5002)
+            assert !pump_direct(mut desk, 5003) && !pump_direct(mut desk, 99_000)
+            let r = describe_direct(desk)[0].clone()
+            assert r.state == "finished" && r.files == 2 && r.pictures == 6 && direct_ok(desk)
+            let text = std.json.encode(r)
+            assert !text.contains("/") && !text.contains("cam")
+        }
+    }
+}
+
+priv fn direct_event(at: u32, sync: bool) -> freemix.network.RtmpIngestEvent {
+    .Video { timestamp: at, packet: .Nalus { keyframe: sync, composition_ms: 0, data: [0, 0, 0, 1, if sync { 0x65 } else { 0x41 }] } }
+}
+
+test "direct ingest: a publisher's packets are stored in process until its input is replaced" {
+    provide { std.sys.MemFs, IsoSpace(.Some(SPACE_FLOOR * 8)) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let p = iso_project()?
+        let show = freemix.engine.from_project(p)?
+        let i = show.input_index(p.inputs[2].id) ?? 99
+        let d = DirectPush.new(input_ticket(show.inputs[i]), "/rec/push.mp4", freemix.live_sink.RecordPlan {})?
+        let sps: Vec<u8> = [0x67, 0x42, 0xC0, 0x1E, 0xDA, 0x02, 0x80, 0xBF, 0xE5]
+        let pps: Vec<u8> = [0x68, 0xCE, 0x3C, 0x80]
+        let config = freemix.network.RtmpAvcConfig.new([sps], [pps])?
+        assert d.accept(show, .Video { timestamp: 0, packet: .SequenceHeader { config } })
+        let aac = freemix.network.RtmpAacConfig.lc(48_000, 2)?
+        assert d.accept(show, .Audio { timestamp: 0, packet: .SequenceHeader { config: aac } })
+        for at in [0u32, 40, 80, 120] {
+            assert d.accept(show, direct_event(at, at == 0 || at == 80))
+            assert d.accept(show, .Audio { timestamp: at, packet: .Raw { data: [1, 2, 3] } })
+        }
+        // Ten seconds are missing: the first file ends whole and a key frame starts the next.
+        assert d.accept(show, direct_event(10_120, true))
+        let first = d.last.clone().get()?
+        assert first.end == .Some(.Media { why: .Gap }) && first.complete && first.pictures == 4
+        assert d.accept(show, direct_event(10_160, true)) && d.accept(show, direct_event(10_200, false))
+        show.inputs[i].generation += 1
+        assert !d.accept(show, direct_event(10_240, true)) && !d.accept(show, .Ended)
+        let last = d.last.clone().get()?
+        assert last.end == .Some(.Revoked) && last.complete && last.pictures == 2 && last.outputs == ["/rec/push-002.mp4"]
+        let scan = freemix.record.scan_fmp4(std.sys.Fs.read("/rec/push.mp4")?)
+        assert scan.error is .None && scan.fragments.len() == 2 && scan.tracks.len() == 2
+        assert scan.tracks[0].width == 640 && scan.tracks[0].height == 360
+    }
+}

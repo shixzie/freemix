@@ -330,6 +330,7 @@ pub layer DaemonControlLayer(core: freemix.control.ControlCore, move initial: Me
     fn media_status() -> MediaStatus {
         media.with { live =>
             let status = describe_media(live)
+            status.direct = MediaDriver.direct_status(live)
             if live.replay is .Some(session) { status.replay = .Some(session.diagnostics()) }
             move status
         }

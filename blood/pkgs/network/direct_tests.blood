@@ -1,0 +1,72 @@
+namespace freemix.network
+
+priv fn direct_config() -> RtmpAvcConfig fails { RtmpMediaError } {
+    RtmpAvcConfig.new([rtmp_test_sps()], [rtmp_test_pps()])?
+}
+
+priv fn direct_picture(at: u32, flagged: bool, nal: [u8]) -> RtmpIngestEvent {
+    let data: Vec<u8> = [0, 0, 0, nal.len().to_u8()]
+    data.push_bytes(nal)
+    .Video { timestamp: at, packet: .Nalus { keyframe: flagged, composition_ms: 40, data } }
+}
+
+test "direct ingest: the picture size comes from the parameter set, including cropping and High fields" {
+    assert rtmp_avc_size(rtmp_test_sps())? == (RtmpPictureSize { width: 640, height: 360 })
+    // High: id 0, 4:2:0, 8 bits, no matrices, order type 2, 80 x 45 macroblocks.
+    let high: Vec<u8> = [0x67, 100, 0, 0x1F, 0xAC, 0xB4, 0x02, 0x80, 0x2D, 0xC8]
+    assert rtmp_avc_size(high)? == (RtmpPictureSize { width: 1280, height: 720 })
+    // Ten-bit samples: the same start with a luma depth of 10.
+    assert (try rtmp_avc_size([0x67, 110, 0, 0x1F, 0xA6, 0xFF, 0xFF, 0xFF])).is_err()
+    let whole = rtmp_test_sps()
+    for cut in 0..whole.len() { assert (try rtmp_avc_size(whole[0..cut])).is_err() }
+}
+
+test "direct ingest: a file starts at a real key frame and stamps cross the 32-bit wrap" {
+    let d = RtmpDirect {}
+    let start = 0xFFFF_FFD8u32
+    assert d.accept(.Publishing)?.is_empty()
+    assert d.accept(direct_picture(start, true, [0x65, 1]))?.is_empty()
+    assert d.accept(.Video { timestamp: start, packet: .SequenceHeader { config: direct_config()? } })?.is_empty()
+    let aac = RtmpAacConfig.lc(48_000, 2)?
+    assert d.accept(.Audio { timestamp: start, packet: .SequenceHeader { config: aac } })?.is_empty()
+    assert d.accept(.Audio { timestamp: start, packet: .Raw { data: [7] } })?.is_empty()
+    // Flagged as a key frame, but only a recovery point.
+    assert d.accept(direct_picture(start, true, [0x41, 1]))?.is_empty()
+    assert d.skipped == 3
+    let first = d.accept(direct_picture(start, false, [0x65, 1]))?
+    assert first.len() == 2
+    let .Format { format } = first[0] else { assert false; return }
+    assert format.width == 640 && format.height == 360 && format.avcc == direct_config()?.encode()?
+    assert format.sound == .Some(RtmpDirectSound { rate: 48_000, channels: 2, config: [0x11, 0x90] })
+    let base = 0x1_FFFF_FFD8u64
+    assert first[1] == .Video { dts_ms: base, composition_ms: 40, sync: true, data: [0, 0, 0, 2, 0x65, 1] }
+    // 40 ms later the counter has wrapped; slightly older sound follows.
+    assert d.accept(direct_picture(0, false, [0x41, 1]))? ==
+        [.Video { dts_ms: base + 40, composition_ms: 40, sync: false, data: [0, 0, 0, 2, 0x41, 1] }]
+    assert d.accept(.Audio { timestamp: 0xFFFF_FFF0, packet: .Raw { data: [8] } })? == [.Audio { dts_ms: base + 24, data: [8] }]
+    assert d.accept(.Ended)? == [.Ended]
+}
+
+test "direct ingest: changed settings need a new format and unsafe streams are refused" {
+    let d = RtmpDirect {}
+    let config = direct_config()?
+    let _ = d.accept(.Video { timestamp: 0, packet: .SequenceHeader { config: config.clone() } })?
+    // Sound may still be announced.
+    assert d.accept(direct_picture(0, true, [0x65, 1]))?.is_empty()
+    let silent = d.accept(direct_picture(2000, true, [0x65, 1]))?
+    assert silent[0] is .Format { format } && format.sound is .None
+    // A repeated header changes nothing.
+    assert d.accept(.Video { timestamp: 2010, packet: .SequenceHeader { config } })?.is_empty()
+    assert d.accept(direct_picture(2040, false, [0x41, 1]))?.len() == 1
+    let _ = d.accept(.Audio { timestamp: 2050, packet: .SequenceHeader { config: RtmpAacConfig.lc(44_100, 1)? } })?
+    assert d.accept(direct_picture(2080, false, [0x41, 1]))?.is_empty()
+    let again = d.accept(direct_picture(2120, true, [0x65, 1]))?
+    let .Format { format } = again[0] else { assert false; return }
+    assert format.sound is .Some(s) && s.rate == 44_100 && s.channels == 1
+    // The same parameter set in band is harmless, another one is not.
+    assert d.accept(direct_picture(2160, false, rtmp_test_pps()))?.len() == 1
+    assert (try d.accept(direct_picture(2200, false, [0x68, 1, 2]))) is .Err(.ParameterSets)
+    let main = RtmpAacConfig.new(1, 3, 2)?
+    assert (try d.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: main } })) is .Err(.Sound)
+    assert (try d.accept(.Audio { timestamp: 0, packet: .SequenceHeader { config: RtmpAacConfig.new(2, 0, 2)? } })) is .Err(.Sound)
+}

@@ -1,0 +1,289 @@
+namespace freemix.record
+
+// Direct recording: compressed packets from one source become fragmented MP4
+// without being decoded. Nothing here opens a file, a socket or a process.
+
+pub const DIRECT_VIDEO_TRACK: u32 = 1
+pub const DIRECT_AUDIO_TRACK: u32 = 2
+/// Largest single compressed picture (16 MiB).
+pub const DIRECT_MAX_PICTURE: u64 = 16 * 1024 * 1024
+/// 6144 bits for each of eight channels, rounded up.
+pub const DIRECT_MAX_SOUND: u64 = 8192
+/// One group of pictures is one fragment, so these also bound memory.
+pub const DIRECT_MAX_GROUP_BYTES: u64 = 32 * 1024 * 1024
+pub const DIRECT_MAX_GROUP_MS: u64 = 12_000
+pub const DIRECT_MAX_GROUP_SAMPLES: u64 = 8192
+/// A longer hole in either track ends the file.
+pub const DIRECT_MAX_GAP_MS: u64 = 2_000
+pub const DIRECT_MAX_REORDER_MS: u64 = 5_000
+/// Access units of AAC-LC.
+pub const DIRECT_AAC_FRAME: u64 = 1024
+
+/// Why the current file must end. The refused packet was not stored, so
+/// `finish` still completes everything before it.
+@derive(Copy, Eq, Show)
+pub enum DirectBreak {
+    /// A codec, profile or layout that is not copied safely.
+    Codec
+    /// Packet bytes or sample tables are not well formed.
+    Malformed
+    /// A track's decode time stood still or went back.
+    Backwards
+    /// A track had a hole longer than DIRECT_MAX_GAP_MS.
+    Gap
+    /// A picture would be shown before the file begins, or too far from its decode time.
+    Reorder
+    /// Key frames are too far apart, or one packet is too big.
+    TooLarge
+    /// A fragment does not begin with a key frame.
+    NotSync
+    /// Used after it ended.
+    Closed
+}
+
+pub fn DirectBreak.token(b: DirectBreak) -> str {
+    match b {
+        .Codec => "codec",
+        .Malformed => "malformed",
+        .Backwards => "timestamps_backwards",
+        .Gap => "timestamp_gap",
+        .Reorder => "timestamp_reorder",
+        .TooLarge => "too_large",
+        .NotSync => "keyframe",
+        .Closed => "closed",
+    }
+}
+
+/// AAC-LC. `config` is the AudioSpecificConfig.
+@derive(Eq, Show)
+pub struct DirectSound {
+    pub rate: u64
+    pub channels: u64
+    pub config: Vec<u8>
+}
+
+/// H.264 in length-prefixed form. `avcc` is the decoder configuration record.
+@derive(Eq, Show)
+pub struct DirectFormat {
+    pub width: u64
+    pub height: u64
+    pub avcc: Vec<u8>
+    pub sound: Option<DirectSound> = .None
+}
+
+pub fn DirectFormat.check(f: DirectFormat) fails { DirectBreak } {
+    if f.width < 16 || f.width > 8192 || f.height < 16 || f.height > 8192 { fail DirectBreak.Codec }
+    // Version 1 with four-byte lengths; Baseline, Main or High.
+    if f.avcc.len() < 7 || f.avcc.len() > 65_536 || f.avcc[0] != 1 || f.avcc[4] & 3 != 3 { fail DirectBreak.Codec }
+    if f.avcc[1] != 66 && f.avcc[1] != 77 && f.avcc[1] != 100 { fail DirectBreak.Codec }
+    if f.sound is .Some(s) {
+        if s.rate < 7350 || s.rate > 48_000 || s.channels == 0 || s.channels > 8 { fail DirectBreak.Codec }
+        if s.config.len() < 2 || s.config.len() > 64 || s.config[0] >> 3 != 2 { fail DirectBreak.Codec }
+    }
+}
+
+priv struct DirectSample {
+    /// Ticks of the track's own clock since the file's zero.
+    at: u64
+    shift: i64 = 0
+    sync: bool = true
+    data: Vec<u8>
+}
+
+priv struct DirectRun {
+    base: u64 = 0
+    rows: Vec<Fmp4Sample> = []
+    shifts: Vec<i64> = []
+    data: Vec<u8> = []
+}
+
+/// Packs one H.264 and at most one AAC-LC track. The first key frame's decode
+/// time is the file's zero for both tracks, so their offset is kept exactly.
+/// Pictures use milliseconds. Sound uses its sample rate: its packets are
+/// placed end to end while their stamps agree with that, which removes the
+/// rounding of millisecond clocks without hiding a real hole.
+pub struct DirectMuxer {
+    sound: Option<DirectSound>
+    origin: Option<u64> = .None
+    sequence: u32 = 0
+    picture: Option<DirectSample> = .None
+    tone: Option<DirectSample> = .None
+    pictures: DirectRun = DirectRun {}
+    tones: DirectRun = DirectRun {}
+    last_step: u64 = 40
+    closed: bool = false
+    /// Sound older than the first key frame, and pictures no key frame precedes.
+    pub skipped: u64 = 0
+    pub held_bytes: u64 = 0
+}
+
+/// The muxer and its initialization segment.
+pub fn DirectMuxer.start(format: DirectFormat) -> (DirectMuxer, Vec<u8>) fails { DirectBreak } {
+    format.check()?
+    let tracks: Vec<Fmp4TrackConfig> = [
+        Fmp4TrackConfig.video(DIRECT_VIDEO_TRACK, 1000, format.width, format.height, format.avcc),
+    ]
+    if format.sound is .Some(s) {
+        tracks.push(Fmp4TrackConfig.audio(DIRECT_AUDIO_TRACK, s.rate.to_u32(), s.rate, s.channels, .Mp4a, s.config))
+    }
+    let init = build_init_segment(tracks) catch { _ => fail DirectBreak.Codec }
+    (DirectMuxer { sound: format.sound.clone() }, init)
+}
+
+priv fn DirectRun.add(mut r: DirectRun, move s: DirectSample, duration: u64) {
+    if r.rows.is_empty() { r.base = s.at }
+    r.rows.push(Fmp4Sample {
+        duration: duration.to_u32(), size: s.data.len().to_u32(),
+        flags: if s.sync { FMP4_SAMPLE_FLAG_KEYFRAME } else { FMP4_SAMPLE_FLAG_DELTA },
+    })
+    r.shifts.push(s.shift)
+    r.data.push_bytes(s.data)
+}
+
+priv fn direct_traf(mut out: std.bytes.Bytes, track: u32, run: DirectRun, offset: u64) {
+    let traf = begin_box(mut out, b"traf")
+    let tfhd = begin_box(mut out, b"tfhd")
+    push_fullbox_header(mut out, 0, 0x020000)
+    out.push_u32_be(track)
+    end_box(mut out, tfhd)
+    let tfdt = begin_box(mut out, b"tfdt")
+    push_fullbox_header(mut out, 1, 0)
+    out.push_u64_be(run.base)
+    end_box(mut out, tfdt)
+    let trun = begin_box(mut out, b"trun")
+    // Version 1 has signed composition offsets.
+    push_fullbox_header(mut out, 1, 0x000F01)
+    out.push_u32_be(run.rows.len().to_u32())
+    out.push_u32_be(offset.to_u32())
+    for i in 0..run.rows.len() {
+        out.push_u32_be(run.rows[i].duration)
+        out.push_u32_be(run.rows[i].size)
+        out.push_u32_be(run.rows[i].flags)
+        let shift = run.shifts[i]
+        let wire = if shift < 0 { shift + 4_294_967_296 } else { shift }
+        out.push_u32_be(wire.to_u32())
+    }
+    end_box(mut out, trun)
+    end_box(mut out, traf)
+}
+
+priv fn direct_moof(sequence: u32, pictures: DirectRun, tones: DirectRun, first: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256 + (pictures.rows.len() + tones.rows.len()) * 16)
+    let moof = begin_box(mut out, b"moof")
+    let mfhd = begin_box(mut out, b"mfhd")
+    push_fullbox_header(mut out, 0, 0)
+    out.push_u32_be(sequence)
+    end_box(mut out, mfhd)
+    direct_traf(mut out, DIRECT_VIDEO_TRACK, pictures, first)
+    if !tones.rows.is_empty() { direct_traf(mut out, DIRECT_AUDIO_TRACK, tones, first + pictures.data.len()) }
+    end_box(mut out, moof)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The finished samples as one fragment, or nothing without a picture.
+priv fn direct_cut(mut m: DirectMuxer) -> Vec<u8> {
+    if m.pictures.rows.is_empty() { return [] }
+    let pictures = std.mem.replace(mut m.pictures, DirectRun {})
+    let tones = std.mem.replace(mut m.tones, DirectRun {})
+    m.sequence += 1
+    // The offset has a fixed width, so the first pass gives the final size.
+    let size = direct_moof(m.sequence, pictures, tones, 0).len()
+    let payload = pictures.data.len() + tones.data.len()
+    let out = std.bytes.Bytes.with_capacity(size + 8 + payload)
+    out.push_bytes(direct_moof(m.sequence, pictures, tones, size + 8))
+    out.push_u32_be((payload + 8).to_u32())
+    out.push_bytes(b"mdat")
+    out.push_bytes(pictures.data)
+    out.push_bytes(tones.data)
+    m.held_bytes = m.held_bytes.saturating_sub(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One picture of length-prefixed NAL units. A key frame completes the
+/// previous group, whose fragment is returned; otherwise the result is empty.
+pub fn DirectMuxer.video(mut m: DirectMuxer, dts_ms: u64, composition_ms: i64, sync: bool, data: [u8])
+    -> Vec<u8> fails { DirectBreak } {
+    if m.closed { fail DirectBreak.Closed }
+    if data.len() == 0 { fail DirectBreak.Malformed }
+    if data.len() > DIRECT_MAX_PICTURE { fail DirectBreak.TooLarge }
+    if m.origin is .None {
+        if !sync {
+            m.skipped += 1
+            return []
+        }
+        if composition_ms < 0 { fail DirectBreak.Reorder }
+    }
+    let origin = m.origin ?? dts_ms
+    if dts_ms < origin { fail DirectBreak.Backwards }
+    let at = dts_ms - origin
+    let most = DIRECT_MAX_REORDER_MS.to_i64()
+    if composition_ms > most || composition_ms < 0 - most || at.to_i64() + composition_ms < 0 { fail DirectBreak.Reorder }
+    if m.held_bytes + data.len() > DIRECT_MAX_GROUP_BYTES { fail DirectBreak.TooLarge }
+    let step = 0u64
+    if m.picture is .Some(last) {
+        if at <= last.at { fail DirectBreak.Backwards }
+        step = at - last.at
+        if step > DIRECT_MAX_GAP_MS { fail DirectBreak.Gap }
+        if !sync && (m.pictures.rows.len() + 1 >= DIRECT_MAX_GROUP_SAMPLES ||
+            (!m.pictures.rows.is_empty() && at - m.pictures.base > DIRECT_MAX_GROUP_MS)) { fail DirectBreak.TooLarge }
+    }
+    // Accepted from here on.
+    m.origin = .Some(origin)
+    if m.picture.take() is .Some(last) {
+        m.pictures.add(move last, step)
+        m.last_step = step
+    }
+    let out: Vec<u8> = if sync { direct_cut(mut m) } else { [] }
+    m.held_bytes += data.len()
+    m.picture = .Some(DirectSample { at, shift: composition_ms, sync, data: data.to_vec() })
+    out
+}
+
+/// One raw AAC access unit. Sound from before the first key frame is skipped.
+pub fn DirectMuxer.audio(mut m: DirectMuxer, dts_ms: u64, data: [u8]) fails { DirectBreak } {
+    if m.closed { fail DirectBreak.Closed }
+    let rate = 0u64
+    if m.sound is .Some(s) { rate = s.rate }
+    if rate == 0 { fail DirectBreak.Codec }
+    if data.len() == 0 { fail DirectBreak.Malformed }
+    if data.len() > DIRECT_MAX_SOUND { fail DirectBreak.TooLarge }
+    let .Some(origin) = m.origin else {
+        m.skipped += 1
+        return
+    }
+    if dts_ms < origin {
+        if m.tone is .Some(_) { fail DirectBreak.Backwards }
+        m.skipped += 1
+        return
+    }
+    if m.held_bytes + data.len() > DIRECT_MAX_GROUP_BYTES || m.tones.rows.len() >= DIRECT_MAX_GROUP_SAMPLES {
+        fail DirectBreak.TooLarge
+    }
+    let at = (dts_ms - origin) * rate / 1000
+    if m.tone.take() is .Some(last) {
+        let due = last.at + DIRECT_AAC_FRAME
+        // One unit of jitter, and the two millisecond roundings.
+        let slack = DIRECT_AAC_FRAME + rate / 500
+        let broken: Option<DirectBreak> = if at + slack < due { .Some(.Backwards) }
+            else if at > due + rate * DIRECT_MAX_GAP_MS / 1000 { .Some(.Gap) } else { .None }
+        if broken is .Some(why) {
+            m.tone = .Some(move last)
+            fail why
+        }
+        if at <= due + slack { at = due }
+        // A short hole lengthens the unit before it, so later sound stays on time.
+        let length = at - last.at
+        m.tones.add(move last, length)
+    }
+    m.held_bytes += data.len()
+    m.tone = .Some(DirectSample { at, data: data.to_vec() })
+}
+
+/// The last fragment. The final picture lasts as long as the one before it.
+pub fn DirectMuxer.finish(mut m: DirectMuxer) -> Vec<u8> {
+    if m.closed { return [] }
+    m.closed = true
+    if m.picture.take() is .Some(last) { m.pictures.add(move last, m.last_step) }
+    if m.tone.take() is .Some(last) { m.tones.add(move last, DIRECT_AAC_FRAME) }
+    direct_cut(mut m)
+}

@@ -16,7 +16,7 @@ impl std.Show for SinkSecret {
 }
 
 @derive(Copy, Eq, Show)
-pub enum SinkEncoder { X264, VideoToolbox }
+pub enum SinkEncoder { X264, VideoToolbox, X265, HevcVideoToolbox }
 
 /// Mp4 is fragmented, so either container stays playable up to its last fragment or cluster after a crash.
 @derive(Copy, Eq, Show)
@@ -60,12 +60,14 @@ pub struct RecordPlan {
 pub struct SinkSpec {
     pub target: SinkTarget
     pub recording: Option<RecordPlan> = .None
-    /// Even, as 4:2:0 video needs.
+    /// The size of the frames `push` takes. Even, as 4:2:0 video needs.
     pub width: u64
     pub height: u64
     pub fps_num: u64
     pub fps_den: u64
     pub encoder: SinkEncoder = .X264
+    /// Encodes another size than `width` x `height`.
+    pub picture: Option<SinkPicture> = .None
     pub video_kbps: u64 = 6000
     pub audio_kbps: u64 = 160
     /// Segment and HLS durations are multiples of this.
@@ -191,6 +193,10 @@ pub struct SinkCaps {
     pub srt: bool
     /// Options can be read from a private file. Without this, targets with secrets are refused.
     pub private_options: bool
+    pub x265: bool = false
+    pub hevc_videotoolbox: bool = false
+    /// The filters that encode another size than the one given.
+    pub scaling: bool = false
 }
 
 /// `ffmpeg` is a `PATH` name or an absolute path. Secrets wait in `secret_dir` (the user's
@@ -304,6 +310,7 @@ pub fn check_sink_spec(spec: SinkSpec) fails { SinkError } {
     between(spec.width, 16, 8192, "width")?
     between(spec.height, 16, 8192, "height")?
     if spec.width % 2 != 0 || spec.height % 2 != 0 { bad("width and height must be even")? }
+    check_picture(spec)?
     between(spec.fps_num, 1, 1_000_000, "fps_num")?
     between(spec.fps_den, 1, 1_000_000, "fps_den")?
     if spec.fps_num < spec.fps_den || spec.fps_num > spec.fps_den * 240 { bad("frame rate must be 1 to 240")? }

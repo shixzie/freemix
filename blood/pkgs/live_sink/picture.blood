@@ -1,0 +1,175 @@
+namespace freemix.live_sink
+
+/// The most samples one encoded picture may have: the limit of level 6.2 in
+/// both H.264 and HEVC.
+priv const PICTURE_MAX_SAMPLES: u64 = 35_651_584
+/// Beyond this reduction the scaler's filter would need more taps than it has.
+priv const PICTURE_MAX_SHRINK: u64 = 16
+
+@derive(Copy, Eq, Show)
+pub enum SinkCodec { H264, Hevc }
+
+/// How a picture of another shape is placed in the encoded one.
+@derive(Copy, Eq, Show)
+pub enum SinkFit {
+    /// All of it, with black bars.
+    Fit
+    /// No bars. What does not fit is cut off equally on both sides.
+    Fill
+    /// All of it, distorted.
+    Stretch
+}
+
+/// The encoded size, when it is not the size of the frames given to `push`.
+@derive(Copy, Eq, Show)
+pub struct SinkPicture {
+    pub width: u64
+    pub height: u64
+    pub fit: SinkFit = .Fit
+}
+
+/// The part of the given frame that is used, and where it lands. Sizes and
+/// offsets in the encoded picture are even, so no chroma sample is split.
+@derive(Copy, Eq, Show)
+pub struct SinkPlacement {
+    pub crop_x: u64 = 0
+    pub crop_y: u64 = 0
+    pub crop_width: u64
+    pub crop_height: u64
+    pub x: u64 = 0
+    pub y: u64 = 0
+    pub width: u64
+    pub height: u64
+}
+
+pub fn SinkEncoder.codec(e: SinkEncoder) -> SinkCodec {
+    match e { .X264 | .VideoToolbox => .H264, .X265 | .HevcVideoToolbox => .Hevc }
+}
+
+/// FFmpeg's name for it.
+pub fn SinkEncoder.name(e: SinkEncoder) -> str {
+    match e {
+        .X264 => "libx264"
+        .VideoToolbox => "h264_videotoolbox"
+        .X265 => "libx265"
+        .HevcVideoToolbox => "hevc_videotoolbox"
+    }
+}
+
+/// The encoder for `codec`, in software or in VideoToolbox. Whether the
+/// installed FFmpeg has it is for `SinkCaps.require_spec` to say.
+pub fn sink_encoder(codec: SinkCodec, video_toolbox: bool) -> SinkEncoder {
+    match codec {
+        .H264 => if video_toolbox { .VideoToolbox } else { .X264 }
+        .Hevc => if video_toolbox { .HevcVideoToolbox } else { .X265 }
+    }
+}
+
+pub fn SinkCaps.has_encoder(caps: SinkCaps, e: SinkEncoder) -> bool {
+    match e {
+        .X264 => caps.x264
+        .VideoToolbox => caps.videotoolbox
+        .X265 => caps.x265
+        .HevcVideoToolbox => caps.hevc_videotoolbox
+    }
+}
+
+/// Width and height of the encoded picture. `width` and `height` of the spec
+/// stay the size of the frames `push` takes.
+pub fn SinkSpec.encoded_size(spec: SinkSpec) -> (u64, u64) {
+    if spec.picture is .Some(p) { (p.width, p.height) } else { (spec.width, spec.height) }
+}
+
+/// `n / d` to the nearest even number, from 2 to `most`.
+priv fn even_near(n: u64, d: u64, most: u64) -> u64 {
+    std.num.max<u64>(2, std.num.min<u64>(most, (n + d) / (2 * d) * 2))
+}
+
+/// `n / d` to the nearest whole number, from 1 to `most`.
+priv fn whole_near(n: u64, d: u64, most: u64) -> u64 {
+    std.num.max<u64>(1, std.num.min<u64>(most, (2 * n + d) / (2 * d)))
+}
+
+/// Pure geometry, for sizes that `check_sink_spec` accepts.
+pub fn SinkSpec.placement(spec: SinkSpec) -> SinkPlacement {
+    let (w, h) = (spec.width, spec.height)
+    let whole = SinkPlacement { crop_width: w, crop_height: h, width: w, height: h }
+    let .Some(p) = spec.picture else { return whole }
+    whole.width = p.width
+    whole.height = p.height
+    match p.fit {
+        .Stretch => ()
+        .Fit => {
+            if w * p.height >= h * p.width { whole.height = even_near(h * p.width, w, p.height) }
+            else { whole.width = even_near(w * p.height, h, p.width) }
+            whole.x = (p.width - whole.width) / 4 * 2
+            whole.y = (p.height - whole.height) / 4 * 2
+        }
+        .Fill => {
+            if w * p.height >= h * p.width { whole.crop_width = whole_near(h * p.width, p.height, w) }
+            else { whole.crop_height = whole_near(w * p.height, p.width, h) }
+            whole.crop_x = (w - whole.crop_width) / 2
+            whole.crop_y = (h - whole.crop_height) / 2
+        }
+    }
+    whole
+}
+
+priv fn resized(spec: SinkSpec) -> bool { spec.encoded_size() != (spec.width, spec.height) }
+
+priv fn check_picture(spec: SinkSpec) fails { SinkError } {
+    if spec.encoder.codec() == .Hevc && !(spec.target is .File { .. } | .Segments { .. }) {
+        bad("HEVC is offered only for recordings")?
+    }
+    let .Some(p) = spec.picture else { return }
+    between(p.width, 64, 8192, "encoded width")?
+    between(p.height, 64, 8192, "encoded height")?
+    if p.width % 2 != 0 || p.height % 2 != 0 { bad("encoded width and height must be even")? }
+    if p.width * p.height > PICTURE_MAX_SAMPLES { bad("the encoded picture is too large")? }
+    let at = spec.placement()
+    if at.crop_width > at.width * PICTURE_MAX_SHRINK || at.crop_height > at.height * PICTURE_MAX_SHRINK {
+        bad("the encoded picture is over ${PICTURE_MAX_SHRINK} times smaller than its source")?
+    }
+}
+
+priv const PICTURE_COLOR: str = "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+
+/// Cropping comes first and happens in RGB, where every pixel can be a border.
+/// One scaler then makes the size and the 4:2:0 chroma in a single step from
+/// full-resolution colour; its filter widens with the reduction, so fine
+/// detail is averaged instead of skipped. Bars are added last, sharp and black.
+priv fn picture_filter(spec: SinkSpec) -> str {
+    if !resized(spec) { return "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,${PICTURE_COLOR}" }
+    let (w, h) = spec.encoded_size()
+    let at = spec.placement()
+    let out = ""
+    if at.crop_width != spec.width || at.crop_height != spec.height {
+        out.push("crop=${at.crop_width}:${at.crop_height}:${at.crop_x}:${at.crop_y},")
+    }
+    out.push("scale=w=${at.width}:h=${at.height}:flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp")
+    out.push(":out_color_matrix=bt709:out_range=tv,format=yuv420p,")
+    if at.width != w || at.height != h { out.push("pad=${w}:${h}:${at.x}:${at.y}:color=black,") }
+    out.push("setsar=1,${PICTURE_COLOR}")
+    out
+}
+
+/// Up to and including the profile. Every forced keyframe must start a
+/// fragment that decodes by itself, which for HEVC means an IDR picture.
+priv fn add_encoder(mut args: Vec<str>, spec: SinkSpec) {
+    add(mut args, ["-c:v", spec.encoder.name()])
+    match spec.encoder {
+        .X264 => add(mut args, ["-preset", "veryfast", "-sc_threshold", "0"])
+        // Its own log goes to stderr, where a managed recording reads progress.
+        .X265 => add(mut args, [
+            "-preset", "veryfast", "-forced-idr", "1", "-x265-params", "log-level=error:scenecut=0:open-gop=0",
+        ])
+        .VideoToolbox | .HevcVideoToolbox => add(mut args, ["-realtime", "1"])
+    }
+    if spec.encoder.codec() == .H264 {
+        add(mut args, ["-profile:v", "high"])
+        return
+    }
+    add(mut args, ["-profile:v", "main"])
+    // Apple's players need this name for HEVC in MP4. Matroska has its own.
+    if spec.target is .File { container: .Mp4, .. } | .Segments { container: .Mp4, .. } { add(mut args, ["-tag:v", "hvc1"]) }
+}

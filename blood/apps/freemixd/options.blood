@@ -48,6 +48,8 @@ pub struct DaemonRuntimeOptions {
     input_triggers: Option<str> = .None
     /// Camera recordings granted for this launch. Empty records none.
     iso: IsoLaunch = IsoLaunch {}
+    recorder_formats: RecorderFormats = RecorderFormats {}
+    direct: DirectLaunch = DirectLaunch {}
     delays: LiveDelayLaunch = LiveDelayLaunch {}
     decks: Vec<DeckLaunch> = []
     key_fill: KeyFillLaunch = KeyFillLaunch {}
@@ -99,6 +101,7 @@ priv struct Credentials {
     data_feeds: Option<str> = .None
     input_triggers: Option<str> = .None
     iso: IsoLaunch = IsoLaunch {}
+    direct: DirectLaunch = DirectLaunch {}
     delays: LiveDelayLaunch = LiveDelayLaunch {}
     decks: Vec<DeckLaunch> = []
     key_fill: KeyFillLaunch = KeyFillLaunch {}
@@ -138,7 +141,7 @@ priv fn extract_extra_tokens(
         if name != "--token" && name != "--viewer-token" && name != "--admin-token" && name != "--allow-import" &&
             name != "--data-feeds" && name != "--input-triggers" && !is_iso_option(name) && !is_headphone_option(name) &&
             !is_key_fill_option(name) && !is_virtual_device_option(name) && !is_device_port_option(name) &&
-            !is_live_delay_option(name) && !is_presentation_option(name) {
+            !is_live_delay_option(name) && !is_presentation_option(name) && !is_direct_option(name) {
             filtered.push(raw.clone())
             continue
         }
@@ -158,6 +161,10 @@ priv fn extract_extra_tokens(
         }
         if is_iso_option(name) {
             iso_option(mut secrets.iso, name, value)?
+            continue
+        }
+        if is_direct_option(name) {
+            direct_option(mut secrets.direct, name, value)?
             continue
         }
         if is_live_delay_option(name) {
@@ -235,6 +242,8 @@ pub fn daemon_help_text() -> str {
     out.push("                                name its secrets with FREEMIXD_FEED_ environment variables.\n")
     out.push("  --input-triggers FILE          run saved shortcuts as Operator on input and timer events\n")
     out.push("                                (absolute path to a protected JSON file outside projects)\n")
+    out.push(RECORDER_FORMAT_HELP)
+    out.push(DIRECT_HELP)
     out.push(ISO_HELP)
     out.push(LIVE_DELAY_HELP)
     out.push(PRESENTATION_HELP)
@@ -485,7 +494,8 @@ priv fn resolve_options_with_tokens(
     let (local, relay) = take_relay_option(extras)?
     let (peers, omt) = take_omt_options(local)?
     let (pages, srt) = take_srt_options(peers)?
-    let (ordinary, browser) = take_browser_options(pages)?
+    let (recorders, browser) = take_browser_options(pages)?
+    let (ordinary, formats) = take_recorder_formats(recorders)?
     let (filtered, secrets) = extract_extra_tokens(ordinary)?
     let command = freemix.daemon_arguments.parse_args(filtered)?
     match command {
@@ -531,6 +541,8 @@ priv fn resolve_options_with_tokens(
                 }
                 options.input_triggers = .Some(file.clone())
             }
+            check_recorder_formats(formats, options.native)?
+            options.recorder_formats = formats
             check_iso_launch(secrets.iso, options.native)?
             options.iso = move secrets.iso
             check_live_delay_launch(secrets.delays, options.native.is_some())?
@@ -575,6 +587,13 @@ priv fn resolve_options_with_tokens(
                 check_media_listeners(options, Delivery {})?
             }
             check_browser_options(options, browser)?
+            check_direct_launch(secrets.direct, options.native)?
+            for grant in secrets.direct.grants {
+                if browser.inputs().contains(grant.input) {
+                    fail freemix.daemon_arguments.ArgError { message: "--record-direct cannot open a browser input" }
+                }
+            }
+            options.direct = move secrets.direct
             options.browser = move browser
             check_headphone_grant(secrets.headphones)?
             if secrets.headphones.device.is_some() && options.native.is_none() {

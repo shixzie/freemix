@@ -8,7 +8,7 @@ priv bundle NativeTestHost = {
     std.sys.Random.Live, std.sys.Net.Live,
     freemix.live_sink.VolumeSys, freemix.live_sink.Volume.Posix,
     freemix.live_replay.ReplayDesk.Off, freemix.playback.LiveClips.Off,
-    RelayOff, freemix.capture_node.RelayGate.DenyAll,
+    RelayOff, freemix.capture_node.RelayGate.DenyAll, DirectControl.Off,
     OmtPeers.Off, SrtFeeds.Off, freemix.discovery.Responder.Unavailable,
 }
 

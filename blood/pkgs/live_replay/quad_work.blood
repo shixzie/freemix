@@ -1,0 +1,409 @@
+namespace freemix.live_replay
+
+// The disk worker's half of the quad monitor. A set is planned for one moment,
+// then read one angle per turn, so that recording and the decks never wait for
+// more than one frame. `QuadWork` decides without touching the store, and
+// `quad_turn` does the reading.
+
+/// A camera this far behind the others no longer holds them back.
+priv const QUAD_LATE_NS: i64 = 1_000_000_000
+/// A read that never fits before the next deck tick is done anyway after this.
+priv const QUAD_PATIENCE_NS: u64 = 500_000_000
+
+/// One deck as a plan needs it.
+priv struct QuadScene {
+    /// The deck is live or was never cued.
+    live: bool
+    angle: freemix.replay.CameraId
+    /// Also the event a live deck will return to.
+    cue: Option<(freemix.replay.EventId, i64)>
+    event_angles: Vec<freemix.replay.CameraId>
+    recording: Vec<freemix.replay.CameraId>
+    frame_ns: u64
+}
+
+priv struct QuadPlan {
+    generation: u64
+    live: bool
+    event: Option<freemix.replay.EventId>
+    target_ns: i64
+    selected: freemix.replay.CameraId
+    /// Box of one angle.
+    width: u64
+    height: u64
+    frame_ns: u64
+    angles: Vec<QuadAngle>
+    /// Angles before this one are read or have a gap.
+    next: u64 = 0
+}
+
+/// What a set shows. An equal one is not read or sent again.
+@derive(Eq)
+priv struct QuadKey {
+    generation: u64
+    event: Option<freemix.replay.EventId>
+    selected: freemix.replay.CameraId
+    width: u64
+    height: u64
+    frames: Vec<(u64, Option<i64>)>
+}
+
+priv struct QuadCached {
+    camera: freemix.replay.CameraId
+    at_ns: i64
+    /// The box it was made for.
+    width: u64
+    height: u64
+    used: u64
+    picture: freemix.live_video.QuadPicture
+}
+
+priv struct QuadSide {
+    plan: Option<QuadPlan> = .None
+    shown: Option<QuadKey> = .None
+    due_ns: u64 = 0
+    spent_ns: u64 = 0
+    report: QuadReport = QuadReport { state: .Waiting }
+}
+
+priv struct QuadWork {
+    sides: Vec<QuadSide>
+    cache: Vec<QuadCached> = []
+    cache_bytes: u64 = 0
+    uses: u64 = 0
+    /// The deck whose turn it is.
+    second: bool = false
+    /// The last read took this long.
+    cost_ns: u64 = 0
+    overdue_ns: u64 = 0
+}
+
+priv enum QuadPlanned { Plan(QuadPlan), Nothing(QuadState) }
+
+priv enum QuadNext {
+    Idle
+    Read { camera: freemix.replay.CameraId, at_ns: i64, width: u64, height: u64 }
+    Publish(QuadSet)
+}
+
+priv fn new_quad_work() -> QuadWork { QuadWork { sides: [QuadSide {}, QuadSide {}] } }
+
+/// The chosen angles, or the first four with the deck's own among them.
+priv fn quad_angles(there: Vec<freemix.replay.CameraId>, chosen: Vec<freemix.replay.CameraId>,
+    selected: freemix.replay.CameraId) -> Vec<freemix.replay.CameraId> {
+    if !chosen.is_empty() { return chosen.clone() }
+    let out: Vec<freemix.replay.CameraId> = []
+    for camera in there { if out.len() < QUAD_VIEW_TILES { out.push(camera) } }
+    if there.contains(selected) && !out.contains(selected) { out[out.len() - 1] = selected }
+    out
+}
+
+/// The newest moment that all of these cameras have, leaving out any that stopped.
+priv fn quad_live_edge(cameras: Vec<freemix.replay.CameraId>, recording: Vec<freemix.replay.CameraId>,
+    timeline: freemix.replay.SourceTimeline) -> Option<i64> {
+    let ends: Vec<i64> = []
+    for camera in cameras {
+        if !recording.contains(camera) { continue }
+        if freemix.replay.SourceTimeline.latest(timeline, camera) is .Some(o) { ends.push(o.synchronized_at_ns) }
+    }
+    if ends.is_empty() { return .None }
+    let newest = ends[0]
+    for end in ends { newest = std.num.max<i64>(newest, end) }
+    let edge = newest
+    for end in ends { if newest - end < QUAD_LATE_NS { edge = std.num.min<i64>(edge, end) } }
+    .Some(edge)
+}
+
+priv fn quad_plan(wish: QuadWish, scene: QuadScene, timeline: freemix.replay.SourceTimeline) -> QuadPlanned {
+    let live = match wish.choice.mode { .Follow => scene.live, .Live => true, .Recorded => false }
+    let there = if live { scene.recording.clone() } else { scene.event_angles.clone() }
+    if live && there.is_empty() { return .Nothing(.NoCameras) }
+    let cameras = quad_angles(there, wish.choice.angles, scene.angle)
+    let event: Option<freemix.replay.EventId> = .None
+    let target: i64 = 0
+    if live {
+        let .Some(edge) = quad_live_edge(cameras, there, timeline) else { return .Nothing(.Waiting) }
+        target = edge
+    } else {
+        let .Some((id, cursor)) = scene.cue else { return .Nothing(.NothingCued) }
+        event = .Some(id)
+        target = cursor
+    }
+    let size = try freemix.live_video.quad_tile_box(cameras.len(), wish.width, wish.height)
+    let .Ok((width, height)) = size else { return .Nothing(.Waiting) }
+    let angles: Vec<QuadAngle> = []
+    for camera in cameras {
+        let angle = QuadAngle { camera }
+        if !there.contains(camera) { angle.gap = .Some(.NotRecorded) } else {
+            match (try freemix.replay.SourceTimeline.resolve(timeline, camera, target)) {
+                .Ok(o) if target - o.synchronized_at_ns < QUAD_LATE_NS => { angle.at_ns = .Some(o.synchronized_at_ns) }
+                _ => { angle.gap = .Some(if live { .Late } else { .NoMedia }) }
+            }
+        }
+        angles.push(move angle)
+    }
+    .Plan(QuadPlan {
+        generation: wish.generation, live, event, target_ns: target, selected: scene.angle,
+        width, height, frame_ns: scene.frame_ns, angles,
+    })
+}
+
+/// Whether a set that is being read is still the right one to finish. The deck
+/// may have moved within its event; the next set catches up with it.
+priv fn quad_holds(p: QuadPlan, wish: QuadWish, scene: QuadScene) -> bool {
+    let live = match wish.choice.mode { .Follow => scene.live, .Live => true, .Recorded => false }
+    if p.generation != wish.generation || p.live != live { return false }
+    if live { return true }
+    let .Some((id, _)) = scene.cue else { return false }
+    p.event == .Some(id)
+}
+
+priv fn quad_key(p: QuadPlan) -> QuadKey {
+    let frames: Vec<(u64, Option<i64>)> = []
+    for a in p.angles { frames.push((a.camera.value, a.at_ns)) }
+    QuadKey { generation: p.generation, event: p.event, selected: p.selected, width: p.width, height: p.height, frames }
+}
+
+priv fn quad_finish(move p: QuadPlan, deck: freemix.replay.ReplayChannelId, sequence: u64) -> QuadSet {
+    let first: Option<i64> = .None
+    let last: Option<i64> = .None
+    for a in p.angles {
+        if a.picture.is_none() { continue }
+        if a.at_ns is .Some(at) {
+            first = .Some(std.num.min<i64>(first ?? at, at))
+            last = .Some(std.num.max<i64>(last ?? at, at))
+        }
+    }
+    let skew = ((last ?? 0) - (first ?? 0)).to_u64()
+    QuadSet {
+        deck, generation: p.generation, sequence, live: p.live, event: p.event, target_ns: p.target_ns,
+        selected: p.selected, skew_ns: skew, in_sync: first.is_some() && skew < p.frame_ns, angles: move p.angles,
+    }
+}
+
+priv fn quad_cached(mut q: QuadWork, camera: freemix.replay.CameraId, at_ns: i64, width: u64, height: u64)
+    -> Option<freemix.live_video.QuadPicture> {
+    for i in 0..q.cache.len() {
+        if q.cache[i].camera == camera && q.cache[i].at_ns == at_ns && q.cache[i].width == width && q.cache[i].height == height {
+            q.uses += 1
+            q.cache[i].used = q.uses
+            return .Some(q.cache[i].picture.clone())
+        }
+    }
+    .None
+}
+
+priv fn quad_keep(mut q: QuadWork, move item: QuadCached, limit: u64) {
+    let size = item.picture.rgba.len()
+    if size > limit { return }
+    while q.cache_bytes + size > limit && !q.cache.is_empty() {
+        let oldest: u64 = 0
+        for i in 1..q.cache.len() { if q.cache[i].used < q.cache[oldest].used { oldest = i } }
+        if q.cache.try_remove(oldest) is .Some(gone) { q.cache_bytes -= gone.picture.rgba.len() }
+    }
+    q.uses += 1
+    item.used = q.uses
+    q.cache_bytes += size
+    q.cache.push(move item)
+}
+
+/// Nobody watches this deck. Without any watcher no picture is kept.
+priv fn quad_forget(mut q: QuadWork, deck: freemix.replay.ReplayChannelId) {
+    let i = deck.index()
+    q.sides[i] = QuadSide {}
+    // A side that was watched has a report or a due time.
+    if q.sides[1 - i].due_ns == 0 && !q.cache.is_empty() {
+        q.cache = []
+        q.cache_bytes = 0
+    }
+}
+
+priv fn quad_report(q: QuadWork, deck: freemix.replay.ReplayChannelId) -> QuadReport {
+    let r = q.sides[deck.index()].report
+    r.cached_pictures = q.cache.len()
+    r.cached_bytes = q.cache_bytes
+    r
+}
+
+/// Moves one deck's set along until it needs a frame, is complete or has nothing to do.
+priv fn quad_step(mut q: QuadWork, deck: freemix.replay.ReplayChannelId, wish: QuadWish, scene: QuadScene,
+    timeline: freemix.replay.SourceTimeline, now_ns: u64) -> QuadNext {
+    let i = deck.index()
+    let held: Option<QuadPlan> = std.mem.take(mut q.sides[i].plan)
+    if held is .Some(p) {
+        if !quad_holds(p, wish, scene) {
+            held = .None
+            q.sides[i].due_ns = now_ns
+        }
+    }
+    if held.is_none() {
+        if now_ns < q.sides[i].due_ns { return .Idle }
+        q.sides[i].due_ns = now_ns.saturating_add(wish.refresh_ns)
+        q.sides[i].spent_ns = 0
+        match quad_plan(wish, scene, timeline) {
+            .Nothing(state) => {
+                q.sides[i].shown = .None
+                q.sides[i].report.state = state
+                return .Idle
+            }
+            .Plan(p) => {
+                // Also after a failed read: a paused deck must not hammer a bad disk.
+                if q.sides[i].shown == .Some(quad_key(p)) { return .Idle }
+                held = .Some(move p)
+            }
+        }
+    }
+    let .Some(plan) = held else { return .Idle }
+    while plan.next < plan.angles.len() {
+        let n = plan.next
+        if plan.angles[n].at_ns is .Some(at_ns) {
+            let camera = plan.angles[n].camera
+            let known = quad_cached(mut q, camera, at_ns, plan.width, plan.height)
+            if known.is_none() {
+                let read = QuadNext.Read { camera, at_ns, width: plan.width, height: plan.height }
+                q.sides[i].plan = .Some(move plan)
+                return move read
+            }
+            plan.angles[n].picture = move known
+        }
+        plan.next = n + 1
+    }
+    q.sides[i].shown = .Some(quad_key(plan))
+    let set = quad_finish(move plan, deck, q.sides[i].report.sequence + 1)
+    let missing: u64 = 0
+    for a in set.angles { if a.picture.is_none() { missing += 1 } }
+    q.sides[i].report.state = .Showing
+    q.sides[i].report.live = set.live
+    q.sides[i].report.sequence = set.sequence
+    q.sides[i].report.in_sync = set.in_sync
+    q.sides[i].report.skew_ns = set.skew_ns
+    q.sides[i].report.missing = missing
+    // At most a quarter of the disk worker's time goes to this deck.
+    let rested = now_ns.saturating_add(q.sides[i].spent_ns.saturating_mul(3))
+    q.sides[i].due_ns = std.num.max<u64>(q.sides[i].due_ns, rested)
+    .Publish(move set)
+}
+
+/// The answer to the last `Read` of this deck.
+priv fn quad_accept(mut q: QuadWork, deck: freemix.replay.ReplayChannelId,
+    move got: Result<freemix.live_video.QuadPicture, QuadGap>, spent_ns: u64, cache_limit: u64) {
+    let i = deck.index()
+    q.sides[i].spent_ns = q.sides[i].spent_ns.saturating_add(spent_ns)
+    let .Some(plan) = std.mem.take(mut q.sides[i].plan) else { return }
+    let n = plan.next
+    if n < plan.angles.len() {
+        match got {
+            .Ok(picture) => {
+                if plan.angles[n].at_ns is .Some(at_ns) {
+                    let copy = QuadCached {
+                        camera: plan.angles[n].camera, at_ns, width: plan.width, height: plan.height, used: 0, picture: picture.clone(),
+                    }
+                    quad_keep(mut q, move copy, cache_limit)
+                }
+                plan.angles[n].picture = .Some(move picture)
+            }
+            .Err(gap) => {
+                plan.angles[n].gap = .Some(gap)
+                q.sides[i].report.failed_reads += 1
+            }
+        }
+        plan.next = n + 1
+    }
+    q.sides[i].plan = .Some(move plan)
+}
+
+priv fn quad_scene(w: Worker, deck: freemix.replay.ReplayChannelId) -> QuadScene {
+    let c = freemix.replay.ReplayDecks.channel(w.decks, deck)
+    let p = deck_player(w, deck)
+    let cue: Option<(freemix.replay.EventId, i64)> = .None
+    if cued(c) is .Some((id, _)) { cue = .Some((id, c.cursor_ns)) }
+    else if p.recall is .Some(r) { cue = .Some((r.event, r.cursor_ns)) }
+    let angles: Vec<freemix.replay.CameraId> = []
+    if cue is .Some((id, _)) {
+        if freemix.replay.EventDatabase.event(w.store.state.events, id) is .Some(event) { angles = event.angles.clone() }
+        else { cue = .None }
+    }
+    QuadScene {
+        live: p.live || cued(c).is_none(), angle: c.angle, cue, event_angles: angles,
+        recording: w.recording.clone(), frame_ns: tick_ns(w.rate, 1),
+    }
+}
+
+priv fn quad_read(store: freemix.replay_io.ReplayStore, camera: freemix.replay.CameraId, at_ns: i64, width: u64, height: u64)
+    -> Result<freemix.live_video.QuadPicture, QuadGap> needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    match (try store.frame_at(camera, at_ns, mut raw)) {
+        .Ok(f) => match (try freemix.live_video.quad_tile(raw.view_of(), f.width, f.height, width, height)) {
+            .Ok(picture) => .Ok(move picture),
+            .Err(_) => .Err(.Damaged),
+        },
+        .Err(.NoMedia { .. }) => .Err(.NoMedia),
+        .Err(_) => .Err(.Damaged),
+    }
+}
+
+/// One frame to read from the store.
+priv struct QuadJob {
+    deck: freemix.replay.ReplayChannelId
+    camera: freemix.replay.CameraId
+    at_ns: i64
+    width: u64
+    height: u64
+    cache_bytes: u64
+}
+
+/// Whether the monitor may work now. Recording comes first, and so does the
+/// next tick of a deck, until a read has waited too long.
+priv fn quad_may_run(mut q: QuadWork, rest_ns: u64, relaxed: bool, now_ns: u64) -> bool {
+    if rest_ns == 0 || !relaxed { return false }
+    if rest_ns >= q.cost_ns { return true }
+    if q.overdue_ns == 0 { q.overdue_ns = now_ns.saturating_add(QUAD_PATIENCE_NS) }
+    now_ns >= q.overdue_ns
+}
+
+/// Both decks take turns.
+priv fn quad_alternate(mut q: QuadWork) -> freemix.replay.ReplayChannelId {
+    let deck: freemix.replay.ReplayChannelId = if q.second { .B } else { .A }
+    q.second = !q.second
+    deck
+}
+
+/// Sends a complete set and reports, or names the frame to read next.
+priv fn quad_advance(mut q: QuadWork, deck: freemix.replay.ReplayChannelId, wish: QuadWish, scene: QuadScene,
+    timeline: freemix.replay.SourceTimeline, now_ns: u64) -> Option<QuadJob> needs { QuadFeed } {
+    match quad_step(mut q, deck, wish, scene, timeline, now_ns) {
+        .Idle => (),
+        .Publish(set) => { let _ = QuadFeed.publish(move set) }
+        .Read { camera, at_ns, width, height } => {
+            return .Some(QuadJob { deck, camera, at_ns, width, height, cache_bytes: wish.cache_bytes })
+        }
+    }
+    QuadFeed.note(deck, quad_report(q, deck))
+    .None
+}
+
+priv fn quad_done(mut q: QuadWork, job: QuadJob, move got: Result<freemix.live_video.QuadPicture, QuadGap>, spent_ns: u64) {
+    q.cost_ns = spent_ns
+    q.overdue_ns = 0
+    quad_accept(mut q, job.deck, move got, spent_ns, job.cache_bytes)
+}
+
+/// Uses the time `take_turn` would rest for at most one frame, and returns what
+/// is left of it.
+priv fn quad_turn(mut q: QuadWork, w: Worker, rest_ns: u64) -> u64
+    needs { ReplayFeed, QuadFeed, std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if !quad_may_run(mut q, rest_ns, ReplayFeed.relaxed(), now) { return rest_ns }
+    for _ in 0..2 {
+        let deck = quad_alternate(mut q)
+        let .Some(wish) = QuadFeed.wanted(deck, now) else {
+            quad_forget(mut q, deck)
+            continue
+        }
+        let .Some(job) = quad_advance(mut q, deck, wish, quad_scene(w, deck), w.store.timeline, now) else { continue }
+        let got = quad_read(w.store, job.camera, job.at_ns, job.width, job.height)
+        quad_done(mut q, job, move got, std.sys.Clock.now().saturating_sub(now))
+        return 0
+    }
+    rest_ns.saturating_sub(std.sys.Clock.now().saturating_sub(now))
+}

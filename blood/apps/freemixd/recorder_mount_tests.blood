@@ -1,0 +1,26 @@
+namespace freemixd_main
+
+test "recorder routing: each armed slot gets its own format without exposing a path" {
+    let args = opt_strings(["serve", "show.freemix", "--port", "8180", "--native-media",
+        "--record-program", "hidden.mp4", "--record-size", "1280x720", "--record-fit=fill",
+        "--record-size-2=720x720", "--record-codec-2", "hevc", "--record-fit-2", "fit"])
+    assert opt_error(args).contains("--record-program-2")
+    args.push("--record-program-2=second.mkv")
+    let launch = opt_serve(args)?
+    let .Some(config) = launch.native else { assert false; return }
+    let project = default_demo_project()?
+    let show = freemix.engine.from_project(project)?
+    let live = new_media()
+    for n in 1..=2 { prepare_recorder(mut live, mut show, project, config, n, "/takes", launch.recorder_formats)? }
+    assert live.destinations.len() == 2
+    let status = describe_media(live)
+    let .Some(a) = status.destinations[0].format else { assert false; return }
+    let .Some(b) = status.destinations[1].format else { assert false; return }
+    assert a.width == 1280 && a.height == 720 && a.fit == "fill" && a.codec == "h264"
+    assert b.width == 720 && b.height == 720 && b.fit == "fit" && b.codec == "hevc"
+    assert a.source_width == b.source_width && a.source_height == b.source_height
+    assert a.container == "mp4" && b.container == "mkv"
+    assert live.destinations[0].spec.recording.is_some() && live.destinations[1].spec.recording.is_none()
+    let text = std.json.encode(status)
+    assert !text.contains("hidden") && !text.contains("second.mkv") && !text.contains("/takes")
+}

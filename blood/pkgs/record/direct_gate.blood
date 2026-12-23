@@ -1,0 +1,201 @@
+namespace freemix.record
+
+/// What a copied movie's initialization segment declares.
+@derive(Copy, Eq, Show)
+pub struct DirectCodecs {
+    /// H.265 instead of H.264.
+    pub hevc: bool = false
+    pub sound: bool = false
+    pub width: u64 = 0
+    pub height: u64 = 0
+}
+
+priv struct DirectLane {
+    track: u32
+    scale: u64
+    picture: bool
+    /// Decode time the next fragment should begin at.
+    due: Option<u64> = .None
+}
+
+/// The last check before storage, for fragments of any muxer. It passes on
+/// only whole units, in order: an initialization segment with one H.264 or
+/// H.265 track and at most one AAC track, then fragments that begin with a key
+/// frame and whose decode times continue. Feed it with `append` and call
+/// `next` until it answers `.None`. After a failure it stays closed.
+pub struct DirectGate {
+    framer: Fmp4Framer = Fmp4Framer {}
+    lanes: Vec<DirectLane> = []
+    pub codecs: Option<DirectCodecs> = .None
+    pub fragments: u64 = 0
+    pub pictures: u64 = 0
+    /// Holes no longer than DIRECT_MAX_GAP_MS that the file keeps as they were.
+    pub gaps: u64 = 0
+    pub broken: Option<DirectBreak> = .None
+}
+
+pub fn DirectGate.append(mut g: DirectGate, chunk: [u8]) fails { DirectBreak } {
+    if g.broken is .Some(why) { fail why }
+    if (try g.framer.append(chunk)).is_err() {
+        g.broken = .Some(.TooLarge)
+        fail DirectBreak.TooLarge
+    }
+}
+
+pub fn DirectGate.next(mut g: DirectGate) -> Option<Vec<u8>> fails { DirectBreak } {
+    if g.broken is .Some(why) { fail why }
+    match (try direct_step(mut g)) {
+        .Ok(unit) => unit,
+        .Err(why) => {
+            g.broken = .Some(why)
+            fail why
+        }
+    }
+}
+
+/// Every byte given so far belonged to a unit that was passed on.
+pub fn DirectGate.complete(g: DirectGate) -> bool { g.broken is .None && g.framer.complete() }
+
+priv fn direct_step(mut g: DirectGate) -> Option<Vec<u8>> fails { DirectBreak } {
+    let found = g.framer.next() catch {
+        RecError.SizeLimit { .. } => fail DirectBreak.TooLarge,
+        RecError.TooLarge { .. } => fail DirectBreak.TooLarge,
+        _ => fail DirectBreak.Malformed,
+    }
+    let .Some(unit) = found else { return .None }
+    if unit.fragment is .Some(part) {
+        direct_times(mut g, part)?
+        g.fragments += 1
+        g.pictures += unit.video_frames
+    } else {
+        g.codecs = .Some(direct_codecs(unit.bytes, g.framer.tracks)?)
+        for t in g.framer.tracks {
+            g.lanes.push(DirectLane { track: t.track_id, scale: t.timescale.to_u64(), picture: t.handler == "vide" })
+        }
+    }
+    .Some(unit.bytes.clone())
+}
+
+priv fn direct_times(mut g: DirectGate, part: Fmp4ParsedFragment) fails { DirectBreak } {
+    let pictured = false
+    let gaps = 0u64
+    for run in part.tracks {
+        for lane in mut g.lanes {
+            if lane.track != run.track_id { continue }
+            if lane.picture {
+                if run.sample_flags.is_empty() || run.sample_flags[0] & 0x10000 != 0 { fail DirectBreak.NotSync }
+                pictured = true
+            }
+            let length = 0u64
+            for d in run.sample_durations { length += d.to_u64() }
+            if run.base_decode_time > 0x3fff_ffff_ffff_ffff { fail DirectBreak.Malformed }
+            // Longer groups than the muxer allows also mean a broken clock.
+            if length > lane.scale * (DIRECT_MAX_GROUP_MS + DIRECT_MAX_GAP_MS) / 1000 { fail DirectBreak.Gap }
+            if lane.due is .Some(due) {
+                // A muxer may round the last duration of a fragment by a tick or so.
+                let slack = lane.scale / 500 + 1
+                if run.base_decode_time + slack < due { fail DirectBreak.Backwards }
+                if run.base_decode_time > due + lane.scale * DIRECT_MAX_GAP_MS / 1000 { fail DirectBreak.Gap }
+                if run.base_decode_time > due + slack { gaps += 1 }
+            }
+            lane.due = .Some(run.base_decode_time + length)
+        }
+    }
+    if !pictured { fail DirectBreak.NotSync }
+    g.gaps += gaps
+}
+
+/// A box's payload.
+@derive(Copy)
+priv struct DirectSpan {
+    start: u64
+    end: u64
+}
+
+priv fn direct_child(bytes: [u8], inside: DirectSpan, kind: str) -> Option<DirectSpan> fails { RecError } {
+    for h in scan_children(bytes, inside.start, inside.end)? {
+        if h.kind == kind { return .Some(DirectSpan { start: h.offset + h.header_size, end: h.offset + h.size }) }
+    }
+    .None
+}
+
+/// The name and payload of a track's only sample description.
+priv fn direct_entry(bytes: [u8], trak: DirectSpan) -> (str, DirectSpan) fails { RecError } {
+    let at = trak
+    for kind in ["mdia", "minf", "stbl", "stsd"] {
+        let .Some(inner) = direct_child(bytes, at, kind)? else { fail RecError.Malformed { detail: "incomplete track" } }
+        at = inner
+    }
+    // Version, flags and the entry count come before the entries.
+    if at.end - at.start < 16 || std.bytes.load_u32_be(bytes, at.start + 4) != 1 {
+        fail RecError.UnsupportedFormat { detail: "expected one sample description" }
+    }
+    let entries = scan_children(bytes, at.start + 8, at.end)?
+    if entries.len() != 1 { fail RecError.UnsupportedFormat { detail: "expected one sample description" } }
+    let span = DirectSpan { start: entries[0].offset + entries[0].header_size, end: entries[0].offset + entries[0].size }
+    (entries[0].kind.clone(), span)
+}
+
+/// The tag's payload start. Lengths use one to four bytes.
+priv fn direct_descriptor(bytes: [u8], at: u64, end: u64, tag: u8) -> Option<u64> {
+    if at + 2 > end || bytes[at] != tag { return .None }
+    for i in 1..=4 {
+        if at + i >= end { return .None }
+        if bytes[at + i] & 0x80 == 0 { return .Some(at + i + 1) }
+    }
+    .None
+}
+
+/// `mp4a` also names MP3 and others; only object type 0x40 is AAC.
+priv fn direct_is_aac(bytes: [u8], entry: DirectSpan) -> bool fails { RecError } {
+    if entry.start + 28 > entry.end { return false }
+    let .Some(esds) = direct_child(bytes, DirectSpan { start: entry.start + 28, end: entry.end }, "esds")? else { return false }
+    let .Some(es) = direct_descriptor(bytes, esds.start + 4, esds.end, 0x03) else { return false }
+    // The stream flags would add optional fields before the next descriptor.
+    if es + 3 > esds.end || bytes[es + 2] & 0xE0 != 0 { return false }
+    let .Some(config) = direct_descriptor(bytes, es + 3, esds.end, 0x04) else { return false }
+    config < esds.end && bytes[config] == 0x40
+}
+
+priv fn direct_tracks(init: [u8]) -> Vec<DirectSpan> fails { RecError } {
+    let out: Vec<DirectSpan> = []
+    let .Some(moov) = direct_child(init, DirectSpan { start: 0, end: init.len() }, "moov")? else { return out }
+    for h in scan_children(init, moov.start, moov.end)? {
+        if h.kind == "trak" { out.push(DirectSpan { start: h.offset + h.header_size, end: h.offset + h.size }) }
+    }
+    out
+}
+
+/// True for AAC, and false for anything unreadable.
+priv fn direct_sound_ok(init: [u8], name: str, entry: DirectSpan) -> bool {
+    if name != "mp4a" { return false }
+    direct_is_aac(init, entry) catch { _ => false }
+}
+
+priv fn direct_codecs(init: [u8], tracks: [Fmp4TrackInfo]) -> DirectCodecs fails { DirectBreak } {
+    let out = DirectCodecs {}
+    let boxes = direct_tracks(init) catch { _ => fail DirectBreak.Malformed }
+    if boxes.len() != tracks.len() || tracks.len() > 2 { fail DirectBreak.Codec }
+    let pictured = false
+    for i in 0..tracks.len() {
+        let (name, entry) = direct_entry(init, boxes[i]) catch { _ => fail DirectBreak.Codec }
+        if tracks[i].timescale == 0 || tracks[i].timescale > 1_000_000 { fail DirectBreak.Codec }
+        if tracks[i].handler == "vide" && !pictured {
+            let hevc = name == "hvc1" || name == "hev1"
+            // Encrypted entries have other names and are refused here too.
+            if !hevc && name != "avc1" { fail DirectBreak.Codec }
+            if tracks[i].width < 16 || tracks[i].width > 8192 || tracks[i].height < 16 || tracks[i].height > 8192 {
+                fail DirectBreak.Codec
+            }
+            out.hevc = hevc
+            out.width = tracks[i].width
+            out.height = tracks[i].height
+            pictured = true
+        } else if tracks[i].handler == "soun" && !out.sound {
+            if !direct_sound_ok(init, name, entry) { fail DirectBreak.Codec }
+            out.sound = true
+        } else { fail DirectBreak.Codec }
+    }
+    if !pictured { fail DirectBreak.Codec }
+    out
+}

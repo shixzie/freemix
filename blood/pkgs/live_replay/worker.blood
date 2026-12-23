@@ -382,8 +382,14 @@ priv fn stop_worker(mut w: Worker)
     }
 }
 
+/// `serve_quad` without a quad monitor.
 priv fn serve(c: LiveReplayConfig)
     needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    provide { QuadFeed.Off } { serve_quad(c)? }
+}
+
+priv fn serve_quad(c: LiveReplayConfig)
+    needs { ReplayFeed, QuadFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     // A refused start still tells what was measured.
     if (try check_start_space(c)) is .Err(e) {
         ReplayFeed.publish(ReplayView { free_bytes: freemix.live_sink.Volume.available(c.store.dir), storage_low: true })
@@ -394,8 +400,10 @@ priv fn serve(c: LiveReplayConfig)
     if !w.resume_note.is_empty() { ReplayFeed.fault(w.resume_note) }
     report_view(mut w, std.sys.Clock.now(), true)
     ReplayFeed.enter(.Running)
+    let quad = new_quad_work()
     while !ReplayFeed.stopping() && !std.tasks.scope_cancelled() {
-        let rest = take_turn(mut w)
+        let spare = take_turn(mut w)
+        let rest = quad_turn(mut quad, w, spare)
         if rest > 0 { ReplayFeed.rest(std.num.min<u64>(rest, 50_000_000)) }
     }
     stop_worker(mut w)?
@@ -410,6 +418,12 @@ priv fn serve(c: LiveReplayConfig)
 /// `Sinks`: exports pump the service they use, and would stall live recorders that share it.
 pub fn run_live_replay()
     needs { ReplayFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
+    provide { QuadFeed.Off } { run_live_replay_quad()? }
+}
+
+/// The same worker, which also reads the angles of a watched `QuadDesk.Live`.
+pub fn run_live_replay_quad()
+    needs { ReplayFeed, QuadFeed, std.sys.Fs, std.sys.Clock, freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { LiveReplayError } {
     if !ReplayFeed.claim() { fail LiveReplayError.AlreadyRun }
     let c = ReplayFeed.config()
     let done = try {
@@ -418,7 +432,7 @@ pub fn run_live_replay()
             .Ok(fd) => fd,
             .Err(error) => fail LiveReplayError.Store { error },
         }
-        let served = try serve(c)
+        let served = try serve_quad(c)
         std.sys.Fs.close_quiet(move lock)
         served
     } catch { e => Result<(), LiveReplayError>.Err(e) }

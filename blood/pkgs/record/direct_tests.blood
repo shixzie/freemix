@@ -1,0 +1,159 @@
+namespace freemix.record
+
+priv fn direct_format(sound: bool) -> DirectFormat {
+    DirectFormat {
+        width: 1280, height: 720,
+        avcc: [1, 66, 0xC0, 0x1E, 0xFF, 0xE1, 0, 4, 0x67, 66, 0xC0, 0x1E, 1, 0, 2, 0x68, 0xCE],
+        sound: if sound { .Some(DirectSound { rate: 48_000, channels: 2, config: [0x11, 0x90] }) } else { .None },
+    }
+}
+
+/// Every unit the gate passes on, joined, however the bytes were cut.
+priv fn direct_pass(mut g: DirectGate, bytes: [u8], piece: u64) -> Vec<u8> fails { DirectBreak } {
+    let out: Vec<u8> = []
+    let at = 0u64
+    while at < bytes.len() {
+        let end = std.num.min<u64>(bytes.len(), at + piece)
+        g.append(bytes[at..end])?
+        at = end
+        while g.next()? is .Some(unit) { out.push_bytes(unit) }
+    }
+    out
+}
+
+test "direct ingest: packets become fragments with exact decode times, reorder and sync marks" {
+    let (m, init) = DirectMuxer.start(direct_format(true))?
+    // Neither can be decoded or aligned before the first key frame.
+    assert m.video(960, 0, false, [0, 0, 0, 1, 1])?.is_empty()
+    m.audio(980, [9])?
+    assert m.skipped == 2
+    assert m.video(1000, 80, true, [0, 0, 0, 1, 5])?.is_empty()
+    m.audio(1010, [1, 1])?
+    assert m.video(1040, 120, false, [0, 0, 0, 1, 1])?.is_empty()
+    // 1024 samples are 21.3 ms, which the source rounds.
+    m.audio(1031, [2, 2, 2])?
+    m.audio(1053, [3])?
+    assert m.video(1080, 0 - 40, false, [0, 0, 0, 1, 2])?.is_empty()
+    let first = m.video(1120, 80, true, [0, 0, 0, 1, 5, 5])?
+    let last = m.finish()
+    assert m.finish().is_empty() && m.held_bytes == 0
+    assert (try m.video(1160, 0, true, [1])) is .Err(.Closed)
+
+    let file = init.clone()
+    file.push_bytes(first)
+    file.push_bytes(last)
+    let scan = scan_fmp4(file)
+    assert scan.error is .None && scan.fragments.len() == 2
+    let a = scan.fragments[0]
+    assert a.sequence_number == 1 && a.tracks.len() == 2
+    assert a.tracks[0].base_decode_time == 0 && a.tracks[0].first_presentation_time == 80
+    assert a.tracks[0].sample_durations == [40u32, 40, 40]
+    assert a.tracks[0].sample_flags == [FMP4_SAMPLE_FLAG_KEYFRAME, FMP4_SAMPLE_FLAG_DELTA, FMP4_SAMPLE_FLAG_DELTA]
+    // 10 ms after the picture's zero, then end to end.
+    assert a.tracks[1].base_decode_time == 480 && a.tracks[1].sample_durations == [1024u32, 1024]
+    assert a.tracks[1].sample_sizes == [2u32, 3]
+    let b = scan.fragments[1]
+    assert b.tracks[0].base_decode_time == 120 && b.tracks[0].sample_durations == [40u32]
+    assert b.tracks[1].base_decode_time == 480 + 2048
+    // The packets themselves are untouched.
+    assert first[first.len() - 20..] == [0u8, 0, 0, 1, 5, 0, 0, 0, 1, 1, 0, 0, 0, 1, 2, 1, 1, 2, 2, 2]
+    let trun = t_find_tag(first, b"trun").get()?
+    assert first[trun + 4] == 1 && std.bytes.load_u32_be(first, trun + 16 + 2 * 16 + 12) == 0xFFFF_FFD8
+
+    for piece in [1u64, 13, 100_000] {
+        let g = DirectGate {}
+        assert direct_pass(mut g, file, piece)? == file
+        assert g.complete() && g.fragments == 2 && g.pictures == 4 && g.gaps == 0
+        assert g.codecs == .Some(DirectCodecs { sound: true, width: 1280, height: 720 })
+    }
+}
+
+test "direct ingest: short holes stay in place and long ones end the file without losing the tail" {
+    let (m, init) = DirectMuxer.start(direct_format(true))?
+    let _ = m.video(0, 0, true, [1])?
+    m.audio(0, [1])?
+    m.audio(500, [2])?
+    m.audio(521, [3])?
+    assert (try m.audio(400, [4])) is .Err(.Backwards)
+    assert (try m.audio(5000, [4])) is .Err(.Gap)
+    assert (try m.video(0, 0, false, [2])) is .Err(.Backwards)
+    assert (try m.video(DIRECT_MAX_GAP_MS + 1, 0, true, [2])) is .Err(.Gap)
+    assert (try m.video(40, 0 - 41, false, [2])) is .Err(.Reorder)
+    assert (try m.video(40, 6000, false, [2])) is .Err(.Reorder)
+    let _ = m.video(1500, 0, false, [2])?
+    let tail = m.finish()
+    init.push_bytes(tail)
+    let scan = scan_fmp4(init)
+    assert scan.error is .None && scan.fragments[0].tracks[0].sample_durations == [1500u32, 1500]
+    // The hole lengthens the unit before it: 24,000 samples are 500 ms.
+    assert scan.fragments[0].tracks[1].sample_durations == [24_000u32, 1024, 1024]
+}
+
+test "direct ingest: groups, packets and codecs are bounded" {
+    let (m, _) = DirectMuxer.start(direct_format(false))?
+    assert (try m.audio(0, [1])) is .Err(.Codec)
+    assert (try m.video(0, 0, true, [])) is .Err(.Malformed)
+    assert (try m.video(0, 0 - 1, true, [1])) is .Err(.Reorder)
+    let _ = m.video(0, 0, true, [1])?
+    let ended: Option<DirectBreak> = .None
+    let at = 0u64
+    while ended is .None && at < 60_000 {
+        at += 1000
+        if (try m.video(at, 0, false, [1])) is .Err(why) { ended = .Some(why) }
+    }
+    assert ended == .Some(.TooLarge) && at == DIRECT_MAX_GROUP_MS + 1000
+    let wide = direct_format(false)
+    wide.width = 9000
+    let deep = direct_format(false)
+    deep.avcc[1] = 110
+    let main = direct_format(true)
+    main.sound = .Some(DirectSound { rate: 48_000, channels: 2, config: [0x09, 0x90] })
+    let fast = direct_format(true)
+    fast.sound = .Some(DirectSound { rate: 96_000, channels: 2, config: [0x10, 0x10] })
+    for bad in [wide, deep, main, fast] { assert (try bad.check()) is .Err(.Codec) }
+}
+
+priv fn direct_part(sequence: u32, base: u64, flags: u32) -> Vec<u8> fails { RecError } {
+    let run = Fmp4FragmentTrack.new(1, base, [Fmp4Sample { duration: 9000, size: 1, flags }], b"x")?
+    build_fragment(sequence, [run])?
+}
+
+test "direct ingest: the gate refuses other codecs, broken clocks and fragments without a key frame" {
+    let init = build_init_segment([t_video_cfg()])?
+    for (base, flags, want) in [
+        (9000u64, FMP4_SAMPLE_FLAG_KEYFRAME, Option<DirectBreak>.None),
+        (99_000, FMP4_SAMPLE_FLAG_KEYFRAME, .None),
+        (9000, FMP4_SAMPLE_FLAG_DELTA, .Some(.NotSync)),
+        (0, FMP4_SAMPLE_FLAG_KEYFRAME, .Some(.Backwards)),
+        (900_000, FMP4_SAMPLE_FLAG_KEYFRAME, .Some(.Gap)),
+    ] {
+        let g = DirectGate {}
+        let good = init.clone()
+        good.push_bytes(direct_part(1, 0, FMP4_SAMPLE_FLAG_KEYFRAME)?)
+        assert direct_pass(mut g, good, 50)? == good
+        let end = try direct_pass(mut g, direct_part(2, base, flags)?, 50)
+        assert g.broken == want && end.is_err() == want.is_some()
+        assert g.fragments == (if want.is_some() { 1 } else { 2 })
+        assert g.gaps == (if base == 99_000 { 1 } else { 0 })
+        if want is .Some(why) { assert (try g.append([])) is .Err(again) && again == why && !g.complete() }
+    }
+    let pcm = Fmp4TrackConfig.audio(2, 48_000, 48_000, 2, .PcmS16Le, b"")
+    for tracks in [[t_audio_cfg()].to_vec(), [t_video_cfg(), pcm].to_vec(),
+        [t_video_cfg(), t_audio_cfg(), Fmp4TrackConfig.audio(3, 48_000, 48_000, 2, .Mp4a, b"\x11\x90")].to_vec()] {
+        let g = DirectGate {}
+        assert (try direct_pass(mut g, build_init_segment(tracks)?, 4096)) is .Err(.Codec)
+    }
+    // Same layout, renamed entries: MPEG-4 Part 2 video and MP3 sound.
+    let other = init.clone()
+    let entry = t_find_tag(other, b"avc1").get()?
+    std.bytes.store_u32_be_slice(mut other, entry, 0x6D70_3476)
+    let a = DirectGate {}
+    assert (try direct_pass(mut a, other, 4096)) is .Err(.Codec)
+    let mp3 = build_init_segment([t_video_cfg(), t_audio_cfg()])?
+    let esds = t_find_tag(mp3, b"esds").get()?
+    // Version, then the ES header (5 bytes) and the decoder tag and length.
+    assert mp3[esds + 15] == 0x40
+    mp3[esds + 15] = 0x6B
+    let b = DirectGate {}
+    assert (try direct_pass(mut b, mp3, 4096)) is .Err(.Codec)
+}

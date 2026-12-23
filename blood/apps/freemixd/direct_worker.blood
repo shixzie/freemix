@@ -1,0 +1,221 @@
+namespace freemixd_main
+
+// Direct recordings run on a worker of their own. The media lock's owner only
+// says which acquisition each grant covers now and reads the last report;
+// child processes and disk commits stay on the worker.
+
+/// One read of 64 KiB per input and turn, so this bounds the bitrate too.
+priv const DIRECT_BUSY_MS: u64 = 4
+priv const DIRECT_IDLE_MS: u64 = 50
+priv const DIRECT_REPORT_MS: u64 = 100
+/// A worker silent for this long is waiting for a disk or a process.
+priv const DIRECT_SILENT_MS: u64 = 5_000
+/// Ends a drain should the clock stand still.
+priv const DIRECT_DRAIN_TURNS: u64 = 2_500
+
+/// The granted sources, in the worker's order. It never changes after launch.
+pub struct DirectWatch {
+    sources: Vec<IsoSource> = []
+}
+
+/// Everything the worker needs. Plain data: handles and children only ever
+/// exist on the worker.
+pub struct DirectJob {
+    plans: Vec<DirectPlan> = []
+    ffmpeg: str = "ffmpeg"
+}
+
+/// Both halves of a checked desk, for the media state and for the worker.
+priv fn direct_split(desk: DirectDesk) -> (DirectWatch, DirectJob) {
+    let watch = DirectWatch {}
+    let job = DirectJob { ffmpeg: desk.ffmpeg.clone() }
+    for row in desk.rows {
+        watch.sources.push(row.plan.source.clone())
+        job.plans.push(row.plan.clone())
+    }
+    (move watch, move job)
+}
+
+@derive(Copy, Eq, Show)
+pub struct DirectOrder {
+    generation: Option<u64> = .None
+    /// Counts every change, so a close and reopen between two turns still
+    /// ends the old file, even if the generation came back.
+    epoch: u64 = 0
+    closed: bool = false
+}
+
+pub struct DirectView {
+    reports: Vec<DirectReport> = []
+    at_ms: u64 = 0
+    finished: bool = false
+}
+
+/// Every call holds one short lock and never waits for a disk or a child.
+pub shareable service DirectControl default DirectControl.Off {
+    /// The authority: which acquisition the grant at `place` covers now.
+    fn follow(place: u64, generation: Option<u64>)
+    fn order(place: u64) -> DirectOrder
+    fn publish(reports: Vec<DirectReport>, now_ms: u64, finished: bool)
+    fn look() -> DirectView
+    /// Finish the current files. Later roster changes are ignored.
+    fn close()
+}
+
+/// Nothing is granted. A worker mounted on it ends at once.
+pub layer DirectControl.Off: DirectControl {
+    fn follow(_place: u64, _generation: Option<u64>) {}
+    fn order(_place: u64) -> DirectOrder { DirectOrder { closed: true } }
+    fn publish(_reports: Vec<DirectReport>, _now_ms: u64, _finished: bool) {}
+    fn look() -> DirectView { DirectView {} }
+    fn close() {}
+}
+
+priv struct DirectMail {
+    orders: Vec<DirectOrder> = []
+    closed: bool = false
+    view: DirectView = DirectView {}
+}
+
+priv fn direct_mail(count: u64) -> std.sync.Mutex<DirectMail> {
+    let mail = DirectMail {}
+    for _ in 0..count { mail.orders.push(DirectOrder {}) }
+    std.sync.Mutex.new(move mail)
+}
+
+/// Every place starts without an owner, so nothing records before the first
+/// `follow_direct`. Only the latest order and report are kept.
+pub layer DirectControl.Live(count: u64): DirectControl {
+    let mail: std.sync.Mutex<DirectMail> = direct_mail(count)
+
+    fn follow(place: u64, generation: Option<u64>) {
+        mail.with { mut m =>
+            if !m.closed && place < m.orders.len() && m.orders[place].generation != generation {
+                m.orders[place].generation = generation
+                m.orders[place].epoch += 1
+            }
+        }
+    }
+    fn order(place: u64) -> DirectOrder {
+        mail.with { mut m =>
+            let out = DirectOrder {}
+            if place < m.orders.len() { out = m.orders[place] }
+            out.closed = m.closed
+            out
+        }
+    }
+    fn publish(reports: Vec<DirectReport>, now_ms: u64, finished: bool) {
+        let next = DirectView { reports: reports.clone(), at_ms: now_ms, finished }
+        mail.with { mut m => { m.view = next.clone() } }
+    }
+    fn look() -> DirectView { mail.with { mut m => m.view.clone() } }
+    fn close() { mail.with { mut m => { m.closed = true } } }
+}
+
+/// On every media tick, with the show and project of that tick.
+priv fn follow_direct(watch: DirectWatch, show: freemix.engine.ShowState, p: freemix.model.Project) needs { DirectControl } {
+    let place = 0u64
+    for source in watch.sources {
+        DirectControl.follow(place, direct_eligible(show, p, source))
+        place += 1
+    }
+}
+
+/// The worker's last report. Safe for the HTTP status.
+priv fn describe_direct_watch(watch: DirectWatch, now_ms: u64) -> Vec<DirectReport> needs { DirectControl } {
+    if watch.sources.is_empty() { return [] }
+    let view = DirectControl.look()
+    let out = view.reports.clone()
+    if out.is_empty() {
+        for source in watch.sources { out.push(DirectReport { input: source.input.value, state: "waiting" }) }
+        return move out
+    }
+    if !view.finished && now_ms.saturating_sub(view.at_ms) >= DIRECT_SILENT_MS {
+        for r in mut out { r.state = "unresponsive" }
+    }
+    move out
+}
+
+priv fn direct_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// One turn for every input. Ownership is read again right before each one,
+/// so at most the read already under way is stored after a change.
+priv fn direct_turn(mut desk: DirectDesk, ffmpeg: str) -> bool
+    needs { DirectControl, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume } {
+    let busy = false
+    let closed = desk.closed
+    let place = 0u64
+    for row in mut desk.rows {
+        let order = DirectControl.order(place)
+        place += 1
+        if order.epoch != row.epoch {
+            row.epoch = order.epoch
+            direct_rebind(mut row, order.generation)
+        }
+        if pump_direct_row(mut row, ffmpeg, closed || order.closed, 1, direct_now()) { busy = true }
+    }
+    busy
+}
+
+/// Ends every file at its last whole fragment without waiting for a child to
+/// finish. The process layer kills what is left when its scope ends.
+priv fn direct_abandon(mut desk: DirectDesk)
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume } {
+    desk.closed = true
+    for row in mut desk.rows {
+        if row.copy.take() is .Some(c) {
+            c.abort(.Stopped)
+            row.copy = .Some(move c)
+            row.phase = .Draining
+            row.deadline_ms = 0
+        }
+    }
+    let _ = pump_direct(mut desk, direct_now())
+}
+
+/// Runs until `DirectControl.close`, then finishes the files. False if one
+/// could not be finalized, or a copier could not start.
+priv fn direct_worker(job: DirectJob) -> bool
+    needs { DirectControl, freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume, std.tasks.Tasks } {
+    if job.plans.is_empty() { return true }
+    let desk = DirectDesk { ffmpeg: job.ffmpeg.clone() }
+    for plan in job.plans { desk.rows.push(DirectRow { plan: plan.clone() }) }
+    let told = direct_now()
+    DirectControl.publish(describe_direct(desk), told, false)
+    let turns = 0u64
+    loop {
+        // Read before the owners: a change made before closing still counts.
+        let closing = DirectControl.order(0).closed
+        let busy = direct_turn(mut desk, job.ffmpeg)
+        if closing && !desk.closed {
+            stop_direct(mut desk, direct_now())
+            busy = true
+        }
+        let now = direct_now()
+        if now.saturating_sub(told) >= DIRECT_REPORT_MS {
+            told = now
+            DirectControl.publish(describe_direct(desk), now, false)
+        }
+        if desk.closed {
+            if !busy { break }
+            turns += 1
+        }
+        let nap = if busy { DIRECT_BUSY_MS } else { DIRECT_IDLE_MS }
+        let cancelled = (try std.tasks.sleep(std.time.millis(nap.to_i64()))).is_err()
+        if cancelled || turns > DIRECT_DRAIN_TURNS {
+            direct_abandon(mut desk)
+            break
+        }
+    }
+    DirectControl.publish(describe_direct(desk), direct_now(), true)
+    direct_ok(desk)
+}
+
+/// What the daemon forks. The children belong to this scope alone, so none
+/// outlives the worker and no other owner's lock covers them. Fork it inside
+/// `provide { std.sys.Env.Snapshot }`, as for `disk_worker`.
+priv fn direct_host(job: DirectJob) -> bool
+    needs { DirectControl, std.sys.Env, std.sys.Clock, std.sys.Fs, std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, std.tasks.Tasks } {
+    if job.plans.is_empty() { return true }
+    provide { freemix.process.Processes.Posix, freemix.live_sink.Volume.Posix } { direct_worker(job) }
+}

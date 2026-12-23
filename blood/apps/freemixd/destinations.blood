@@ -29,6 +29,8 @@ pub struct DestinationStatus {
     pub elapsed_ms: u64 = 0
     pub committed_frames: u64 = 0
     pub storage_switches: u64 = 0
+    /// Requested encoding, independent of the raw picture and of other slots.
+    pub format: Option<RecorderFormatStatus> = .None
 }
 
 @derive(Copy, Eq, Show)
@@ -160,7 +162,7 @@ priv fn sink_spec(
 
 priv fn prepare_recorder(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
-    config: freemix.daemon_arguments.DaemonConfig, id: u64, cwd: str,
+    config: freemix.daemon_arguments.DaemonConfig, id: u64, cwd: str, formats: RecorderFormats,
 ) fails { MediaError } {
     let file = if id == 1 { config.record_program.clone() } else { config.record_program_2.clone() }
     let .Some(path) = file else { return }
@@ -176,6 +178,7 @@ priv fn prepare_recorder(
             fallback: recording_fallback(config, cwd), minimum_free: SPACE_FLOOR,
         })
     }
+    apply_recorder_format(mut spec, id, formats, config.video_toolbox)?
     let frames = if seconds is .Some(duration) {
         (duration.to_u64() * spec.fps_num + spec.fps_den - 1) / spec.fps_den
     } else { 0u64 }
@@ -184,7 +187,7 @@ priv fn prepare_recorder(
     show.switcher.recorders[id - 1].running = active
     show.recording_desired[id - 1] = active
     live.destinations.push(Destination {
-        status: DestinationStatus { kind: "recorder", id, output, desired: active },
+        status: DestinationStatus { kind: "recorder", id, output, desired: active, format: recorder_format_status(spec) },
         spec, route, recorder: true, segment_frames: frames,
     })
 }
@@ -211,12 +214,12 @@ priv fn publishing_spec(p: freemix.model.Project, config: freemix.daemon_argumen
 
 priv fn prepare_destinations(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
-    config: freemix.daemon_arguments.DaemonConfig, cwd: str, srt: SrtLaunch,
+    config: freemix.daemon_arguments.DaemonConfig, cwd: str, srt: SrtLaunch, formats: RecorderFormats,
 ) needs { freemix.live_sink.Sinks, std.sys.Fs, freemix.live_sink.Volume } fails { MediaError } {
     if show.recording_desired.len() != 2 || show.switcher.recorders.len() != 2 {
         fail MediaError { message: "expected two recorder slots" }
     }
-    for id in 1..=2 { prepare_recorder(mut live, mut show, p, config, id, cwd)? }
+    for id in 1..=2 { prepare_recorder(mut live, mut show, p, config, id, cwd, formats)? }
     for id in config.stream_targets {
         if !(p.stream_targets.any { target => target.id == id }) {
             fail destination_error(id, "unknown stream grant")

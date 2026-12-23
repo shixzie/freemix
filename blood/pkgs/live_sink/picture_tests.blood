@@ -1,0 +1,199 @@
+namespace freemix.live_sink
+
+priv fn pic_spec(picture: Option<SinkPicture>, encoder: SinkEncoder) -> SinkSpec {
+    SinkSpec {
+        target: .File { path: "/rec/a.mp4", container: .Mp4, wav: .None }, width: 1920, height: 1080
+        fps_num: 30, fps_den: 1, encoder, picture
+    }
+}
+
+priv fn pic_place(w: u64, h: u64, picture: SinkPicture) -> SinkPlacement {
+    let spec = pic_spec(.Some(picture), .X264)
+    spec.width = w
+    spec.height = h
+    spec.placement()
+}
+
+priv fn pic_after(args: [str], option: str) -> str {
+    for i in 1..args.len() { if args[i - 1] == option { return args[i].clone() } }
+    ""
+}
+
+priv fn pic_caps() -> SinkCaps {
+    SinkCaps {
+        version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+        rtmp: true, rtmps: true, srt: true, private_options: true
+    }
+}
+
+test "recorder format: every fit places a picture without splitting chroma" {
+    // Letterbox, pillarbox, and 854x480, which only rounding makes 16:9.
+    assert pic_place(1920, 1080, SinkPicture { width: 1080, height: 1080 }) ==
+        (SinkPlacement { crop_width: 1920, crop_height: 1080, width: 1080, height: 608, y: 236 })
+    assert pic_place(1440, 1080, SinkPicture { width: 1280, height: 720 }) ==
+        (SinkPlacement { crop_width: 1440, crop_height: 1080, width: 960, height: 720, x: 160 })
+    assert pic_place(1920, 1080, SinkPicture { width: 854, height: 480 }) ==
+        (SinkPlacement { crop_width: 1920, crop_height: 1080, width: 854, height: 480 })
+    assert pic_place(1920, 1080, SinkPicture { width: 1080, height: 1920, fit: .Fill }) ==
+        (SinkPlacement { crop_x: 656, crop_width: 608, crop_height: 1080, width: 1080, height: 1920 })
+    assert pic_place(1440, 1080, SinkPicture { width: 1280, height: 720, fit: .Fill }) ==
+        (SinkPlacement { crop_y: 135, crop_width: 1440, crop_height: 810, width: 1280, height: 720 })
+    assert pic_place(1440, 1080, SinkPicture { width: 1280, height: 720, fit: .Stretch }) ==
+        (SinkPlacement { crop_width: 1440, crop_height: 1080, width: 1280, height: 720 })
+}
+
+test "recorder format: placements stay inside both pictures" (seed: u64, mut t: std.Tape) {
+    for _ in 0..400 {
+        let (w, h) = (t.uint_span(8, 4096) * 2, t.uint_span(8, 4096) * 2)
+        let (ow, oh) = (t.uint_span(32, 4096) * 2, t.uint_span(32, 4096) * 2)
+        for fit in [SinkFit.Fit, .Fill, .Stretch] {
+            let p = pic_place(w, h, SinkPicture { width: ow, height: oh, fit })
+            assert p.crop_width > 0 && p.crop_x + p.crop_width <= w && p.crop_height > 0 && p.crop_y + p.crop_height <= h
+            assert p.width > 0 && p.x + p.width <= ow && p.height > 0 && p.y + p.height <= oh
+            assert p.x % 2 == 0 && p.y % 2 == 0 && p.width % 2 == 0 && p.height % 2 == 0
+            // One side always fills the encoded picture, and only `Fit` leaves bars.
+            assert p.width == ow || p.height == oh
+            assert fit == .Fit || (p.width == ow && p.height == oh)
+            assert fit == .Fill || (p.crop_width == w && p.crop_height == h)
+            // Bars differ by one chroma row at most.
+            assert oh - p.height - p.y - p.y <= 2 && ow - p.width - p.x - p.x <= 2
+        }
+    }
+}
+
+test "recorder format: an unchanged size keeps the arguments it always had" {
+    let plain = sink_args(pic_spec(.None, .X264), .None)?
+    assert pic_after(plain, "-vf") ==
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    let words = std.text.join(plain, " ")
+    assert words.contains("-c:v libx264 -preset veryfast -sc_threshold 0 -profile:v high -b:v 6000k -maxrate:v 6000k -bufsize:v 12000k -g 60 ")
+    assert words.contains("-s 1920x1080 ") && !words.contains("-tag:v")
+    assert sink_args(pic_spec(.Some(SinkPicture { width: 1920, height: 1080, fit: .Fill }), .X264), .None)? == plain
+}
+
+test "recorder format: resized arguments scale once from the source and tag HEVC" {
+    let tail = "setsar=1,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    let scaler = "flags=lanczos+accurate_rnd+full_chroma_int+full_chroma_inp:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+    let square = pic_spec(.Some(SinkPicture { width: 1080, height: 1080 }), .X265)
+    let args = sink_args(square, .None)?
+    assert pic_after(args, "-video_size") == "1920x1080" && pic_after(args, "-s") == "1080x1080"
+    assert pic_after(args, "-vf") == "scale=w=1080:h=608:${scaler},pad=1080:1080:0:236:color=black,${tail}"
+    assert pic_after(args, "-c:v") == "libx265" && pic_after(args, "-tag:v") == "hvc1" && pic_after(args, "-forced-idr") == "1"
+    assert pic_after(args, "-x265-params").contains("log-level=error") && pic_after(args, "-profile:v") == "main"
+    let tall = pic_spec(.Some(SinkPicture { width: 1080, height: 1920, fit: .Fill }), .HevcVideoToolbox)
+    tall.target = .File { path: "/rec/a.mkv", container: .Mkv, wav: .None }
+    let args = sink_args(tall, .None)?
+    assert pic_after(args, "-vf") == "crop=608:1080:656:0,scale=w=1080:h=1920:${scaler},${tail}"
+    assert pic_after(args, "-c:v") == "hevc_videotoolbox" && pic_after(args, "-tag:v") == ""
+}
+
+test "recorder format: specs and tools that cannot encode a format are refused" {
+    let wide = pic_spec(.None, .X264)
+    for (w, h) in [(1281u64, 720u64), (1280, 62), (8194, 720), (8192, 8192), (64, 1080)] {
+        wide.picture = .Some(SinkPicture { width: w, height: h })
+        assert (try check_sink_spec(wide)) is .Err(.InvalidSpec { .. })
+    }
+    let hls = pic_spec(.None, .X265)
+    check_sink_spec(hls)?
+    hls.target = .Hls { dir: "/h", seconds: 2, window: 0 }
+    assert (try check_sink_spec(hls)) is .Err(.InvalidSpec { .. })
+
+    let caps = pic_caps()
+    let small: Option<SinkPicture> = .Some(SinkPicture { width: 1280, height: 720 })
+    caps.require_spec(pic_spec(.None, .X264))?
+    // The size it already has needs no filter.
+    caps.require_spec(pic_spec(.Some(SinkPicture { width: 1920, height: 1080 }), .X264))?
+    assert (try caps.require_spec(pic_spec(small, .X264))) is .Err(.Missing { what: "the filters that resize a picture" })
+    caps.scaling = true
+    caps.require_spec(pic_spec(small, .X264))?
+    assert (try caps.require_spec(pic_spec(small, .X265))) is .Err(.Missing { what: "the libx265 encoder" })
+    assert (try caps.require_spec(pic_spec(small, .HevcVideoToolbox))) is .Err(.Missing { what: "the hevc_videotoolbox encoder" })
+    caps.x265 = true
+    caps.require_spec(pic_spec(small, .X265))?
+    assert sink_encoder(.Hevc, false) == .X265 && sink_encoder(.H264, true) == .VideoToolbox
+}
+
+priv struct PicChild { reply: Vec<u8>, args: str, tool: bool }
+
+/// Answers FFmpeg's listings from text and never starts anything. An encoder
+/// stays idle; its error output is its own argument list.
+priv layer PicTools(encoders: str, filters: str): freemix.process.Processes {
+    let kids: std.sync.Mutex<Vec<PicChild>> = std.sync.Mutex.new([])
+    fn start(spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } {
+        let args = std.text.join(spec.args, " ")
+        let tool = !spec.stdin
+        let reply = if args.contains("-encoders") { encoders.clone() }
+            else if args.contains("-filters") { filters.clone() }
+            else if args.contains("-muxers") { " E mp4 x\n E matroska x\n E wav x\n" }
+            else if args.contains("-protocols") { "Output:\n  file\n" }
+            else { "scripted\n" }
+        kids.with { mut k =>
+            k.push(PicChild { reply: std.bytes.of_str(reply), args: args.clone(), tool })
+            k.len()
+        }
+    }
+    fn write(_id: u64, _port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        .Moved { bytes: bytes.len() }
+    }
+    fn read(id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer fails { freemix.process.ProcError } {
+        let bytes: Vec<u8> = []
+        let tool = kids.with { mut k =>
+            bytes = std.mem.take(mut k[id - 1].reply)
+            k[id - 1].tool
+        }
+        if !tool { return .Blocked }
+        if bytes.is_empty() { return .Closed }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        .Moved { bytes: bytes.len() }
+    }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let tool = kids.with { mut k => k[id - 1].tool }
+        let phase: freemix.process.ProcPhase = if tool { .Exited { exit: .Code { code: 0 } } } else { .Running }
+        freemix.process.ProcStatus { id, pid: 1, phase, stdin_open: !tool, stdout_open: true, extra_open: !tool, stderr_bytes: 0 }
+    }
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        fail freemix.process.ProcError.Unsupported
+    }
+    fn stderr(id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        kids.with { mut k => freemix.process.StderrTail { bytes: std.bytes.of_str(k[id - 1].args), dropped: 0 } }
+    }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {}
+    fn release(_id: u64) fails { freemix.process.ProcError } {}
+    fn abort(_id: u64) fails { freemix.process.ProcError } {}
+}
+
+test "recorder format: two sinks take the same frames and start different encoders" {
+    let encoders = " V....D libx264  x\n V....D libx265  x\n A....D aac  x\n"
+    let filters = " .. crop V->V x\n .. scale V->V x\n .. format V->V x\n .. pad V->V x\n .. setsar V->V x\n .. setparams V->V x\n"
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, Volume.Unavailable, PicTools(encoders, filters) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { Sinks.Live(SinkConfig { secret_dir: .Some("/rec") }) } {
+            let caps = Sinks.probe()?
+            assert caps.x265 && caps.scaling && !caps.hevc_videotoolbox
+            let one = pic_spec(.None, .X264)
+            one.width = 128
+            one.height = 72
+            one.target = .File { path: "/rec/one.mkv", container: .Mkv, wav: .None }
+            let two = one.clone()
+            two.target = .File { path: "/rec/two.mkv", container: .Mkv, wav: .None }
+            two.encoder = .X265
+            two.picture = .Some(SinkPicture { width: 64, height: 64 })
+            let refused = two.clone()
+            refused.encoder = .HevcVideoToolbox
+            refused.target = .File { path: "/rec/three.mkv", container: .Mkv, wav: .None }
+            assert (try Sinks.open(refused)) is .Err(.Missing { .. })
+            assert !std.sys.Fs.exists("/rec/three.mkv")?
+            let a = Sinks.open(one)?
+            let b = Sinks.open(two)?
+            let frame: Vec<u8> = Vec.filled(128 * 72 * 4, 7u8)
+            let sound: Vec<f32> = Vec.filled(3200, 0.0)
+            assert Sinks.push(a, frame, sound)? == .Queued && Sinks.push(b, frame, sound)? == .Queued
+            // A frame of the encoded size is not what this sink takes.
+            assert (try Sinks.push(b, frame[0..64 * 64 * 4], sound)) is .Err(.BadFrame { .. })
+            let (x, y) = (Sinks.log(a)?, Sinks.log(b)?)
+            assert x.contains("libx264") && x.contains("-s 128x72") && !x.contains("lanczos")
+            assert y.contains("libx265") && y.contains("-video_size 128x72") && y.contains("-s 64x64") && y.contains("pad=64:64:0:14")
+        }
+    }
+}

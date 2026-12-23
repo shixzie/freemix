@@ -1,0 +1,145 @@
+namespace freemix.live_sink
+
+priv layer DirectSpace(free: u64): Volume {
+    fn available(directory: str) -> Option<u64> { .Some(free) }
+}
+
+priv fn direct_movie(count: u64) -> Vec<u8> fails { freemix.record.DirectBreak } {
+    let format = freemix.record.DirectFormat {
+        width: 64, height: 48, avcc: [1, 66, 0xC0, 0x1E, 0xFF, 0xE1, 0, 4, 0x67, 66, 0xC0, 0x1E, 1, 0, 2, 0x68, 0xCE],
+    }
+    let (m, out) = freemix.record.DirectMuxer.start(format)?
+    for i in 0..count { out.push_bytes(m.video(i * 40, 0, true, [0, 0, 0, 1, 5])?) }
+    out.push_bytes(m.finish())
+    out
+}
+
+test "direct ingest: fragments are committed under managed names in memory and nothing is overwritten" {
+    provide { std.sys.MemFs, DirectSpace(8_000_000_000) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let movie = direct_movie(3)?
+        let f = DirectFile.new("/rec/cam.mp4", RecordPlan {})?
+        // Creating the value, or half a header, creates no file.
+        assert f.append(movie[0..20]) && !std.sys.Fs.exists("/rec/cam.mp4")?
+        assert f.append(movie[20..movie.len() - 3])
+        assert f.status().fragments == 2 && f.status().pictures == 2
+        assert f.append(movie[movie.len() - 3..])
+        f.close(.Stopped)
+        f.close(.Exited)
+        let s = f.status()
+        assert s.end == .Some(.Stopped) && s.complete && !s.tail_lost && s.fragments == 3 && s.outputs == ["/rec/cam.mp4"]
+        assert !f.append(movie)
+        let saved = std.sys.Fs.read("/rec/cam.mp4")?
+        assert saved[0..movie.len()] == movie[0..]
+        let scan = freemix.record.scan_fmp4(saved)
+        assert scan.error is .None && scan.boxes[scan.boxes.len() - 1].kind == "mfra"
+
+        let again = DirectFile.new("/rec/cam.mp4", RecordPlan {})?
+        assert !again.append(movie) && again.status().end == .Some(.Storage)
+        assert again.status().refusal is .Some(.Exists { .. })
+        assert std.sys.Fs.read("/rec/cam.mp4")? == saved
+    }
+}
+
+test "direct ingest: a refused stream keeps the fragments before it, and no space means no file" {
+    provide { std.sys.MemFs, DirectSpace(8_000_000_000) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        let movie = direct_movie(2)?
+        let f = DirectFile.new("/rec/a.mp4", RecordPlan {})?
+        assert f.append(movie) && !f.append(b"\0\0\0\x08free")
+        let s = f.status()
+        assert s.end == .Some(.Media { why: .Malformed }) && s.complete && s.pictures == 2
+        provide { DirectSpace(1000) } {
+            let full = DirectFile.new("/rec/b.mp4", RecordPlan {})?
+            assert !full.append(movie) && full.status().end == .Some(.Storage) && full.status().outputs.is_empty()
+            assert !std.sys.Fs.exists("/rec/b.mp4")?
+        }
+    }
+    for bad in ["cam.mp4", "/rec/cam.mkv", "/rec/"] { assert (try DirectFile.new(bad, RecordPlan {})).is_err() }
+}
+
+test "direct ingest: only plain caller addresses reach the copier and it gets no output path" {
+    let args = direct_args(DirectSource { url: "rtsps://camera.test/one", transport: .Tcp })?
+    let text = std.text.show(args)
+    assert text.contains("tls_verify") && text.contains("rtsp_transport") && args[args.len() - 1] == "pipe:1"
+    let copies = false
+    for i in 1..args.len() { if args[i - 1] == "-c" && args[i] == "copy" { copies = true } }
+    assert copies && !text.contains("file")
+    for url in ["file:///etc/passwd", "http://a.test/x.m3u8", "udp://239.0.0.1:5000", "rtsp:///x", "srt://a.test:1?mode=listener",
+        "rtmp://user@a.test/live", "rtsp://a.test/x#y", "rtsp://a.test/a b", "-i", ""] {
+        assert (try DirectSource { url: url.clone() }.check()).is_err()
+    }
+    assert (try DirectSource { url: "srt://a.test:9000", transport: .Udp }.check()).is_err()
+}
+
+/// Replays bytes as one child's stdout. It launches nothing.
+priv layer DirectChild(bytes: Vec<u8>, code: u8, hang: bool): freemix.process.Processes {
+    let at: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    let stopped: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+    fn start(_spec: freemix.process.ProcSpec) -> u64 fails { freemix.process.ProcError } { 7 }
+    fn read(_id: u64, _port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } {
+        let done = !hang || (stopped.with { mut s => s })
+        at.with { mut n =>
+            let count = std.num.min<u64>(100, bytes.len() - n)
+            if count == 0 { return if done { .Closed } else { .Blocked } }
+            for i in 0..count { into[i] = bytes[n + i] }
+            n += count
+            .Moved { bytes: count }
+        }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus fails { freemix.process.ProcError } {
+        let done = !hang || (stopped.with { mut s => s })
+        freemix.process.ProcStatus {
+            id, pid: 1, phase: if done { .Exited { exit: .Code { code } } } else { .Running },
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stop(_id: u64, _policy: freemix.process.StopPolicy) fails { freemix.process.ProcError } {
+        stopped.with { mut s => s = true }
+    }
+    fn write(_id: u64, _port: freemix.process.ProcPort, _bytes: [u8]) -> freemix.process.Transfer
+        fails { freemix.process.ProcError } { fail freemix.process.ProcError.WrongPort }
+    fn close(_id: u64, _port: freemix.process.ProcPort) fails { freemix.process.ProcError } {}
+    fn wait(_id: u64, _writes: bool, _timeout_ms: u64) -> freemix.process.ProcReady fails { freemix.process.ProcError } {
+        freemix.process.ProcReady {}
+    }
+    fn stderr(_id: u64) -> freemix.process.StderrTail fails { freemix.process.ProcError } {
+        freemix.process.StderrTail { bytes: [], dropped: 0 }
+    }
+    fn release(_id: u64) fails { freemix.process.ProcError } {}
+    fn abort(_id: u64) fails { freemix.process.ProcError } {}
+}
+
+priv fn direct_run(path: str, stop: bool) -> DirectStatus
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, Volume } fails { SinkError } {
+    let source = DirectSource { url: "rtsp://camera.test/one" }
+    let c = DirectCopy.start("ffmpeg", source, DirectFile.new(path, RecordPlan {})?)?
+    for i in 0..200 {
+        if !c.pump(2) { break }
+        if stop && i == 100 { c.stop() }
+    }
+    if c.pump(1) { c.abort(.Stalled) }
+    c.status()
+}
+
+test "direct ingest: a copier's exit, stop and failure are told apart and whole fragments survive" {
+    let movie = direct_movie(3)?
+    let torn = movie[0..movie.len() - 1].to_vec()
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Fixed, DirectSpace(8_000_000_000) } {
+        std.sys.Fs.make_dir_all("/rec")?
+        provide { DirectChild(movie.clone(), 0, false) } {
+            let s = direct_run("/rec/a.mp4", false)?
+            assert s.end == .Some(.SourceEnded) && s.complete && s.pictures == 3 && !s.tail_lost
+        }
+        provide { DirectChild(movie.clone(), 255, true) } {
+            let s = direct_run("/rec/b.mp4", true)?
+            assert s.end == .Some(.Stopped) && s.complete && s.pictures == 3
+        }
+        provide { DirectChild(torn, 1, false) } {
+            let s = direct_run("/rec/c.mp4", false)?
+            assert s.end == .Some(.Exited) && s.complete && s.pictures == 2 && s.tail_lost
+        }
+        assert std.sys.Fs.read("/rec/c.mp4")?.len() > 0
+    }
+}

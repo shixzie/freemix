@@ -142,6 +142,7 @@ pub fn check_key_fill(fill: SinkSpec, key: SinkSpec) fails { KeyFillError } {
     check_sink_spec(fill) catch { error => fail KeyFillError.InvalidPlane { plane: .Fill, error } }
     check_sink_spec(key) catch { error => fail KeyFillError.InvalidPlane { plane: .Key, error } }
     if fill.width != key.width || fill.height != key.height { kf_bad("fill and key must have one size")? }
+    if fill.picture != key.picture { kf_bad("fill and key must be encoded at one size")? }
     if fill.fps_num != key.fps_num || fill.fps_den != key.fps_den { kf_bad("fill and key must have one frame rate")? }
     // Another encoder or keyframe distance is another latency.
     if fill.encoder != key.encoder || fill.keyframe_s != key.keyframe_s || fill.queue_frames != key.queue_frames {

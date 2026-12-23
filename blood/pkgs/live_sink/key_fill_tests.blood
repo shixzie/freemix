@@ -120,7 +120,9 @@ test "key fill: specs that could drift apart, collide or differ in latency are r
     wav.target = .File { path: "/air/key.mp4", container: .Mp4, wav: .Some("/air/key.wav") }
     let managed = kf_spec("key")
     managed.recording = .Some(RecordPlan {})
-    for bad in [size, rate, queue, gop, coder, other, wav, managed, kf_spec("FILL")] {
+    let scaled = kf_spec("key")
+    scaled.picture = .Some(SinkPicture { width: 64, height: 64 })
+    for bad in [size, rate, queue, gop, coder, other, wav, managed, scaled, kf_spec("FILL")] {
         assert (try check_key_fill(kf_spec("fill"), bad)) is .Err(.InvalidPair { .. })
     }
     let odd = kf_spec("key")

@@ -1,0 +1,445 @@
+namespace freemixd_main
+
+// Direct recording of network inputs: the source's own compressed packets go
+// to a managed MP4 without decoding. Only launch options grant it.
+
+pub const DIRECT_HELP: str = "  --record-direct ID=FILE.mp4    store this network input's own H.264/H.265 and AAC packets\n                                without encoding (repeat up to 8; needs --native-media and\n                                --allow-network-input ID; opens its own connection to the source)\n  --record-direct-fallback-dir DIR\n                                existing directory on another volume\n"
+
+priv const DIRECT_MAX: u64 = 8
+/// Files one input may leave behind after interruptions.
+priv const DIRECT_MAX_TAKES: u64 = 99
+priv const DIRECT_RETRY_MS: u64 = 1_000
+priv const DIRECT_RETRY_MOST_MS: u64 = 30_000
+/// Beyond the child's own five seconds.
+priv const DIRECT_STOP_MS: u64 = 8_000
+/// Between attempts to end a child that outlives its file.
+priv const DIRECT_KILL_MS: u64 = 10_000
+/// 1 MiB for each input and pump.
+priv const DIRECT_ROUNDS: u64 = 16
+
+@derive(Eq)
+priv struct DirectGrant {
+    input: u64
+    path: str
+}
+
+/// Holds paths, so there is no Show and nothing here may be persisted,
+/// advertised or put in an error.
+@derive(Eq)
+priv struct DirectLaunch {
+    grants: Vec<DirectGrant> = []
+    fallback: Option<str> = .None
+}
+
+priv fn direct_refuse(message: str) fails { freemix.daemon_arguments.ArgError } {
+    fail freemix.daemon_arguments.ArgError { message: message.clone() }
+}
+
+priv fn is_direct_option(name: str) -> bool { name == "--record-direct" || name == "--record-direct-fallback-dir" }
+
+/// One `is_direct_option` with its value. The value is never repeated in an error.
+priv fn direct_option(mut launch: DirectLaunch, name: str, value: str) fails { freemix.daemon_arguments.ArgError } {
+    if name == "--record-direct-fallback-dir" {
+        if launch.fallback is .Some(_) || value.trim().is_empty() { direct_refuse("${name} needs one directory")? }
+        launch.fallback = .Some(value.clone())
+        return
+    }
+    let at = std.text.find(value, "=") ?? 0
+    if at == 0 || at + 1 == value.len() { direct_refuse("${name} needs INPUT=FILE.mp4")? }
+    let id = std.num.parse_u64(value[0..at]) ?? 0
+    if id == 0 || id > std.u32.MAX.to_u64() { direct_refuse("${name} needs a valid input number")? }
+    let path = value[at + 1..].clone()
+    if !path.ends_with(".mp4") { direct_refuse("${name} files must end in .mp4")? }
+    if (launch.grants.any { g => g.input == id }) { direct_refuse("input ${id} is already recorded directly")? }
+    if launch.grants.len() >= DIRECT_MAX { direct_refuse("${name} accepts up to ${DIRECT_MAX} inputs")? }
+    launch.grants.push(DirectGrant { input: id, path })
+}
+
+/// The recording grant never implies the permission to open the source.
+priv fn check_direct_launch(launch: DirectLaunch, native: Option<freemix.daemon_arguments.DaemonConfig>)
+    fails { freemix.daemon_arguments.ArgError } {
+    if launch.grants.is_empty() {
+        if launch.fallback is .Some(_) { direct_refuse("--record-direct-fallback-dir needs --record-direct")? }
+        return
+    }
+    let .Some(config) = native else {
+        fail freemix.daemon_arguments.ArgError { message: "--record-direct requires --native-media" }
+    }
+    for g in launch.grants {
+        if !config.network_inputs.contains(g.input) {
+            direct_refuse("recording input ${g.input} directly also requires --allow-network-input ${g.input}")?
+        }
+    }
+}
+
+priv struct DirectPlan {
+    source: IsoSource
+    from: freemix.live_sink.DirectSource
+    path: str
+    recording: freemix.live_sink.RecordPlan
+}
+
+@derive(Copy, Eq, Show)
+priv enum DirectPhase { Waiting, Recording, Draining, Ended }
+
+priv struct DirectRow {
+    plan: DirectPlan
+    phase: DirectPhase = .Waiting
+    /// The input's exact acquisition this take belongs to.
+    generation: Option<u64> = .None
+    /// The last change of ownership the worker applied to this row.
+    epoch: u64 = 0
+    /// The last acquisition whose recording ended for good.
+    refused: Option<u64> = .None
+    copy: Option<freemix.live_sink.DirectCopy> = .None
+    take: u64 = 0
+    failures: u64 = 0
+    retry_at: u64 = 0
+    deadline_ms: u64 = 0
+    kill_at: u64 = 0
+    files: u64 = 0
+    pictures: u64 = 0
+    whole: bool = true
+    last: Option<freemix.live_sink.DirectStatus> = .None
+    fault: Option<str> = .None
+}
+
+pub struct DirectDesk {
+    rows: Vec<DirectRow> = []
+    ffmpeg: str = "ffmpeg"
+    closed: bool = false
+}
+
+@derive(Eq, Show, std.Json)
+pub struct DirectReport {
+    pub input: u64
+    /// waiting, recording, draining, finished, failed or unresponsive.
+    pub state: str
+    /// Why the last file ended, as a fixed token. Never a path or address.
+    pub reason: Option<str> = .None
+    pub take: u64 = 0
+    pub files: u64 = 0
+    /// Pictures in finished files and in the current one.
+    pub pictures: u64 = 0
+    pub gaps: u64 = 0
+    pub bytes: u64 = 0
+    pub hevc: bool = false
+    pub sound: bool = false
+    pub backup: bool = false
+    pub complete: bool = true
+}
+
+/// The same limits as the decoder's own network inputs, and no pull that
+/// needs a secret on the child's command line.
+priv fn direct_source(id: freemix.types.InputId, net: freemix.model.NetworkStreamConfig)
+    -> freemix.live_sink.DirectSource fails { MediaError } {
+    if net.mode != .Caller || net.stream_key is .Some(_) || net.stream_id is .Some(_) || net.passphrase is .Some(_) {
+        fail input_error(id, "direct recording needs a public source in caller mode")
+    }
+    let rtsp = net.url.starts_with("rtsp")
+    let out = freemix.live_sink.DirectSource {
+        url: net.url.clone(),
+        transport: match net.transport {
+            .RtspTcp => .Tcp,
+            .RtspUdp => .Udp,
+            .Tcp => if rtsp { .Tcp } else { .Auto },
+            .Udp => if rtsp { .Udp } else { .Auto },
+            .Auto => .Auto,
+        },
+        stall_ms: if net.timeout_ms == 0 { 10_000 } else { net.timeout_ms.to_u64() },
+    }
+    out.check() catch { _ => fail input_error(id, "this source protocol cannot be recorded directly") }
+    out
+}
+
+/// Every rule that needs no filesystem. `launch` paths are real and absolute.
+priv fn plan_direct(
+    p: freemix.model.Project, config: freemix.daemon_arguments.DaemonConfig, launch: DirectLaunch, reserved: IsoReserved,
+) -> DirectDesk fails { MediaError } {
+    let desk = DirectDesk {}
+    let used: Vec<IsoPlace> = []
+    for grant in launch.grants {
+        let source = iso_source(p, config, grant.input, true)?
+        let id = source.input
+        let .NetworkStream { config: net } = source.kind else { fail input_error(id, "direct recording needs a network input") }
+        let from = direct_source(id, net)?
+        let place = iso_place(grant.path)
+        let dirs = [freemix.persistence.path_parent(grant.path)].to_vec()
+        if reserved.fallback is .Some(dir) { dirs.push(dir.clone()) }
+        for dir in dirs {
+            for part in std.text.split(dir, "/") {
+                if iso_fold(part).ends_with(".freemix") { fail input_error(id, "recordings must stay outside projects") }
+            }
+            for root in reserved.closed {
+                if iso_inside(dir, root) { fail input_error(id, "another output owns this directory") }
+            }
+            for other in reserved.places {
+                if other.dir == iso_fold(dir) && iso_names_meet(place.stem, other.stem) {
+                    fail input_error(id, "the filename could collide with another recording")
+                }
+            }
+        }
+        for other in used {
+            if iso_names_meet(place.stem, other.stem) { fail input_error(id, "two direct filenames could collide") }
+        }
+        used.push(move place)
+        let recording = freemix.live_sink.RecordPlan { fallback: reserved.fallback.clone(), minimum_free: SPACE_FLOOR }
+        let _ = freemix.live_sink.DirectFile.new(grant.path, recording) catch {
+            _ => fail input_error(id, "invalid direct filename or directories")
+        }
+        desk.rows.push(DirectRow { plan: DirectPlan { source: move source, from: move from, path: grant.path.clone(), recording: move recording } })
+    }
+    move desk
+}
+
+priv fn direct_resolved(launch: DirectLaunch, cwd: str) -> DirectLaunch needs { std.sys.Fs } fails { MediaError } {
+    let out = launch.clone()
+    for grant in mut out.grants { grant.path = iso_real_path(grant.path, cwd)? }
+    if launch.fallback is .Some(dir) { out.fallback = .Some(iso_real_dir(dir, cwd)?) }
+    move out
+}
+
+/// A copy has a child and a file even though it never queues a raw frame.
+/// Admission counts it against the same limit as every other output.
+priv fn direct_capacity(live: MediaState, count: u64) fails { MediaError } {
+    if count > freemix.live_sink.SINK_MAX.saturating_sub(encoder_count(live)) {
+        fail MediaError { message: "direct recording: output capacity exhausted" }
+    }
+}
+
+/// The other recording plans are final. Authorize every path (including
+/// backup names) and source before looking for any interrupted recordings.
+priv fn prepare_direct(live: MediaState, p: freemix.model.Project, options: DaemonRuntimeOptions)
+    -> DirectDesk needs { std.sys.Fs, std.sys.FsSys, std.sys.Stdio } fails { MediaError } {
+    if options.direct.grants.is_empty() { return DirectDesk {} }
+    let .Some(config) = options.native else { fail MediaError { message: "direct recording requires native media" } }
+    direct_capacity(live, options.direct.grants.len())?
+    let cwd = std.sys.cwd() catch { _ => fail MediaError { message: "direct recording needs a working directory" } }
+    let real = direct_resolved(options.direct, cwd)?
+    let other = iso_reserve(live.destinations, config, IsoLaunch { fallback: real.fallback.clone() }, cwd)?
+    let desk = plan_direct(p, config, real, reserved_outputs(live, move other))?
+    for row in desk.rows {
+        if real.fallback is .Some(dir) {
+            let id = row.plan.source.input
+            check_roots(freemix.persistence.path_parent(row.plan.path), dir, id.value) catch {
+                _ => fail input_error(id, "the recording directories must be distinct real directories")
+            }
+        }
+    }
+    recover_direct(real, cwd)?
+    let seen: Vec<str> = []
+    for row in desk.rows {
+        let id = row.plan.source.input
+        let path = row.plan.path
+        iso_new_path(path, mut seen, id)?
+        if real.fallback is .Some(dir) {
+            iso_new_path(std.path.join(dir, freemix.persistence.path_leaf(path)), mut seen, id)?
+        }
+    }
+    move desk
+}
+
+/// Repairs interrupted files. Run beside `recover_iso`, before
+/// `prepare_direct` refuses names that already exist. Prints counts only.
+priv fn recover_direct(launch: DirectLaunch, cwd: str) needs { std.sys.Fs, std.sys.Stdio } fails { MediaError } {
+    let grants: Vec<IsoGrant> = launch.grants.map { g => IsoGrant { input: g.input, path: g.path.clone() } }
+    recover_iso(IsoLaunch { grants: move grants, fallback: launch.fallback.clone() }, cwd)?
+}
+
+priv fn direct_reason(end: freemix.live_sink.DirectEnd) -> str {
+    match end {
+        .Stopped => "stopped",
+        .Revoked => "source_revoked",
+        .SourceEnded => "source_ended",
+        .Media { why } => why.token(),
+        .Storage => "storage",
+        .Stalled => "source_stalled",
+        .Exited => "source_lost",
+    }
+}
+
+/// The acquisition this grant covers now. The show is newer than a project
+/// made from it earlier, so an edit seen in either one ends the grant.
+priv fn direct_eligible(show: freemix.engine.ShowState, p: freemix.model.Project, source: IsoSource) -> Option<u64> {
+    let .Some(i) = show.input_index(source.input) else { return .None }
+    if show.inputs[i].saved_kind is .Some(kind) && kind != source.kind { return .None }
+    let .Some(feed) = iso_bound(show, p, source) else { return .None }
+    .Some(feed.generation)
+}
+
+/// Ends the old acquisition's file at its last whole fragment.
+priv fn direct_rebind(mut row: DirectRow, now: Option<u64>) needs { freemix.process.Processes, std.sys.Fs } {
+    if row.copy.take() is .Some(c) {
+        c.abort(.Revoked)
+        row.copy = .Some(move c)
+    }
+    row.generation = now
+    row.refused = .None
+    row.failures = 0
+    row.retry_at = 0
+}
+
+/// Applies the roster before `pump_direct`. Only the source named at launch
+/// is recorded: a replaced, closed or edited input ends its file at once, and
+/// reusing its ID grants nothing.
+priv fn bind_direct(mut desk: DirectDesk, show: freemix.engine.ShowState, p: freemix.model.Project)
+    needs { freemix.process.Processes, std.sys.Fs } {
+    for row in mut desk.rows {
+        let now = direct_eligible(show, p, row.plan.source)
+        if row.generation != now { direct_rebind(mut row, now) }
+    }
+}
+
+priv fn direct_start(mut row: DirectRow, ffmpeg: str)
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock } fails { freemix.live_sink.SinkError } {
+    let path = row.plan.path.clone()
+    if (try file_target(row.plan.path, false, row.take + 1)) is .Ok(.File { path: next, .. }) { path = next.clone() }
+    let file = freemix.live_sink.DirectFile.new(path, row.plan.recording)?
+    let c = freemix.live_sink.DirectCopy.start(ffmpeg, row.plan.from, move file)?
+    row.copy = .Some(move c)
+}
+
+/// Whether another file may follow. Storage and codec refusals would repeat.
+priv fn direct_again(end: freemix.live_sink.DirectEnd) -> bool {
+    match end {
+        .Stopped | .Storage => false,
+        .Media { why } => !(why is .Codec),
+        .Revoked | .SourceEnded | .Stalled | .Exited => true,
+    }
+}
+
+priv fn direct_settle(mut row: DirectRow, status: freemix.live_sink.DirectStatus, now_ms: u64) {
+    row.pictures += status.pictures
+    if status.fragments > 0 {
+        // Only a file that exists uses up its name.
+        row.take += 1
+        row.files += status.outputs.len()
+        row.failures = 0
+        if !status.complete { row.whole = false }
+    }
+    row.failures += 1
+    let end = status.end.clone() ?? .Exited
+    row.fault = .Some(direct_reason(end))
+    row.last = .Some(status.clone())
+    if direct_again(end) && row.take < DIRECT_MAX_TAKES {
+        let wait = DIRECT_RETRY_MS
+        for _ in 1..std.num.min<u64>(row.failures, 6) { wait = std.num.min<u64>(wait * 2, DIRECT_RETRY_MOST_MS) }
+        row.retry_at = now_ms.saturating_add(wait)
+        row.phase = .Waiting
+    } else {
+        row.refused = row.generation
+        row.phase = .Ended
+    }
+}
+
+/// Moves one input on by at most `rounds` reads. True while its child exists.
+priv fn pump_direct_row(mut row: DirectRow, ffmpeg: str, closed: bool, rounds: u64, now_ms: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume } {
+    if row.copy.take() is .Some(c) {
+        // Its file has ended but the system would not end the child. Each
+        // attempt may wait two seconds, so the other inputs come first.
+        let left = c.status().end is .Some(_)
+        if left && row.phase != .Draining && now_ms < row.kill_at {
+            row.copy = .Some(move c)
+            return true
+        }
+        let active = c.pump(rounds)
+        if active && row.phase == .Draining && now_ms >= row.deadline_ms {
+            c.abort(.Stopped)
+            active = false
+        }
+        let status = c.status()
+        if !active {
+            direct_settle(mut row, status, now_ms)
+            return false
+        }
+        if status.end is .Some(_) { row.kill_at = now_ms.saturating_add(DIRECT_KILL_MS) }
+        row.last = .Some(move status)
+        row.copy = .Some(move c)
+        return true
+    }
+    if closed {
+        row.phase = .Ended
+        return false
+    }
+    // A new acquisition of the granted source may try again.
+    if row.phase == .Ended && row.generation != row.refused && row.take < DIRECT_MAX_TAKES { row.phase = .Waiting }
+    if row.phase != .Waiting || row.generation is .None || now_ms < row.retry_at { return false }
+    if (try direct_start(mut row, ffmpeg)).is_err() {
+        row.fault = .Some("copier_start")
+        row.refused = row.generation
+        row.phase = .Ended
+        row.whole = false
+        return false
+    }
+    row.last = .None
+    row.phase = .Recording
+    true
+}
+
+/// Never waits for the network, but commits wait for the disk and a kill for
+/// the system, so only `direct_worker` may call this in the daemon. True
+/// while a child still has to be pumped to its end.
+priv fn pump_direct(mut desk: DirectDesk, now_ms: u64) -> bool
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Clock, std.sys.Fs, freemix.live_sink.Volume } {
+    let pending = false
+    let closed = desk.closed
+    let ffmpeg = desk.ffmpeg.clone()
+    for row in mut desk.rows {
+        if pump_direct_row(mut row, ffmpeg, closed, DIRECT_ROUNDS, now_ms) { pending = true }
+    }
+    pending
+}
+
+/// Shutdown. Keep calling `pump_direct` until it answers false.
+priv fn stop_direct(mut desk: DirectDesk, now_ms: u64) needs { freemix.process.Processes, std.sys.Fs } {
+    if desk.closed { return }
+    desk.closed = true
+    for row in mut desk.rows {
+        if row.copy.take() is .Some(c) {
+            c.stop()
+            row.copy = .Some(move c)
+            row.phase = .Draining
+            row.deadline_ms = now_ms.saturating_add(DIRECT_STOP_MS)
+        }
+    }
+}
+
+/// False if a file could not be finalized or its storage was refused. A
+/// source that comes and goes is not a failure of the recorder.
+priv fn direct_ok(desk: DirectDesk) -> bool {
+    for row in desk.rows {
+        if !row.whole { return false }
+        if row.last is .Some(s) && s.end == .Some(.Storage) { return false }
+    }
+    true
+}
+
+/// Safe for the HTTP status: numbers and fixed tokens.
+priv fn describe_direct(desk: DirectDesk) -> Vec<DirectReport> {
+    let out: Vec<DirectReport> = []
+    for row in desk.rows {
+        let r = DirectReport {
+            input: row.plan.source.input.value, take: row.take, files: row.files, pictures: row.pictures,
+            reason: row.fault.clone(), complete: row.whole, state: "waiting",
+        }
+        r.state = match row.phase {
+            .Waiting => "waiting",
+            .Recording => "recording",
+            .Draining => "draining",
+            .Ended => if row.whole && row.files > 0 { "finished" } else { "failed" },
+        }
+        if row.last is .Some(s) {
+            if s.end is .None { r.pictures += s.pictures }
+            r.gaps = s.gaps
+            r.bytes = s.bytes
+            r.backup = s.backup
+            if s.codecs is .Some(c) {
+                r.hevc = c.hevc
+                r.sound = c.sound
+            }
+        }
+        out.push(move r)
+    }
+    move out
+}

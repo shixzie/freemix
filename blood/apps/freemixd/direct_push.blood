@@ -1,0 +1,127 @@
+namespace freemixd_main
+
+/// Records one accepted RTMP publisher without a child process or a second
+/// connection. The owner of the session passes each of its events in order
+/// and names the input acquisition it feeds. It opens no socket itself, and
+/// commits wait for the disk, so call it away from the frame tick.
+pub struct DirectPush {
+    ticket: InputTicket
+    path: str
+    recording: freemix.live_sink.RecordPlan
+    packets: freemix.network.RtmpDirect = freemix.network.RtmpDirect {}
+    muxer: Option<freemix.record.DirectMuxer> = .None
+    file: Option<freemix.live_sink.DirectFile> = .None
+    take: u64 = 0
+    ended: bool = false
+    pub last: Option<freemix.live_sink.DirectStatus> = .None
+}
+
+/// `path` and the fallback directory are launch grants for exactly `ticket`.
+pub fn DirectPush.new(ticket: InputTicket, path: str, recording: freemix.live_sink.RecordPlan)
+    -> DirectPush fails { freemix.live_sink.SinkError } {
+    let _ = freemix.live_sink.DirectFile.new(path, recording)?
+    DirectPush { ticket, path: path.clone(), recording: recording.clone() }
+}
+
+/// Writes the unfinished group and finalizes the file.
+priv fn push_close(mut d: DirectPush, end: freemix.live_sink.DirectEnd) needs { std.sys.Fs, freemix.live_sink.Volume } {
+    let tail: Vec<u8> = []
+    if d.muxer.take() is .Some(m) { tail = m.finish() }
+    if d.file.take() is .Some(f) {
+        if !tail.is_empty() { let _ = f.append(tail) }
+        f.close(end)
+        d.last = .Some(f.status())
+    }
+}
+
+priv fn push_open(mut d: DirectPush, format: freemix.network.RtmpDirectFormat)
+    needs { std.sys.Fs, freemix.live_sink.Volume } fails { freemix.live_sink.DirectEnd } {
+    push_close(mut d, .SourceEnded)
+    if d.take >= DIRECT_MAX_TAKES { fail freemix.live_sink.DirectEnd.Storage }
+    let layout = freemix.record.DirectFormat { width: format.width, height: format.height, avcc: format.avcc.clone() }
+    if format.sound is .Some(s) {
+        layout.sound = .Some(freemix.record.DirectSound { rate: s.rate, channels: s.channels, config: s.config.clone() })
+    }
+    let (m, init) = freemix.record.DirectMuxer.start(layout) catch { why => fail freemix.live_sink.DirectEnd.Media { why } }
+    d.take += 1
+    let path = d.path.clone()
+    if (try file_target(d.path, false, d.take)) is .Ok(.File { path: next, .. }) { path = next.clone() }
+    let f = freemix.live_sink.DirectFile.new(path, d.recording) catch { _ => fail freemix.live_sink.DirectEnd.Storage }
+    let _ = f.append(init)
+    d.muxer = .Some(move m)
+    d.file = .Some(move f)
+    push_check(d)?
+}
+
+/// A file that ended by itself ends this recording for its reason.
+priv fn push_check(d: DirectPush) fails { freemix.live_sink.DirectEnd } {
+    if d.file is .Some(f) && f.status().end is .Some(end) { fail end.clone() }
+}
+
+priv fn push_packet(mut d: DirectPush, item: freemix.network.RtmpDirectMedia)
+    needs { std.sys.Fs, freemix.live_sink.Volume } fails { freemix.live_sink.DirectEnd } {
+    if item is .Format { format } {
+        push_open(mut d, format)?
+        return
+    }
+    if item is .Ended { fail freemix.live_sink.DirectEnd.SourceEnded }
+    let .Some(m) = d.muxer.take() else { return }
+    let done: Result<Vec<u8>, freemix.record.DirectBreak> = match item {
+        .Video { dts_ms, composition_ms, sync, data } => (try m.video(dts_ms, composition_ms, sync, data)),
+        .Audio { dts_ms, data } => (try push_sound(mut m, dts_ms, data)),
+        _ => .Ok([]),
+    }
+    d.muxer = .Some(move m)
+    match done {
+        .Err(why) => fail freemix.live_sink.DirectEnd.Media { why },
+        .Ok(bytes) => {
+            if bytes.is_empty() { return }
+            if d.file.take() is .Some(f) {
+                let _ = f.append(bytes)
+                d.file = .Some(move f)
+            }
+        }
+    }
+    push_check(d)?
+}
+
+priv fn push_sound(mut m: freemix.record.DirectMuxer, dts_ms: u64, data: [u8]) -> Vec<u8> fails { freemix.record.DirectBreak } {
+    m.audio(dts_ms, data)?
+    []
+}
+
+/// False once this recording is over; `last` then says why. A replaced or
+/// closed input is refused before its packet is looked at. After a broken
+/// clock the next key frame starts a new numbered file.
+pub fn DirectPush.accept(mut d: DirectPush, show: freemix.engine.ShowState, event: freemix.network.RtmpIngestEvent) -> bool
+    needs { std.sys.Fs, freemix.live_sink.Volume } {
+    if d.ended { return false }
+    if !owns_input(show, d.ticket) {
+        d.finish(.Revoked)
+        return false
+    }
+    let items = d.packets.accept(event) catch {
+        _ => {
+            d.finish(.Media { why: .Codec })
+            return false
+        }
+    }
+    for item in items {
+        if (try push_packet(mut d, item)) is .Err(end) {
+            let again = direct_again(end) && !(end is .SourceEnded)
+            push_close(mut d, end)
+            if !again {
+                d.ended = true
+                return false
+            }
+            d.packets.restart()
+        }
+    }
+    true
+}
+
+pub fn DirectPush.finish(mut d: DirectPush, end: freemix.live_sink.DirectEnd) needs { std.sys.Fs, freemix.live_sink.Volume } {
+    if d.ended { return }
+    d.ended = true
+    push_close(mut d, end)
+}

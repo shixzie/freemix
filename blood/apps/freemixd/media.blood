@@ -82,6 +82,7 @@ pub struct MediaState {
     delivery: Delivery = Delivery {}
     disk: DiskWatch = DiskWatch {}
     iso: IsoDesk = IsoDesk {}
+    direct: DirectWatch = DirectWatch {}
     key_fill: KeyFillDesk = KeyFillDesk {}
     virtual_cameras: VirtualDesk = VirtualDesk {}
     replay: Option<freemix.live_replay.ReplaySession> = .None

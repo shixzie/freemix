@@ -1,0 +1,342 @@
+namespace freemix.live_replay
+
+// The quad monitor's mailbox. One monitor worker watches a deck; the disk
+// worker then keeps the newest set of angle pictures there, all of one moment
+// in store time. Nothing is read for a deck that nobody watches.
+//
+// A generation names one uninterrupted view: it changes with the chosen
+// angles, when a watcher leaves and when a deck has nothing more to show. A
+// picture of an older generation must not be shown.
+
+pub const QUAD_VIEW_TILES: u64 = 4
+
+/// What the angles are taken from.
+@derive(Copy, Eq, Show, std.Json)
+pub enum QuadMode {
+    /// The deck's own position. Recorded live angles while it is live or empty.
+    Follow
+    /// The newest moment every recorded camera still delivering has.
+    Live
+    /// The cued event, also while the deck shows live.
+    Recorded
+}
+
+@derive(Eq, Show)
+pub struct QuadChoice {
+    pub mode: QuadMode = .Follow
+    /// Up to eight cameras in reading order. Empty shows the first four there are, and the deck's angle always.
+    pub angles: Vec<freemix.replay.CameraId> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum QuadRefusal { Off, TooManyAngles, RepeatedAngle, NotGranted, BadSize }
+
+/// Why an angle has no picture.
+@derive(Copy, Eq, Show)
+pub enum QuadGap {
+    /// Not recorded now, or not an angle of the event.
+    NotRecorded
+    /// Nothing is stored for this moment, or no longer.
+    NoMedia
+    /// The camera stopped delivering frames.
+    Late
+    /// Its frame could not be read back.
+    Damaged
+}
+
+pub struct QuadAngle {
+    pub camera: freemix.replay.CameraId
+    /// Store time of the frame that is or would be shown.
+    pub at_ns: Option<i64> = .None
+    pub gap: Option<QuadGap> = .None
+    pub picture: Option<freemix.live_video.QuadPicture> = .None
+}
+
+/// Every angle at one moment.
+pub struct QuadSet {
+    pub deck: freemix.replay.ReplayChannelId
+    pub generation: u64
+    pub sequence: u64
+    pub live: bool
+    pub event: Option<freemix.replay.EventId>
+    pub target_ns: i64
+    pub selected: freemix.replay.CameraId
+    /// Between the oldest and the newest frame shown.
+    pub skew_ns: u64
+    /// All shown frames are of the same recorded frame time.
+    pub in_sync: bool
+    pub angles: Vec<QuadAngle>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum QuadState { Off, Waiting, NothingCued, NoCameras, Showing }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct QuadReport {
+    pub state: QuadState = .Off
+    pub live: bool = false
+    pub sequence: u64 = 0
+    pub in_sync: bool = false
+    pub skew_ns: u64 = 0
+    /// Angles without a picture in the last set.
+    pub missing: u64 = 0
+    pub failed_reads: u64 = 0
+    /// Sets that a newer one replaced before the monitor worker took them.
+    pub replaced: u64 = 0
+    pub cached_pictures: u64 = 0
+    pub cached_bytes: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct QuadConfig {
+    /// The launch grants, `LiveReplayConfig.store.cameras`.
+    pub cameras: Vec<freemix.replay.CameraId>
+    /// Shortest time between two sets of a deck. A slow disk stretches it.
+    pub refresh_ns: u64 = 100_000_000
+    /// How long a watcher may stay silent.
+    pub lease_ns: u64 = 2_000_000_000
+    /// Angle pictures kept for a paused or repeated position, for both decks.
+    pub cache_bytes: u64 = 67_108_864
+}
+
+/// What the disk worker has to produce for one deck.
+@derive(Eq, Show)
+pub struct QuadWish {
+    pub generation: u64
+    pub choice: QuadChoice
+    pub width: u64
+    pub height: u64
+    pub refresh_ns: u64
+    pub cache_bytes: u64
+}
+
+pub enum QuadWake {
+    Set(QuadSet)
+    /// A size was asked for or a watcher left.
+    Nudged
+    Closed
+}
+
+/// The monitor's side. Only `next` waits.
+pub shareable service QuadDesk default QuadDesk.Off {
+    fn choose(deck: freemix.replay.ReplayChannelId, choice: QuadChoice) -> Option<QuadRefusal>
+    /// What a deck's view was last set to, for everyone who watches it.
+    fn choice(deck: freemix.replay.ReplayChannelId) -> QuadChoice
+    /// The cameras that may be chosen.
+    fn cameras() -> Vec<freemix.replay.CameraId>
+    /// Asks for sets of this size and renews the lease.
+    fn watch(deck: freemix.replay.ReplayChannelId, width: u64, height: u64, now_ns: u64) -> Option<QuadRefusal>
+    /// Nothing once the lease ran out.
+    fn generation(deck: freemix.replay.ReplayChannelId, now_ns: u64) -> Option<u64>
+    /// Blocks until there is a set or a nudge. For one worker.
+    fn next() -> QuadWake
+    fn nudge()
+    fn report(deck: freemix.replay.ReplayChannelId) -> QuadReport
+    fn close()
+}
+
+/// The disk worker's side of the same layer.
+pub shareable service QuadFeed default QuadFeed.Off {
+    /// Ends a lease that ran out.
+    fn wanted(deck: freemix.replay.ReplayChannelId, now_ns: u64) -> Option<QuadWish>
+    /// False for a set nobody may see any more.
+    fn publish(move set: QuadSet) -> bool
+    fn note(deck: freemix.replay.ReplayChannelId, report: QuadReport)
+}
+
+pub layer QuadDesk.Off: QuadDesk {
+    fn choose(deck: freemix.replay.ReplayChannelId, choice: QuadChoice) -> Option<QuadRefusal> { .Some(.Off) }
+    fn choice(deck: freemix.replay.ReplayChannelId) -> QuadChoice { QuadChoice {} }
+    fn cameras() -> Vec<freemix.replay.CameraId> { [] }
+    fn watch(deck: freemix.replay.ReplayChannelId, width: u64, height: u64, now_ns: u64) -> Option<QuadRefusal> { .Some(.Off) }
+    fn generation(deck: freemix.replay.ReplayChannelId, now_ns: u64) -> Option<u64> { .None }
+    fn next() -> QuadWake { .Closed }
+    fn nudge() {}
+    fn report(deck: freemix.replay.ReplayChannelId) -> QuadReport { QuadReport {} }
+    fn close() {}
+}
+
+pub layer QuadFeed.Off: QuadFeed {
+    fn wanted(deck: freemix.replay.ReplayChannelId, now_ns: u64) -> Option<QuadWish> { .None }
+    fn publish(move set: QuadSet) -> bool { false }
+    fn note(deck: freemix.replay.ReplayChannelId, report: QuadReport) {}
+}
+
+priv struct QuadSlot {
+    choice: QuadChoice = QuadChoice {}
+    generation: u64 = 1
+    watched: bool = false
+    width: u64 = 0
+    height: u64 = 0
+    until_ns: u64 = 0
+    ready: Option<QuadSet> = .None
+    replaced: u64 = 0
+    report: QuadReport = QuadReport {}
+}
+
+priv struct QuadSlots {
+    decks: Vec<QuadSlot>
+    nudged: bool = false
+    closed: bool = false
+}
+
+/// Ends what the slot shows. Its last set is freed here.
+priv fn quad_retire(mut slot: QuadSlot) {
+    slot.generation += 1
+    slot.ready = .None
+}
+
+priv fn quad_leave(mut slot: QuadSlot) {
+    quad_retire(mut slot)
+    slot.watched = false
+    slot.report.state = .Off
+}
+
+priv fn quad_choose(mut slot: QuadSlot, grants: Vec<freemix.replay.CameraId>, choice: QuadChoice) -> Option<QuadRefusal> {
+    if choice.angles.len() > freemix.live_video.QUAD_MAX_TILES { return .Some(.TooManyAngles) }
+    for i in 0..choice.angles.len() {
+        if !grants.contains(choice.angles[i]) { return .Some(.NotGranted) }
+        for j in 0..i { if choice.angles[i] == choice.angles[j] { return .Some(.RepeatedAngle) } }
+    }
+    if slot.choice == choice { return .None }
+    slot.choice = choice.clone()
+    quad_retire(mut slot)
+    .None
+}
+
+priv fn quad_offer(mut slot: QuadSlot, move set: QuadSet) -> bool {
+    if !slot.watched || slot.generation != set.generation { return false }
+    if slot.ready is .Some(_) { slot.replaced += 1 }
+    slot.ready = .Some(move set)
+    true
+}
+
+priv fn quad_note(mut slot: QuadSlot, report: QuadReport) {
+    if !slot.watched { return }
+    // Nothing is cued or recorded any more, so the last picture is over too.
+    if slot.report.state == .Showing && report.state != .Showing { quad_retire(mut slot) }
+    slot.report = report
+    slot.report.replaced = slot.replaced
+}
+
+priv fn quad_pick(mut s: QuadSlots) -> Option<QuadWake> {
+    if s.closed { return .Some(.Closed) }
+    for i in 0..s.decks.len() {
+        if std.mem.take(mut s.decks[i].ready) is .Some(set) { return .Some(.Set(move set)) }
+    }
+    if s.nudged {
+        s.nudged = false
+        return .Some(.Nudged)
+    }
+    .None
+}
+
+priv fn quad_slots() -> std.sync.Mutex<QuadSlots> {
+    std.sync.Mutex.new(QuadSlots { decks: [QuadSlot {}, QuadSlot {}] })
+}
+priv fn quad_wake() -> std.sync.Channel<u8> { std.sync.Channel.new<u8>(1) }
+priv fn release_quad_wake(move wake: std.sync.Channel<u8>) { std.sync.Channel.release(move wake) }
+
+pub layer QuadDesk.Live(move settings: QuadConfig): QuadDesk, QuadFeed {
+    let slots: std.sync.Mutex<QuadSlots> = quad_slots()
+    let wake: std.sync.Channel<u8> = quad_wake()
+    defer release_quad_wake(move wake)
+
+    fn choose(deck: freemix.replay.ReplayChannelId, choice: QuadChoice) -> Option<QuadRefusal> {
+        slots.with { mut s =>
+            if s.closed { Option<QuadRefusal>.Some(.Off) }
+            else { quad_choose(mut s.decks[deck.index()], settings.cameras, choice) }
+        }
+    }
+
+    fn choice(deck: freemix.replay.ReplayChannelId) -> QuadChoice { slots.with { s => s.decks[deck.index()].choice.clone() } }
+
+    fn cameras() -> Vec<freemix.replay.CameraId> { settings.cameras.clone() }
+
+    fn watch(deck: freemix.replay.ReplayChannelId, width: u64, height: u64, now_ns: u64) -> Option<QuadRefusal> {
+        if !freemix.live_video.quad_size_valid(width, height) { return .Some(.BadSize) }
+        slots.with { mut s =>
+            let i = deck.index()
+            if s.closed { Option<QuadRefusal>.Some(.Off) } else {
+                // A lapse the disk worker has not noticed yet ends the old view all the same.
+                if s.decks[i].watched && now_ns >= s.decks[i].until_ns { quad_leave(mut s.decks[i]) }
+                if !s.decks[i].watched { s.decks[i].report = QuadReport { state: .Waiting } }
+                s.decks[i].watched = true
+                s.decks[i].width = width
+                s.decks[i].height = height
+                s.decks[i].until_ns = now_ns.saturating_add(settings.lease_ns)
+                .None
+            }
+        }
+    }
+
+    fn generation(deck: freemix.replay.ReplayChannelId, now_ns: u64) -> Option<u64> {
+        slots.with { s =>
+            let i = deck.index()
+            if s.closed || !s.decks[i].watched || now_ns >= s.decks[i].until_ns { Option<u64>.None }
+            else { .Some(s.decks[i].generation) }
+        }
+    }
+
+    fn next() -> QuadWake {
+        while (try wake.recv()).is_ok() {
+            let got = slots.with { mut s => quad_pick(mut s) }
+            let .Some(item) = got else { continue }
+            // The other deck may have a set too; an empty look costs nothing.
+            let _ = wake.try_send(1)
+            return move item
+        }
+        .Closed
+    }
+
+    fn nudge() {
+        slots.with { mut s => { s.nudged = true } }
+        let _ = wake.try_send(1)
+    }
+
+    fn report(deck: freemix.replay.ReplayChannelId) -> QuadReport { slots.with { s => s.decks[deck.index()].report } }
+
+    fn close() {
+        slots.with { mut s =>
+            s.closed = true
+            for i in 0..s.decks.len() { quad_leave(mut s.decks[i]) }
+        }
+        std.sync.Channel.close(wake)
+    }
+
+    fn wanted(deck: freemix.replay.ReplayChannelId, now_ns: u64) -> Option<QuadWish> {
+        let i = deck.index()
+        let lapsed = slots.with { mut s =>
+            let over = s.decks[i].watched && now_ns >= s.decks[i].until_ns
+            if over {
+                quad_leave(mut s.decks[i])
+                s.nudged = true
+            }
+            over
+        }
+        // The monitor worker frees its pictures of this deck.
+        if lapsed { let _ = wake.try_send(1) }
+        slots.with { s =>
+            if s.closed || !s.decks[i].watched { Option<QuadWish>.None } else {
+                .Some(QuadWish {
+                    generation: s.decks[i].generation, choice: s.decks[i].choice.clone(),
+                    width: s.decks[i].width, height: s.decks[i].height,
+                    refresh_ns: settings.refresh_ns, cache_bytes: settings.cache_bytes,
+                })
+            }
+        }
+    }
+
+    fn publish(move set: QuadSet) -> bool {
+        let taken = slots.with { mut s =>
+            let i = set.deck.index()
+            !s.closed && quad_offer(mut s.decks[i], move set)
+        }
+        if taken { let _ = wake.try_send(1) }
+        taken
+    }
+
+    fn note(deck: freemix.replay.ReplayChannelId, report: QuadReport) {
+        slots.with { mut s => quad_note(mut s.decks[deck.index()], report) }
+    }
+}

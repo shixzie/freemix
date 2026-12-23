@@ -1,0 +1,269 @@
+namespace freemix.network
+
+// Turns the media of an accepted RTMP publisher into packets for direct
+// recording. It decodes no pictures: it checks that H.264 and AAC-LC can be
+// copied safely, unwraps timestamps and marks real key frames.
+
+/// How long to look for sound before recording a stream without it.
+pub const RTMP_DIRECT_SOUND_WAIT_MS: u64 = 2_000
+priv const RTMP_DIRECT_WRAP: u64 = 4_294_967_296
+priv const RTMP_DIRECT_MAX_SPS: u64 = 1024
+
+@derive(Eq, Show)
+pub struct RtmpDirectSound {
+    pub rate: u64
+    pub channels: u64
+    /// AudioSpecificConfig.
+    pub config: Vec<u8>
+}
+
+@derive(Eq, Show)
+pub struct RtmpDirectFormat {
+    pub width: u64
+    pub height: u64
+    /// AVCDecoderConfigurationRecord with four-byte NAL lengths.
+    pub avcc: Vec<u8>
+    pub sound: Option<RtmpDirectSound> = .None
+}
+
+@derive(Eq, Show)
+pub enum RtmpDirectMedia {
+    /// Always followed by a key frame. A second one means the packets no
+    /// longer fit the earlier description and need a new file.
+    Format { format: RtmpDirectFormat }
+    Video { dts_ms: u64, composition_ms: i64, sync: bool, data: Vec<u8> }
+    Audio { dts_ms: u64, data: Vec<u8> }
+    Ended
+}
+
+@derive(Copy, Eq, Show)
+pub enum RtmpDirectError {
+    /// Not 8-bit 4:2:0 H.264 Baseline, Main or High.
+    Picture
+    /// Not AAC-LC at 48 kHz or less.
+    Sound
+    /// Parameter sets inside a picture differ from the announced ones.
+    ParameterSets
+}
+
+@derive(Copy, Eq, Show)
+pub struct RtmpPictureSize { pub width: u64, pub height: u64 }
+
+priv fn rtmp_bits_skip_se(data: [u8], mut at: u64) fails { RtmpMediaError } { let _ = rtmp_bits_ue(data, mut at)? }
+
+priv fn rtmp_bits_se(data: [u8], mut at: u64) -> i64 fails { RtmpMediaError } {
+    let n = rtmp_bits_ue(data, mut at)?
+    if n % 2 == 1 { ((n + 1) / 2).to_i64() } else { 0 - (n / 2).to_i64() }
+}
+
+priv fn rtmp_skip_scaling(data: [u8], mut at: u64, size: u64) fails { RtmpMediaError } {
+    let last = 8i64
+    let next = 8i64
+    for _ in 0..size {
+        if next != 0 {
+            next = (last + rtmp_bits_se(data, mut at)? + 256) % 256
+            if next < 0 { fail RtmpMediaError.InvalidParameterSet }
+        }
+        if next != 0 { last = next }
+    }
+}
+
+/// The cropped size of an 8-bit 4:2:0 picture. Other formats are refused.
+pub fn rtmp_avc_size(sps: [u8]) -> RtmpPictureSize fails { RtmpMediaError } {
+    if sps.len() < 5 || sps.len() > RTMP_DIRECT_MAX_SPS || sps[0] & 0x1F != 7 { fail RtmpMediaError.InvalidParameterSet }
+    let raw: Vec<u8> = []
+    let zeros: u64 = 0
+    for i in 4..sps.len() {
+        if zeros >= 2 && sps[i] == 3 {
+            zeros = 0
+            continue
+        }
+        zeros = if sps[i] == 0 { zeros + 1 } else { 0 }
+        raw.push_byte(sps[i])
+    }
+    let at: u64 = 0
+    let _ = rtmp_bits_ue(raw, mut at)?
+    if rtmp_avc_is_high(sps[1]) {
+        let format = rtmp_bits_ue(raw, mut at)?
+        let luma = rtmp_bits_ue(raw, mut at)?
+        let chroma = rtmp_bits_ue(raw, mut at)?
+        if format != 1 || luma != 0 || chroma != 0 { fail RtmpMediaError.InvalidParameterSet }
+        let _ = rtmp_bits_take(raw, mut at)?
+        if rtmp_bits_take(raw, mut at)? == 1 {
+            for i in 0..8 {
+                if rtmp_bits_take(raw, mut at)? == 1 { rtmp_skip_scaling(raw, mut at, if i < 6 { 16 } else { 64 })? }
+            }
+        }
+    }
+    let _ = rtmp_bits_ue(raw, mut at)?
+    let order = rtmp_bits_ue(raw, mut at)?
+    if order > 2 { fail RtmpMediaError.InvalidParameterSet }
+    if order == 0 { let _ = rtmp_bits_ue(raw, mut at)? }
+    if order == 1 {
+        let _ = rtmp_bits_take(raw, mut at)?
+        rtmp_bits_skip_se(raw, mut at)?
+        rtmp_bits_skip_se(raw, mut at)?
+        let cycle = rtmp_bits_ue(raw, mut at)?
+        if cycle > 255 { fail RtmpMediaError.InvalidParameterSet }
+        for _ in 0..cycle { rtmp_bits_skip_se(raw, mut at)? }
+    }
+    let _ = rtmp_bits_ue(raw, mut at)?
+    let _ = rtmp_bits_take(raw, mut at)?
+    let columns = rtmp_bits_ue(raw, mut at)? + 1
+    let rows = rtmp_bits_ue(raw, mut at)? + 1
+    if columns > 512 || rows > 512 { fail RtmpMediaError.InvalidParameterSet }
+    // Interlaced streams count rows in fields.
+    let fields = 2 - rtmp_bits_take(raw, mut at)?
+    if fields == 2 { let _ = rtmp_bits_take(raw, mut at)? }
+    let _ = rtmp_bits_take(raw, mut at)?
+    let width = columns * 16
+    let height = rows * 16 * fields
+    if rtmp_bits_take(raw, mut at)? == 1 {
+        let left = rtmp_bits_ue(raw, mut at)?
+        let right = rtmp_bits_ue(raw, mut at)?
+        let top = rtmp_bits_ue(raw, mut at)?
+        let bottom = rtmp_bits_ue(raw, mut at)?
+        let x = (left + right) * 2
+        let y = (top + bottom) * 2 * fields
+        if x >= width || y >= height { fail RtmpMediaError.InvalidParameterSet }
+        width -= x
+        height -= y
+    }
+    RtmpPictureSize { width, height }
+}
+
+/// One publishing session. It holds only the two decoder configurations.
+pub struct RtmpDirect {
+    clock: Option<u64> = .None
+    first: Option<u64> = .None
+    picture: Option<RtmpAvcConfig> = .None
+    size: RtmpPictureSize = RtmpPictureSize { width: 0, height: 0 }
+    sound: Option<RtmpAacConfig> = .None
+    running: bool = false
+    /// Packets that came before a usable key frame.
+    pub skipped: u64 = 0
+}
+
+/// Describes the stream again at the next key frame, for a new file.
+pub fn RtmpDirect.restart(mut d: RtmpDirect) { d.running = false }
+
+/// RTMP stamps wrap after 49 days. The nearest value to the last one is meant.
+priv fn rtmp_direct_time(mut d: RtmpDirect, stamp: u32) -> u64 {
+    let ts = stamp.to_u64()
+    let now = RTMP_DIRECT_WRAP + ts
+    if d.clock is .Some(last) {
+        let ahead = (ts + RTMP_DIRECT_WRAP - last % RTMP_DIRECT_WRAP) % RTMP_DIRECT_WRAP
+        now = if ahead < RTMP_DIRECT_WRAP / 2 { last + ahead } else { last.saturating_sub(RTMP_DIRECT_WRAP - ahead) }
+    }
+    d.clock = .Some(now)
+    if d.first is .None { d.first = .Some(now) }
+    now
+}
+
+priv fn rtmp_direct_rate(index: u8) -> u64 {
+    let rates: Vec<u64> = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350]
+    if index.to_u64() < rates.len() { rates[index.to_u64()] } else { 0 }
+}
+
+priv fn rtmp_direct_sound(c: RtmpAacConfig) -> RtmpDirectSound fails { RtmpDirectError } {
+    let rate = rtmp_direct_rate(c.sample_rate_index)
+    if c.object_type != 2 || rate == 0 || rate > 48_000 { fail RtmpDirectError.Sound }
+    let channels: u64 = if c.channel_configuration == 7 { 8 } else { c.channel_configuration.to_u64() }
+    RtmpDirectSound { rate, channels, config: c.encode() }
+}
+
+/// Whether an access unit holds an IDR slice. The container's own key frame
+/// flag also covers recovery points, which cannot start a file. The lengths
+/// were checked when the packet was decoded.
+priv fn rtmp_direct_idr(data: [u8], config: RtmpAvcConfig) -> bool fails { RtmpDirectError } {
+    let at: u64 = 0
+    let found = false
+    while at + 4 < data.len() {
+        let length = rtmp_chunk_read_u32(data, at).to_u64()
+        let start = at + 4
+        if length == 0 || length > data.len() - start { fail RtmpDirectError.Picture }
+        let nal = data[start..start + length]
+        let kind = nal[0] & 0x1F
+        if kind == 5 { found = true }
+        if kind == 7 && !(config.sps.any { s => std.bytes.eq(s, nal) }) { fail RtmpDirectError.ParameterSets }
+        if kind == 8 && !(config.pps.any { s => std.bytes.eq(s, nal) }) { fail RtmpDirectError.ParameterSets }
+        at = start + length
+    }
+    found
+}
+
+priv fn rtmp_direct_format(d: RtmpDirect, config: RtmpAvcConfig) -> RtmpDirectFormat fails { RtmpDirectError } {
+    let avcc = config.encode() catch { _ => fail RtmpDirectError.Picture }
+    let out = RtmpDirectFormat { width: d.size.width, height: d.size.height, avcc }
+    if d.sound is .Some(c) { out.sound = .Some(rtmp_direct_sound(c)?) }
+    out
+}
+
+/// Packets of one session event, in order. An error means that this stream
+/// cannot be copied; the session itself can go on.
+pub fn RtmpDirect.accept(mut d: RtmpDirect, event: RtmpIngestEvent) -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
+    match event {
+        .Video { timestamp, packet } => {
+            let now = rtmp_direct_time(mut d, timestamp)
+            match packet {
+                .SequenceHeader { config } => {
+                    // Encoders repeat an unchanged header.
+                    if d.picture == .Some(config.clone()) { return [] }
+                    let profile = config.sps[0][1]
+                    if profile != 66 && profile != 77 && profile != 100 { fail RtmpDirectError.Picture }
+                    d.size = rtmp_avc_size(config.sps[0]) catch { _ => fail RtmpDirectError.Picture }
+                    d.picture = .Some(config.clone())
+                    d.running = false
+                    []
+                }
+                .Nalus { composition_ms, data, .. } => rtmp_direct_picture(mut d, now, composition_ms, data)?,
+                .EndOfSequence => [],
+            }
+        }
+        .Audio { timestamp, packet } => {
+            let now = rtmp_direct_time(mut d, timestamp)
+            match packet {
+                .SequenceHeader { config } => {
+                    if d.sound == .Some(config) { return [] }
+                    let _ = rtmp_direct_sound(config)?
+                    d.sound = .Some(config)
+                    d.running = false
+                    []
+                }
+                .Raw { data } => {
+                    if !d.running || d.sound is .None {
+                        d.skipped += 1
+                        return []
+                    }
+                    [.Audio { dts_ms: now, data: data.clone() }]
+                }
+            }
+        }
+        .Ended => {
+            d.running = false
+            [.Ended]
+        }
+        _ => [],
+    }
+}
+
+priv fn rtmp_direct_picture(mut d: RtmpDirect, now: u64, composition_ms: i64, data: [u8])
+    -> Vec<RtmpDirectMedia> fails { RtmpDirectError } {
+    let out: Vec<RtmpDirectMedia> = []
+    let .Some(config) = d.picture.clone() else {
+        d.skipped += 1
+        return out
+    }
+    let sync = rtmp_direct_idr(data, config)?
+    if !d.running {
+        let waited = now.saturating_sub(d.first ?? now)
+        if !sync || (d.sound is .None && waited < RTMP_DIRECT_SOUND_WAIT_MS) {
+            d.skipped += 1
+            return out
+        }
+        out.push(.Format { format: rtmp_direct_format(d, config)? })
+        d.running = true
+    }
+    out.push(.Video { dts_ms: now, composition_ms, sync, data: data.to_vec() })
+    out
+}

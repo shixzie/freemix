@@ -1,0 +1,257 @@
+namespace freemix.live_replay
+
+// In memory only. The timeline is synthetic and `qm_serve` stands in for the
+// store, so nothing here opens a replay directory.
+
+priv const QM_STEP: i64 = 100_000_000
+priv const QM_MS: u64 = 1_000_000
+
+priv fn qm_cam(n: u64) -> freemix.replay.CameraId { freemix.replay.CameraId { value: n } }
+
+priv fn qm_cams(numbers: [u64]) -> Vec<freemix.replay.CameraId> {
+    let out: Vec<freemix.replay.CameraId> = []
+    for n in numbers { out.push(qm_cam(n)) }
+    out
+}
+
+/// Cameras 1 to 6 with a frame every 100 ms, `frames` of them each.
+priv fn qm_timeline(frames: [u64]) -> freemix.replay.SourceTimeline fails { freemix.replay.ReplayError } {
+    let sources: Vec<freemix.replay.CameraSource> = []
+    for i in 0..frames.len() {
+        sources.push(freemix.replay.CameraSource {
+            id: qm_cam(i + 1), name: "Camera ${i + 1}", storage_root_id: freemix.replay.StorageRootId { value: 1 },
+            recorder_id: 1, clock_domain: 1, audio_channels: 2,
+        })
+    }
+    let line = freemix.replay.SourceTimeline.new(freemix.replay.SourceCatalog.new(sources)?, 1000)
+    for i in 0..frames.len() {
+        for n in 0..frames[i] {
+            let _ = freemix.replay.SourceTimeline.observe(mut line, qm_cam(i + 1), n.to_i64() * QM_STEP, n + 1, n)?
+        }
+    }
+    line
+}
+
+priv fn qm_scene() -> QuadScene {
+    QuadScene {
+        live: false, angle: qm_cam(2), cue: .Some((freemix.replay.EventId { value: 9 }, 5 * QM_STEP)),
+        event_angles: qm_cams([1, 2, 3, 4, 5, 6]), recording: qm_cams([1, 2, 3, 4]), frame_ns: 100_000_000,
+    }
+}
+
+priv fn qm_wish(generation: u64, choice: QuadChoice) -> QuadWish {
+    QuadWish { generation, choice: choice.clone(), width: 320, height: 180, refresh_ns: 100 * QM_MS, cache_bytes: 1_000_000 }
+}
+
+/// Red names the camera and green the frame.
+priv fn qm_picture(camera: freemix.replay.CameraId, at_ns: i64) -> freemix.live_video.QuadPicture {
+    let rgba: Vec<u8> = []
+    for _ in 0..144u64 { rgba.push_bytes([camera.value.to_u8(), (at_ns / QM_STEP).to_u8(), 0u8, 255u8]) }
+    freemix.live_video.QuadPicture { width: 16, height: 9, rgba }
+}
+
+/// Runs one deck until it publishes or rests. `reads` collects what the store was asked for.
+priv fn qm_serve(mut q: QuadWork, wish: QuadWish, scene: QuadScene, line: freemix.replay.SourceTimeline, now: u64,
+    broken: Option<u64>, mut reads: Vec<(u64, i64)>) -> Option<QuadSet> {
+    for _ in 0..20 {
+        match quad_step(mut q, .A, wish, scene, line, now) {
+            .Idle => return .None,
+            .Publish(set) => return .Some(move set),
+            .Read { camera, at_ns, .. } => {
+                reads.push((camera.value, at_ns))
+                let got: Result<freemix.live_video.QuadPicture, QuadGap> =
+                    if broken == .Some(camera.value) { .Err(.Damaged) } else { .Ok(qm_picture(camera, at_ns)) }
+                quad_accept(mut q, .A, move got, QM_MS, wish.cache_bytes)
+            }
+        }
+    }
+    .None
+}
+
+test "quad monitor: four recorded angles show one moment, a paused deck reads nothing again and a seek does" {
+    let line = qm_timeline([20, 20, 20, 20, 20, 20])?
+    let q = new_quad_work()
+    let scene = qm_scene()
+    let wish = qm_wish(1, QuadChoice {})
+    let reads: Vec<(u64, i64)> = []
+    let .Some(set) = qm_serve(mut q, wish, scene, line, 1000 * QM_MS, .None, mut reads) else { assert false; return }
+    assert reads == [(1u64, 5 * QM_STEP), (2, 5 * QM_STEP), (3, 5 * QM_STEP), (4, 5 * QM_STEP)].to_vec()
+    assert set.in_sync && set.skew_ns == 0 && !set.live && set.target_ns == 5 * QM_STEP && set.selected == qm_cam(2)
+    assert set.event == .Some(freemix.replay.EventId { value: 9 }) && set.sequence == 1 && set.angles.len() == 4
+    for i in 0..4 {
+        let .Some(p) = set.angles[i].picture else { assert false; return }
+        assert p.rgba[0].to_u64() == i + 1 && p.rgba[1] == 5
+    }
+    // Paused on the same frame.
+    assert qm_serve(mut q, wish, scene, line, 1200 * QM_MS, .None, mut reads).is_none() && reads.len() == 4
+    // Another angle on air changes the border, from pictures already here.
+    scene.angle = qm_cam(6)
+    let .Some(cut) = qm_serve(mut q, wish, scene, line, 1400 * QM_MS, .None, mut reads) else { assert false; return }
+    assert reads.len() == 5 && reads[4] == (6u64, 5 * QM_STEP) && cut.selected == qm_cam(6) && cut.angles[3].camera == qm_cam(6)
+    scene.cue = .Some((freemix.replay.EventId { value: 9 }, 7 * QM_STEP + 30))
+    // Not before the refresh time.
+    assert qm_serve(mut q, wish, scene, line, 1401 * QM_MS, .None, mut reads).is_none()
+    let .Some(moved) = qm_serve(mut q, wish, scene, line, 1600 * QM_MS, .None, mut reads) else { assert false; return }
+    assert reads.len() == 9 && moved.angles[0].at_ns == .Some(7 * QM_STEP) && moved.sequence == 3
+}
+
+test "quad monitor: live angles wait for the slowest camera but not for one that stopped" {
+    // Camera 3 is one frame behind and camera 4 stopped more than a second ago.
+    let line = qm_timeline([30, 30, 29, 10])?
+    let q = new_quad_work()
+    let scene = qm_scene()
+    scene.live = true
+    let reads: Vec<(u64, i64)> = []
+    let .Some(set) = qm_serve(mut q, qm_wish(1, QuadChoice {}), scene, line, QM_MS, .None, mut reads) else { assert false; return }
+    assert set.live && set.event.is_none() && set.target_ns == 28 * QM_STEP && set.in_sync && reads.len() == 3
+    assert set.angles[3].gap == .Some(.Late) && set.angles[3].picture.is_none()
+    // A live deck still previews the event it will return to.
+    let recorded = qm_wish(2, QuadChoice { mode: .Recorded })
+    let .Some(back) = qm_serve(mut q, recorded, scene, line, 500 * QM_MS, .None, mut reads) else { assert false; return }
+    assert !back.live && back.target_ns == 5 * QM_STEP && back.angles[3].at_ns == .Some(5 * QM_STEP)
+    scene.recording = []
+    assert qm_serve(mut q, qm_wish(3, QuadChoice {}), scene, line, 900 * QM_MS, .None, mut reads).is_none()
+    assert quad_report(q, .A).state == .NoCameras
+    scene.cue = .None
+    assert qm_serve(mut q, qm_wish(4, QuadChoice { mode: .Recorded }), scene, line, 1300 * QM_MS, .None, mut reads).is_none()
+    assert quad_report(q, .A).state == .NothingCued
+}
+
+test "quad monitor: a chosen, damaged or expired angle has its own gap and the others still show" {
+    let line = qm_timeline([20, 20, 20, 20, 20, 20])?
+    let q = new_quad_work()
+    let scene = qm_scene()
+    scene.event_angles = qm_cams([1, 2, 3])
+    let wish = qm_wish(1, QuadChoice { angles: qm_cams([3, 5, 1]) })
+    let reads: Vec<(u64, i64)> = []
+    let .Some(set) = qm_serve(mut q, wish, scene, line, QM_MS, .Some(1), mut reads) else { assert false; return }
+    assert set.angles[0].picture.is_some() && set.angles[1].gap == .Some(.NotRecorded) && set.angles[2].gap == .Some(.Damaged)
+    assert quad_report(q, .A).missing == 2 && quad_report(q, .A).failed_reads == 1
+    // A paused deck does not try the broken frame again.
+    assert qm_serve(mut q, wish, scene, line, 500 * QM_MS, .Some(1), mut reads).is_none() && reads.len() == 2
+    // Media that left the store is gone from the monitor too, cached or not.
+    let _ = freemix.replay.SourceTimeline.forget_range(mut line, qm_cam(3),
+        freemix.replay.TimelineRange { start_ns: 0, end_ns: 10 * QM_STEP })
+    let .Some(later) = qm_serve(mut q, wish, scene, line, 900 * QM_MS, .None, mut reads) else { assert false; return }
+    assert later.angles[0].gap == .Some(.NoMedia) && later.angles[0].picture.is_none()
+}
+
+test "quad monitor: a half read set is dropped with its generation or event, and unwatched pictures are freed" {
+    let line = qm_timeline([20, 20, 20, 20, 20, 20])?
+    let q = new_quad_work()
+    let scene = qm_scene()
+    let wish = qm_wish(1, QuadChoice {})
+    assert quad_step(mut q, .A, wish, scene, line, QM_MS) is .Read { .. }
+    quad_accept(mut q, .A, .Ok(qm_picture(qm_cam(1), 5 * QM_STEP)), QM_MS, wish.cache_bytes)
+    assert quad_report(q, .A).cached_pictures == 1 && quad_report(q, .A).cached_bytes == 576
+    scene.cue = .Some((freemix.replay.EventId { value: 10 }, 8 * QM_STEP))
+    let reads: Vec<(u64, i64)> = []
+    let .Some(set) = qm_serve(mut q, wish, scene, line, 2 * QM_MS, .None, mut reads) else { assert false; return }
+    assert reads.len() == 4 && set.event == .Some(freemix.replay.EventId { value: 10 })
+    for a in set.angles { assert a.at_ns == .Some(8 * QM_STEP) }
+    // The cache holds three pictures at most here.
+    let tight = qm_wish(2, QuadChoice {})
+    tight.cache_bytes = 3 * 576
+    let _ = qm_serve(mut q, tight, qm_scene(), line, 900 * QM_MS, .None, mut reads)
+    assert quad_report(q, .A).cached_bytes <= 3 * 576 && quad_report(q, .A).cached_pictures <= 3
+    quad_forget(mut q, .A)
+    assert quad_report(q, .A).cached_pictures == 0 && quad_report(q, .A).cached_bytes == 0
+}
+
+priv fn qm_set(generation: u64, sequence: u64) -> QuadSet {
+    QuadSet {
+        deck: .A, generation, sequence, live: false, event: .None, target_ns: 0, selected: qm_cam(1), skew_ns: 0, in_sync: true,
+        angles: [QuadAngle { camera: qm_cam(1), at_ns: .Some(0), picture: .Some(qm_picture(qm_cam(1), 0)) }],
+    }
+}
+
+test "quad monitor: only granted angles are chosen, and a lapsed or changed view takes no old picture" {
+    provide { QuadDesk.Live(QuadConfig { cameras: qm_cams([1, 2, 3, 4]), lease_ns: 1000 }) } {
+        assert QuadDesk.choose(.A, QuadChoice { angles: qm_cams([1, 5]) }) == .Some(.NotGranted)
+        assert QuadDesk.choose(.A, QuadChoice { angles: qm_cams([1, 1]) }) == .Some(.RepeatedAngle)
+        assert QuadDesk.watch(.A, 4000, 3000, 0) == .Some(.BadSize)
+        assert QuadFeed.wanted(.A, 0).is_none() && !QuadFeed.publish(qm_set(1, 1))
+        assert QuadDesk.watch(.A, 640, 360, 0).is_none()
+        let .Some(first) = QuadFeed.wanted(.A, 10) else { assert false; return }
+        assert first.width == 640 && QuadFeed.wanted(.B, 10).is_none()
+        assert QuadFeed.publish(qm_set(first.generation, 1)) && QuadFeed.publish(qm_set(first.generation, 2))
+        QuadFeed.note(.A, QuadReport { state: .Showing })
+        assert QuadDesk.report(.A).replaced == 1
+        assert QuadDesk.next() is .Set(set) && set.sequence == 2
+        // The same choice keeps the view; another one ends it, also for a set on its way.
+        assert QuadDesk.choose(.A, QuadChoice {}).is_none() && QuadDesk.generation(.A, 20) == .Some(first.generation)
+        assert QuadFeed.publish(qm_set(first.generation, 3))
+        assert QuadDesk.choose(.A, QuadChoice { mode: .Live }).is_none()
+        assert !QuadFeed.publish(qm_set(first.generation, 4))
+        QuadDesk.nudge()
+        assert QuadDesk.next() is .Nudged
+        let .Some(second) = QuadFeed.wanted(.A, 30) else { assert false; return }
+        assert second.generation > first.generation && second.choice.mode == .Live
+        // Silence for the whole lease.
+        assert QuadDesk.generation(.A, 1000).is_none() && QuadFeed.wanted(.A, 1000).is_none()
+        assert QuadDesk.next() is .Nudged && QuadDesk.report(.A).state == .Off
+        assert QuadDesk.watch(.A, 640, 360, 1100).is_none()
+        assert !QuadFeed.publish(qm_set(second.generation, 5))
+        let .Some(third) = QuadDesk.generation(.A, 1100) else { assert false; return }
+        // An emptied deck ends its picture as well.
+        QuadFeed.note(.A, QuadReport { state: .Showing })
+        QuadFeed.note(.A, QuadReport { state: .NothingCued })
+        assert QuadDesk.generation(.A, 1100) == .Some(third + 1)
+        QuadDesk.close()
+        assert QuadDesk.next() is .Closed && QuadDesk.watch(.A, 640, 360, 1200) == .Some(.Off)
+        assert QuadFeed.wanted(.A, 1200).is_none()
+    }
+}
+
+/// What `quad_turn` does, with a made-up frame in place of the store.
+priv fn qm_turn(mut q: QuadWork, scene: QuadScene, line: freemix.replay.SourceTimeline, rest: u64, relaxed: bool, now: u64, spent: u64)
+    -> Option<QuadJob> needs { QuadFeed } {
+    if !quad_may_run(mut q, rest, relaxed, now) { return .None }
+    for _ in 0..2 {
+        let deck = quad_alternate(mut q)
+        let .Some(wish) = QuadFeed.wanted(deck, now) else {
+            quad_forget(mut q, deck)
+            continue
+        }
+        let .Some(job) = quad_advance(mut q, deck, wish, scene, line, now) else { continue }
+        quad_done(mut q, job, .Ok(qm_picture(job.camera, job.at_ns)), spent)
+        return .Some(job)
+    }
+    .None
+}
+
+test "quad monitor: worker turns read one frame each, serve both decks and give way to recording and deck ticks" {
+    let line = qm_timeline([20, 20, 20, 20, 20, 20])?
+    let scene = qm_scene()
+    let rest = 50 * QM_MS
+    provide { QuadDesk.Live(QuadConfig { cameras: qm_cams([1, 2, 3, 4, 5, 6]), lease_ns: 5000 * QM_MS }) } {
+        let q = new_quad_work()
+        assert qm_turn(mut q, scene, line, rest, true, QM_MS, QM_MS).is_none()
+        assert QuadDesk.watch(.A, 320, 180, QM_MS).is_none() && QuadDesk.watch(.B, 320, 180, QM_MS).is_none()
+        // A full recording queue, or work left over, leaves no time.
+        assert qm_turn(mut q, scene, line, rest, false, QM_MS, QM_MS).is_none()
+        assert qm_turn(mut q, scene, line, 0, true, QM_MS, QM_MS).is_none()
+        let first = 0u64
+        let second = 0u64
+        for _ in 0..12u64 {
+            if qm_turn(mut q, scene, line, rest, true, 2 * QM_MS, QM_MS) is .Some(job) {
+                if job.deck == .A { first += 1 } else { second += 1 }
+            }
+        }
+        // The other deck shows the same moment from the pictures already read.
+        assert first + second >= 4 && first + second <= 8
+        assert QuadDesk.report(.A).state == .Showing && QuadDesk.report(.B).state == .Showing
+        assert QuadDesk.next() is .Set(a) && a.deck == .A && a.in_sync && a.angles.len() == 4
+        assert QuadDesk.next() is .Set(b) && b.deck == .B && b.in_sync
+        // Reads that take longer than the time to the next tick wait, but not for ever.
+        scene.cue = .Some((freemix.replay.EventId { value: 9 }, 8 * QM_STEP))
+        assert qm_turn(mut q, scene, line, rest, true, 1000 * QM_MS, 30 * QM_MS).is_some()
+        assert qm_turn(mut q, scene, line, 10 * QM_MS, true, 1040 * QM_MS, 30 * QM_MS).is_none()
+        assert qm_turn(mut q, scene, line, 10 * QM_MS, true, 1500 * QM_MS, 30 * QM_MS).is_none()
+        assert qm_turn(mut q, scene, line, 10 * QM_MS, true, 1540 * QM_MS, 30 * QM_MS).is_some()
+        assert qm_turn(mut q, scene, line, 10 * QM_MS, true, 1550 * QM_MS, 30 * QM_MS).is_none()
+        // Once nobody watches, every kept picture goes.
+        assert qm_turn(mut q, scene, line, rest, true, 9000 * QM_MS, QM_MS).is_none()
+        assert q.cache.is_empty() && q.cache_bytes == 0 && QuadDesk.report(.A).state == .Off
+    }
+}

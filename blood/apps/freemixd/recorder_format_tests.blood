@@ -1,0 +1,174 @@
+namespace freemixd_main
+
+priv fn rf_args(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+priv fn rf_refusal(items: [str]) -> str {
+    match (try take_recorder_formats(rf_args(items))) { .Ok(_) => "", .Err(e) => e.message.clone() }
+}
+
+test "recorder format: options are per slot, strict and only for a granted recorder" {
+    let (rest, formats) = take_recorder_formats(rf_args([
+        "serve", "show.freemix", "--record-size", "1280x720", "--record-codec-2=hevc", "--record-size-2=1080x1920",
+        "--record-program", "a.mp4", "--record-fit-2", "fill", "--record-bitrate-kbps-2=9000",
+    ]))?
+    assert rest == rf_args(["serve", "show.freemix", "--record-program", "a.mp4", "--record-bitrate-kbps-2=9000"])
+    assert formats.first == (RecorderFormat { size: .Some((1280, 720)) })
+    assert formats.second == (RecorderFormat { size: .Some((1080, 1920)), fit: .Some(.Fill), codec: .Some(.Hevc) })
+    for size in ["1280", "1280X720", "x720", "1280x", "+128x720", "0128x720", "12800x720", "1x2x3"] {
+        assert rf_refusal(["--record-size", size.clone()]).contains("WIDTHxHEIGHT")
+    }
+    assert rf_refusal(["--record-size", "--record-wav"]).contains("missing value")
+    assert rf_refusal(["--record-codec=av1"]).contains("h264 or hevc")
+    assert rf_refusal(["--record-fit=zoom"]).contains("fit, fill or stretch")
+    assert rf_refusal(["--record-codec", "h264", "--record-codec=hevc"]).contains("duplicate")
+
+    let config = freemix.daemon_arguments.DaemonConfig.new("show.freemix")
+    check_recorder_formats(RecorderFormats {}, .None)?
+    assert (try check_recorder_formats(formats, .None)).is_err()
+    config.record_program = .Some("a.mp4")
+    assert (try check_recorder_formats(formats, .Some(config.clone()))).is_err()
+    config.record_program_2 = .Some("b.mp4")
+    check_recorder_formats(formats, .Some(config.clone()))?
+    formats.second.size = .None
+    assert (try check_recorder_formats(formats, .Some(config.clone()))).is_err()
+}
+
+priv fn rf_slot(id: u64, formats: RecorderFormats) -> Destination fails { MediaError } {
+    let spec = freemix.live_sink.SinkSpec {
+        target: .File { path: "/rec/slot${id}.mp4", container: .Mp4, wav: .None }, width: 128, height: 72, fps_num: 30, fps_den: 1
+    }
+    apply_recorder_format(mut spec, id, formats, false)?
+    Destination {
+        status: DestinationStatus { kind: "recorder", id, output: .None, desired: true }
+        spec, route: .Bus(.Program), recorder: true
+    }
+}
+
+priv fn rf_formats() -> RecorderFormats {
+    RecorderFormats { second: RecorderFormat { size: .Some((64, 64)), codec: .Some(.Hevc) } }
+}
+
+test "recorder format: each slot reports its own format and names what it cannot do" {
+    let one = rf_slot(1, rf_formats())?
+    let two = rf_slot(2, rf_formats())?
+    assert one.spec.picture is .None && one.spec.encoder == .X264
+    assert two.spec.width == one.spec.width && two.spec.height == one.spec.height
+    let .Some(a) = recorder_format_status(one.spec) else { assert false; return }
+    let .Some(b) = recorder_format_status(two.spec) else { assert false; return }
+    assert a.width == 128 && a.height == 72 && a.fit == "source" && a.codec == "h264" && a.encoder == "libx264"
+    assert b.width == 64 && b.height == 64 && b.fit == "fit" && b.codec == "hevc" && b.encoder == "libx265"
+    assert b.source_width == 128 && b.source_height == 72
+    assert recorder_format_line(2, b) == "FREEMIXD_RECORDER_FORMAT\tv=1\tslot=2\tsize=64x64\tsource=128x72\tfit=fit\tcodec=hevc\tencoder=libx265\tcontainer=mp4\tvideo_kbps=6000\taudio_kbps=160\twav=false"
+    assert std.json.decode<RecorderFormatStatus>(std.json.encode(b))? == b
+    assert !std.json.encode(b).contains("/rec")
+    let odd = RecorderFormats { second: RecorderFormat { size: .Some((65, 64)) } }
+    let _ = rf_slot(1, odd)?
+    match (try rf_slot(2, odd)) {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message == "destination 2: encoded width and height must be even"
+    }
+    let caps = freemix.live_sink.SinkCaps {
+        version: "", x264: true, videotoolbox: false, aac: true, files: true, segments: true, hls: true
+        rtmp: true, rtmps: true, srt: true, private_options: true, scaling: true
+    }
+    caps.require_spec(one.spec)?
+    match (try caps.require_spec(two.spec)) {
+        .Ok(_) => assert false
+        .Err(e) => assert sink_error(e) == "encoder lacks the libx265 encoder"
+    }
+}
+
+priv struct RfSeen { hevc: bool, frames: u64 = 0, bytes: u64 = 0, first: u8 = 0 }
+
+/// Counts pushes. With `broken`, an HEVC encoder does not open; otherwise it
+/// dies after its second frame. Nothing is started or stored.
+priv layer RfCalls(broken: bool): freemix.live_sink.Sinks {
+    let seen: std.sync.Mutex<Vec<RfSeen>> = std.sync.Mutex.new([])
+    fn probe() -> freemix.live_sink.SinkCaps fails { freemix.live_sink.SinkError } { fail .TooManySinks }
+    fn open(spec: freemix.live_sink.SinkSpec) -> freemix.live_sink.SinkHandle fails { freemix.live_sink.SinkError } {
+        let hevc = spec.encoder.codec() == .Hevc
+        if hevc && broken { fail .Missing { what: "the libx265 encoder" } }
+        seen.with { mut all =>
+            all.push(RfSeen { hevc })
+            freemix.live_sink.SinkHandle { id: all.len() }
+        }
+    }
+    fn push(handle: freemix.live_sink.SinkHandle, rgba: [u8], _master: [f32]) -> freemix.live_sink.PushOutcome
+        fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            let i = handle.id - 1
+            all[i].frames += 1
+            all[i].bytes = rgba.len()
+            all[i].first = rgba[0]
+            .Queued
+        }
+    }
+    fn pump(_budget_us: u64) fails { freemix.live_sink.SinkError } {}
+    fn status(handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkStatus fails { freemix.live_sink.SinkError } {
+        seen.with { mut all =>
+            let c = all[handle.id - 1]
+            let dead = c.hevc && c.frames >= 2
+            let phase: freemix.live_sink.SinkPhase = if dead { .Failed { reason: .Exited { exit: .Code { code: 1 } } } } else { .Running }
+            // `output_bytes` carries the size of the last frame out of the layer.
+            freemix.live_sink.SinkStatus {
+                handle, phase, ended: dead, accepted_frames: c.frames, accepted_samples: 0, dropped_frames: 0, repaired_values: 0
+                queued_frames: 0, queued_bytes: 0, encoded_frames: c.frames, encoded_us: 0, output_bytes: c.bytes + c.first.to_u64()
+            }
+        }
+    }
+    fn log(_handle: freemix.live_sink.SinkHandle) -> str fails { freemix.live_sink.SinkError } { "" }
+    fn stop(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn abort(_handle: freemix.live_sink.SinkHandle) fails { freemix.live_sink.SinkError } {}
+    fn reap(_handle: freemix.live_sink.SinkHandle) -> freemix.live_sink.SinkReport fails { freemix.live_sink.SinkError } {
+        fail .TooManySinks
+    }
+}
+
+priv layer RfSpace: freemix.live_sink.Volume {
+    fn available(directory: str) -> Option<u64> { .Some(SPACE_FLOOR * 8) }
+}
+
+priv fn rf_tick(mut slot: Destination, frame: [u8], sound: [f32], now_ms: u64)
+    needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } {
+    if !slot.latched { push_pair(mut slot, frame, sound, now_ms) }
+    refresh_sink(mut slot, now_ms)
+}
+
+/// Three frames to both recorders, as the output service would give them.
+priv fn rf_run() -> (Destination, Destination) needs { freemix.live_sink.Sinks, freemix.live_sink.Volume } fails { MediaError } {
+    let one = rf_slot(1, rf_formats())?
+    let two = rf_slot(2, rf_formats())?
+    let frame: Vec<u8> = Vec.filled(128 * 72 * 4, 9u8)
+    let sound: Vec<f32> = Vec.filled(3200, 0.0)
+    for n in 0..3 {
+        rf_tick(mut one, frame, sound, n * 33)
+        rf_tick(mut two, frame, sound, n * 33)
+    }
+    (move one, move two)
+}
+
+test "recorder format: one recorder's failure is reported and leaves the other recording" {
+    for broken in [true, false] {
+        provide { RfCalls(broken), RfSpace } {
+            let (one, two) = rf_run()?
+            // Both encoders were given the full project picture.
+            assert one.status.state == "recording" && one.status.accepted == 3 && one.status.muxed_bytes == 128 * 72 * 4 + 9
+            assert one.status.fault is .None && one.status.failure is .None
+            assert two.latched && two.status.state == "failed" && two.handle is .None
+            assert recorder_sample(one.status).failure is .None
+            let .Some(failure) = recorder_sample(two.status).failure else { assert false; return }
+            if broken {
+                assert two.status.fault == .Some("encoder lacks the libx265 encoder") && two.status.accepted == 0
+            } else {
+                assert failure.code == .FfmpegExited && failure.exit_status == .Some(1)
+                assert two.status.accepted == 2 && two.status.muxed_bytes == 128 * 72 * 4 + 9
+            }
+            // The failure does not hide what was asked for.
+            assert recorder_format_status(two.spec) is .Some(s) && s.codec == "hevc" && s.width == 64
+        }
+    }
+}
