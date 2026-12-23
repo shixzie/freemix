@@ -6,6 +6,44 @@ priv fn test_show() -> freemix.engine.ShowState {
     show
 }
 
+test "title assets invalidate the same frame and cached missing-image diagnostics remain visible" {
+    let cache = Cache.new()
+    let show = test_show()
+    let project = freemix.model.Project {}
+    let field = freemix.titles.FieldId.new(1)
+    let key = "asset://logo"
+    let template = freemix.titles.TitleTemplate {
+        id: freemix.titles.TemplateId.new(7), name: "logo", width: 64, height: 32,
+        background: freemix.titles.COLOR_TRANSPARENT,
+        fields: [freemix.titles.FieldDefinition.new(field, "Logo", .Image(key.clone()))],
+        elements: [freemix.titles.Element.new_image(freemix.titles.ElementId.new(1), "Logo",
+            freemix.titles.Bounds.new(0, 0, 32, 32), field, freemix.titles.COLOR_GREEN)],
+        animation: freemix.titles.TitleAnimation.empty(),
+    }
+    let runtime = freemix.titles.TitleRuntime.load(template, freemix.titles.TitleId.new(9))?
+    runtime.take_air()
+    let id = freemix.switcher.input(3)
+    show.inputs[2].source = .Title
+    show.titles.push(freemix.engine.ShowTitle { input: id, runtime, template_id: 7, on_air_channel: .Some(1) })
+    show.switcher.overlays[0].take(id)
+    let p: u64 = (16 * 64 + 16) * 4
+    for _ in 0..2 {
+        let f = render(mut cache, show, project, [], .Program, 64, 32)?
+        assert f.data[p] == 0 && f.data[p+1] == 0
+        assert cache.title_diagnostics().len() == 1 && cache.title_diagnostics()[0] is .MissingImage { .. }
+    }
+    assert cache.title_hits() == 1
+    for red in [32u8, 233u8] {
+        let assets = freemix.titles.TitleAssets.empty()
+        assets.add_image(key, freemix.titles.TitleImage.new(1, 1, [red, 17, 9, 255])?)?
+        cache.replace_assets(move assets)
+        let f = render(mut cache, show, project, [], .Program, 64, 32)?
+        assert f.data[p] == red && f.data[p+1] == 17
+        assert cache.title_diagnostics().len() == 0
+    }
+    assert cache.title_hits() == 1
+}
+
 test "timed fade and held manual vertical wipe sample both sides without switching preview" {
     let cache = Cache.new()
     let show = test_show()

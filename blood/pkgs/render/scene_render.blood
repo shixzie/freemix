@@ -75,7 +75,9 @@ pub fn overlay_border_px(border: OverlayBorder, scale_width: u64, scale_height: 
 @derive(Copy, Eq, Show, std.Json)
 pub struct TitleRenderKey {
     pub title_id: u64
+    pub template_id: u64
     pub revision: u64
+    pub asset_revision: u64 = 0
     pub time_ms: u64
     pub phase: u8
     pub width: u64
@@ -99,6 +101,7 @@ pub fn title_render_key(
 ) -> TitleRenderKey {
     TitleRenderKey {
         title_id: scene.id.value,
+        template_id: scene.template_id.value,
         revision: scene.revision(),
         time_ms,
         phase: title_phase_code(phase),
@@ -111,6 +114,7 @@ pub fn title_render_key(
 pub struct TitleRenderCacheEntry {
     pub key: TitleRenderKey
     pub frame: freemix.types.RawVideo
+    pub diagnostics: Vec<freemix.titles.TitleDiagnostic> = []
 }
 
 /// Bounded title-frame cache keyed by title id, field revision, time, phase,
@@ -135,26 +139,20 @@ pub fn TitleRenderCache.find(cache: TitleRenderCache, key: TitleRenderKey) -> Op
 }
 
 pub fn TitleRenderCache.put(mut cache: TitleRenderCache, key: TitleRenderKey, frame: freemix.types.RawVideo) {
-    let replaced: bool = false
-    let i: u64 = 0u64
-    while i < cache.entries.len() {
+    store_title(mut cache, TitleRenderCacheEntry { key, frame: frame.clone() })
+}
+
+priv fn store_title(mut cache: TitleRenderCache, move rendered: TitleRenderCacheEntry) {
+    if cache.max_entries == 0 { return }
+    let key = rendered.key
+    for i in 0..cache.entries.len() {
         if cache.entries[i].key == key {
-            cache.entries[i] = TitleRenderCacheEntry { key, frame: frame.clone() }
-            replaced = true
+            cache.entries[i] = move rendered
+            return
         }
-        i += 1u64
     }
-    if replaced { return }
-    if cache.entries.len() >= cache.max_entries && cache.entries.len() > 0u64 {
-        let rest: Vec<TitleRenderCacheEntry> = []
-        let j: u64 = 1u64
-        while j < cache.entries.len() {
-            rest.push(cache.entries[j].clone())
-            j += 1u64
-        }
-        cache.entries = rest
-    }
-    cache.entries.push(TitleRenderCacheEntry { key, frame: frame.clone() })
+    while cache.entries.len() >= cache.max_entries { let _ = cache.entries.try_remove(0) }
+    cache.entries.push(move rendered)
 }
 
 /// Scales a rendered title frame to the requested overlay size (nearest
@@ -204,10 +202,22 @@ pub fn render_title_overlay_frame(
     width: u64,
     height: u64,
 ) -> freemix.types.RawVideo fails { RenderError } {
+    let frame = render_title_overlay_with(scene, freemix.titles.TitleAssets.empty(), time_ms, phase, width, height)?
+    move frame.video
+}
+
+pub fn render_title_overlay_with(
+    scene: freemix.titles.TitleScene, assets: freemix.titles.TitleAssets,
+    time_ms: u64, phase: freemix.titles.AnimationPhase, width: u64, height: u64,
+) -> freemix.titles.TitleFrame fails { RenderError } {
     let rendered = try {
-        freemix.titles.render_scene_at(scene, time_ms, phase)?
+        freemix.titles.render_scene_with(scene, assets, freemix.titles.RenderOptions.at(time_ms, phase))?
     } catch { e => fail RenderError.Title(e) }
-    scale_frame_to(rendered, width, height)?
+    let dims = rendered.video.format.dims
+    if dims.width != width || dims.height != height {
+        rendered.video = scale_frame_to(rendered.video, width, height)?
+    }
+    move rendered
 }
 
 /// Cache-first title overlay render. Returns `(frame, cache_hit)`.
@@ -219,18 +229,34 @@ pub fn render_title_cached(
     width: u64,
     height: u64,
 ) -> (freemix.types.RawVideo, bool) fails { RenderError } {
-    let key = title_render_key(scene.clone(), time_ms, phase, width, height)
-    match cache.find(key) {
-        .Some(frame) => {
+    let (frame, hit) = render_title_cached_with(
+        mut cache, scene, freemix.titles.TitleAssets.empty(), 0, time_ms, phase, width, height,
+    )?
+    (move frame.video, hit)
+}
+
+/// The owner increments asset_revision whenever the picture or font set changes.
+/// The same warnings must reach the operator on a hit and on a fresh render.
+pub fn render_title_cached_with(
+    mut cache: TitleRenderCache, scene: freemix.titles.TitleScene,
+    assets: freemix.titles.TitleAssets, asset_revision: u64,
+    time_ms: u64, phase: freemix.titles.AnimationPhase, width: u64, height: u64,
+) -> (freemix.titles.TitleFrame, bool) fails { RenderError } {
+    let key = title_render_key(scene, time_ms, phase, width, height)
+    key.asset_revision = asset_revision
+    for entry in cache.entries {
+        if entry.key == key {
+            let frame = freemix.titles.TitleFrame { video: entry.frame.clone(), diagnostics: entry.diagnostics.clone() }
             cache.hits += 1u64
-            return (frame, true)
+            return (move frame, true)
         }
-        .None => ()
     }
-    let frame = render_title_overlay_frame(scene, time_ms, phase, width, height)?
+    let frame = render_title_overlay_with(scene, assets, time_ms, phase, width, height)?
     cache.renders += 1u64
-    cache.put(key, frame.clone())
-    (frame, false)
+    store_title(mut cache, TitleRenderCacheEntry {
+        key, frame: frame.video.clone(), diagnostics: frame.diagnostics.clone(),
+    })
+    (move frame, false)
 }
 
 // ---------------------------------------------------------------------------

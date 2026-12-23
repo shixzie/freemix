@@ -29,6 +29,9 @@ pub enum VideoError {
 /// revision numbers are show-local). Provider frames are never retained.
 pub struct Cache {
     priv titles: freemix.render.TitleRenderCache
+    priv assets: freemix.titles.TitleAssets
+    priv asset_revision: u64
+    priv diagnostics: Vec<freemix.titles.TitleDiagnostic>
     priv grades: freemix.render.CompiledGradeCache
     priv bars: Option<freemix.types.RawVideo>
     priv remaining: u64
@@ -39,11 +42,23 @@ pub fn Cache.new() -> Cache {
     titles.max_entries = 8
     let grades = freemix.render.CompiledGradeCache.new()
     grades.max_entries = 16
-    Cache { titles, grades, bars: .None, remaining: 0 }
+    Cache { titles, grades, bars: .None, remaining: 0, assets: freemix.titles.TitleAssets.empty(),
+        asset_revision: 0, diagnostics: [] }
 }
 
 pub fn Cache.title_hits(c: Cache) -> u64 { c.titles.hits }
 pub fn Cache.grade_reuses(c: Cache) -> u64 { c.grades.reuses }
+
+pub fn Cache.replace_assets(mut c: Cache, move assets: freemix.titles.TitleAssets) {
+    c.titles.entries.clear()
+    c.assets = move assets
+    c.asset_revision = c.asset_revision.wrapping_add(1)
+    c.diagnostics.clear()
+}
+
+pub fn Cache.title_diagnostics(c: Cache) -> [freemix.titles.TitleDiagnostic] from { c } {
+    c.diagnostics.view_of()
+}
 
 @derive(Copy)
 priv struct Canvas {
@@ -77,6 +92,7 @@ pub fn render(
         fail VideoError.InvalidTime
     }
     let c = Canvas { width, height, design, rate, frame }
+    cache.diagnostics.clear()
     // Bound recursive scene expansion, including acyclic graphs with shared
     // subtrees. Count visits, not only depth, to bound retained layer buffers.
     cache.remaining = std.num.min(512u64, 268_435_456u64 / (width * height * 4))
@@ -226,9 +242,15 @@ priv fn source_frame(
                 let runtime = show.titles[t].runtime
                 let time = if runtime.phase() == .Hold { runtime.scene_time_ms() } else { runtime.playback.phase_elapsed_ms }
                 let (picture, _) = try {
-                    freemix.render.render_title_cached(mut cache.titles, runtime.scene, time, runtime.phase(), c.width, c.height)?
+                    freemix.render.render_title_cached_with(
+                        mut cache.titles, runtime.scene, cache.assets, cache.asset_revision, time, runtime.phase(), c.width, c.height,
+                    )?
                 } catch { e => fail VideoError.Render(e) }
-                move picture
+                for d in move picture.diagnostics {
+                    if cache.diagnostics.len() >= 1024 { break }
+                    cache.diagnostics.push(move d)
+                }
+                move picture.video
             }
             _ => fail VideoError.ProviderRequired(id.value)
         }
