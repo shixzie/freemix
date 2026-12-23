@@ -162,6 +162,7 @@ priv fn retryable(e: SourceError) -> bool {
 priv fn give_up(mut s: Source, mut dead: Vec<u64>, e: SourceError, now: u64) needs { freemix.process.Processes } {
     drop_child(mut s, mut dead)
     drop_watch(mut s, mut dead)
+    if e == .Replaced || e == .Truncated { flush(mut s) }
     s.fault = .Some(e)
     s.last_error = .Some(e)
     s.stage = .Stopped
@@ -212,7 +213,7 @@ priv fn release_child(child: u64) needs { freemix.process.Processes } fails { So
 }
 
 /// Starts decoding the current clip or live input, or probing a clip not seen before.
-priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SourceError } {
     s.moved_at = now
     s.closed_at = 0
     s.messages = 0
@@ -227,6 +228,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
                 return
             }
             s.probe = []
+            let _ = check_clip_path(clips[s.clip], false, .None, 0)?
             s.child = .Some(spawn("ffprobe", probe_args(clips[s.clip]), true, false)?)
             s.stage = .Probing
             return
@@ -249,6 +251,7 @@ priv fn begin(mut s: Source, now: u64) needs { freemix.process.Processes, std.sy
         if found.unindexed && video { span.lead_us = std.num.min<u64>(LEAD_US, (clips[s.clip].start_ms * 1000 + span.at_us) / 1000 * 1000) }
         if s.spec.audio_stream is .Some(_) && !audio { fail SourceError.MissingStream }
         if !video && !audio { fail SourceError.MissingStream }
+        let _ = check_clip_path(clips[s.clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes)?
     }
     s.child = .Some(spawn("ffmpeg", decode_args(s.spec, s.clip, span, video, audio)?, video, audio)?)
     s.stage = .Running
@@ -477,7 +480,7 @@ priv fn pump_run(mut s: Source, child: u64, now: u64) -> bool
 }
 
 /// One nonblocking pass. True when something moved.
-priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemix.process.Processes, std.sys.Env } {
+priv fn pump(mut s: Source, mut dead: Vec<u64>, now: u64) -> bool needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
     try {
         let watched = pump_watch(mut s, now)?
         match s.stage {

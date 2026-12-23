@@ -66,8 +66,8 @@ pub enum MediaStep {
     Stinger { slot: u8, available: bool }
     Delivered { input: freemix.types.InputId, cue: u64 }
     Ended { input: freemix.types.InputId, cue: u64 }
-    Reloaded { input: freemix.types.InputId, playback: freemix.playback.MediaPlayback }
-    Measured { input: freemix.types.InputId, available: u64, complete: bool }
+    Reloaded { input: freemix.types.InputId, cue: u64, playback: freemix.playback.MediaPlayback }
+    Measured { input: freemix.types.InputId, cue: u64, available: u64, complete: bool }
     Advance { input: freemix.types.InputId, from: u32 }
     ListEnded(freemix.types.InputId)
 }

@@ -62,6 +62,14 @@ test "native movie: an admin trim replaces the open decoder once and undo restor
                 assert steps.len() == 2 && freemix.live_source.Sources.status(handle)?.generation == after.generation + 1
                 assert live.feeds[0].status.settings == initial.inputs[0].playback
                 assert freemix.live_source.Sources.list() == [handle].to_vec()
+                let saved = freemix.live_source.Sources.status(handle)?
+                let path = "${root}/assets/a.mkv"
+                std.sys.Fs.write_atomic(path, std.sys.Fs.read(path)?)?
+                assert (try sync_reader(mut live.feeds[0], show, show.inputs[0], mut steps)) is .Err(.Replaced)
+                assert freemix.live_source.Sources.status(handle)? == saved && steps.len() == 2
+                initial.media[0].cue_generation += 1
+                assert (try sync_reader(mut live.feeds[0], initial, initial.inputs[0], mut steps)) is .Err(.Replaced)
+                assert live.feeds[0].cue == 0 && freemix.live_source.Sources.status(handle)? == saved
                 close_feed(mut live.feeds[0])
             }
         }

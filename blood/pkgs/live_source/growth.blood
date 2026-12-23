@@ -18,6 +18,7 @@ priv struct Reach {
 /// Repeated `ffprobe` runs over a growing file, beside the decoder.
 priv struct Watch {
     child: Option<u64> = .None
+    identity: Option<std.sys.FileId> = .None
     next: u64 = 0
     moved_at: u64 = 0
     /// The unfinished last line of output, and the lines that describe no packet.
@@ -136,11 +137,13 @@ priv fn measured(mut w: Watch, found: Streams, g: Growth, video: bool, audio: bo
 
 /// Measures the file again when due, independently of decoding. One nonblocking pass.
 priv fn pump_watch(mut s: Source, now: u64) -> bool
-    needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SourceError } {
     let .Some(g) = s.spec.growth else { return false }
     let .Some(child) = s.watch.child else {
         if s.stage == .Stopped || s.watch.complete || now < s.watch.next { return false }
         let .Clips { clips, .. } = s.spec.input else { return false }
+        let .Some(current) = check_clip_path(clips[0], true, s.watch.identity, s.watch.bytes)? else { fail SourceError.InvalidSpec }
+        s.watch.identity = current.file_id()
         let from: Option<i64> = .None
         for r in s.watch.reaches { from = .Some(std.num.min<i64>(from ?? r.settled, r.settled)) }
         let after = (from ?? 0) - REREAD_US
@@ -170,6 +173,8 @@ priv fn pump_watch(mut s: Source, now: u64) -> bool
     if exit != (freemix.process.ProcExit.Code { code: 0 }) { fail child_error(child, exit)? }
     release_child(child)?
     s.watch.child = .None
+    let .Clips { clips, .. } = s.spec.input else { fail SourceError.InvalidSpec }
+    let _ = check_clip_path(clips[0], true, s.watch.identity, s.watch.bytes)?
     let found = parse_probe(s.watch.about, s.spec.audio_stream)
     measured(mut s.watch, found, g, has_video(s), s.spec.audio)?
     s.probes.insert(0, found)

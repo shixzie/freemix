@@ -26,13 +26,15 @@ priv fn commit_media_steps(
         for step in steps {
             match step {
                 .Stinger { slot, available } => settle_stinger(mut show, slot, available),
-                .Reloaded { input, playback } => {
-                    if show.media_index(input) is .Some(i) { show.media[i].playback = playback.clone() }
+                .Reloaded { input, cue, playback } => {
+                    if show.media_index(input) is .Some(i) && show.media[i].provider_clock && show.media[i].cue_generation == cue {
+                        show.media[i].playback = playback.clone()
+                    }
                 },
-                .Measured { input, available, complete } => {
-                    if show.media_index(input) is .Some(i) {
+                .Measured { input, cue, available, complete } => {
+                    if show.media_index(input) is .Some(i) && show.media[i].provider_clock && show.media[i].cue_generation == cue {
                         let original = show.media[i].playback.pending_events.len()
-                        let _ = try show.media[i].playback.update_source(available, complete)
+                        let _ = try show.media[i].playback.update_growing(available, complete)
                         // The HTTP projection already carries growth. Do not
                         // accumulate a second event per refresh while paused.
                         show.media[i].playback.pending_events.truncate(original)

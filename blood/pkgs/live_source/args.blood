@@ -314,7 +314,10 @@ priv fn check_spec(spec: SourceSpec) fails { SourceError } {
         .Clips { clips, .. } => {
             if clips.len() == 0 || clips.len() > MAX_CLIPS { fail SourceError.InvalidSpec }
             for c in clips {
-                if !clean(c.path, 4096) || c.start_ms > 1_000_000_000 { fail SourceError.InvalidSpec }
+                if !clean(c.path, 4096) || c.start_ms > 1_000_000_000 ||
+                    c.asset_parents > c.path.len() || (c.asset_parents > 0 && c.original.is_none()) {
+                    fail SourceError.InvalidSpec
+                }
                 if c.end_ms is .Some(end) {
                     if end <= c.start_ms || end > 1_000_000_000 { fail SourceError.InvalidSpec }
                 }

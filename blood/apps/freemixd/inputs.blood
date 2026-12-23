@@ -97,6 +97,11 @@ priv fn source_ms(frame: u64, rate: freemix.types.FrameRate) -> u64 fails { Medi
     ms
 }
 
+priv fn asset_depth(uri: str) -> u64 {
+    let key = freemix.persistence.asset_uri_key(uri) ?? ""
+    key.split("/").len()
+}
+
 priv fn clip_range(path: str, rate: freemix.types.FrameRate, start: u64, end: Option<u64>)
     -> freemix.live_source.Clip fails { MediaError } {
     let first = source_ms(start, rate)?
@@ -221,6 +226,7 @@ priv fn open_list(
     let .Some(active) = list.position() else { fail input_error(id, "missing active list item") }
     for item in list.items {
         let path = asset_path(root, item.asset_uri, id)?
+        let original = std.sys.Fs.lstat(path) catch { _ => fail input_error(id, "list item changed during preparation") }
         let rate = canvas.rate
         if item.mark_in > 0 || item.mark_out is .Some(_) {
             let info = freemix.live_source.inspect_clip(path) catch { error => fail input_error(id, std.text.show(error)) }
@@ -231,7 +237,10 @@ priv fn open_list(
                 }
             }
         }
-        clips.push(clip_range(path, rate, item.mark_in, item.mark_out)?)
+        let clip = clip_range(path, rate, item.mark_in, item.mark_out)?
+        clip.original = .Some(original)
+        clip.asset_parents = asset_depth(item.asset_uri)
+        clips.push(move clip)
     }
     let reader = ListReader {
         clips: move clips, canvas, active: list.active, cycle: list.cycle, position: active,

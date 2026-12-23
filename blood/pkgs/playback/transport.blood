@@ -950,7 +950,7 @@ pub fn MediaPlayback.update_source(
             frames: available_frames,
         }
     }
-    if m.complete && available_frames != m.available {
+    if m.complete && (!complete || available_frames != m.available) {
         fail MediaControlError.CompletedSourceChanged {
             frames: m.available,
             reported: available_frames,
@@ -964,6 +964,21 @@ pub fn MediaPlayback.update_source(
     }
     m.available = available_frames
     m.complete = complete
+}
+
+/// A re-cued growing decoder has seen additional bytes on the same file.
+/// Reopen measurement without moving the cursor, reviving a stopped reader,
+/// or accepting a shorter replacement. Ordinary clips stay sealed.
+pub fn MediaPlayback.update_growing(mut m: MediaPlayback, available_frames: u64, complete: bool)
+    fails { MediaControlError } {
+    let sealed = m.complete
+    if !complete || available_frames > m.available { m.complete = false }
+    m.update_source(available_frames, complete) catch {
+        e => {
+            m.complete = sealed
+            fail e
+        }
+    }
 }
 
 pub fn MediaPlayback.tick(mut m: MediaPlayback) -> MediaTick {

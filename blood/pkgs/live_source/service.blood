@@ -65,20 +65,38 @@ priv fn forget_growth(mut s: Source, mut dead: Vec<u64>) needs { freemix.process
     let _ = s.probes.remove(0)
 }
 
+/// Finishing an airing is terminal. A new cue or a settings edit can adopt
+/// bytes added to the same file after the idle-completion interval.
+priv fn resume_growth(mut watch: Watch, current: Option<std.sys.Stat>) {
+    if watch.complete && current is .Some(st) && st.len > watch.bytes {
+        watch.complete = false
+        watch.idle = 0
+        watch.next = 0
+    }
+}
+
 priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, at_ms: u64)
-    needs { freemix.process.Processes } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Fs } fails { SourceError } {
     let i = index_of(t, id)?
     if is_live(t.sources[i]) || !(spec.input is .Clips { .. }) { fail SourceError.NotSupported }
     check_spec(spec)?
     check_position(spec, clip, at_ms)?
     check_budget(t, spec, id)?
-    // Nothing below can fail.
     let same = false
     if t.sources[i].spec.input is .Clips { clips: old, .. } && spec.input is .Clips { clips: new, .. } {
-        same = t.sources[i].spec.growth is .Some(_) && spec.growth is .Some(_) && old[0].path == new[0].path &&
+        let growing = t.sources[i].spec.growth is .Some(_) && spec.growth is .Some(_) && old[0].path == new[0].path
+        same = growing &&
             t.sources[i].spec.audio == spec.audio && t.sources[i].spec.audio_stream == spec.audio_stream &&
             t.sources[i].spec.video is .Some(_) == (spec.video is .Some(_)) && t.sources[i].fault is .None
+        if growing {
+            let watch = t.sources[i].watch
+            let current = check_clip_path(new[clip], true, watch.identity, watch.bytes)?
+            if same { resume_growth(mut t.sources[i].watch, current) }
+        } else if new[clip].original.is_some() {
+            let _ = check_clip_path(new[clip], spec.growth.is_some(), .None, 0)?
+        }
     }
+    // Nothing below can fail.
     if !same {
         forget_growth(mut t.sources[i], mut t.dead)
         t.sources[i].probes = Map.new()
@@ -90,8 +108,12 @@ priv fn reconfigure_source(mut t: Table, id: u64, spec: SourceSpec, clip: u64, a
 }
 
 priv fn seek_source(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64)
-    needs { freemix.process.Processes } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Fs } fails { SourceError } {
     check_position(s.spec, clip, at_ms)?
+    if s.spec.input is .Clips { clips, .. } && (clips[clip].original.is_some() || s.watch.complete) {
+        let current = check_clip_path(clips[clip], s.spec.growth.is_some(), s.watch.identity, s.watch.bytes)?
+        resume_growth(mut s.watch, current)
+    }
     if s.spec.growth is .None {
         // The file may have been replaced since it was probed.
         let _ = s.probes.remove(clip)
@@ -100,7 +122,7 @@ priv fn seek_source(mut s: Source, mut dead: Vec<u64>, clip: u64, at_ms: u64)
 }
 
 priv fn restart_source(mut s: Source, mut dead: Vec<u64>)
-    needs { freemix.process.Processes } fails { SourceError } {
+    needs { freemix.process.Processes, std.sys.Fs } fails { SourceError } {
     if s.spec.input is .Device(_) { fail SourceError.NotSupported }
     if is_live(s) {
         move_to(mut s, mut dead, 0, 0)
@@ -147,7 +169,7 @@ priv struct Pass {
     child: Option<u64> = .None
 }
 
-priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Processes, std.sys.Env } {
+priv fn pump_all(mut t: Table, now: u64) -> Pass needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
     let pass = Pass {}
     bury(mut t.dead)
     for i in 0..t.sources.len() {
@@ -173,7 +195,7 @@ priv fn close_all(state: std.sync.Mutex<Table>) needs { freemix.process.Processe
 }
 
 /// Runs `ffprobe` and `ffmpeg` from PATH. Leaving its scope ends every child.
-pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clock, std.sys.Env } {
+pub layer Sources.Ffmpeg: Sources needs { freemix.process.Processes, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let state: std.sync.Mutex<Table> = std.sync.Mutex.new(Table {})
     defer close_all(state)
 

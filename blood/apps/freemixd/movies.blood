@@ -30,6 +30,10 @@ priv fn movie_spec(
 ) -> freemix.live_source.SourceSpec fails { MediaError } {
     let rate = playback.source_rate
     let clip = clip_range(binding.path, rate, settings.trim_in, settings.trim_out)?
+    if binding.original.is_some() {
+        clip.original = binding.original
+        clip.asset_parents = asset_depth(binding.uri)
+    }
     let growth: Option<freemix.live_source.Growth> = .None
     if settings.live_edge_offset_frames is .Some(offset) {
         let ms = (offset.to_u64() * rate.den * 1000 + rate.num - 1) / rate.num
@@ -76,7 +80,7 @@ priv fn reload_movie(
     feed.hold = next.state == .Ended
     feed.queue.pending.clear()
     feed.status.settings = .Some(settings)
-    steps.push(.Reloaded { input: slot.input, playback: move next })
+    steps.push(.Reloaded { input: slot.input, cue: feed.cue, playback: move next })
     true
 }
 
@@ -97,12 +101,14 @@ priv fn note_growth(
 ) fails { freemix.live_source.SourceError } {
     if measured.refreshes == 0 { return }
     let available = std.num.max(player.available_frames(), measured_frames(measured.available_us, player.source_rate)?)
-    if player.denominator > std.u64.MAX / available { fail freemix.live_source.SourceError.InvalidSpec }
+    if available == 0 || player.denominator == 0 || player.denominator > std.u64.MAX / available {
+        fail freemix.live_source.SourceError.InvalidSpec
+    }
     feed.status.growth = .Some(GrowthReport {
         available_frames: available, complete: measured.complete,
         refreshes: measured.refreshes, idle_refreshes: measured.idle_refreshes,
     })
-    if !player.is_complete() && (available > player.available_frames() || measured.complete) {
-        steps.push(.Measured { input: feed.id, available, complete: measured.complete })
+    if available > player.available_frames() || measured.complete != player.is_complete() {
+        steps.push(.Measured { input: feed.id, cue: feed.cue, available, complete: measured.complete })
     }
 }

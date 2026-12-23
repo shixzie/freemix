@@ -35,8 +35,10 @@ test "native playlist: a clean decoder end follows the matching take once, after
             let id = freemix.protocol.WireInputId { value: input.value }
             let seek = bun_command("seek", "seek", .Media { input: id, operation: .Seek { frame: 2 } })
             assert freemix.control.control_submit_at(mut core, bun_operator(), seek, 38)? is .Accepted { .. }
-            let stale = [MediaStep.Ended { input, cue: 1 }, .Delivered { input, cue: 1 }]
+            let stale = [MediaStep.Ended { input, cue: 1 }, .Delivered { input, cue: 1 },
+                .Measured { input, cue: 1, available: 500, complete: true }, .Reloaded { input, cue: 1, playback: clock.clone() }]
             assert commit_media_steps(mut core, media, stale) == 0
+            assert core.show().media[0].playback.available_frames() == clock.available_frames()
             assert core.show().playlist_end.is_none() && core.show().media[0].playback.position().value == 2
             let stop = bun_command("stop", "stop", .Media { input: id, operation: .Stop })
             assert freemix.control.control_submit_at(mut core, bun_operator(), stop, 42)? is .Accepted { .. }
@@ -54,7 +56,7 @@ test "native playlist: a clean decoder end follows the matching take once, after
             if growing {
                 assert core.show().media[0].playback.state == .Waiting
                 assert commit_media_steps(mut core, media, eof) == 0 && core.show().playlist_end.is_none()
-                assert commit_media_steps(mut core, media, [MediaStep.Measured { input, available: 4, complete: true }]) == 0
+                assert commit_media_steps(mut core, media, [MediaStep.Measured { input, cue: 3, available: 4, complete: true }]) == 0
             }
             assert commit_media_steps(mut core, media, eof) == 0
             assert core.show().playlist_end == .Some(1) && core.show().media[0].playback.output_tick == 4

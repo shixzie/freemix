@@ -1,0 +1,27 @@
+namespace freemix.live_source
+
+/// Every child reopens the path. Recheck on each spawn, including a loop
+/// or a delayed seek. A growing file can change length and timestamps but
+/// cannot change volume, identity or shrink below an observed measurement.
+priv fn check_clip_path(clip: Clip, growing: bool, watched: Option<std.sys.FileId>, floor: u64)
+    -> Option<std.sys.Stat> needs { std.sys.Fs } fails { SourceError } {
+    if !growing && clip.original.is_none() { return .None }
+    let path = clip.path.clone()
+    for _ in 0..clip.asset_parents {
+        let parent = std.path.parent(path) catch { _ => fail SourceError.InvalidSpec }
+        let st = std.sys.Fs.lstat(parent) catch { _ => fail SourceError.NotFound }
+        if st.kind != .Dir { fail SourceError.Replaced }
+        path = move parent
+    }
+    let current = std.sys.Fs.lstat(clip.path) catch { _ => fail SourceError.NotFound }
+    if current.kind != .File || current.file_id().is_none() { fail SourceError.Replaced }
+    if current.len < floor { fail SourceError.Truncated }
+    if watched.is_some() && watched != current.file_id() { fail SourceError.Replaced }
+    if clip.original is .Some(old) {
+        if old.kind != .File || old.file_id() != current.file_id() || (!growing && old != current) {
+            fail SourceError.Replaced
+        }
+        if current.len < old.len { fail SourceError.Truncated }
+    }
+    .Some(current)
+}

@@ -83,6 +83,79 @@ test "growth needs one unrepeated clip and sane limits" {
     for spec in bad { assert (try check_spec(spec)).is_err() }
 }
 
+test "growing clip: a new cue sees later writes to the same file and refuses equally sized replacement" {
+    provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
+        let dir = std.test.TempDir.with_prefix("fm-recue")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let whole = std.path.join(std.test.TempDir.path(dir), "whole.ts")
+        let path = std.path.join(std.test.TempDir.path(dir), "part.ts")
+        if !make_long(whole, "4")? { skip_without_ffmpeg()?; return }
+        let size = std.sys.Fs.lstat(whole)?.len
+        let blocks = (size + 1023) / 1024
+        assert append(whole, path, 0, blocks / 2)?
+        let original = std.sys.Fs.lstat(path)?
+        let clip = Clip { path: path.clone(), original: .Some(original), asset_parents: 1 }
+        let spec = SourceSpec { input: .Clips { clips: [clip.clone()], repeat: false }, video: .Some(SMALL), audio: true,
+            growth: .Some(Growth { refresh_ms: 80, idle_refreshes: 3 }) }
+        let id = Sources.open(spec)?
+        let early = listen(id, 1000, 4000)?
+        assert early.state == .Ended && early.pictures.len() > 10 && early.pictures.len() < 90
+        let first = Sources.status(id)?
+        assert first.growth is .Some(g) && g.complete && g.file_bytes == original.len
+        let other = Sources.open(spec)?
+        assert listen(other, 1000, 4000)?.state == .Ended
+        assert append(whole, path, blocks / 2, blocks)?
+        Sources.poll(5)
+        assert Sources.status(id)?.state == .Ended
+        Sources.reconfigure(other, spec, 0, 0)?
+        assert Sources.status(other)?.growth is .Some(g) && !g.complete
+        Sources.close(other)?
+        Sources.seek(id, 0, 0)?
+        assert Sources.status(id)?.growth is .Some(g) && !g.complete
+        let replayed = listen(id, 1000, 4000)?
+        assert replayed.state == .Ended && replayed.pictures.len() >= 100
+        let second = Sources.status(id)?
+        assert second.generation == first.generation + 1
+        assert second.growth is .Some(g) && g.complete && g.file_bytes == size
+        std.sys.Fs.write_atomic(path, std.sys.Fs.read(whole)?)?
+        assert std.sys.Fs.lstat(path)?.file_id() != original.file_id()
+        assert (try Sources.seek(id, 0, 0)) is .Err(.Replaced)
+        assert (try Sources.reconfigure(id, spec, 0, 0)) is .Err(.Replaced)
+        assert Sources.status(id)? == second
+        Sources.close(id)?
+        let fresh = Sources.open(spec)?
+        Sources.poll(0)
+        assert Sources.status(fresh)?.state == .Failed { error: .Replaced }
+        assert Sources.read(fresh, 1920)?.image.is_none()
+        Sources.close(fresh)?
+    } } }
+}
+
+test "checked clips reject linked parents, same-size edits and longer replacement before spawning a child" {
+    provide { Host } {
+        let dir = std.test.TempDir.with_prefix("fm-identity")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = std.test.TempDir.path(dir)
+        let assets = std.path.join(root, "assets")
+        std.sys.Fs.make_dir_all(assets)?
+        let path = std.path.join(assets, "film")
+        std.sys.Fs.write_atomic(path, b"01234")?
+        let st = std.sys.Fs.lstat(path)?
+        let clip = Clip { path: path.clone(), original: .Some(st), asset_parents: 1 }
+        assert check_clip_path(clip, false, .None, 0)? == .Some(st)
+        let linked = std.path.join(root, "redirect")
+        std.sys.Fs.symlink(assets, linked)?
+        let via = clip.clone()
+        via.path = std.path.join(linked, "film")
+        assert (try check_clip_path(via, false, .None, 0)) is .Err(.Replaced)
+        std.sys.Fs.write_atomic(path, b"54321")?
+        assert (try check_clip_path(clip, false, .None, 0)) is .Err(.Replaced)
+        assert (try check_clip_path(clip, true, st.file_id(), 5)) is .Err(.Replaced)
+        std.sys.Fs.write_atomic(path, b"543210")?
+        assert (try check_clip_path(clip, true, st.file_id(), 5)) is .Err(.Replaced)
+    }
+}
+
 test "a growing file plays every frame once, waits at its edge, completes and refuses truncation" {
     provide { Host } { provide { freemix.process.Processes.Posix } { provide { Sources.Ffmpeg } {
         let dir = std.test.TempDir.with_prefix("fmgrow")?

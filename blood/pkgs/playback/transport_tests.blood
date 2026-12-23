@@ -398,6 +398,12 @@ test "media playback trim validation and growing live edge" {
     m.update_source(5, true)?
     assert m.is_complete()
     assert (try m.update_source(6, true)).is_err()
+    assert (try m.update_source(5, false)).is_err()
+    assert (try m.update_growing(4, false)).is_err() && m.is_complete()
+    m.update_growing(5, false)?
+    assert !m.is_complete() && m.playable_end().value == 4
+    m.update_growing(6, true)?
+    assert m.is_complete() && m.playable_end().value == 6
     assert (try m.set_trim(FrameIndex.new(2), Option.Some(FrameIndex.new(1)))).is_err()
     assert (try m.set_trim(FrameIndex.new(0), Option.Some(FrameIndex.new(9)))).is_err()
     assert (try m.seek(FrameIndex.new(9))).is_err()

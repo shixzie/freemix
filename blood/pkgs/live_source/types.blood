@@ -34,6 +34,8 @@ pub enum SourceError {
     Empty
     /// A growing file became shorter.
     Truncated
+    /// A checked file or an asset directory changed between opens.
+    Replaced
     /// No data for `stall_ms`.
     Stalled
     /// A live input ended, or one of its streams did.
@@ -49,6 +51,10 @@ pub struct Clip {
     pub path: str
     pub start_ms: u64 = 0
     pub end_ms: Option<u64> = .None
+    /// Bundle clips pin the identity inspected at admission. Count the
+    /// directories below the bundle root, including assets itself.
+    pub original: Option<std.sys.Stat> = .None
+    pub asset_parents: u64 = 0
 }
 
 pub enum Input {
