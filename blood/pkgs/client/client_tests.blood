@@ -637,6 +637,19 @@ test "unknown result collision marks sent commands uncertain and requires resync
     assert request.resume_cursor is .None
 }
 
+test "replica accepts public LiveLAN settings only at a valid revision" {
+    let session = ts_ready_session(5)?
+    let entry = freemix.protocol.LiveLanEntry { enabled: true, max_viewers: 7, has_pin: true }
+    session.apply_event(ts_event(6, .LiveLanChanged { config: entry.clone() }), 10)?
+    assert session.replica.snapshot is .Some(s) && s.live_lan == entry
+    assert session.replica.revision == 6 && session.replica.last_event_kind == .Some("live_lan_changed")
+    let invalid = entry.clone()
+    invalid.max_viewers = 0
+    assert (try session.apply_event(ts_event(7, .LiveLanChanged { config: invalid }), 11)).is_err()
+    assert session.replica.revision == 6
+    assert session.replica.snapshot is .Some(s) && s.live_lan == entry
+}
+
 test "replica events stale gaps engine mismatch and fresh snapshot reason" {
     let session = ts_ready_session(5)?
     session.apply_event(ts_event(6, freemix.protocol.EventPayload.InputRenamed {

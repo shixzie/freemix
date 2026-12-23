@@ -119,6 +119,81 @@ priv fn t_studio_ready() -> StudioModel {
     applied.model
 }
 
+test "studio: LiveLAN requires an editor, a real source and an unlocked project" {
+    let viewer = t_studio_ready()
+    let settings = freemix.protocol.LiveLanSettings {
+        source: .Output(freemix.protocol.WireOutputId { value: 10 }), enabled: true,
+        max_viewers: 8, pin: .Some(freemix.protocol.WireLiveLanPin { digits: "00310254" }),
+    }
+    assert update(viewer, .ConfigureLiveLan(settings.clone())).refused
+    assert update(viewer, .History(.Undo)).refused
+    let model = update(viewer, .RoleGranted { role: .Graphics }).model
+    assert update(model, .RecordStart(1)).refused && update(model, .StreamStart(7)).refused
+    model.edit_locks_project = true
+    assert update(model, .ConfigureLiveLan(settings.clone())).refused
+    assert update(model, .History(.Undo)).refused
+    model.edit_locks_project = false
+    let queued = update(model, .ConfigureLiveLan(settings.clone()))
+    assert emit(queued)[0] == freemix.protocol.CommandPayload.LiveLanSet { settings: settings.clone() }
+    assert !std.text.show(queued.commands).contains("00310254")
+    assert !queued.model.live_lan.enabled
+    settings.source = .Output(freemix.protocol.WireOutputId { value: 11 })
+    assert update(model, .ConfigureLiveLan(settings.clone())).refused
+    settings.source = .Program
+    settings.max_viewers = 0
+    assert update(model, .ConfigureLiveLan(settings)).refused
+    assert emit(update(model, .History(.Undo)))[0] == freemix.protocol.CommandPayload.Undo { expected_edit: 3 }
+    assert update(model, .History(.Redo)).refused
+    let snapshot = t_snapshot(4)
+    snapshot.live_lan = freemix.protocol.LiveLanEntry { enabled: true, has_pin: true, max_viewers: 8 }
+    let enabled = apply_server_message(model, .Snapshot(snapshot), 2).model
+    assert enabled.live_lan.enabled && enabled.live_lan.has_pin
+    let live = freemix.protocol.LiveLanStatus { state: .Live, url: "http://localhost:7401/", viewers: 1, egress_kbps: 42 }
+    let playing = apply_server_message(enabled, .LiveLanStatus(live.clone()), 3).model
+    assert playing.revision == 4 && playing.live_lan_status == .Some(live.clone())
+    let event = t_event(5, .LiveLanChanged { config: freemix.protocol.LiveLanEntry {} })
+    let ended = apply_server_message(playing, .Event(event), 4).model
+    assert !ended.live_lan.enabled && ended.live_lan_status is .None
+    assert apply_server_message(ended, .LiveLanStatus(live), 5).model.live_lan_status is .None
+}
+
+test "studio: output samples respect engine identity, sequence, wide ids and desired state" {
+    let snapshot = t_snapshot(4)
+    let target = freemix.protocol.WireStreamTargetId { value: 0x100000000 }
+    let recorder = freemix.protocol.WireRecorderSlot { value: 2 }
+    snapshot.streams = [freemix.protocol.StreamStatus {
+        target, name: "HLS", desired_running: true, realized: .Starting, detail: .None,
+    }]
+    snapshot.recordings = [freemix.protocol.RecordingStatus { recorder, desired_active: true }]
+    let model = apply_server_message(t_studio_ready(), .Snapshot(snapshot), 2).model
+    assert model.recordings[0].desired_active && model.streams[0].desired_running
+    let report = freemix.protocol.StreamStatusMessage { server: t_server(), sequence: 1, samples: [
+        freemix.protocol.StreamStatusSample {
+            target, realized: .Live, connected: true, muxed_bytes: 20, enqueued_pairs: 2,
+            dropped_pairs: 0, reconnects: 0, uptime_ms: 300, bitrate_kbps: 3000, failure: .None, local: .None,
+        }
+    ] }
+    let up = apply_server_message(model, .StreamStatus(report.clone()), 3).model
+    assert up.streams[0].target == target.value && up.streams[0].realized == .Live
+    report.samples[0].realized = .Failed
+    assert apply_server_message(up, .StreamStatus(report.clone()), 4).model == up
+    report.sequence = 2
+    report.server.log_id = "different"
+    assert apply_server_message(up, .StreamStatus(report), 5).model == up
+    let event = t_event(5, .StreamChanged { target, desired_running: false })
+    let off = apply_server_message(up, .Event(event), 6).model
+    assert off.streams[0].name == "HLS" && !off.streams[0].desired_running && off.streams[0].realized == .Live
+    let rec = freemix.protocol.RecorderStatusMessage { server: t_server(), sequence: 1, samples: [
+        freemix.protocol.RecorderStatusSample {
+            recorder, realized: .Recording, elapsed_ms: 500, failure: .None, free_bytes: .Some(9876), remaining_seconds: .Some(1),
+        }
+    ] }
+    let active = apply_server_message(off, .RecorderStatus(rec.clone()), 7).model
+    assert active.recorder_status == .Some(rec)
+    let lost = update(active, .ConnectionChanged { status: .Disconnected, reconnect: .None, error: .None }).model
+    assert lost.recorder_status is .None && lost.stream_status is .None
+}
+
 test "studio: snapshot installs replicated state and reconciles panels" {
     let model = t_studio_ready()
     assert model.has_view
