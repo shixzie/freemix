@@ -19,7 +19,6 @@ pub struct InputRequest {
     format: freemix.types.VideoFormat
     source: freemix.model.InputKind
     list: Option<freemix.model.MediaList> = .None
-    screen: Option<freemix.devices.Device> = .None
 }
 
 pub enum PreparedInput {
@@ -143,11 +142,6 @@ priv fn prepare_one(request: InputRequest) -> PreparedInput
             .Capture { device, mic }
         },
         .SystemAudio { config } => .Capture { device: probe_input(id, .SystemAudio, config.device)?, mic: .None },
-        .ScreenCapture { .. } => {
-            let .Some(bound) = request.screen else { fail input_error(id, "screen not authorized") }
-            let device = freemix.devices.refresh_x11(bound) catch { _ => fail decoder_error(id, "Screen", .Disconnected) }
-            .Capture { device, mic: .None }
-        },
         _ => fail input_error(id, "unsupported source"),
     }
 }

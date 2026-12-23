@@ -2,10 +2,12 @@ namespace freemixd_main
 
 // Only memory-backed assets and inert descriptors. No polling, host
 // subprocess, live capture device, network, or storage service.
-priv bundle InputTestHost = {
+priv bundle DetachedInputFeeds = { freemix.live_source.ScreenFeeds.Off }
+priv bundle FixtureInputs = {
     std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, std.sys.Env.Empty,
     freemix.process.Processes.Unavailable, freemix.devices.Displays, InputQueue.Live, TimedImageQueue.Live,
 }
+priv bundle InputTestHost = { FixtureInputs, DetachedInputFeeds }
 
 priv fn with_input(show: freemix.engine.ShowState, command: freemix.engine.EngineCommand)
     -> freemix.engine.ShowState needs { std.test.Asserts } {
@@ -21,7 +23,7 @@ priv fn pending_request() -> InputRequest needs { InputQueue } fails { MediaErro
 }
 
 priv fn admit_edits(mut live: MediaState, mut show: freemix.engine.ShowState, template: freemix.model.Project)
-    needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes, freemix.devices.Displays, std.sys.Fs } {
+    needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes, freemix.live_source.ScreenFeeds, std.sys.Fs } {
     let p = freemix.control.project_from_show(template, show)
     if reconcile_inputs(mut live, show, p) is .Some(answer) { activate_input(mut show, answer) }
 }

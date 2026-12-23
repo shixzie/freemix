@@ -1,0 +1,645 @@
+namespace freemix.live_source
+
+// Live pictures and sound of one granted screen or window. The target is
+// measured again twice a second. A changed size reopens the capture on the
+// new rectangle; a changed owner ends the grant.
+
+pub const MAX_SCREEN_FEEDS: u64 = 8
+priv const SCREEN_CHECK_NS: u64 = 500 * NS_PER_MS
+priv const SCREEN_CHECK_LIMIT_NS: u64 = 3000 * NS_PER_MS
+priv const SCREEN_STALL_NS: u64 = 10_000 * NS_PER_MS
+priv const SCREEN_SOUND_NS: u64 = 2000 * NS_PER_MS
+priv const SCREEN_TRIES: u64 = 10
+/// Sound held before a tap is first heard, and the most it may hold.
+priv const TAP_LEAD: u64 = 960
+priv const TAP_LIMIT: u64 = 9600
+
+@derive(Copy, Eq, Show)
+pub enum ScreenSound {
+    Off
+    /// Everything the default output plays.
+    System
+    /// The playback streams of the window's own processes.
+    Application
+}
+
+pub struct ScreenSpec {
+    /// Measured by `freemix.devices` when the operator granted capture.
+    pub target: freemix.devices.ScreenTarget
+    pub canvas: Canvas
+    pub crop: Option<freemix.devices.ScreenRegion> = .None
+    pub cursor: bool = true
+    /// A cap; the canvas rate is the other one.
+    pub fps: u64 = 30
+    pub sound: ScreenSound = .Off
+    pub paused: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScreenState {
+    Opening
+    Live
+    Paused
+    /// Minimized, off the desktop, or cropped to nothing. Resumes by itself.
+    Hidden
+    /// A closed window stays gone until a new grant. A display may return.
+    TargetGone { returns: bool }
+    Reopening { attempt: u64, error: SourceError }
+    Failed { error: SourceError }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ScreenSoundState {
+    Off
+    Opening
+    Live
+    /// The application plays nothing now.
+    NoStream
+    Unsupported
+    Failed
+}
+
+pub struct ScreenBlock {
+    pub state: ScreenState
+    /// The newest unread picture, fitted into the canvas. Show a slate for
+    /// any state but Live and Paused.
+    pub image: Option<freemix.types.RawVideo> = .None
+    /// Interleaved stereo at 48 kHz, exactly the requested count.
+    pub audio: Option<Vec<f32>> = .None
+    pub generation: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenStatus {
+    pub id: u64
+    pub state: ScreenState
+    pub sound: ScreenSoundState
+    /// The captured area in target pixels, zero while nothing is captured.
+    pub width: u64
+    pub height: u64
+    pub generation: u64
+    pub dropped: u64
+    pub reopens: u64
+}
+
+pub service ScreenFeeds default ScreenFeeds.Off {
+    fn open(spec: ScreenSpec) -> u64 fails { SourceError }
+    /// One nonblocking pass over every feed. Call it on every reactor turn.
+    fn poll()
+    fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError }
+    /// A paused feed runs no capture at all.
+    fn pause(id: u64, paused: bool) fails { SourceError }
+    /// Only after a new operator grant. Also restarts a gone or failed feed.
+    fn grant(id: u64, target: freemix.devices.ScreenTarget) fails { SourceError }
+    fn status(id: u64) -> ScreenStatus fails { SourceError }
+    fn close(id: u64) fails { SourceError }
+}
+
+/// A host without a capture backend must refuse the grant before it can
+/// advertise a source. This layer has no authority to open a display.
+pub layer ScreenFeeds.Off: ScreenFeeds {
+    fn open(spec: ScreenSpec) -> u64 fails { SourceError } { fail SourceError.Device(.Unsupported) }
+    fn poll() {}
+    fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn pause(id: u64, paused: bool) fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn grant(id: u64, target: freemix.devices.ScreenTarget) fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn status(id: u64) -> ScreenStatus fails { SourceError } { fail SourceError.UnknownSource { id } }
+    fn close(id: u64) fails { SourceError } { fail SourceError.UnknownSource { id } }
+}
+
+/// One query tool and what it has printed.
+priv struct ScreenTask {
+    child: u64
+    out: Vec<u8> = []
+    closed: bool = false
+    exit: Option<freemix.process.ProcExit> = .None
+}
+
+priv struct ScreenCheck {
+    tasks: Vec<ScreenTask>
+    began: u64
+    /// It began after the running capture delivered its first picture.
+    covers: bool
+}
+
+priv struct ScreenTap {
+    tool: freemix.devices.ScreenTool
+    child: u64
+    carry: Vec<u8> = []
+    held: Vec<f32> = []
+    primed: bool = false
+}
+
+priv struct ScreenFeed {
+    id: u64
+    spec: ScreenSpec
+    state: ScreenState = .Opening
+    paused: bool
+    check: Option<ScreenCheck> = .None
+    next_check: u64 = 0
+    child: Option<u64> = .None
+    input: Option<freemix.devices.ScreenInput> = .None
+    area: Option<freemix.devices.ScreenRegion> = .None
+    partial: Vec<u8> = []
+    filled: u64 = 0
+    fresh: Option<Vec<u8>> = .None
+    /// The capture delivered a picture, and the target was still the granted one after that.
+    framed: bool = false
+    proven: bool = false
+    moved_at: u64 = 0
+    attempts: u64 = 0
+    generation: u64 = 0
+    frames_out: u64 = 0
+    dropped: u64 = 0
+    reopens: u64 = 0
+    sound: ScreenSoundState = .Off
+    query: Option<ScreenCheck> = .None
+    next_query: u64 = 0
+    taps: Vec<ScreenTap> = []
+}
+
+priv struct ScreenTable {
+    next: u64 = 1
+    feeds: Vec<ScreenFeed> = []
+    dead: Vec<u64> = []
+}
+
+priv fn screen_kill(child: u64, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    try { freemix.process.Processes.abort(child)? } catch { _ => dead.push(child) }
+}
+
+priv fn drop_check(mut slot: Option<ScreenCheck>, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    if slot.take() is .Some(check) { for task in check.tasks { screen_kill(task.child, mut dead) } }
+}
+
+priv fn stop_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    drop_check(mut f.query, mut dead)
+    for t in f.taps { screen_kill(t.child, mut dead) }
+    f.taps = []
+    f.next_query = 0
+    f.sound = if f.spec.sound == .Off { .Off } else { .Opening }
+}
+
+/// Ends the capture and discards everything not yet read, so nothing from
+/// before a doubt about the target is shown after it.
+priv fn stop_screen(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    drop_check(mut f.check, mut dead)
+    stop_taps(mut f, mut dead)
+    if f.child.take() is .Some(child) { screen_kill(child, mut dead) }
+    f.input = .None
+    f.area = .None
+    f.partial = []
+    f.filled = 0
+    f.fresh = .None
+    f.framed = false
+    f.proven = false
+}
+
+priv fn screen_fault(mut f: ScreenFeed, mut dead: Vec<u64>, error: SourceError, now: u64) needs { freemix.process.Processes } {
+    stop_screen(mut f, mut dead)
+    if error == .Device(.Lost) {
+        let returns = f.spec.target.returns()
+        f.state = .TargetGone { returns }
+        f.next_check = now + 2 * SCREEN_CHECK_NS
+        return
+    }
+    f.attempts += 1
+    let final_error = !retryable(error) || error is .Device(.Unsupported | .MissingTool | .Denied | .InvalidSelection | .InvalidFormat)
+    if final_error || f.attempts > SCREEN_TRIES {
+        f.state = .Failed { error }
+        return
+    }
+    f.reopens += 1
+    f.state = .Reopening { attempt: f.attempts, error }
+    let ms = 250u64
+    for _ in 1..f.attempts { ms = std.num.min<u64>(ms * 2, 5000) }
+    f.next_check = now + ms * NS_PER_MS
+}
+
+priv fn screen_tasks(tools: Vec<freemix.devices.ScreenTool>, mut dead: Vec<u64>) -> Vec<ScreenTask>
+    needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    let tasks: Vec<ScreenTask> = []
+    for tool in tools {
+        match (try spawn(tool.program, tool.args, true, false)) {
+            .Ok(child) => tasks.push(ScreenTask { child }),
+            .Err(error) => {
+                for t in tasks { screen_kill(t.child, mut dead) }
+                fail error
+            }
+        }
+    }
+    tasks
+}
+
+/// True once every tool has exited and its output is complete.
+priv fn pump_tasks(mut check: ScreenCheck, now: u64) -> bool needs { freemix.process.Processes } fails { SourceError } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let ready = true
+    for task in mut check.tasks {
+        for _ in 0..64 {
+            if task.closed { break }
+            match read_port(task.child, .Stdout, mut buf)? {
+                .Blocked => break,
+                .Closed => task.closed = true,
+                .Moved { bytes } => {
+                    task.out.push_bytes(buf[0..bytes])
+                    if task.out.len() > 262_144 { fail SourceError.Device(.Overflow) }
+                }
+            }
+        }
+        if task.exit.is_none() && check_child(task.child)?.phase is .Exited { exit } { task.exit = .Some(exit) }
+        if !task.closed || task.exit.is_none() { ready = false }
+    }
+    if !ready && now > check.began + SCREEN_CHECK_LIMIT_NS { fail SourceError.Stalled }
+    ready
+}
+
+/// The tools' texts, after all of them succeeded. Releases every child.
+priv fn finish_tasks(check: ScreenCheck, mut dead: Vec<u64>) -> Vec<str> needs { freemix.process.Processes } fails { SourceError } {
+    let outputs: Vec<str> = []
+    let error: Option<SourceError> = .None
+    for task in check.tasks {
+        if task.exit != .Some(.Code { code: 0 }) && error.is_none() {
+            let log = match (try freemix.process.Processes.stderr(task.child)) {
+                .Ok(tail) => std.text.from_utf8_lossy(tail.bytes.view_of()),
+                .Err(_) => "",
+            }
+            error = .Some(.Device(if freemix.devices.screen_query_lost(log) { .Lost } else { .ProbeFailed }))
+        }
+        outputs.push(std.text.from_utf8_lossy(task.out.view_of()))
+        if (try freemix.process.Processes.release(task.child)).is_err() { screen_kill(task.child, mut dead) }
+    }
+    if error is .Some(e) { fail e }
+    outputs
+}
+
+priv fn screen_decode_args(input: freemix.devices.ScreenInput, c: Canvas) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-xerror", "-filter_threads", "2"]
+    for a in input.args { args.push(a.clone()) }
+    pair(mut args, "-map", "0:v:0")
+    let size = "${c.width}:${c.height}"
+    pair(mut args, "-vf", "${input.filter}scale=${size}:force_original_aspect_ratio=decrease,format=rgba,pad=${size}:(ow-iw)/2:(oh-ih)/2:color=black@0")
+    pair(mut args, "-fps_mode", "passthrough")
+    pair(mut args, "-c:v", "rawvideo")
+    pair(mut args, "-f", "rawvideo")
+    args.push("pipe:1")
+    args
+}
+
+priv fn screen_fps(spec: ScreenSpec) -> u64 {
+    std.num.min<u64>(spec.fps, (spec.canvas.rate.num + spec.canvas.rate.den - 1) / spec.canvas.rate.den)
+}
+
+/// Applies one measurement of a target that is still the granted one.
+priv fn apply_sight(mut f: ScreenFeed, mut dead: Vec<u64>, sight: freemix.devices.ScreenSight, covers: bool, now: u64)
+    needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    f.spec.target = sight.target.clone()
+    f.next_check = now + SCREEN_CHECK_NS
+    let .Some(area) = freemix.devices.screen_region(sight, f.spec.crop) else {
+        stop_screen(mut f, mut dead)
+        f.state = .Hidden
+        return
+    }
+    let input = freemix.devices.screen_input(f.spec.target, area, f.spec.cursor, screen_fps(f.spec)) catch {
+        e => fail SourceError.Device(e),
+    }
+    if f.child.is_some() {
+        if f.area == .Some(area) && f.input == .Some(input.clone()) {
+            if covers && !f.proven {
+                f.proven = true
+                f.attempts = 0
+                f.state = .Live
+            } else if f.framed && !f.proven { f.next_check = now }
+            return
+        }
+        stop_screen(mut f, mut dead)
+        f.reopens += 1
+    }
+    f.child = .Some(spawn("ffmpeg", screen_decode_args(input, f.spec.canvas), true, false)?)
+    f.input = .Some(input)
+    f.area = .Some(area)
+    f.moved_at = now
+    f.generation += 1
+    if !(f.state is .Reopening { .. }) { f.state = .Opening }
+}
+
+priv fn pump_check(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, freemix.devices.Displays } fails { SourceError } {
+    if f.check.is_none() {
+        if now < f.next_check { return }
+        let tools = freemix.devices.screen_queries(f.spec.target) catch { e => fail SourceError.Device(e) }
+        f.check = .Some(ScreenCheck { tasks: screen_tasks(tools, mut dead)?, began: now, covers: f.framed })
+    }
+    let .Some(check) = f.check.take() else { return }
+    match (try pump_tasks(mut check, now)) {
+        .Ok(true) => (),
+        .Ok(false) => {
+            f.check = .Some(move check)
+            return
+        }
+        .Err(error) => {
+            f.check = .Some(move check)
+            fail error
+        }
+    }
+    let covers = check.covers
+    let outputs = finish_tasks(check, mut dead)?
+    let sight = freemix.devices.screen_sight(f.spec.target, outputs) catch { e => fail SourceError.Device(e) }
+    apply_sight(mut f, mut dead, sight, covers, now)?
+}
+
+priv fn pump_picture(mut f: ScreenFeed, now: u64) needs { freemix.process.Processes } fails { SourceError } {
+    let .Some(child) = f.child else { return }
+    let size = f.spec.canvas.width * f.spec.canvas.height * 4
+    let finished = 0u64
+    while finished < 2 {
+        if f.partial.len() == 0 { f.partial = Vec.zeroed_u8(size) }
+        match read_port(child, .Stdout, mut f.partial[f.filled..])? {
+            .Blocked => break,
+            .Closed => {
+                let status = check_child(child)?
+                let .Exited { exit } = status.phase else { break }
+                let error = child_error(child, exit)?
+                // X11 answers "permission denied" for a rectangle that no longer exists.
+                if f.spec.target.is_x11() && error == .Denied { error = .Disconnected }
+                if error is .Decoder { .. } { error = .Disconnected }
+                fail error
+            }
+            .Moved { bytes } => {
+                f.moved_at = now
+                f.filled += bytes
+                if f.filled < size { continue }
+                f.filled = 0
+                finished += 1
+                let done: Vec<u8> = []
+                std.mem.swap(mut done, mut f.partial)
+                if f.fresh.is_some() && f.proven { f.dropped += 1 }
+                f.fresh = .Some(move done)
+                if !f.framed {
+                    f.framed = true
+                    f.next_check = now
+                }
+            }
+        }
+    }
+    let _ = check_child(child)?
+    if now > f.moved_at + SCREEN_STALL_NS { fail SourceError.Stalled }
+}
+
+/// The taps the last query calls for.
+priv fn wanted_taps(f: ScreenFeed, output: str) -> Vec<freemix.devices.ScreenTool> needs { std.sys.Fs } fails { SourceError } {
+    let tools: Vec<freemix.devices.ScreenTool> = []
+    if f.spec.sound == .System {
+        tools.push(freemix.devices.screen_system_tap(output) catch { e => fail SourceError.Device(e) })
+    } else if f.spec.target is .Window(w) {
+        for id in (freemix.devices.screen_streams(output, w) catch { e => fail SourceError.Device(e) }) {
+            tools.push(freemix.devices.screen_stream_tap(id))
+        }
+    }
+    tools
+}
+
+priv fn sync_taps(mut f: ScreenFeed, mut dead: Vec<u64>, tools: Vec<freemix.devices.ScreenTool>)
+    needs { freemix.process.Processes, std.sys.Env } fails { SourceError } {
+    let i = 0u64
+    while i < f.taps.len() {
+        if tools.contains(f.taps[i].tool) { i += 1 } else {
+            screen_kill(f.taps[i].child, mut dead)
+            let _ = f.taps.try_remove(i)
+        }
+    }
+    for tool in tools {
+        let open = false
+        for t in f.taps { if t.tool == tool { open = true } }
+        if !open { f.taps.push(ScreenTap { tool: tool.clone(), child: spawn(tool.program, tool.args, true, false)? }) }
+    }
+    if f.taps.is_empty() { f.sound = .NoStream } else if f.sound != .Live { f.sound = .Opening }
+}
+
+priv fn pump_query(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } fails { SourceError } {
+    if f.query.is_none() {
+        if now < f.next_query { return }
+        f.next_query = now + SCREEN_SOUND_NS
+        let tool = if f.spec.sound == .System { freemix.devices.screen_sink_query() } else { freemix.devices.screen_stream_query() }
+        f.query = .Some(ScreenCheck { tasks: screen_tasks([tool], mut dead)?, began: now, covers: false })
+    }
+    let .Some(query) = f.query.take() else { return }
+    let ready = try pump_tasks(mut query, now)
+    if ready is .Ok(true) {
+        let outputs = finish_tasks(query, mut dead)?
+        let tools = wanted_taps(f, outputs[0])?
+        sync_taps(mut f, mut dead, tools)?
+        return
+    }
+    f.query = .Some(move query)
+    if ready is .Err(error) { fail error }
+}
+
+priv fn tap_pcm(mut t: ScreenTap, data: [u8]) {
+    t.carry.push_bytes(data)
+    let whole = t.carry.len() / 8 * 2
+    for i in 0..whole {
+        let bits = std.bytes.load_u32_le(t.carry, i * 4)
+        t.held.push(if bits & 0x7f80_0000 == 0x7f80_0000 { 0.0 } else { std.f32.from_bits(bits) })
+    }
+    t.carry.consume(whole * 4)
+    // Old sound goes first, so a stalled reader does not add delay.
+    if t.held.len() > TAP_LIMIT * 2 { t.held = t.held[t.held.len() - TAP_LEAD * 2..].to_vec() }
+}
+
+priv fn pump_taps(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    let buf: [u8; 16384] = [0u8; 16384]
+    let i = 0u64
+    while i < f.taps.len() {
+        let open = true
+        for _ in 0..8 {
+            match (try read_port(f.taps[i].child, .Stdout, mut buf)) {
+                .Ok(.Moved { bytes }) => tap_pcm(mut f.taps[i], buf[0..bytes]),
+                .Ok(.Blocked) => break,
+                _ => {
+                    open = false
+                    break
+                }
+            }
+        }
+        if open && (try check_child(f.taps[i].child)).is_err() { open = false }
+        if open { i += 1 } else {
+            // The stream ended. The next query finds a new one.
+            screen_kill(f.taps[i].child, mut dead)
+            let _ = f.taps.try_remove(i)
+            if f.taps.is_empty() { f.sound = .NoStream }
+        }
+    }
+}
+
+/// Sound never decides about the picture: its failures only change `sound`.
+priv fn pump_sound(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs } {
+    if f.spec.sound == .Off || !f.proven || f.sound == .Unsupported { return }
+    // macOS offers no such tap to a tool. A loopback device is a separate input.
+    if !f.spec.target.is_x11() {
+        f.sound = .Unsupported
+        return
+    }
+    if (try pump_query(mut f, mut dead, now)) is .Err(error) {
+        stop_taps(mut f, mut dead)
+        f.sound = if error == .MissingTool { .Unsupported } else { .Failed }
+        f.next_query = now + 2 * SCREEN_SOUND_NS
+    }
+    pump_taps(mut f, mut dead)
+}
+
+priv fn pump_screen(mut f: ScreenFeed, mut dead: Vec<u64>, now: u64)
+    needs { freemix.process.Processes, std.sys.Env, std.sys.Fs, freemix.devices.Displays } {
+    if f.paused || f.state is .Failed { .. } || f.state == (ScreenState.TargetGone { returns: false }) { return }
+    let result = try {
+        pump_check(mut f, mut dead, now)?
+        pump_picture(mut f, now)?
+        // A picture that just arrived asks for its check in the same pass.
+        if f.framed && !f.proven { pump_check(mut f, mut dead, now)? }
+        true
+    } catch {
+        e => {
+            screen_fault(mut f, mut dead, e, now)
+            false
+        }
+    }
+    if result { pump_sound(mut f, mut dead, now) }
+}
+
+priv fn mix_taps(mut f: ScreenFeed, n: u64) -> Option<Vec<f32>> {
+    let out: Option<Vec<f32>> = .None
+    for t in mut f.taps {
+        if !t.primed && t.held.len() < (n + TAP_LEAD) * 2 { continue }
+        t.primed = t.held.len() >= n * 2
+        let mixed = out.take() ?? Vec.filled(n * 2, 0.0f32)
+        let count = std.num.min<u64>(n * 2, t.held.len())
+        for i in 0..count { mixed[i] = mixed[i] + t.held[i] }
+        t.held = t.held[count..].to_vec()
+        out = .Some(move mixed)
+    }
+    if out.is_some() { f.sound = .Live }
+    out
+}
+
+priv fn read_screen(mut f: ScreenFeed, n: u64) -> ScreenBlock fails { SourceError } {
+    if f.spec.sound != .Off && (n == 0 || n > MAX_READ) { fail SourceError.InvalidRead }
+    let block = ScreenBlock { state: if f.paused { .Paused } else { f.state }, generation: f.generation }
+    if f.paused || !f.proven { return block }
+    if f.fresh.take() is .Some(data) {
+        let c = f.spec.canvas
+        let pts = c.rate.pts_ns(f.frames_out)
+        block.image = .Some(freemix.types.RawVideo {
+            data: move data
+            format: freemix.types.VideoFormat {
+                dims: freemix.types.VideoDimensions { width: c.width, height: c.height }
+                rate: c.rate, pixel: .Rgba8, scan: .Progressive, color: freemix.types.BT709_LIMITED
+            }
+            pts_ns: pts
+            duration_ns: (c.rate.pts_ns(f.frames_out + 1) - pts).to_u64()
+        })
+    }
+    f.frames_out += 1
+    if f.spec.sound != .Off { block.audio = mix_taps(mut f, n) }
+    block
+}
+
+priv fn open_screen(mut t: ScreenTable, spec: ScreenSpec) -> u64 fails { SourceError } {
+    let c = spec.canvas
+    if c.width < 2 || c.height < 2 || c.width > 8192 || c.height > 8192 || c.width * c.height > 4096 * 2160 ||
+        c.rate.den == 0 || c.rate.den > 100_000 || c.rate.num < c.rate.den || c.rate.num > c.rate.den * 240 ||
+        spec.fps == 0 || spec.fps > 240 { fail SourceError.InvalidSpec }
+    if spec.sound == .Application && !(spec.target is .Window(_)) { fail SourceError.InvalidSpec }
+    if spec.crop is .Some(r) && (r.width < 2 || r.height < 2) { fail SourceError.InvalidSpec }
+    let _ = freemix.devices.screen_queries(spec.target) catch { e => fail SourceError.Device(e) }
+    if t.feeds.len() >= MAX_SCREEN_FEEDS { fail SourceError.Capacity }
+    let id = t.next
+    t.next += 1
+    t.feeds.push(ScreenFeed { id, spec: spec.clone(), paused: spec.paused,
+        sound: if spec.sound == .Off { .Off } else { .Opening } })
+    id
+}
+
+priv fn screen_index(t: ScreenTable, id: u64) -> u64 fails { SourceError } {
+    for i in 0..t.feeds.len() { if t.feeds[i].id == id { return i } }
+    fail SourceError.UnknownSource { id }
+}
+
+priv fn restart_screen(mut f: ScreenFeed, mut dead: Vec<u64>) needs { freemix.process.Processes } {
+    stop_screen(mut f, mut dead)
+    f.attempts = 0
+    f.next_check = 0
+    f.state = .Opening
+}
+
+priv fn close_screens(state: std.sync.Mutex<ScreenTable>) needs { freemix.process.Processes } {
+    state.with { mut t =>
+        for i in 0..t.feeds.len() { stop_screen(mut t.feeds[i], mut t.dead) }
+        t.feeds = []
+    }
+}
+
+/// Runs xprop, xwininfo, xrandr, pactl, parec and ffmpeg from PATH, each
+/// without a shell. Leaving its scope ends every child.
+pub layer ScreenFeeds.Tools: ScreenFeeds
+    needs { freemix.process.Processes, freemix.devices.Displays, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let state: std.sync.Mutex<ScreenTable> = std.sync.Mutex.new(ScreenTable {})
+    defer close_screens(state)
+
+    fn open(spec: ScreenSpec) -> u64 fails { SourceError } { state.with_try { mut t => open_screen(mut t, spec)? } }
+
+    fn poll() {
+        let now = std.sys.Clock.now()
+        state.with { mut t =>
+            bury(mut t.dead)
+            for i in 0..t.feeds.len() { pump_screen(mut t.feeds[i], mut t.dead, now) }
+        }
+    }
+
+    fn read(id: u64, frames: u64) -> ScreenBlock fails { SourceError } {
+        state.with_try { mut t =>
+            let i = screen_index(t, id)?
+            read_screen(mut t.feeds[i], frames)?
+        }
+    }
+
+    fn pause(id: u64, paused: bool) fails { SourceError } {
+        state.with_try { mut t =>
+            let i = screen_index(t, id)?
+            if t.feeds[i].paused != paused {
+                t.feeds[i].paused = paused
+                // Pausing keeps a closed window closed.
+                let ended = t.feeds[i].state is .TargetGone { .. } | .Failed { .. }
+                if ended { stop_screen(mut t.feeds[i], mut t.dead) } else { restart_screen(mut t.feeds[i], mut t.dead) }
+            }
+        }
+    }
+
+    fn grant(id: u64, target: freemix.devices.ScreenTarget) fails { SourceError } {
+        let _ = freemix.devices.screen_queries(target) catch { e => fail SourceError.Device(e) }
+        state.with_try { mut t =>
+            let i = screen_index(t, id)?
+            if t.feeds[i].spec.sound == .Application && !(target is .Window(_)) { fail SourceError.InvalidSpec }
+            t.feeds[i].spec.target = target.clone()
+            restart_screen(mut t.feeds[i], mut t.dead)
+        }
+    }
+
+    fn status(id: u64) -> ScreenStatus fails { SourceError } {
+        state.with_try { mut t =>
+            let f = t.feeds[screen_index(t, id)?]
+            let (width, height) = if f.area is .Some(r) { (r.width, r.height) } else { (0u64, 0u64) }
+            ScreenStatus { id, state: if f.paused { .Paused } else { f.state }, sound: f.sound, width, height,
+                generation: f.generation, dropped: f.dropped, reopens: f.reopens }
+        }
+    }
+
+    fn close(id: u64) fails { SourceError } {
+        state.with_try { mut t =>
+            let i = screen_index(t, id)?
+            stop_screen(mut t.feeds[i], mut t.dead)
+            let _ = t.feeds.try_remove(i)
+        }
+    }
+}

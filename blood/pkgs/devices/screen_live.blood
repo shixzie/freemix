@@ -1,0 +1,428 @@
+namespace freemix.devices
+
+// Live screen and window capture: who a target is, whether it is still the
+// same one, and how to read it. On X11 a window is identified by its ID, its
+// client's process and that process's start time, because X11 reuses window
+// IDs and Linux reuses process IDs. The process ID is declared by the client,
+// so this guards against reuse, not against a hostile local X11 client.
+
+pub const MAX_SCREEN_WINDOWS: u64 = 48
+/// Playback streams of one application captured together.
+pub const MAX_SCREEN_STREAMS: u64 = 4
+
+/// Holds titles and names from the desktop. Show only to the local operator.
+@derive(Eq, Show)
+pub struct ScreenWindow {
+    pub display: str
+    pub id: u64
+    pub app: str
+    pub title: str
+    pub pid: u64
+    /// Clock ticks from boot to the start of the process.
+    pub started: u64
+    pub x: i64
+    pub y: i64
+    pub width: u64
+    pub height: u64
+    /// False while minimized or on another desktop.
+    pub visible: bool
+}
+
+/// Whether `now` is the granted window. Title, position and size may change.
+pub fn ScreenWindow.same(w: ScreenWindow, now: ScreenWindow) -> bool {
+    w.display == now.display && w.id == now.id && w.pid == now.pid && w.started == now.started && w.app == now.app
+}
+
+pub enum ScreenTarget {
+    Display(Device)
+    Window(ScreenWindow)
+}
+
+pub fn ScreenTarget.is_x11(t: ScreenTarget) -> bool {
+    match t { .Window(_) => true, .Display(d) => d.backend == .X11 }
+}
+
+/// Whether a lost target may be picked up again without a new grant. A closed
+/// window never returns, and neither does a display without a serial number.
+pub fn ScreenTarget.returns(t: ScreenTarget) -> bool {
+    match t { .Window(_) => false, .Display(d) => !d.key.contains(":session:") }
+}
+
+/// Pixels of the target, from its top left corner.
+@derive(Copy, Eq, Show)
+pub struct ScreenRegion {
+    pub x: u64
+    pub y: u64
+    pub width: u64
+    pub height: u64
+}
+
+/// A target as last measured, with the size of the X11 desktop around it.
+pub struct ScreenSight {
+    pub target: ScreenTarget
+    pub desktop_width: u64
+    pub desktop_height: u64
+}
+
+/// A read-only query or a sound tap. Do not log its arguments.
+@derive(Eq, Show)
+pub struct ScreenTool {
+    pub program: str
+    pub args: Vec<str>
+}
+
+priv fn screen_tool(program: str, args: Vec<str>) -> ScreenTool {
+    ScreenTool { program: program.clone(), args: args.clone() }
+}
+
+/// The queries that measure `target` again; `screen_sight` reads their
+/// outputs in this order. Empty for a macOS display, which has no query tool.
+pub fn screen_queries(target: ScreenTarget) -> Vec<ScreenTool> fails { DeviceError } {
+    match target {
+        .Display(d) => {
+            if d.kind != .Screen { fail DeviceError.InvalidSelection }
+            if d.backend == .CoreGraphics { return [] }
+            if d.backend != .X11 { fail DeviceError.InvalidSelection }
+            [screen_tool("xrandr", ["--display", x11_display(d)?, "--listactivemonitors"])]
+        }
+        .Window(w) => {
+            if !local_display(w.display) || w.id == 0 || w.id > 0x7fff_ffff { fail DeviceError.InvalidSelection }
+            window_queries(w.display, w.id)
+        }
+    }
+}
+
+// Titles come last, so a line break in one cannot forge an earlier property.
+priv fn window_queries(display: str, id: u64) -> Vec<ScreenTool> {
+    [
+        screen_tool("xprop", ["-display", display.clone(), "-id", "${id}", "-notype",
+            "_NET_WM_PID", "WM_CLASS", "WM_CLIENT_MACHINE", "_NET_WM_NAME", "WM_NAME"]),
+        screen_tool("xwininfo", ["-display", display.clone(), "-id", "${id}", "-stats"]),
+        screen_tool("xwininfo", ["-display", display.clone(), "-root", "-stats"]),
+    ]
+}
+
+priv fn x11_display(d: Device) -> str fails { DeviceError } {
+    let name = d.source.split("+")[0].clone()
+    if !local_display(name) { fail DeviceError.InvalidSelection }
+    name
+}
+
+priv fn property(report: str, name: str) -> Option<str> {
+    for line in report.split("\n") {
+        if line.starts_with("${name} = ") { return .Some(line[name.len() + 3..].clone()) }
+        if line.starts_with("${name}:") { return .None }
+    }
+    .None
+}
+
+// The quoted strings of one xprop value, with its backslash escapes undone.
+priv fn quoted(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part: Vec<u8> = []
+    let open = false
+    let i = 0u64
+    while i < value.len() {
+        let c = value.byte(i)
+        i += 1
+        if !open {
+            open = c == '"'
+            continue
+        }
+        if c == '"' {
+            out.push(std.text.from_utf8_lossy(part.view_of()))
+            part.clear()
+            open = false
+        } else if c == '\\' && i < value.len() {
+            let e = value.byte(i)
+            if i + 3 <= value.len() && decimal(value[i..i + 3].clone()) {
+                let n = (value.byte(i) - '0').to_u64() * 64 + (value.byte(i + 1) - '0').to_u64() * 8 +
+                    (value.byte(i + 2) - '0').to_u64()
+                part.push(if n < 256 { n.to_u8() } else { '?' })
+                i += 3
+            } else {
+                part.push(if e == 'n' || e == 't' { ' ' } else { e })
+                i += 1
+            }
+        } else { part.push(c) }
+    }
+    out
+}
+
+// xwininfo prints the title before the measurements, so the last line wins.
+priv fn measured(report: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for raw in report.split("\n") {
+        let line = raw.trim()
+        if line.starts_with(name) { found = .Some(line[name.len()..].clone().trim()) }
+    }
+    found
+}
+
+priv fn side(report: str, name: str) -> u64 fails { DeviceError } {
+    let n = std.num.parse_u64(measured(report, name) ?? "") ?? 0
+    if n == 0 || n > 16384 { fail DeviceError.MalformedInventory }
+    n
+}
+
+priv fn corner(report: str, name: str) -> i64 fails { DeviceError } {
+    let n = std.num.parse_i64(measured(report, name) ?? "") catch { _ => fail DeviceError.MalformedInventory }
+    if n < -65536 || n > 65536 { fail DeviceError.MalformedInventory }
+    n
+}
+
+priv struct ProcessRow { parent: u64, started: u64 }
+
+// The name in parentheses may hold spaces and parentheses itself.
+priv fn process_row(text: str) -> Option<ProcessRow> {
+    let .Ok(end) = (try std.text.rfind(text, ") ")) else { return .None }
+    let fields = text[end + 2..].clone().trim().split(" ")
+    if fields.len() < 20 { return .None }
+    let parent = std.num.parse_u64(fields[1]) catch { _ => return .None }
+    let started = std.num.parse_u64(fields[19]) catch { _ => return .None }
+    .Some(ProcessRow { parent, started })
+}
+
+priv fn process(pid: u64) -> Option<ProcessRow> needs { std.sys.Fs } {
+    if pid < 2 { return .None }
+    let text = std.sys.Fs.read_text("/proc/${pid}/stat") catch { _ => return .None }
+    process_row(text)
+}
+
+priv fn read_window(display: str, id: u64, props: str, info: str) -> ScreenWindow
+    needs { std.sys.Fs } fails { DeviceError } {
+    let pid = std.num.parse_u64(property(props, "_NET_WM_PID") ?? "") ?? 0
+    let class = quoted(property(props, "WM_CLASS") ?? "")
+    let machine = quoted(property(props, "WM_CLIENT_MACHINE") ?? "")
+    // A window without a local process cannot be told from a later one with its ID.
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => fail DeviceError.Unsupported }
+    if class.len() < 2 || !valid_text(class[1]) || machine.len() != 1 || machine[0] != host.trim() {
+        fail DeviceError.Unsupported
+    }
+    let .Some(row) = process(pid) else { fail DeviceError.Lost }
+    let names = quoted(property(props, "_NET_WM_NAME") ?? (property(props, "WM_NAME") ?? ""))
+    ScreenWindow {
+        display: display.clone(), id, app: class[1].clone(), title: if names.len() > 0 { names[0].trim() } else { "" },
+        pid, started: row.started,
+        x: corner(info, "Absolute upper-left X:")?, y: corner(info, "Absolute upper-left Y:")?,
+        width: side(info, "Width:")?, height: side(info, "Height:")?,
+        visible: measured(info, "Map State:") == .Some("IsViewable"),
+    }
+}
+
+/// The granted display in a fresh inventory. Its size, position and capture
+/// ordinal may have changed; its identity may not.
+pub fn screen_display_now(bound: Device, inventory: Vec<Device>) -> ScreenSight fails { DeviceError } {
+    let now = resolve(inventory, .Screen, bound.key)?
+    if now.backend != bound.backend { fail DeviceError.Lost }
+    let (width, height) = (now.width, now.height)
+    ScreenSight { target: .Display(now), desktop_width: width, desktop_height: height }
+}
+
+/// Reads the outputs of `screen_queries`. Fails `Lost` when the target is not
+/// the granted one any more, whatever now carries its ID.
+pub fn screen_sight(target: ScreenTarget, outputs: Vec<str>) -> ScreenSight
+    needs { Displays, std.sys.Fs } fails { DeviceError } {
+    match target {
+        .Display(d) => {
+            if d.backend == .CoreGraphics { return screen_display_now(d, displays()?)? }
+            if outputs.len() != 1 { fail DeviceError.MalformedInventory }
+            screen_display_now(d, monitors(x11_display(d)?, outputs[0])?)?
+        }
+        .Window(w) => {
+            if outputs.len() != 3 { fail DeviceError.MalformedInventory }
+            let now = read_window(w.display, w.id, outputs[0], outputs[1])?
+            if !w.same(now) { fail DeviceError.Lost }
+            ScreenSight {
+                target: .Window(now), desktop_width: side(outputs[2], "Width:")?,
+                desktop_height: side(outputs[2], "Height:")?,
+            }
+        }
+    }
+}
+
+/// Whether a failed query says that the window does not exist.
+pub fn screen_query_lost(log: str) -> bool {
+    log.contains("BadWindow") || log.contains("BadDrawable") || log.contains("No such window")
+}
+
+// The part of `size` that lies on a desktop of `extent`, for a target at `at`.
+priv fn on_desktop(at: i64, size: u64, extent: u64) -> (u64, u64) {
+    let start = if at < 0 { (0 - at).to_u64() } else { 0u64 }
+    let end = extent.to_i64() - at
+    if end <= 0 { return (0, 0) }
+    (start, std.num.min<u64>(size, end.to_u64()))
+}
+
+/// What to capture: the crop, cut to the target's current size and, for a
+/// window, to the desktop, with even sides. None when nothing is left.
+pub fn screen_region(sight: ScreenSight, crop: Option<ScreenRegion>) -> Option<ScreenRegion> {
+    let (width, height) = match sight.target { .Display(d) => (d.width, d.height), .Window(w) => (w.width, w.height) }
+    let c = crop ?? ScreenRegion { x: 0, y: 0, width, height }
+    if c.x >= width || c.y >= height { return .None }
+    let (left, right) = (c.x, std.num.min<u64>(width, c.x.saturating_add(c.width)))
+    let (top, bottom) = (c.y, std.num.min<u64>(height, c.y.saturating_add(c.height)))
+    if sight.target is .Window(w) {
+        if !w.visible { return .None }
+        let (x0, x1) = on_desktop(w.x, width, sight.desktop_width)
+        let (y0, y1) = on_desktop(w.y, height, sight.desktop_height)
+        left = std.num.max<u64>(left, x0)
+        right = std.num.min<u64>(right, x1)
+        top = std.num.max<u64>(top, y0)
+        bottom = std.num.min<u64>(bottom, y1)
+    }
+    if right < left + 2 || bottom < top + 2 { return .None }
+    .Some(ScreenRegion { x: left, y: top, width: (right - left) / 2 * 2, height: (bottom - top) / 2 * 2 })
+}
+
+/// FFmpeg input options ending in `-i`, and a crop filter that is empty or
+/// ends in a comma. Do not log either.
+@derive(Eq, Show)
+pub struct ScreenInput {
+    pub args: Vec<str>
+    pub filter: str
+}
+
+/// Call only for a sight measured just now, after operator consent.
+pub fn screen_input(target: ScreenTarget, area: ScreenRegion, cursor: bool, fps: u64) -> ScreenInput
+    fails { DeviceError } {
+    if fps == 0 || fps > 240 || area.width < 2 || area.height < 2 { fail DeviceError.InvalidFormat }
+    let args: Vec<str> = []
+    let filter = "".clone()
+    let pointer = if cursor { "1" } else { "0" }
+    match target {
+        .Window(w) => {
+            pair(mut args, "-f", "x11grab")
+            pair(mut args, "-framerate", "${fps}")
+            pair(mut args, "-draw_mouse", pointer)
+            pair(mut args, "-window_id", "${w.id}")
+            pair(mut args, "-video_size", "${area.width}x${area.height}")
+            pair(mut args, "-grab_x", "${area.x}")
+            pair(mut args, "-grab_y", "${area.y}")
+            pair(mut args, "-i", w.display)
+        }
+        .Display(d) if d.backend == .X11 => {
+            let parts = d.source.split("+")
+            if parts.len() != 2 { fail DeviceError.InvalidSelection }
+            let at = parts[1].split(",")
+            if at.len() != 2 || !decimal(at[0]) || !decimal(at[1]) { fail DeviceError.InvalidSelection }
+            let x = (std.num.parse_u64(at[0]) ?? 0) + area.x
+            let y = (std.num.parse_u64(at[1]) ?? 0) + area.y
+            pair(mut args, "-f", "x11grab")
+            pair(mut args, "-framerate", "${fps}")
+            pair(mut args, "-draw_mouse", pointer)
+            pair(mut args, "-video_size", "${area.width}x${area.height}")
+            pair(mut args, "-i", "${parts[0]}+${x},${y}")
+        }
+        .Display(d) => {
+            if d.backend != .CoreGraphics || !d.source.starts_with("Capture screen ") || d.width == 0 || d.height == 0 {
+                fail DeviceError.InvalidSelection
+            }
+            pair(mut args, "-f", "avfoundation")
+            pair(mut args, "-capture_cursor", pointer)
+            pair(mut args, "-framerate", "${fps}")
+            pair(mut args, "-i", "${d.source}:none")
+            // A Retina display is listed in points but captured in pixels.
+            if area.width + 1 < d.width || area.height + 1 < d.height {
+                filter = "crop=iw*${area.width}/${d.width}:ih*${area.height}/${d.height}:iw*${area.x}/${d.width}:ih*${area.y}/${d.height},"
+            }
+        }
+    }
+    ScreenInput { args, filter }
+}
+
+/// Lists the windows a grant can name. Runs a few short queries per window,
+/// so call it on a worker or before the show starts. Windows without a local
+/// process are left out. X11 only: macOS and Wayland fail `Unsupported`.
+pub fn screen_windows() -> Vec<ScreenWindow> needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { DeviceError } {
+    if !std.os.linux() || std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) { fail DeviceError.Unsupported }
+    let display = std.sys.Env.var("DISPLAY") ?? ""
+    if !local_display(display) { fail DeviceError.Unsupported }
+    let ids = window_ids(query("xprop", ["-display", display.clone(), "-root", "-notype", "_NET_CLIENT_LIST"])?)?
+    let out: Vec<ScreenWindow> = []
+    for id in ids {
+        if out.len() >= MAX_SCREEN_WINDOWS { break }
+        let tools = window_queries(display, id)
+        // A window may close while the others are listed.
+        let row = try {
+            read_window(display, id, query(tools[0].program, tools[0].args)?, query(tools[1].program, tools[1].args)?)?
+        } catch {
+            DeviceError.MissingTool => fail DeviceError.MissingTool,
+            _ => continue,
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn window_ids(report: str) -> Vec<u64> fails { DeviceError } {
+    let head = "_NET_CLIENT_LIST: window id # "
+    if !report.starts_with(head) { fail DeviceError.Unsupported }
+    let out: Vec<u64> = []
+    for raw in report[head.len()..].clone().split(",") {
+        let part = raw.trim()
+        if !part.starts_with("0x") || part.len() > 10 { fail DeviceError.MalformedInventory }
+        let id = 0u64
+        for i in 2..part.len() {
+            let c = part.byte(i)
+            let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+                else { fail DeviceError.MalformedInventory }
+            id = id * 16 + digit.to_u64()
+        }
+        if id != 0 && !out.contains(id) { out.push(id) }
+        if out.len() >= 256 { break }
+    }
+    out
+}
+
+// Sound: PulseAudio, or PipeWire through its PulseAudio server.
+
+pub fn screen_sink_query() -> ScreenTool { screen_tool("pactl", ["get-default-sink"]) }
+
+/// Needs the JSON output of PulseAudio 16 tools.
+pub fn screen_stream_query() -> ScreenTool { screen_tool("pactl", ["-f", "json", "list", "sink-inputs"]) }
+
+priv fn tap(option: str) -> ScreenTool {
+    screen_tool("parec", ["--raw", "--format=float32le", "--rate=48000", "--channels=2", "--latency-msec=20", option.clone()])
+}
+
+/// Records what the default output plays. Never falls back to a microphone.
+pub fn screen_system_tap(sink: str) -> ScreenTool fails { DeviceError } {
+    let name = sink.trim()
+    if !pulse_name(name) { fail DeviceError.MalformedInventory }
+    tap("--device=${name}.monitor")
+}
+
+/// Records one playback stream without moving or muting it.
+pub fn screen_stream_tap(stream: u64) -> ScreenTool { tap("--monitor-stream=${stream}") }
+
+@derive(std.Json)
+priv struct StreamProps {
+    @std.Json(rename: "application.process.id") pid: str = ""
+}
+
+@derive(std.Json)
+priv struct StreamRow {
+    index: u64
+    properties: StreamProps
+}
+
+/// Playback streams of the window's process and its descendants, since
+/// browsers play from a child process.
+pub fn screen_streams(report: str, window: ScreenWindow) -> Vec<u64> needs { std.sys.Fs } fails { DeviceError } {
+    let rows = std.json.decode<Vec<StreamRow>>(report) catch { _ => fail DeviceError.MalformedInventory }
+    let out: Vec<u64> = []
+    for row in rows {
+        if out.len() >= MAX_SCREEN_STREAMS { break }
+        let pid = std.num.parse_u64(row.properties.pid) ?? 0
+        for _ in 0..16 {
+            let .Some(p) = process(pid) else { break }
+            if pid == window.pid {
+                if p.started == window.started { out.push(row.index) }
+                break
+            }
+            pid = p.parent
+        }
+    }
+    out
+}

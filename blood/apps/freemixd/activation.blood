@@ -3,7 +3,6 @@ namespace freemixd_main
 priv struct BoundGrant {
     input: freemix.types.InputId
     source: freemix.model.InputKind
-    screen: Option<freemix.devices.Device> = .None
 }
 
 priv struct InputRoster {
@@ -47,8 +46,11 @@ priv fn activate_input(mut show: freemix.engine.ShowState, activation: InputActi
         },
         .Title { ticket, title } => {
             if owns_input(show, ticket) && title.input == ticket.input && show.title_index(ticket.input).is_none() {
-                show.titles.push(title.clone())
-                show.next_title_id = show.next_title_id.saturating_add(1)
+                let current = title.clone()
+                if refresh_loaded_title(show, mut current) {
+                    show.titles.push(move current)
+                    show.next_title_id = show.next_title_id.saturating_add(1)
+                }
             }
         },
     }
@@ -58,9 +60,6 @@ priv fn input_request(roster: InputRoster, show: freemix.engine.ShowState, row: 
     ticket: InputTicket, canvas: freemix.live_source.Canvas, format: freemix.types.VideoFormat) -> InputRequest {
     let request = InputRequest { ticket, root: roster.root.clone(), canvas, format, source: row.kind.clone() }
     if show.media_list_index(row.id) is .Some(i) { request.list = .Some(show.media_lists[i].list.clone()) }
-    if row.kind is .ScreenCapture { .. } && grant_index(roster, row) is .Some(k) {
-        request.screen = roster.grants[k].screen.clone()
-    }
     move request
 }
 
@@ -93,7 +92,7 @@ priv fn offline_status(id: freemix.types.InputId, kind: str, reason: freemix.pro
 /// reserves queue space and does not initiate a connection.
 priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row: freemix.model.Input,
     ticket: InputTicket, canvas: freemix.live_source.Canvas, format: freemix.types.VideoFormat)
-    -> bool needs { freemix.live_source.Sources, freemix.devices.Displays, TimedImageQueue } fails { MediaError } {
+    -> bool needs { freemix.live_source.Sources, freemix.live_source.ScreenFeeds, TimedImageQueue } fails { MediaError } {
     let id = row.id
     if ticket.input != id || !owns_input(show, ticket) { fail input_error(id, "source no longer active") }
     // An alias reads its target's provider and never opens one.
@@ -125,16 +124,8 @@ priv fn register_input(mut live: MediaState, show: freemix.engine.ShowState, row
             return false
         },
         .ScreenCapture { .. } => {
-            let .Some(k) = granted else { fail input_error(id, "missing screen grant") }
-            let .Some(device) = live.roster.grants[k].screen.clone() else { fail input_error(id, "screen unavailable") }
-            if device.backend == .CoreGraphics {
-                let displays = freemix.devices.displays() catch { _ => fail decoder_error(id, "Screen", .Disconnected) }
-                if !freemix.devices.screen_still_bound(device, displays) { fail decoder_error(id, "Screen", .Disconnected) }
-                open_capture(mut live, id, device, canvas, .None, paused, true)?
-                live.feeds[live.feeds.len() - 1].owner = ticket.generation
-                return false
-            }
-            "screen"
+            register_screen(mut live.screens, show, row, ticket, canvas)?
+            return false
         },
         .Device { stable_key, .. } => {
             if is_relay_key(stable_key) {
@@ -210,11 +201,16 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
             if title.input != id || show.title_index(id).is_some() || title.runtime.scene.fields.revision != spec.field_revision {
                 fail input_error(id, "title changed")
             }
+            // A history replay may change the override while the worker owns
+            // the template. A bad override must not leave an installed lease.
+            if !refresh_loaded_title(show, mut title) {
+                fail input_error(id, "saved title animation does not match the design")
+            }
             install_title_assets(mut live, ticket, spec, move assets)?
             .Some(.Title { ticket, title: move title })
         },
         .Capture { device, mic } => {
-            let .Some(grant) = grant_index(live.roster, row) else { fail input_error(id, "missing capture grant") }
+            if grant_index(live.roster, row).is_none() { fail input_error(id, "missing capture grant") }
             match row.kind {
                 .Device { stable_key, capture } => {
                     if device.kind != .Camera || device.key != stable_key || mic.is_some() != capture.audio_device.is_some() {
@@ -231,11 +227,6 @@ priv fn install_prepared(mut live: MediaState, show: freemix.engine.ShowState, p
                 },
                 .SystemAudio { config } if mic.is_none() && device.kind == .SystemAudio && device.key == config.device =>
                     open_capture(mut live, id, device, canvas, .None, paused, false)?,
-                .ScreenCapture { .. } if mic.is_none() && device.backend == .X11 => {
-                    let .Some(bound) = live.roster.grants[grant].screen else { fail input_error(id, "screen not authorized") }
-                    if !freemix.devices.screen_still_bound(bound, [device.clone()]) { fail input_error(id, "screen changed") }
-                    open_capture(mut live, id, device, canvas, .None, paused, true)?
-                },
                 _ => fail input_error(id, "capture changed"),
             }
             .None

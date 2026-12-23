@@ -61,6 +61,7 @@ pub struct MediaState {
     stingers: StingerPool = StingerPool {}
     sting_images: StingImages = StingImages {}
     cameras: Cameras = Cameras {}
+    screens: ScreenLive = ScreenLive {}
     device_ports: DevicePorts = DevicePorts {}
     relay: Option<RelayHost> = .None
     omt: OmtDesk = OmtDesk {}

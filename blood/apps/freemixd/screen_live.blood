@@ -1,0 +1,234 @@
+namespace freemixd_main
+
+// Screen and window inputs with crop, pointer, resize recovery and sound.
+// Startup binds each `--allow-capture` to one target. Editing the input drops
+// the grant, and closing the granted window ends it.
+
+priv struct ScreenGrant {
+    ticket: InputTicket
+    source: freemix.model.InputKind
+    target: freemix.devices.ScreenTarget
+}
+
+priv struct ScreenTrack {
+    ticket: InputTicket
+    handle: u64
+    paused: bool
+    queue: PictureDelay = PictureDelay {}
+    status: FeedStatus
+}
+
+priv struct ScreenLive {
+    grants: Vec<ScreenGrant> = []
+    tracks: Vec<ScreenTrack> = []
+}
+
+priv fn screen_reason(error: freemix.devices.DeviceError) -> freemix.protocol.InputOfflineReason {
+    match error {
+        .MissingTool | .MissingDriver => .ToolUnavailable,
+        .Unsupported | .InvalidSelection | .InvalidFormat => .Unsupported,
+        .Lost | .Ambiguous => .SourceMissing,
+        _ => .DeviceUnavailable,
+    }
+}
+
+priv fn screen_refusal(id: freemix.types.InputId, error: freemix.devices.DeviceError) -> MediaError {
+    MediaError { message: "input ${id.value}: ${std.text.show(error)}", offline: .Some(screen_reason(error)) }
+}
+
+/// Which open window a saved selector means. The result is that window only.
+priv fn pick_screen_window(windows: Vec<freemix.devices.ScreenWindow>, selector: str)
+    -> freemix.devices.ScreenWindow fails { freemix.devices.DeviceError } {
+    let rule = freemix.io.screen_live_rule(selector) catch { _ => fail freemix.devices.DeviceError.InvalidSelection }
+    let rows = windows.map { w => freemix.io.WindowInfo {
+        id: w.id, app: w.app.clone(), title: w.title.clone(), pid: .Some(w.pid),
+        x: w.x, y: w.y, width: w.width, height: w.height,
+    } }
+    match freemix.io.screen_live_choose(rows, rule) {
+        .Found { index } => windows[index].clone(),
+        .Missing => fail freemix.devices.DeviceError.Lost,
+        .Ambiguous => fail freemix.devices.DeviceError.Ambiguous,
+    }
+}
+
+/// Resolves one launch grant. Runs queries, so call it before the reactor
+/// starts. A named window wins over the display number, which counts from 1.
+priv fn grant_screen(mut host: ScreenLive, row: freemix.model.Input, ticket: InputTicket)
+    needs { freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs } fails { MediaError } {
+    let id = row.id
+    let .ScreenCapture { config } = row.kind else { fail input_error(id, "expected screen capture") }
+    let target = try {
+        if !config.window.trim().is_empty() {
+            freemix.devices.ScreenTarget.Window(pick_screen_window(freemix.devices.screen_windows()?, config.window)?)
+        } else {
+            let displays = freemix.devices.discover(.Screen)?
+            if config.screen == 0 || config.screen > displays.len() { fail freemix.devices.DeviceError.Lost }
+            freemix.devices.ScreenTarget.Display(freemix.devices.probe(.Screen, displays[config.screen - 1].key)?)
+        }
+    } catch { e => fail screen_refusal(id, e) }
+    host.grants.push(ScreenGrant { ticket, source: row.kind.clone(), target })
+}
+
+priv fn screen_spec(config: freemix.model.ScreenCaptureConfig, target: freemix.devices.ScreenTarget,
+    canvas: freemix.live_source.Canvas, paused: bool) -> freemix.live_source.ScreenSpec {
+    let crop: Option<freemix.devices.ScreenRegion> = .None
+    if config.crop is .Some(c) {
+        crop = .Some(freemix.devices.ScreenRegion {
+            x: c.x.to_u64(), y: c.y.to_u64(), width: c.width.to_u64(), height: c.height.to_u64(),
+        })
+    }
+    // The model has one sound switch: a window brings its application's
+    // sound, a display what the default output plays.
+    let sound: freemix.live_source.ScreenSound = if !config.audio { .Off }
+        else if target is .Window(_) { .Application } else { .System }
+    freemix.live_source.ScreenSpec { target: target.clone(), canvas, crop, cursor: config.cursor,
+        fps: config.fps.to_u64(), sound, paused }
+}
+
+/// Opens the feed of a granted input. The configuration must be exactly the granted one.
+priv fn register_screen(mut host: ScreenLive, show: freemix.engine.ShowState, row: freemix.model.Input,
+    ticket: InputTicket, canvas: freemix.live_source.Canvas)
+    needs { freemix.live_source.ScreenFeeds } fails { MediaError } {
+    let id = row.id
+    let .ScreenCapture { config } = row.kind else { fail input_error(id, "expected screen capture") }
+    if ticket.input != id || !owns_input(show, ticket) { fail input_error(id, "source no longer active") }
+    if config.crop is .Some(c) && c.invert { fail input_error(id, "a screen crop cannot be inverted") }
+    for g in host.grants {
+        if g.ticket != ticket || g.source != row.kind { continue }
+        let paused = !freemix.live_video.acquisition_needed(show, id)
+        let handle = freemix.live_source.ScreenFeeds.open(screen_spec(config, g.target, canvas, paused)) catch {
+            freemix.live_source.SourceError.Device(e) => fail screen_refusal(id, e),
+            e => fail input_error(id, std.text.show(e)),
+        }
+        host.tracks.push(ScreenTrack { ticket, handle, paused,
+            status: FeedStatus { input: id.value, kind: "screen", settings: .None } })
+        return
+    }
+    fail input_error(id, "missing screen grant")
+}
+
+priv fn note_screen(mut status: FeedStatus, now: freemix.live_source.ScreenStatus) {
+    status.fault = .None
+    status.offline = .None
+    status.state = match now.state {
+        .Opening => "buffering",
+        .Live => "playing",
+        .Paused => "paused",
+        .Hidden => {
+            status.fault = .Some("target_hidden")
+            "recovering"
+        },
+        .TargetGone { returns } => {
+            status.fault = .Some("target_gone")
+            status.offline = .Some(.SourceMissing)
+            if returns { "recovering" } else { "failed" }
+        },
+        .Reopening { error, .. } => {
+            status.fault = .Some(std.text.show(error))
+            status.offline = .Some(.DeviceUnavailable)
+            "recovering"
+        },
+        .Failed { error } => {
+            status.fault = .Some(std.text.show(error))
+            status.offline = .Some(if error is .Device(e) { screen_reason(e) } else if error == .MissingTool { .ToolUnavailable }
+                else { .DeviceUnavailable })
+            "failed"
+        },
+    }
+    status.sound_channels = if now.sound == .Live { 2 } else { 0 }
+    status.sound_fault = match now.sound {
+        .NoStream => .Some("no_stream"),
+        .Unsupported => .Some("unsupported"),
+        .Failed => .Some("failed"),
+        _ => .None,
+    }
+    status.generation = now.generation
+    status.dropped = now.dropped
+    status.reconnects = now.reopens
+}
+
+/// Closing a row or replacing it between ticks ends the underlying capture
+/// before a different provider can publish under its input number.
+priv fn retire_screens(mut host: ScreenLive, show: freemix.engine.ShowState, mut frames: Vec<freemix.render.SourceFrame>)
+    needs { freemix.live_source.ScreenFeeds } {
+    host.grants.retain { g => owns_input(show, g.ticket) }
+    let i = 0u64
+    while i < host.tracks.len() {
+        let id = host.tracks[i].ticket.input
+        if !owns_input(show, host.tracks[i].ticket) {
+            let _ = try freemix.live_source.ScreenFeeds.close(host.tracks[i].handle)
+            let _ = host.tracks.try_remove(i)
+            clear_picture(mut frames, id.value)
+            continue
+        }
+        i += 1
+    }
+}
+
+/// One engine frame. Clears the picture whenever the target is not on show,
+/// so the last image of a closed window does not stay on air.
+priv fn screen_tick(mut host: ScreenLive, show: freemix.engine.ShowState, samples: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut audio: Vec<freemix.live_audio.SourceBlock>)
+    needs { freemix.live_source.ScreenFeeds } {
+    retire_screens(mut host, show, mut frames)
+    for i in 0..host.tracks.len() {
+        let id = host.tracks[i].ticket.input
+        if (try screen_frame(mut host.tracks[i], show, samples, mut frames, mut audio)) is .Err(error) {
+            host.tracks[i].status.state = "failed"
+            host.tracks[i].status.fault = .Some(std.text.show(error))
+            host.tracks[i].status.offline = .Some(.DeviceUnavailable)
+            host.tracks[i].queue.pending.clear()
+            clear_picture(mut frames, id.value)
+        }
+    }
+}
+
+priv fn screen_frame(mut track: ScreenTrack, show: freemix.engine.ShowState, samples: u64,
+    mut frames: Vec<freemix.render.SourceFrame>, mut audio: Vec<freemix.live_audio.SourceBlock>)
+    needs { freemix.live_source.ScreenFeeds } fails { freemix.live_source.SourceError } {
+    let id = track.ticket.input
+    let .Some(index) = show.input_index(id) else { return }
+    let paused = !freemix.live_video.acquisition_needed(show, id)
+    if paused != track.paused {
+        freemix.live_source.ScreenFeeds.pause(track.handle, paused)?
+        track.paused = paused
+    }
+    let block = freemix.live_source.ScreenFeeds.read(track.handle, samples)?
+    note_screen(mut track.status, freemix.live_source.ScreenFeeds.status(track.handle)?)
+    if block.state is .Opening | .Hidden | .TargetGone { .. } | .Reopening { .. } | .Failed { .. } {
+        track.queue.pending.clear()
+        clear_picture(mut frames, id.value)
+        return
+    }
+    if paused || block.state == .Paused { return }
+    if !freezes_slot(show, show.inputs[index]) && block.image.take() is .Some(picture) {
+        deliver_picture(mut track.queue, mut frames, show.inputs[index], move picture)?
+    }
+    if block.audio.take() is .Some(sound) {
+        audio.push(freemix.live_audio.SourceBlock { input: id, samples: move sound })
+    }
+}
+
+/// A new operator grant for an input already on the show, for example after
+/// its window closed. The caller has checked the operator's permission.
+priv fn regrant_screen(mut host: ScreenLive, row: freemix.model.Input, target: freemix.devices.ScreenTarget)
+    needs { freemix.live_source.ScreenFeeds } fails { MediaError } {
+    for g in mut host.grants {
+        if g.ticket.input != row.id || g.source != row.kind { continue }
+        for t in host.tracks {
+            if t.ticket != g.ticket { continue }
+            freemix.live_source.ScreenFeeds.grant(t.handle, target) catch { e => fail input_error(row.id, std.text.show(e)) }
+            g.target = target.clone()
+            return
+        }
+    }
+    fail input_error(row.id, "missing screen grant")
+}
+
+priv fn screen_statuses(host: ScreenLive) -> Vec<FeedStatus> { host.tracks.map { t => t.status.clone() } }
+
+priv fn close_screen_live(mut host: ScreenLive) needs { freemix.live_source.ScreenFeeds } {
+    for t in host.tracks { let _ = try freemix.live_source.ScreenFeeds.close(t.handle) }
+    host.tracks = []
+    host.grants = []
+}

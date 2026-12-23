@@ -281,7 +281,7 @@ test "browser routing: a private page needs both grants and an exclusive file" {
 test "browser routing: only the helper acquires a page, and its grant ends before another frame" {
     provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, PagePipes, CountedReader,
         std.sys.Process.Test, std.sys.Env.Empty, freemix.devices.Displays, TimedImageQueue.Off,
-        freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } { provide { PageDisk } {
+        freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off, DetachedInputFeeds } { provide { PageDisk } {
         page_files()?
         let p = page_project()?
         p.inputs[0].kind = .Color

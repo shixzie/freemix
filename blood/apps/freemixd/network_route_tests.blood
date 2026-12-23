@@ -72,7 +72,7 @@ test "network routing: a dedicated input never opens the project URL after revoc
 
 test "network routing: SRT sound and picture reach one mixer tick and close reaps the child" {
     provide { std.sys.MemFs, std.sys.Env.Empty, SrtPipes, CountedReader, freemix.discovery.Responder.Unavailable,
-        freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Live } {
+        freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Live, DetachedInputFeeds } {
         let p = srt_project(.Caller)?
         let config = srt_native(p)
         let show = freemix.engine.from_project(p)?

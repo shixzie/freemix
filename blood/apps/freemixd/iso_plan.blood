@@ -53,7 +53,7 @@ priv fn iso_source(p: freemix.model.Project, config: freemix.daemon_arguments.Da
     let .Some(row) = p.input(id) else { fail input_error(id, "unknown ISO recording grant") }
     let (granted, fits) = match row.kind {
         .Device { .. } => (config.capture_inputs.contains(number), true),
-        .ScreenCapture { .. } => (config.capture_inputs.contains(number), camera),
+        .ScreenCapture { config: screen } => (config.capture_inputs.contains(number), camera || screen.audio),
         .SystemAudio { .. } => (config.capture_inputs.contains(number), !camera),
         .NetworkStream { .. } => (config.network_inputs.contains(number), true),
         _ => (false, false),
@@ -108,8 +108,9 @@ priv fn plan_iso(
         let id = source.input
         let sound: Option<(IsoSource, u64, u64)> = .None
         if iso_pick(launch, grant.input) is .Some(pick) {
-            // A screen has no sound of its own, so by default it is silent.
-            let mute = pick.input == grant.input && source.kind is .ScreenCapture { .. }
+            // The launcher's capture grant includes sound only if this
+            // screen was explicitly configured to capture it.
+            let mute = pick.input == grant.input && source.kind is .ScreenCapture { config: screen } && !screen.audio
             if !mute { sound = .Some((iso_source(p, config, pick.input, false)?, pick.left, pick.right)) }
         }
         let place = iso_place(grant.path)

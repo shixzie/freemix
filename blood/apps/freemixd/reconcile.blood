@@ -45,7 +45,8 @@ priv fn retire_input(mut live: MediaState, ticket: InputTicket)
 
 priv fn refresh_roster(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project,
     canvas: freemix.live_source.Canvas) needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes,
-        freemix.devices.Displays } {
+        freemix.live_source.ScreenFeeds } {
+    retire_screens(mut live.screens, show, mut live.frames)
     let i = 0u64
     while i < live.roster.owners.len() {
         if owns_input(show, live.roster.owners[i]) { i += 1; continue }
@@ -86,7 +87,7 @@ priv fn dispatch_input(live: MediaState, show: freemix.engine.ShowState, project
 /// not start stays offline until an explicit new generation retries it.
 priv fn reconcile_inputs(mut live: MediaState, show: freemix.engine.ShowState, project: freemix.model.Project)
     -> Option<InputActivation> needs { InputQueue, TimedImageQueue, freemix.live_source.Sources, freemix.process.Processes,
-        freemix.devices.Displays, std.sys.Fs } {
+        freemix.live_source.ScreenFeeds, std.sys.Fs } {
     let .Some(canvas) = live.roster.canvas else { return .None }
     if live.roster.generation != show.input_generation { refresh_roster(mut live, show, project, canvas) }
     let activation: Option<InputActivation> = .None

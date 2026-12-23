@@ -1,0 +1,152 @@
+namespace freemixd_main
+
+priv struct ScreenReel {
+    opened: Vec<freemix.live_source.ScreenSpec> = []
+    state: freemix.live_source.ScreenState = .Opening
+    image: Option<freemix.types.RawVideo> = .None
+    paused: bool = false
+    closed: u64 = 0
+    grants: u64 = 0
+}
+
+priv service ScreenReels {
+    fn show(state: freemix.live_source.ScreenState, move image: Option<freemix.types.RawVideo>)
+    fn spec() -> freemix.live_source.ScreenSpec
+    fn closed() -> u64
+    fn paused() -> bool
+}
+
+priv layer FixtureScreens: freemix.live_source.ScreenFeeds, ScreenReels {
+    let reel: std.sync.Mutex<ScreenReel> = std.sync.Mutex.new(ScreenReel {})
+    fn show(state: freemix.live_source.ScreenState, move image: Option<freemix.types.RawVideo>) {
+        let next = image.clone()
+        reel.with { mut r =>
+            r.state = state
+            r.image = next.clone()
+        }
+    }
+    fn spec() -> freemix.live_source.ScreenSpec { reel.with { mut r => r.opened[0].clone() } }
+    fn closed() -> u64 { reel.with { mut r => r.closed } }
+    fn paused() -> bool { reel.with { mut r => r.paused } }
+    fn open(spec: freemix.live_source.ScreenSpec) -> u64 {
+        reel.with { mut r =>
+            r.opened.push(spec.clone())
+            r.opened.len()
+        }
+    }
+    fn poll() {}
+    fn read(id: u64, frames: u64) -> freemix.live_source.ScreenBlock {
+        reel.with { mut r => freemix.live_source.ScreenBlock {
+            state: r.state, image: r.image.take(), audio: if r.state == .Live { .Some(Vec.filled(frames * 2, 0.5f32)) } else { .None },
+        } }
+    }
+    fn pause(id: u64, paused: bool) { reel.with { mut r => r.paused = paused } }
+    fn grant(id: u64, target: freemix.devices.ScreenTarget) { reel.with { mut r => r.grants += 1 } }
+    fn status(id: u64) -> freemix.live_source.ScreenStatus {
+        reel.with { mut r => freemix.live_source.ScreenStatus {
+            id, state: r.state, sound: if r.state == .Live { .Live } else { .Opening },
+            width: 0, height: 0, generation: 1, dropped: 0, reopens: 0,
+        } }
+    }
+    fn close(id: u64) { reel.with { mut r => r.closed += 1 } }
+}
+
+priv fn screen_window(id: u64, title: str) -> freemix.devices.ScreenWindow {
+    freemix.devices.ScreenWindow { display: ":0", id, app: "Deck", title: title.clone(), pid: 40, started: 7000,
+        x: 0, y: 0, width: 800, height: 600, visible: true }
+}
+
+test "screen live: a selector picks one window or refuses" {
+    let windows = [screen_window(5, "Intro"), screen_window(6, "Notes"), screen_window(7, "Notes")].to_vec()
+    assert pick_screen_window(windows, "intro")?.id == 5
+    assert pick_screen_window(windows, "window~exact~7~4~5:DeckNotes")?.id == 7
+    assert (try pick_screen_window(windows, "Notes")) is .Err(.Ambiguous)
+    assert (try pick_screen_window(windows, "Mail")) is .Err(.Lost)
+}
+
+test "screen routing: registered pictures and application audio end at the original grant" {
+    provide { FixtureScreens, FixtureInputs, CountedReader, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } {
+        let project = default_demo_project()?
+        project.settings.frame_rate = freemix.types.FPS_30
+        project.settings.video.rate = freemix.types.FPS_30
+        project.settings.video.dims = freemix.types.VideoDimensions { width: 16, height: 16 }
+        project.inputs[1].kind = .ScreenCapture { config: freemix.model.ScreenCaptureConfig {
+            screen: 0, window: "Private window", audio: true, fps: 30, cursor: false,
+        } }
+        let show = freemix.engine.from_project(project)?
+        let row = project.inputs[1]
+        let ticket = input_ticket(show.inputs[1])
+        let live = test_roster(project)?
+        live.roster.grants.push(BoundGrant { input: row.id, source: row.kind.clone() })
+        live.screens.grants.push(ScreenGrant { ticket, source: row.kind.clone(), target: .Window(screen_window(8, "Private window")) })
+        refresh_roster(mut live, show, project, native_canvas(project)?)
+        assert live.roster.owners.contains(ticket) && live.screens.tracks.len() == 1
+        assert live.feeds.is_empty() && ReaderLog.opened() == 0 && InputQueue.idle()
+        let picture = freemix.types.RawVideo { data: Vec.filled(16 * 16 * 4, 82u8),
+            format: project.settings.video, pts_ns: 0, duration_ns: 33_333_333 }
+        ScreenReels.show(.Live, .Some(move picture))
+        let (samples, blocks, _) = gather_sources(mut live, show, project, 33)
+        assert samples == 1600 && blocks.len() == 1 && blocks[0].input == row.id
+        assert blocks[0].samples.len() == 3200 && blocks[0].samples[0] == 0.5f32
+        assert live.frames.len() == 1 && live.frames[0].input == row.id.value && live.frames[0].frame.data[0] == 82
+        let status = describe_media(live)
+        assert status.inputs[0].kind == "screen" && status.inputs[0].sound_channels == 2
+        assert !std.json.encode(status).contains("Private window")
+        show = with_input(show, .SetInputLifecycle { edit: .SetClosed { input: row.id, closed: true } })
+        show = with_input(show, .Undo { expected_edit: .None })
+        admit_edits(mut live, mut show, project)
+        assert ScreenReels.closed() == 1 && live.screens.grants.is_empty() && live.screens.tracks.is_empty()
+        assert live.frames.is_empty() && !live.roster.owners.contains(ticket) && live.inactive_inputs.len() == 1
+        let (_, after, _) = gather_sources(mut live, show, project, 66)
+        assert after.is_empty() && live.frames.is_empty() && ReaderLog.opened() == 0
+    }
+}
+
+test "screen live: the daemon opens only the granted settings and blanks a closed window" {
+    provide { FixtureScreens } {
+        let project = default_demo_project()?
+        let kind = freemix.model.InputKind.ScreenCapture { config: freemix.model.ScreenCaptureConfig {
+            screen: 0, window: "Intro", crop: .Some(freemix.model.RectMask { x: 2, y: 4, width: 100, height: 50, invert: false }),
+            fps: 20, cursor: false, audio: true,
+        } }
+        project.inputs[0].kind = kind.clone()
+        let show = freemix.engine.from_project(project)?
+        let row = project.inputs[0].clone()
+        let ticket = input_ticket(show.inputs[0])
+        let canvas = native_canvas(project)?
+        let host = ScreenLive {}
+        assert (try register_screen(mut host, show, row, ticket, canvas)).is_err()
+        host.grants.push(ScreenGrant { ticket, source: kind, target: .Window(screen_window(5, "Intro")) })
+        let edited = row.clone()
+        edited.kind = .ScreenCapture { config: freemix.model.ScreenCaptureConfig { screen: 0, window: "Notes", ..freemix.model.ScreenCaptureConfig {} } }
+        assert (try register_screen(mut host, show, edited, ticket, canvas)).is_err()
+        register_screen(mut host, show, row, ticket, canvas)?
+        let spec = ScreenReels.spec()
+        assert !spec.cursor && spec.fps == 20 && spec.sound == .Application
+        assert spec.crop == .Some(freemix.devices.ScreenRegion { x: 2, y: 4, width: 100, height: 50 })
+
+        let frames: Vec<freemix.render.SourceFrame> = []
+        let audio: Vec<freemix.live_audio.SourceBlock> = []
+        let picture = freemix.types.RawVideo { data: Vec.zeroed_u8(canvas.width * canvas.height * 4),
+            format: project.settings.video, pts_ns: 0, duration_ns: 1 }
+        ScreenReels.show(.Live, .Some(picture))
+        screen_tick(mut host, show, 800, mut frames, mut audio)
+        assert frames.len() == 1 && frames[0].input == row.id.value && audio.len() == 1 && audio[0].samples.len() == 1600
+        assert screen_statuses(host)[0].state == "playing"
+        ScreenReels.show(.TargetGone { returns: false }, .None)
+        screen_tick(mut host, show, 800, mut frames, mut audio)
+        assert frames.is_empty() && audio.len() == 1
+        let status = screen_statuses(host)[0].clone()
+        assert status.state == "failed" && status.fault == .Some("target_gone") && status.offline == .Some(.SourceMissing)
+        regrant_screen(mut host, row, .Window(screen_window(9, "Intro")))?
+        assert (try regrant_screen(mut host, edited, .Window(screen_window(9, "Notes")))).is_err()
+        show.inputs[0].lifecycle.paused = true
+        screen_tick(mut host, show, 800, mut frames, mut audio)
+        assert ScreenReels.paused()
+        // A replaced input keeps neither the feed nor its picture.
+        show.inputs[0].generation += 1
+        screen_tick(mut host, show, 800, mut frames, mut audio)
+        assert ScreenReels.closed() == 1 && host.tracks.is_empty() && host.grants.is_empty()
+        assert (try register_screen(mut host, show, row, input_ticket(show.inputs[0]), canvas)).is_err()
+    }
+}

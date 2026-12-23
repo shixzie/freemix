@@ -165,8 +165,14 @@ priv fn load_title(
     let .Some(fields) = freemix.engine.restore_title_fields(runtime.scene.fields, spec) else {
         fail input_error(id, "saved title fields do not match the design")
     }
+    runtime.scene.fields = move fields
+    let title = freemix.engine.ShowTitle { input: id, runtime, template_id: document.template.id.value, on_air_channel: .None }
+    // Before any picture is decoded, and before the title starts to play.
+    if !freemix.engine.restore_title_animation(mut title, spec) {
+        fail input_error(id, "saved title animation does not match the design")
+    }
     let limits = picture_limits()
-    for value in fields.values {
+    for value in title.runtime.scene.fields.values {
         if value is .Image(uri) && !uri.is_empty() && !assets.pictures.contains(uri) {
             let data = title_asset_bytes(mut assets, root, uri, id, limits.max_encoded_bytes)?
             let image = freemix.video.decode_still(data.view_of(), limits) catch {
@@ -194,7 +200,6 @@ priv fn load_title(
         }
         assets.fonts.push(face.clone())
     }
-    runtime.scene.fields = move fields
-    runtime.take_air()
-    freemix.engine.ShowTitle { input: id, runtime, template_id: document.template.id.value, on_air_channel: .None }
+    title.runtime.take_air()
+    move title
 }

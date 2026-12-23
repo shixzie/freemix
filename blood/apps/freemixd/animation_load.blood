@@ -1,0 +1,17 @@
+namespace freemixd_main
+
+/// Gives a prepared title the animation its input has now. An undo may have
+/// changed it while the worker was loading, without a new ticket. Call this
+/// just before the title joins the show: it has not played yet, so its intro
+/// starts again. False, and nothing changed, when the input is gone or its
+/// animation does not fit the design; do not install the title then.
+priv fn refresh_loaded_title(show: freemix.engine.ShowState, mut title: freemix.engine.ShowTitle) -> bool {
+    let .Some(i) = show.input_index(title.input) else { return false }
+    let .Some(.Title { title: spec }) = show.inputs[i].saved_kind else { return false }
+    let held: Option<freemix.titles.TitleAnimation> = .None
+    if title.template_animation.is_some() { held = .Some(title.runtime.scene.animation.clone()) }
+    if show.title_animation(title.input) == held { return true }
+    if !freemix.engine.restore_title_animation(mut title, spec) { return false }
+    title.runtime.take_air()
+    true
+}

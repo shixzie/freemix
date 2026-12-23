@@ -1,0 +1,252 @@
+namespace freemixd_main
+
+priv const ANL_FILE: str = "show/assets/lower.json"
+
+priv fn anl_motion(length: u64, element: u64) -> freemix.titles.TitleAnimation {
+    freemix.titles.TitleAnimation { in_duration_ms: length, out_duration_ms: length, stagger_ms: 5, tracks: [
+        freemix.titles.AnimationTrack.slide_x(freemix.titles.ElementId.new(element), -300, 0, 400, .BackOut)] }
+}
+
+/// Two bars, of which the template slides the first in, a text and a number.
+priv fn anl_template(second: u64) -> freemix.titles.TitleTemplate {
+    let out = freemix.titles.TitleTemplate.new(freemix.titles.TemplateId.new(4), "Lower", 64u32, 32u32, freemix.titles.COLOR_BLACK)
+    out.fields = [freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(1), "Name", .Text("Guest")),
+        freemix.titles.FieldDefinition.new(freemix.titles.FieldId.new(2), "Score", .Number(0))]
+    for id in [1u64, second] {
+        out.elements.push(freemix.titles.Element.new_shape(freemix.titles.ElementId.new(id), "Bar ${id}",
+            freemix.titles.Bounds.new(0, 0, 32u32, 8u32), freemix.titles.ShapeStyle.rect(freemix.titles.COLOR_WHITE)))
+    }
+    out.animation = anl_motion(400, 1)
+    move out
+}
+
+priv fn anl_store(template: freemix.titles.TitleTemplate) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("show/assets")?
+    std.sys.Fs.write_atomic(ANL_FILE, std.bytes.of_str(std.json.encode(template)).view_of())?
+}
+
+/// Saved settings with both fields edited, at field revision 3.
+priv fn anl_spec(own: Option<freemix.titles.TitleAnimation>) -> freemix.model.TitleInput fails { freemix.model.ModelError } {
+    let out = freemix.model.TitleInput { template_uri: "asset://lower.json", field_revision: 3, fields: [
+        freemix.model.TitleFieldEntry { id: freemix.model.TitleFieldId { value: 1 }, value: .Text { text: "Ana" }, revision: 3 },
+        freemix.model.TitleFieldEntry { id: freemix.model.TitleFieldId { value: 2 }, value: .Number { value: 9 }, revision: 1 }] }
+    if own is .Some(animation) { out.animation = .Some(freemix.engine.save_title_animation(animation)?) }
+    move out
+}
+
+priv fn anl_load(id: freemix.types.InputId, spec: freemix.model.TitleInput) -> freemix.engine.ShowTitle
+    needs { std.sys.Fs } fails { MediaError } {
+    let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+    load_title(mut assets, "show", id, spec, id.value)?
+}
+
+/// The settings a host would load the input with.
+priv fn anl_saved(show: freemix.engine.ShowState, id: freemix.types.InputId) -> freemix.model.TitleInput needs { std.test.Asserts } {
+    if show.input_by_id(id) is .Some(row) && row.saved_kind is .Some(.Title { title }) { return title.clone() }
+    assert false
+    freemix.model.TitleInput {}
+}
+
+priv fn anl_put(id: freemix.types.InputId, own: Option<freemix.titles.TitleAnimation>) -> freemix.engine.EngineCommand {
+    .SetTitleAnimation { input: id, animation: own.clone() }
+}
+
+priv fn anl_close(id: freemix.types.InputId) -> freemix.engine.EngineCommand {
+    .SetInputLifecycle { edit: .SetClosed { input: id, closed: true } }
+}
+
+test "animation load: a stored project opens with its own animation, its fields and a fresh intro" {
+    provide { std.sys.MemFs } {
+        let template = anl_template(2)
+        anl_store(template)?
+        // A project's intro may be longer than the template's, or absent.
+        for length in [900u64, 0] {
+            let own = anl_motion(length, 2)
+            let p = default_demo_project()?
+            let id = p.inputs[2].id
+            p.inputs[2].kind = .Title { title: anl_spec(.Some(own.clone()))? }
+            std.sys.Fs.write_atomic("show/project.json", std.bytes.of_str(std.json.encode(p)).view_of())?
+            let opened = std.json.decode<freemix.model.Project>(std.sys.Fs.read_text("show/project.json")?)?
+            let show = freemix.engine.from_project(opened)?
+            let title = anl_load(id, anl_saved(show, id))?
+            assert title.runtime.scene.animation == own && title.template_animation == .Some(template.animation.clone())
+            assert title.runtime.playback.in_duration_ms == length && title.runtime.playback.out_duration_ms == length
+            assert title.runtime.playback.state == (if length == 0 { freemix.titles.RuntimeState.OnAir } else { freemix.titles.RuntimeState.In })
+            assert title.runtime.playback.phase_elapsed_ms == 0
+            let fields = title.runtime.scene.fields.clone()
+            assert fields.revision == 3 && fields.field_revisions == [3u64, 1].to_vec()
+            assert fields.values == [freemix.titles.FieldValue.Text("Ana"), freemix.titles.FieldValue.Number(9)].to_vec()
+            show.titles.push(move title)
+            assert freemix.control.project_from_show(opened, show).inputs[2].kind == p.inputs[2].kind
+        }
+        let plain = anl_load(freemix.types.InputId { value: 3 }, anl_spec(.None)?)?
+        assert plain.runtime.scene.animation == template.animation && plain.template_animation.is_none()
+        assert plain.runtime.playback.in_duration_ms == 400
+    }
+}
+
+test "animation load: undo and redo of an unloaded title decide what it opens with" {
+    provide { std.sys.MemFs } {
+        let template = anl_template(2)
+        anl_store(template)?
+        let p = default_demo_project()?
+        let id = p.inputs[2].id
+        p.inputs[2].kind = .Title { title: anl_spec(.None)? }
+        let show = freemix.engine.from_project(p)?
+        show.titles.push(anl_load(id, anl_saved(show, id))?)
+        let own = anl_motion(900, 2)
+        show = with_input(show, anl_put(id, .Some(own.clone())))
+        show = with_input(show, .SetTitleField { input: id, field: freemix.titles.FieldId.new(2), value: .Number(10) })
+        let fields = show.titles[0].runtime.scene.fields.clone()
+        show = with_input(show, anl_close(id))
+        assert show.titles.is_empty()
+        // The close, then the animation. No runtime exists to change.
+        show = with_input(show, .Undo { expected_edit: .None })
+        show = with_input(show, .Undo { expected_edit: .None })
+        assert show.titles.is_empty() && show.title_animation(id).is_none()
+        let back = anl_load(id, anl_saved(show, id))?
+        assert back.runtime.scene.animation == template.animation && back.template_animation.is_none()
+        assert back.runtime.scene.fields == fields
+        show = with_input(show, .Redo { expected_edit: .None })
+        assert show.titles.is_empty()
+        // Also after a restart in between.
+        show = freemix.engine.from_project(freemix.control.project_from_show(p, show))?
+        let again = anl_load(id, anl_saved(show, id))?
+        assert again.runtime.scene.animation == own && again.runtime.playback.in_duration_ms == 900
+        assert again.runtime.scene.fields == fields
+        // Undo works on a title that was loaded with its own animation too.
+        show.titles.push(move again)
+        show = with_input(show, anl_put(id, .None))
+        assert show.titles[0].runtime.scene.animation == template.animation
+        show = with_input(show, .Undo { expected_edit: .None })
+        assert show.titles[0].runtime.scene.animation == own && show.titles[0].runtime.scene.fields == fields
+    }
+}
+
+test "animation load: inputs of one template and a duplicate keep separate animations" {
+    provide { std.sys.MemFs } {
+        let template = anl_template(2)
+        anl_store(template)?
+        let stored = std.sys.Fs.read_text(ANL_FILE)?
+        let p = default_demo_project()?
+        let one = p.inputs[1].id
+        let two = p.inputs[2].id
+        let twin = freemix.types.InputId { value: 27 }
+        p.inputs[1].kind = .Title { title: anl_spec(.None)? }
+        p.inputs[2].kind = .Title { title: anl_spec(.None)? }
+        let show = freemix.engine.from_project(p)?
+        // One asset set, as when a project is opened.
+        let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        for id in [one, two] { show.titles.push(load_title(mut assets, "show", id, anl_saved(show, id), id.value)?) }
+        let own = anl_motion(900, 2)
+        show = with_input(show, anl_put(two, .Some(own)))
+        show = with_input(show, .Catalogue { edit: .Duplicate { source: two, input: twin, name: .None } })
+        assert show.title_index(twin).is_none() && anl_saved(show, twin) == anl_saved(show, two)
+        show.titles.push(anl_load(twin, anl_saved(show, twin))?)
+        let other = anl_motion(50, 1)
+        show = with_input(show, anl_put(twin, .Some(other.clone())))
+        show = with_input(show, anl_put(two, .None))
+        let project = freemix.control.project_from_show(p, show)
+        assert freemix.model.validate_project(project).errors.is_empty()
+        let reopened = freemix.engine.from_project(project)?
+        for id in [one, two] {
+            let title = anl_load(id, anl_saved(reopened, id))?
+            assert title.runtime.scene.animation == template.animation && title.template_animation.is_none()
+        }
+        let copy = anl_load(twin, anl_saved(reopened, twin))?
+        assert copy.runtime.scene.animation == other && copy.template_animation == .Some(template.animation.clone())
+        assert copy.runtime.scene.fields == show.titles[0].runtime.scene.fields
+        assert std.sys.Fs.read_text(ANL_FILE)? == stored
+    }
+}
+
+test "animation load: an animation that does not fit the design is refused and nothing saved is lost" {
+    provide { std.sys.MemFs } {
+        anl_store(anl_template(2))?
+        let own = anl_motion(900, 77)
+        let spec = anl_spec(.Some(own.clone()))?
+        let p = default_demo_project()?
+        let id = p.inputs[2].id
+        p.inputs[2].kind = .Title { title: spec.clone() }
+        let show = freemix.engine.from_project(p)?
+        let assets = AssetSet { decoded: freemix.titles.TitleAssets.empty() }
+        match (try load_title(mut assets, "show", id, anl_saved(show, id), id.value)) {
+            .Ok(_) => assert false
+            .Err(error) => {
+                assert error.message == "input ${id.value}: saved title animation does not match the design"
+                assert preparation_reason(error) == .Unsupported
+            }
+        }
+        assert freemix.control.project_from_show(p, show).inputs[2].kind == .Title { title: spec.clone() }
+        // Keys out of order never reach the renderer either.
+        let broken = anl_spec(.Some(anl_motion(900, 2)))?
+        if broken.animation is .Some(animation) {
+            let changed = animation.clone()
+            changed.tracks[0].keyframes[1].time_ms = 0
+            broken.animation = .Some(changed)
+        }
+        assert (try anl_load(id, broken)).is_err()
+        // Once the design has the element, the same settings open whole.
+        anl_store(anl_template(77))?
+        let title = anl_load(id, anl_saved(show, id))?
+        assert title.runtime.scene.animation == own
+        assert title.runtime.scene.fields.values == [freemix.titles.FieldValue.Text("Ana"), freemix.titles.FieldValue.Number(9)].to_vec()
+    }
+}
+
+test "animation load: an undo while the title loads is applied before it joins the show" {
+    provide { std.sys.MemFs } {
+        let template = anl_template(2)
+        anl_store(template)?
+        let p = default_demo_project()?
+        let id = p.inputs[2].id
+        p.inputs[2].kind = .Title { title: anl_spec(.None)? }
+        let show = freemix.engine.from_project(p)?
+        show.titles.push(anl_load(id, anl_saved(show, id))?)
+        // Without an intro, so a missed restart would show.
+        let own = anl_motion(0, 2)
+        show = with_input(show, anl_put(id, .Some(own)))
+        show = with_input(show, anl_close(id))
+        show = with_input(show, .Undo { expected_edit: .None })
+        let title = anl_load(id, anl_saved(show, id))?
+        let loaded = title.clone()
+        assert title.runtime.playback.state == .OnAir
+        assert refresh_loaded_title(show, mut title) && title == loaded
+        let generation = show.inputs[2].generation
+        show = with_input(show, .Undo { expected_edit: .None })
+        assert show.inputs[2].generation == generation && show.titles.is_empty()
+        assert refresh_loaded_title(show, mut title)
+        assert title.runtime.scene.animation == template.animation && title.template_animation.is_none()
+        assert title.runtime.playback.state == .In && title.runtime.playback.phase_elapsed_ms == 0
+        assert title.runtime.scene.fields == loaded.runtime.scene.fields
+        show = with_input(show, .Redo { expected_edit: .None })
+        assert refresh_loaded_title(show, mut title) && title == loaded
+        let foreign = show.clone()
+        foreign.inputs[2].saved_kind = .Some(.Title { title: anl_spec(.Some(anl_motion(5, 77)))? })
+        assert !refresh_loaded_title(foreign, mut title) && title == loaded
+        show = with_input(show, .RemoveInput { input: id })
+        assert !refresh_loaded_title(show, mut title) && title == loaded
+    }
+}
+
+test "animation load: a title that only exists in memory still saves its own animation and fields" {
+    provide { std.sys.MemFs } {
+        anl_store(anl_template(2))?
+        let p = default_demo_project()?
+        let id = p.inputs[2].id
+        p.inputs[2].kind = .Title { title: anl_spec(.None)? }
+        let show = freemix.engine.from_project(p)?
+        show.titles.push(anl_load(id, anl_saved(show, id))?)
+        show.inputs[2].saved_kind = .None
+        let own = anl_motion(900, 2)
+        show = with_input(show, anl_put(id, .Some(own.clone())))
+        let project = freemix.control.project_from_show(p, show)
+        assert freemix.model.validate_project(project).errors.is_empty()
+        let .Title { title } = project.inputs[2].kind else { assert false; return }
+        let expected = anl_spec(.Some(own))?
+        assert title.animation == expected.animation && title.fields == expected.fields && title.field_revision == 3
+        show = with_input(show, anl_put(id, .None))
+        let .Title { title: plain } = freemix.control.project_from_show(p, show).inputs[2].kind else { assert false; return }
+        assert plain.animation.is_none() && plain.fields == expected.fields
+    }
+}

@@ -1,0 +1,70 @@
+namespace freemix.io
+
+// How a saved input names a window, and which open window a new grant means.
+// A grant then binds to that one window; see `freemix.devices.ScreenWindow`.
+
+/// The outcome of matching a rule when the operator grants capture.
+@derive(Copy, Eq, Show)
+pub enum ScreenLiveChoice {
+    Found { index: u64 }
+    Missing
+    /// Several windows match. The rule must say which.
+    Ambiguous
+}
+
+/// `window~<match>~<id|->~<app length>~<title length>:<app><title>`, the
+/// window part of the protocol's compact form.
+pub fn screen_live_selector(rule: WindowRule) -> str fails { ScreenCaptureError } {
+    validate_window_rule(rule)?
+    if rule.is_picked() { fail ScreenCaptureError.InvalidWindowRule }
+    let id = if rule.window_id is .Some(n) { "${n}" } else { "-" }
+    "window~${rule.title_match.token()}~${id}~${rule.app.len()}~${rule.title.len()}:${rule.app}${rule.title}"
+}
+
+/// Reads a selector. Any other text means a window whose title contains it.
+pub fn screen_live_rule(text: str) -> WindowRule fails { ScreenCaptureError } {
+    if !text.starts_with("window~") {
+        let rule = WindowRule { app: "", title: text.trim(), title_match: .Contains, window_id: .None }
+        validate_window_rule(rule)?
+        return rule
+    }
+    let .Some(halves) = io_split_once(text, ":") else { fail ScreenCaptureError.InvalidWindowRule }
+    let fields = halves.before.split("~")
+    if fields.len() != 5 { fail ScreenCaptureError.InvalidWindowRule }
+    let .Some(title_match) = TitleMatch.from_token(fields[1]) else { fail ScreenCaptureError.InvalidWindowRule }
+    let id: Option<u64> = .None
+    if fields[2] != "-" {
+        id = io_parse_u64(fields[2])
+        if id.is_none() { fail ScreenCaptureError.InvalidWindowRule }
+    }
+    let app = io_parse_u64(fields[3]) ?? 9999
+    let title = io_parse_u64(fields[4]) ?? 9999
+    let names = std.bytes.of_str(halves.after)
+    if app > MAX_SCREEN_CAPTURE_APP_BYTES || title > MAX_SCREEN_CAPTURE_TITLE_BYTES || names.len() != app + title {
+        fail ScreenCaptureError.InvalidWindowRule
+    }
+    let app_text = std.text.from_utf8_slice(names[0..app]) ?? "\n"
+    let title_text = std.text.from_utf8_slice(names[app..]) ?? "\n"
+    let rule = WindowRule { app: app_text, title: title_text, title_match, window_id: id }
+    validate_window_rule(rule)?
+    if rule.is_picked() { fail ScreenCaptureError.InvalidWindowRule }
+    rule
+}
+
+/// An ID counts only together with the rule's application. Without one the
+/// match must be unique: a grant never picks the first of several windows.
+pub fn screen_live_choose(windows: Vec<WindowInfo>, rule: WindowRule) -> ScreenLiveChoice {
+    let found: Option<u64> = .None
+    for i in 0..windows.len() {
+        let w = windows[i]
+        if rule.window_id is .Some(id) && w.id == id && rule.app.len() > 0 && rule.matches_app(w.app) {
+            return .Found { index: i }
+        }
+    }
+    for i in 0..windows.len() {
+        if !rule.matches(windows[i].app, windows[i].title) { continue }
+        if found.is_some() { return .Ambiguous }
+        found = .Some(i)
+    }
+    if found is .Some(index) { .Found { index } } else { .Missing }
+}

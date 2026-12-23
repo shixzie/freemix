@@ -1,0 +1,99 @@
+namespace freemixd_main
+
+// These go through the whole path of a daemon turn: `reconcile_inputs`
+// installs what the worker prepared and `activate_input` adds it to the show.
+
+test "animation load: undo and redo during preparation or before activation reach the queued title" {
+    for late in [false, true] {
+        for redo in [false, true] {
+            provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+                let template = anl_template(2)
+                anl_store(template)?
+                let p = default_demo_project()?
+                p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+                p.inputs[2].kind = .Title { title: anl_spec(.None)? }
+                let id = p.inputs[2].id
+                let live = test_roster(p)?
+                let show = freemix.engine.from_project(p)?
+                live.roster.generation = show.input_generation.wrapping_add(1)
+                admit_edits(mut live, mut show, p)
+                assert InputQueue.finish(complete_preparation(pending_request()?))
+                admit_edits(mut live, mut show, p)
+                assert show.titles.len() == 1 && show.titles[0].template_animation.is_none()
+
+                // An edit without an intro, then a close and its undo: the
+                // title loads again, for `redo` with the edit undone too.
+                let own = anl_motion(0, 2)
+                show = with_input(show, anl_put(id, .Some(own.clone())))
+                show = with_input(show, .SetTitleField { input: id, field: freemix.titles.FieldId.new(2), value: .Number(10) })
+                let fields = show.titles[0].runtime.scene.fields.clone()
+                show = with_input(show, anl_close(id))
+                show = with_input(show, .Undo { expected_edit: .None })
+                if redo { show = with_input(show, .Undo { expected_edit: .None }) }
+                admit_edits(mut live, mut show, p)
+                assert show.titles.is_empty()
+                let ready = complete_preparation(pending_request()?)
+                let ticket = ready.ticket
+                // The worker did load the animation that is about to change.
+                assert ready.result is .Ok(.Title { title, .. }) && title.template_animation.is_some() != redo
+
+                let turn: freemix.engine.EngineCommand = if redo { .Redo { expected_edit: .None } } else { .Undo { expected_edit: .None } }
+                if !late { show = with_input(show, turn) }
+                assert InputQueue.finish(move ready)
+                let project = freemix.control.project_from_show(p, show)
+                let activation = reconcile_inputs(mut live, show, project)
+                assert activation is .Some(.Title { .. }) && show.titles.is_empty()
+                if late { show = with_input(show, turn) }
+                // Neither edit makes a new ticket, so nothing else would notice.
+                assert input_ticket(show.inputs[2]) == ticket
+                if activation is .Some(answer) { activate_input(mut show, answer) }
+
+                assert show.titles.len() == 1
+                let title = show.titles[0].clone()
+                let expected = if redo { own.clone() } else { template.animation.clone() }
+                assert title.runtime.scene.animation == expected && title.template_animation.is_some() == redo
+                assert show.title_animation(id) == (if redo { Option.Some(own.clone()) } else { Option.None })
+                assert title.runtime.playback.in_duration_ms == expected.in_duration_ms
+                assert title.runtime.playback.out_duration_ms == expected.out_duration_ms
+                assert title.runtime.playback.state == (if redo { freemix.titles.RuntimeState.OnAir } else { freemix.titles.RuntimeState.In })
+                assert title.runtime.playback.playing && title.runtime.playback.phase_elapsed_ms == 0
+                assert title.runtime.scene.fields == fields
+                assert live.roster.titles.len() == 1 && live.roster.titles[0].ticket == ticket
+
+                // The next turn has nothing left to do, and the history still
+                // reaches the title now that it is loaded.
+                admit_edits(mut live, mut show, p)
+                assert show.titles == [title].to_vec() && live.inactive_inputs.is_empty() && InputQueue.idle()
+                let back: freemix.engine.EngineCommand = if redo { .Undo { expected_edit: .None } } else { .Redo { expected_edit: .None } }
+                show = with_input(show, back)
+                assert show.titles[0].runtime.scene.animation == (if redo { template.animation.clone() } else { own.clone() })
+                assert show.titles[0].runtime.scene.fields == fields
+            }
+        }
+    }
+}
+
+test "animation load: a queued title whose new animation does not fit goes offline without a lease" {
+    provide { InputTestHost, freemix.live_source.Sources.Ffmpeg } {
+        anl_store(anl_template(2))?
+        let p = default_demo_project()?
+        p.settings.video.dims = freemix.types.VideoDimensions { width: 64, height: 32 }
+        p.inputs[2].kind = .Title { title: anl_spec(.None)? }
+        let id = p.inputs[2].id
+        let live = test_roster(p)?
+        let show = freemix.engine.from_project(p)?
+        live.roster.generation = show.input_generation.wrapping_add(1)
+        admit_edits(mut live, mut show, p)
+        let ready = complete_preparation(pending_request()?)
+        assert ready.result.is_ok()
+        // As after an undo to an animation made for an older design.
+        let kind = freemix.model.InputKind.Title { title: anl_spec(.Some(anl_motion(900, 77)))? }
+        show.inputs[2].saved_kind = .Some(kind.clone())
+        assert InputQueue.finish(move ready)
+        admit_edits(mut live, mut show, p)
+        assert show.titles.is_empty() && live.roster.titles.is_empty() && InputQueue.idle()
+        assert input_issue(live.inactive_inputs, id.value) is .Some(issue) && issue.reason == .Some(.Unsupported)
+        // The fields and the animation are still there to be saved.
+        assert freemix.control.project_from_show(p, show).inputs[2].kind == kind
+    }
+}

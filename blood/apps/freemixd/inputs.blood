@@ -315,7 +315,7 @@ priv fn open_network(
 priv fn prepare_inputs(
     mut live: MediaState, mut show: freemix.engine.ShowState, p: freemix.model.Project,
     config: freemix.daemon_arguments.DaemonConfig,
-) needs { freemix.live_source.Sources, freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
+) needs { freemix.live_source.Sources, freemix.live_source.ScreenFeeds, freemix.devices.Displays, std.sys.Process, std.sys.Env, std.sys.Fs }
     fails { MediaError } {
     let canvas = native_canvas(p)?
     prepare_cameras(mut live, p, config, canvas)?
@@ -330,14 +330,8 @@ priv fn prepare_inputs(
             let grant = BoundGrant { input: id, source: row.kind.clone() }
             // Resolve the authorized screen index once on the main thread.
             // A later inventory reorder must never select a different display.
-            if row.kind is .ScreenCapture { config: screen } {
-                if screen.screen == 0 || screen.crop is .Some(_) || screen.audio || !screen.window.is_empty() {
-                    fail input_error(id, "select one whole display without audio")
-                }
-                let displays = freemix.devices.discover(.Screen) catch { error => fail input_error(id, std.text.show(error)) }
-                if screen.screen > displays.len() { fail input_error(id, "unknown display") }
-                let key = displays[screen.screen - 1].key
-                grant.screen = .Some(freemix.devices.probe(.Screen, key) catch { e => fail input_error(id, std.text.show(e)) })
+            if row.kind is .ScreenCapture { .. } && !show.inputs[index].lifecycle.closed {
+                grant_screen(mut live.screens, row, input_ticket(show.inputs[index]))?
             }
             live.roster.grants.push(move grant)
         }

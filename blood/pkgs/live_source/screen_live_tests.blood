@@ -1,0 +1,252 @@
+namespace freemix.live_source
+
+priv struct ScreenKid {
+    spec: freemix.process.ProcSpec
+    out: Vec<u8> = []
+    log: str = ""
+    exit: Option<u8> = .None
+    gone: bool = false
+}
+
+priv struct ScreenStage {
+    kids: Vec<ScreenKid> = []
+    /// What each query prints from now on, by its program and last argument.
+    answers: Map<str, (str, u8)>
+}
+
+/// A desktop made of text. It cannot start a process or read a screen.
+priv service ScreenScript {
+    fn answer(key: str, text: str, code: u8)
+    fn send(id: u64, data: [u8])
+    fn finish(id: u64, log: str, code: u8)
+    /// The newest live child of a program, or zero.
+    fn running(program: str) -> u64
+    fn args(id: u64) -> Vec<str>
+    fn live() -> u64
+}
+
+priv layer ScreenKids: freemix.process.Processes, ScreenScript {
+    let stage: std.sync.Mutex<ScreenStage> = std.sync.Mutex.new(ScreenStage { answers: Map.new() })
+    fn answer(key: str, text: str, code: u8) { stage.with { mut s => s.answers.insert(key.clone(), (text.clone(), code)) } }
+    fn send(id: u64, data: [u8]) {
+        let bytes = data.to_vec()
+        stage.with { mut s => s.kids[id - 1].out.push_bytes(bytes) }
+    }
+    fn finish(id: u64, log: str, code: u8) {
+        stage.with { mut s =>
+            s.kids[id - 1].log = log.clone()
+            s.kids[id - 1].exit = .Some(code)
+        }
+    }
+    fn running(program: str) -> u64 {
+        stage.with { mut s =>
+            let found = 0u64
+            for i in 0..s.kids.len() { if !s.kids[i].gone && s.kids[i].spec.program == program { found = i + 1 } }
+            found
+        }
+    }
+    fn args(id: u64) -> Vec<str> { stage.with { mut s => s.kids[id - 1].spec.args.clone() } }
+    fn live() -> u64 {
+        stage.with { mut s =>
+            let n = 0u64
+            for k in s.kids { if !k.gone { n += 1 } }
+            n
+        }
+    }
+    fn start(spec: freemix.process.ProcSpec) -> u64 {
+        stage.with { mut s =>
+            let kid = ScreenKid { spec: spec.clone() }
+            let key = if spec.args.contains("-root") { "root" } else { spec.program.clone() }
+            if s.answers.lookup(key) is .Some(found) {
+                kid.out = std.bytes.of_str(found.0)
+                kid.exit = .Some(found.1)
+                if found.1 != 0 { kid.log = found.0.clone() }
+            }
+            s.kids.push(move kid)
+            s.kids.len()
+        }
+    }
+    fn read(id: u64, port: freemix.process.ProcPort, mut into: [u8]) -> freemix.process.Transfer {
+        let room = into.len()
+        let (bytes, done) = stage.with { mut s =>
+            let n = std.num.min<u64>(room, s.kids[id - 1].out.len())
+            let data = s.kids[id - 1].out[0..n].to_vec()
+            s.kids[id - 1].out.consume(n)
+            (data, s.kids[id - 1].exit.is_some())
+        }
+        for i in 0..bytes.len() { into[i] = bytes[i] }
+        if !bytes.is_empty() { .Moved { bytes: bytes.len() } } else if done { .Closed } else { .Blocked }
+    }
+    fn poll_once(id: u64) -> freemix.process.ProcStatus {
+        let exit = stage.with { mut s => s.kids[id - 1].exit }
+        freemix.process.ProcStatus {
+            id, pid: 9, phase: if exit is .Some(code) { .Exited { exit: .Code { code } } } else { .Running },
+            stdin_open: false, stdout_open: true, extra_open: false, stderr_bytes: 0,
+        }
+    }
+    fn stderr(id: u64) -> freemix.process.StderrTail {
+        let log = stage.with { mut s => s.kids[id - 1].log.clone() }
+        freemix.process.StderrTail { bytes: std.bytes.of_str(log), dropped: 0 }
+    }
+    fn close(id: u64, port: freemix.process.ProcPort) {}
+    fn stop(id: u64, policy: freemix.process.StopPolicy) {}
+    fn release(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
+    fn abort(id: u64) { stage.with { mut s => s.kids[id - 1].gone = true } }
+    fn wait(id: u64, writes: bool, timeout_ms: u64) -> freemix.process.ProcReady { freemix.process.ProcReady {} }
+    fn write(id: u64, port: freemix.process.ProcPort, bytes: [u8]) -> freemix.process.Transfer { .Closed }
+}
+
+priv fn screen_process(pid: u64, parent: u64, started: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/${pid}")?
+    std.sys.Fs.write_atomic("/proc/${pid}/stat", std.bytes.of_str("${pid} (deck) S ${parent} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${started} 9\n").view_of())?
+}
+
+priv fn screen_place(w: u64, h: u64, state: str = "IsViewable") -> str {
+    "  Absolute upper-left X:  0\n  Absolute upper-left Y:  0\n  Width: ${w}\n  Height: ${h}\n  Map State: ${state}\n"
+}
+
+priv fn screen_desktop() needs { ScreenScript, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/sys/kernel")?
+    std.sys.Fs.write_atomic("/proc/sys/kernel/hostname", std.bytes.of_str("studio\n").view_of())?
+    screen_process(40, 1, 7000)?
+    ScreenScript.answer("xprop", "_NET_WM_PID = 40\nWM_CLASS = \"deck\", \"Deck\"\nWM_CLIENT_MACHINE = \"studio\"\n_NET_WM_NAME = \"Intro\"\n", 0)
+    ScreenScript.answer("xwininfo", screen_place(800, 600), 0)
+    ScreenScript.answer("root", screen_place(1920, 1080), 0)
+}
+
+priv fn screen_deck(sound: ScreenSound) -> ScreenSpec {
+    ScreenSpec {
+        target: .Window(freemix.devices.ScreenWindow {
+            display: ":0", id: 100, app: "Deck", title: "Intro", pid: 40, started: 7000,
+            x: 0, y: 0, width: 800, height: 600, visible: true,
+        }),
+        canvas: Canvas { width: 4, height: 2, rate: freemix.types.FPS_25 }, sound,
+    }
+}
+
+priv fn later(ms: u64) needs { std.sys.Clock.TestControl, ScreenFeeds } {
+    std.sys.Clock.Test.advance(std.time.millis(ms.to_i64()))
+    for _ in 0..3 { ScreenFeeds.poll() }
+}
+
+test "screen live: pictures wait for a second identity check, then resize reopens the capture" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            screen_desktop()?
+            let id = ScreenFeeds.open(screen_deck(.Off))?
+            ScreenFeeds.poll()
+            let first = ScreenScript.running("ffmpeg")
+            assert ScreenScript.args(first).contains("800x600") && ScreenScript.args(first).contains("25")
+            assert ScreenFeeds.read(id, 0)?.state == .Opening
+            // Half a picture, then the rest and a second one.
+            ScreenScript.send(first, Vec.filled(20, 7u8))
+            ScreenFeeds.poll()
+            assert ScreenFeeds.read(id, 0)?.image.is_none()
+            ScreenScript.send(first, Vec.filled(12, 7u8))
+            ScreenScript.send(first, Vec.filled(32, 9u8))
+            for _ in 0..3 { ScreenFeeds.poll() }
+            let block = ScreenFeeds.read(id, 0)?
+            assert block.state == .Live && block.image is .Some(f) && f.data == Vec.filled(32, 9u8)
+            assert ScreenFeeds.read(id, 0)?.image.is_none()
+            ScreenScript.answer("xwininfo", screen_place(1000, 601), 0)
+            later(600)
+            let second = ScreenScript.running("ffmpeg")
+            assert second != first && ScreenScript.args(second).contains("1000x600")
+            assert ScreenFeeds.status(id)?.state == .Opening && ScreenFeeds.status(id)?.generation == 2
+            ScreenScript.answer("xwininfo", screen_place(1000, 601, "IsUnMapped"), 0)
+            later(600)
+            assert ScreenFeeds.status(id)?.state == .Hidden && ScreenScript.running("ffmpeg") == 0
+            ScreenScript.answer("xwininfo", screen_place(1000, 601), 0)
+            later(600)
+            assert ScreenScript.running("ffmpeg") != 0
+            ScreenFeeds.close(id)?
+            assert ScreenScript.live() == 0
+        }
+    }
+}
+
+test "screen live: a recycled window ID ends the grant and no frame of the new window escapes" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            screen_desktop()?
+            let id = ScreenFeeds.open(screen_deck(.Off))?
+            ScreenFeeds.poll()
+            // The owner is replaced after the first check but before the first picture.
+            screen_process(40, 1, 9999)?
+            ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.filled(32, 5u8))
+            for _ in 0..3 { ScreenFeeds.poll() }
+            let block = ScreenFeeds.read(id, 0)?
+            assert block.state == (ScreenState.TargetGone { returns: false }) && block.image.is_none()
+            assert ScreenScript.live() == 0
+            // Neither time, nor pausing, nor the old owner's return reopens it.
+            screen_process(40, 1, 7000)?
+            later(5000)
+            ScreenFeeds.pause(id, true)?
+            ScreenFeeds.pause(id, false)?
+            later(5000)
+            assert ScreenScript.live() == 0 && ScreenFeeds.status(id)?.state == (ScreenState.TargetGone { returns: false })
+            ScreenFeeds.grant(id, screen_deck(.Off).target)?
+            ScreenFeeds.poll()
+            assert ScreenScript.running("ffmpeg") != 0
+        }
+    }
+}
+
+test "screen live: a closed window is gone, a broken capture retries and a missing codec does not crash" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            screen_desktop()?
+            let id = ScreenFeeds.open(screen_deck(.Off))?
+            ScreenFeeds.poll()
+            ScreenScript.finish(ScreenScript.running("ffmpeg"), "Cannot get the image data: Permission denied", 1)
+            ScreenFeeds.poll()
+            assert ScreenFeeds.status(id)?.state == (ScreenState.Reopening { attempt: 1, error: .Disconnected })
+            assert ScreenScript.live() == 0
+            later(300)
+            assert ScreenScript.running("ffmpeg") != 0
+            ScreenScript.answer("xprop", "X Error of failed request:  BadWindow (invalid Window parameter)", 1)
+            later(600)
+            assert ScreenFeeds.status(id)?.state == (ScreenState.TargetGone { returns: false })
+            assert ScreenScript.live() == 0
+        }
+    }
+}
+
+priv fn tone(frames: u64, value: f32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..frames * 2 { out.push_u32_le(value.to_bits()) }
+    out
+}
+
+test "screen live: application sound mixes its own streams and stops with the window" {
+    provide { std.sys.MemFs, std.sys.Env.Empty, std.sys.Clock.Test, freemix.devices.Displays, ScreenKids } {
+        provide { ScreenFeeds.Tools } {
+            screen_desktop()?
+            screen_process(50, 1, 100)?
+            ScreenScript.answer("pactl", "[{\"index\":8,\"properties\":{\"application.process.id\":\"50\"}}]", 0)
+            let id = ScreenFeeds.open(screen_deck(.Application))?
+            ScreenFeeds.poll()
+            assert ScreenScript.running("pactl") == 0
+            ScreenScript.send(ScreenScript.running("ffmpeg"), Vec.filled(32, 1u8))
+            for _ in 0..3 { ScreenFeeds.poll() }
+            // Another application's stream is not a reason to record anything.
+            assert ScreenFeeds.status(id)?.sound == .NoStream && ScreenScript.running("parec") == 0
+            screen_process(50, 40, 100)?
+            later(2100)
+            let tap = ScreenScript.running("parec")
+            assert ScreenScript.args(tap).contains("--monitor-stream=8")
+            let pcm = tone(2000, 0.25f32)
+            ScreenScript.send(tap, pcm[0..5])
+            ScreenFeeds.poll()
+            assert ScreenFeeds.read(id, 960)?.audio.is_none()
+            ScreenScript.send(tap, pcm[5..])
+            ScreenFeeds.poll()
+            let .Some(sound) = ScreenFeeds.read(id, 960)?.audio else { assert false; return }
+            assert sound.len() == 1920 && sound[0] == 0.25 && sound[1919] == 0.25
+            assert ScreenFeeds.status(id)?.sound == .Live
+            screen_process(40, 1, 9000)?
+            later(600)
+            assert ScreenScript.live() == 0 && ScreenFeeds.read(id, 960)?.audio.is_none()
+        }
+    }
+}

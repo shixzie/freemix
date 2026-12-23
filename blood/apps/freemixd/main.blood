@@ -140,7 +140,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
             return 2
         }
     }
-    provide { freemix.live_web.LiveWeb.Live(listeners), SrtFeeds.Live } {
+    provide { freemix.live_web.LiveWeb.Live(listeners), SrtFeeds.Live, freemix.live_source.ScreenFeeds.Tools } {
         let addresses = freemix.live_web.LiveWeb.open() catch {
             error => {
                 std.sys.Stdio.eprintln("freemixd: could not open media listener (${std.text.show(error)})")
@@ -170,7 +170,7 @@ pub fn run_serve(options: DaemonRuntimeOptions) -> u8 needs {
 }
 
 priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    OmtPeers, SrtFeeds, freemix.discovery.Responder,
+    OmtPeers, SrtFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, std.sys.TlsRoots, std.sys.Dns,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
@@ -229,7 +229,7 @@ priv fn serve_project(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 n
 }
 
 priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 needs {
-    OmtPeers, SrtFeeds, freemix.discovery.Responder,
+    OmtPeers, SrtFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, DataFeeds,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,
@@ -253,7 +253,7 @@ priv fn serve_locked(options: DaemonRuntimeOptions, delivery: Delivery) -> u8 ne
 }
 
 priv fn serve_authority(options: DaemonRuntimeOptions, delivery: Delivery, relay: Option<RelayLaunch>) -> u8 needs {
-    OmtPeers, SrtFeeds, freemix.discovery.Responder,
+    OmtPeers, SrtFeeds, freemix.discovery.Responder, freemix.live_source.ScreenFeeds,
     std.tasks.Tasks, freemix.process.Processes, DataFeeds, freemix.capture_node.RelayGate, freemix.capture_node.RelayLink,
     std.os.Libc, std.sys.ProcSys, freemix.live_sink.VolumeSys, freemix.live_web.LiveWeb, freemix.live_sink.Volume,
     std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Process,

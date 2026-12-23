@@ -1,0 +1,25 @@
+namespace freemix.io
+
+priv fn live_window(id: u64, app: str, title: str) -> WindowInfo {
+    WindowInfo { id, app: app.clone(), title: title.clone(), pid: .Some(9), x: 0, y: 0, width: 640, height: 480 }
+}
+
+test "screen live: window selectors round trip and refuse forged lengths" {
+    let rule = WindowRule.exact("Déck", "A:b~c", .Some(77))
+    let text = screen_live_selector(rule)?
+    assert text == "window~exact~77~5~5:DéckA:b~c"
+    assert screen_live_rule(text)? == rule
+    assert screen_live_rule(" Slides ")? == WindowRule { app: "", title: "Slides", title_match: .Contains, window_id: .None }
+    for bad in ["window~exact~77~4~5:DéckA:b~c", "window~exact~0~1~1:ab", "window~any~-~0~0:", "window~exact~-~1:a", "window~x~-~1~1:ab", " "] {
+        assert (try screen_live_rule(bad)).is_err()
+    }
+}
+
+test "screen live: a grant needs one unambiguous window" {
+    let windows = [live_window(5, "Deck", "Show"), live_window(6, "Deck", "Show"), live_window(7, "Mail", "Inbox")].to_vec()
+    assert screen_live_choose(windows, WindowRule.exact("deck", "Show", .None)) == .Ambiguous
+    assert screen_live_choose(windows, WindowRule.exact("deck", "Show", .Some(6))) == .Found { index: 1 }
+    // The ID now belongs to another application, and nothing else fits.
+    assert screen_live_choose(windows, WindowRule.exact("Deck", "Notes", .Some(7))) == .Missing
+    assert screen_live_choose(windows, screen_live_rule("inbox")?) == .Found { index: 2 }
+}

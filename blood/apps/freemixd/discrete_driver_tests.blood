@@ -3,7 +3,7 @@ namespace freemixd_main
 // Use the production gather and render order with a scripted decoder. This
 // also catches an accidental return to the stereo-only block.audio path.
 test "discrete driver: a live movie and an alias share one multichannel read across a roster edit" {
-    provide { ReelHost, freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Off } {
+    provide { ReelHost, freemix.live_replay.ReplayDesk.Off, TimedImageQueue.Off, OmtPeers.Off, SrtFeeds.Off, DetachedInputFeeds } {
         provide { freemix.live_source.Sources.Ffmpeg } {
             let p = reel_project()?
             let show = freemix.engine.from_project(p)?

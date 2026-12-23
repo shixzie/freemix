@@ -18,7 +18,7 @@ test "device routing: the same connector cannot be opened for both directions an
 
 test "device routing: a granted input reaches the shared pre-fader blocks once and stops on replacement" {
     provide { std.sys.MemFs, std.sim.SimClockStore(), std.sim.SimClock, BridgePipes(rig_ports(freemix.types.FPS_30)),
-        CountedReader, TimedImageQueue.Off, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off } {
+        CountedReader, TimedImageQueue.Off, freemix.live_replay.ReplayDesk.Off, OmtPeers.Off, SrtFeeds.Off, DetachedInputFeeds } {
         let p = iso_project()?
         let show = freemix.engine.from_project(p)?
         let id = p.inputs[0].id

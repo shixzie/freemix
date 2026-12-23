@@ -1,0 +1,123 @@
+namespace freemix.devices
+
+priv fn stat_line(pid: u64, parent: u64, started: u64) -> str {
+    "${pid} (Web (x) y) S ${parent} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${started} 99 99\n"
+}
+
+priv fn write_process(pid: u64, parent: u64, started: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/${pid}")?
+    std.sys.Fs.write_atomic("/proc/${pid}/stat", std.bytes.of_str(stat_line(pid, parent, started)).view_of())?
+}
+
+priv fn write_host() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/proc/sys/kernel")?
+    std.sys.Fs.write_atomic("/proc/sys/kernel/hostname", std.bytes.of_str("studio\n").view_of())?
+}
+
+priv fn props(pid: u64, app: str, title: str) -> str {
+    "_NET_WM_PID = ${pid}\nWM_CLASS = \"deck\", \"${app}\"\nWM_CLIENT_MACHINE = \"studio\"\n_NET_WM_NAME = \"${title}\"\nWM_NAME = \"old\"\n"
+}
+
+priv fn info(x: i64, y: i64, w: u64, h: u64, state: str) -> str {
+    "\nxwininfo: Window id: 0x64 \"Width: 9\n  Width: 7\"\n\n  Absolute upper-left X:  ${x}\n  Absolute upper-left Y:  ${y}\n  Relative upper-left X:  0\n  Width: ${w}\n  Height: ${h}\n  Map State: ${state}\n"
+}
+
+priv fn stream_row(index: u64, pid: u64) -> str {
+    "{\"index\":${index},\"mute\":false,\"properties\":{\"media.name\":\"x\",\"application.process.id\":\"${pid}\"}}"
+}
+
+priv fn deck() -> ScreenWindow {
+    ScreenWindow { display: ":0", id: 100, app: "Deck", title: "Intro", pid: 40, started: 7000,
+        x: 0, y: 0, width: 800, height: 600, visible: true }
+}
+
+test "screen live: a granted window may move, resize and retitle but never change owner" {
+    provide { std.sys.MemFs, Displays } {
+        write_host()?
+        write_process(40, 1, 7000)?
+        let root = info(0, 0, 1920, 1080, "IsViewable")
+        let bound = ScreenTarget.Window(deck())
+        let sight = screen_sight(bound, [props(40, "Deck", "Slide \\\"2\\\" \\303\\251"), info(-10, 20, 1001, 501, "IsViewable"), root.clone()])?
+        let .Window(w) = sight.target else { assert false; return }
+        assert w.title == "Slide \"2\" é" && w.width == 1001 && w.x == -10
+        assert screen_region(sight, .None) == .Some(ScreenRegion { x: 10, y: 0, width: 990, height: 500 })
+        // The same ID and process number, but a later process.
+        write_process(40, 1, 9000)?
+        let reused = try screen_sight(bound, [props(40, "Deck", "Intro"), info(0, 0, 800, 600, "IsViewable"), root.clone()])
+        assert reused is .Err(.Lost)
+        // The same ID in another application, and with no process at all.
+        write_process(41, 1, 9000)?
+        assert (try screen_sight(bound, [props(41, "Mail", "Intro"), info(0, 0, 800, 600, "IsViewable"), root.clone()])) is .Err(.Lost)
+        assert (try screen_sight(bound, [props(77, "Deck", "Intro"), info(0, 0, 800, 600, "IsViewable"), root.clone()])) is .Err(.Lost)
+        // A client on another host has no process here.
+        let remote = "_NET_WM_PID = 41\nWM_CLASS = \"deck\", \"Deck\"\nWM_CLIENT_MACHINE = \"laptop\"\n"
+        assert (try screen_sight(bound, [remote, info(0, 0, 800, 600, "IsViewable"), root])) is .Err(.Unsupported)
+    }
+}
+
+test "screen live: crop follows the target size and keeps hidden or lost area out" {
+    let sight = ScreenSight { target: .Window(deck()), desktop_width: 1920, desktop_height: 1080 }
+    let crop = ScreenRegion { x: 700, y: 10, width: 400, height: 101 }
+    assert screen_region(sight, .Some(crop)) == .Some(ScreenRegion { x: 700, y: 10, width: 100, height: 100 })
+    let small = deck()
+    small.width = 640
+    assert screen_region(ScreenSight { target: .Window(small.clone()), desktop_width: 1920, desktop_height: 1080 }, .Some(crop)).is_none()
+    small.visible = false
+    assert screen_region(ScreenSight { target: .Window(small), desktop_width: 1920, desktop_height: 1080 }, .None).is_none()
+    let away = deck()
+    away.x = 5000
+    assert screen_region(ScreenSight { target: .Window(away), desktop_width: 1920, desktop_height: 1080 }, .None).is_none()
+}
+
+test "screen live: capture options carry cursor, crop and the exact target" {
+    let area = ScreenRegion { x: 4, y: 6, width: 320, height: 200 }
+    let w = screen_input(.Window(deck()), area, true, 30)?
+    assert w.filter == "" && w.args == ["-f", "x11grab", "-framerate", "30", "-draw_mouse", "1", "-window_id", "100",
+        "-video_size", "320x200", "-grab_x", "4", "-grab_y", "6", "-i", ":0"].to_vec()
+    let x = Device { backend: .X11, kind: .Screen, key: "x11::0:DP-1", label: "DP-1", source: ":0+1920,0", width: 1280, height: 720 }
+    let d = screen_input(.Display(x), area, false, 25)?
+    assert d.args.contains(":0+1924,6") && d.args.contains("320x200") && d.args[5] == "0"
+    let cg = Device { backend: .CoreGraphics, kind: .Screen, key: "cg:1:2:3", label: "Display 1",
+        source: "Capture screen 1", width: 1440, height: 900 }
+    let m = screen_input(.Display(cg.clone()), area, false, 30)?
+    assert m.args == ["-f", "avfoundation", "-capture_cursor", "0", "-framerate", "30", "-i", "Capture screen 1:none"].to_vec()
+    assert m.filter == "crop=iw*320/1440:ih*200/900:iw*4/1440:ih*6/900,"
+    let whole = ScreenRegion { x: 0, y: 0, width: 1440, height: 900 }
+    assert screen_input(.Display(cg), whole, true, 30)?.filter == ""
+    assert (try screen_input(.Window(deck()), area, true, 0)).is_err()
+}
+
+test "screen live: a display is followed by its key across reorder and mode change" {
+    let a = Device { backend: .CoreGraphics, kind: .Screen, key: "cg:1:2:3", label: "Display 1",
+        source: "Capture screen 0", width: 1440, height: 900 }
+    let other = Device { backend: .CoreGraphics, kind: .Screen, key: "cg:1:2:session:9", label: "Display 1",
+        source: "Capture screen 0", width: 1440, height: 900 }
+    let moved = a.clone()
+    moved.source = "Capture screen 1"
+    moved.width = 1920
+    let sight = screen_display_now(a, [other.clone(), moved.clone()])?
+    let .Display(now) = sight.target else { assert false; return }
+    assert now.source == "Capture screen 1" && now.width == 1920
+    assert (try screen_display_now(a, [other.clone()])) is .Err(.Lost)
+    assert (try screen_display_now(a, [moved.clone(), moved])) is .Err(.Ambiguous)
+    assert ScreenTarget.Display(a).returns() && !ScreenTarget.Display(other).returns()
+    assert !ScreenTarget.Window(deck()).returns()
+}
+
+test "screen live: application sound follows the granted process tree only" {
+    provide { std.sys.MemFs } {
+        write_process(40, 1, 7000)?
+        write_process(50, 40, 7100)?
+        write_process(60, 1, 7200)?
+        let report = "[${stream_row(3, 40)},${stream_row(4, 60)},${stream_row(5, 50)},{\"index\":6,\"properties\":{}}]"
+        assert screen_streams(report, deck())? == [3u64, 5].to_vec()
+        write_process(40, 1, 9000)?
+        assert screen_streams(report, deck())?.is_empty()
+        assert (try screen_streams("not json", deck())).is_err()
+    }
+    assert screen_system_tap("alsa_output.pci-1\n")?.args.contains("--device=alsa_output.pci-1.monitor")
+    assert (try screen_system_tap("@DEFAULT_SOURCE@")).is_err()
+    assert screen_stream_tap(5).args.contains("--monitor-stream=5")
+    assert window_ids("_NET_CLIENT_LIST: window id # 0x64, 0x2400003\n")? == [100u64, 37748739].to_vec()
+    assert screen_query_lost("X Error of failed request:  BadWindow (invalid Window parameter)")
+}
