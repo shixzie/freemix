@@ -1,0 +1,233 @@
+namespace freemix.live_audio
+
+priv fn oid(v: u64) -> freemix.types.OutputId { freemix.types.OutputId { value: v } }
+
+priv fn iid(v: u64) -> freemix.types.InputId { freemix.types.InputId { value: v } }
+
+priv fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.00001 }
+
+/// Four stereo frames a block, every strip balanced fully left at unity.
+priv fn left_show() -> freemix.engine.ShowState {
+    let show = tiny()
+    for row in mut show.inputs { row.strip.balance_bp = -10000 }
+    show
+}
+
+priv fn routed(maps: [(freemix.model.LogicalOutputSource, freemix.model.LogicalAudioMap)]) -> freemix.model.Project {
+    let p = freemix.model.Project {}
+    for i in 0..maps.len() {
+        let (source, audio) = maps[i]
+        p.outputs.push(freemix.model.Output { id: oid(i + 1) })
+        p.logical_outputs.push(freemix.model.LogicalOutputConfig {
+            slot: freemix.model.LogicalOutputSlot.check(i + 1) ?? freemix.model.LogicalOutputSlot(1),
+            output: oid(i + 1), source: source.clone(), audio,
+        })
+    }
+    p
+}
+
+priv fn secondary(number: u8, program: freemix.switcher.MixSource) -> freemix.switcher.MixState {
+    freemix.switcher.MixState.new(number, .OutputOnly { program })
+}
+
+/// Left samples of an output's last block; a missing output is empty.
+priv fn left(a: LiveAudio, id: u64) -> Vec<f32> {
+    let xs: Vec<f32> = []
+    if a.output(oid(id)) is .Some(block) { for f in 0..block.len() / 2 { xs.push(block[2*f]) } }
+    xs
+}
+
+priv fn all_near(xs: [f32], want: [f32]) -> bool {
+    if xs.len() != want.len() { return false }
+    for i in 0..xs.len() { if !near(xs[i], want[i]) { return false } }
+    true
+}
+
+test "routes: Master, Bus and FollowVideo maps carry distinct measured signals" {
+    let show = left_show()
+    show.inputs[1].strip.aux_sends[2] = freemix.engine.EngineStripSend { enabled: true }
+    show.inputs[1].strip.master_send = false
+    let p = routed([
+        (.Program, .Master), (.Program, .Bus { bus: freemix.types.BusId { value: 4 } }),
+        (.Preview, .FollowVideo), (.MultiView { cells: [.Program, .Preview] }, .FollowVideo),
+    ])
+    // The logical map replaces the stored source bus.
+    p.outputs[0].audio_source = freemix.types.BusId { value: 8 }
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    assert all_near(left(a, 1), [0.5f32; 4])
+    assert all_near(left(a, 2), [0.25f32; 4])
+    assert all_near(left(a, 3), [0.25f32; 4])
+    assert all_near(left(a, 4), [0.0f32; 4])
+    // Follow means live state: a preview edit needs no rebuild.
+    show.switcher.mixes[0].preview = .Some(.Input(iid(1)))
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    assert all_near(left(a, 3), [0.5f32; 4])
+    show.inputs[0].strip.muted = true
+    let _ = a.render(show, [constant(1, 0.5), constant(2, 0.25)])?
+    assert all_near(left(a, 3), [0.0f32; 4])
+}
+
+test "routes: aux assignment overrides Master only, and mix minus reaches a followed mix" {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true, level_millidb: -6000 }
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(iid(1)), .Input(iid(2)), 2)
+    run.elapsed_frames = 1
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    show.switcher.mixes[1].transition = .Some(run)
+    let p = routed([(.Program, .Master), (.Mix { number: freemix.model.MixBankIndex(2) }, .FollowVideo)])
+    for i in 1..=2 {
+        p.output_aux_buses.push(freemix.model.OutputAuxAssignment { output: oid(i), bus: freemix.model.AuxBusNumber(1) })
+    }
+    p.output_mix_minus.push(freemix.model.OutputMixMinus { output: oid(2), input: iid(1) })
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
+    assert near(left(a, 1)[0], freemix.audio.db_to_linear(-6000))
+    assert all_near(left(a, 2), [0.3125, 0.375, 0.4375, 0.5])
+}
+
+test "routes: a timed transition crossfades without a step between blocks" {
+    let show = left_show()
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(iid(1)), .Input(iid(2)), 2)
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    show.switcher.mixes[1].transition = .Some(run)
+    let a = LiveAudio.new(routed([(.Mix { number: freemix.model.MixBankIndex(2) }, .FollowVideo)]), show)?
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert all_near(left(a, 1), [0.875, 0.75, 0.625, 0.5])
+    assert a.mix_peaks(2) is .Some(p) && near(p.left, 0.875) && p.right == 0.0
+    run.elapsed_frames = 1
+    show.switcher.mixes[1].transition = .Some(run)
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert all_near(left(a, 1), [0.375, 0.25, 0.125, 0.0])
+    show.switcher.mixes[1].transition = .None
+    show.switcher.mixes[1].program = .Input(iid(2))
+    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
+    assert all_near(left(a, 1), [0.5f32; 4])
+}
+
+test "routes: a T-bar ramps from the position last heard and then holds" {
+    let show = left_show()
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    let bar = freemix.switcher.TBarState.new(.Wipe, .Input(iid(1)), .Input(iid(2)))
+    bar.position = 5000
+    show.switcher.mixes[1].t_bar = .Some(bar)
+    let p = routed([(.Mix { number: freemix.model.MixBankIndex(2) }, .FollowVideo)])
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(2, 1.0)])?
+    assert all_near(left(a, 1), [0.125, 0.25, 0.375, 0.5])
+    let _ = a.render(show, [constant(2, 1.0)])?
+    assert all_near(left(a, 1), [0.5f32; 4])
+    // The switcher tick may already have closed the interval.
+    bar.position = 9000
+    bar.interval_start = 9000
+    show.switcher.mixes[1].t_bar = .Some(bar)
+    a = a.rebuild(p, show)?
+    let _ = a.render(show, [constant(2, 1.0)])?
+    assert all_near(left(a, 1), [0.6, 0.7, 0.8, 0.9])
+}
+
+test "routes: Fade to Black ramps Program maps and leaves inputs and legacy outputs live" {
+    let show = left_show()
+    let p = routed([(.Program, .Master), (.Program, .FollowVideo), (.Input { input: iid(1) }, .FollowVideo)])
+    p.outputs.push(freemix.model.Output { id: oid(4) })
+    let a = LiveAudio.new(p, show)?
+    let ftb = freemix.switcher.fade_to_black_request(show.switcher.mixes[0].fade_to_black, .Black, 2, 0)
+    let .Ok((moving, _)) = ftb else { assert false; return }
+    show.switcher.mixes[0].fade_to_black = moving
+    let _ = a.render(show, [constant(1, 1.0)])?
+    for id in 1..=2 {
+        let xs = left(a, id)
+        assert std.f32.abs(xs[0] - 0.875) < 0.0001 && std.f32.abs(xs[3] - 0.5) < 0.0001
+    }
+    assert all_near(left(a, 3), [1.0f32; 4]) && all_near(left(a, 4), [1.0f32; 4])
+    assert a.mix_peaks(1) is .Some(m) && std.f32.abs(m.left - 0.875) < 0.0001
+    show.switcher.mixes[0].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert all_near(left(a, 1), [0.0f32; 4]) && all_near(left(a, 2), [0.0f32; 4])
+    assert a.mix_peaks(1) is .Some(z) && z.left == 0.0
+    assert near(a.master()[0], 1.0)
+}
+
+test "routes: nested mixes multiply crossfades and fades, and survive a malformed cycle" {
+    let show = left_show()
+    show.switcher.mixes.push(secondary(3, .Mix(2)))
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    let bar = freemix.switcher.TBarState.new(.Fade, .Input(iid(1)), .Input(iid(2)))
+    bar.position = 2500
+    bar.interval_start = 2500
+    show.switcher.mixes[2].t_bar = .Some(bar)
+    let outer = freemix.switcher.TBarState.new(.Fade, .Mix(2), .Input(iid(2)))
+    outer.position = 5000
+    outer.interval_start = 5000
+    show.switcher.mixes[1].t_bar = .Some(outer)
+    let a = LiveAudio.new(routed([(.Mix { number: freemix.model.MixBankIndex(3) }, .FollowVideo)]), show)?
+    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
+    // Half of (0.75 + 0.125), plus half of input 2.
+    assert all_near(left(a, 1), [0.6875f32; 4])
+    assert a.mix_peaks(2) is .Some(inner) && near(inner.left, 0.875)
+    show.switcher.mixes[2].fade_to_black = freemix.switcher.FadeToBlackController.settled(.Black)
+    let _ = a.render(show, [constant(1, 1.0), constant(2, 0.5)])?
+    assert all_near(left(a, 1), [0.25f32; 4])
+    show.switcher.mixes[1].t_bar = .None
+    show.switcher.mixes[2].t_bar = .None
+    show.switcher.mixes[2].program = .Mix(3)
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert all_near(left(a, 1), [0.0f32; 4])
+    show.switcher.mixes.truncate(1)
+    let _ = a.render(show, [constant(1, 1.0)])?
+    assert all_near(left(a, 1), [0.0f32; 4]) && a.mix_peaks(3) is .None
+}
+
+test "routes: Stinger audio policy and cut point choose the followed sources" {
+    let show = left_show()
+    let slot = freemix.switcher.StingerDescriptor {
+        media_input: iid(3), preload: true, cut_point_frames: 1, audio_policy: .MixWithProgram, missing_media_fallback: .Cut,
+    }
+    show.switcher.stingers[0].descriptor = .Some(slot)
+    show.switcher.mixes.push(secondary(2, .Input(iid(1))))
+    let run = freemix.switcher.TransitionRun.for_stinger(1, .Input(iid(1)), .Input(iid(2)), 3, 1)
+    show.switcher.mixes[1].transition = .Some(run)
+    let a = LiveAudio.new(routed([(.Mix { number: freemix.model.MixBankIndex(2) }, .FollowVideo)]), show)?
+    let blocks = [constant(1, 0.5), constant(2, 0.25), constant(3, 0.125)]
+    let _ = a.render(show, blocks)?
+    assert all_near(left(a, 1), [0.625f32; 4])
+    run.elapsed_frames = 1
+    show.switcher.mixes[1].transition = .Some(run)
+    let _ = a.render(show, blocks)?
+    assert all_near(left(a, 1), [0.375f32; 4])
+    slot.audio_policy = .StingerOnly
+    show.switcher.stingers[0].descriptor = .Some(slot)
+    let _ = a.render(show, blocks)?
+    assert all_near(left(a, 1), [0.125f32; 4])
+    slot.audio_policy = .Muted
+    show.switcher.stingers[0].descriptor = .Some(slot)
+    let _ = a.render(show, blocks)?
+    assert all_near(left(a, 1), [0.25f32; 4])
+}
+
+test "routes: audio-follow-video ramps Master through a transition but not a Preview feed" {
+    let show = left_show()
+    let run = freemix.switcher.TransitionRun.for_mix(.Fade, .Input(iid(1)), .Input(iid(2)), 2)
+    let p = routed([(.Preview, .FollowVideo)])
+    p.automix.enabled = true
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(2, 1.0)])?
+    assert a.master()[0] == 0.0 && all_near(left(a, 1), [1.0f32; 4])
+    show.switcher.mixes[0].transition = .Some(run)
+    let _ = a.render(show, [constant(2, 1.0)])?
+    assert near(a.master()[0], 0.125) && near(a.master()[6], 0.5)
+    assert all_near(left(a, 1), [1.0f32; 4])
+}
+
+test "routes: refuse a logical output that is unknown, repeated or on a missing bus" {
+    let show = left_show()
+    let p = routed([(.Program, .Master), (.Program, .Master)])
+    p.logical_outputs[1].output = oid(1)
+    assert (try LiveAudio.new(p, show)).is_err()
+    p.logical_outputs[1].output = oid(9)
+    assert (try LiveAudio.new(p, show)).is_err()
+    p.logical_outputs[1].output = oid(2)
+    let _ = LiveAudio.new(p, show)?
+    p.logical_outputs[1].audio = .Bus { bus: freemix.types.BusId { value: 9 } }
+    assert (try LiveAudio.new(p, show)).is_err()
+}

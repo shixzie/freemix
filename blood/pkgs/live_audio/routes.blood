@@ -1,0 +1,274 @@
+namespace freemix.live_audio
+
+// Routing gains are linear pairs: the value the previous block ended on and
+// the value this block ends on. Rows are indexed by mix and strip position,
+// so a frame costs no allocation once the buffers exist.
+
+priv const STRIPS: u64 = 64
+priv const BANK: u64 = 16
+
+@derive(Copy)
+priv struct Ramp {
+    from: f32 = 1.0
+    to: f32 = 1.0
+}
+
+priv fn is_silent(r: Ramp) -> bool { r.from == 0.0 && r.to == 0.0 }
+
+priv fn is_unity(r: Ramp) -> bool { r.from == 1.0 && r.to == 1.0 }
+
+priv fn Ramp.times(r: Ramp, by: Ramp) -> Ramp { Ramp { from: r.from * by.from, to: r.to * by.to } }
+
+priv fn Ramp.plus(r: Ramp, by: Ramp) -> Ramp { Ramp { from: r.from + by.from, to: r.to + by.to } }
+
+priv const NOTHING: Ramp = Ramp { from: 0.0, to: 0.0 }
+
+/// What a lane carries. Program sound is a bus, not a lane.
+@derive(Copy, Eq)
+priv enum Feed {
+    Silent
+    Preview
+    Input(freemix.types.InputId)
+    Mix(u8)
+}
+
+priv struct Lane {
+    feed: Feed
+    minus: Option<freemix.types.InputId>
+    gains: Vec<Ramp>
+    samples: Vec<f32>
+}
+
+priv fn make_lane(feed: Feed, minus: Option<freemix.types.InputId>, n: u64) -> Lane {
+    Lane { feed, minus, gains: Vec.filled(STRIPS, NOTHING), samples: zeros(n) }
+}
+
+@derive(Copy)
+priv struct BarMark {
+    number: u8
+    bar: freemix.switcher.TBarState
+}
+
+priv struct Bank {
+    /// Strip gains of each mix, before that mix's own Fade to Black.
+    rows: Vec<Ramp>
+    /// 0 not resolved this frame, 1 being resolved, 2 ready.
+    state: Vec<u8>
+    /// T-bars as last rendered. A lever move ramps from the position heard.
+    bars: Vec<BarMark>
+}
+
+priv fn make_bank() -> Bank {
+    Bank { rows: Vec.filled(STRIPS * BANK, NOTHING), state: Vec.filled(BANK, 0u8), bars: Vec.with_capacity(BANK) }
+}
+
+// Positions are already curve-adjusted. The switcher's own advance gives the
+// position the next frame starts on.
+priv fn fade_ramp(c: freemix.switcher.FadeToBlackController) -> Ramp {
+    let next = freemix.switcher.fade_to_black_advance(c).controller
+    let d = freemix.switcher.FADE_TO_BLACK_DENOMINATOR.to_f32()
+    Ramp { from: 1.0 - c.position.to_f32() / d, to: 1.0 - next.position.to_f32() / d }
+}
+
+priv fn program_fade(show: freemix.engine.ShowState) -> Ramp {
+    for mix in show.switcher.mixes { if mix.number == 1 { return fade_ramp(mix.fade_to_black) } }
+    Ramp {}
+}
+
+priv fn strip_index(show: freemix.engine.ShowState, id: freemix.types.InputId) -> Option<u64> {
+    for k in 0..show.inputs.len() { if show.inputs[k].id == id { return .Some(k) } }
+    .None
+}
+
+priv fn add_source(mut bank: Bank, show: freemix.engine.ShowState, row: u64, source: freemix.switcher.MixSource, gain: Ramp) {
+    if is_silent(gain) { return }
+    match source {
+        .Input(id) => {
+            if strip_index(show, id) is .Some(k) {
+                bank.rows[row * STRIPS + k] = bank.rows[row * STRIPS + k].plus(gain)
+            }
+        }
+        .Mix(number) => {
+            let .Some(child) = freemix.switcher.mix_index(show.switcher, number) else { return }
+            resolve_mix(mut bank, show, child)
+            // The switcher refuses cycles. A malformed one adds nothing.
+            if bank.state[child] != 2 { return }
+            let by = gain.times(fade_ramp(show.switcher.mixes[child].fade_to_black))
+            for k in 0..show.inputs.len() {
+                let part = bank.rows[child * STRIPS + k].times(by)
+                bank.rows[row * STRIPS + k] = bank.rows[row * STRIPS + k].plus(part)
+            }
+        }
+    }
+}
+
+priv fn ratio(num: u32, den: u32) -> f32 {
+    if den == 0 { return 0.0 }
+    if num >= den { return 1.0 }
+    (num.to_f64() / den.to_f64()).to_f32()
+}
+
+// Same cut point and clip position as the picture. The clip plays from its
+// media input's strip.
+priv fn add_stinger(mut bank: Bank, show: freemix.engine.ShowState, row: u64, slot: u8,
+    from: freemix.switcher.MixSource, to: freemix.switcher.MixSource, num: u32, cut: Option<u32>) {
+    let desc: Option<freemix.switcher.StingerDescriptor> = .None
+    if show.switcher.stinger_slot(slot) is .Some(state) { desc = state.descriptor }
+    let point = if cut is .Some(c) { c } else if desc is .Some(d) { d.cut_point_frames } else { 0 }
+    let base = true
+    if desc is .Some(d) {
+        if !(d.audio_policy is .Muted) { add_source(mut bank, show, row, .Input(d.media_input), Ramp {}) }
+        base = !(d.audio_policy is .StingerOnly)
+    }
+    if base { add_source(mut bank, show, row, if num < point { from } else { to }, Ramp {}) }
+}
+
+/// Fills one mix's row, resolving the mixes it shows first. Every mix is
+/// resolved at most once a frame, however many others show it. Nested mixes
+/// are read in the same frame, as the picture does.
+priv fn resolve_mix(mut bank: Bank, show: freemix.engine.ShowState, row: u64) {
+    if row >= BANK || bank.state[row] != 0 { return }
+    bank.state[row] = 1
+    for k in 0..STRIPS { bank.rows[row * STRIPS + k] = NOTHING }
+    let mix = show.switcher.mixes[row]
+    if mix.t_bar is .Some(bar) {
+        let num = bar.mix_numerator()
+        let den = bar.mix_denominator()
+        if bar.kind is .Stinger { slot } && num < den {
+            add_stinger(mut bank, show, row, slot, bar.from, bar.to, num, .None)
+        } else {
+            let last = bar.interval_start.to_u32()
+            for mark in bank.bars {
+                if mark.number == mix.number && mark.bar.from == bar.from && mark.bar.to == bar.to {
+                    last = mark.bar.position.to_u32()
+                }
+            }
+            let to = ratio(num, den)
+            let from = if bar.kind is .Stinger { .. } { to } else { ratio(last, den) }
+            add_source(mut bank, show, row, bar.from, Ramp { from: 1.0 - from, to: 1.0 - to })
+            add_source(mut bank, show, row, bar.to, Ramp { from, to })
+        }
+    } else if mix.transition is .Some(run) {
+        if run.kind is .Stinger { slot } && run.elapsed_frames < run.duration_frames {
+            add_stinger(mut bank, show, row, slot, run.from, run.to, run.elapsed_frames, .Some(run.cut_point_frames))
+        } else {
+            let from = ratio(run.mix_numerator(), run.duration_frames)
+            let to = ratio(run.mix_end_numerator(), run.duration_frames)
+            add_source(mut bank, show, row, run.from, Ramp { from: 1.0 - from, to: 1.0 - to })
+            add_source(mut bank, show, row, run.to, Ramp { from, to })
+        }
+    } else {
+        add_source(mut bank, show, row, mix.program, Ramp {})
+    }
+    bank.state[row] = 2
+}
+
+priv fn route_source(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState, source: freemix.switcher.MixSource) {
+    match source {
+        .Input(id) => {
+            if strip_index(show, id) is .Some(k) { lane.gains[k] = Ramp {} }
+        }
+        .Mix(number) => {
+            let .Some(row) = freemix.switcher.mix_index(show.switcher, number) else { return }
+            resolve_mix(mut bank, show, row)
+            if row >= BANK || bank.state[row] != 2 { return }
+            let fade = fade_ramp(show.switcher.mixes[row].fade_to_black)
+            for k in 0..show.inputs.len() { lane.gains[k] = bank.rows[row * STRIPS + k].times(fade) }
+        }
+    }
+}
+
+// Preview and single inputs stay live through Fade to Black, like their
+// pictures; a mix carries its own fade and those of the mixes inside it.
+priv fn route_lane(mut lane: Lane, mut bank: Bank, show: freemix.engine.ShowState) {
+    for k in 0..STRIPS { lane.gains[k] = NOTHING }
+    for i in 0..lane.samples.len() { lane.samples[i] = 0.0 }
+    match lane.feed {
+        .Silent => {}
+        .Input(id) => route_source(mut lane, mut bank, show, .Input(id))
+        .Mix(number) => route_source(mut lane, mut bank, show, .Mix(number))
+        .Preview => {
+            for mix in show.switcher.mixes {
+                if mix.number == 1 && mix.preview is .Some(source) { route_source(mut lane, mut bank, show, source) }
+            }
+        }
+    }
+    if lane.minus is .Some(id) {
+        if strip_index(show, id) is .Some(k) { lane.gains[k] = NOTHING }
+    }
+}
+
+/// One metering lane per secondary mix, after the output lanes. Mixes come
+/// and go with commands; only a longer bank than ever before allocates.
+priv fn sync_lanes(mut lanes: Vec<Lane>, outputs: u64, show: freemix.engine.ShowState, n: u64) {
+    let used = outputs
+    for mix in show.switcher.mixes {
+        if mix.number == 1 { continue }
+        if used == lanes.len() { lanes.push(make_lane(.Mix(mix.number), .None, n)) }
+        else { lanes[used].feed = .Mix(mix.number) }
+        used += 1
+    }
+    lanes.truncate(used)
+}
+
+priv fn mark_bars(mut bank: Bank, show: freemix.engine.ShowState) {
+    bank.bars.clear()
+    for mix in show.switcher.mixes {
+        if mix.t_bar is .Some(bar) { bank.bars.push(BarMark { number: mix.number, bar }) }
+    }
+}
+
+// The last frame of a block lands exactly on the end gain.
+@budget(max_heap_allocs: 0)
+priv fn apply_ramp(mut block: [f32], r: Ramp) {
+    if is_unity(r) { return }
+    if r.from == r.to {
+        freemix.audio.apply_gain_simd(mut block, r.to)
+        return
+    }
+    let frames = block.len() / 2
+    let step = (r.to - r.from) / frames.to_f32()
+    for f in 0..frames {
+        let g = if f + 1 == frames { r.to } else { r.from + step * (f + 1).to_f32() }
+        block[2*f] *= g
+        block[2*f+1] *= g
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn accumulate_ramp(block: [f32], r: Ramp, mut dest: [f32]) {
+    if is_silent(r) { return }
+    if r.from == r.to {
+        freemix.audio.mix_accumulate_simd(block, r.to, mut dest)
+        return
+    }
+    let frames = block.len() / 2
+    let step = (r.to - r.from) / frames.to_f32()
+    for f in 0..frames {
+        let g = if f + 1 == frames { r.to } else { r.from + step * (f + 1).to_f32() }
+        dest[2*f] += block[2*f] * g
+        dest[2*f+1] += block[2*f+1] * g
+    }
+}
+
+/// Measured peaks of what a mix delivers in the last block, including its
+/// transition and Fade to Black. Mix 1 is the master bus; secondary mixes
+/// carry the post-fader strips they show. None for a mix not in the show.
+pub fn LiveAudio.mix_peaks(a: LiveAudio, number: u8) -> Option<StereoPeaks> {
+    if number == 1 {
+        if is_unity(a.fade) { return .Some(stereo_peaks(a.master())) }
+        let peaks = StereoPeaks {}
+        let master = a.master()
+        let frames = master.len() / 2
+        for f in 0..frames {
+            let g = a.fade.from + (a.fade.to - a.fade.from) * (f + 1).to_f32() / frames.to_f32()
+            peaks.left = std.f32.max(peaks.left, std.f32.abs(master[2*f] * g))
+            peaks.right = std.f32.max(peaks.right, std.f32.abs(master[2*f+1] * g))
+        }
+        return .Some(peaks)
+    }
+    for i in a.output_lanes..a.lanes.len() {
+        if a.lanes[i].feed == .Mix(number) { return .Some(stereo_peaks(a.lanes[i].samples[0..a.length])) }
+    }
+    .None
+}
