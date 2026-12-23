@@ -119,6 +119,59 @@ priv fn t_studio_ready() -> StudioModel {
     applied.model
 }
 
+test "studio: secondary banks separate editing from live operations and track only the current engine and revision" {
+    let m = t_studio_ready()
+    let number = freemix.protocol.WireMixNumber { number: 7 }
+    let cfg = freemix.protocol.WireSecondaryMixConfig { number, name: "Relay", mode: .PreviewProgram,
+        program: .Input(wire_input(input_from_u64(1))), preview: .Some(.Input(wire_input(input_from_u64(2)))) }
+    let state = freemix.protocol.WireSecondaryMixState { number, program: .Some(cfg.program), preview: cfg.preview }
+    let edit = StudioMsg.Bank(.SetSecondaryMix { number, config: cfg.clone() })
+    let cut = StudioMsg.Bank(.SecondaryMixCut { number })
+    assert update(m, edit).refused && update(m, cut).refused
+    m = update(m, .RoleGranted { role: .Graphics }).model
+    m.edit_locks_project = true
+    assert update(m, edit).refused
+    m.edit_locks_project = false
+    let sent = update(m, edit)
+    assert !sent.refused && sent.commands[0].expected_revision == .Some(3) && sent.model.secondary_mixes.is_empty()
+    let added = t_event(4, .SecondaryMixChanged { number, config: .Some(cfg.clone()), states: [state.clone()] })
+    m = apply_server_message(sent.model, .Event(added.clone()), 1001).model
+    assert m.mix_numbers == [1u8, 7] && update(m, edit).refused && update(m, cut).refused
+    let stale = apply_server_message(m, .Event(added), 1002)
+    assert !stale.handled && stale.model == m
+    let bad = t_event(5, .SecondaryMixLive { states: [] })
+    assert apply_server_message(m, .Event(bad), 1003).model == m
+    m = update(m, .RoleGranted { role: .Operator }).model
+    m.edit_locks_project = true
+    m.realized_program = m.preview
+    let live = update(m, cut)
+    assert !live.refused && live.commands[0].expected_revision == .Some(4)
+    assert update(m, .Bank(.SecondaryMixCutTo { number, source: cfg.program })).refused
+    assert update(m, .Bank(.SecondaryMixCancelTBar { number })).refused
+    state.manual = true
+    state.kind = .Some(.Wipe)
+    state.denominator = 10000
+    state.destination = cfg.preview
+    let bar = t_event(5, .SecondaryMixLive { states: [state.clone()] })
+    m = apply_server_message(m, .Event(bar), 1004).model
+    assert update(m, cut).refused && !update(m, .Bank(.SecondaryMixCommitTBar { number })).refused
+    let report = freemix.protocol.MixStatusMessage { server: t_server(), revision: 5, frame: 12,
+        states: [state], stingers: [] }
+    report.states[0].numerator = 2567
+    m = apply_server_message(m, .SecondaryMixStatus(report.clone()), 1005).model
+    assert m.mix_frame == 12 && m.secondary_mix_states[0].numerator == 2567
+    report.states[0].numerator = 1111
+    assert apply_server_message(m, .SecondaryMixStatus(report.clone()), 1006).model == m
+    report.frame = 15
+    report.revision = 4
+    assert apply_server_message(m, .SecondaryMixStatus(report.clone()), 1007).model == m
+    report.revision = 5
+    report.server.log_id = "old"
+    assert apply_server_message(m, .SecondaryMixStatus(report), 1008).model == m
+    m = update(m, .RoleGranted { role: .Viewer }).model
+    assert update(m, .Bank(.SecondaryMixCommitTBar { number })).refused
+}
+
 test "studio: display edits are guarded and stale display telemetry never replaces a newer reading" {
     let m = t_studio_ready()
     let config = freemix.protocol.DisplayOutputConfig {

@@ -1,0 +1,185 @@
+namespace freemix.control
+
+priv fn bank_number(n: freemix.protocol.WireMixNumber) -> Result<freemix.model.MixBankIndex, ControlRefusal> {
+    let .Some(value) = freemix.model.MixBankIndex.check(n.number.to_u64()) else {
+        return .Err(ControlRefusal.invalid("number", "invalid_mix", "mix number must be 1 through 16"))
+    }
+    .Ok(value)
+}
+
+priv fn saved_source(s: freemix.protocol.WireSecondaryMixSource) -> Result<freemix.model.SecondaryMixSource, ControlRefusal> {
+    match s {
+        .Input(id) => .Ok(.Input { input: wire_input(id)? }),
+        .Mix(n) => .Ok(.Mix { number: bank_number(n)? }),
+    }
+}
+
+priv fn live_source(s: freemix.protocol.WireSecondaryMixSource) -> freemix.switcher.MixSource {
+    match s {
+        .Input(id) => .Input(freemix.types.InputId { value: id.value }),
+        .Mix(n) => .Mix(n.number),
+    }
+}
+
+priv fn set_bank(c: freemix.protocol.WireSecondaryMixConfig) -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    let number = bank_number(c.number)?
+    let config = freemix.model.SecondaryMixConfig {
+        number, name: c.name.clone(), program: saved_source(c.program)?,
+        preview: if c.preview is .Some(p) { .Some(saved_source(p)?) } else { .None },
+        mode: match c.mode { .PreviewProgram => .PreviewProgram, .OutputOnly => .OutputOnly },
+    }
+    .Ok(.SetSecondaryMix { number, config: .Some(move config) })
+}
+
+priv fn operate(number: freemix.protocol.WireMixNumber, action: freemix.engine.SecondaryAction)
+    -> Result<freemix.engine.EngineCommand, ControlRefusal> {
+    .Ok(.SecondaryMix { number: bank_number(number)?, action })
+}
+
+priv fn bank_plan(payload: freemix.protocol.BankCommand) -> Result<ControlCommandPlan, ControlRefusal> {
+    if (try payload.validate()).is_err() {
+        return .Err(ControlRefusal.invalid("mix", "invalid_mix_command", "invalid mix, source, slot or transition"))
+    }
+    let command: freemix.engine.EngineCommand = match payload {
+        .SetSecondaryMix { config, .. } => set_bank(config)?,
+        .ClearSecondaryMix { number } => .SetSecondaryMix { number: bank_number(number)?, config: .None },
+        .SecondaryMixSelectPreview { number, source } => operate(number, .Preview(live_source(source)))?,
+        .SecondaryMixCut { number } => operate(number, .Cut)?,
+        .SecondaryMixCutTo { number, source } => operate(number, .CutTo(live_source(source)))?,
+        .SecondaryMixTransition { number, kind, duration_frames } =>
+            operate(number, .Transition { kind: auto_transition_kind(kind), duration_frames })?,
+        .SecondaryMixTransitionTo { number, source, kind, duration_frames } =>
+            operate(number, .TransitionTo { source: live_source(source), kind: auto_transition_kind(kind), duration_frames })?,
+        .SecondaryMixFadeToBlack { number, active, duration_frames } => operate(number, .FadeToBlack { active, duration_frames })?,
+        .SecondaryMixStartTBar { number, kind } => operate(number, .StartTBar(auto_transition_kind(kind)))?,
+        .SecondaryMixSetTBarPosition { number, position } => operate(number, .Position(position.basis_points.to_u64()))?,
+        .SecondaryMixCommitTBar { number } => operate(number, .Commit)?,
+        .SecondaryMixCancelTBar { number } => operate(number, .Cancel)?,
+        .SetMixOverlay { targets, channel, source, duration_frames } => .ApplyMixEffect {
+            targets: targets.map { n => n.number },
+            effect: .Overlay { channel: channel.number, duration_frames,
+                source: if source is .Some(s) { .Some(live_source(s)) } else { .None } },
+        },
+        .MixStinger { targets, slot, duration_frames } => .ApplyMixEffect {
+            targets: targets.map { n => n.number }, effect: .Stinger { slot: slot.number, duration_frames },
+        },
+        .Stinger { slot, duration_frames } => .FireStinger { slot: slot.number, duration_frames },
+        .ConfigureStinger { slot, media_input, preload, cut_point_frames, audio_policy, missing_media_fallback } =>
+            .ConfigureStinger { slot: slot.number, descriptor: freemix.switcher.StingerDescriptor {
+                media_input: wire_input(media_input)?, preload, cut_point_frames,
+                audio_policy: match audio_policy {
+                    .Muted => .Muted, .MixWithProgram => .MixWithProgram, .StingerOnly => .StingerOnly,
+                },
+                missing_media_fallback: match missing_media_fallback {
+                    .Cut => .Cut, .Fade => .Fade, .KeepProgram => .KeepProgram,
+                },
+            } },
+        .RemoveStinger { slot } => .RemoveStinger { slot: slot.number },
+    }
+    .Ok(ControlCommandPlan { commands: [move command] })
+}
+
+priv fn wire_number(n: u8) -> freemix.protocol.WireMixNumber { freemix.protocol.WireMixNumber { number: n } }
+
+priv fn wire_saved_source(s: freemix.model.SecondaryMixSource) -> freemix.protocol.WireSecondaryMixSource {
+    match s {
+        .Mix { number } => .Mix(wire_number(number.to_u8())),
+        .Input { input } => .Input(snapshot_wire_input(input)),
+    }
+}
+
+priv fn wire_live_source(s: freemix.switcher.MixSource) -> freemix.protocol.WireSecondaryMixSource {
+    match s {
+        .Mix(n) => .Mix(wire_number(n)),
+        .Input(id) => .Input(snapshot_wire_input(id)),
+    }
+}
+
+priv fn wire_config(c: freemix.model.SecondaryMixConfig) -> freemix.protocol.WireSecondaryMixConfig {
+    freemix.protocol.WireSecondaryMixConfig {
+        number: wire_number(c.number.to_u8()), name: c.name.clone(),
+        mode: match c.mode { .PreviewProgram => .PreviewProgram, .OutputOnly => .OutputOnly },
+        program: wire_saved_source(c.program),
+        preview: if c.preview is .Some(s) { .Some(wire_saved_source(s)) } else { .None },
+    }
+}
+
+priv fn wire_bank_state(bank: freemix.switcher.MixState) -> freemix.protocol.WireSecondaryMixState {
+    let state = freemix.protocol.WireSecondaryMixState {
+        number: wire_number(bank.number),
+        program: .Some(wire_live_source(bank.program)),
+        preview: if bank.preview is .Some(s) { .Some(wire_live_source(s)) } else { .None },
+        fade_to_black: freemix.protocol.FadeToBlackState {
+            target_active: bank.fade_to_black.target.active(),
+            position: freemix.protocol.FadeToBlackPosition { numerator: std.num.min(bank.fade_to_black.position, 65535u32).to_u16() },
+        },
+    }
+    if bank.transition is .Some(run) {
+        state.kind = .Some(manual_transition_kind_wire(run.kind, run.duration_frames))
+        state.destination = .Some(wire_live_source(run.to))
+        state.numerator = run.elapsed_frames
+        state.denominator = run.duration_frames
+    } else if bank.t_bar is .Some(bar) {
+        state.kind = .Some(manual_transition_kind_wire(bar.kind, bar.clip_frames))
+        state.destination = .Some(wire_live_source(bar.to))
+        state.manual = true
+        state.numerator = bar.position.to_u32()
+        state.denominator = 10000
+    }
+    for i in 0..bank.keys.len() {
+        if bank.keys[i] is .Some(key) {
+            state.overlays.push(freemix.protocol.WireMixOverlay {
+                channel: freemix.protocol.WireOverlayChannelId { number: (i+1).to_u8() },
+                source: wire_live_source(key.source), opacity: key.opacity,
+                target_active: if key.fade is .Some(f) { f.target_active } else { true },
+            })
+        }
+    }
+    move state
+}
+
+pub fn secondary_states(show: freemix.engine.ShowState) -> Vec<freemix.protocol.WireSecondaryMixState> {
+    let states: Vec<freemix.protocol.WireSecondaryMixState> = []
+    for bank in show.switcher.mixes {
+        if bank.number > 1 { states.push(wire_bank_state(bank)) }
+    }
+    move states
+}
+
+pub fn stinger_statuses(show: freemix.engine.ShowState) -> Vec<freemix.protocol.StingerStatus> {
+    let out: Vec<freemix.protocol.StingerStatus> = []
+    for i in 0..show.switcher.stingers.len() {
+        let state = show.switcher.stingers[i]
+        let .Some(c) = state.descriptor else { continue }
+        out.push(freemix.protocol.StingerStatus {
+            slot: freemix.protocol.WireStingerSlotId { number: (i+1).to_u8() },
+            media_input: snapshot_wire_input(c.media_input), preload: c.preload, cut_point_frames: c.cut_point_frames,
+            audio_policy: match c.audio_policy {
+                .Muted => .Muted, .MixWithProgram => .MixWithProgram, .StingerOnly => .StingerOnly,
+            },
+            missing_media_fallback: match c.missing_media_fallback {
+                .Cut => .Cut, .Fade => .Fade, .KeepProgram => .KeepProgram,
+            },
+            readiness: match state.preload_state { .Ready => .Ready, .Missing => .Missing, .NotRequested => .NotRequested },
+        })
+    }
+    move out
+}
+
+priv fn bank_change(show: freemix.engine.ShowState, number: u8) -> freemix.protocol.EventPayload {
+    let config: Option<freemix.protocol.WireSecondaryMixConfig> = .None
+    for c in show.secondary_mixes { if c.number.to_u8() == number { config = .Some(wire_config(c)) } }
+    .SecondaryMixChanged { number: wire_number(number), config, states: secondary_states(show) }
+}
+
+priv fn secondary_event(event: freemix.switcher.SwitcherEvent) -> bool {
+    match event {
+        .ProgramChanged { mix, .. } | .PreviewSelected { mix, .. } | .ModeChanged { mix, .. }
+        | .TransitionStarted { mix, .. } | .TransitionCompleted { mix, .. }
+        | .TBarStarted { mix, .. } | .TBarPositionChanged { mix, .. } | .TBarCancelled { mix }
+        | .FadeToBlackStarted { mix, .. } | .FadeToBlackPositionChanged { mix, .. } | .FadeToBlackCompleted { mix, .. }
+        | .MixOverlayChanged { mix, .. } | .StingerSceneSwapped { mix, .. }
+        | .StingerTailStarted { mix, .. } | .StingerCompleted { mix, .. } => mix > 1,
+        _ => false,
+    }
+}

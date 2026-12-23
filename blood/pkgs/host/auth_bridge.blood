@@ -116,6 +116,10 @@ pub fn command_required_action(payload: freemix.protocol.CommandPayload) -> free
         .AddInput { .. } => .EditProject,
         .RemoveInput { .. } => .EditProject,
         .SelectPreview { .. } => .SelectPreview,
+        .Bank { operation } => match operation.action() {
+            .Edit => .EditProject, .Preview => .SelectPreview, .Cut => .Cut, .Transition => .AutoTransition,
+            .FadeToBlack => .FadeToBlack, .OverlayOn => .TakeOverlay, .OverlayOff => .OverlayOff,
+        },
         .Cut => .Cut,
         .Fade { .. } => .Fade,
         .Transition { .. } => .AutoTransition,

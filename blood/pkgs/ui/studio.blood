@@ -117,6 +117,10 @@ pub struct StudioModel {
     pub display_sequence: Option<u64> = .None,
     pub audio_buses: Vec<freemix.protocol.AudioBusEntry> = [],
     pub mix_numbers: Vec<u8> = [1],
+    pub secondary_mixes: Vec<freemix.protocol.WireSecondaryMixConfig> = [],
+    pub secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState> = [],
+    pub stingers: Vec<freemix.protocol.StingerStatus> = [],
+    pub mix_frame: u64 = 0,
     pub live_lan_status: Option<freemix.protocol.LiveLanStatus> = .None,
     pub last_tick_ms: Option<u64>,
 }
@@ -358,6 +362,9 @@ fn studio_apply_snapshot(
     snapshot: freemix.protocol.SnapshotMessage,
     now_ms: u64,
 ) -> UiApplyResult {
+    if (try snapshot.validate_banks()).is_err() {
+        return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid mix snapshot"] }
+    }
     let next = model.clone()
     let inputs: Vec<UiInputEntry> = Vec.with_capacity(snapshot.inputs.len())
     for input_status in snapshot.inputs.clone() {
@@ -385,6 +392,10 @@ fn studio_apply_snapshot(
     next.display_sequence = .None
     next.audio_buses = snapshot.audio_buses.clone()
     next.mix_numbers = snapshot.mix_numbers.clone()
+    next.secondary_mixes = snapshot.secondary_mixes.clone()
+    next.secondary_mix_states = snapshot.secondary_mix_states.clone()
+    next.stingers = snapshot.stingers.clone()
+    next.mix_frame = snapshot.frame
     next.live_lan_status = .None
     next.stream_status = .None
     next.recorder_status = .None
@@ -603,8 +614,15 @@ fn studio_apply_event(
         .LogicalOutputChanged { slots } => {
             if studio_routes_valid(next, slots) { next.logical_outputs = slots.clone() }
         }
+        .SecondaryMixLive { .. } | .SecondaryMixChanged { .. } | .StingerSlotsChanged { .. } => {
+            if model.engine != .Some(event.cursor.engine.clone()) || revision <= model.revision || revision - model.revision != 1 ||
+                !install_bank_event(mut next, event.payload) {
+                return UiApplyResult { model: model.clone(), reconciled: [], handled: false, notices: ["Invalid mix update"] }
+            }
+        }
         .MultiviewChanged { slots } => {
-            if (try freemix.protocol.validate_multiview_slots(slots)).is_ok() { next.multiviews = slots.clone() }
+            if (try freemix.protocol.validate_multiview_slots(slots)).is_ok() &&
+                (try freemix.protocol.validate_multiview_mixes(slots, next.mix_numbers)).is_ok() { next.multiviews = slots.clone() }
         }
         .LiveLanChanged { config } => {
             next.live_lan = config.clone()
@@ -691,6 +709,17 @@ pub fn apply_server_message(
         }
         .Snapshot(snapshot) => studio_apply_snapshot(model, snapshot, now_ms),
         .Event(event) => studio_apply_event(model, event, now_ms),
+        .SecondaryMixStatus(status) => {
+            let next = model.clone()
+            if model.has_view && model.engine == .Some(status.server.engine_identity()) &&
+                status.revision == model.revision && status.frame > model.mix_frame && status.same_slots(model.stingers) &&
+                valid_bank_view(model, status.states, status.stingers) {
+                next.secondary_mix_states = status.states.clone()
+                next.stingers = status.stingers.clone()
+                next.mix_frame = status.frame
+            }
+            UiApplyResult { model: next, reconciled: [], handled: true, notices: [] }
+        }
         .DisplayOutputStatus(status) => {
             let next = model.clone()
             let stale = model.display_sequence is .Some(old) && old >= status.sequence
@@ -888,6 +917,7 @@ pub enum StudioMsg {
     StreamStart(u64)
     StreamStop(u64)
     ConfigureLiveLan(freemix.protocol.LiveLanSettings)
+    Bank(freemix.protocol.BankCommand)
     ConfigureLogicalOutput { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig> }
     ConfigureDisplayOutput { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig> }
     History(HistoryVerb)
@@ -1791,6 +1821,7 @@ pub fn update(model: StudioModel, msg: StudioMsg) -> UiStep {
         .RecordStop(slot) => studio_queue_record(model, slot, false),
         .StreamStart(target) => studio_queue_stream(model, target, true),
         .StreamStop(target) => studio_queue_stream(model, target, false),
+        .Bank(operation) => queue_bank(model, operation),
         .ConfigureDisplayOutput { slot, config } => {
             if studio_gate(model).control_refusal(.EditProject) is .Some(reason) {
                 return studio_step_refused(model, [switching_refusal_text(reason)])

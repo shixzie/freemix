@@ -1,7 +1,21 @@
 namespace freemix.client
 
 test "framing property: arbitrary chunk partitions decode same server messages" (seed: u64, mut t: std.Tape) {
-    for _ in 0..16 {
+    check_partitions(mut t, 4)?
+}
+
+// Also exercise long streams with the native allocator. The property runner
+// keeps a tape of every 1..19 byte fragment in its bounded VM arena.
+test "framing: 128 seeded mixed streams with arbitrary chunk boundaries" {
+    for n in 0..8 {
+        let tape = std.tape.fresh_biased(0x4652_414d_4500_0000u64 + n)
+        check_partitions(mut tape, 16)?
+    }
+}
+
+priv fn check_partitions(mut t: std.Tape, count_streams: u64)
+    needs { std.test.Asserts } fails { freemix.protocol.WireError, ClientError } {
+    for _ in 0..count_streams {
         let expected: Vec<freemix.protocol.ServerMessage> = Vec.new()
         let count = t.uint_span(1, 6)
         let i: u64 = 0
@@ -44,22 +58,11 @@ test "framing property: arbitrary chunk partitions decode same server messages" 
                     ),
                 }),
             }
-            expected.push(message.clone())
+            expected.push(move message)
             i += 1
         }
-        let mut_encoded = "".clone()
-        for index in 0..expected.len() {
-            let message = match expected.get_cloned(index) {
-                .Some(value) => value,
-                .None => {
-                    assert false
-                    freemix.protocol.ServerMessage.Heartbeat(ts_heartbeat(0, 0))
-                }
-            }
-            let line = freemix.protocol.encode_server_line(message)?
-            mut_encoded = "${mut_encoded}${line}"
-        }
-        let bytes = std.bytes.of_str(mut_encoded)
+        let bytes: Vec<u8> = []
+        for message in expected { bytes.push_bytes(std.bytes.of_str(freemix.protocol.encode_server_line(message)?)) }
         let decoder = LineFrameDecoder.new()
         let decoded: Vec<freemix.protocol.ServerMessage> = Vec.new()
         let position: u64 = 0
@@ -68,13 +71,10 @@ test "framing property: arbitrary chunk partitions decode same server messages" 
             let limit = if remaining < 19 { remaining } else { 19 }
             let take = t.uint_span(1, limit)
             let frames = decoder.push_chunk(bytes[position..position + take])?
-            for index in 0..frames.len() {
-                match frames.get_cloned(index) {
-                    .Some(frame) => match frame {
-                        .Server(message) => decoded.push(message),
-                        .CommandResult(_) => assert false,
-                    },
-                    .None => (),
+            for frame in move frames {
+                match move frame {
+                    .Server(message) => decoded.push(move message),
+                    .CommandResult(_) => assert false,
                 }
             }
             position += take
@@ -82,12 +82,7 @@ test "framing property: arbitrary chunk partitions decode same server messages" 
         decoder.finish()?
         assert decoder.buffered_len() == 0
         assert decoded.len() == expected.len()
-        for index in 0..expected.len() {
-            match (decoded.get_cloned(index), expected.get_cloned(index)) {
-                (.Some(got), .Some(want)) => assert got == want,
-                _ => assert false,
-            }
-        }
+        assert decoded == expected
     }
 }
 

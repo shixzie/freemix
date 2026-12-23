@@ -488,5 +488,8 @@ pub fn snapshot_from_show(
             id: freemix.protocol.WireBusId { value: b.bus.value }, name: b.name.clone(),
         } }
         mix_numbers: show.switcher.mixes.map { mix => mix.number }
+        secondary_mixes: show.secondary_mixes.map { c => wire_config(c) }
+        secondary_mix_states: secondary_states(show)
+        stingers: stinger_statuses(show)
     }
 }

@@ -144,6 +144,23 @@ test "LiveLAN status replaces pending samples and never precedes the handshake" 
     }
 }
 
+// A successful loopback connect may still be waiting in the listen queue.
+// Observe the peer's EOF, not just an empty server table before accept.
+priv fn closed_without_reply(fd: std.os.Fd, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Clock, SessionIo } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, true)?
+    let bytes = std.bytes.Bytes.new()
+    for _ in 0..250 {
+        let _ = SessionIo.poll_once(now)
+        match progress(try std.sys.Net.recv_upto(fd, mut bytes, 1)) {
+            .None => return true,
+            .Some(0) => std.sys.Clock.sleep(std.time.millis(1)),
+            .Some(_) => return false,
+        }
+    }
+    false
+}
+
 test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes and releases EOF" {
     let config = Config { ports: Ports { control: .Some(0) }, max_connections: 1, max_pending_bytes: 16 }
     provide {
@@ -163,20 +180,20 @@ test "rejects unauthenticated, oversized and stalled peers; bounds pending bytes
             let fd = std.sys.Net.connect(addr, .None)?
             defer std.sys.Net.close_quiet(move fd)
             send_text(fd, text)?
-            // Real loopback delivery may lag the nonblocking server under load.
-            // Keep the logical handshake clock fixed while waiting for EOF.
-            for _ in 0..250 {
-                if SessionIo.poll_once(0) == 0 { break }
-                std.sys.Clock.sleep(std.time.millis(1))
-            }
+            assert closed_without_reply(fd, 0)?
             assert SessionIo.poll_once(1) == 0
             assert freemix.server.SessionServer.session_count() == 0
         }
         let idle = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move idle)
+        for _ in 0..250 {
+            if SessionIo.poll_once(2) == 1 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
         assert SessionIo.poll_once(2) == 1
         let excess = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move excess)
+        assert closed_without_reply(excess, 3)?
         assert SessionIo.poll_once(3) == 1
         assert SessionIo.poll_once(5_002) == 0
         let eof = std.sys.Net.connect(addr, .None)?

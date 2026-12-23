@@ -1,0 +1,114 @@
+namespace freemix.protocol
+
+priv fn wire_bank(n: u8) -> WireMixNumber { WireMixNumber { number: n } }
+
+priv fn wire_pair() -> WireSecondaryMixConfig {
+    WireSecondaryMixConfig { number: wire_bank(16), name: "Stage / Escenario", mode: .PreviewProgram,
+        program: .Input(id1()), preview: .Some(.Mix(wire_bank(1))) }
+}
+
+test "secondary wire: every command roundtrips and rejects invalid targets, self routes, positions and durations" {
+    let c = wire_pair()
+    let number = c.number
+    let slot = WireStingerSlotId { number: 8 }
+    let channel = WireOverlayChannelId { number: 1 }
+    let source = WireSecondaryMixSource.Input(WireInputId { value: 0x1_0000_0005 })
+    let commands: Vec<BankCommand> = [
+        .SetSecondaryMix { number, config: c.clone() }, .ClearSecondaryMix { number },
+        .SecondaryMixCut { number }, .SecondaryMixSelectPreview { number, source }, .SecondaryMixCutTo { number, source },
+        .SecondaryMixTransition { number, kind: .Wipe, duration_frames: 3600 },
+        .SecondaryMixTransitionTo { number, source, kind: .CubeZoom, duration_frames: 1 },
+        .SecondaryMixFadeToBlack { number, active: false, duration_frames: 12 },
+        .SecondaryMixStartTBar { number, kind: .Slide }, .SecondaryMixSetTBarPosition { number, position: ManualTransitionPosition.end() },
+        .SecondaryMixCommitTBar { number }, .SecondaryMixCancelTBar { number },
+        .SetMixOverlay { targets: [number, wire_bank(1)], source: .Some(source), channel, duration_frames: 0 },
+        .SetMixOverlay { targets: [number], source: .None, channel, duration_frames: 1 },
+        .MixStinger { targets: [number, wire_bank(1)], slot, duration_frames: 3 },
+        .ConfigureStinger { slot, media_input: id2(), preload: true, cut_point_frames: 3,
+            audio_policy: .MixWithProgram, missing_media_fallback: .KeepProgram },
+        .Stinger { slot, duration_frames: 4 }, .RemoveStinger { slot },
+    ]
+    for cmd in commands {
+        let message = ClientMessage.Command(media_command(.Bank { operation: cmd.clone() }))
+        assert decode_client_line(encode_client_line(message)?)? == message
+        assert !cmd.token().is_empty()
+    }
+    let bad: Vec<BankCommand> = [
+        .SetSecondaryMix { number: wire_bank(5), config: c.clone() },
+        .SecondaryMixSelectPreview { number, source: .Mix(number) },
+        .SecondaryMixCutTo { number, source: .Input(WireInputId { value: 0 }) },
+        .SecondaryMixCut { number: wire_bank(1) }, .ClearSecondaryMix { number: wire_bank(17) },
+        .SecondaryMixTransition { number, kind: .Fade, duration_frames: 0 },
+        .SecondaryMixFadeToBlack { number, active: true, duration_frames: 3601 },
+        .SecondaryMixSetTBarPosition { number, position: ManualTransitionPosition { basis_points: 10001 } },
+        .SetMixOverlay { targets: [wire_bank(1)], channel, source: .Some(.Mix(number)), duration_frames: 0 },
+        .SetMixOverlay { targets: [number, wire_bank(3)], channel, source: .Some(.Mix(wire_bank(3))), duration_frames: 2 },
+        .MixStinger { targets: [], slot, duration_frames: 3 },
+        .MixStinger { targets: [number, number], slot, duration_frames: 1 },
+        .MixStinger { targets: [wire_bank(255)], slot, duration_frames: 1 },
+        .Stinger { slot: WireStingerSlotId { number: 0 }, duration_frames: 4 },
+    ]
+    for cmd in bad { assert (try media_command(.Bank { operation: cmd.clone() }).validate()).is_err() }
+}
+
+test "secondary wire: verify independent graphs, all live references and ordered channel status" {
+    let msg = test_snapshot()
+    let c = wire_pair()
+    let other = WireSecondaryMixConfig { number: wire_bank(2), name: "Relay", mode: .OutputOnly,
+        program: .Mix(c.number), preview: .None }
+    let d = WireSecondaryMixState { number: other.number, program: .Some(.Input(id1())), preview: .None }
+    let state = WireSecondaryMixState { number: c.number, program: .Some(.Mix(other.number)), preview: c.preview,
+        numerator: 4201, denominator: 10000, manual: true, kind: .Some(.Wipe), destination: c.preview,
+        overlays: [WireMixOverlay { channel: WireOverlayChannelId { number: 8 }, source: .Input(id1()), opacity: 127, target_active: false }] }
+    msg.secondary_mixes = [other.clone(), c.clone()]
+    msg.secondary_mix_states = [d.clone(), state.clone()]
+    msg.mix_numbers = [1, 2, 16]
+    let message = ServerMessage.Snapshot(msg.clone())
+    assert decode_server_line(encode_server_line(message)?)? == message
+    let status = ServerMessage.SecondaryMixStatus(MixStatusMessage {
+        server: test_server(), revision: 7, frame: 98, states: msg.secondary_mix_states.clone(), stingers: [],
+    })
+    assert decode_server_line(encode_server_line(status)?)? == status
+    msg.secondary_mixes[1].program = .Mix(other.number)
+    assert (try msg.validate()).is_err()
+    msg.secondary_mixes[1] = c
+    msg.secondary_mix_states[0].program = .Some(.Mix(wire_bank(16)))
+    assert (try msg.validate()).is_err()
+    msg.secondary_mix_states[0] = d
+    msg.secondary_mix_states[1].overlays[0].source = .Input(id2())
+    assert (try msg.validate()).is_err()
+    msg.secondary_mix_states[1] = state.clone()
+    msg.secondary_mix_states[1].overlays.push(state.overlays[0])
+    assert (try msg.validate()).is_err()
+    msg.secondary_mix_states[1] = state.clone()
+    msg.secondary_mix_states[1].denominator = 0
+    assert (try msg.validate()).is_err()
+    msg.secondary_mix_states[1] = state
+    msg.mix_numbers = [1, 16, 2]
+    assert (try msg.validate()).is_err()
+}
+
+test "secondary wire: the full fifteen-bank roster with eight keys each fits one record and one durable change" {
+    let msg = test_snapshot()
+    for i in 2..=16 {
+        let number = wire_bank(i.to_u8())
+        msg.mix_numbers.push(i.to_u8())
+        let c = WireSecondaryMixConfig { number, ..wire_pair() }
+        let s = WireSecondaryMixState { number, program: .Some(c.program), preview: c.preview }
+        for j in 1..=8 {
+            s.overlays.push(WireMixOverlay { channel: WireOverlayChannelId { number: j.to_u8() },
+                source: .Input(id1()), opacity: 255, target_active: true })
+        }
+        msg.secondary_mixes.push(c)
+        msg.secondary_mix_states.push(s)
+    }
+    let _ = encode_server_line(.Snapshot(msg.clone()))?
+    let payload = EventPayload.SecondaryMixLive { states: msg.secondary_mix_states }
+    let batch = DurableEventBatch {
+        cursor: ResumeCursor { server: test_server(), revision: 7 },
+        events: [DurableEvent { sequence: 0, event_type: payload.kind(), payload: std.json.encode(payload) }],
+    }
+    let _ = encode_server_line(.DurableEventBatch(batch.clone()))?
+    batch.events[0].event_type = "secondary_mix_changed"
+    assert (try batch.validate()).is_err()
+}

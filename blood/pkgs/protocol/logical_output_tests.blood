@@ -52,6 +52,11 @@ test "logical output snapshots check inventory and transport exact bus identifie
     snapshot.logical_outputs = [row.clone()]
     assert (try snapshot.validate()).is_err()
     snapshot.mix_numbers = [1, 5]
+    let number = WireMixNumber { number: 5 }
+    snapshot.secondary_mixes = [WireSecondaryMixConfig {
+        number, name: "East", mode: .OutputOnly, program: .Input(id1()), preview: .None,
+    }]
+    snapshot.secondary_mix_states = [WireSecondaryMixState { number, program: .Some(.Input(id1())), preview: .None }]
     assert (try snapshot.validate()).is_err()
     snapshot.audio_buses = [AudioBusEntry { id: WireBusId { value: 0x1_0000_0001 }, name: "Presenter" }]
     let message = ServerMessage.Snapshot(snapshot.clone())

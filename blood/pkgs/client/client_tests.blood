@@ -637,6 +637,62 @@ test "unknown result collision marks sent commands uncertain and requires resync
     assert request.resume_cursor is .None
 }
 
+test "secondary replica: reject partial banks, stale ticks, unexpected slot edits and dangling input or grid references" {
+    let session = ts_ready_session(5)?
+    let number = freemix.protocol.WireMixNumber { number: 16 }
+    let cfg = freemix.protocol.WireSecondaryMixConfig { number, name: "Relay", mode: .OutputOnly,
+        program: .Input(ts_id(1)), preview: .None }
+    let state = freemix.protocol.WireSecondaryMixState { number, program: .Some(cfg.program), preview: .None }
+    session.apply_event(ts_event(6, .SecondaryMixChanged { number, config: .Some(cfg.clone()), states: [state.clone()] }), 2)?
+    let slot = freemix.protocol.StingerStatus {
+        slot: freemix.protocol.WireStingerSlotId { number: 7 }, media_input: ts_id(2), preload: true,
+        readiness: .NotRequested, cut_point_frames: 2, audio_policy: .StingerOnly, missing_media_fallback: .Fade,
+    }
+    session.apply_event(ts_event(7, .StingerSlotsChanged { states: [state.clone()], stingers: [slot] }), 3)?
+    let report = freemix.protocol.MixStatusMessage {
+        server: ts_server(), revision: 7, frame: 4, states: [state.clone()], stingers: [slot],
+    }
+    report.stingers[0].readiness = .Ready
+    report.states[0].program = .Some(.Input(ts_id(2)))
+    let _ = session.intake_server(.SecondaryMixStatus(report.clone()), 4)?
+    let before = session.replica.snapshot.clone()
+    assert before is .Some(s) && s.secondary_mix_states == report.states && s.frame == 4 &&
+        s.mix_numbers == [1u8, 16] && s.secondary_mixes == [cfg.clone()] && s.stingers[0].readiness == .Ready
+    report.states[0] = state.clone()
+    assert !session.replica.apply_mix_status(report)
+    report.frame = 10
+    report.revision = 6
+    assert !session.replica.apply_mix_status(report)
+    report.revision = 7
+    report.server = ts_other_server()
+    assert !session.replica.apply_mix_status(report)
+    report.server = ts_server()
+    report.stingers[0].media_input = ts_id(1)
+    assert !session.replica.apply_mix_status(report)
+    report.stingers[0] = slot
+    report.states.clear()
+    assert !session.replica.apply_mix_status(report)
+    for i in 1..=2 {
+        assert (try session.replica.apply_event(ts_event(8, .InputRemoved { input: ts_id(i) }))).is_err()
+    }
+    let first = freemix.protocol.EventPayload.InputRenamed { input: ts_id(1), name: "rejected" }
+    state.program = .Some(.Input(ts_id(999)))
+    let bad = freemix.protocol.EventPayload.SecondaryMixLive { states: [state] }
+    let batch = freemix.protocol.DurableEventBatch { cursor: ts_cursor(8), events: [
+        freemix.protocol.DurableEvent { sequence: 0, event_type: first.kind(), payload: std.json.encode(first) },
+        freemix.protocol.DurableEvent { sequence: 1, event_type: bad.kind(), payload: std.json.encode(bad) },
+    ] }
+    assert (try session.replica.apply_durable_batch(batch)).is_err()
+    assert session.replica.snapshot == before && session.replica.revision == 7
+    let grid = freemix.protocol.WireMultiviewSlot { slot: 1, definition: freemix.protocol.WireMultiviewDefinition {
+        name: "Relay", columns: 1, rows: 1, sources: [.Mix(16)], confidence: .None, confidence_display: .Inline,
+        overlays: freemix.protocol.WireMultiviewOverlays.none(), audio_meters: [],
+    } }
+    session.apply_event(ts_event(8, .MultiviewChanged { slots: [grid] }), 5)?
+    assert (try session.replica.apply_event(ts_event(9, .SecondaryMixChanged { number, config: .None, states: [] }))).is_err()
+    assert session.replica.revision == 8 && session.replica.snapshot is .Some(s) && s.mix_numbers == [1u8, 16]
+}
+
 test "logical output replica rejects invalid batch and delta without committing earlier changes" {
     let session = ts_ready_session(5)?
     let row = freemix.protocol.WireLogicalOutputConfig {
@@ -1187,6 +1243,31 @@ test "authority bridge rejects handshake when authority unavailable" {
         assert refused
         assert session.state == ConnectionState.Disconnected
     }
+}
+
+test "framing: receipts obey the same exact LF, UTF-8, byte and request id limits as messages" {
+    let result = freemix.protocol.CommandResult.Accepted { id: "r-9", revision: 7, scheduled_frame: .None }
+    let line = encode_command_result_line(result)?
+    let body = line[0..line.len()-1].clone()
+    assert decode_inbound_line(line)? == .CommandResult(result.clone())
+    assert (try decode_inbound_line(body)).is_err()
+    assert (try decode_inbound_line("${body}\r\n")).is_err()
+    assert (try decode_inbound_line("${line}${line}")).is_err()
+    assert (try decode_inbound_line(line.replace("r-9", "two words"))).is_err()
+    let spaces = " "
+    for _ in 0..16 { spaces = "${spaces}${spaces}" }
+    assert (try decode_inbound_line("${spaces}${line}")).is_err()
+    let d = LineFrameDecoder.with_max(line.len())
+    let b = std.bytes.of_str(line)
+    for i in 0..line.len() {
+        assert d.push_chunk(b[0..i])?.is_empty()
+        let frames = d.push_chunk(b[i..line.len()])?
+        assert frames.len() == 1 && frames[0] == .CommandResult(result.clone())
+    }
+    assert (try d.push_chunk([255u8, 10])).is_err() && d.buffered_len() == 0
+    assert (try d.push_chunk(std.bytes.of_str("${body} "))).is_err() && d.buffered_len() == 0
+    let tiny = LineFrameDecoder.with_max(0)
+    assert (try tiny.push_chunk([10u8])).is_err()
 }
 
 test "framing rejects oversized lines resets buffer and requires LF" {

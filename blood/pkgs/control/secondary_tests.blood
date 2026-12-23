@@ -1,5 +1,142 @@
 namespace freemix.control
 
+priv fn bank_cmd(id: str, operation: freemix.protocol.BankCommand) -> freemix.protocol.CommandMessage {
+    pc_cmd(id, id, .Bank { operation: operation.clone() })
+}
+
+priv fn west() -> freemix.protocol.WireSecondaryMixConfig {
+    freemix.protocol.WireSecondaryMixConfig {
+        number: freemix.protocol.WireMixNumber { number: 9 }, name: "West", mode: .PreviewProgram,
+        program: .Input(pc_id(3)), preview: .Some(.Input(pc_id(4))),
+    }
+}
+
+test "secondary control: guarded configuration persists while live transport, fades, and keys stay transient" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let root = "banks.freemix"
+        let cfg = pc_config(root).with_checkpoint_cadence(0, 0)
+        let core = ControlCore.from_project(cfg, pc_new_project()?)?
+        let _ = save_control_project(mut core)?
+        let replica = freemix.client.Replica.new(freemix.types.ProjectId { value: 42 })
+        replica.install_snapshot(core.snapshot())
+        let editor = pc_caller(.Graphics)
+        let switcher = pc_caller(.Operator)
+        let config = west()
+        let number = config.number
+        let set = bank_cmd("set", .SetSecondaryMix { number, config: config.clone() })
+        let clear = bank_cmd("clear", .ClearSecondaryMix { number })
+        let cut = bank_cmd("cut", .SecondaryMixCut { number })
+        let key = bank_cmd("key", .SetMixOverlay {
+            targets: [number, wire_number(1)],
+            channel: freemix.protocol.WireOverlayChannelId { number: 6 }, source: .Some(.Input(pc_id(2))), duration_frames: 4,
+        })
+        for role in [freemix.protocol.Role.Operator, .Viewer, .Replay, .Audio] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), set, 1)?) == "forbidden"
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), clear, 1)?) == "forbidden"
+        }
+        assert pc_accepted_revision(control_submit_at(mut core, editor, set, 2)?) == 1
+        for role in [freemix.protocol.Role.Graphics, .Viewer, .Replay, .Audio] {
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), cut, 3)?) == "forbidden"
+            assert refusal_of(control_submit_at(mut core, pc_caller(role), key, 3)?) == "forbidden"
+        }
+        let stale = bank_cmd("stale", .ClearSecondaryMix { number })
+        stale.expected_revision = .Some(0)
+        assert control_submit_at(mut core, editor, stale, 4)? is .Rejected { .. }
+        assert pc_accepted_revision(control_submit_at(mut core, switcher, cut, 5)?) == 2
+        assert pc_accepted_revision(control_submit_at(mut core, switcher, cut, 6)?) == 2
+        let commands = [
+            bank_cmd("preview", .SecondaryMixSelectPreview { number, source: .Mix(wire_number(1)) }),
+            bank_cmd("start", .SecondaryMixStartTBar { number, kind: .VerticalWipe }),
+            bank_cmd("setbar", .SecondaryMixSetTBarPosition { number, position: freemix.protocol.ManualTransitionPosition { basis_points: 7305 } }),
+            bank_cmd("black", .SecondaryMixFadeToBlack { number, active: true, duration_frames: 4 }),
+            key,
+        ]
+        for i in 0..commands.len() {
+            assert pc_accepted_revision(control_submit_at(mut core, switcher, commands[i], i+7)?) == i + 3
+        }
+        for batch in core.events_page(0, 16).batches {
+            let _ = freemix.protocol.encode_server_line(.DurableEventBatch(batch.clone()))?
+            replica.apply_durable_batch(batch)?
+        }
+        let initial = core.snapshot()
+        assert initial.secondary_mixes == [config.clone()] && initial.mix_numbers == [1u8, 9]
+        assert initial.secondary_mix_states[0].manual && initial.secondary_mix_states[0].numerator == 7305
+        assert replica.snapshot is .Some(s) && s.secondary_mixes == initial.secondary_mixes &&
+            s.secondary_mix_states == initial.secondary_mix_states && s.mix_numbers == initial.mix_numbers
+        let _ = core.tick(1, 33)
+        let rendered = core.snapshot()
+        rendered.validate()?
+        let state = rendered.secondary_mix_states[0]
+        assert state.program == .Some(.Input(pc_id(4))) && state.overlays[0].opacity > 0
+        assert state.fade_to_black.target_active && state.fade_to_black.position.numerator > 0
+        assert rendered.realized_fade_to_black.position.numerator == 0 && rendered.revision == 7
+        let report = freemix.protocol.MixStatusMessage {
+            server: core.server.clone(), revision: 7, frame: 1, states: rendered.secondary_mix_states.clone(), stingers: [],
+        }
+        assert replica.apply_mix_status(report) && !replica.apply_mix_status(report)
+        let restored = recover_control_core(cfg, root)?
+        let after = restored.snapshot()
+        assert after.secondary_mixes == initial.secondary_mixes && after.revision == 7
+        assert after.secondary_mix_states[0].program == .Some(config.program)
+        assert after.secondary_mix_states[0].kind.is_none() && after.secondary_mix_states[0].overlays.is_empty()
+        assert !after.secondary_mix_states[0].fade_to_black.target_active
+        assert pc_accepted_revision(control_submit_at(mut restored, switcher, cut, 34)?) == 2
+        assert restored.snapshot() == after
+        let cancel = bank_cmd("cancel", .SecondaryMixCancelTBar { number })
+        assert pc_accepted_revision(control_submit_at(mut core, switcher, cancel, 35)?) == 8
+        assert pc_accepted_revision(control_submit_at(mut core, editor, clear, 36)?) == 9
+        assert core.snapshot().mix_numbers == [1u8]
+        let undo = pc_cmd("undo", "undo", .Undo { expected_edit: 2 })
+        assert pc_accepted_revision(control_submit_at(mut core, editor, undo, 37)?) == 10
+        for batch in core.events_page(7, 16).batches { replica.apply_durable_batch(batch)? }
+        assert replica.snapshot is .Some(s) && s.secondary_mix_states == after.secondary_mix_states
+        assert !replica.apply_mix_status(report)
+        let _ = save_control_project(mut core)?
+        assert recover_control_core(cfg, root)?.snapshot().secondary_mixes == after.secondary_mixes
+    }
+}
+
+test "secondary control: group Stinger fallback is per target and live keys share one durable projection" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let core = ControlCore.demo(pc_config("bank.freemix"))
+        let who = pc_caller(.Admin)
+        let slot = freemix.protocol.WireStingerSlotId { number: 2 }
+        let number = west().number
+        let main = wire_number(1)
+        let targets = [number, main].to_vec()
+        let set = bank_cmd("set", .SetSecondaryMix { number, config: west() })
+        assert pc_accepted_revision(control_submit_at(mut core, who, set, 0)?) == 1
+        let configure = bank_cmd("slot", .ConfigureStinger { slot, media_input: pc_id(3),
+            cut_point_frames: 3, preload: true, audio_policy: .Muted, missing_media_fallback: .Fade })
+        assert pc_accepted_revision(control_submit_at(mut core, who, configure, 1)?) == 2
+        assert core.snapshot().stingers[0].readiness == .NotRequested
+        let effect = bank_cmd("fire", .MixStinger { targets, slot, duration_frames: 5 })
+        assert pc_accepted_revision(control_submit_at(mut core, who, effect, 2)?) == 3
+        let _ = core.tick(1, 33)
+        let s = core.snapshot()
+        assert s.secondary_mix_states[0].kind == .Some(.Fade) && s.secondary_mix_states[0].numerator == 1
+        assert s.transition_elapsed_frames == 1 && s.transition_duration_frames == 5
+        let fallbacks = 0u64
+        for e in core.events_page(2, 1).batches[0].events {
+            if e.payload.contains("StingerFallbackApplied") { fallbacks += 1 }
+        }
+        assert fallbacks == 2
+        let channel = freemix.protocol.WireOverlayChannelId { number: 1 }
+        let key = bank_cmd("overlay", .SetMixOverlay {
+            targets: [number, main], channel, source: .Some(.Input(pc_id(1))), duration_frames: 0,
+        })
+        assert pc_accepted_revision(control_submit_at(mut core, who, key, 36)?) == 4
+        let events = core.events_page(3, 1).batches[0].events
+        assert events.len() == 2 && events[0].event_type == "secondary_mix_live" && events[1].event_type == "overlay_changed"
+        let missing = bank_cmd("missing", .SetMixOverlay {
+            targets: [main, number, freemix.protocol.WireMixNumber { number: 7 }], channel, source: .None, duration_frames: 0,
+        })
+        let prior = core.snapshot()
+        assert control_submit_at(mut core, who, missing, 37)? is .Rejected { .. }
+        assert core.snapshot() == prior
+    }
+}
+
 test "secondary: save the configured buses and Stinger descriptors without live transport or readiness" {
     let project = pc_new_project()?
     let show = freemix.engine.from_project(project)?

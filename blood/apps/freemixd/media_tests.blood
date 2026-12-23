@@ -1,5 +1,36 @@
 namespace freemixd_main
 
+test "daemon: secondary progress is a coherent authority sample and never creates a new revision" {
+    provide { std.sys.MemFs, freemix.persistence.ProjectPersistence.Disk, freemix.auth.AuthGate.Memory } {
+        let ready = ensure_daemon_bundle("mix.freemix")?
+        let config = control_config_for(bun_options("mix.freemix")?, ready.project)
+        let core = freemix.control.recover_control_core(config, "mix.freemix")?
+        provide { freemix.live_replay.ReplayDesk.Off, MediaDriver.Generated, DaemonControlLayer(core, new_media()) } {
+            assert DaemonMaintenance.mix_sample().is_none()
+            let number = freemix.protocol.WireMixNumber { number: 12 }
+            let cfg = freemix.protocol.WireSecondaryMixConfig { number, name: "Relay", mode: .PreviewProgram,
+                program: .Input(bun_wire_input(3)), preview: .Some(.Input(bun_wire_input(2))) }
+            let editor = freemix.ingress.CallerContext { principal_id: 55, session_id: 55, role: .Graphics }
+            let cmd = bun_command("set", "set", .Bank { operation: .SetSecondaryMix { number, config: cfg.clone() } })
+            assert freemix.ingress.Authority.submit(editor, cmd)? is .Accepted { revision: 1, .. }
+            let fade = bun_command("fade", "fade", .Bank { operation:
+                .SecondaryMixTransition { number, kind: .Fade, duration_frames: 4 } })
+            assert freemix.ingress.Authority.submit(bun_operator(), fade)? is .Accepted { revision: 2, .. }
+            for n in 1..=4 {
+                let tick = DaemonMaintenance.tick(n, n * 33)
+                let .Some(.SecondaryMixStatus(frame)) = DaemonMaintenance.mix_sample() else { assert false; return }
+                assert frame.frame == n && frame.revision == 2 && tick.revision == 2 && frame.server == config.server
+                assert frame.states == freemix.ingress.Authority.snapshot()?.secondary_mix_states
+                if n < 4 {
+                    assert frame.states[0].numerator.to_u64() == n && frame.states[0].denominator == 4
+                } else {
+                    assert frame.states[0].kind.is_none() && frame.states[0].program == cfg.preview
+                }
+            }
+        }
+    }
+}
+
 priv fn monitor_request(path: str) -> http.TestReq {
     http.TestReq.get(path).header("Authorization", "Bearer dev-viewer-token")
 }

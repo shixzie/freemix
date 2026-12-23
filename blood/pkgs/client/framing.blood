@@ -39,17 +39,12 @@ pub fn decode_inbound_line(line: str) -> InboundFrame fails { ClientError } {
     match (try freemix.protocol.decode_server_line(line)) {
         .Ok(message) => InboundFrame.Server(message),
         .Err(wire_error) => {
-            let body: str = if line.len() > 0 && std.text.byte(line, line.len() - 1) == '\n' {
-                line[0..line.len() - 1].clone()
-            } else {
-                line.clone()
+            // Only a different JSON envelope is eligible for the second
+            // decoder. Preserve the same line cap and LF requirement for both.
+            if !(wire_error is .MalformedJson { .. }) || line.is_empty() {
+                fail ClientError.Wire { error: wire_error }
             }
-            for index in 0..body.len() {
-                let byte = std.text.byte(body, index)
-                if byte == '\r' || byte == '\n' {
-                    fail ClientError.Wire { error: wire_error }
-                }
-            }
+            let body: view str = line[0..line.len() - 1]
             let parsed: CommandResultEnvelope = match (try std.json.decode<CommandResultEnvelope>(body)) {
                 .Ok(value) => value,
                 .Err(_) => fail ClientError.Wire { error: wire_error },
@@ -57,8 +52,8 @@ pub fn decode_inbound_line(line: str) -> InboundFrame fails { ClientError } {
             if parsed.kind != "command_result" {
                 fail ClientError.Wire { error: wire_error }
             }
-            let result_id = command_result_id(parsed.result.clone())
-            if result_id.len() == 0 || result_id.len() > freemix.protocol.MAX_REQUEST_ID_BYTES {
+            let result_id = command_result_id(parsed.result)
+            if (try freemix.protocol.validate_request_id(result_id)).is_err() {
                 fail ClientError.MalformedLine { detail: "command result has an invalid id" }
             }
             InboundFrame.CommandResult(parsed.result)
@@ -104,47 +99,33 @@ pub fn LineFrameDecoder.push_chunk(
     chunk: [u8],
 ) -> Vec<InboundFrame> fails { ClientError } {
     let frames: Vec<InboundFrame> = Vec.new()
-    for i in 0..chunk.len() {
-        let byte = chunk[i]
-        if byte == '\n' {
-            if frames.len() >= freemix.protocol.MAX_MESSAGES_PER_PUSH {
-                decoder.buffer.clear()
-                fail ClientError.TooManyMessages { maximum: freemix.protocol.MAX_MESSAGES_PER_PUSH }
-            }
-            if decoder.buffer.len() + 1 > decoder.max_line_bytes {
-                let bytes = decoder.buffer.len() + 1
-                decoder.buffer.clear()
-                fail ClientError.LineTooLarge { bytes, maximum: decoder.max_line_bytes }
-            }
-            decoder.buffer.push_byte('\n')
-            let line: str = match (try std.text.from_utf8(decoder.buffer.clone())) {
-                .Ok(value) => value,
-                .Err(_) => {
-                    decoder.buffer.clear()
-                    fail ClientError.MalformedLine { detail: "line is not valid UTF-8" }
-                }
-            }
+    let start = 0u64
+    let cap = std.num.min(decoder.max_line_bytes, freemix.protocol.MAX_LINE_BYTES)
+    while start < chunk.len() {
+        // A fragment without its LF must leave at least one byte free.
+        let room = cap.saturating_sub(decoder.buffer.len())
+        let end = std.num.min(chunk.len(), start.saturating_add(room))
+        let lf = std.bytes.find_byte(chunk, start, end, '\n')
+        if lf - start >= room {
             decoder.buffer.clear()
-            let frame = match (try decode_inbound_line(line)) {
-                .Ok(value) => value,
-                .Err(error) => fail error,
-            }
-            frames.push(frame)
-        } else {
-            if decoder.buffer.len() + 1 > decoder.max_line_bytes {
-                let bytes = decoder.buffer.len() + 1
-                decoder.buffer.clear()
-                fail ClientError.LineTooLarge { bytes, maximum: decoder.max_line_bytes }
-            }
-            decoder.buffer.push_byte(byte)
-            if decoder.buffer.len() == decoder.max_line_bytes {
-                let bytes = decoder.buffer.len() + 1
-                decoder.buffer.clear()
-                fail ClientError.LineTooLarge { bytes, maximum: decoder.max_line_bytes }
-            }
+            fail ClientError.LineTooLarge { bytes: cap + 1, maximum: cap }
         }
+        if lf == chunk.len() {
+            decoder.buffer.push_bytes(chunk[start..lf])
+            break
+        }
+        if frames.len() >= freemix.protocol.MAX_MESSAGES_PER_PUSH {
+            decoder.buffer.clear()
+            fail ClientError.TooManyMessages { maximum: freemix.protocol.MAX_MESSAGES_PER_PUSH }
+        }
+        decoder.buffer.push_bytes(chunk[start..lf + 1])
+        let line = try std.text.from_utf8(decoder.buffer)
+        decoder.buffer.clear()
+        let .Ok(text) = move line else { fail ClientError.MalformedLine { detail: "line is not valid UTF-8" } }
+        frames.push(decode_inbound_line(text)?)
+        start = lf + 1
     }
-    frames
+    move frames
 }
 
 /// Verifies the stream ended on a record boundary.

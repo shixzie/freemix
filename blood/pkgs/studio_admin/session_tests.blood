@@ -81,6 +81,57 @@ priv fn settings(enabled: bool, pin: Option<str>) -> freemix.protocol.LiveLanSet
     }
 }
 
+test "secondary desk: a live fade stays connected, tracks progress and cannot be repeated on a stale revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Operator)?
+        let number = freemix.protocol.WireMixNumber { number: 4 }
+        let cfg = freemix.protocol.WireSecondaryMixConfig { number, name: "Feed", mode: .OutputOnly,
+            program: .Mix(freemix.protocol.WireMixNumber { number: 1 }), preview: .None }
+        let state = freemix.protocol.WireSecondaryMixState { number, program: .Some(cfg.program), preview: .None }
+        let .Snapshot(data) = picture(5, freemix.protocol.LiveLanEntry {}) else { assert false; return }
+        data.secondary_mixes = [cfg.clone()]
+        data.secondary_mix_states = [state.clone()]
+        data.mix_numbers = [1, 4]
+        inject(.Snapshot(data))?
+        s.step(target()?, 3)
+        let operation = freemix.protocol.BankCommand.SecondaryMixFadeToBlack { number, active: true, duration_frames: 12 }
+        assert !s.act(.Bank { operation: .ClearSecondaryMix { number }, revision: 5 }, 4)
+        assert !s.act(.Bank { operation: operation.clone(), revision: 4 }, 4)
+        assert s.act(.Bank { operation: operation.clone(), revision: 5 }, 4)
+        let cmd = last_command()?
+        assert cmd.expected_revision == .Some(5) && cmd.payload == .Bank { operation }
+        answer(.Accepted { id: cmd.id, revision: 6, scheduled_frame: .None })?
+        state.fade_to_black.target_active = true
+        inject(batch(6, .SecondaryMixLive { states: [state.clone()] }))?
+        state.fade_to_black.position.numerator = 23001
+        let status = freemix.protocol.MixStatusMessage { server: identity(), frame: 22, revision: 6,
+            states: [state.clone()], stingers: [] }
+        inject(.SecondaryMixStatus(status.clone()))?
+        status.server.project_id = "99"
+        status.frame = 27
+        status.states[0].fade_to_black.position.numerator = 31000
+        inject(.SecondaryMixStatus(status))?
+        s.step(target()?, 1_200)
+        let view = s.view()
+        assert s.settled() && view.online && view.revision == 6 && view.mix_frame == 22
+        assert view.secondary_mixes == [cfg] && view.secondary_mix_states == [state]
+        assert freemix.client.ClientTransport.outbound_len() == 0
+        let first = freemix.protocol.EventPayload.RecordingChanged {
+            recorder: freemix.protocol.WireRecorderSlot { value: 1 }, desired_active: true,
+        }
+        let bad = freemix.protocol.EventPayload.SecondaryMixLive { states: [] }
+        inject(.DurableEventBatch(freemix.protocol.DurableEventBatch {
+            cursor: freemix.protocol.ResumeCursor { server: identity(), revision: 7 },
+            events: [
+                freemix.protocol.DurableEvent { sequence: 0, event_type: first.kind(), payload: std.json.encode(first) },
+                freemix.protocol.DurableEvent { sequence: 1, event_type: bad.kind(), payload: std.json.encode(bad) },
+            ],
+        }))?
+        s.step(target()?, 1_201)
+        assert !s.settled() && s.view().revision == 6 && !s.view().recorders[0].desired
+    }
+}
+
 test "a LiveLAN edit is guarded, unique per session and free of its PIN" {
     provide { freemix.client.ClientTransport.Memory } {
         let s = start(.Admin)?

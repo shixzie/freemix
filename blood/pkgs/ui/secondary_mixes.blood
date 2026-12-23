@@ -1,0 +1,138 @@
+namespace freemix.ui
+
+priv fn valid_bank_view(m: StudioModel, states: [freemix.protocol.WireSecondaryMixState],
+    slots: [freemix.protocol.StingerStatus]) -> bool {
+    let ids = m.inputs.map { row => freemix.protocol.WireInputId { value: row.input.value } }
+    (try freemix.protocol.validate_bank_projection(m.secondary_mixes, states, slots, ids)).is_ok()
+}
+
+priv fn install_bank_event(mut m: StudioModel, payload: freemix.protocol.EventPayload) -> bool {
+    if (try freemix.protocol.validate_bank_event(payload)).is_err() { return false }
+    match payload {
+        .SecondaryMixChanged { number, config, states } => {
+            let .Ok(configs) = (try freemix.protocol.edited_secondary_mixes(m.secondary_mixes, number, config)) else { return false }
+            m.mix_numbers = freemix.protocol.mix_numbers(configs)
+            m.secondary_mixes = move configs
+            m.secondary_mix_states = states.clone()
+            if !studio_routes_valid(m, m.logical_outputs) ||
+                (try freemix.protocol.validate_multiview_mixes(m.multiviews, m.mix_numbers)).is_err() { return false }
+        }
+        .SecondaryMixLive { states } => m.secondary_mix_states = states.clone(),
+        .StingerSlotsChanged { stingers, states } => {
+            m.secondary_mix_states = states.clone()
+            m.stingers = stingers.clone()
+        }
+        _ => return false,
+    }
+    valid_bank_view(m, m.secondary_mix_states, m.stingers)
+}
+
+priv fn bank_source_present(model: StudioModel, source: freemix.protocol.WireSecondaryMixSource) -> bool {
+    match source {
+        .Input(id) => model.inputs.any { row => row.input.value == id.value },
+        .Mix(n) => model.mix_numbers.contains(n.number),
+    }
+}
+
+priv fn bank_edit_problem(model: StudioModel, n: freemix.protocol.WireMixNumber,
+    config: Option<freemix.protocol.WireSecondaryMixConfig>) -> Option<str> {
+    let .Ok(configs) = (try freemix.protocol.edited_secondary_mixes(model.secondary_mixes, n, config)) else {
+        return .Some("Check the mode and mix dependencies.")
+    }
+    if configs == model.secondary_mixes { return .Some("The mix settings are unchanged.") }
+    if config is .Some(c) {
+        if !bank_source_present(model, c.program) || (c.preview is .Some(p) && !bank_source_present(model, p)) {
+            return .Some("Choose existing inputs and mixes.")
+        }
+    } else {
+        let next = model.clone()
+        next.mix_numbers = freemix.protocol.mix_numbers(configs)
+        if !studio_routes_valid(next, next.logical_outputs) { return .Some("An output still uses this mix.") }
+        for row in model.multiviews {
+            if row.definition.sources.contains(.Mix(n.number)) { return .Some("A multiview still uses this mix.") }
+        }
+    }
+    .None
+}
+
+priv fn bank_problem(model: StudioModel, operation: freemix.protocol.BankCommand) -> Option<str> {
+    if (try operation.validate()).is_err() { return .Some("Check the mix number, sources, position and duration.") }
+    match operation {
+        .SetSecondaryMix { number, config } => return bank_edit_problem(model, number, .Some(config.clone())),
+        .ClearSecondaryMix { number } => return bank_edit_problem(model, number, .None),
+        .ConfigureStinger { media_input, .. } => {
+            if !bank_source_present(model, .Input(media_input)) { return .Some("Choose an existing media input.") }
+        }
+        .RemoveStinger { slot } => {
+            if !(model.stingers.any { s => s.slot == slot }) { return .Some("Configure this Stinger slot first.") }
+        }
+        .Stinger { slot, duration_frames } | .MixStinger { slot, duration_frames, .. } => {
+            if !(model.stingers.any { s => s.slot == slot && s.readiness == .Ready }) {
+                return .Some("Wait for this Stinger slot to be ready.")
+            }
+            if (model.stingers.any { s => s.slot == slot && s.cut_point_frames > duration_frames }) {
+                return .Some("The Stinger cut point exceeds this duration.")
+            }
+        }
+        .SetMixOverlay { source, .. } => {
+            if source is .Some(s) && !bank_source_present(model, s) { return .Some("Choose an existing overlay source.") }
+        }
+        .SecondaryMixSelectPreview { number, .. } | .SecondaryMixCut { number } | .SecondaryMixCutTo { number, .. }
+        | .SecondaryMixTransition { number, .. } | .SecondaryMixTransitionTo { number, .. }
+        | .SecondaryMixFadeToBlack { number, .. } | .SecondaryMixStartTBar { number, .. }
+        | .SecondaryMixSetTBarPosition { number, .. } | .SecondaryMixCommitTBar { number } | .SecondaryMixCancelTBar { number } => {
+            for state in model.secondary_mix_states {
+                if state.number != number { continue }
+                if operation is .SecondaryMixFadeToBlack { .. } { return .None }
+                if operation is .SecondaryMixSetTBarPosition { .. } | .SecondaryMixCommitTBar { .. } | .SecondaryMixCancelTBar { .. } {
+                    if !state.manual { return .Some("Start a T-bar on this mix first.") }
+                    return .None
+                }
+                if state.kind.is_some() { return .Some("A transition is running on this mix.") }
+                let direct = operation is .SecondaryMixCutTo { .. } | .SecondaryMixTransitionTo { .. }
+                if direct && state.preview.is_some() { return .Some("Direct takes require an output-only mix.") }
+                if !direct && state.preview.is_none() { return .Some("This mix has no Preview. Choose a direct take.") }
+                match operation {
+                    .SecondaryMixSelectPreview { source, .. } | .SecondaryMixCutTo { source, .. }
+                    | .SecondaryMixTransitionTo { source, .. } => {
+                        if !bank_source_present(model, source) { return .Some("Choose an existing source.") }
+                        if state.program == .Some(source) { return .Some("That source is already on Program.") }
+                    }
+                    _ => (),
+                }
+                return .None
+            }
+            return .Some("Choose a configured secondary mix.")
+        }
+    }
+    match operation {
+        .SetMixOverlay { targets, .. } | .MixStinger { targets, .. } => {
+            for n in targets {
+                if !model.mix_numbers.contains(n.number) { return .Some("A target mix is unavailable.") }
+                if operation is .MixStinger { .. } && n.number != 1 {
+                    for state in model.secondary_mix_states {
+                        if state.number == n && (state.kind.is_some() || state.preview.is_none()) {
+                            return .Some("Each Stinger target needs an idle Preview bus.")
+                        }
+                    }
+                }
+            }
+        }
+        _ => (),
+    }
+    .None
+}
+
+priv fn queue_bank(model: StudioModel, operation: freemix.protocol.BankCommand) -> UiStep {
+    // Other banks remain independently switchable during a Main transition.
+    let permission: ControlPermission = match operation.action() {
+        .Edit => .EditProject, .Preview => .SelectPreview, _ => .Transition,
+    }
+    let gate = ControlGate.new(model.connection, model.has_view, model.permissions)
+    if gate.control_refusal(permission) is .Some(why) {
+        return studio_step_refused(model, [switching_refusal_text(why)])
+    }
+    if permission == .EditProject && model.edit_locks_project { return studio_step_refused(model, [PROJECT_LOCKED_REASON]) }
+    if bank_problem(model, operation) is .Some(why) { return studio_step_refused(model, [why.clone()]) }
+    studio_project_edit(model, .Bank { operation: operation.clone() })
+}

@@ -29,7 +29,7 @@ pub fn validate_request_id(value: str) -> () fails { WireError } {
 
 /// Encodes one wire message as a bounded newline-terminated JSON record.
 pub fn encode_line(message: WireMessage) -> str fails { WireError } {
-    validate_wire_message(message.clone())?
+    validate_wire_message(message)?
     let json = std.json.encode<WireMessage>(message)
     let total = json.len() + 1
     if total > MAX_LINE_BYTES {
@@ -46,8 +46,8 @@ pub fn decode_line(line: str) -> WireMessage fails { WireError } {
     } catch {
         std.json.Bad { .. } => fail WireError.MalformedJson { detail: "record is not a WireMessage" },
     }
-    validate_wire_message(parsed.clone())?
-    parsed
+    validate_wire_message(parsed)?
+    move parsed
 }
 
 pub fn encode_client_line(message: ClientMessage) -> str fails { WireError } {
@@ -72,7 +72,7 @@ pub fn decode_server_line(line: str) -> ServerMessage fails { WireError } {
     }
 }
 
-priv fn wire_record_body(line: str) -> str fails { WireError } {
+priv fn wire_record_body(line: str) -> view str fails { WireError } {
     let length = line.len()
     if length > MAX_LINE_BYTES {
         fail WireError.LineTooLong { bytes: length, maximum: MAX_LINE_BYTES }
@@ -80,13 +80,8 @@ priv fn wire_record_body(line: str) -> str fails { WireError } {
     if length == 0 || std.text.byte(line, length - 1) != '\n' {
         fail WireError.MissingNewline
     }
-    for i in 0..length - 1 {
-        let byte = std.text.byte(line, i)
-        if byte == '\n' || byte == '\r' {
-            fail WireError.MultipleLines
-        }
-    }
-    let body: str = line[0..length - 1].clone()
+    let body: view str = line[0..length - 1]
+    if body.contains("\n") || body.contains("\r") { fail WireError.MultipleLines }
     if body.len() == 0 {
         fail WireError.InvalidStructure { detail: "empty record" }
     }
@@ -132,6 +127,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .Snapshot(snapshot) => SnapshotMessage.validate(snapshot)?,
         .Event(event) => {
             validate_edit_history(event.edit_history, event.cursor.revision)?
+            validate_bank_event(event.payload)?
             if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
             if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
         },
@@ -159,6 +155,7 @@ pub fn validate_server_message(message: ServerMessage) -> () fails { WireError }
         .AudioOutputDevices(msg) => validate_audio_output_devices(msg)?,
         .DisplayInventory(msg) => validate_display_inventory(msg)?,
         .DisplayOutputStatus(msg) => validate_display_signals(msg.slots)?,
+        .SecondaryMixStatus(msg) => msg.validate()?,
         .ScreenCaptureTargets(msg) => validate_screen_capture_targets(msg)?,
         .WebAccess(msg) => validate_web_access_message(msg)?,
         .MultiviewResponse(msg) => {

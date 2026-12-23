@@ -388,6 +388,7 @@ pub fn command_payload_to_engine_plan(
             .Err(error) => .Err(error),
         },
         .ConfigureMedia { input, patch } => media_settings_plan(input, patch, show),
+        .Bank { operation } => bank_plan(operation),
         .SetLogicalOutput { config } => {
             if !config.is_valid() {
                 return .Err(ControlRefusal.invalid("logical_output", "invalid_route", "invalid output configuration"))
@@ -610,6 +611,10 @@ pub fn payload_required_action(
             freemix.auth.Action.EditProject
         }
         .SelectPreview { .. } => freemix.auth.Action.SelectPreview,
+        .Bank { operation } => match operation.action() {
+            .Edit => .EditProject, .Preview => .SelectPreview, .Cut => .Cut, .Transition => .AutoTransition,
+            .FadeToBlack => .FadeToBlack, .OverlayOn => .TakeOverlay, .OverlayOff => .OverlayOff,
+        },
         .Cut => freemix.auth.Action.Cut,
         .Fade { .. } => freemix.auth.Action.Fade,
         .Transition { .. } => freemix.auth.Action.AutoTransition,

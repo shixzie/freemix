@@ -1,5 +1,26 @@
 namespace freemix.server
 
+test "secondary telemetry: a slow console keeps the latest bank frame and all durable receipts" {
+    let report = freemix.protocol.MixStatusMessage {
+        server: freemix.protocol.ServerIdentity { engine_id: "desk", state_epoch: 1, project_id: "9", log_id: "show" },
+        revision: 3, frame: 1, states: [], stingers: [],
+    }
+    let q = OutboundQueue.new()
+    assert q.enqueue_durable("accepted", 2, 4096) == .Queued
+    for i in 1..=12 {
+        report.frame = i
+        let msg = freemix.protocol.ServerMessage.SecondaryMixStatus(report.clone())
+        assert classify_server_message(msg) == .Telemetry(.SecondaryMixStatus)
+        let result = q.enqueue_telemetry(.SecondaryMixStatus, freemix.protocol.encode_server_line(msg)?, 2, 4096)
+        if i == 1 { assert result == .Queued } else { assert result == .Replaced }
+    }
+    assert q.count == 2 && q.bytes_match()
+    assert freemix.protocol.decode_server_line(q.records[1].line)? == .SecondaryMixStatus(report)
+    assert q.enqueue_durable("committed", 2, 4096) == .Queued
+    assert q.enqueue_telemetry(.SecondaryMixStatus, "late", 2, 4096) == .Dropped
+    assert q.drain() == ["accepted", "committed"].to_vec()
+}
+
 test "ServerCore.new validates configuration and default core requires mark_ready" {
     let invalid = ServerConfig { max_sessions: 0, ..ServerConfig.default() }
     let refused = try {

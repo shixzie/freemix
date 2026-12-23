@@ -172,6 +172,13 @@ pub fn engine_event_to_payload_in(
     event: freemix.engine.EngineEvent,
 ) -> Option<freemix.protocol.EventPayload> {
     match event.clone() {
+        .SecondaryMixChanged { number } => .Some(bank_change(show, number)),
+        .Switcher(.StingerConfigured { .. }) | .Switcher(.StingerRemoved { .. }) | .Switcher(.StingerPreloadChanged { .. }) =>
+            .Some(.StingerSlotsChanged { stingers: stinger_statuses(show), states: secondary_states(show) }),
+        // The client may have missed the tick completing an output-only
+        // transition or a key fade. Retire that reference before InputRemoved.
+        .Switcher(.InputRemoved { .. }) if !show.secondary_mixes.is_empty() => .Some(.SecondaryMixLive { states: secondary_states(show) }),
+        .Switcher(inner) if secondary_event(inner) => .Some(.SecondaryMixLive { states: secondary_states(show) }),
         .Switcher(.LogicalOutputConfigured { .. }) | .Switcher(.LogicalOutputDisabled { .. })
         | .Switcher(.LogicalOutputSourceChanged { .. }) | .Switcher(.LogicalOutputOverlaysChanged { .. })
         | .Switcher(.LogicalOutputAudioChanged { .. }) => .Some(.LogicalOutputChanged { slots: public_logical_outputs(show) }),
@@ -315,13 +322,19 @@ pub fn durable_events_from_engine(
 ) -> Vec<freemix.protocol.DurableEvent> {
     let out: Vec<freemix.protocol.DurableEvent> = Vec.new()
     let limit: u64 = 256
+    let projected = false
     for event in events {
         if out.len() >= limit {
             break
         }
         let sequence: u16 = out.len().to_u16()
         let engine_event = event.payload.clone()
-        match engine_event_to_payload_in(show.clone(), engine_event.clone()) {
+        // One complete bank sample per group take. Retain the other targets'
+        // individual audit records without repeating the entire projection.
+        let bank = engine_event is .Switcher(inner) && secondary_event(inner)
+        let projection: Option<freemix.protocol.EventPayload> = if bank && projected { .None } else { engine_event_to_payload_in(show, engine_event) }
+        if bank { projected = true }
+        match projection {
             .Some(payload) => out.push(freemix.protocol.DurableEvent {
                 sequence
                 event_type: payload.kind()

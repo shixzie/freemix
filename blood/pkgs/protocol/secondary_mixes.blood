@@ -1,0 +1,357 @@
+namespace freemix.protocol
+
+/// Keep bank operations in one typed family, as with Replay and Media.
+/// The only source of Stinger readiness is the engine's media provider.
+@derive(Eq, Show, std.Json)
+pub enum BankCommand {
+    SetSecondaryMix { number: WireMixNumber, config: WireSecondaryMixConfig }
+    ClearSecondaryMix { number: WireMixNumber }
+    SecondaryMixSelectPreview { number: WireMixNumber, source: WireSecondaryMixSource }
+    SecondaryMixCut { number: WireMixNumber }
+    SecondaryMixCutTo { number: WireMixNumber, source: WireSecondaryMixSource }
+    SecondaryMixTransition { number: WireMixNumber, kind: AutoTransitionKind, duration_frames: u32 }
+    SecondaryMixTransitionTo { number: WireMixNumber, source: WireSecondaryMixSource, kind: AutoTransitionKind, duration_frames: u32 }
+    SecondaryMixFadeToBlack { number: WireMixNumber, active: bool, duration_frames: u32 }
+    SecondaryMixStartTBar { number: WireMixNumber, kind: AutoTransitionKind }
+    SecondaryMixSetTBarPosition { number: WireMixNumber, position: ManualTransitionPosition }
+    SecondaryMixCommitTBar { number: WireMixNumber }
+    SecondaryMixCancelTBar { number: WireMixNumber }
+    SetMixOverlay { targets: Vec<WireMixNumber>, channel: WireOverlayChannelId, source: Option<WireSecondaryMixSource>, duration_frames: u32 }
+    MixStinger { targets: Vec<WireMixNumber>, slot: WireStingerSlotId, duration_frames: u32 }
+    Stinger { slot: WireStingerSlotId, duration_frames: u32 }
+    ConfigureStinger { slot: WireStingerSlotId, media_input: WireInputId, preload: bool, cut_point_frames: u32,
+        audio_policy: StingerAudioPolicy, missing_media_fallback: StingerMissingMediaFallback }
+    RemoveStinger { slot: WireStingerSlotId }
+}
+
+pub fn BankCommand.token(cmd: BankCommand) -> str {
+    match cmd {
+        .SetSecondaryMix { .. } => "secondary_mix_set",
+        .ClearSecondaryMix { .. } => "secondary_mix_clear",
+        .SecondaryMixSelectPreview { .. } => "secondary_mix_preview",
+        .SecondaryMixCut { .. } => "secondary_mix_cut",
+        .SecondaryMixCutTo { .. } => "secondary_mix_cut_to",
+        .SecondaryMixTransition { .. } => "secondary_mix_transition",
+        .SecondaryMixTransitionTo { .. } => "secondary_mix_transition_to",
+        .SecondaryMixFadeToBlack { .. } => "secondary_mix_fade_to_black",
+        .SecondaryMixStartTBar { .. } => "secondary_mix_tbar_start",
+        .SecondaryMixSetTBarPosition { .. } => "secondary_mix_tbar_position",
+        .SecondaryMixCommitTBar { .. } => "secondary_mix_tbar_commit",
+        .SecondaryMixCancelTBar { .. } => "secondary_mix_tbar_cancel",
+        .SetMixOverlay { .. } => "mix_overlay_set",
+        .MixStinger { .. } => "mix_stinger",
+        .Stinger { .. } => "stinger",
+        .ConfigureStinger { .. } => "stinger_configure",
+        .RemoveStinger { .. } => "stinger_remove",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum BankAction { Edit, Preview, Cut, Transition, FadeToBlack, OverlayOn, OverlayOff }
+
+pub fn BankCommand.action(cmd: BankCommand) -> BankAction {
+    match cmd {
+        .SetSecondaryMix { .. } | .ClearSecondaryMix { .. } | .ConfigureStinger { .. } | .RemoveStinger { .. } => .Edit,
+        .SecondaryMixSelectPreview { .. } => .Preview,
+        .SecondaryMixCut { .. } | .SecondaryMixCutTo { .. } => .Cut,
+        .SecondaryMixFadeToBlack { .. } => .FadeToBlack,
+        .SecondaryMixTransition { .. } | .SecondaryMixTransitionTo { .. } | .SecondaryMixStartTBar { .. }
+        | .SecondaryMixSetTBarPosition { .. } | .SecondaryMixCommitTBar { .. } | .SecondaryMixCancelTBar { .. }
+        | .Stinger { .. } | .MixStinger { .. } => .Transition,
+        .SetMixOverlay { source, .. } => if source.is_some() { .OverlayOn } else { .OverlayOff },
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct WireMixOverlay {
+    pub channel: WireOverlayChannelId
+    pub source: WireSecondaryMixSource
+    pub opacity: u8
+    pub target_active: bool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerAudioPolicy { Muted, StingerOnly, MixWithProgram }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerMissingMediaFallback { Cut, Fade, KeepProgram }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StingerReadiness { NotRequested, Ready, Missing }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct StingerStatus {
+    pub slot: WireStingerSlotId
+    pub media_input: WireInputId
+    pub preload: bool
+    pub cut_point_frames: u32
+    pub audio_policy: StingerAudioPolicy
+    pub missing_media_fallback: StingerMissingMediaFallback
+    pub readiness: StingerReadiness
+}
+
+/// One lossy, complete frame sample. A late sample from before an edit or
+/// from another engine must never put the old routes back on a console.
+@derive(Eq, Show, std.Json)
+pub struct MixStatusMessage {
+    pub server: ServerIdentity
+    pub revision: u64
+    pub frame: u64
+    pub states: Vec<WireSecondaryMixState>
+    pub stingers: Vec<StingerStatus>
+}
+
+priv fn bad_bank() -> WireError {
+    .InvalidField { field: "secondary_mixes", value: "invalid mix number, source, graph or transition" }
+}
+
+pub fn WireMixNumber.is_secondary(n: WireMixNumber) -> bool {
+    n.number >= 2 && n.number <= MAX_WIRE_MIX_NUMBER
+}
+
+pub fn WireSecondaryMixSource.valid_for(s: WireSecondaryMixSource, owner: WireMixNumber) -> bool {
+    match s {
+        .Input(id) => id.value > 0,
+        .Mix(n) => !owner.is_main() && owner != n && WireMixNumber.new(n.number).is_some(),
+    }
+}
+
+pub fn WireSecondaryMixConfig.is_valid(c: WireSecondaryMixConfig) -> bool {
+    if !c.number.is_secondary() || c.name.trim().is_empty() || c.name.len() > 128 ||
+        !c.is_consistent() || !c.program.valid_for(c.number) { return false }
+    for ch in c.name.chars() { if ch < 32 || ch == 127 { return false } }
+    if c.preview is .Some(p) && !p.valid_for(c.number) { return false }
+    true
+}
+
+priv fn bank_duration(n: u32) -> bool { n > 0 && n <= 3600 }
+
+priv fn valid_targets(targets: [WireMixNumber], source: Option<WireSecondaryMixSource>) -> bool {
+    if targets.is_empty() || targets.len() > 16 { return false }
+    let used = [false; 17]
+    for n in targets {
+        if WireMixNumber.new(n.number).is_none() || used[n.number.to_u64()] { return false }
+        if source is .Some(s) && !s.valid_for(n) { return false }
+        used[n.number.to_u64()] = true
+    }
+    true
+}
+
+pub fn BankCommand.validate(cmd: BankCommand) fails { WireError } {
+    let valid = match cmd {
+        .SetSecondaryMix { number, config } => number == config.number && config.is_valid(),
+        .ClearSecondaryMix { number } | .SecondaryMixCut { number } | .SecondaryMixStartTBar { number, .. }
+        | .SecondaryMixCommitTBar { number } | .SecondaryMixCancelTBar { number } => number.is_secondary(),
+        .SecondaryMixSelectPreview { number, source } | .SecondaryMixCutTo { number, source } =>
+            number.is_secondary() && source.valid_for(number),
+        .SecondaryMixTransitionTo { number, source, duration_frames, .. } =>
+            number.is_secondary() && source.valid_for(number) && bank_duration(duration_frames),
+        .SecondaryMixTransition { number, duration_frames, .. } | .SecondaryMixFadeToBlack { number, duration_frames, .. } =>
+            number.is_secondary() && bank_duration(duration_frames),
+        .SecondaryMixSetTBarPosition { number, position } => number.is_secondary() && position.basis_points <= 10_000,
+        .SetMixOverlay { targets, channel, source, duration_frames } =>
+            valid_targets(targets, source) && WireOverlayChannelId.new(channel.number).is_some() && duration_frames <= 3600,
+        .MixStinger { targets, slot, duration_frames } => valid_targets(targets, .None) &&
+            WireStingerSlotId.new(slot.number).is_some() && bank_duration(duration_frames),
+        .Stinger { slot, duration_frames } => WireStingerSlotId.new(slot.number).is_some() && bank_duration(duration_frames),
+        .ConfigureStinger { slot, media_input, cut_point_frames, .. } =>
+            WireStingerSlotId.new(slot.number).is_some() && media_input.value != 0 && cut_point_frames <= 3600,
+        .RemoveStinger { slot } => WireStingerSlotId.new(slot.number).is_some(),
+    }
+    if !valid { fail bad_bank() }
+}
+
+// Resolve dependencies in at most fifteen passes. Saved and live routes
+// are distinct graphs: joining their edges would reject legal live takes.
+priv fn dep(s: Option<WireSecondaryMixSource>) -> u32 {
+    if s is .Some(.Mix(n)) { 1u32 << n.number.to_u32() } else { 0 }
+}
+
+priv fn validate_dependencies(edges: [u32], present: u32) fails { WireError } {
+    let ready = 2u32
+    for _ in 0..MAX_WIRE_SECONDARY_MIXES {
+        if ready == present { return }
+        let prior = ready
+        for i in 2..=16 {
+            let bit = 1u32 << i.to_u32()
+            if present & bit != 0 && edges[i] & ready == edges[i] { ready |= bit }
+        }
+        if ready == prior { fail bad_bank() }
+    }
+    if present != ready { fail bad_bank() }
+}
+
+pub fn mix_numbers(configs: [WireSecondaryMixConfig]) -> Vec<u8> {
+    let numbers: Vec<u8> = [1]
+    for c in configs { numbers.push(c.number.number) }
+    move numbers
+}
+
+pub fn validate_secondary_configs(configs: [WireSecondaryMixConfig]) fails { WireError } {
+    if configs.len() > MAX_WIRE_SECONDARY_MIXES { fail bad_bank() }
+    let edges = [0u32; 17]
+    let present = 2u32
+    let last = 1u8
+    for c in configs {
+        let n = c.number.number
+        if !c.is_valid() || n <= last { fail bad_bank() }
+        last = n
+        edges[n.to_u64()] = dep(.Some(c.program)) | dep(c.preview)
+        present |= 1u32 << n.to_u32()
+    }
+    validate_dependencies(edges, present)?
+}
+
+pub fn edited_secondary_mixes(configs: [WireSecondaryMixConfig], number: WireMixNumber,
+    config: Option<WireSecondaryMixConfig>) -> Vec<WireSecondaryMixConfig> fails { WireError } {
+    if configs.len() > MAX_WIRE_SECONDARY_MIXES || !number.is_secondary() ||
+        (config is .Some(c) && c.number != number) { fail bad_bank() }
+    let next: Vec<WireSecondaryMixConfig> = []
+    for i in 2..=16 {
+        if i == number.number.to_u64() {
+            if config is .Some(c) { next.push(c.clone()) }
+        } else {
+            for c in configs { if c.number.number.to_u64() == i { next.push(c.clone()) } }
+        }
+    }
+    validate_secondary_configs(next)?
+    move next
+}
+
+priv fn validate_states(states: [WireSecondaryMixState]) fails { WireError } {
+    if states.len() > MAX_WIRE_SECONDARY_MIXES { fail bad_bank() }
+    let edges = [0u32; 17]
+    let present = 2u32
+    let last = 1u8
+    for s in states {
+        let n = s.number.number
+        if !s.number.is_secondary() || n <= last || s.overlays.len() > 8 ||
+            s.program.is_none() || s.program == s.preview || s.denominator == 0 ||
+            s.numerator > s.denominator { fail bad_bank() }
+        last = n
+        if s.kind is .Some(kind) {
+            if s.destination.is_none() { fail bad_bank() }
+            if s.manual {
+                if s.denominator != 10000 || s.destination != s.preview || kind is .Stinger { .. } { fail bad_bank() }
+            } else {
+                if !bank_duration(s.denominator) { fail bad_bank() }
+                if kind is .Stinger { slot, duration_frames } {
+                    if s.preview.is_none() || WireStingerSlotId.new(slot.number).is_none() || duration_frames != s.denominator ||
+                        (s.destination != s.preview && s.destination != s.program) { fail bad_bank() }
+                } else if s.destination == s.program || (s.preview.is_some() && s.destination != s.preview) { fail bad_bank() }
+            }
+        } else if s.manual || s.destination.is_some() || s.numerator != 0 || s.denominator != 1 { fail bad_bank() }
+        let refs = 0u32
+        for source in [s.program, s.preview, s.destination] {
+            if source is .Some(r) && !r.valid_for(s.number) { fail bad_bank() }
+            refs |= dep(source)
+        }
+        let previous = 0u8
+        for k in s.overlays {
+            if k.channel.number <= previous || k.channel.number > 8 || !k.source.valid_for(s.number) { fail bad_bank() }
+            previous = k.channel.number
+            refs |= dep(.Some(k.source))
+        }
+        edges[n.to_u64()] = refs
+        present |= 1u32 << n.to_u32()
+    }
+    validate_dependencies(edges, present)?
+}
+
+priv fn validate_stinger_list(slots: [StingerStatus]) fails { WireError } {
+    let previous = 0u8
+    for row in slots {
+        if row.slot.number <= previous || row.slot.number > 8 || row.media_input.value == 0 {
+            fail WireError.InvalidField { field: "stingers", value: "invalid slot or media input" }
+        }
+        previous = row.slot.number
+    }
+}
+
+pub fn MixStatusMessage.validate(m: MixStatusMessage) fails { WireError } {
+    validate_states(m.states)?
+    validate_stinger_refs(m.states, m.stingers)?
+}
+
+priv fn validate_stinger_refs(states: [WireSecondaryMixState], slots: [StingerStatus]) fails { WireError } {
+    validate_stinger_list(slots)?
+    for s in states {
+        if s.kind is .Some(.Stinger { slot, duration_frames }) {
+            let found = false
+            for row in slots {
+                if row.slot == slot && row.cut_point_frames <= duration_frames { found = true }
+            }
+            if !found { fail bad_bank() }
+        }
+    }
+}
+
+/// Only readiness can change outside a durable Stinger configuration edit.
+pub fn MixStatusMessage.same_slots(m: MixStatusMessage, prior: [StingerStatus]) -> bool {
+    if m.stingers.len() != prior.len() { return false }
+    for i in 0..prior.len() {
+        let expected = prior[i]
+        expected.readiness = m.stingers[i].readiness
+        if expected != m.stingers[i] { return false }
+    }
+    true
+}
+
+pub fn validate_bank_event(payload: EventPayload) fails { WireError } {
+    match payload {
+        .SecondaryMixChanged { number, config, states } => {
+            if !number.is_secondary() || (config is .Some(c) && (!c.is_valid() || c.number != number)) { fail bad_bank() }
+            validate_states(states)?
+            if config.is_some() != (states.any { s => s.number == number }) { fail bad_bank() }
+        }
+        .SecondaryMixLive { states } => validate_states(states)?,
+        .StingerSlotsChanged { stingers, states } => {
+            validate_states(states)?
+            validate_stinger_refs(states, stingers)?
+        }
+        _ => (),
+    }
+}
+
+priv fn known_source(s: Option<WireSecondaryMixSource>, inputs: [WireInputId]) -> bool {
+    if s is .Some(.Input(id)) {
+        for candidate in inputs { if candidate == id { return true } }
+        return false
+    }
+    true
+}
+
+/// Validate all references before installing an edit, including the
+/// destination of a direct transition and a key fading out on the last tick.
+pub fn validate_bank_projection(configs: [WireSecondaryMixConfig], states: [WireSecondaryMixState],
+    slots: [StingerStatus], inputs: [WireInputId]) fails { WireError } {
+    validate_secondary_configs(configs)?
+    validate_states(states)?
+    validate_stinger_refs(states, slots)?
+    if configs.len() != states.len() { fail bad_bank() }
+    for i in 0..configs.len() {
+        let c = configs[i]
+        let s = states[i]
+        if c.number != s.number || c.preview.is_some() != s.preview.is_some() { fail bad_bank() }
+        for source in [Option.Some(c.program), c.preview, s.program, s.preview, s.destination] {
+            if !known_source(source, inputs) { fail bad_bank() }
+        }
+        for k in s.overlays { if !known_source(.Some(k.source), inputs) { fail bad_bank() } }
+    }
+    for slot in slots { if !known_source(.Some(.Input(slot.media_input)), inputs) { fail bad_bank() } }
+}
+
+pub fn validate_multiview_mixes(grids: [WireMultiviewSlot], numbers: [u8]) fails { WireError } {
+    for grid in grids {
+        for source in grid.definition.sources {
+            if source is .Mix(n) && !(numbers.any { number => number == n }) { fail bad_bank() }
+        }
+    }
+}
+
+pub fn SnapshotMessage.validate_banks(msg: SnapshotMessage) fails { WireError } {
+    if msg.inputs.len() > MAX_LIST_ITEMS || msg.secondary_mixes.len() > MAX_WIRE_SECONDARY_MIXES ||
+        msg.mix_numbers != mix_numbers(msg.secondary_mixes) { fail bad_bank() }
+    validate_multiview_mixes(msg.multiviews, msg.mix_numbers)?
+    validate_bank_projection(msg.secondary_mixes, msg.secondary_mix_states, msg.stingers, msg.inputs.map { i => i.input })?
+}

@@ -702,12 +702,16 @@ pub struct SnapshotMessage {
     pub display_output_status: Vec<DisplaySignalStatus> = [],
     pub audio_buses: Vec<AudioBusEntry> = [],
     pub mix_numbers: Vec<u8> = [1],
+    pub secondary_mixes: Vec<WireSecondaryMixConfig> = [],
+    pub secondary_mix_states: Vec<WireSecondaryMixState> = [],
+    pub stingers: Vec<StingerStatus> = [],
 }
 
 pub fn SnapshotMessage.validate(msg: SnapshotMessage) -> () fails { WireError } {
     validate_live_lan(msg.live_lan.source, msg.live_lan.max_viewers)?
     validate_multiview_slots(msg.multiviews)?
     msg.validate_routes()?
+    msg.validate_banks()?
     msg.validate_displays()?
     if msg.transition_elapsed_frames > msg.transition_duration_frames {
         fail WireError.InvalidField { field: "transition_elapsed_frames", value: "past end" }
@@ -832,6 +836,7 @@ pub fn RevisionDelta.validate(delta: RevisionDelta) -> () fails { WireError } {
     }
     for i in 0..delta.events.len() {
         let event = delta.events[i]
+        validate_bank_event(event.payload)?
         if event.payload is .LogicalOutputChanged { slots } { validate_logical_outputs(slots)? }
         if event.payload is .DisplayOutputChanged { slots } { validate_display_routes(slots)? }
         if event.cursor.revision != delta.from_revision + 1 + i {
@@ -1071,6 +1076,7 @@ pub enum CommandPayload {
     ConfigureMedia { input: WireInputId, patch: MediaSettingsPatch }
     LiveLanSet { settings: LiveLanSettings }
     MultiviewSet { slot: u8, definition: Option<WireMultiviewDefinition> }
+    Bank { operation: BankCommand }
     SetLogicalOutput { config: WireLogicalOutputConfig }
     ClearLogicalOutput { slot: WireLogicalOutputSlot }
     SetDisplayOutput { slot: DisplayOutputSlot, config: DisplayOutputConfig }
@@ -1107,6 +1113,7 @@ pub fn CommandPayload.token(payload: CommandPayload) -> str {
         .ConfigureMedia { .. } => "media_configure",
         .LiveLanSet { .. } => "live_lan_set",
         .MultiviewSet { .. } => "multiview_set",
+        .Bank { operation } => operation.token(),
         .SetLogicalOutput { .. } => "set_logical_output",
         .ClearLogicalOutput { .. } => "clear_logical_output",
         .SetDisplayOutput { .. } => "set_display_output",
@@ -1144,6 +1151,7 @@ pub fn CommandMessage.validate(command: CommandMessage) -> () fails { WireError 
         fail WireError.InvalidField { field: "idempotency_key", value: command.idempotency_key.clone() }
     }
     match command.payload {
+        .Bank { operation } => operation.validate()?,
         .Replay { operation } => if !operation.is_valid() {
             fail WireError.InvalidField { field: "replay", value: operation.token() }
         },
@@ -1290,6 +1298,9 @@ pub enum EventPayload {
     StreamChanged { target: WireStreamTargetId, desired_running: bool }
     LiveLanChanged { config: LiveLanEntry }
     MultiviewChanged { slots: Vec<WireMultiviewSlot> }
+    SecondaryMixChanged { number: WireMixNumber, config: Option<WireSecondaryMixConfig>, states: Vec<WireSecondaryMixState> }
+    SecondaryMixLive { states: Vec<WireSecondaryMixState> }
+    StingerSlotsChanged { stingers: Vec<StingerStatus>, states: Vec<WireSecondaryMixState> }
     LogicalOutputChanged { slots: Vec<WireLogicalOutputConfig> }
     DisplayOutputChanged { slots: Vec<DisplayRoute> }
     ReplayChanged { input: Option<WireInputId>, operation: str, frame: u64 }
@@ -1316,6 +1327,9 @@ pub fn EventPayload.kind(payload: EventPayload) -> str {
         .StreamChanged { .. } => "stream_changed",
         .LiveLanChanged { .. } => "live_lan_changed",
         .MultiviewChanged { .. } => "multiview_changed",
+        .SecondaryMixChanged { .. } => "secondary_mix_changed",
+        .SecondaryMixLive { .. } => "secondary_mix_live",
+        .StingerSlotsChanged { .. } => "stinger_slots_changed",
         .LogicalOutputChanged { .. } => "logical_output_changed",
         .DisplayOutputChanged { .. } => "display_output_changed",
         .ReplayChanged { .. } => "replay_changed",
@@ -1363,6 +1377,12 @@ pub fn DurableEventBatch.validate(batch: DurableEventBatch) -> () fails { WireEr
     for i in 0..batch.events.len() {
         if batch.events[i].sequence.to_u64() != i {
             fail WireError.InvalidField { field: "events", value: "event sequences must be contiguous from zero" }
+        }
+        let kind = batch.events[i].event_type
+        if kind == "secondary_mix_changed" || kind == "secondary_mix_live" || kind == "stinger_slots_changed" {
+            let .Ok(payload) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else { fail bad_bank() }
+            if payload.kind() != kind { fail bad_bank() }
+            validate_bank_event(payload)?
         }
         if batch.events[i].event_type == "logical_output_changed" {
             let .Ok(.LogicalOutputChanged { slots }) = (try std.json.decode<EventPayload>(batch.events[i].payload)) else {
@@ -1706,6 +1726,7 @@ pub enum ServerMessage {
     AudioOutputDevices(AudioOutputDevicesMessage)
     DisplayInventory(DisplayInventoryMessage)
     DisplayOutputStatus(DisplayStatusMessage)
+    SecondaryMixStatus(MixStatusMessage)
     ScreenCaptureTargets(ScreenCaptureTargetsMessage)
     WebAccess(WebAccessMessage)
     MultiviewResponse(MultiviewResponse)

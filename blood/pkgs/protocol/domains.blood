@@ -2078,13 +2078,19 @@ pub fn WireSecondaryMixConfig.is_consistent(config: WireSecondaryMixConfig) -> b
     }
 }
 
-@derive(Copy, Eq, Hash, Show, std.Json)
+@derive(Eq, Show, std.Json)
 pub struct WireSecondaryMixState {
     pub number: WireMixNumber,
     pub program: Option<WireSecondaryMixSource>,
     pub preview: Option<WireSecondaryMixSource>,
-    pub numerator: u32,
-    pub denominator: u32,
+    pub numerator: u32 = 0,
+    pub denominator: u32 = 1,
+    pub kind: Option<ManualTransitionKind> = .None,
+    pub manual: bool = false,
+    /// An output-only direct transition has a destination but no Preview bus.
+    pub destination: Option<WireSecondaryMixSource> = .None,
+    pub fade_to_black: FadeToBlackState = FadeToBlackState { target_active: false, position: FadeToBlackPosition.live() },
+    pub overlays: Vec<WireMixOverlay> = [],
 }
 
 pub const MAX_WIRE_LOGICAL_OUTPUTS: u64 = 4

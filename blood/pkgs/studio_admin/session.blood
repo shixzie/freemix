@@ -28,6 +28,7 @@ pub enum OutputAction {
     /// editor must submit against the revision it inspected, even on reconnect.
     Display { slot: freemix.protocol.DisplayOutputSlot, config: Option<freemix.protocol.DisplayOutputConfig>, revision: u64 }
     Route { slot: freemix.protocol.WireLogicalOutputSlot, config: Option<freemix.protocol.WireLogicalOutputConfig>, revision: u64 }
+    Bank { operation: freemix.protocol.BankCommand, revision: u64 }
     Undo
     Redo
 }
@@ -101,6 +102,10 @@ pub struct OutputView {
     pub outputs: Vec<OutputChoice> = []
     pub audio_buses: Vec<OutputChoice> = []
     pub mix_numbers: Vec<u8> = []
+    pub secondary_mixes: Vec<freemix.protocol.WireSecondaryMixConfig> = []
+    pub secondary_mix_states: Vec<freemix.protocol.WireSecondaryMixState> = []
+    pub stingers: Vec<freemix.protocol.StingerStatus> = []
+    pub mix_frame: u64 = 0
     pub routes: Vec<freemix.protocol.WireLogicalOutputConfig> = []
     pub displays: Vec<freemix.protocol.DisplayRoute> = []
     pub signals: Vec<freemix.protocol.DisplaySignalStatus> = []
@@ -179,6 +184,8 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
         outputs: m.outputs.map { row => OutputChoice { id: row.output.value, name: row.name.clone() } },
         audio_buses: m.audio_buses.map { row => OutputChoice { id: row.id.value, name: row.name.clone() } },
         mix_numbers: m.mix_numbers.clone(), routes: m.logical_outputs.clone(),
+        secondary_mixes: m.secondary_mixes.clone(), secondary_mix_states: m.secondary_mix_states.clone(),
+        stingers: m.stingers.clone(), mix_frame: m.mix_frame,
         displays: m.display_outputs.clone(), signals: m.display_output_status.clone(), can_inspect: can_inspect(s),
         inputs: m.inputs.map { row => OutputChoice { id: row.input.value, name: row.name.clone() } },
         multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,
@@ -330,6 +337,9 @@ priv fn accept(mut s: OutputSession, line: str, now_ms: u64) needs { freemix.cli
             .MultiviewFrame(part) => take_part(mut s, part, now_ms),
             .LiveLanStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .LiveLanStatus(status), now_ms).model,
             .DisplayOutputStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .DisplayOutputStatus(status), now_ms).model,
+            .SecondaryMixStatus(status) => if s.server == .Some(status.server.clone()) {
+                s.model = freemix.ui.apply_server_message(s.model, .SecondaryMixStatus(status), now_ms).model
+            },
             .StreamStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .StreamStatus(status), now_ms).model,
             .RecorderStatus(status) => s.model = freemix.ui.apply_server_message(s.model, .RecorderStatus(status), now_ms).model,
             _ => (),
@@ -344,8 +354,8 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
     let same = old.has_view && old.engine == .Some(snapshot.engine.clone())
     let m = freemix.ui.apply_server_message(s.model, .Snapshot(snapshot.clone()), now_ms).model
     m = freemix.ui.update(m, .ConnectionChanged { status: .Ready, reconnect: .None, error: .None }).model
-    // This surface does not switch, and batches do not report realized buses.
-    // Without this, one take would block the output controls until a resync.
+    // These surfaces have no Main transport controls. An in-flight Main
+    // take must not block independent output and secondary mix commands.
     m.realized_program = m.program
     m.realized_preview = m.preview
     m.desired_manual_transition = .Inactive
@@ -383,24 +393,34 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
         s.resync = true
         return
     }
+    // Stage the inspected view. Even a structurally valid update can name an
+    // input missing from this session's roster. No prefix may reach the desk.
+    let next = s.model.clone()
     for event in batch.events {
         if is_live_event(event.event_type) { continue }
         if (try std.json.decode<freemix.protocol.EventPayload>(event.payload)) is .Ok(payload) {
-            let live = payload is .RecordingChanged { .. } || payload is .StreamChanged { .. }
+            if event.event_type != payload.kind() { s.resync = true; return }
+            let live = payload is .RecordingChanged { .. } || payload is .StreamChanged { .. } || payload is .SecondaryMixLive { .. }
             if live || payload is .LiveLanChanged { .. } || payload is .MultiviewChanged { .. }
-                || payload is .LogicalOutputChanged { .. } || payload is .DisplayOutputChanged { .. } {
-                s.model = freemix.ui.apply_server_message(s.model, .Event(freemix.protocol.EventMessage {
+                || payload is .LogicalOutputChanged { .. } || payload is .DisplayOutputChanged { .. }
+                || payload is .SecondaryMixChanged { .. } || payload is .StingerSlotsChanged { .. } {
+                // All members of the batch share one transition in revision.
+                next.revision = s.model.revision
+                let applied = freemix.ui.apply_server_message(next, .Event(freemix.protocol.EventMessage {
                     cursor: freemix.protocol.EventCursor { engine: batch.cursor.server.engine_identity(), revision },
                     payload, edit_history: s.model.edit_history,
-                }), now_ms).model
+                }), now_ms)
+                if !applied.handled { s.resync = true; return }
+                next = move applied.model
             }
             if live { continue }
         }
         s.resync = true
     }
-    let (tracker, _) = freemix.ui.CommandTracker.reconcile_revision(s.model.tracker, revision)
-    s.model.tracker = move tracker
-    s.model.revision = revision
+    let (tracker, _) = freemix.ui.CommandTracker.reconcile_revision(next.tracker, revision)
+    next.tracker = move tracker
+    next.revision = revision
+    s.model = move next
 }
 
 priv fn receipt(mut s: OutputSession, result: freemix.protocol.CommandResult) {
@@ -436,6 +456,7 @@ priv fn label_of(action: OutputAction) -> str {
         .Point { target, .. } => "Preview from multiview ${target.slot}",
         .Display { slot, config, .. } => if config is .Some(_) { "Save display ${slot.number()}" } else { "Clear display ${slot.number()}" },
         .Route { slot, config, .. } => if config is .Some(_) { "Save route ${slot.number}" } else { "Clear route ${slot.number}" },
+        .Bank { operation, .. } => operation.token().replace("_", " "),
         .Undo => "Undo",
         .Redo => "Redo",
     }
@@ -461,7 +482,7 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
     if action is .Grid { slot, definition, base } { return send_grid(mut s, label, slot, definition, base, now_ms) }
     if action is .Point { target, x, y, grid } { return send_point(mut s, label, target, x, y, grid, now_ms) }
     let base_revision: Option<u64> = match action {
-        .Display { revision, .. } | .Route { revision, .. } => .Some(revision),
+        .Display { revision, .. } | .Route { revision, .. } | .Bank { revision, .. } => .Some(revision),
         _ => .None,
     }
     if base_revision is .Some(revision) {
@@ -491,6 +512,10 @@ pub fn OutputSession.act(mut s: OutputSession, action: OutputAction, now_ms: u64
         .Route { slot, config, .. } => {
             guarded = true
             .ConfigureLogicalOutput { slot, config: config.clone() }
+        }
+        .Bank { operation, .. } => {
+            guarded = true
+            .Bank(operation.clone())
         }
         .Grid { .. } | .Point { .. } => return false,
     }

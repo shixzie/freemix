@@ -195,6 +195,20 @@ pub fn Replica.apply_runtime_realization(
     }
 }
 
+pub fn Replica.apply_mix_status(mut replica: Replica, report: freemix.protocol.MixStatusMessage) -> bool {
+    if replica.server != .Some(report.server.clone()) || report.revision != replica.revision { return false }
+    let .Some(snapshot) = replica.snapshot else { return false }
+    if report.frame <= snapshot.frame || !report.same_slots(snapshot.stingers) ||
+        (try freemix.protocol.validate_bank_projection(snapshot.secondary_mixes, report.states, report.stingers,
+            snapshot.inputs.map { i => i.input })).is_err() { return false }
+    let updated = snapshot.clone()
+    updated.frame = report.frame
+    updated.secondary_mix_states = report.states.clone()
+    updated.stingers = report.stingers.clone()
+    replica.snapshot = .Some(move updated)
+    true
+}
+
 /// Applies exactly the next contiguous durable event. Stale events, engine
 /// mismatches, forward gaps, and invalid payload mutations fail without
 /// changing the replica.
@@ -335,7 +349,7 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 }
             }
             snapshot.input_video_delays = delays
-            if (try snapshot.validate_routes()).is_err() {
+            if (try snapshot.validate_routes()).is_err() || (try snapshot.validate_banks()).is_err() {
                 fail ClientError.InvalidEvent { reason: "input still in use by an output" }
             }
             let _ = replica.input_audio.remove(input.value)
@@ -452,8 +466,27 @@ priv fn apply_payload(mut replica: Replica, mut snapshot: freemix.protocol.Snaps
                 fail ClientError.InvalidEvent { reason: "invalid logical output graph" }
             }
         }
+        .SecondaryMixChanged { number, config, states } => {
+            let .Ok(next) = (try freemix.protocol.edited_secondary_mixes(snapshot.secondary_mixes, number, config)) else {
+                fail ClientError.InvalidEvent { reason: "invalid secondary mix edit" }
+            }
+            snapshot.mix_numbers = freemix.protocol.mix_numbers(next)
+            snapshot.secondary_mixes = move next
+            snapshot.secondary_mix_states = states.clone()
+            if (try snapshot.validate_routes()).is_err() || (try snapshot.validate_banks()).is_err() {
+                fail ClientError.InvalidEvent { reason: "invalid secondary mix graph or output reference" }
+            }
+        }
+        .SecondaryMixLive { states } | .StingerSlotsChanged { states, .. } => {
+            if payload is .StingerSlotsChanged { stingers, .. } { snapshot.stingers = stingers.clone() }
+            snapshot.secondary_mix_states = states.clone()
+            if (try snapshot.validate_banks()).is_err() {
+                fail ClientError.InvalidEvent { reason: "invalid live bank graph" }
+            }
+        }
         .MultiviewChanged { slots } => {
-            if (try freemix.protocol.validate_multiview_slots(slots)).is_err() {
+            if (try freemix.protocol.validate_multiview_slots(slots)).is_err() ||
+                (try freemix.protocol.validate_multiview_mixes(slots, snapshot.mix_numbers)).is_err() {
                 fail ClientError.InvalidEvent { reason: "invalid multiview slots" }
             }
             snapshot.multiviews = slots.clone()
@@ -507,6 +540,7 @@ priv fn is_projection(kind: str) -> bool {
         | "desired_switcher" | "overlay_changed" | "audio_mixer_changed" | "output_renamed"
         | "recording_changed" | "stream_changed" | "live_lan_changed" | "multiview_changed"
         | "display_output_changed" | "logical_output_changed" | "replay_changed" | "reel_changed" | "reel_removed"
+        | "secondary_mix_changed" | "secondary_mix_live" | "stinger_slots_changed"
         | "paged_changed" | "media_changed" | "script_changed" | "script_removed" | "script_run_changed" => true,
         _ => false,
     }
