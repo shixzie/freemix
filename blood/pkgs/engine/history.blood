@@ -55,7 +55,7 @@ pub fn command_class(command: EngineCommand) -> EngineCommandClass {
         | .RemoveShortcut { .. }
         | .SetScript { .. }
         | .RemoveScript { .. } => .ProjectEdit,
-        .SetShowName { .. } | .ReplaceProject { .. } => .ProjectEdit,
+        .SetShowName { .. } | .ReplaceProject { .. } | .SetAuxBus { change: .Name { .. }, .. } => .ProjectEdit,
         _ => .LiveOperation,
     }
 }
@@ -201,6 +201,10 @@ pub fn inverse_for(show: ShowState, command: EngineCommand) -> Option<EngineComm
             }),
             .None => .None,
         },
+        .SetAuxBus { aux, change: .Name { .. } } => {
+            let old = show.aux_bus(aux)?
+            .Some(.SetAuxBus { aux, change: .Name { name: old.name.clone() } })
+        }
         .SetLiveLan { .. } => .Some(.SetLiveLan { config: show.live_lan.clone() }),
         .SetSecondaryMix { number, .. } => .Some(.SetSecondaryMix { number, config: configured_mix(show, number) }),
         .SetLogicalOutput { slot, .. } | .DisableLogicalOutput { slot }

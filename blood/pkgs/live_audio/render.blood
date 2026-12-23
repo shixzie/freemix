@@ -181,8 +181,7 @@ priv fn render_sources(mut a: LiveAudio, show: freemix.engine.ShowState, sources
     let indices = check_sources(a, sources)?
     a.bank.cues = clip_cues(a, show, tracks, n, generated)?
     let solo = sync_controls(mut a, show)?
-    let gains = a.gains
-    gains[0] = if show.master_muted { 0.0 } else { freemix.audio.db_to_linear(show.master_gain_millidb) }
+    let gains = bus_gains(show)
     for mix in mut a.mixes {
         for i in 0..n * 8 { mix.samples[i] = 0.0 }
     }

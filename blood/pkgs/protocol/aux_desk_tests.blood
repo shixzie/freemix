@@ -1,0 +1,48 @@
+namespace freemix.protocol
+
+priv fn ax_rows() -> Vec<MixerAuxState> {
+    let out: Vec<MixerAuxState> = []
+    for i in 1..=7 { out.push(MixerAuxState { aux: i.to_u8(), name: "Bus ${i}", gain_millidb: 0, muted: false }) }
+    out
+}
+
+priv fn ax_message(revision: u64, rows: Vec<MixerAuxState>) -> MixerDeskMessage {
+    let msg = mx_message(revision, mx_page(0, [1, 2, 3]))
+    msg.auxiliary = rows.clone()
+    msg
+}
+
+test "aux desk: commands round trip, and only a rename edits the project" {
+    let commands: Vec<MixerCommand> = [.Aux { aux: 1, change: .Gain { gain_millidb: 12_000 } }, .Aux { aux: 7, change: .Mute { muted: true } },
+        .Aux { aux: 2, change: .Name { name: "Escenario" } }]
+    let tokens = ["mixer_aux_gain", "mixer_aux_mute", "mixer_aux_name"]
+    for i in 0..commands.len() {
+        let cmd = commands[i]
+        assert mx_ok(cmd) && cmd.token() == tokens[i] && cmd.edits_project() == (i == 2)
+        assert (try std.json.decode<MixerCommand>(std.json.encode(cmd))) == .Ok(cmd.clone())
+    }
+    assert !mx_ok(.Aux { aux: 0, change: .Mute { muted: true } }) && !mx_ok(.Aux { aux: 8, change: .Mute { muted: true } })
+    assert !mx_ok(.Aux { aux: 1, change: .Gain { gain_millidb: 12_001 } }) && !mx_ok(.Aux { aux: 1, change: .Name { name: " " } })
+    assert !mx_ok(.Aux { aux: 1, change: .Name { name: "123456789012345678901234567890123" } })
+    assert !MixerCommand.ClearSolo.edits_project()
+}
+
+test "aux desk: a view keeps the aux buses current, and an answer without them still decodes" {
+    let view = MixerDeskView.new(mx_server(), 5)
+    assert view.install(ax_message(5, ax_rows()))? && view.install(mx_message(5, mx_buses()))?
+    // The second page came from a server that leaves them out.
+    assert view.is_complete() && view.auxiliary.is_empty()
+    view = MixerDeskView.new(mx_server(), 5)
+    assert view.install(ax_message(5, ax_rows()))?
+    let louder = MixerAuxState { aux: 4, name: "Stage", gain_millidb: 3_000, muted: true }
+    assert view.observe(mx_server(), 6, [.Aux { state: louder.clone() }])?
+    assert view.auxiliary.len() == 7 && view.auxiliary[3] == louder && view.auxiliary[2] == ax_rows()[2]
+    assert view.observe(mx_server(), 8, [])? && view.auxiliary.is_empty()
+    let text = std.json.encode(mx_message(5, mx_buses()))
+    assert std.json.decode<MixerDeskMessage>(text.replace("\"auxiliary\":[],", ""))?.auxiliary.is_empty()
+    let short = ax_rows()
+    short.truncate(6)
+    let swapped = ax_rows()
+    swapped.swap(0, 1)
+    for rows in [short, swapped].to_vec() { assert (try ax_message(5, rows).validate()).is_err() }
+}

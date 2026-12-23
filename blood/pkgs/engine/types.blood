@@ -645,6 +645,8 @@ pub enum EngineCommand {
     ConfigureStripDsp { input: freemix.types.InputId, dsp: EngineStripDsp }
     SetBusGain { bus: freemix.types.BusId, gain_millidb: i64 }
     SetBusMute { bus: freemix.types.BusId, muted: bool }
+    /// Aux A to G is 1 through 7. Not a project bus.
+    SetAuxBus { aux: u8, change: AuxBusChange }
     SetMasterGain { gain_millidb: i64 }
     SetMasterMute { muted: bool }
 
@@ -731,7 +733,8 @@ pub enum EngineEvent {
     InputFrozenChanged { input: freemix.types.InputId, frozen: bool }
     LockChanged { scope: EditLockScope, locked: bool }
     StripChanged { input: freemix.types.InputId }
-    BusChanged { bus: freemix.types.BusId }
+    /// With `aux`, `bus` is an aux number, 1 through 7, not a project bus.
+    BusChanged { bus: freemix.types.BusId, aux: bool = false }
     MasterChanged
     /// `edit` is absent only for a whole-layer replacement.
     SceneLayerChanged {
@@ -835,6 +838,8 @@ pub struct ShowState {
     /// Configured home positions. Live takes never overwrite the saved buses.
     pub secondary_mixes: Vec<freemix.model.SecondaryMixConfig> = []
     pub buses: Vec<ShowBus>
+    /// Always seven, A first.
+    pub aux_buses: Vec<ShowAuxBus> = default_show_aux_buses()
     pub master_gain_millidb: i64
     pub master_muted: bool
     pub scenes: Vec<freemix.model.Scene>

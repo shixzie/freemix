@@ -1,0 +1,72 @@
+namespace freemix.engine
+
+// Auxiliary buses A to G. Unlike the project buses they are always there,
+// carry their own mix of strip sends, and are numbered 1 through 7.
+
+/// The live part of an aux bus. Its processing and outputs stay in the
+/// project and never enter the show state.
+@derive(Eq, Show)
+pub struct ShowAuxBus {
+    pub name: str
+    pub gain_millidb: i64 = 0
+    pub muted: bool = false
+}
+
+/// A name is wiring that others read; gain and mute are played live.
+@derive(Eq, Show)
+pub enum AuxBusChange {
+    Gain { gain_millidb: i64 }
+    Mute { muted: bool }
+    Name { name: str }
+}
+
+priv fn loaded_aux_buses(saved: freemix.model.AuxBuses) -> Vec<ShowAuxBus> {
+    let out: Vec<ShowAuxBus> = []
+    for row in saved.buses { out.push(ShowAuxBus { name: row.name.clone(), gain_millidb: row.gain, muted: row.muted }) }
+    move out
+}
+
+pub fn default_show_aux_buses() -> Vec<ShowAuxBus> { loaded_aux_buses(freemix.model.AuxBuses {}) }
+
+pub fn ShowState.aux_bus(show: ShowState, aux: u8) -> Option<ShowAuxBus> {
+    if aux < 1 { return .None }
+    show.aux_buses.get_cloned((aux - 1).to_u64())
+}
+
+/// The project's aux buses with the show's names, faders and mutes. The rest
+/// of each row, such as its processing and device, comes from `base`.
+pub fn saved_aux_buses(show: ShowState, base: freemix.model.AuxBuses) -> freemix.model.AuxBuses {
+    let out = base.clone()
+    for i in 0..std.num.min(out.buses.len(), show.aux_buses.len()) {
+        let row = show.aux_buses[i]
+        out.buses[i].name = row.name.clone()
+        out.buses[i].muted = row.muted
+        if freemix.model.check_input_gain_millidb(row.gain_millidb) is .Some(gain) { out.buses[i].gain = gain }
+    }
+    move out
+}
+
+priv fn change_aux_bus(mut show: ShowState, aux: u8, change: AuxBusChange) -> Result<(), freemix.command.Rejection> {
+    if aux < 1 || aux.to_u64() > show.aux_buses.len() {
+        return .Err(reject_invalid("aux", "out_of_range", "aux bus must be 1 through 7"))
+    }
+    let index = (aux - 1).to_u64()
+    match change {
+        .Gain { gain_millidb } => {
+            if gain_millidb < MIN_GAIN_MILLIDB || gain_millidb > MAX_GAIN_MILLIDB {
+                return .Err(reject_invalid("gain_millidb", "out_of_range", "aux bus gain is out of range"))
+            }
+            show.aux_buses[index].gain_millidb = gain_millidb
+        },
+        .Mute { muted } => show.aux_buses[index].muted = muted,
+        .Name { name } => {
+            // Every way to rename ends here, whatever class the command has.
+            if show.project_locked { return .Err(reject_project_locked()) }
+            if (try freemix.model.validate_aux_bus_name(name)).is_err() {
+                return .Err(reject_invalid("name", "invalid_name", "an aux bus name must have 1 to 32 bytes and no control characters"))
+            }
+            show.aux_buses[index].name = name.clone()
+        },
+    }
+    .Ok(())
+}

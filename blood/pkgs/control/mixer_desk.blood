@@ -16,11 +16,15 @@ priv fn mixer_refusal(code: freemix.protocol.RefusalCode, field: str, issue: str
     }
 }
 
-/// What a caller must be allowed to do. All of it is `ControlAudio`.
+/// What a caller must be allowed to do: `ControlAudio`, or `EditProject` to
+/// rename an aux bus.
 pub fn mixer_action(operation: freemix.protocol.MixerCommand) -> freemix.auth.Action {
     match operation {
-        .Strip { change: .Gain { .. }, .. } | .Bus { change: .Gain { .. }, .. } | .Master { change: .Gain { .. } } => .AudioGain,
-        .Strip { change: .Mute { .. }, .. } | .Bus { change: .Mute { .. }, .. } | .Master { change: .Mute { .. } } => .AudioMute,
+        .Aux { change: .Name { .. }, .. } => .EditProject,
+        .Strip { change: .Gain { .. }, .. } | .Bus { change: .Gain { .. }, .. } | .Master { change: .Gain { .. } }
+        | .Aux { change: .Gain { .. }, .. } => .AudioGain,
+        .Strip { change: .Mute { .. }, .. } | .Bus { change: .Mute { .. }, .. } | .Master { change: .Mute { .. } }
+        | .Aux { change: .Mute { .. }, .. } => .AudioMute,
         _ => .AudioMixer,
     }
 }
@@ -136,6 +140,11 @@ pub fn mixer_plan(operation: freemix.protocol.MixerCommand, show: freemix.engine
             .Gain { gain_millidb } => .SetMasterGain { gain_millidb: gain_millidb.to_i64() },
             .Mute { muted } => .SetMasterMute { muted },
         }] }),
+        .Aux { aux, change } => .Ok(ControlCommandPlan { commands: [.SetAuxBus { aux, change: match change {
+            .Gain { gain_millidb } => .Gain { gain_millidb: gain_millidb.to_i64() },
+            .Mute { muted } => .Mute { muted },
+            .Name { name } => .Name { name: name.clone() },
+        } }] }),
         .ClearSolo => {
             let commands: Vec<freemix.engine.EngineCommand> = []
             for row in show.inputs {
@@ -211,6 +220,23 @@ priv fn mixer_master(show: freemix.engine.ShowState) -> freemix.protocol.MixerMa
     }
 }
 
+priv fn mixer_aux(show: freemix.engine.ShowState, aux: u8) -> Option<freemix.protocol.MixerAuxState> {
+    let row = show.aux_bus(aux)?
+    let letter = if freemix.model.check_aux_bus_number(aux.to_u64()) is .Some(n) { freemix.model.aux_bus_letter(n) } else { "" }
+    .Some(freemix.protocol.MixerAuxState {
+        aux, name: title_label(row.name, "Bus ${letter}"), muted: row.muted,
+        gain_millidb: mixer_level(row.gain_millidb, freemix.protocol.MAX_MIXER_SEND_MILLIDB),
+    })
+}
+
+priv fn mixer_auxiliary(show: freemix.engine.ShowState) -> Vec<freemix.protocol.MixerAuxState> {
+    let out: Vec<freemix.protocol.MixerAuxState> = []
+    for aux in 1..=freemix.protocol.MIXER_AUX_SENDS.to_u64() {
+        if mixer_aux(show, aux.to_u8()) is .Some(state) { out.push(state) }
+    }
+    move out
+}
+
 /// One entry per event of a single revision, in order. `None` marks events
 /// that change no mixer control and those a later one supersedes. If the
 /// changes do not fit one batch together, the last is `Stale` and the others
@@ -220,6 +246,7 @@ pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<fre
     let out: Vec<Option<freemix.protocol.MixerChange>> = events.map { _ => .None }
     let inputs: Vec<freemix.types.InputId> = []
     let buses: Vec<freemix.types.BusId> = []
+    let auxiliary: Vec<freemix.types.BusId> = []
     let master = false
     let last: Option<u64> = .None
     let bytes: u64 = 0
@@ -233,7 +260,14 @@ pub fn mixer_changes_from_events(show: freemix.engine.ShowState, events: Vec<fre
                 let .Some(index) = show.input_index(input) else { continue }
                 .Strip { state: mixer_strip(show.inputs[index]) }
             },
-            .BusChanged { bus } => {
+            .BusChanged { bus, aux: true } => {
+                if auxiliary.contains(bus) { continue }
+                auxiliary.push(bus)
+                if bus.value > freemix.protocol.MIXER_AUX_SENDS.to_u64() { continue }
+                let .Some(state) = mixer_aux(show, bus.value.to_u8()) else { continue }
+                .Aux { state }
+            },
+            .BusChanged { bus, .. } => {
                 if buses.contains(bus) { continue }
                 buses.push(bus)
                 let .Some(index) = show.bus_index(bus) else { continue }
@@ -307,6 +341,7 @@ pub fn mixer_query_reply(show: freemix.engine.ShowState, server: freemix.protoco
         .Buses { offset } => bus_page(show, offset),
     }
     .Ok(freemix.protocol.MixerDeskMessage {
-        request_id: request.request_id.clone(), server: server.clone(), revision, master: mixer_master(show), reply,
+        request_id: request.request_id.clone(), server: server.clone(), revision, master: mixer_master(show),
+        auxiliary: mixer_auxiliary(show), reply,
     })
 }

@@ -35,6 +35,9 @@ pub struct MixerDeskMessage {
     pub revision: u64
     /// In every answer, so the Master fader never waits for other pages.
     pub master: MixerMasterState
+    /// Aux A to G in order, also in every answer. Empty only when the server
+    /// does not say.
+    pub auxiliary: Vec<MixerAuxState> = []
     pub reply: MixerReply
 }
 
@@ -52,6 +55,11 @@ priv fn check_mixer_page(field: str, offset: u32, total: u32, count: u64, maximu
 pub fn MixerDeskMessage.validate(msg: MixerDeskMessage) fails { WireError } {
     validate_request_id(msg.request_id)?
     msg.master.validate()?
+    if !msg.auxiliary.is_empty() && msg.auxiliary.len() != MIXER_AUX_SENDS.to_u64() { fail bad_mixer("auxiliary") }
+    for i in 0..msg.auxiliary.len() {
+        msg.auxiliary[i].validate()?
+        if msg.auxiliary[i].aux.to_u64() != i + 1 { fail bad_mixer("auxiliary") }
+    }
     match msg.reply {
         .Strips { offset, total, soloed, strips } => {
             check_mixer_page("strips", offset, total, strips.len(), MAX_MIXER_STRIPS)?
@@ -84,6 +92,8 @@ pub struct MixerDeskView {
     pub server: ServerIdentity
     pub revision: u64
     pub master: Option<MixerMasterState> = .None
+    /// Aux A to G in order once `master` is known.
+    pub auxiliary: Vec<MixerAuxState> = []
     pub strips: Vec<MixerStripState> = []
     pub buses: Vec<MixerBusState> = []
     priv strip_total: Option<u32> = .None
@@ -109,6 +119,7 @@ pub fn MixerDeskView.is_complete(view: MixerDeskView) -> bool { view.next_query(
 priv fn MixerDeskView.reset(mut view: MixerDeskView, revision: u64) {
     view.revision = revision
     view.master = .None
+    view.auxiliary = []
     view.strips = []
     view.buses = []
     view.strip_total = .None
@@ -167,6 +178,7 @@ pub fn MixerDeskView.observe(mut view: MixerDeskView, server: ServerIdentity, re
                 }
             },
             .Master { state } => if view.master.is_some() { view.master = .Some(state) },
+            .Aux { state } => for row in mut view.auxiliary { if row.aux == state.aux { row = state.clone() } },
             .Stale => {
                 view.reset(revision)
                 return true
@@ -203,5 +215,6 @@ pub fn MixerDeskView.install(mut view: MixerDeskView, message: MixerDeskMessage)
         },
     }
     view.master = .Some(message.master)
+    view.auxiliary = message.auxiliary.clone()
     true
 }

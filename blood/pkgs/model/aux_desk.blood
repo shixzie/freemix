@@ -1,0 +1,19 @@
+namespace freemix.model
+
+/// The limits of a saved aux bus name, plus no control characters: a new name
+/// must also fit a button. The bus keeps its letter whatever it is called.
+pub fn validate_aux_bus_name(name: str) -> () fails { ModelError } {
+    if name.trim().is_empty() { fail ModelError.EmptyName { what: "aux_buses.name" } }
+    if name.len() > MAX_AUDIO_LABEL_BYTES {
+        fail ModelError.NameTooLong { what: "aux_buses.name", bytes: name.len(), maximum: MAX_AUDIO_LABEL_BYTES }
+    }
+    for c in name.chars() { if c < 32 || c == 127 { fail ModelError.OutOfRange { field: "aux_buses.name" } } }
+}
+
+/// A for bus 1 through G for bus 7.
+pub fn aux_bus_letter(bus: AuxBusNumber) -> str {
+    let number: u64 = bus
+    let out = ""
+    out.push_byte(64u8 + number.to_u8())
+    out
+}

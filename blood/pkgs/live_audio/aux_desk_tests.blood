@@ -1,0 +1,30 @@
+namespace freemix.live_audio
+
+test "aux desk: a live fader and mute reach only their own bus and its output" {
+    let show = left_show()
+    show.inputs[0].strip.aux_sends[0] = freemix.engine.EngineStripSend { enabled: true }
+    show.inputs[0].strip.aux_sends[6] = freemix.engine.EngineStripSend { enabled: true }
+    let p = freemix.model.Project {}
+    // The show decides, not the project the mixer was built from.
+    p.aux_buses.buses[0].muted = true
+    p.outputs = [freemix.model.Output { id: oid(1) }, freemix.model.Output { id: oid(2) }]
+    p.output_aux_buses = [freemix.model.OutputAuxAssignment { output: oid(2), bus: freemix.model.AuxBusNumber(1) }]
+    let a = LiveAudio.new(p, show)?
+    let _ = a.render(show, [constant(1, 0.5)])?
+    assert all_near(left(a, 1), [0.5f32; 4]) && all_near(left(a, 2), [0.5f32; 4])
+    show.aux_buses[0].gain_millidb = -6_000
+    let _ = a.render(show, [constant(1, 0.5)])?
+    let quiet = 0.5 * freemix.audio.db_to_linear(-6_000)
+    assert all_near(left(a, 2), [quiet; 4]) && all_near(left(a, 1), [0.5f32; 4])
+    assert a.aux(7) is .Some(g) && near(g[0], 0.5)
+    // Aux buses are not behind the Master fader.
+    show.master_muted = true
+    let _ = a.render(show, [constant(1, 0.5)])?
+    assert all_near(left(a, 1), [0.0f32; 4]) && all_near(left(a, 2), [quiet; 4])
+    show.aux_buses[0].muted = true
+    let last = a.render(show, [constant(1, 0.5)])?
+    assert last.first_sample == 12 && all_near(left(a, 2), [0.0f32; 4])
+    assert a.aux(7) is .Some(still) && near(still[0], 0.5)
+    show.aux_buses[0].gain_millidb = 24_001
+    assert (try a.render(show, [])) is .Err(.Controls)
+}

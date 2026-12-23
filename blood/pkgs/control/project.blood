@@ -270,6 +270,7 @@ pub fn project_from_show(
     }
     project.scripts = scripts
     project.shortcuts = show.shortcuts.clone()
+    project.aux_buses = freemix.engine.saved_aux_buses(show, template.aux_buses)
     project.mixer_state = freemix.engine.saved_mixer_state(show)
     project.scenes = show.scenes.clone()
     project.scene_flatten = show.scene_flatten.clone()

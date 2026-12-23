@@ -1,0 +1,20 @@
+namespace freemix.live_audio
+
+/// Master and aux A to G, by bus index. They come from the show each block,
+/// so a fader or mute never rebuilds the mixer or restarts its filters.
+priv fn bus_gains(show: freemix.engine.ShowState) -> [f32; 8] {
+    let gains = [0.0f32; 8]
+    if !show.master_muted { gains[0] = freemix.audio.db_to_linear(show.master_gain_millidb) }
+    for i in 0..std.num.min(show.aux_buses.len(), 7u64) {
+        if !show.aux_buses[i].muted { gains[i + 1] = linear(show.aux_buses[i].gain_millidb) }
+    }
+    gains
+}
+
+/// Saved aux gains reach +24 dB, higher than the live fader goes.
+priv fn check_aux_controls(show: freemix.engine.ShowState) fails { RenderError } {
+    if show.aux_buses.len() != 7 { fail RenderError.Controls }
+    for row in show.aux_buses {
+        if row.gain_millidb < -96000 || row.gain_millidb > 24000 { fail RenderError.Controls }
+    }
+}

@@ -48,7 +48,7 @@ test "mixer desk: every command round trips under its own token" {
     let tokens: Vec<str> = []
     for cmd in commands {
         assert mx_ok(cmd)
-        assert (try std.json.decode<MixerCommand>(std.json.encode(cmd))) == .Ok(cmd)
+        assert (try std.json.decode<MixerCommand>(std.json.encode(cmd))) == .Ok(cmd.clone())
         assert !tokens.contains(cmd.token())
         tokens.push(cmd.token())
     }

@@ -21,6 +21,7 @@ pub const MAX_MIXER_HIGH_PASS_HZ: u32 = 2_000
 pub const MIN_MIXER_GATE_MILLIDB: i32 = -80_000
 pub const MIN_MIXER_CEILING_MILLIDB: i32 = -60_000
 pub const MAX_MIXER_LABEL_BYTES: u64 = 64
+pub const MAX_MIXER_AUX_NAME_BYTES: u64 = 32
 
 @derive(Copy, Eq, Show, std.Json)
 pub enum MixerSendChange {
@@ -68,12 +69,23 @@ pub enum MixerFaderChange {
     Mute { muted: bool }
 }
 
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
+pub enum MixerAuxChange {
+    Gain { gain_millidb: i32 }
+    Mute { muted: bool }
+    /// An edit of the project, which its padlock refuses.
+    Name { name: str }
+}
+
+@derive(Eq, Show, std.Json)
 pub enum MixerCommand {
     Strip { input: WireInputId, change: MixerStripChange }
     /// A project bus. One may be called "Master"; the Master fader is separate.
     Bus { bus: WireBusId, change: MixerFaderChange }
     Master { change: MixerFaderChange }
+    /// An auxiliary bus, A to G as 1 through 7: everything the strips' aux
+    /// sends of that number add up to.
+    Aux { aux: u8, change: MixerAuxChange }
     /// Clears every strip's own solo in one revision. Group solos stay.
     ClearSolo
 }
@@ -96,9 +108,15 @@ pub fn MixerCommand.token(cmd: MixerCommand) -> str {
         .Bus { change: .Mute { .. }, .. } => "mixer_bus_mute",
         .Master { change: .Gain { .. } } => "mixer_master_gain",
         .Master { change: .Mute { .. } } => "mixer_master_mute",
+        .Aux { change: .Gain { .. }, .. } => "mixer_aux_gain",
+        .Aux { change: .Mute { .. }, .. } => "mixer_aux_mute",
+        .Aux { change: .Name { .. }, .. } => "mixer_aux_name",
         .ClearSolo => "mixer_clear_solo",
     }
 }
+
+/// Everything else is played live and needs only the audio permission.
+pub fn MixerCommand.edits_project(cmd: MixerCommand) -> bool { cmd is .Aux { change: .Name { .. }, .. } }
 
 priv fn bad_mixer(field: str) -> WireError {
     .InvalidField { field: field.clone(), value: "invalid mixer value" }
@@ -151,6 +169,15 @@ pub fn MixerCommand.validate(cmd: MixerCommand) fails { WireError } {
             check_mixer_fader(change)?
         },
         .Master { change } => check_mixer_fader(change)?,
+        .Aux { aux, change } => {
+            if aux < 1 || aux > MIXER_AUX_SENDS { fail bad_mixer("aux") }
+            match change {
+                .Gain { gain_millidb } =>
+                    mixer_between("gain_millidb", gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?,
+                .Mute { .. } => {},
+                .Name { name } => if !valid_label(name, MAX_MIXER_AUX_NAME_BYTES) { fail bad_mixer("name") },
+            }
+        },
         .ClearSolo => {},
     }
 }
@@ -213,6 +240,15 @@ pub struct MixerMasterState {
     pub muted: bool
 }
 
+@derive(Eq, Show, std.Json)
+pub struct MixerAuxState {
+    /// 1 through 7, for A to G.
+    pub aux: u8
+    pub name: str
+    pub gain_millidb: i32
+    pub muted: bool
+}
+
 pub fn MixerStripState.validate(strip: MixerStripState) fails { WireError } {
     if strip.input.value == 0 { fail bad_mixer("input") }
     if !valid_label(strip.name, MAX_MIXER_LABEL_BYTES) { fail bad_mixer("name") }
@@ -238,12 +274,19 @@ pub fn MixerMasterState.validate(master: MixerMasterState) fails { WireError } {
     mixer_between("gain_millidb", master.gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_GAIN_MILLIDB)?
 }
 
+pub fn MixerAuxState.validate(bus: MixerAuxState) fails { WireError } {
+    if bus.aux < 1 || bus.aux > MIXER_AUX_SENDS { fail bad_mixer("aux") }
+    if !valid_label(bus.name, MAX_MIXER_LABEL_BYTES) { fail bad_mixer("name") }
+    mixer_between("gain_millidb", bus.gain_millidb, MIN_MIXER_GAIN_MILLIDB, MAX_MIXER_SEND_MILLIDB)?
+}
+
 /// One durable change, with the control's whole new state.
 @derive(Eq, Show, std.Json)
 pub enum MixerChange {
     Strip { state: MixerStripState }
     Bus { state: MixerBusState }
     Master { state: MixerMasterState }
+    Aux { state: MixerAuxState }
     /// More changed than fits one record: query the desk again.
     Stale
 }
@@ -253,6 +296,7 @@ pub fn MixerChange.validate(change: MixerChange) fails { WireError } {
         .Strip { state } => state.validate()?,
         .Bus { state } => state.validate()?,
         .Master { state } => state.validate()?,
+        .Aux { state } => state.validate()?,
         .Stale => {},
     }
 }

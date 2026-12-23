@@ -1,0 +1,75 @@
+namespace freemix.control
+
+priv fn ak_on(aux: u8, change: freemix.protocol.MixerAuxChange) -> freemix.protocol.MixerCommand { .Aux { aux, change: change.clone() } }
+
+priv fn ak_show() -> (freemix.engine.ShowState, Vec<freemix.engine.EngineEvent>) {
+    let events: Vec<freemix.engine.EngineEvent> = []
+    let show = freemix.engine.ShowState.demo()
+    let commands: Vec<freemix.protocol.MixerCommand> = [ak_on(2, .Gain { gain_millidb: -6_000 }), ak_on(2, .Name { name: "Stage" }),
+        ak_on(7, .Mute { muted: true }), .Bus { bus: freemix.protocol.WireBusId { value: 1 }, change: .Mute { muted: true } }]
+    for cmd in commands {
+        let (next, more) = mk_run(show, cmd)
+        show = next
+        for event in more { events.push(event.clone()) }
+    }
+    (show, events)
+}
+
+test "aux desk: commands reach the engine, and changes keep aux and project buses apart" {
+    let (show, events) = ak_show()
+    assert show.aux_buses[1] == freemix.engine.ShowAuxBus { name: "Stage", gain_millidb: -6_000 } && show.aux_buses[6].muted
+    assert !show.aux_buses[0].muted && show.buses[0].muted
+    // Aux 1 and project bus 1 have the same number.
+    let (last, more) = mk_run(show, ak_on(1, .Gain { gain_millidb: 1_000 }))
+    for event in more { events.push(event.clone()) }
+    let changes = mixer_changes_from_events(last, events)
+    assert changes.len() == 5 && changes[0].is_none()
+    assert changes[1] is .Some(.Aux { state }) && state.name == "Stage" && state.gain_millidb == -6_000
+    assert changes[2] is .Some(.Aux { state: g }) && g.aux == 7 && g.muted
+    assert changes[3] is .Some(.Bus { state: bus }) && bus.bus.value == 1 && bus.muted
+    assert changes[4] is .Some(.Aux { state: a }) && a.aux == 1 && !a.muted
+    for change in changes { if change is .Some(c) { c.validate()? } }
+}
+
+test "aux desk: every answer carries all seven buses and nothing of their devices" {
+    let project = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Aux")?
+    project = project_from_show(project, freemix.engine.ShowState.demo())
+    project.aux_buses.buses[0].device = .Some("usb-hunter2")
+    project.aux_buses.buses[0].gain = freemix.model.InputGainMilliDb(20_000)
+    let show = freemix.engine.from_project(project)?
+    for query in [freemix.protocol.MixerQuery.Strips { offset: 0 }, freemix.protocol.MixerQuery.Buses { offset: 0 }] {
+        let request = freemix.protocol.MixerDeskRequest { request_id: "q1", query }
+        let .Ok(msg) = mixer_query_reply(show, mk_server(), 4, request) else { assert false; return }
+        msg.validate()?
+        assert msg.auxiliary.len() == 7 && msg.auxiliary[0].gain_millidb == 20_000 && msg.auxiliary[6].name == "Bus G"
+        assert !std.json.encode(msg).contains("hunter2")
+    }
+}
+
+test "aux desk: names, faders and mutes survive a save, and the rest of the bus is kept" {
+    let template = freemix.model.Project.new(freemix.types.ProjectId { value: 9 }, "Aux")?
+    template.aux_buses.buses[1].device = .Some("stage-monitor")
+    template.aux_buses.buses[1].dsp.eq.enabled = true
+    let (show, _) = ak_show()
+    let project = std.json.decode<freemix.model.Project>(std.json.encode(project_from_show(template, show)))?
+    assert freemix.model.validate_project(project).errors.is_empty()
+    let saved = project.aux_buses.buses[1]
+    assert saved.name == "Stage" && saved.device == .Some("stage-monitor") && saved.dsp.eq.enabled
+    let opened = freemix.engine.from_project(project)?
+    assert opened.aux_buses == show.aux_buses && project_from_show(project, opened) == project
+    let replaced = freemix.engine.step(freemix.engine.ShowState.demo(), .ReplaceProject { project })
+    assert replaced.accepted() && replaced.show.aux_buses == show.aux_buses
+}
+
+test "aux desk: the audio role mixes but does not rename" {
+    let policy = freemix.auth.Policy.production()
+    let here = freemix.auth.AccessContext.local()
+    let rename = mixer_action(ak_on(1, .Name { name: "Stage" }))
+    assert rename == .EditProject && !policy.can_role(.Audio, rename, here) && policy.can_role(.Admin, rename, here)
+    assert policy.can_role(.Audio, mixer_action(ak_on(1, .Gain { gain_millidb: 0 })), here)
+    assert policy.can_role(.Audio, mixer_action(ak_on(1, .Mute { muted: true })), here)
+    let show = freemix.engine.ShowState.demo()
+    show.project_locked = true
+    let .Ok(plan) = mixer_plan(ak_on(1, .Name { name: "Stage" }), show) else { assert false; return }
+    assert !freemix.engine.step(show, plan.commands[0]).accepted()
+}

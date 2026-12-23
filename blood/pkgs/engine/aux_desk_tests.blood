@@ -1,0 +1,46 @@
+namespace freemix.engine
+
+priv fn ad_issue(show: ShowState, aux: u8, change: AuxBusChange) -> str {
+    let out = step(show, .SetAuxBus { aux, change: change.clone() })
+    if out.accepted() { return "" }
+    assert out.show == show && out.events.is_empty()
+    let .Some(why) = out.rejection else { return "none" }
+    if why.fields.is_empty() { "none" } else { why.fields[0].code.clone() }
+}
+
+test "aux desk: gain, mute and name change one bus and say which" {
+    let show = ShowState.demo()
+    assert show.aux_buses.len() == 7 && show.aux_buses[6].name == "Bus G"
+    for change in [AuxBusChange.Gain { gain_millidb: -6_000 }, AuxBusChange.Mute { muted: true }, AuxBusChange.Name { name: "Stage" }].to_vec() {
+        let out = step(show, .SetAuxBus { aux: 3, change: change.clone() })
+        assert out.accepted() && out.events == [EngineEvent.BusChanged { bus: freemix.types.BusId { value: 3 }, aux: true }]
+        show = out.show
+    }
+    assert show.aux_bus(3) == .Some(ShowAuxBus { name: "Stage", gain_millidb: -6_000, muted: true })
+    // Project bus 3 does not exist, and no other fader moved.
+    assert show.buses == ShowState.demo().buses && show.master_gain_millidb == 0 && !show.master_muted
+    for i in 0..7 { assert i == 2 || show.aux_buses[i] == ShowState.demo().aux_buses[i] }
+    assert show.aux_bus(0).is_none() && show.aux_bus(8).is_none()
+    assert scheduled_domains(.SetAuxBus { aux: 3, change: .Mute { muted: true } }) == [EngineDomain.Audio].to_vec()
+}
+
+test "aux desk: bad values are refused, and the padlock holds the name but not the fader" {
+    let show = ShowState.demo()
+    assert ad_issue(show, 0, .Mute { muted: true }) == "out_of_range" && ad_issue(show, 8, .Mute { muted: true }) == "out_of_range"
+    assert ad_issue(show, 1, .Gain { gain_millidb: 12_001 }) == "out_of_range"
+    for name in ["", "  ", "a\nb", "123456789012345678901234567890123"] { assert ad_issue(show, 1, .Name { name: name.clone() }) == "invalid_name" }
+    show.project_locked = true
+    assert ad_issue(show, 1, .Name { name: "Stage" }) == "project_locked"
+    assert ad_issue(show, 1, .Gain { gain_millidb: -3_000 }) == "" && ad_issue(show, 1, .Mute { muted: true }) == ""
+}
+
+test "aux desk: undoing a name preserves subsequent live fader and mute changes" {
+    let show = ShowState.demo()
+    let renamed = ok(show, .SetAuxBus { aux: 4, change: .Name { name: "Green Room" } }).show
+    let muted = ok(renamed, .SetAuxBus { aux: 4, change: .Mute { muted: true } }).show
+    let moved = ok(muted, .SetAuxBus { aux: 4, change: .Gain { gain_millidb: -3_000 } }).show
+    assert moved.history.undo.len() == 1
+    let restored = ok(moved, .Undo { expected_edit: .None }).show
+    assert restored.aux_buses[3] == ShowAuxBus { name: "Bus D", gain_millidb: -3_000, muted: true }
+    assert ok(restored, .Redo { expected_edit: .None }).show.aux_buses == moved.aux_buses
+}
