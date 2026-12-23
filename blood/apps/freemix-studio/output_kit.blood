@@ -152,6 +152,16 @@ pub extern service OutputKit {
     priv fn green(cls: Ref) -> Ref;
     @objc("systemOrangeColor")
     priv fn orange(cls: Ref) -> Ref;
+    @objc("systemYellowColor")
+    priv fn yellow(cls: Ref) -> Ref;
+    @objc("systemTealColor")
+    priv fn teal(cls: Ref) -> Ref;
+    @objc("systemBlueColor")
+    priv fn blue(cls: Ref) -> Ref;
+    @objc("systemPurpleColor")
+    priv fn purple(cls: Ref) -> Ref;
+    @objc("systemPinkColor")
+    priv fn pink(cls: Ref) -> Ref;
     @objc("buttonWithTitle:target:action:")
     priv fn button(cls: Ref, title: Ref, target: Ref, action: Ref) -> Ref;
     @objc("checkboxWithTitle:target:action:")

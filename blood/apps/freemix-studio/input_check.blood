@@ -1,0 +1,85 @@
+namespace freemix_studio_main
+
+priv fn input_check_row(id: u64, name: str) -> freemix.protocol.InputStatus {
+    freemix.protocol.InputStatus { input: input_wire(id), name: name.clone(), lifecycle: freemix.protocol.InputLifecycleStatus {
+        category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+}
+
+priv fn input_check_view() -> freemix.studio_admin.OutputView {
+    let rows = [input_check_row(1, "Host"), input_check_row(2, "朝の \"News\""), input_check_row(5000000000, "Intro"), input_check_row(4, "Wide")].to_vec()
+    rows[1].lifecycle.category_id = .Some(7)
+    rows[1].lifecycle.category = "Remote"
+    rows[1].lifecycle.color_label = "teal"
+    rows[2].movie = true
+    rows[2].lifecycle.preparing = true
+    rows[3].lifecycle.offline = .Some("device_unavailable")
+    freemix.studio_admin.OutputView {
+        online: true, role: "admin", revision: 9, catalogue_revision: 6, accepted_revision: 3, program: 1, preview: 2, catalogue: rows,
+        input_categories: [freemix.protocol.InputCategoryStatus { id: 7, name: "Remote" }, freemix.protocol.InputCategoryStatus { id: 8, name: "Spare" }],
+    }
+}
+
+priv fn input_press(mut b: Board, view: freemix.studio_admin.OutputView, tag: i64, now: u64) -> Vec<freemix.studio_admin.OutputAction> needs { OutputKit } {
+    paint_board(mut b, view, now)
+    OutputKit.click(b.roster.buttons[(tag - IN_FIRST).to_u64()], .None)
+    let actions = take_input(mut b, view, now + 1).actions
+    paint_board(mut b, view, now + 2)
+    actions
+}
+
+/// Presses the real controls of a private offscreen board with no session.
+priv fn check_input_page() -> bool needs { OutputKit } fails { OutputsError } {
+    let b = build_board()?
+    defer {
+        OutputKit.close(b.win)
+        OutputKit.release(b.win)
+    }
+    let view = input_check_view()
+    OutputKit.choose(b.pages, 5)
+    let _ = take_input(mut b, view, 1)
+    paint_board(mut b, view, 2)
+    if b.page != .Inputs || b.roster.loaded != 1 || b.roster.buttons.len() != 17 { return false }
+    if OutputKit.enabled(b.roster.buttons[(IN_REMOVE - IN_FIRST).to_u64()]) { return false }
+    // A row press selects by ID.
+    OutputKit.click(b.roster.lines[1].button, .None)
+    let _ = take_input(mut b, view, 3)
+    paint_board(mut b, view, 4)
+    if b.roster.loaded != 2 || exact_text(b.roster.name) != "朝の \"News\"" || selected(b.roster.category) != .Some(7) { return false }
+    // Unsaved text keeps its selection, and survives an unrelated edit.
+    OutputKit.set_text(b.roster.name, words("Night"))
+    pick_value(b.roster.selection, 4)
+    paint_board(mut b, view, 5)
+    if b.roster.loaded != 2 || exact_text(b.roster.name) != "Night" { return false }
+    view.revision = 10
+    view.catalogue_revision = 10
+    view.catalogue[1].lifecycle.color_label = "pink"
+    let rename = input_press(mut b, view, IN_RENAME, 6)
+    if rename.len() != 1 || b.roster.conflict || selected(b.roster.color) != .Some("pink") { return false }
+    if !(rename[0] is .Inputs { operation: .Rename { input, name }, revision: 10 } && input.value == 2 && name == "Night") { return false }
+    view.catalogue[1].name = "Other"
+    view.catalogue_revision = 11
+    view.revision = 11
+    paint_board(mut b, view, 9)
+    if !b.roster.conflict || OutputKit.enabled(b.roster.buttons[(IN_RENAME - IN_FIRST).to_u64()]) { return false }
+    let _ = input_press(mut b, view, IN_RELOAD, 10)
+    if b.roster.conflict || exact_text(b.roster.name) != "Other" { return false }
+    pick_value(b.roster.selection, 4)
+    paint_board(mut b, view, 13)
+    if !input_press(mut b, view, IN_REMOVE, 14).is_empty() || b.roster.confirm == 0 { return false }
+    let remove = input_press(mut b, view, IN_REMOVE, 17)
+    if remove.len() != 1 || !(remove[0] is .Inputs { operation: .Remove { inputs }, revision: 11 } && inputs[0].value == 4) { return false }
+    OutputKit.set_text(b.roster.files, words("a.mov\nb.txt | Notes"))
+    let batch = input_press(mut b, view, IN_IMPORT, 20)
+    if batch.len() != 1 { return false }
+    view.catalogue.push(input_check_row(5000000001, "a"))
+    view.import_refusals = [freemix.protocol.WireImportRefusal { index: 1, issue: "unsupported_type" }]
+    view.revision = 12
+    view.catalogue_revision = 12
+    view.accepted_revision = 12
+    paint_board(mut b, view, 23)
+    if b.roster.loaded != 5000000001 || files_text(b.roster.files) != "b.txt | Notes" || b.roster.feedback.text.contains("Notes") { return false }
+    view.edit_refusal = .Some("viewer")
+    paint_board(mut b, view, 24)
+    for i in 2..b.roster.buttons.len() { if OutputKit.enabled(b.roster.buttons[i]) { return false } }
+    !OutputKit.enabled(b.roster.name) && OutputKit.enabled(b.roster.selection.view)
+}

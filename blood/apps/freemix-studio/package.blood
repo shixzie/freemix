@@ -37,6 +37,7 @@ Package {
             "setSelectable:", "setLineBreakMode:", "setTextColor:", "setFont:", "boldSystemFontOfSize:",
             "labelColor", "windowBackgroundColor", "setDrawsBackground:", "setBackgroundColor:",
             "setAccessibilityElement:", "systemRedColor", "systemGreenColor", "systemOrangeColor",
+            "systemYellowColor", "systemTealColor", "systemBlueColor", "systemPurpleColor", "systemPinkColor",
             "buttonWithTitle:target:action:", "checkboxWithTitle:target:action:", "setTitle:", "setTarget:",
             "setAction:", "setTag:", "tag", "setEnabled:", "isEnabled", "setHidden:", "setState:", "state",
             "performClick:", "addItemWithTitle:", "removeAllItems", "selectItemAtIndex:", "indexOfSelectedItem",

@@ -1,0 +1,392 @@
+namespace freemix_studio_main
+
+// Input catalogue editing without AppKit. Every refusal is shown to the
+// operator, so none may repeat a source, file name or device key.
+
+priv const IN_FIRST: i64 = 201
+priv const IN_PREVIOUS: i64 = 201
+priv const IN_NEXT: i64 = 202
+priv const IN_RENAME: i64 = 203
+priv const IN_CATEGORY: i64 = 204
+priv const IN_COLOR: i64 = 205
+priv const IN_PAUSE: i64 = 206
+priv const IN_CLOSE: i64 = 207
+priv const IN_UP: i64 = 208
+priv const IN_DOWN: i64 = 209
+priv const IN_REMOVE: i64 = 210
+priv const IN_RELOAD: i64 = 211
+priv const IN_GROUP_SAVE: i64 = 212
+priv const IN_GROUP_REMOVE: i64 = 213
+priv const IN_ADD: i64 = 214
+priv const IN_DUPLICATE: i64 = 215
+priv const IN_REPLACE: i64 = 216
+priv const IN_IMPORT: i64 = 217
+priv const IN_ROW: i64 = 220
+priv const IN_ROWS: u64 = 7
+priv const IN_LAST: i64 = 226
+
+@derive(Copy, Eq, Show)
+priv enum InputFilter { All, Ungrouped, Group(u64) }
+
+@derive(Eq, Show)
+priv struct InputDraft { name: str = "", category: u64 = 0, color: str = "none" }
+
+// Not Show: the source and file list are private locators.
+priv struct InputForm {
+    chosen: u64 = 0
+    filter: InputFilter = .All
+    draft: InputDraft = InputDraft {}
+    conflict: bool = false
+    kind: str = "bars"
+    source: str = ""
+    source_stale: bool = false
+    new_name: str = ""
+    new_id: str = ""
+    files: str = ""
+    group: u64 = 0
+    group_name: str = ""
+    group_conflict: bool = false
+}
+
+priv struct MenuRow { title: str, key: str, flags: u64, tag: i64 }
+
+priv fn menu_row(title: str, tag: i64, key: str = "", flags: u64 = 0x100000) -> MenuRow {
+    MenuRow { title: title.clone(), key: key.clone(), flags, tag }
+}
+
+// Shift is 0x20000 and Option is 0x80000, both with Command.
+priv fn input_menu() -> Vec<MenuRow> {
+    [menu_row("Previous Input", IN_PREVIOUS, "["), menu_row("Next Input", IN_NEXT, "]"),
+        menu_row("Rename Input", IN_RENAME, "e"), menu_row("Set Category", IN_CATEGORY, "g", 0x120000),
+        menu_row("Set Color", IN_COLOR, "c", 0x120000), menu_row("Pause or Resume Input", IN_PAUSE, "p", 0x120000),
+        menu_row("Close or Reopen Input", IN_CLOSE, "o", 0x120000), menu_row("Move Input Up", IN_UP, "[", 0x180000),
+        menu_row("Move Input Down", IN_DOWN, "]", 0x180000), menu_row("Remove Input…", IN_REMOVE),
+        menu_row("Add Input", IN_ADD, "n"), menu_row("Duplicate Input", IN_DUPLICATE, "d", 0x120000),
+        menu_row("Replace Source", IN_REPLACE, "s", 0x120000), menu_row("Import Files", IN_IMPORT, "i", 0x120000),
+        menu_row("Save Category", IN_GROUP_SAVE), menu_row("Remove Category", IN_GROUP_REMOVE),
+        menu_row("Reload Input Settings", IN_RELOAD, "r", 0x120000)].to_vec()
+}
+
+priv fn input_wire(id: u64) -> freemix.protocol.WireInputId { freemix.protocol.WireInputId { value: id } }
+
+priv fn catalogue_row(view: freemix.studio_admin.OutputView, id: u64) -> Option<freemix.protocol.InputStatus> {
+    for row in view.catalogue { if row.input.value == id { return .Some(row.clone()) } }
+    .None
+}
+
+priv fn group_label(view: freemix.studio_admin.OutputView, id: u64) -> Option<str> {
+    for row in view.input_categories { if row.id == id { return .Some(row.name.clone()) } }
+    .None
+}
+
+priv fn saved_details(row: freemix.protocol.InputStatus) -> InputDraft {
+    InputDraft { name: row.name.clone(), category: row.lifecycle.category_id ?? 0, color: row.lifecycle.color_label.clone() }
+}
+
+priv fn filtered_inputs(view: freemix.studio_admin.OutputView, filter: InputFilter) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for row in view.catalogue {
+        let group = row.lifecycle.category_id
+        let shown = match filter { .All => true, .Ungrouped => group.is_none(), .Group(id) => group == .Some(id) }
+        if shown { ids.push(row.input.value) }
+    }
+    ids
+}
+
+/// Keeps an edited field across another operator's change, unless both
+/// changed it. The flag reports that conflict.
+priv fn merge_field<T: Clone + Eq>(base: T, mine: T, saved: T) -> (T, bool) {
+    if mine == base || mine == saved { return (saved.clone(), false) }
+    (mine.clone(), saved != base)
+}
+
+priv fn merge_details(view: freemix.studio_admin.OutputView, base: InputDraft, mine: InputDraft, saved: InputDraft) -> (InputDraft, bool) {
+    // A category deleted since it was chosen cannot be assigned.
+    let group = if mine.category == 0 || group_label(view, mine.category).is_some() { mine.category } else { base.category }
+    let (name, a) = merge_field(base.name, mine.name, saved.name)
+    let (category, b) = merge_field(base.category, group, saved.category)
+    let (color, c) = merge_field(base.color, mine.color, saved.color)
+    (InputDraft { name, category, color }, a || b || c)
+}
+
+priv fn offline_text(reason: str) -> str {
+    match reason {
+        "source_missing" => "source missing", "source_changed" => "source changed", "unsupported" => "unsupported format",
+        "decode_failed" => "cannot decode", "tool_unavailable" => "media tool missing", "device_unavailable" => "device unavailable",
+        "network_unavailable" => "network unavailable", _ => "source unavailable",
+    }
+}
+
+priv fn input_state_text(view: freemix.studio_admin.OutputView, row: freemix.protocol.InputStatus) -> str {
+    if !view.online { return "Unknown while offline" }
+    let s = row.lifecycle
+    let parts: Vec<str> = []
+    if row.input.value == view.program { parts.push("PROGRAM") }
+    if row.input.value == view.preview { parts.push("Preview") }
+    if s.closed { parts.push("Closed") }
+    else if s.offline is .Some(reason) { parts.push("OFFLINE: ${offline_text(reason)}") }
+    else if s.preparing { parts.push("Preparing") }
+    if s.paused { parts.push("Paused") }
+    if view.locked_inputs.contains(row.input.value) { parts.push("Locked") }
+    if parts.is_empty() { "Ready" } else { std.text.join(parts, ", ") }
+}
+
+priv fn roster_summary(view: freemix.studio_admin.OutputView) -> str {
+    let offline = 0u64
+    let preparing = 0u64
+    for row in view.catalogue {
+        if row.lifecycle.offline.is_some() { offline += 1 }
+        if row.lifecycle.preparing { preparing += 1 }
+    }
+    let text = "Inputs   ·   ${view.catalogue.len()} of ${freemix.protocol.MAX_LIST_ITEMS}"
+    if view.online && offline > 0 { text.push("   ·   ${offline} offline") }
+    if view.online && preparing > 0 { text.push("   ·   ${preparing} preparing") }
+    text
+}
+
+/// New IDs follow the highest one, so a removed input's ID is not reused.
+priv fn free_input_ids(view: freemix.studio_admin.OutputView, count: u64) -> Vec<u64> {
+    let top = 0u64
+    for row in view.catalogue { top = std.num.max(top, row.input.value) }
+    let next = if top <= std.u64.MAX - count { top + 1 } else { 1u64 }
+    let ids: Vec<u64> = []
+    while ids.len() < count {
+        if !(view.catalogue.any { row => row.input.value == next }) { ids.push(next) }
+        if ids.len() < count { next += 1 }
+    }
+    ids
+}
+
+/// A bare name is a file in the show. Other text is left for validation.
+priv fn asset_text(text: str) -> str {
+    if text.contains("://") || text.starts_with("/") || text.starts_with("~") { text.clone() } else { "asset://${text}" }
+}
+
+priv fn source_help(kind: str) -> str {
+    match kind {
+        "bars" => "Leave the value empty, or enter a tone from 1 to 20000 Hz.",
+        "solid" => "Enter a color as RRGGBB or RRGGBBAA, then :HZ for a tone.",
+        "media" | "image" => "Enter the name of a file in the show, such as clip.mov.",
+        "device" | "system-audio" => "Enter the device key reported by this computer.",
+        "network" => "Enter a stream address without a user name, password, ? or #.",
+        _ => "A Replay deck needs no value.",
+    }
+}
+
+priv fn composed_source(kind: str, value: str) -> Result<freemix.protocol.WireInputSource, str> {
+    let text = match kind {
+        "replay" => "replay",
+        "bars" => if value.is_empty() { "bars" } else { "bars:${value}" },
+        "solid" => {
+            let parts = value.replace("#", "").split(":")
+            if parts[0].len() == 6 { parts[0] = "${parts[0]}FF" }
+            "solid:${std.text.join(parts, ":")}"
+        }
+        "media" | "image" => if value.is_empty() { return .Err(source_help(kind)) } else { "${kind}:${asset_text(value)}" },
+        _ => "${kind}:${value}",
+    }
+    // The parser's message is replaced: only the fixed help is shown.
+    match (try freemix.routing.input_source(text)) { .Ok(source) => .Ok(source), .Err(_) => .Err(source_help(kind)) }
+}
+
+/// One file per line, with an optional name after ` | `.
+priv fn import_lines(files: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for line in files.replace("\r", "\n").split("\n") {
+        if !line.trim().is_empty() { lines.push(line.trim().clone()) }
+    }
+    lines
+}
+
+priv fn import_plan(view: freemix.studio_admin.OutputView, files: str) -> Result<Vec<freemix.protocol.WireImportItem>, str> {
+    let lines = import_lines(files)
+    if lines.is_empty() { return .Err("List show files to import, one per line.") }
+    if lines.len() > freemix.protocol.MAX_BATCH_IMPORT_ITEMS { return .Err("Import at most 64 files at once.") }
+    let ids = free_input_ids(view, lines.len())
+    let items: Vec<freemix.protocol.WireImportItem> = []
+    for i in 0..lines.len() {
+        let parts = lines[i].split(" | ")
+        let name: Option<str> = .None
+        let last = parts.len() - 1
+        if last > 0 {
+            name = .Some(parts[last].clone())
+            parts.truncate(last)
+        }
+        items.push(freemix.protocol.WireImportItem { input: input_wire(ids[i]), name: move name, uri: asset_text(std.text.join(parts, " | ").trim()) })
+    }
+    .Ok(items)
+}
+
+priv fn import_issue_text(issue: str) -> str {
+    match issue {
+        "invalid_uri" => "invalid file name", "unsupported_type" => "unsupported file type", "unavailable" => "not a file in this show",
+        "duplicate_source" => "already in this show", "invalid_input" | "duplicate_input" => "input ID unavailable",
+        "invalid_name" => "invalid input name", "duplicate_name" => "input name in use", "too_many_inputs" => "the show is full",
+        _ => "not imported",
+    }
+}
+
+/// The feedback for an accepted import, and the lines that were not added.
+/// Lines are numbered as they remain in the field, and are never quoted.
+priv fn import_outcome(view: freemix.studio_admin.OutputView, items: [freemix.protocol.WireImportItem], files: str) -> (str, str) {
+    let lines = import_lines(files)
+    let left: Vec<str> = []
+    let why: Vec<str> = []
+    for i in 0..items.len() {
+        if catalogue_row(view, items[i].input.value).is_some() { continue }
+        let issue = "not imported"
+        // A snapshot after a gap has the rows but not the reasons.
+        for refusal in view.import_refusals { if refusal.index == i { issue = import_issue_text(refusal.issue) } }
+        if i < lines.len() { left.push(lines[i].clone()) }
+        why.push("line ${why.len() + 1} ${issue}")
+    }
+    let text = "Imported ${items.len() - why.len()} of ${items.len()}."
+    if !why.is_empty() { text.push(" Still listed: ${std.text.join(why, "; ")}.") }
+    (text, std.text.join(left, "\n"))
+}
+
+/// Moves past the next input the filter shows. Hidden inputs keep their order.
+priv fn moved_order(view: freemix.studio_admin.OutputView, filter: InputFilter, chosen: u64, up: bool) -> Option<Vec<freemix.protocol.WireInputId>> {
+    let shown = filtered_inputs(view, filter)
+    let other: Option<u64> = .None
+    for i in 0..shown.len() {
+        if shown[i] != chosen { continue }
+        if up && i > 0 { other = .Some(shown[i - 1]) }
+        if !up && i + 1 < shown.len() { other = .Some(shown[i + 1]) }
+    }
+    let .Some(neighbor) = other else { return .None }
+    let order: Vec<freemix.protocol.WireInputId> = []
+    for row in view.catalogue {
+        let id = row.input.value
+        if id == chosen { continue }
+        if up && id == neighbor { order.push(input_wire(chosen)) }
+        order.push(row.input)
+        if !up && id == neighbor { order.push(input_wire(chosen)) }
+    }
+    .Some(order)
+}
+
+priv const NAME_HELP: str = "Enter an unused name of 1 to 128 bytes."
+
+priv fn unused_name(view: freemix.studio_admin.OutputView, name: str, except: u64) -> bool {
+    !(view.catalogue.any { row => row.name == name && row.input.value != except })
+}
+
+priv fn new_input_id(view: freemix.studio_admin.OutputView, text: str) -> Result<freemix.protocol.WireInputId, str> {
+    if view.catalogue.len() >= freemix.protocol.MAX_LIST_ITEMS { return .Err("This show has the maximum number of inputs.") }
+    let id = std.num.parse_u64(text) ?? 0
+    if id == 0 || catalogue_row(view, id).is_some() { return .Err("Enter an unused positive input ID.") }
+    .Ok(input_wire(id))
+}
+
+priv fn planned_groups(view: freemix.studio_admin.OutputView, form: InputForm, remove: bool) -> Result<Vec<freemix.protocol.InputCategoryStatus>, str> {
+    let groups = view.input_categories.clone()
+    if form.group_conflict { return .Err("This category changed. Reload before editing it.") }
+    if remove {
+        if form.group == 0 { return .Err("Choose a category to remove.") }
+        if (view.catalogue.any { row => row.lifecycle.category_id == .Some(form.group) }) {
+            return .Err("Inputs still use this category. Move them to another one first.")
+        }
+        groups.retain { row => row.id != form.group }
+        return .Ok(groups)
+    }
+    if form.group != 0 {
+        if group_label(view, form.group) == .Some(form.group_name.clone()) { return .Err("The category name is unchanged.") }
+        for row in mut groups { if row.id == form.group { row.name = form.group_name.clone() } }
+        return .Ok(groups)
+    }
+    let id = 1u64
+    while (groups.any { row => row.id == id }) { id += 1 }
+    groups.push(freemix.protocol.InputCategoryStatus { id, name: form.group_name.clone() })
+    .Ok(groups)
+}
+
+priv fn planned_edit(view: freemix.studio_admin.OutputView, form: InputForm, tag: i64) -> Result<freemix.protocol.InputCommand, str> {
+    match tag {
+        IN_ADD => {
+            let input = new_input_id(view, form.new_id)?
+            if !unused_name(view, form.new_name, 0) { return .Err(NAME_HELP.clone()) }
+            let source = composed_source(form.kind, form.source)?
+            return .Ok(.Create { input, name: form.new_name.clone(), source })
+        }
+        IN_IMPORT => return .Ok(.Import { items: import_plan(view, form.files)? }),
+        IN_GROUP_SAVE | IN_GROUP_REMOVE => return .Ok(.Categories { categories: planned_groups(view, form, tag == IN_GROUP_REMOVE)? }),
+        _ => (),
+    }
+    // The rest act on the inspected row.
+    let .Some(row) = catalogue_row(view, form.chosen) else { return .Err("Choose an input. If it was removed, reload.") }
+    if view.locked_inputs.contains(form.chosen) { return .Err("This input is locked.") }
+    let input = row.input
+    let saved = saved_details(row)
+    let on_air = form.chosen == view.program
+    if form.conflict && (tag == IN_RENAME || tag == IN_CATEGORY || tag == IN_COLOR) {
+        return .Err("Another operator changed these settings. Reload to see them.")
+    }
+    match tag {
+        IN_RENAME => {
+            if form.draft.name == saved.name { return .Err("The name is unchanged.") }
+            if !unused_name(view, form.draft.name, form.chosen) { return .Err(NAME_HELP.clone()) }
+            .Ok(.Rename { input, name: form.draft.name.clone() })
+        }
+        IN_CATEGORY => {
+            let id = form.draft.category
+            if id == saved.category { return .Err("The category is unchanged.") }
+            if id != 0 && group_label(view, id).is_none() { return .Err("Choose an existing category.") }
+            .Ok(.Category { input, category: if id == 0 { .None } else { .Some(id) } })
+        }
+        IN_COLOR => {
+            if form.draft.color == saved.color { return .Err("The color is unchanged.") }
+            let token = if form.draft.color == "none" { "-" } else { form.draft.color.clone() }
+            match (try freemix.routing.input_color(token)) { .Ok(color) => .Ok(.Color { input, color }), .Err(_) => .Err("Choose a color.") }
+        }
+        IN_PAUSE => {
+            if row.lifecycle.closed { return .Err("Reopen this input before pausing it.") }
+            .Ok(.Pause { input, paused: !row.lifecycle.paused })
+        }
+        IN_CLOSE => {
+            if !row.lifecycle.closed && on_air { return .Err("Take this input off Program before closing it.") }
+            .Ok(.Close { input, closed: !row.lifecycle.closed })
+        }
+        IN_UP | IN_DOWN => {
+            if !view.locked_inputs.is_empty() { return .Err("The order cannot change while an input is locked.") }
+            match moved_order(view, form.filter, form.chosen, tag == IN_UP) {
+                .Some(inputs) => .Ok(.Reorder { inputs }),
+                .None => .Err("This input is already at that end of the list."),
+            }
+        }
+        IN_REMOVE => {
+            if on_air || form.chosen == view.preview { return .Err("Take this input off Program and Preview before removing it.") }
+            if (view.playlist.entries.any { entry => entry.input == input }) { return .Err("Remove this input from the playlist first.") }
+            .Ok(.Remove { inputs: [input] })
+        }
+        IN_DUPLICATE => {
+            let copy = new_input_id(view, form.new_id)?
+            if !unused_name(view, form.new_name, 0) { return .Err(NAME_HELP.clone()) }
+            .Ok(.Duplicate { source: input, input: copy, name: if form.new_name.is_empty() { .None } else { .Some(form.new_name.clone()) } })
+        }
+        IN_REPLACE => {
+            if on_air { return .Err("Take this input off Program before replacing its source.") }
+            if form.source_stale { return .Err("The inputs changed while you entered this source. Reload, check the input, then replace it.") }
+            if form.kind == "replay" { return .Err("Add a Replay deck as a new input.") }
+            let source = composed_source(form.kind, form.source)?
+            .Ok(.Replace { input, source })
+        }
+        _ => .Err("Choose an input command."),
+    }
+}
+
+/// The command behind a control, or a safe explanation of why it is off.
+priv fn plan_input(view: freemix.studio_admin.OutputView, form: InputForm, tag: i64) -> Result<freemix.protocol.InputCommand, str> {
+    if !view.online { return .Err("Waiting for the daemon.") }
+    if view.edit_refusal is .Some(reason) { return .Err("Read-only: ${reason}") }
+    if view.busy { return .Err("Waiting for the last command.") }
+    let operation = planned_edit(view, form, tag)?
+    if (try operation.validate()).is_err() {
+        return .Err(match tag {
+            IN_GROUP_SAVE => "Use a unique category name of 1 to 48 bytes. A show has at most 32 categories.",
+            IN_RENAME | IN_ADD | IN_DUPLICATE => NAME_HELP.clone(),
+            _ => "Check the input settings.",
+        })
+    }
+    .Ok(operation)
+}

@@ -64,6 +64,9 @@ pub struct OutputSession {
     pending_sheet: Option<freemix.protocol.SnapshotMessage> = .None
     sent: Option<Sent> = .None
     accepted: u64 = 0
+    // The last revision that changed, or may have changed, an input. Takes
+    // and mixer moves do not make an input editor's draft stale.
+    catalogue_revision: u64 = 0
     wall: WallFeed = WallFeed {}
     screens: ScreenFeed = ScreenFeed {}
 }
@@ -126,6 +129,13 @@ pub struct OutputView {
     pub catalogue: Vec<freemix.protocol.InputStatus> = []
     pub input_categories: Vec<freemix.protocol.InputCategoryStatus> = []
     pub import_refusals: Vec<freemix.protocol.WireImportRefusal> = []
+    /// The last revision that may have changed an input or category.
+    pub catalogue_revision: u64 = 0
+    /// The revision of this session's last accepted command, or zero.
+    pub accepted_revision: u64 = 0
+    pub locked_inputs: Vec<u64> = []
+    pub program: u64 = 0
+    pub preview: u64 = 0
     pub multiviews: Vec<freemix.protocol.WireMultiviewSlot> = []
     /// Why no current multiview picture is available, or empty.
     pub picture_problem: str = ""
@@ -209,6 +219,8 @@ pub fn OutputSession.view(s: OutputSession) -> OutputView {
             input: freemix.ui.wire_input(row.input), name: row.name.clone(), movie: row.movie, lifecycle: row.lifecycle.clone(),
         } },
         input_categories: m.input_categories.clone(), import_refusals: m.import_refusals.clone(),
+        catalogue_revision: s.catalogue_revision, accepted_revision: s.accepted,
+        locked_inputs: m.edit_locks_inputs.map { id => id.value }, program: m.program.value, preview: m.preview.value,
         multiviews: m.multiviews.clone(), picture_problem: s.wall.problem.clone(), preview_refusal: point,
         recorders, streams, run_refusal: run, edit_refusal: edit,
         undo_refusal: if history.undo.expected_edit is .Some(_) { .None } else { .Some(history.undo.reason.clone()) },
@@ -428,12 +440,28 @@ priv fn install(mut s: OutputSession, snapshot: freemix.protocol.SnapshotMessage
         m.recorder_status = old.recorder_status.clone()
         if m.live_lan == old.live_lan { m.live_lan_status = old.live_lan_status.clone() }
     }
+    // A snapshot at the known revision adds nothing. After a gap, a source may
+    // have been replaced without any visible difference.
+    if !same || m.revision != old.revision || catalogue_differs(old, m) { s.catalogue_revision = m.revision }
     s.model = move m
     s.phase = .Live
     s.resync = false
     s.synced_at = now_ms
     s.attempts = 0
     s.link = ""
+}
+
+// Availability is volatile and is not an edit.
+priv fn catalogue_differs(a: freemix.ui.StudioModel, b: freemix.ui.StudioModel) -> bool {
+    if a.input_categories != b.input_categories || a.inputs.len() != b.inputs.len() { return true }
+    for i in 0..a.inputs.len() {
+        let old = a.inputs[i].lifecycle.clone()
+        old.offline = b.inputs[i].lifecycle.offline.clone()
+        old.preparing = b.inputs[i].lifecycle.preparing
+        if a.inputs[i].input != b.inputs[i].input || a.inputs[i].name != b.inputs[i].name ||
+            a.inputs[i].movie != b.inputs[i].movie || old != b.inputs[i].lifecycle { return true }
+    }
+    false
 }
 
 // Changes only an operation in progress. Undo history is not affected.
@@ -499,6 +527,7 @@ priv fn commit(mut s: OutputSession, batch: freemix.protocol.DurableEventBatch, 
     let (tracker, _) = freemix.ui.CommandTracker.reconcile_revision(next.tracker, revision)
     next.tracker = move tracker
     next.revision = revision
+    if catalogue { s.catalogue_revision = revision }
     s.model = move next
 }
 

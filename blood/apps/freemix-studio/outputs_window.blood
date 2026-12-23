@@ -37,6 +37,7 @@ priv struct Board {
     priv mixes: MixPage
     priv stingers: StingerPage
     priv sheet: PlaylistPage
+    priv roster: InputPage
     priv header: TextLine
     priv link: TextLine
     priv lan: TextLine
@@ -167,6 +168,8 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     OutputKit.hide(mixes.root, true)
     OutputKit.hide(stingers.root, true)
     OutputKit.hide(sheet.root, true)
+    let roster = build_input_page(board_page(parent), picks)
+    OutputKit.hide(roster.root, true)
     let header = text_line(parent, 20.0, 12.0, 430.0, true)
     let pages = pop_up(parent, "Outputs page", spot(458.0, 8.0, 205.0, 26.0))
     for title in page_titles() { OutputKit.add_choice(pages, words(title)) }
@@ -202,13 +205,13 @@ priv fn build_board() -> Board needs { OutputKit } fails { OutputsError } {
     let redo = push_button(parent, picks, "Redo Show Edit", TAG_REDO, spot(166.0, 620.0, 150.0, 28.0))
     let note = text_line(parent, 20.0, 654.0, 640.0)
     Board { win, picks, header, link, lan, address, enable, source, viewers, pin, clear, hint, apply, revert,
-        recorders, streams, more, undo, redo, note, controls: root, pages, panel, mixes, stingers, sheet }
+        recorders, streams, more, undo, redo, note, controls: root, pages, panel, mixes, stingers, sheet, roster }
 }
 
-priv fn page_titles() -> Vec<str> { ["Recorders & Streams", "Routing & Displays", "Secondary Mixes", "Stingers", "Playlist"].to_vec() }
+priv fn page_titles() -> Vec<str> { ["Recorders & Streams", "Routing & Displays", "Secondary Mixes", "Stingers", "Playlist", "Inputs"].to_vec() }
 
 priv fn page_at(index: u64) -> OutputPage {
-    match index { 1 => .Routing, 2 => .Mixes, 3 => .Stingers, 4 => .Playlist, _ => .Controls }
+    match index { 1 => .Routing, 2 => .Mixes, 3 => .Stingers, 4 => .Playlist, 5 => .Inputs, _ => .Controls }
 }
 
 priv fn set_page(mut b: Board, page: OutputPage) needs { OutputKit } {
@@ -219,12 +222,14 @@ priv fn set_page(mut b: Board, page: OutputPage) needs { OutputKit } {
     b.mixes.edit.armed_until = 0
     b.stingers.edit.armed_until = 0
     b.sheet.confirm = 0
-    OutputKit.choose(b.pages, match page { .Controls => 0, .Routing => 1, .Mixes => 2, .Stingers => 3, .Playlist => 4 })
+    b.roster.confirm = 0
+    OutputKit.choose(b.pages, match page { .Controls => 0, .Routing => 1, .Mixes => 2, .Stingers => 3, .Playlist => 4, .Inputs => 5 })
     OutputKit.hide(b.controls, page != .Controls)
     OutputKit.hide(b.panel.root, page != .Routing)
     OutputKit.hide(b.mixes.root, page != .Mixes)
     OutputKit.hide(b.stingers.root, page != .Stingers)
     OutputKit.hide(b.sheet.root, page != .Playlist)
+    OutputKit.hide(b.roster.root, page != .Inputs)
     // Leaving the page removes physical selectors from the window. The
     // session requests a new authorized inventory when returning.
     if page != .Routing { forget_screens(mut b.panel) }
@@ -243,7 +248,7 @@ priv fn item(menu: Ref, title: str, action: str, key: str, flags: u64, target: O
 priv fn build_menus(picks: Ref) -> Ref needs { OutputKit } {
     let bar = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words("")))
     let command = 0x100000u64
-    for name in ["FreeMix Studio", "Edit", "Outputs"] {
+    for name in ["FreeMix Studio", "Edit", "Inputs", "Outputs"] {
         let holder = OutputKit.menu_item(OutputKit.alloc(OutputKit.item_class()), words(name), select_name("addObject:"), words(""))
         let menu = OutputKit.autorelease(OutputKit.menu(OutputKit.alloc(OutputKit.menu_class()), words(name)))
         OutputKit.submenu(holder, menu)
@@ -262,10 +267,13 @@ priv fn build_menus(picks: Ref) -> Ref needs { OutputKit } {
                 item(menu, "Paste", "paste:", "v", command, .None, 0)
                 item(menu, "Select All", "selectAll:", "a", command, .None, 0)
             }
+            "Inputs" => {
+                for row in input_menu() { item(menu, row.title, "addObject:", row.key, row.flags, .Some(picks), row.tag) }
+            }
             _ => {
                 let names = page_titles()
                 for i in 0..names.len() {
-                    let key = match i { 0 => "o", 1 => "d", 2 => "k", 3 => "g", _ => "p" }
+                    let key = match i { 0 => "o", 1 => "d", 2 => "k", 3 => "g", 4 => "p", _ => "i" }
                     item(menu, names[i], "addObject:", key, command, .Some(picks), TAG_PAGE + i.to_i64())
                 }
                 OutputKit.add_item(menu, OutputKit.separator(OutputKit.item_class()))
@@ -363,7 +371,7 @@ priv fn first_reason(view: freemix.studio_admin.OutputView) -> str {
 priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u64,
     inventory: Option<freemix.protocol.DisplayInventory> = .None, problem: str = "") needs { OutputKit } {
     put(mut b.header, if view.show.len() > 0 { view.show.clone() } else { "No show" })
-    if b.page == .Mixes || b.page == .Stingers || b.page == .Playlist {
+    if b.page == .Mixes || b.page == .Stingers || b.page == .Playlist || b.page == .Inputs {
         let status = if !view.online { first_reason(view) } else {
             let live = if view.can_take_mix { "Live control" } else { "View only" }
             let edit = if view.edit_refusal.is_none() { "Settings unlocked" } else { "Settings locked" }
@@ -372,6 +380,7 @@ priv fn paint_board(mut b: Board, view: freemix.studio_admin.OutputView, now: u6
         put(mut b.link, status)
         if b.page == .Mixes { paint_mixes(mut b.mixes, view, now) }
         else if b.page == .Playlist { paint_playlist(mut b.sheet, view, now) }
+        else if b.page == .Inputs { paint_inputs(mut b.roster, view, now) }
         else { paint_stingers(mut b.stingers, view, now) }
     } else if b.page == .Routing {
         let text = if !view.online { first_reason(view) } else if view.edit_refusal is .Some(reason) {
@@ -481,8 +490,16 @@ priv fn take_input(mut b: Board, view: freemix.studio_admin.OutputView, now: u64
             set_page(mut b, page_at((tag - TAG_PAGE).to_u64()))
             continue
         }
+        if tag == TAG_UNDO || tag == TAG_REDO { b.roster.sent = .None }
         if tag == TAG_UNDO && view.online && view.undo_refusal is .None { out.actions.push(.Undo) }
         if tag == TAG_REDO && view.online && view.redo_refusal is .None { out.actions.push(.Redo) }
+        if tag >= IN_FIRST && tag <= IN_LAST {
+            // From another page, an Inputs menu item only shows the inputs.
+            if b.page != .Inputs { set_page(mut b, .Inputs) }
+            else if input_button(mut b.roster, view, tag, now) is .Some(action) { out.actions.push(move action) }
+            continue
+        }
+        if b.page == .Inputs { continue }
         if b.page == .Playlist {
             if playlist_button(mut b.sheet, view, tag, now) is .Some(action) { out.actions.push(move action) }
             continue
@@ -692,7 +709,7 @@ priv fn drive_board(mut b: Board, app: Ref, offscreen: bool, jobs: std.sync.Chan
         if offscreen {
             let reported = if b.page == .Routing {
                 view.online && (!view.can_inspect || frame.inventory.is_some() || !frame.problem.is_empty())
-            } else if b.page == .Mixes || b.page == .Stingers || b.page == .Playlist {
+            } else if b.page == .Mixes || b.page == .Stingers || b.page == .Playlist || b.page == .Inputs {
                 view.online && !view.busy
             } else {
                 view.online && (!view.live_lan.enabled || view.live_lan_status is .Some(_))
@@ -720,6 +737,7 @@ pub fn run_outputs_window(target: freemix.studio_admin.AdminTarget, picture: Opt
             if !check_board()? || !check_routes()? { fail OutputsError.CheckFailed }
             if (page == .Mixes || page == .Stingers) && !check_mix_pages()? { fail OutputsError.CheckFailed }
             if page == .Playlist && !check_playlist_page()? { fail OutputsError.CheckFailed }
+            if page == .Inputs && !check_input_page()? { fail OutputsError.CheckFailed }
         } else {
             let _ = OutputKit.policy(app, 0)
             OutputKit.launch(app)

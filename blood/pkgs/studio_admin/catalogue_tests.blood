@@ -44,3 +44,32 @@ test "Studio catalogue: wait for commit and apply undo with its authoritative hi
         assert freemix.client.ClientTransport.outbound_len() == 0
     }
 }
+
+test "inputs board: only catalogue changes and unexplained gaps move the inspected input revision" {
+    provide { freemix.client.ClientTransport.Memory } {
+        let s = start(.Graphics)?
+        assert s.view().catalogue_revision == 5 && s.view().accepted_revision == 0
+        assert s.view().program == 1 && s.view().preview == 2 && s.view().locked_inputs.is_empty()
+        inject(batch(6, .RecordingChanged { recorder: freemix.protocol.WireRecorderSlot { value: 1 }, desired_active: true }))?
+        s.step(target()?, 3)
+        assert s.view().revision == 6 && s.view().catalogue_revision == 5
+        let row = freemix.protocol.InputStatus { input: freemix.protocol.WireInputId { value: 8 }, name: "Cue",
+            lifecycle: freemix.protocol.InputLifecycleStatus { category: "", color_label: "none", paused: false, closed: false, offline: .None } }
+        let history = freemix.protocol.EditHistoryStatus { undo_depth: 1, next_undo: .Some(2), redo_depth: 0, next_redo: .None }
+        inject(batch(7, .InputLifecycleChanged { change: .Added { rows: [freemix.protocol.InputUpdate { row: row.clone() }], refused: [] }, history }))?
+        s.step(target()?, 4)
+        assert s.view().catalogue_revision == 7
+        // The same roster at the same revision is not a change, even offline.
+        let .Snapshot(data) = picture(7, freemix.protocol.LiveLanEntry {}) else { assert false; return }
+        row.lifecycle.offline = .Some("source_missing")
+        data.inputs = [row]
+        inject(.Snapshot(data.clone()))?
+        s.step(target()?, 5)
+        assert s.view().catalogue_revision == 7 && s.view().catalogue[0].lifecycle.offline.is_some()
+        // After a gap, a replaced source would look identical.
+        data.revision = 11
+        inject(.Snapshot(data))?
+        s.step(target()?, 6)
+        assert s.view().catalogue_revision == 11
+    }
+}

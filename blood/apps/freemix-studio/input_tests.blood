@@ -1,0 +1,195 @@
+namespace freemix_studio_main
+
+priv fn t_form(chosen: u64, view: freemix.studio_admin.OutputView) -> InputForm {
+    let form = InputForm { chosen, new_id: "9" }
+    if catalogue_row(view, chosen) is .Some(row) { form.draft = saved_details(row) }
+    form
+}
+
+priv fn t_why(view: freemix.studio_admin.OutputView, form: InputForm, tag: i64) -> str {
+    match plan_input(view, form, tag) { .Ok(_) => "", .Err(why) => why }
+}
+
+test "inputs board: exact quoted names, categories and colors become single guarded edits" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    for tag in [IN_RENAME, IN_CATEGORY, IN_COLOR] { assert t_why(view, form, tag).contains("unchanged") }
+    form.draft = InputDraft { name: " A \"B\" | C ", category: 7, color: "pink" }
+    assert plan_input(view, form, IN_RENAME) == .Ok(.Rename { input: input_wire(4), name: " A \"B\" | C " })
+    assert plan_input(view, form, IN_CATEGORY) == .Ok(.Category { input: input_wire(4), category: .Some(7) })
+    assert plan_input(view, form, IN_COLOR) == .Ok(.Color { input: input_wire(4), color: .Some(.Pink) })
+    form.draft.category = 99
+    form.draft.name = "Host"
+    assert plan_input(view, form, IN_CATEGORY).is_err() && plan_input(view, form, IN_RENAME).is_err()
+    for bad in ["", "  ", "a\nb"] {
+        form.draft.name = bad.clone()
+        assert plan_input(view, form, IN_RENAME).is_err()
+    }
+    let two = t_form(2, view)
+    two.draft.category = 0
+    two.draft.color = "none"
+    assert plan_input(view, two, IN_CATEGORY) == .Ok(.Category { input: input_wire(2), category: .None })
+    assert plan_input(view, two, IN_COLOR) == .Ok(.Color { input: input_wire(2), color: .None })
+}
+
+test "inputs board: roles, locks, offline sessions, pending commands and conflicts stop every edit they cover" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    assert plan_input(view, form, IN_REMOVE).is_ok() && plan_input(view, form, IN_UP).is_ok()
+    view.locked_inputs = [4]
+    for tag in [IN_RENAME, IN_PAUSE, IN_CLOSE, IN_REMOVE, IN_DUPLICATE, IN_REPLACE, IN_UP] { assert t_why(view, form, tag).contains("locked") }
+    form.new_name = "Fresh"
+    assert plan_input(view, form, IN_ADD).is_ok()
+    form.conflict = true
+    view.locked_inputs = []
+    form.draft.name = "Mine"
+    assert t_why(view, form, IN_RENAME).contains("Reload")
+    for block in 0..3 {
+        let shut = view.clone()
+        if block == 0 { shut.edit_refusal = .Some("viewer") }
+        if block == 1 { shut.online = false }
+        if block == 2 { shut.busy = true }
+        for tag in IN_RENAME.to_u64()..=IN_IMPORT.to_u64() { assert plan_input(shut, form, tag.to_i64()).is_err() }
+    }
+}
+
+test "inputs board: Program, Preview and playlist use protect lifecycle changes and removal" {
+    let view = input_check_view()
+    let host = t_form(1, view)
+    assert plan_input(view, host, IN_PAUSE) == .Ok(.Pause { input: input_wire(1), paused: true })
+    for tag in [IN_CLOSE, IN_REMOVE, IN_REPLACE] { assert t_why(view, host, tag).contains("Program") }
+    assert plan_input(view, t_form(2, view), IN_REMOVE).is_err() && plan_input(view, t_form(2, view), IN_CLOSE).is_ok()
+    view.playlist.entries = [freemix.protocol.WirePlaylistEntry { id: 1, input: input_wire(4), duration_frames: 9 }]
+    assert t_why(view, t_form(4, view), IN_REMOVE).contains("playlist")
+    view.catalogue[3].lifecycle.closed = true
+    view.catalogue[3].lifecycle.offline = .None
+    assert plan_input(view, t_form(4, view), IN_CLOSE) == .Ok(.Close { input: input_wire(4), closed: false })
+    assert t_why(view, t_form(4, view), IN_PAUSE).contains("Reopen")
+    assert t_why(view, t_form(77, view), IN_CLOSE).contains("removed")
+}
+
+priv fn t_order(list: Vec<freemix.protocol.WireInputId>) -> Vec<u64> { list.map { id => id.value } }
+
+test "inputs board: order moves past the filtered neighbor and keeps every ID" {
+    let view = input_check_view()
+    assert t_order(moved_order(view, .All, 4, true) ?? []) == [1u64, 2, 4, 5000000000].to_vec()
+    assert t_order(moved_order(view, .All, 1, false) ?? []) == [2u64, 1, 5000000000, 4].to_vec()
+    assert t_order(moved_order(view, .Ungrouped, 5000000000, true) ?? []) == [5000000000u64, 1, 2, 4].to_vec()
+    assert moved_order(view, .All, 1, true).is_none() && moved_order(view, .Group(7), 2, false).is_none()
+}
+
+test "inputs board: concurrent edits merge untouched fields and flag real conflicts" {
+    let view = input_check_view()
+    let base = InputDraft { name: "Host" }
+    let mine = InputDraft { name: "Mine", category: 8 }
+    let (kept, clash) = merge_details(view, base, mine, InputDraft { name: "Host", color: "red" })
+    assert !clash && kept == InputDraft { name: "Mine", category: 8, color: "red" }
+    // This window's own accepted rename leaves the other field unsaved.
+    let (own, own_clash) = merge_details(view, base, mine, InputDraft { name: "Mine" })
+    assert !own_clash && own == mine
+    let (theirs, conflict) = merge_details(view, base, mine, InputDraft { name: "Theirs" })
+    assert conflict && theirs.name == "Mine"
+    view.input_categories.retain { row => row.id != 8 }
+    assert merge_details(view, base, mine, base).0.category == 0
+}
+
+test "inputs board: sources are typed, and no refusal repeats a private locator" {
+    let view = input_check_view()
+    let form = t_form(4, view)
+    form.new_name = "Late \"Show\""
+    form.kind = "media"
+    form.source = "Morning clip.mov"
+    let source = freemix.protocol.WireInputSource.Media { uri: "asset://Morning clip.mov" }
+    assert plan_input(view, form, IN_ADD) == .Ok(.Create { input: input_wire(9), name: "Late \"Show\"", source: source.clone() })
+    assert plan_input(view, form, IN_REPLACE) == .Ok(.Replace { input: input_wire(4), source })
+    form.source_stale = true
+    assert t_why(view, form, IN_REPLACE).contains("Reload") && plan_input(view, form, IN_ADD).is_ok()
+    form.source_stale = false
+    assert composed_source("solid", "#10ff00:440") == composed_source("solid", "10FF00FF:440") && composed_source("solid", "10ff00").is_ok()
+    assert composed_source("bars", "").is_ok() && composed_source("bars", "\n").is_err() && composed_source("media", "").is_err()
+    for pair in [("network", "rtsp://secret:pw@host/a"), ("network", "https://h/a?key=secret"), ("media", "/Users/secret/a.mov"),
+        ("image", "file:///secret.png"), ("solid", "secret"), ("bars", "secret"), ("device", "")] {
+        form.kind = pair.0.clone()
+        form.source = pair.1.clone()
+        let why = t_why(view, form, IN_ADD)
+        assert !why.is_empty() && !why.contains("secret")
+    }
+    form.kind = "replay"
+    assert plan_input(view, form, IN_ADD).is_ok() && plan_input(view, form, IN_REPLACE).is_err()
+    form.new_name = ""
+    assert plan_input(view, form, IN_DUPLICATE) == .Ok(.Duplicate { source: input_wire(4), input: input_wire(9), name: .None })
+    for id in ["0", "2", "x", ""] {
+        form.new_id = id.clone()
+        assert plan_input(view, form, IN_DUPLICATE).is_err()
+    }
+}
+
+test "inputs board: a partial import keeps only refused lines and reports them without file names" {
+    let view = input_check_view()
+    let files = " secret one.mov \r\n\nb.txt | The \"B\" roll\nasset://c.png"
+    let .Ok(items) = import_plan(view, files) else { assert false; return }
+    assert items.len() == 3 && items[0].input.value == 5000000001 && items[2].input.value == 5000000003
+    assert items[0].uri == "asset://secret one.mov" && items[1].name == .Some("The \"B\" roll") && items[2].uri == "asset://c.png"
+    view.catalogue.push(input_check_row(5000000003, "c"))
+    view.import_refusals = [freemix.protocol.WireImportRefusal { index: 0, issue: "duplicate_source" },
+        freemix.protocol.WireImportRefusal { index: 1, issue: "unsupported_type" }]
+    let (text, left) = import_outcome(view, items, files)
+    assert text == "Imported 1 of 3. Still listed: line 1 already in this show; line 2 unsupported file type."
+    assert left == "secret one.mov\nb.txt | The \"B\" roll" && !text.contains("secret")
+    view.import_refusals.clear()
+    assert import_outcome(view, items, files).0.contains("line 1 not imported")
+    assert import_plan(view, " \n").is_err()
+    let many: Vec<str> = []
+    for i in 0..65 { many.push("${i}.mov") }
+    assert import_plan(view, std.text.join(many, "\n")).is_err()
+    view.catalogue[0].input.value = std.u64.MAX
+    assert free_input_ids(view, 3) == [1u64, 3, 5].to_vec()
+}
+
+test "inputs board: categories are added, renamed and removed only when unused and unchanged" {
+    let view = input_check_view()
+    let form = InputForm { group_name: "Guests" }
+    let .Ok(.Categories { categories: added }) = plan_input(view, form, IN_GROUP_SAVE) else { assert false; return }
+    assert added.len() == 3 && added[2].id == 1 && added[2].name == "Guests"
+    form.group_name = "remote"
+    assert plan_input(view, form, IN_GROUP_SAVE).is_err() && plan_input(view, form, IN_GROUP_REMOVE).is_err()
+    form.group = 7
+    assert plan_input(view, form, IN_GROUP_SAVE).is_ok() && t_why(view, form, IN_GROUP_REMOVE).contains("still use")
+    form.group = 8
+    let .Ok(.Categories { categories: fewer }) = plan_input(view, form, IN_GROUP_REMOVE) else { assert false; return }
+    assert fewer.len() == 1 && fewer[0].id == 7
+    form.group_conflict = true
+    assert plan_input(view, form, IN_GROUP_REMOVE).is_err()
+}
+
+test "inputs board: status text separates preparing, offline, closed and unknown inputs" {
+    let view = input_check_view()
+    let texts = view.catalogue.map { row => input_state_text(view, row) }
+    assert texts == ["PROGRAM", "Preview", "Preparing", "OFFLINE: device unavailable"].to_vec()
+    assert roster_summary(view).contains("1 offline") && roster_summary(view).contains("1 preparing")
+    assert filtered_inputs(view, .Group(7)) == [2u64].to_vec() && filtered_inputs(view, .Ungrouped).len() == 3
+    assert neighbor_inputs(view, .Ungrouped, 5000000000) == (.Some(1), .Some(4))
+    view.catalogue[3].lifecycle.closed = true
+    view.catalogue[3].lifecycle.offline = .None
+    view.locked_inputs = [4]
+    assert input_state_text(view, view.catalogue[3]) == "Closed, Locked"
+    view.online = false
+    assert input_state_text(view, view.catalogue[0]) == "Unknown while offline"
+}
+
+test "inputs board: launch options and menu commands reach the page" {
+    assert t_options(["--project", "a.freemix", "--inputs"].to_vec())?.page == .Inputs
+    let grab = t_options(["--control", "127.0.0.1:9100", "--inputs-snapshot", "in.png"].to_vec())?
+    assert grab.page == .Inputs && grab.outputs_snapshot == .Some("in.png")
+    assert (try parse_args(["--project", "a.freemix", "--inputs", "--playlist"].to_vec())).is_err()
+    assert page_at(5) == .Inputs && page_titles()[5] == "Inputs"
+    let rows = input_menu()
+    for i in 0..rows.len() {
+        assert rows[i].tag >= IN_FIRST && rows[i].tag <= IN_IMPORT
+        for j in 0..i {
+            assert rows[i].tag != rows[j].tag
+            assert rows[i].key.is_empty() || rows[i].key != rows[j].key || rows[i].flags != rows[j].flags
+        }
+    }
+    assert rows.len() == (IN_IMPORT - IN_FIRST + 1).to_u64()
+}
